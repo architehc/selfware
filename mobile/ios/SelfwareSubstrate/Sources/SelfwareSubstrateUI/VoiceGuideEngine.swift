@@ -236,6 +236,59 @@ public enum VoiceGuideState: Equatable, Sendable {
     case error(message: String)
 }
 
+/// Controls concise background progress speech vs. explicit user read requests (F5).
+public enum VoiceResponseMode: Equatable, Sendable {
+    case backgroundProgress(maxWords: Int = 12)
+    case explicitUserReadRequest
+}
+
+/// Lightweight, framework-independent offline TTS voice descriptor for deterministic voice ranking.
+public struct OfflineVoiceDescriptor: Equatable, Sendable {
+    public let name: String
+    public let identifier: String
+    public let language: String
+    public let qualityRank: Int
+    public let isFemale: Bool
+
+    public init(
+        name: String,
+        identifier: String,
+        language: String,
+        qualityRank: Int = 1,
+        isFemale: Bool = false
+    ) {
+        self.name = name
+        self.identifier = identifier
+        self.language = language
+        self.qualityRank = qualityRank
+        self.isFemale = isFemale
+    }
+}
+
+/// Measured on-device STT, microphone, and offline TTS capability diagnostics.
+public struct VoiceCapabilityDiagnostics: Equatable, Sendable {
+    public let isSimulator: Bool
+    public let localeIdentifier: String
+    public let speechRecognizerPresent: Bool
+    public let speechRecognizerAvailable: Bool
+    public let supportsOnDeviceRecognition: Bool
+    public let speechAuthorizationStatus: String
+    public let microphonePermissionStatus: String
+    public let audioInputChannelCount: Int
+    public let audioInputSampleRate: Double
+    public let sttMode: String
+    public let sttLimitReason: String?
+    public let ttsLocalVoiceCount: Int
+    public let selectedTtsVoiceIdentifier: String?
+    public let selectedTtsVoiceName: String?
+    public let selectedTtsVoiceQuality: String
+    public let ttsLastStatus: String
+    public var ttsStartedUtteranceCount: Int
+    public var ttsFinishedUtteranceCount: Int
+    public var ttsVisemeCallbackCount: Int
+    public var ttsBufferRenderedFrameCount: Int
+}
+
 /// 100% on-device speech recognition + 16 kHz raw PCM capture + offline TTS guide for Selfware Substrate.
 ///
 /// Privacy invariant:
@@ -279,6 +332,8 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
     @Published public private(set) var audioBands: [Double] = Array(repeating: 0.0, count: PcmSpectrumAnalyzer.bandCount)
     /// Captured 16 kHz mono float PCM buffer ready for local on-device Whisper STT (never sent off-device).
     @Published public private(set) var capturedPcm16kHz: [Float] = []
+    /// Measured STT/TTS capabilities, platform/simulator limits, and utterance lifecycle counters.
+    @Published public private(set) var capabilityDiagnostics: VoiceCapabilityDiagnostics
 
     private let locale: Locale
     private var speechRecognizer: SFSpeechRecognizer?
@@ -287,6 +342,9 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private let speechSynthesizer = AVSpeechSynthesizer()
+    private let verificationSynthesizer = AVSpeechSynthesizer()
+    private var activeSpeechBatchIds: Set<ObjectIdentifier> = []
+    private var finalUtteranceId: ObjectIdentifier?
     private var silenceCommitTask: Task<Void, Never>?
     private var visemeStepTask: Task<Void, Never>?
 
@@ -295,6 +353,7 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
 
     public init(locale: Locale = .current) {
         self.locale = locale
+        self.capabilityDiagnostics = Self.initialDiagnostics(locale: locale)
         super.init()
         self.speechSynthesizer.delegate = self
         refreshOnDeviceCapability()
@@ -308,6 +367,14 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         if supported, case .unavailableOnDevice = state {
             state = .idle
         }
+        refreshDiagnosticsSnapshot(recognizer: recognizer)
+    }
+
+    /// Probes and returns current measured STT/TTS capabilities and simulator/device limits.
+    @discardableResult
+    public func verifyVoiceCapabilities() -> VoiceCapabilityDiagnostics {
+        refreshOnDeviceCapability()
+        return capabilityDiagnostics
     }
 
     public func setCaptureMode(_ mode: VoiceCaptureMode) {
@@ -431,7 +498,9 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         public let postDelaySeconds: TimeInterval
     }
 
-    /// Splits a spoken reply into natural breath-paced clauses with conversational prosody.
+    /// Splits a spoken reply into natural breath-paced clauses with conversational prosody
+    /// ("Transatlantic / Refined British-Irish warmth": base rate ~0.52, opening pitch 1.05,
+    /// witty mid-clause pause 60 ms, warm settling finish pitch 0.98).
     public nonisolated static func planNaturalSpeechClauses(_ text: String) -> [SpokenClause] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
@@ -458,20 +527,1419 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         }
         if rawClauses.isEmpty { rawClauses = [trimmed] }
 
-        let baseRate = min(max(AVSpeechUtteranceDefaultSpeechRate * 1.04, 0.48), 0.56)
+        let baseRate: Float = 0.52
         return rawClauses.enumerated().map { idx, clause in
             let isFirst = idx == 0
             let isLast = idx == rawClauses.count - 1
-            let pitch: Float = isFirst ? 1.04 : (isLast ? 0.98 : 1.01)
-            let rate: Float = isFirst ? baseRate : (isLast ? max(0.47, baseRate - 0.02) : baseRate)
+            let pitch: Float = isFirst ? 1.05 : (isLast ? 0.98 : 1.01)
+            let rate: Float = isLast ? max(0.51, baseRate - 0.01) : baseRate
             return SpokenClause(
                 text: clause,
                 pitchMultiplier: pitch,
                 rate: rate,
-                preDelaySeconds: isFirst ? 0.0 : 0.055,
-                postDelaySeconds: isLast ? 0.04 : 0.02
+                preDelaySeconds: isFirst ? 0.0 : 0.06,
+                postDelaySeconds: isLast ? 0.04 : 0.06
             )
         }
+    }
+
+    private nonisolated static let excludedNoveltyVoiceNames: Set<String> = [
+        "albert", "bad news", "bahh", "bells", "boing", "bubbles", "cellos",
+        "eddy", "flo", "fred", "good news", "grandma", "grandpa", "jester",
+        "junior", "organ", "ralph", "reed", "rocko", "sandy", "shelley",
+        "superstar", "trinoids", "whisper", "wobble", "zarvox",
+    ]
+
+    private nonisolated static func containsSegmentToken(_ haystack: String, token: String) -> Bool {
+        guard !token.isEmpty, haystack.count >= token.count else { return false }
+        var searchStart = haystack.startIndex
+        while let range = haystack.range(of: token, range: searchStart..<haystack.endIndex) {
+            let beforeOk: Bool = {
+                if range.lowerBound == haystack.startIndex { return true }
+                let prev = haystack[haystack.index(before: range.lowerBound)]
+                return !prev.isLetter && !prev.isNumber
+            }()
+            let afterOk: Bool = {
+                if range.upperBound == haystack.endIndex { return true }
+                let next = haystack[range.upperBound]
+                return !next.isLetter && !next.isNumber
+            }()
+            if beforeOk && afterOk {
+                return true
+            }
+            searchStart = haystack.index(after: range.lowerBound)
+        }
+        return false
+    }
+
+    /// Returns `true` when an `AVSpeechSynthesisVoice` name or identifier matches any
+    /// novelty/robotic voice that must be strictly excluded.
+    public nonisolated static func isNoveltyOrExcludedVoice(name: String, identifier: String = "") -> Bool {
+        let lowerName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerId = identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for banned in excludedNoveltyVoiceNames {
+            let slug = banned.replacingOccurrences(of: " ", with: "")
+            if containsSegmentToken(lowerName, token: banned)
+                || (slug != banned && containsSegmentToken(lowerName, token: slug))
+            {
+                return true
+            }
+            if !lowerId.isEmpty
+                && (containsSegmentToken(lowerId, token: banned)
+                    || (slug != banned && containsSegmentToken(lowerId, token: slug)))
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    private nonisolated static func voiceTierAndSubRank(for descriptor: OfflineVoiceDescriptor) -> (Int, Int) {
+        let lowerName = descriptor.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerId = descriptor.identifier.lowercased()
+        let lowerLang = descriptor.language.lowercased().replacingOccurrences(of: "_", with: "-")
+
+        func matches(_ target: String) -> Bool {
+            containsSegmentToken(lowerName, token: target) || containsSegmentToken(lowerId, token: target)
+        }
+
+        // Tier 1: Refined British (Serena, Stephanie, Kate, Martha)
+        let tier1 = ["serena", "stephanie", "kate", "martha"]
+        if let idx = tier1.firstIndex(where: matches), lowerLang.hasPrefix("en-gb") || lowerLang.hasPrefix("en") {
+            return (0, idx)
+        }
+        // Tier 2: Warm Irish (Moira)
+        if matches("moira") {
+            return (1, 0)
+        }
+        // Tier 3: Refined North American (Zoe, Ava, Allison, Samantha)
+        let tier3 = ["zoe", "ava", "allison", "samantha"]
+        if let idx = tier3.firstIndex(where: matches) {
+            return (2, idx)
+        }
+        // Tier 4: Commonwealth warmth (Tessa, Karen, Matilda)
+        let tier4 = ["tessa", "karen", "matilda"]
+        if let idx = tier4.firstIndex(where: matches) {
+            return (3, idx)
+        }
+        // Tier 5: Remaining non-novelty en-GB / en-IE / en-US voices (female preferred)
+        if lowerLang.hasPrefix("en-gb") || lowerLang.hasPrefix("en-ie") || lowerLang.hasPrefix("en-us") {
+            let genderPenalty = descriptor.isFemale ? 0 : 1
+            let localeRank = lowerLang.hasPrefix("en-gb") ? 0 : (lowerLang.hasPrefix("en-ie") ? 1 : 2)
+            return (4 + genderPenalty, localeRank)
+        }
+        if lowerLang.hasPrefix("en") {
+            return (6, descriptor.isFemale ? 0 : 1)
+        }
+        return (7, 0)
+    }
+
+    /// Ranks local `AVSpeechSynthesisVoice` candidates according to the Tier-1 zero-download
+    /// female voice casting spec, excluding novelty/robotic voices and preferring
+    /// `.premium` > `.enhanced` > `.default` within each named tier.
+    public nonisolated static func rankOfflineVoices(_ candidates: [OfflineVoiceDescriptor]) -> [OfflineVoiceDescriptor] {
+        candidates
+            .filter { !isNoveltyOrExcludedVoice(name: $0.name, identifier: $0.identifier) }
+            .sorted { lhs, rhs in
+                let (lTier, lSub) = voiceTierAndSubRank(for: lhs)
+                let (rTier, rSub) = voiceTierAndSubRank(for: rhs)
+                if lTier != rTier {
+                    return lTier < rTier
+                }
+                if lhs.qualityRank != rhs.qualityRank {
+                    return lhs.qualityRank > rhs.qualityRank
+                }
+                if lSub != rSub {
+                    return lSub < rSub
+                }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+    }
+
+    /// Selects the highest-ranked non-novelty offline voice, never falling back blindly to `first`.
+    public nonisolated static func selectBestOfflineVoice(
+        from candidates: [OfflineVoiceDescriptor]
+    ) -> OfflineVoiceDescriptor? {
+        rankOfflineVoices(candidates).first
+    }
+
+    private nonisolated static func containsTokenSequence(_ tokens: [String], phrase: String) -> Bool {
+        let needle = phrase.split(separator: " ").map(String.init)
+        guard !needle.isEmpty, needle.count <= tokens.count else { return false }
+        for start in 0...(tokens.count - needle.count) {
+            if Array(tokens[start..<(start + needle.count)]) == needle {
+                return true
+            }
+        }
+        return false
+    }
+
+    private nonisolated static let adverbsBeforeRead: Set<String> = [
+        "only", "finally", "carefully", "usually", "often", "rarely", "seldom",
+        "barely", "hardly", "merely", "simply", "quickly", "slowly", "quietly",
+        "silently", "briefly", "already", "just", "even", "ever", "yet",
+        "actually", "still", "really", "recently", "previously", "once", "twice",
+    ]
+
+    private nonisolated static let imperativeOrVocativeWords: Set<String> = [
+        "phi", "please", "kindly", "just", "now", "then", "also",
+        "first", "simply", "only", "go", "do", "let", "lets", "you", "we",
+    ]
+
+    private nonisolated static let subjectDeterminersOrPossessives: Set<String> = [
+        "the", "a", "an", "this", "that", "these", "those",
+        "my", "your", "his", "her", "its", "our", "their",
+        "each", "every", "some", "any", "no", "another", "all",
+        "one", "two", "three", "many", "most", "few", "several", "both",
+    ]
+
+    private nonisolated static let clauseLeadConnectors: Set<String> = [
+        "then", "also", "later", "earlier", "meanwhile", "however", "actually",
+        "eventually", "finally", "yesterday", "today", "soon", "already", "still",
+        "first", "next", "suddenly", "apparently", "once",
+        "and", "but", "so", "yet", "or", "well",
+        "when", "before", "after", "while", "since", "until", "if", "unless", "although", "though", "whenever",
+    ]
+
+    private nonisolated static func isZeroWidthOrBidiFormat(_ v: UInt32) -> Bool {
+        if v == 0x00AD || v == 0x034F || v == 0x061C || v == 0x115F || v == 0x1160
+            || v == 0x180E || v == 0x3164 || v == 0xFEFF || v == 0xFFA0
+        {
+            return true
+        }
+        return (0x17B4...0x17B5).contains(v)
+            || (0x200B...0x200F).contains(v)
+            || (0x202A...0x202E).contains(v)
+            || (0x2060...0x206F).contains(v)
+            || (0xFE00...0xFE0F).contains(v)
+            || (0xE0000...0xE007F).contains(v)
+    }
+
+    private nonisolated static func isNbspSeparator(_ v: UInt32) -> Bool {
+        v == 0x00A0 || v == 0x1680 || (0x2000...0x200A).contains(v) || v == 0x202F || v == 0x205F || v == 0x3000
+    }
+
+    private nonisolated static func isAsciiAlnumScalar(_ v: UInt32) -> Bool {
+        (v >= 97 && v <= 122) || (v >= 65 && v <= 90) || (v >= 48 && v <= 57)
+    }
+
+    private nonisolated static let nbspCollapseTargets: Set<String> = [
+        "read", "reading", "recite", "reciting", "not", "never", "dont", "stop", "quit",
+    ]
+
+    private nonisolated static let intactReadWords: Set<String> = [
+        "already", "ready", "reader", "readers", "readily", "readiness", "readable",
+        "readout", "readback", "readme", "thread", "threads", "threaded", "spread",
+        "spreads", "spreading", "spreadsheet", "spreadsheets", "bread", "dread",
+        "tread", "proofread", "misread", "reread", "unread", "widespread", "instead", "homestead",
+    ]
+
+    private nonisolated static let f5ZwcTargets: Set<String> = [
+        "read", "reading", "recite", "reciting", "not", "never", "dont", "didnt", "stop", "quit",
+        "please", "aloud", "the", "this", "that", "it", "my", "me", "to", "you", "we", "did",
+        "can", "could", "would", "should",
+    ]
+
+    private nonisolated static func normalizeNbspObfuscation(_ stripped: String) -> String {
+        let scalars = Array(stripped.unicodeScalars)
+        guard scalars.contains(where: { isNbspSeparator($0.value) }) else {
+            return stripped
+        }
+        var out = ""
+        out.reserveCapacity(stripped.utf8.count)
+        var idx = 0
+        while idx < scalars.count {
+            let sc = scalars[idx]
+            if isNbspSeparator(sc.value) {
+                out.append(" ")
+                idx += 1
+                continue
+            }
+            if isAsciiAlnumScalar(sc.value) {
+                let start = idx
+                var end = idx + 1
+                var hasNbsp = false
+                idx += 1
+                while idx < scalars.count {
+                    let nextSc = scalars[idx]
+                    if isAsciiAlnumScalar(nextSc.value) {
+                        end = idx + 1
+                        idx += 1
+                    } else if isNbspSeparator(nextSc.value) {
+                        if idx + 1 < scalars.count && isAsciiAlnumScalar(scalars[idx + 1].value) {
+                            hasNbsp = true
+                            end = idx + 1
+                            idx += 1
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+                if !hasNbsp {
+                    for s in scalars[start..<end] {
+                        out.unicodeScalars.append(s)
+                    }
+                } else {
+                    var pieces: [String] = []
+                    var cur = ""
+                    for s in scalars[start..<end] {
+                        if isNbspSeparator(s.value) {
+                            if !cur.isEmpty {
+                                pieces.append(cur)
+                                cur = ""
+                            }
+                        } else {
+                            cur.unicodeScalars.append(s)
+                        }
+                    }
+                    if !cur.isEmpty {
+                        pieces.append(cur)
+                    }
+                    var pIdx = 0
+                    while pIdx < pieces.count {
+                        let maxLen = min(pieces.count - pIdx, 12)
+                        var matchedLen = 0
+                        if maxLen >= 2 {
+                            for len in stride(from: maxLen, through: 2, by: -1) {
+                                let joined = pieces[pIdx..<(pIdx + len)].joined().lowercased()
+                                if nbspCollapseTargets.contains(joined) {
+                                    matchedLen = len
+                                    break
+                                }
+                            }
+                        }
+                        if matchedLen > 0 {
+                            out.append(pieces[pIdx..<(pIdx + matchedLen)].joined())
+                            pIdx += matchedLen
+                        } else {
+                            out.append(pieces[pIdx])
+                            pIdx += 1
+                        }
+                        if pIdx < pieces.count {
+                            out.append(" ")
+                        }
+                    }
+                }
+            } else {
+                out.unicodeScalars.append(sc)
+                idx += 1
+            }
+        }
+        return out
+    }
+
+    private nonisolated static func normalizeF5Transcript(_ raw: String) -> String {
+        let scalars = Array(raw.unicodeScalars)
+        let zwcNormalized: String
+        if !scalars.contains(where: { isZeroWidthOrBidiFormat($0.value) }) {
+            zwcNormalized = raw
+        } else {
+            var out = ""
+            out.reserveCapacity(raw.utf8.count)
+            var idx = 0
+            while idx < scalars.count {
+                let sc = scalars[idx]
+                if isZeroWidthOrBidiFormat(sc.value) {
+                    idx += 1
+                    continue
+                }
+                if isAsciiAlnumScalar(sc.value) {
+                    let start = idx
+                    var end = idx + 1
+                    idx += 1
+                    while idx < scalars.count
+                        && (isAsciiAlnumScalar(scalars[idx].value)
+                            || isZeroWidthOrBidiFormat(scalars[idx].value))
+                    {
+                        if isAsciiAlnumScalar(scalars[idx].value) {
+                            end = idx + 1
+                        }
+                        idx += 1
+                    }
+                    idx = end
+                    var pieces: [String] = []
+                    var cur = ""
+                    for s in scalars[start..<end] {
+                        if isZeroWidthOrBidiFormat(s.value) {
+                            if !cur.isEmpty {
+                                pieces.append(cur)
+                                cur = ""
+                            }
+                        } else {
+                            cur.unicodeScalars.append(s)
+                        }
+                    }
+                    if !cur.isEmpty {
+                        pieces.append(cur)
+                    }
+                    if pieces.count <= 1 {
+                        out.append(pieces.joined())
+                    } else {
+                        let joinedLower = pieces.joined().lowercased()
+                        if intactReadWords.contains(joinedLower) {
+                            out.append(pieces.joined())
+                        } else {
+                            var pIdx = 0
+                            var lastPieceUnspaced = false
+                            while pIdx < pieces.count {
+                                let maxLen = min(pieces.count - pIdx, 12)
+                                var matchedLen = 0
+                                if maxLen >= 2 {
+                                    for len in stride(from: maxLen, through: 2, by: -1) {
+                                        let joined = pieces[pIdx..<(pIdx + len)].joined().lowercased()
+                                        if f5ZwcTargets.contains(joined) {
+                                            matchedLen = len
+                                            break
+                                        }
+                                    }
+                                }
+                                if matchedLen > 0 {
+                                    if lastPieceUnspaced { out.append(" ") }
+                                    out.append(pieces[pIdx..<(pIdx + matchedLen)].joined())
+                                    pIdx += matchedLen
+                                    if pIdx < pieces.count { out.append(" ") }
+                                    lastPieceUnspaced = false
+                                } else {
+                                    let curLower = pieces[pIdx].lowercased()
+                                    let curIsTarget = f5ZwcTargets.contains(curLower)
+                                    if curIsTarget && lastPieceUnspaced { out.append(" ") }
+                                    out.append(pieces[pIdx])
+                                    pIdx += 1
+                                    if curIsTarget {
+                                        if pIdx < pieces.count { out.append(" ") }
+                                        lastPieceUnspaced = false
+                                    } else {
+                                        lastPieceUnspaced = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    out.unicodeScalars.append(sc)
+                    idx += 1
+                }
+            }
+            zwcNormalized = out
+        }
+        return normalizeNbspObfuscation(zwcNormalized)
+    }
+
+    /// Returns `true` only when `transcript` explicitly asks Phi to read or recite text aloud (F5).
+    public nonisolated static func isExplicitUserReadRequest(_ transcript: String) -> Bool {
+        let cleaned = normalizeF5Transcript(transcript)
+        let normalized = cleaned
+            .split(whereSeparator: { $0.isWhitespace })
+            .map { $0.lowercased() }
+            .joined(separator: " ")
+        guard !normalized.isEmpty else { return false }
+
+        return normalized
+            .split(whereSeparator: { [".", ";", "!", "?", ","].contains(String($0)) })
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .contains(where: { isExplicitUserReadClause($0) })
+    }
+
+    private nonisolated static func isExplicitUserReadClause(_ normalizedClause: String) -> Bool {
+        let tokens = normalizedClause
+            .split(whereSeparator: { !($0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-")) })
+            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "-")) }
+            .filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return false }
+
+        let negations = [
+            "do not read", "don t read", "dont read", "never read", "stop reading",
+            "don t you read", "dont you read", "do not you read",
+            "don t you dare read", "dont you dare read", "do not dare read",
+            "don t ever read", "dont ever read", "do not ever read",
+            "could you not read", "would you not read", "can you not read", "will you not read",
+            "could we not read", "would we not read", "can we not read", "should we not read", "will we not read",
+            "could you please not read", "would you please not read", "can you please not read",
+            "could we please not read", "would we please not read", "can we please not read", "should we please not read",
+            "do not want you to read", "don t want you to read", "dont want you to read",
+            "not want you to read", "never want you to read",
+            "would not want you to read", "wouldn t want you to read", "wouldnt want you to read",
+            "didn t want you to read", "didnt want you to read",
+            "didn t ask you to read", "didnt ask you to read", "did not ask you to read",
+            "d rather you not read", "would rather you not read", "rather you not read",
+            "no need to read", "don t need you to read", "dont need you to read", "do not need you to read",
+            "wasn t asking you to read", "wasnt asking you to read", "was not asking you to read",
+            "weren t asking you to read", "werent asking you to read", "were not asking you to read",
+            "am not asking you to read", "m not asking you to read",
+            "aren t asking you to read", "arent asking you to read", "are not asking you to read",
+            "isn t asking you to read", "isnt asking you to read", "is not asking you to read",
+            "not asking you to read",
+            "wasn t asking to read", "wasnt asking to read", "was not asking to read",
+            "weren t asking to read", "werent asking to read", "were not asking to read",
+            "not asking to read",
+            "wasn t asking phi to read", "wasnt asking phi to read", "was not asking phi to read",
+            "weren t asking phi to read", "werent asking phi to read", "were not asking phi to read",
+            "isn t asking phi to read", "isnt asking phi to read", "is not asking phi to read",
+            "aren t asking phi to read", "arent asking phi to read", "are not asking phi to read",
+            "am not asking phi to read", "m not asking phi to read", "not asking phi to read",
+            "didn t ask phi to read", "didnt ask phi to read", "did not ask phi to read",
+            "wouldn t ask phi to read", "wouldnt ask phi to read", "would not ask phi to read",
+            "don t want phi to read", "dont want phi to read", "do not want phi to read",
+            "wasn t telling you to read", "wasnt telling you to read", "was not telling you to read",
+            "weren t telling you to read", "werent telling you to read", "were not telling you to read", "not telling you to read",
+            "wasn t telling phi to read", "weren t telling phi to read", "isn t telling phi to read",
+            "aren t telling phi to read", "am not telling phi to read", "not telling phi to read",
+            "wouldn t ask you to read", "wouldnt ask you to read", "would not ask you to read",
+            "couldn t ask you to read", "couldnt ask you to read", "could not ask you to read",
+            "shouldn t ask you to read", "shouldnt ask you to read", "should not ask you to read",
+            "won t ask you to read", "wont ask you to read", "will not ask you to read",
+            "didn t ask to read", "didnt ask to read", "did not ask to read",
+            "didn t tell you to read", "didnt tell you to read", "did not tell you to read",
+            "didn t mean for you to read", "did not mean for you to read",
+            "didn t mean to read", "didnt mean to read", "did not mean to read",
+            "didn t say read", "didnt say read", "did not say read",
+            "didn t say to read", "didnt say to read", "did not say to read",
+            "never asked you to read", "never told you to read", "never wanted you to read",
+            "don t want to read", "dont want to read", "do not want to read",
+            "don t need to read", "dont need to read", "do not need to read",
+            "d rather not read", "would rather not read", "rather not read",
+            "let s not read", "lets not read", "let us not read", "not going to read",
+            "do not recite", "don t recite", "dont recite", "never recite", "stop reciting",
+            "don t you recite", "dont you recite", "do not you recite",
+            "don t you dare recite", "dont you dare recite", "do not dare recite",
+            "don t ever recite", "dont ever recite", "do not ever recite",
+            "could you not recite", "would you not recite", "can you not recite", "will you not recite",
+            "could we not recite", "would we not recite", "can we not recite", "should we not recite", "will we not recite",
+            "could you please not recite", "would you please not recite", "can you please not recite",
+            "could we please not recite", "would we please not recite", "can we please not recite", "should we please not recite",
+            "do not want you to recite", "don t want you to recite", "dont want you to recite",
+            "not want you to recite", "never want you to recite",
+            "would not want you to recite", "wouldn t want you to recite", "wouldnt want you to recite",
+            "didn t want you to recite", "didnt want you to recite",
+            "didn t ask you to recite", "didnt ask you to recite", "did not ask you to recite",
+            "d rather you not recite", "would rather you not recite", "rather you not recite",
+            "no need to recite", "don t need you to recite", "dont need you to recite", "do not need you to recite",
+            "wasn t asking you to recite", "wasnt asking you to recite", "was not asking you to recite",
+            "weren t asking you to recite", "werent asking you to recite", "were not asking you to recite",
+            "am not asking you to recite", "m not asking you to recite",
+            "aren t asking you to recite", "arent asking you to recite", "are not asking you to recite",
+            "isn t asking you to recite", "isnt asking you to recite", "is not asking you to recite",
+            "not asking you to recite",
+            "wasn t asking to recite", "wasnt asking to recite", "was not asking to recite",
+            "weren t asking to recite", "werent asking to recite", "were not asking to recite",
+            "not asking to recite",
+            "wasn t asking phi to recite", "wasnt asking phi to recite", "was not asking phi to recite",
+            "weren t asking phi to recite", "werent asking phi to recite", "were not asking phi to recite",
+            "isn t asking phi to recite", "isnt asking phi to recite", "is not asking phi to recite",
+            "aren t asking phi to recite", "arent asking phi to recite", "are not asking phi to recite",
+            "am not asking phi to recite", "m not asking phi to recite", "not asking phi to recite",
+            "didn t ask phi to recite", "didnt ask phi to recite", "did not ask phi to recite",
+            "wouldn t ask phi to recite", "wouldnt ask phi to recite", "would not ask phi to recite",
+            "don t want phi to recite", "dont want phi to recite", "do not want phi to recite",
+            "wasn t telling you to recite", "wasnt telling you to recite", "was not telling you to recite",
+            "weren t telling you to recite", "werent telling you to recite", "were not telling you to recite", "not telling you to recite",
+            "wasn t telling phi to recite", "weren t telling phi to recite", "isn t telling phi to recite",
+            "aren t telling phi to recite", "am not telling phi to recite", "not telling phi to recite",
+            "wouldn t ask you to recite", "wouldnt ask you to recite", "would not ask you to recite",
+            "couldn t ask you to recite", "couldnt ask you to recite", "could not ask you to recite",
+            "shouldn t ask you to recite", "shouldnt ask you to recite", "should not ask you to recite",
+            "won t ask you to recite", "wont ask you to recite", "will not ask you to recite",
+            "didn t ask to recite", "didnt ask to recite", "did not ask to recite",
+            "didn t tell you to recite", "didnt tell you to recite", "did not tell you to recite",
+            "didn t mean for you to recite", "did not mean for you to recite",
+            "didn t mean to recite", "didnt mean to recite", "did not mean to recite",
+            "didn t say recite", "didnt say recite", "did not say recite",
+            "didn t say to recite", "didnt say to recite", "did not say to recite",
+            "never asked you to recite", "never told you to recite", "never wanted you to recite",
+            "don t want to recite", "dont want to recite", "do not want to recite",
+            "don t need to recite", "dont need to recite", "do not need to recite",
+            "d rather not recite", "would rather not recite", "rather not recite",
+            "let s not recite", "lets not recite", "let us not recite", "not going to recite",
+            "stop asking me to read", "stop asking to read", "stop telling me to read",
+            "quit asking me to read", "quit asking to read", "quit telling me to read",
+            "stop asking me to recite", "stop asking to recite", "stop telling me to recite",
+            "quit asking me to recite", "quit asking to recite", "quit telling me to recite",
+        ]
+        if negations.contains(where: { containsTokenSequence(tokens, phrase: $0) }) {
+            return false
+        }
+
+        let hasPastAdverb = containsTokenSequence(tokens, phrase: "yesterday")
+            || containsTokenSequence(tokens, phrase: "last night")
+            || containsTokenSequence(tokens, phrase: "earlier today")
+            || containsTokenSequence(tokens, phrase: "earlier")
+            || containsTokenSequence(tokens, phrase: "last week")
+            || containsTokenSequence(tokens, phrase: "last month")
+            || containsTokenSequence(tokens, phrase: "ago")
+        let imperativeStart: Int = if tokens.count >= 2
+            && ["hey", "ok", "okay", "hi", "hello"].contains(tokens[0])
+            && tokens[1] == "phi"
+        {
+            2
+        } else if tokens.first == "phi" {
+            1
+        } else {
+            0
+        }
+        let startsWithReadImperative = tokens.count >= imperativeStart + 2
+            && tokens[imperativeStart] == "read"
+            && ["the", "this", "that", "it", "my", "all", "everything", "aloud", "out", "me"].contains(tokens[imperativeStart + 1])
+        let hasExplicitImperative = startsWithReadImperative
+            || tokens.contains("please")
+            || tokens.contains("aloud")
+            || tokens.contains("recite")
+            || containsTokenSequence(tokens, phrase: "can you")
+            || containsTokenSequence(tokens, phrase: "could you")
+            || containsTokenSequence(tokens, phrase: "would you")
+            || containsTokenSequence(tokens, phrase: "can we")
+            || containsTokenSequence(tokens, phrase: "could we")
+            || containsTokenSequence(tokens, phrase: "should we")
+            || containsTokenSequence(tokens, phrase: "can t you")
+            || containsTokenSequence(tokens, phrase: "cant you")
+            || containsTokenSequence(tokens, phrase: "couldn t you")
+            || containsTokenSequence(tokens, phrase: "couldnt you")
+            || containsTokenSequence(tokens, phrase: "wouldn t you")
+            || containsTokenSequence(tokens, phrase: "wouldnt you")
+            || containsTokenSequence(tokens, phrase: "can t we")
+            || containsTokenSequence(tokens, phrase: "cant we")
+            || containsTokenSequence(tokens, phrase: "couldn t we")
+            || containsTokenSequence(tokens, phrase: "couldnt we")
+            || containsTokenSequence(tokens, phrase: "shouldn t we")
+            || containsTokenSequence(tokens, phrase: "shouldnt we")
+            || containsTokenSequence(tokens, phrase: "wouldn t we")
+            || containsTokenSequence(tokens, phrase: "wouldnt we")
+            || containsTokenSequence(tokens, phrase: "let s")
+            || containsTokenSequence(tokens, phrase: "lets")
+            || containsTokenSequence(tokens, phrase: "let us")
+            || containsTokenSequence(tokens, phrase: "out loud")
+            || containsTokenSequence(tokens, phrase: "back to me")
+            || containsTokenSequence(tokens, phrase: "read me")
+        if hasPastAdverb && !hasExplicitImperative {
+            return false
+        }
+
+        if tokens.indices.contains(where: { idx in tokens[idx] == "recite" && !isSkippedReadOrReciteOccurrence(tokens, at: idx) }) {
+            return true
+        }
+        if containsTokenSequence(tokens, phrase: "speak the full")
+            || containsTokenSequence(tokens, phrase: "tell me the whole")
+        {
+            return true
+        }
+
+        let readPrefixedPhrases = [
+            "read aloud", "read out loud", "read it aloud", "read this aloud", "read that aloud",
+            "read it to me", "read that to me", "read this to me", "read back", "read that back",
+            "read it back", "read this back", "read that out", "read the full", "read the whole",
+            "read everything", "read all of", "read the summary", "read the note", "read the notes",
+            "read the disclaimer", "read the text", "read the report", "read the guide",
+            "read the response", "read the message", "read the messages",
+            "read the log", "read the logs",
+        ]
+
+        for idx in 0..<tokens.count {
+            guard tokens[idx] == "read" else { continue }
+            if isSkippedReadOrReciteOccurrence(tokens, at: idx) {
+                continue
+            }
+
+            let rest = Array(tokens[idx...])
+            if readPrefixedPhrases.contains(where: { phrase in
+                let needle = phrase.split(separator: " ").map(String.init)
+                return rest.count >= needle.count && Array(rest[0..<needle.count]) == needle
+            }) {
+                return true
+            }
+
+            if idx + 2 < tokens.count && (tokens[idx + 1] == "my" || tokens[idx + 1] == "me") {
+                return true
+            }
+
+            if idx + 1 < tokens.count {
+                let reqEnd = (idx >= 1 && adverbsBeforeRead.contains(tokens[idx - 1])) ? idx - 1 : idx
+                let politePrefix = (reqEnd >= 1 && tokens[reqEnd - 1] == "please")
+                    || (reqEnd >= 2 && ["you", "we"].contains(tokens[reqEnd - 1]) && (
+                        ["can", "could", "would", "will", "should", "cant", "couldnt", "wouldnt", "shouldnt", "wont"]
+                            .contains(tokens[reqEnd - 2])
+                            || (reqEnd >= 3 && tokens[reqEnd - 2] == "t" && ["can", "couldn", "wouldn", "shouldn", "won"]
+                                .contains(tokens[reqEnd - 3]))
+                    ))
+                let leadingImperative = idx == imperativeStart
+                    && ["the", "this", "that", "it", "my", "all", "everything", "aloud", "out"].contains(tokens[idx + 1])
+                if politePrefix || leadingImperative {
+                    return true
+                }
+            }
+
+            var whAdvBack = 0
+            while whAdvBack < 2
+                && idx >= whAdvBack + 4
+                && tokens[idx - 1 - whAdvBack] != "to"
+                && (adverbsBeforeRead.contains(tokens[idx - 1 - whAdvBack])
+                    || isPreverbalAdv(tokens[idx - 1 - whAdvBack]))
+            {
+                whAdvBack += 1
+            }
+            let whToIdx: Int? = if idx >= 4 + whAdvBack && tokens[idx - 1 - whAdvBack] == "to" {
+                idx - 1 - whAdvBack
+            } else {
+                nil
+            }
+            if let toIdx = whToIdx {
+                var vIdx = toIdx - 1
+                if vIdx >= 1 && adverbsBeforeRead.contains(tokens[vIdx]) {
+                    vIdx -= 1
+                }
+                if ["want", "need", "like", "prefer"].contains(tokens[vIdx]) {
+                    var subjPos = vIdx
+                    var advSkip = 0
+                    while subjPos >= 1 && advSkip < 2 && isPreverbalAdv(tokens[subjPos - 1]) {
+                        subjPos -= 1
+                        advSkip += 1
+                    }
+                    if subjPos >= 2
+                        && ["you", "phi"].contains(tokens[subjPos - 1])
+                        && ["do", "would", "could", "can", "should", "will"].contains(tokens[subjPos - 2])
+                    {
+                        let auxPos = subjPos - 2
+                        if auxPos == 0 {
+                            return true
+                        }
+                        if ["whose", "what", "which", "how"].contains(tokens[0]) {
+                            let prefix = tokens[1..<auxPos]
+                            let hasClauseOrReport = prefix.contains(where: { isWhPrefixClauseOrReportToken($0) })
+                            let hasPersonNoun = prefix.contains(where: { isWhPersonOrAgentNoun($0) })
+                            let hasPostReadObject = hasPostReadDirectObject(tokens, at: idx)
+                            if !hasClauseOrReport && !hasPersonNoun && !hasPostReadObject {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+
+            if rest.count >= 3 {
+                for j in 0..<(rest.count - 1) {
+                    if rest[j] == "to" && rest[j + 1] == "me" {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private nonisolated static let nonAdverbLyWords: Set<String> = [
+        "only", "fly", "rely", "reply", "apply", "supply", "imply", "comply",
+        "multiply", "july", "emily", "kelly", "billy", "molly", "holly",
+        "rally", "bully", "jelly", "belly", "ally", "family",
+    ]
+
+    private nonisolated static let explicitPreverbalAdvs: Set<String> = [
+        "really", "just", "still", "also", "only", "actually",
+        "truly", "desperately", "urgently", "else",
+        "personally", "definitely", "certainly", "honestly",
+        "probably", "likely", "here", "there", "simply", "merely",
+        "even", "ever", "never", "almost", "already", "often",
+        "always", "usually", "sometimes", "seldom", "rarely",
+    ]
+
+    private nonisolated static func isPreverbalAdv(_ w: String) -> Bool {
+        explicitPreverbalAdvs.contains(w)
+            || (w.count >= 4 && w.hasSuffix("ly") && !nonAdverbLyWords.contains(w))
+    }
+
+    private nonisolated static func isWhPrefixClauseOrReportToken(_ w: String) -> Bool {
+        [
+            "i", "we", "he", "she", "they", "it", "me", "us", "him", "her", "them",
+            "said", "say", "says", "asked", "ask", "asks", "told", "tell", "tells",
+            "wrote", "write", "writes", "thought", "think", "thinks", "heard", "hear", "hears",
+            "meant", "mean", "means", "is", "was", "are", "were", "am", "be", "been", "being",
+            "did", "do", "does", "had", "has", "have",
+            "would", "could", "should", "will", "can", "may", "might", "must",
+        ].contains(w)
+    }
+
+    private nonisolated static func hasPostReadDirectObject(
+        _ tokens: [String],
+        at idx: Int
+    ) -> Bool {
+        guard idx + 1 < tokens.count else {
+            return false
+        }
+        let next1 = tokens[idx + 1]
+        guard [
+            "the", "this", "that", "these", "those", "a", "an",
+            "my", "your", "our", "their", "his", "her", "its",
+            "it", "them", "everything",
+        ].contains(next1) else {
+            return false
+        }
+        let next2: String? = (idx + 2 < tokens.count) ? tokens[idx + 2] : nil
+        if ["this", "that"].contains(next1), let w2 = next2, [
+            "morning", "afternoon", "evening", "night", "week", "weekend",
+            "month", "year", "day", "hour", "minute", "moment", "time", "second",
+        ].contains(w2) {
+            return false
+        }
+        if next1 == "that", let w2 = next2, isPreverbalAdv(w2) || [
+            "much", "often", "fast", "soon", "early", "late", "long", "far", "hard", "well",
+        ].contains(w2) {
+            return false
+        }
+        if next1 == "my", let w2 = next2, [
+            "friend", "friends", "buddy", "pal", "man", "dude",
+            "dear", "love", "mate", "guy", "guys", "folks",
+        ].contains(w2) {
+            return false
+        }
+        return true
+    }
+
+    private nonisolated static func isWhPersonOrAgentNoun(_ w: String) -> Bool {
+        [
+            "user", "users", "person", "people", "member", "members", "friend", "friends",
+            "colleague", "colleagues", "teammate", "teammates", "reviewer", "reviewers",
+            "tester", "testers", "developer", "developers", "engineer", "engineers",
+            "client", "clients", "customer", "customers", "author", "authors",
+            "speaker", "speakers", "reader", "readers", "student", "students",
+            "participant", "participants", "guest", "guests", "player", "players",
+            "intern", "interns", "kid", "kids", "child", "children",
+            "manager", "managers", "assistant", "assistants", "narrator", "narrators",
+            "operator", "operators", "analyst", "analysts", "admin", "admins",
+            "host", "hosts", "editor", "editors", "volunteer", "volunteers",
+            "worker", "workers", "teacher", "teachers", "mentor", "mentors",
+            "agent", "agents", "helper", "helpers", "partner", "partners",
+            "someone", "somebody", "anyone", "anybody", "everyone", "everybody",
+            "nobody", "alice", "bob", "charlie", "maria",
+        ].contains(w)
+    }
+
+    private nonisolated static func isPrecededByModal(
+        _ tokens: [String],
+        at subjIdx: Int
+    ) -> Bool {
+        (subjIdx >= 1
+            && [
+                "can", "could", "would", "should", "shall", "may", "will", "let", "lets",
+                "cant", "couldnt", "wouldnt", "shouldnt", "wont",
+            ].contains(tokens[subjIdx - 1]))
+            || (subjIdx >= 2 && tokens[subjIdx - 1] == "t" && [
+                "can", "couldn", "wouldn", "shouldn", "won",
+            ].contains(tokens[subjIdx - 2]))
+            || (subjIdx >= 2 && tokens[subjIdx - 1] == "s" && tokens[subjIdx - 2] == "let")
+    }
+
+    private nonisolated static func isSkippedReadOrReciteOccurrence(
+        _ tokens: [String],
+        at idx: Int
+    ) -> Bool {
+        let hasReflexive = tokens[(idx + 1)...].contains {
+            ["myself", "ourselves", "herself", "himself", "themselves"].contains($0)
+        }
+        let asksForMe = (idx + 1 < tokens.count && tokens[idx + 1] == "me")
+            || ((idx + 1)..<max(idx + 1, tokens.count - 1)).contains { j in
+                ["to", "for"].contains(tokens[j]) && tokens[j + 1] == "me"
+            }
+        if hasReflexive && !asksForMe {
+            return true
+        }
+
+        if idx == 0 {
+            return false
+        }
+        let checkAdverbOffset = idx >= 2 && adverbsBeforeRead.contains(tokens[idx - 1])
+        let maxK = checkAdverbOffset ? 2 : 1
+        for k in 0..<maxK {
+            let auxIdx = idx - 1 - k
+            let tok = tokens[auxIdx]
+            if [
+                "already", "have", "has", "had", "did", "just", "ve", "d",
+                "didnt", "havent", "hasnt", "hadnt",
+            ].contains(tok) {
+                return true
+            }
+            if tok == "s" && !(auxIdx >= 1 && tokens[auxIdx - 1] == "let") {
+                return true
+            }
+            if tok == "t" && auxIdx >= 1 && [
+                "didn", "haven", "hasn", "hadn", "wasn", "weren", "isn", "aren",
+                "don", "doesn", "can", "couldn", "wouldn", "shouldn", "won",
+                "mustn", "needn", "daren",
+            ].contains(tokens[auxIdx - 1]) {
+                return true
+            }
+            if tok == "not" && auxIdx >= 1 && [
+                "did", "have", "has", "had", "do", "does", "would", "could", "should",
+                "will", "can", "cannot", "must", "may", "might", "am", "is", "are",
+                "was", "were",
+            ].contains(tokens[auxIdx - 1]) {
+                return true
+            }
+        }
+
+        // Pivot-scoped pre-infinitive negation, UI link/navigation-action, & 1st/3rd-person stative-report
+        // detection before "to" (+ optional adverbs) + read/recite.
+        var preInfAdvBack = 0
+        while preInfAdvBack < 2
+            && idx >= preInfAdvBack + 2
+            && tokens[idx - 1 - preInfAdvBack] != "to"
+            && (adverbsBeforeRead.contains(tokens[idx - 1 - preInfAdvBack])
+                || isPreverbalAdv(tokens[idx - 1 - preInfAdvBack]))
+        {
+            preInfAdvBack += 1
+        }
+        let preInfOffset = 1 + preInfAdvBack
+        if idx >= preInfOffset {
+            let preInfIdx = idx - preInfOffset
+            if tokens[preInfIdx] == "to" {
+                let whWords: Set<String> = [
+                    "who", "whom", "whose", "what", "which", "why", "how", "when", "where",
+                ]
+                let uiActionVerbs: Set<String> = [
+                    "click", "tap", "press", "select", "scroll", "swipe",
+                    "open", "expand", "follow", "visit",
+                ]
+                let uiBridgePrepsOrDets: Set<String> = [
+                    "on", "in", "into", "down", "up", "left", "right", "over", "through",
+                    "the", "this", "that", "a", "an", "my", "your",
+                    "below", "above", "more",
+                ]
+                let uiTargetNouns: Set<String> = [
+                    "link", "button", "card", "row", "item", "tab", "page", "section",
+                    "panel", "drawer", "modal", "tile", "banner", "menu", "icon",
+                    "option", "badge", "chip", "control", "widget", "view", "details",
+                    "toggle", "switch", "slider", "checkbox", "radio", "dropdown", "picker",
+                ]
+                let uiBridgeTokens = uiBridgePrepsOrDets.union(uiTargetNouns).union(["here", "there", "it"])
+                let excludedUiModifiers: Set<String> = [
+                    "please", "kindly", "phi", "you", "we", "let", "lets",
+                    "and", "or", "but", "not", "never", "to", "read", "recite",
+                ]
+                let uiTrailingAdverbs: Set<String> = [
+                    "now", "then", "please", "kindly", "today", "tonight", "tomorrow",
+                    "immediately", "soon", "already", "again", "once", "twice", "first",
+                    "here", "there", "away",
+                ]
+                let uiDegreeAdvs: Set<String> = [
+                    "very", "so", "too", "quite", "really", "pretty", "rather",
+                    "extremely", "super", "fairly",
+                ]
+                let uiLocativePreps: Set<String> = [
+                    "on", "at", "in", "to", "of", "near", "above", "below", "under",
+                    "beneath", "beside", "behind", "inside", "within",
+                ]
+                let uiLocativeDets: Set<String> = [
+                    "the", "this", "that", "a", "an", "my", "your", "our", "each",
+                ]
+                let uiLocativeMods: Set<String> = [
+                    "far", "near", "upper", "lower", "outer", "inner",
+                    "top", "bottom", "left", "right", "front", "back",
+                    "next", "main", "primary", "secondary", "extreme",
+                    "search", "navigation", "nav", "status", "address", "menu",
+                    "title", "action", "tab", "side", "tool", "app",
+                    "header", "footer", "control", "command", "quick", "floating",
+                ]
+                let uiLocativeNouns: Set<String> = [
+                    "left", "right", "top", "bottom", "center", "centre", "middle", "side",
+                    "edge", "corner", "end", "start", "front", "back", "fold", "screen",
+                    "display", "window", "dialog", "dialogue", "bar", "toolbar", "sidebar",
+                    "navbar", "header", "footer", "sheet", "overlay", "popup", "popover",
+                    "toast", "list", "grid", "table", "box", "area", "region",
+                ]
+                let maxBack = min(preInfIdx, 20)
+                let isUiLinkPrefix = maxBack >= 1 && (1...maxBack).contains(where: { back in
+                    guard uiActionVerbs.contains(tokens[preInfIdx - back]) else {
+                        return false
+                    }
+                    let rawMid = Array(tokens[(preInfIdx - back + 1)..<preInfIdx])
+                    var midEnd = rawMid.count
+                    while true {
+                        if midEnd >= 3 && (
+                            (rawMid[midEnd - 2] == "right" && ["now", "away", "here", "there"].contains(rawMid[midEnd - 1]))
+                                || (rawMid[midEnd - 2] == "over" && ["here", "there"].contains(rawMid[midEnd - 1]))
+                                || (rawMid[midEnd - 2] == "at" && rawMid[midEnd - 1] == "once")
+                        ) {
+                            midEnd -= 2
+                            continue
+                        }
+                        if midEnd >= 2 && (
+                            uiTrailingAdverbs.contains(rawMid[midEnd - 1])
+                                || isPreverbalAdv(rawMid[midEnd - 1])
+                                || (midEnd < rawMid.count && uiDegreeAdvs.contains(rawMid[midEnd - 1]))
+                        ) {
+                            midEnd -= 1
+                            continue
+                        }
+                        if midEnd >= 3 {
+                            var scan = midEnd
+                            var nounCount = 0
+                            var hasLocNoun = false
+                            while scan > 1 && nounCount < 4 {
+                                let tok = rawMid[scan - 1]
+                                if uiLocativeNouns.contains(tok) || uiTargetNouns.contains(tok) {
+                                    hasLocNoun = true
+                                    scan -= 1
+                                    nounCount += 1
+                                } else if uiLocativeMods.contains(tok) || (hasLocNoun && uiDegreeAdvs.contains(tok)) {
+                                    scan -= 1
+                                    nounCount += 1
+                                } else {
+                                    break
+                                }
+                            }
+                            if hasLocNoun {
+                                var detCount = 0
+                                while scan > 1 && detCount < 2 && uiLocativeDets.contains(rawMid[scan - 1]) {
+                                    scan -= 1
+                                    detCount += 1
+                                }
+                                if scan >= 2 && uiLocativePreps.contains(rawMid[scan - 1]) {
+                                    var prepStart = scan - 1
+                                    if rawMid[prepStart] == "to" && prepStart >= 2 && rawMid[prepStart - 1] == "next" {
+                                        prepStart -= 1
+                                    }
+                                    let prev = rawMid[prepStart - 1]
+                                    if uiTargetNouns.contains(prev) || uiLocativeNouns.contains(prev) || uiBridgeTokens.contains(prev) || uiTrailingAdverbs.contains(prev) || isPreverbalAdv(prev) {
+                                        midEnd = prepStart
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                        break
+                    }
+                    let mid = Array(rawMid[..<midEnd])
+                    if !mid.isEmpty && mid.allSatisfy({ uiBridgeTokens.contains($0) }) {
+                        return true
+                    }
+                    if mid.count >= 2, let last = mid.last, uiTargetNouns.contains(last) {
+                        var prefixLen = 0
+                        while prefixLen < mid.count - 1 && uiBridgePrepsOrDets.contains(mid[prefixLen]) {
+                            prefixLen += 1
+                        }
+                        let mods = mid[prefixLen..<(mid.count - 1)]
+                        return !mods.isEmpty && mods.allSatisfy({ !excludedUiModifiers.contains($0) })
+                    }
+                    return false
+                })
+                if isUiLinkPrefix {
+                    return true
+                }
+                let pivotIdx = stride(from: preInfIdx - 1, through: 0, by: -1).first(where: { p in
+                    ["but", "yet", "though", "although", "however", "instead"].contains(tokens[p])
+                })
+                let pivotStart = pivotIdx.map { $0 + 1 } ?? 0
+                let segStart = (pivotStart < preInfIdx && clauseLeadConnectors.contains(tokens[pivotStart]))
+                    ? pivotStart + 1
+                    : pivotStart
+                let seg = Array(tokens[segStart..<preInfIdx])
+                if seg.isEmpty || seg.allSatisfy({
+                    ["please", "kindly", "just", "only", "simply", "merely", "now", "then", "also"].contains($0)
+                }) {
+                    return true
+                }
+                let stativeReportOrAskVerbs: Set<String> = [
+                    "need", "needs", "needed", "want", "wants", "wanted",
+                    "forgot", "forget", "forgets", "have", "has", "had",
+                    "plan", "plans", "planned", "try", "tries", "tried",
+                    "like", "likes", "liked", "love", "loves", "loved",
+                    "hope", "hopes", "hoped", "expect", "expects", "expected", "expecting",
+                    "decide", "decides", "decided", "mean", "meant",
+                    "prefer", "prefers", "preferred", "used", "ought", "going",
+                    "remember", "remembers", "remembered", "remembering",
+                    "manage", "manages", "managed", "managing",
+                    "fail", "fails", "failed", "failing",
+                    "refuse", "refuses", "refused", "refusing",
+                    "decline", "declines", "declined", "declining",
+                    "hesitate", "hesitates", "hesitated", "hesitating",
+                    "start", "starts", "started", "starting",
+                    "begin", "begins", "began", "beginning",
+                    "continue", "continues", "continued", "continuing",
+                    "intend", "intends", "intended",
+                    "chose", "choose", "chooses", "choosing",
+                    "wait", "waits", "waiting",
+                    "wish", "wishes", "wished", "wishing",
+                    "attempt", "attempts", "attempted", "attempting",
+                    "seek", "seeks", "seeking",
+                    "learn", "learns", "learned", "learnt", "learning",
+                    "ready", "able", "supposed", "about", "happy",
+                    "glad", "sorry", "afraid", "eager", "trying", "planning",
+                    "hoping", "wanting", "needing", "forgetting", "got", "getting",
+                    "ask", "asks", "asked", "asking",
+                    "tell", "tells", "told", "telling",
+                    "remind", "reminds", "reminded", "reminding",
+                ]
+                let auxTokens: Set<String> = [
+                    "am", "m", "is", "s", "are", "re", "was", "were", "be", "been",
+                    "will", "ll", "would", "d", "can", "could", "should", "shall",
+                    "may", "might", "must",
+                    "have", "has", "had",
+                ]
+                let interrogativeAuxWords: Set<String> = [
+                    "do", "does", "did",
+                    "am", "is", "are", "was", "were", "be",
+                    "would", "could", "can", "should", "shall", "will",
+                    "may", "might", "must",
+                    "have", "has", "had",
+                ]
+                func isNpStopToken(_ w: String) -> Bool {
+                    auxTokens.contains(w)
+                        || isPreverbalAdv(w)
+                        || stativeReportOrAskVerbs.contains(w)
+                        || ["do", "does", "did", "you", "phi"].contains(w)
+                }
+                let aStart = (seg.count >= 5 && whWords.contains(seg[0])) ? 1 : 0
+                if seg.count >= aStart + 4
+                    && ["do", "does", "did", "would", "will", "can", "could", "should", "are", "were"].contains(seg[aStart])
+                    && ["you", "phi"].contains(seg[aStart + 1])
+                {
+                    var p = aStart + 2
+                    while p < seg.count && isPreverbalAdv(seg[p]) {
+                        p += 1
+                    }
+                    if p < seg.count
+                        && [
+                            "want", "wants", "wanted", "wanting",
+                            "need", "needs", "needed", "needing",
+                            "like", "likes", "liked",
+                            "prefer", "prefers", "preferred",
+                            "expect", "expects", "expected", "expecting",
+                            "ask", "asks", "asked", "asking",
+                            "tell", "tells", "told", "telling",
+                            "allow", "allows", "allowed", "allowing",
+                        ].contains(seg[p])
+                    {
+                        let obj = seg[(p + 1)...]
+                        if !obj.isEmpty && !obj.contains(where: { ["you", "phi"].contains($0) }) {
+                            return true
+                        }
+                    }
+                }
+                if seg.count >= 4 {
+                    var wV = seg.count - 1
+                    if wV >= 1 && adverbsBeforeRead.contains(seg[wV]) {
+                        wV -= 1
+                    }
+                    if ["want", "need", "like", "prefer", "ask", "tell"].contains(seg[wV]) {
+                        var wSubj = wV
+                        var wAdv = 0
+                        while wSubj >= 1 && wAdv < 2 && isPreverbalAdv(seg[wSubj - 1]) {
+                            wSubj -= 1
+                            wAdv += 1
+                        }
+                        if wSubj >= 2
+                            && ["you", "phi"].contains(seg[wSubj - 1])
+                            && ["do", "would", "could", "can", "should", "will"].contains(seg[wSubj - 2])
+                        {
+                            let auxPos = wSubj - 2
+                            if auxPos > 0 && ["who", "whom", "whose", "what", "which", "how"].contains(seg[0]) {
+                                let prefix = seg[1..<auxPos]
+                                let isNonAssistantWh = ["who", "whom"].contains(seg[0])
+                                    || ["ask", "tell"].contains(seg[wV])
+                                    || prefix.contains(where: { isWhPrefixClauseOrReportToken($0) })
+                                    || prefix.contains(where: { isWhPersonOrAgentNoun($0) })
+                                    || hasPostReadDirectObject(tokens, at: idx)
+                                if isNonAssistantWh {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+                if seg.count >= 2 {
+                    let qOffset: Int
+                    let isInterrogativeAux: Bool
+                    if seg.count >= 4
+                        && whWords.contains(seg[0])
+                        && interrogativeAuxWords.contains(seg[1])
+                        && !["you", "phi"].contains(seg[2])
+                    {
+                        qOffset = 2
+                        isInterrogativeAux = true
+                    } else if seg.count >= 3
+                        && interrogativeAuxWords.contains(seg[0])
+                        && !["you", "phi"].contains(seg[1])
+                    {
+                        qOffset = 1
+                        isInterrogativeAux = true
+                    } else {
+                        qOffset = 0
+                        isInterrogativeAux = false
+                    }
+                    let qSeg = Array(seg[qOffset...])
+                    let subjEnd: Int?
+                    let isWhSubj: Bool
+                    if qSeg.count >= 4
+                        && ["who", "whom", "what", "which"].contains(qSeg[0])
+                        && (qSeg[1] == "of" || (qSeg.count >= 5 && ["one", "ones"].contains(qSeg[1]) && qSeg[2] == "of"))
+                    {
+                        let ofIdx = qSeg[1] == "of" ? 1 : 2
+                        var npEnd = ofIdx + 1
+                        while npEnd < qSeg.count && npEnd - (ofIdx + 1) < 8 {
+                            let w = qSeg[npEnd]
+                            if w == "you"
+                                && npEnd == ofIdx + 1
+                                && npEnd + 1 < qSeg.count
+                                && !["want", "need", "like"].contains(qSeg[npEnd + 1])
+                            {
+                                npEnd += 1
+                                continue
+                            }
+                            if isNpStopToken(w) {
+                                break
+                            }
+                            npEnd += 1
+                        }
+                        subjEnd = npEnd > ofIdx + 1 ? npEnd : 1
+                        isWhSubj = true
+                    } else if ["who", "whom", "what"].contains(qSeg[0]) {
+                        subjEnd = 1
+                        isWhSubj = true
+                    } else if qSeg.count >= 3
+                        && ["which", "whose"].contains(qSeg[0])
+                        && !["you", "phi", "do", "does", "did"].contains(qSeg[1])
+                    {
+                        if auxTokens.contains(qSeg[1])
+                            || isPreverbalAdv(qSeg[1])
+                            || stativeReportOrAskVerbs.contains(qSeg[1])
+                        {
+                            subjEnd = 1
+                        } else {
+                            var npEnd = 2
+                            while npEnd < qSeg.count && npEnd < 10 && !isNpStopToken(qSeg[npEnd]) {
+                                npEnd += 1
+                            }
+                            subjEnd = npEnd
+                        }
+                        isWhSubj = true
+                    } else if qSeg[0] == "which" {
+                        subjEnd = 1
+                        isWhSubj = true
+                    } else if [
+                        "i", "we", "he", "she", "they", "it",
+                        "someone", "somebody", "everyone", "everybody",
+                        "anyone", "anybody", "nobody",
+                        "users", "people", "developers", "customers", "clients",
+                        "engineers", "reviewers", "testers", "team",
+                        "alice", "bob", "charlie", "maria",
+                    ].contains(qSeg[0]) {
+                        subjEnd = 1
+                        isWhSubj = false
+                    } else if qSeg.count >= 3
+                        && subjectDeterminersOrPossessives.contains(qSeg[0])
+                        && !["you", "phi"].contains(qSeg[1])
+                    {
+                        var npEnd = 2
+                        while npEnd < qSeg.count && npEnd < 10 && !isNpStopToken(qSeg[npEnd]) {
+                            npEnd += 1
+                        }
+                        subjEnd = npEnd
+                        isWhSubj = false
+                    } else {
+                        subjEnd = nil
+                        isWhSubj = false
+                    }
+                    if var vPos = subjEnd {
+                        var auxCount = 0
+                        while vPos < qSeg.count && auxCount < 3 && auxTokens.contains(qSeg[vPos]) {
+                            vPos += 1
+                            auxCount += 1
+                        }
+                        var advCount = 0
+                        while vPos < qSeg.count && advCount < 4 && isPreverbalAdv(qSeg[vPos]) {
+                            vPos += 1
+                            advCount += 1
+                        }
+                        let isStativeOrReport = vPos < qSeg.count && stativeReportOrAskVerbs.contains(qSeg[vPos])
+                        let targetsAssistant = qSeg[vPos...].contains(where: { ["you", "phi"].contains($0) })
+                        let isPastThirdPersonReport = vPos < qSeg.count
+                            && ["asked", "told", "reminded", "wanted", "needed", "expected"].contains(qSeg[vPos])
+                            && !["i", "we"].contains(qSeg[0])
+                        if isStativeOrReport
+                            && (!targetsAssistant || isInterrogativeAux || isWhSubj || isPastThirdPersonReport)
+                        {
+                            return true
+                        }
+                    }
+                }
+                for j in stride(from: preInfIdx - 1, through: 0, by: -1) {
+                    let jt = tokens[j]
+                    if ["but", "yet", "though", "although", "however", "instead"].contains(jt) {
+                        break
+                    }
+                    let isNegCue = [
+                        "not", "never", "no", "nobody", "nothing", "nowhere", "neither", "nor",
+                        "stop", "quit",
+                        "cannot", "dont", "doesnt", "didnt", "wont", "wouldnt", "couldnt",
+                        "shouldnt", "cant", "isnt", "arent", "wasnt", "werent", "havent",
+                        "hasnt", "hadnt", "without", "hardly", "barely", "scarcely",
+                        "seldom", "rarely",
+                    ].contains(jt)
+                        || (jt == "t" && j >= 1 && [
+                            "don", "doesn", "didn", "won", "wouldn", "couldn", "shouldn", "can",
+                            "isn", "aren", "wasn", "weren", "haven", "hasn", "hadn",
+                            "mustn", "needn", "daren",
+                        ].contains(tokens[j - 1]))
+                    if isNegCue {
+                        return true
+                    }
+                }
+            }
+        }
+
+        let subjOffset = checkAdverbOffset ? 2 : 1
+        if idx >= subjOffset {
+            let subjIdx = idx - subjOffset
+            let subj = tokens[subjIdx]
+            let precededByModal = isPrecededByModal(tokens, at: subjIdx)
+            let leadStart = (!tokens.isEmpty && clauseLeadConnectors.contains(tokens[0])) ? 1 : 0
+            let leadAuxLen: Int = if leadStart < tokens.count && [
+                "did", "does", "do", "have", "has", "had",
+                "didnt", "havent", "hasnt", "hadnt", "dont", "doesnt",
+            ].contains(tokens[leadStart]) {
+                1
+            } else if leadStart + 1 < tokens.count && tokens[leadStart + 1] == "t" && [
+                "didn", "haven", "hasn", "hadn", "don", "doesn",
+            ].contains(tokens[leadStart]) {
+                2
+            } else {
+                0
+            }
+            let leadMidStart = leadStart + leadAuxLen
+            let leadMid = leadMidStart <= idx ? Array(tokens[leadMidStart..<idx]) : []
+            let hasImperativeInMid = leadMid.contains(where: {
+                ["please", "kindly", "can", "could", "would", "will", "should", "let", "lets", "to"].contains($0)
+            })
+            let lastAndRel = leadMid.lastIndex(of: "and")
+            let coordinatedSubjectOnly: Bool = if let rel = lastAndRel {
+                leadMidStart + rel < subjIdx
+                    && (leadMidStart + rel + 1 == subjIdx
+                        || tokens[(leadMidStart + rel + 1)..<subjIdx]
+                            .allSatisfy({ subjectDeterminersOrPossessives.contains($0) }))
+            } else {
+                true
+            }
+            if leadAuxLen > 0
+                && subjIdx >= leadStart + leadAuxLen
+                && !precededByModal
+                && !["please", "kindly", "to", "and"].contains(subj)
+                && !hasImperativeInMid
+                && coordinatedSubjectOnly
+            {
+                return true
+            }
+            let timePrefixLen: Int = if leadStart + 3 <= tokens.count
+                && tokens[leadStart] == "the"
+                && ((["last", "first", "next"].contains(tokens[leadStart + 1]) && tokens[leadStart + 2] == "time")
+                    || (tokens[leadStart + 1] == "other" && tokens[leadStart + 2] == "day"))
+            {
+                3
+            } else if leadStart + 2 <= tokens.count
+                && ((["last", "first", "this", "next", "one", "that", "each", "every"].contains(tokens[leadStart])
+                    && tokens[leadStart + 1] == "time")
+                    || (tokens[leadStart] == "last" && tokens[leadStart + 1] == "year"))
+            {
+                2
+            } else {
+                0
+            }
+            if timePrefixLen > 0 {
+                let afterTime = leadStart + timePrefixLen
+                if subjIdx >= afterTime
+                    && !precededByModal
+                    && !["please", "kindly", "do", "let", "lets", "to"].contains(subj)
+                    && tokens[afterTime..<subjIdx].allSatisfy({ subjectDeterminersOrPossessives.contains($0) })
+                {
+                    return true
+                }
+            }
+            if ["i", "we", "they", "he", "she", "you", "it"].contains(subj) && !precededByModal {
+                return true
+            }
+            if [
+                "who", "whom", "whose", "what", "which", "someone", "somebody",
+                "anyone", "anybody", "everyone", "everybody", "nobody",
+                "people", "users", "alice", "bob",
+            ].contains(subj) && !precededByModal {
+                return true
+            }
+            if subjIdx == 0 && !precededByModal && !imperativeOrVocativeWords.contains(subj) {
+                return true
+            }
+            if subjIdx == 1 && !precededByModal
+                && (subjectDeterminersOrPossessives.contains(tokens[0]) || clauseLeadConnectors.contains(tokens[0]))
+                && !imperativeOrVocativeWords.contains(subj)
+                && subj != "to"
+            {
+                return true
+            }
+            if subjIdx >= 2 && !precededByModal
+                && subjectDeterminersOrPossessives.contains(tokens[subjIdx - 1])
+                && !isPrecededByModal(tokens, at: subjIdx - 1)
+                && !imperativeOrVocativeWords.contains(subj)
+                && subj != "to"
+            {
+                return true
+            }
+            if subjIdx == 2 && !precededByModal
+                && subjectDeterminersOrPossessives.contains(tokens[0])
+                && !imperativeOrVocativeWords.contains(subj)
+                && subj != "to"
+                && tokens[1] != "to"
+            {
+                return true
+            }
+            if ["i", "we", "they", "he", "she", "you", "it"].contains(subj) {
+                let nonModalAux = subjIdx >= 1 && [
+                    "did", "have", "has", "had", "do", "does", "didnt", "havent", "hasnt", "hadnt",
+                ].contains(tokens[subjIdx - 1])
+                let nonModalNeg = subjIdx >= 2 && tokens[subjIdx - 1] == "t" && [
+                    "didn", "haven", "hasn", "hadn", "don", "doesn",
+                ].contains(tokens[subjIdx - 2])
+                if nonModalAux || nonModalNeg {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Shapes a spoken reply according to `VoiceResponseMode` (short single sentence vs. fuller read).
+    public nonisolated static func shapeReply(_ reply: String, for mode: VoiceResponseMode) -> String {
+        let normalized = reply
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+            .joined(separator: " ")
+        guard !normalized.isEmpty else { return "" }
+
+        switch mode {
+        case .explicitUserReadRequest:
+            return normalized
+        case .backgroundProgress(let maxWords):
+            let cap = max(1, maxWords)
+            let firstSentence = extractFirstSentence(normalized)
+            let words = firstSentence.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard !words.isEmpty else { return "" }
+            var shaped = words.prefix(cap).joined(separator: " ")
+                .trimmingCharacters(in: CharacterSet(charactersIn: ",;:-— "))
+            guard !shaped.isEmpty else { return "" }
+            if !shaped.hasSuffix(".") && !shaped.hasSuffix("!") && !shaped.hasSuffix("?") {
+                shaped.append(".")
+            }
+            return shaped
+        }
+    }
+
+    private nonisolated static func extractFirstSentence(_ normalized: String) -> String {
+        for idx in normalized.indices {
+            let ch = normalized[idx]
+            if ch == "." || ch == "!" || ch == "?" {
+                let nextIdx = normalized.index(after: idx)
+                if nextIdx == normalized.endIndex || normalized[nextIdx].isWhitespace {
+                    return String(normalized[..<nextIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+        }
+        return normalized
     }
 
     /// Immediate low-latency conversational acknowledgment spoken while LFM3 streams in parallel.
@@ -510,29 +1978,45 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         speakingTranscript = ack
 
         let voice = selectLocalVoice(for: locale)
-        for clause in clauses {
-            let utterance = AVSpeechUtterance(string: clause.text)
-            utterance.voice = voice
-            utterance.rate = clause.rate
-            utterance.pitchMultiplier = clause.pitchMultiplier
-            utterance.preUtteranceDelay = clause.preDelaySeconds
-            utterance.postUtteranceDelay = clause.postDelaySeconds
-            speechSynthesizer.speak(utterance)
+        enqueueOfflineUtterances(clauses: clauses, voice: voice)
+    }
+
+    /// Speaks a concise single-sentence progress update while background work runs (F5).
+    public func speakBackgroundProgress(_ status: String, maxWords: Int = 12) {
+        let shaped = Self.shapeReply(status, for: .backgroundProgress(maxWords: maxWords))
+        guard !shaped.isEmpty else { return }
+        let clauses = Self.planNaturalSpeechClauses(shaped)
+        guard !clauses.isEmpty else { return }
+
+        if speechSynthesizer.isSpeaking {
+            speechSynthesizer.stopSpeaking(at: .immediate)
         }
+        visemeStepTask?.cancel()
+        visemeStepTask = nil
+        latestSpokenReply = shaped
+        speakingTranscript = shaped
+
+        let voice = selectLocalVoice(for: locale)
+        enqueueOfflineUtterances(clauses: clauses, voice: voice)
     }
 
     /// Speaks a reply using strictly on-device `AVSpeechSynthesizer` voices with natural clause-paced prosody.
     public func speakLocalReply(_ text: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        speakLocalReply(text, mode: .explicitUserReadRequest)
+    }
+
+    /// Speaks a reply offline while applying `VoiceResponseMode` budget shaping (F5).
+    public func speakLocalReply(_ text: String, mode: VoiceResponseMode) {
+        let shaped = Self.shapeReply(text, for: mode)
+        guard !shaped.isEmpty else {
             resetSpeechVisemes()
             state = .idle
             return
         }
 
-        latestSpokenReply = trimmed
-        speakingTranscript = trimmed
-        state = .speaking(reply: trimmed)
+        latestSpokenReply = shaped
+        speakingTranscript = shaped
+        state = .speaking(reply: shaped)
 
         if speechSynthesizer.isSpeaking {
             speechSynthesizer.stopSpeaking(at: .immediate)
@@ -541,7 +2025,17 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         visemeStepTask = nil
 
         let voice = selectLocalVoice(for: locale)
-        let clauses = Self.planNaturalSpeechClauses(trimmed)
+        let clauses = Self.planNaturalSpeechClauses(shaped)
+        enqueueOfflineUtterances(clauses: clauses, voice: voice)
+    }
+
+    private func enqueueOfflineUtterances(clauses: [SpokenClause], voice: AVSpeechSynthesisVoice?) {
+        activeSpeechBatchIds.removeAll(keepingCapacity: true)
+        finalUtteranceId = nil
+        guard !clauses.isEmpty else { return }
+
+        var utterances: [AVSpeechUtterance] = []
+        utterances.reserveCapacity(clauses.count)
         for clause in clauses {
             let utterance = AVSpeechUtterance(string: clause.text)
             utterance.voice = voice
@@ -549,8 +2043,84 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
             utterance.pitchMultiplier = clause.pitchMultiplier
             utterance.preUtteranceDelay = clause.preDelaySeconds
             utterance.postUtteranceDelay = clause.postDelaySeconds
+            utterances.append(utterance)
+            activeSpeechBatchIds.insert(ObjectIdentifier(utterance))
+        }
+        if let last = utterances.last {
+            finalUtteranceId = ObjectIdentifier(last)
+        }
+        for utterance in utterances {
             speechSynthesizer.speak(utterance)
         }
+    }
+
+    /// Verifies offline `AVSpeechSynthesizer` PCM synthesis via `write(_:toBufferCallback:)`
+    /// on a dedicated synthesizer without interrupting active speech playback.
+    @discardableResult
+    public func verifyOfflineTtsSynthesis(sampleText: String = "Phi ready.") async -> Bool {
+        let trimmed = sampleText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let voice = selectLocalVoice(for: locale) else {
+            capabilityDiagnostics = updatedDiagnostics(ttsLastStatus: "unavailable_no_voice")
+            return false
+        }
+
+        let utterance = AVSpeechUtterance(string: trimmed)
+        utterance.voice = voice
+        let synthesizer = verificationSynthesizer
+
+        final class BufferAccumulator: @unchecked Sendable {
+            private let lock = NSLock()
+            private var totalFrames: Int = 0
+            private var completed = false
+
+            func record(buffer: AVAudioBuffer) -> Int? {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !completed else { return nil }
+                if let pcm = buffer as? AVAudioPCMBuffer {
+                    if pcm.frameLength == 0 {
+                        completed = true
+                        return totalFrames
+                    }
+                    totalFrames += Int(pcm.frameLength)
+                    return nil
+                }
+                completed = true
+                return totalFrames
+            }
+
+            func finishIfPending() -> Int? {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !completed else { return nil }
+                completed = true
+                return totalFrames
+            }
+        }
+        let state = BufferAccumulator()
+
+        let renderedFrames: Int = await withCheckedContinuation { continuation in
+            synthesizer.write(utterance) { buffer in
+                if let frames = state.record(buffer: buffer) {
+                    continuation.resume(returning: frames)
+                }
+            }
+
+            Task {
+                try? await Task.sleep(for: .seconds(5))
+                if let frames = state.finishIfPending() {
+                    continuation.resume(returning: frames)
+                }
+            }
+        }
+
+        var next = capabilityDiagnostics
+        next.ttsBufferRenderedFrameCount += renderedFrames
+        capabilityDiagnostics = Self.withTtsStatus(
+            next,
+            status: renderedFrames > 0 ? "buffer_verified" : "unavailable_no_frames"
+        )
+        return renderedFrames > 0
     }
 
     /// Steps `currentViseme` smoothly across the Preston Blair viseme sequence for a spoken word.
@@ -609,6 +2179,11 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         localPcmStatusHint = hint
         shouldFocusComposer = true
         latestTranscript = ""
+        refreshDiagnosticsSnapshot(
+            recognizer: speechRecognizer,
+            sttModeOverride: "composer_and_chips_fallback",
+            sttLimitReasonOverride: hint
+        )
         state = .listening(mode: mode, partialTranscript: "")
     }
 
@@ -623,17 +2198,199 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
 
     private func selectLocalVoice(for locale: Locale) -> AVSpeechSynthesisVoice? {
         let languagePrefix = locale.language.languageCode?.identifier ?? "en"
-        let localVoices = AVSpeechSynthesisVoice.speechVoices().filter { voice in
-            voice.language.hasPrefix(languagePrefix)
+        let installedVoices = AVSpeechSynthesisVoice.speechVoices().filter { voice in
+            voice.language.hasPrefix(languagePrefix) || voice.language.hasPrefix("en")
         }
-        if #available(iOS 16.0, macOS 13.0, *) {
-            if let premium = localVoices.first(where: { $0.quality == .premium }) {
-                return premium
+        let descriptors = installedVoices.map { voice -> OfflineVoiceDescriptor in
+            let qualityRank: Int
+            if #available(iOS 16.0, macOS 13.0, *) {
+                switch voice.quality {
+                case .premium: qualityRank = 3
+                case .enhanced: qualityRank = 2
+                default: qualityRank = 1
+                }
+            } else {
+                qualityRank = voice.quality == .enhanced ? 2 : 1
             }
+            let isFemale: Bool
+            if #available(iOS 17.0, macOS 14.0, *) {
+                isFemale = voice.gender == .female
+            } else {
+                isFemale = false
+            }
+            return OfflineVoiceDescriptor(
+                name: voice.name,
+                identifier: voice.identifier,
+                language: voice.language,
+                qualityRank: qualityRank,
+                isFemale: isFemale
+            )
         }
-        return localVoices.first(where: { $0.quality == .enhanced })
-            ?? localVoices.first
-            ?? AVSpeechSynthesisVoice(language: locale.identifier)
+
+        if let picked = Self.selectBestOfflineVoice(from: descriptors),
+           let matched = installedVoices.first(where: { $0.identifier == picked.identifier }) {
+            return matched
+        }
+        return nil
+    }
+
+    private func refreshDiagnosticsSnapshot(
+        recognizer: SFSpeechRecognizer?,
+        sttModeOverride: String? = nil,
+        sttLimitReasonOverride: String? = nil
+    ) {
+        let isSim: Bool = {
+            #if targetEnvironment(simulator)
+            return true
+            #else
+            return false
+            #endif
+        }()
+        let supported = recognizer?.supportsOnDeviceRecognition ?? false
+        let available = recognizer?.isAvailable ?? false
+        let authStr: String = {
+            switch SFSpeechRecognizer.authorizationStatus() {
+            case .authorized: return "authorized"
+            case .denied: return "denied"
+            case .restricted: return "restricted"
+            case .notDetermined: return "not_determined"
+            @unknown default: return "unknown"
+            }
+        }()
+        let micPermStr: String = {
+            #if os(iOS)
+            switch AVAudioApplication.shared.recordPermission {
+            case .granted: return "granted"
+            case .denied: return "denied"
+            case .undetermined: return "undetermined"
+            @unknown default: return "unknown"
+            }
+            #else
+            return "not_applicable_macos"
+            #endif
+        }()
+        let format = audioEngine?.inputNode.outputFormat(forBus: 0)
+        let chCount = Int(format?.channelCount ?? 0)
+        let sampleRate = format?.sampleRate ?? 0.0
+
+        let languagePrefix = locale.language.languageCode?.identifier ?? "en"
+        let localVoices = AVSpeechSynthesisVoice.speechVoices().filter {
+            ($0.language.hasPrefix(languagePrefix) || $0.language.hasPrefix("en"))
+                && !Self.isNoveltyOrExcludedVoice(name: $0.name, identifier: $0.identifier)
+        }
+        let selected = selectLocalVoice(for: locale)
+        let qualityLabel: String = {
+            guard let selected else { return "none" }
+            if #available(iOS 16.0, macOS 13.0, *) {
+                switch selected.quality {
+                case .premium: return "premium"
+                case .enhanced: return "enhanced"
+                default: return "default"
+                }
+            }
+            return selected.quality == .enhanced ? "enhanced" : "default"
+        }()
+
+        let resolvedSttMode = sttModeOverride ?? (
+            supported ? "on_device_os_stt" : (shouldFocusComposer ? "composer_and_chips_fallback" : "local_pcm_16k_only")
+        )
+        let resolvedLimit: String? = sttLimitReasonOverride ?? (
+            supported ? nil : (
+                isSim
+                    ? "ios_simulator_lacks_offline_sf_speech_recognizer_assets"
+                    : "on_device_speech_recognition_unavailable"
+            )
+        )
+        let ttsStatus = selected != nil
+            ? (capabilityDiagnostics.ttsBufferRenderedFrameCount > 0 ? "buffer_verified" : "ready_offline")
+            : "unavailable_no_voice"
+
+        capabilityDiagnostics = VoiceCapabilityDiagnostics(
+            isSimulator: isSim,
+            localeIdentifier: locale.identifier,
+            speechRecognizerPresent: recognizer != nil,
+            speechRecognizerAvailable: available,
+            supportsOnDeviceRecognition: supported,
+            speechAuthorizationStatus: authStr,
+            microphonePermissionStatus: micPermStr,
+            audioInputChannelCount: chCount,
+            audioInputSampleRate: sampleRate,
+            sttMode: resolvedSttMode,
+            sttLimitReason: resolvedLimit,
+            ttsLocalVoiceCount: localVoices.count,
+            selectedTtsVoiceIdentifier: selected?.identifier,
+            selectedTtsVoiceName: selected?.name,
+            selectedTtsVoiceQuality: qualityLabel,
+            ttsLastStatus: ttsStatus,
+            ttsStartedUtteranceCount: capabilityDiagnostics.ttsStartedUtteranceCount,
+            ttsFinishedUtteranceCount: capabilityDiagnostics.ttsFinishedUtteranceCount,
+            ttsVisemeCallbackCount: capabilityDiagnostics.ttsVisemeCallbackCount,
+            ttsBufferRenderedFrameCount: capabilityDiagnostics.ttsBufferRenderedFrameCount
+        )
+    }
+
+    private func updatedDiagnostics(ttsLastStatus: String) -> VoiceCapabilityDiagnostics {
+        Self.withTtsStatus(capabilityDiagnostics, status: ttsLastStatus)
+    }
+
+    private nonisolated static func withTtsStatus(
+        _ diag: VoiceCapabilityDiagnostics,
+        status: String
+    ) -> VoiceCapabilityDiagnostics {
+        VoiceCapabilityDiagnostics(
+            isSimulator: diag.isSimulator,
+            localeIdentifier: diag.localeIdentifier,
+            speechRecognizerPresent: diag.speechRecognizerPresent,
+            speechRecognizerAvailable: diag.speechRecognizerAvailable,
+            supportsOnDeviceRecognition: diag.supportsOnDeviceRecognition,
+            speechAuthorizationStatus: diag.speechAuthorizationStatus,
+            microphonePermissionStatus: diag.microphonePermissionStatus,
+            audioInputChannelCount: diag.audioInputChannelCount,
+            audioInputSampleRate: diag.audioInputSampleRate,
+            sttMode: diag.sttMode,
+            sttLimitReason: diag.sttLimitReason,
+            ttsLocalVoiceCount: diag.ttsLocalVoiceCount,
+            selectedTtsVoiceIdentifier: diag.selectedTtsVoiceIdentifier,
+            selectedTtsVoiceName: diag.selectedTtsVoiceName,
+            selectedTtsVoiceQuality: diag.selectedTtsVoiceQuality,
+            ttsLastStatus: status,
+            ttsStartedUtteranceCount: diag.ttsStartedUtteranceCount,
+            ttsFinishedUtteranceCount: diag.ttsFinishedUtteranceCount,
+            ttsVisemeCallbackCount: diag.ttsVisemeCallbackCount,
+            ttsBufferRenderedFrameCount: diag.ttsBufferRenderedFrameCount
+        )
+    }
+
+    private nonisolated static func initialDiagnostics(locale: Locale) -> VoiceCapabilityDiagnostics {
+        let isSim: Bool = {
+            #if targetEnvironment(simulator)
+            return true
+            #else
+            return false
+            #endif
+        }()
+        return VoiceCapabilityDiagnostics(
+            isSimulator: isSim,
+            localeIdentifier: locale.identifier,
+            speechRecognizerPresent: false,
+            speechRecognizerAvailable: false,
+            supportsOnDeviceRecognition: false,
+            speechAuthorizationStatus: "not_determined",
+            microphonePermissionStatus: "unknown",
+            audioInputChannelCount: 0,
+            audioInputSampleRate: 0.0,
+            sttMode: "local_pcm_16k_only",
+            sttLimitReason: nil,
+            ttsLocalVoiceCount: 0,
+            selectedTtsVoiceIdentifier: nil,
+            selectedTtsVoiceName: nil,
+            selectedTtsVoiceQuality: "none",
+            ttsLastStatus: "initializing",
+            ttsStartedUtteranceCount: 0,
+            ttsFinishedUtteranceCount: 0,
+            ttsVisemeCallbackCount: 0,
+            ttsBufferRenderedFrameCount: 0
+        )
     }
 
     private func requestMicrophonePermissionOnly() async -> Bool {
@@ -867,6 +2624,7 @@ extension VoiceGuideEngine: AVSpeechSynthesizerDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.speakingTranscript = spokenText
+            self.capabilityDiagnostics.ttsStartedUtteranceCount += 1
         }
     }
 
@@ -891,6 +2649,7 @@ extension VoiceGuideEngine: AVSpeechSynthesizerDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.speakingTranscript = fullText
+            self.capabilityDiagnostics.ttsVisemeCallbackCount += 1
             self.animateVisemes(forSpokenWord: wordSlice, estimatedDurationMs: estimatedDurationMs)
         }
     }
@@ -899,11 +2658,18 @@ extension VoiceGuideEngine: AVSpeechSynthesizerDelegate {
         _ synthesizer: AVSpeechSynthesizer,
         didFinish utterance: AVSpeechUtterance
     ) {
+        let finishedId = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.resetSpeechVisemes()
-            if case .speaking = self.state {
-                self.state = .idle
+            self.activeSpeechBatchIds.remove(finishedId)
+            self.capabilityDiagnostics.ttsFinishedUtteranceCount += 1
+            if finishedId == self.finalUtteranceId || self.activeSpeechBatchIds.isEmpty {
+                self.finalUtteranceId = nil
+                self.activeSpeechBatchIds.removeAll(keepingCapacity: true)
+                self.resetSpeechVisemes()
+                if case .speaking = self.state {
+                    self.state = .idle
+                }
             }
         }
     }
@@ -912,11 +2678,17 @@ extension VoiceGuideEngine: AVSpeechSynthesizerDelegate {
         _ synthesizer: AVSpeechSynthesizer,
         didCancel utterance: AVSpeechUtterance
     ) {
+        let cancelledId = ObjectIdentifier(utterance)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.resetSpeechVisemes()
-            if case .speaking = self.state {
-                self.state = .idle
+            self.activeSpeechBatchIds.remove(cancelledId)
+            if cancelledId == self.finalUtteranceId || self.activeSpeechBatchIds.isEmpty {
+                self.finalUtteranceId = nil
+                self.activeSpeechBatchIds.removeAll(keepingCapacity: true)
+                self.resetSpeechVisemes()
+                if case .speaking = self.state {
+                    self.state = .idle
+                }
             }
         }
     }

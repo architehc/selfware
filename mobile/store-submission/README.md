@@ -1,0 +1,213 @@
+# Selfware Mobile — App Store & Google Play Submission Pack
+
+Complete release-engineering pack for publishing **Selfware** (`design.selfware.substrate`) to **Apple App Store Connect (TestFlight + Production)** and **Google Play Console (Internal Testing + Production)**.
+
+## Directory Contents
+
+| File | Purpose |
+|---|---|
+| [`README.md`](README.md) | Master release checklist, read-only compliance audit findings, signed `.ipa` / `.aab` build commands, and screenshot slot map |
+| [`ios/app_store_connect_metadata.md`](ios/app_store_connect_metadata.md) | Ready-to-paste App Store listing, `Data Not Collected` Privacy Nutrition Label, Export Compliance notes, and Guideline 2.5.2 Review Notes |
+| [`ios/PrivacyInfo.xcprivacy`](ios/PrivacyInfo.xcprivacy) | Apple Required-Reason API Privacy Manifest (`NSPrivacyTracking = false`, `C617.1`, `35F9.1`) ready to bundle into `SelfwareSubstrate.app` |
+| [`ios/ExportOptions.plist.template`](ios/ExportOptions.plist.template) | App Store Connect distribution template (`method = app-store-connect`, `YOUR_APPLE_TEAM_ID` placeholder) |
+| [`android/play_store_metadata.md`](android/play_store_metadata.md) | Ready-to-paste Play Store listing, Data Safety Form answers, IARC content rating, and permission justifications |
+| [`android/play_store_manifest_checklist.md`](android/play_store_manifest_checklist.md) | Audited `AndroidManifest.xml`, `build.gradle.kts`, `CMakeLists.txt` (16 KB alignment), and `uses-feature required="false"` release checklist |
+| [`SUBSTRATE_EXAMPLE_APPS.md`](SUBSTRATE_EXAMPLE_APPS.md) | 10-App Showcase Catalog exercising all 25 declarative widgets, 10 local SWL actions, and 12 zero-trust phone peripheral interfaces |
+| [`compose_store_assets.py`](compose_store_assets.py) | Opaque-RGB marketing screenshot & Google Play Feature Graphic (`1024x500`) composer |
+
+---
+
+## 1. Pre-Release Compliance Audit Summary (Must Patch Before Final Archive)
+
+Read-only audit of `mobile/ios/SelfwareSubstrateApp/`, `mobile/android/SelfwareSubstrate/`, and `crates/selfware-mobile/` identified the following concrete gaps to resolve before uploading release binaries:
+
+### iOS (`mobile/ios/SelfwareSubstrateApp/`)
+1. **Bundle `PrivacyInfo.xcprivacy` (Blocker — Apple ITMS-91053):** Copy `ios/PrivacyInfo.xcprivacy` into `mobile/ios/SelfwareSubstrateApp/Resources/` and wire it into `project.yml` so `SelfwareSubstrate.app/PrivacyInfo.xcprivacy` is included. Declares `NSPrivacyTracking = false`, `NSPrivacyCollectedDataTypes = []`, `NSPrivacyAccessedAPICategoryFileTimestamp` (`C617.1` for Rust `symlink_metadata`/`lstat` & Swift `FileManager` inside container), and `NSPrivacyAccessedAPICategorySystemBootTime` (`35F9.1` for Rust `Instant::now()` latency timing). *(Add `NSPrivacyAccessedAPICategoryDiskSpace` `E174.1`/`85F4.1` only if disk-space checks are added to iOS later.)*
+2. **Add `Assets.xcassets/AppIcon.appiconset` (Blocker — ITMS-90022):** Currently no `AppIcon` asset catalog exists in `SelfwareSubstrateApp/`. Add a 1024×1024 opaque PNG icon and `ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon` in `project.yml`. Set `UILaunchScreen.UIColorName` to a dark obsidian `#0A0C0E` color asset to avoid a launch flash.
+3. **Add `ITSAppUsesNonExemptEncryption` + Verify Export Compliance:** Absent from `Info.plist` / `project.yml`. Complete either the 15 CFR § 742.15(b) open-source BIS/NSA notification for Rust `aes-gcm` or App Store Connect Export Compliance questionnaire (see `ios/app_store_connect_metadata.md` §4).
+4. **Fix Version Drift in `Info.plist` / `project.yml`:** `Info.plist` currently hardcodes `CFBundleShortVersionString = 1.0` and `CFBundleVersion = 1`, while `project.yml` sets `MARKETING_VERSION = 0.10.0` and Android `build.gradle.kts` sets `versionName = "0.9.15"` / `versionCode = 915`. Change `Info.plist` to `$(MARKETING_VERSION)` / `$(CURRENT_PROJECT_VERSION)` and align version numbers across iOS and Android.
+5. **Declare `NSLocalNetworkUsageDescription` (LAN Pairing Bug Prevention):** `PrivacyLedgerView.swift` exposes optional local RFC-1918 LAN pairing (`PrivacyMode.allowPrivateLanPairing`), which iOS 14+ blocks unless `NSLocalNetworkUsageDescription` is present in `Info.plist`.
+6. **Peripheral `NS*UsageDescription` Keys (Add When iOS Peripheral Bridge Ships):** `NSMicrophoneUsageDescription` and `NSSpeechRecognitionUsageDescription` are already present ✅. When wiring native iOS peripheral frameworks into `SelfwareSubstrate`, add only the keys matching linked frameworks:
+   - `NSBluetoothAlwaysUsageDescription` (`CoreBluetooth` / `ble_gatt`)
+   - `NFCReaderUsageDescription` + `com.apple.developer.nfc.readersession.formats` entitlement (`CoreNFC` / `nfc_ndef`)
+   - `NSCameraUsageDescription` (`AVCaptureDevice` / `camera_optical`)
+   - `NSMotionUsageDescription` (`CoreMotion` / `CMAltimeter` / `imu_motion` + `environment_sensors`)
+   - `NSFaceIDUsageDescription` (`LocalAuthentication` / `biometric_hsm`)
+   - `NSLocationWhenInUseUsageDescription` (`CoreLocation` / `local_gnss` — **never** Always)
+7. **iPad Device Family Decision:** `project.yml` sets `TARGETED_DEVICE_FAMILY: "1,2"`. Either upload 13" iPad Pro screenshots (`2064x2752`) in App Store Connect or switch to `"1"` (iPhone-only) for initial release.
+
+### Android (`mobile/android/SelfwareSubstrate/`)
+1. **Add `<uses-feature android:required="false" />` Block:** Prevent Google Play from excluding devices lacking NFC, USB Host, barometer, camera flash, or StrongBox (full XML block in `android/play_store_manifest_checklist.md` §2 Gap A).
+2. **Add `VIBRATE` Permission (and Optional Peripheral Permissions Only When Wired):** `AndroidPeripheralBridge.triggerHaptic()` requires `<uses-permission android:name="android.permission.VIBRATE" />` immediately; add `BLUETOOTH_SCAN` (with `usesPermissionFlags="neverForLocation"`), `BLUETOOTH_CONNECT`, `NFC`, `CAMERA`, `USE_BIOMETRIC`, and foreground-only `ACCESS_FINE_LOCATION` only for active user-facing flows (never `ACCESS_BACKGROUND_LOCATION`).
+3. **Add Env-Var Release `signingConfigs` + `debugSymbolLevel = "SYMBOL_TABLE"` in `app/build.gradle.kts`:** Required for signed `.aab` upload and native crash symbolication (`android/play_store_manifest_checklist.md` §2 Gap C).
+4. **16 KB Page-Size Alignment for Android 15+ (Mandatory on Google Play):** Link both `libselfware_mobile.so` (`RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"`) and `libselfware_mobile_jni.so` (`CMakeLists.txt` `target_link_options`) for 16 KB `LOAD` alignment (`android/play_store_manifest_checklist.md` §2 Gap D).
+5. **Upgrade Launcher Icon to `<adaptive-icon>`:** Add `mipmap-anydpi-v26/ic_launcher.xml` alongside `drawable/ic_launcher.xml` for clean Android 12–15 launcher masking.
+
+---
+
+## 2. Apple App Store Connect Master Checklist (TestFlight + Production)
+
+### Pre-Flight Gates
+- [ ] Run local CI validation suite (`./scripts/mobile_simulator_validation.sh --rust --macos --ios`).
+- [ ] Verify all iOS compliance patches above (`PrivacyInfo.xcprivacy`, 1024×1024 `AppIcon`, `ITSAppUsesNonExemptEncryption`, `NSLocalNetworkUsageDescription`, aligned version/build numbers).
+- [ ] Publish public HTTPS Privacy Policy at `https://selfware.design/privacy`.
+- [ ] Create App Record in App Store Connect (`Bundle ID: design.selfware.substrate`, SKU: `selfware-substrate-ios`).
+
+### Exact Signed iOS `.ipa` Archive & Export Commands
+
+```bash
+# 1. Build universal iOS Rust static libraries & SelfwareCore.xcframework
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+cargo build --release -p selfware-mobile --target aarch64-apple-ios
+cargo build --release -p selfware-mobile --target aarch64-apple-ios-sim
+
+mkdir -p build/ios-headers
+cp crates/selfware-mobile/include/selfware_mobile.h build/ios-headers/selfware_mobile.h
+cat <<'EOF' > build/ios-headers/module.modulemap
+module CSelfwareMobile {
+    header "selfware_mobile.h"
+    export *
+}
+EOF
+
+rm -rf build/SelfwareCore.xcframework
+xcodebuild -create-xcframework \
+  -library target/aarch64-apple-ios/release/libselfware_mobile.a \
+  -headers build/ios-headers \
+  -library target/aarch64-apple-ios-sim/release/libselfware_mobile.a \
+  -headers build/ios-headers \
+  -output build/SelfwareCore.xcframework
+
+mkdir -p mobile/ios/SelfwareSubstrateApp/Frameworks
+rm -rf mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework
+cp -R build/SelfwareCore.xcframework mobile/ios/SelfwareSubstrateApp/Frameworks/
+
+# 2. Regenerate Xcode project from project.yml
+xcodegen generate \
+  --spec mobile/ios/SelfwareSubstrateApp/project.yml \
+  --project mobile/ios/SelfwareSubstrateApp
+
+# 3. Archive signed Release .xcarchive (replace YOUR_APPLE_TEAM_ID)
+export APPLE_TEAM_ID="YOUR_APPLE_TEAM_ID"
+xcodebuild archive \
+  -project mobile/ios/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj \
+  -scheme SelfwareSubstrate \
+  -configuration Release \
+  -destination "generic/platform=iOS" \
+  -archivePath build/SelfwareSubstrate.xcarchive \
+  DEVELOPMENT_TEAM="${APPLE_TEAM_ID}" \
+  -allowProvisioningUpdates
+
+# 4. Prepare local ExportOptions.plist outside git and export signed .ipa
+sed "s/YOUR_APPLE_TEAM_ID/${APPLE_TEAM_ID}/g" \
+  mobile/store-submission/ios/ExportOptions.plist.template \
+  > /tmp/ExportOptions.plist
+
+xcodebuild -exportArchive \
+  -archivePath build/SelfwareSubstrate.xcarchive \
+  -exportPath build/ipa-export \
+  -exportOptionsPlist /tmp/ExportOptions.plist \
+  -allowProvisioningUpdates
+
+# 5. Inspect embedded PrivacyInfo.xcprivacy & upload to App Store Connect / TestFlight
+#    Upload build/ipa-export/SelfwareSubstrate.ipa via Apple Transporter app OR:
+xcrun altool --upload-app \
+  --type ios \
+  --file build/ipa-export/SelfwareSubstrate.ipa \
+  --apiKey "${APP_STORE_CONNECT_API_KEY_ID}" \
+  --apiIssuer "${APP_STORE_CONNECT_API_ISSUER_ID}"
+```
+
+### TestFlight -> Production Promotion
+- [ ] Verify build finishes processing in App Store Connect with **zero ITMS-91053 / ITMS-90022 emails**.
+- [ ] Run Internal TestFlight smoke test on physical iPhone (Air-Gap Hard Lock ON, Airplane Mode voice/text morph, rollback, Privacy Ledger `0 B`).
+- [ ] Complete App Privacy Nutrition Label (`Data Not Collected`), Export Compliance, Age Rating (`4+`), and paste Review Notes from [`ios/app_store_connect_metadata.md`](ios/app_store_connect_metadata.md).
+- [ ] Upload opaque-RGB framed screenshots (`6.9"` and `6.7"`, plus `13"` iPad if universal) and submit for App Review.
+
+---
+
+## 3. Google Play Console Master Checklist (Internal Testing + Production)
+
+### Pre-Flight Gates
+- [ ] Run local Android validation suite (`./scripts/mobile_simulator_validation.sh --rust --android`).
+- [ ] Apply `AndroidManifest.xml`, `build.gradle.kts`, and `CMakeLists.txt` items from [`android/play_store_manifest_checklist.md`](android/play_store_manifest_checklist.md).
+- [ ] Create Play Upload Keystore outside git (see `play_store_manifest_checklist.md` §3) and opt in to **Google Play App Signing**.
+- [ ] Publish public HTTPS Privacy Policy at `https://selfware.design/privacy`.
+
+### Exact Signed Android `.aab` Build & Verification Commands
+
+```bash
+# 1. Build 16 KB page-size-aligned arm64-v8a Rust core shared library
+rustup target add aarch64-linux-android
+RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+  cargo ndk \
+    -t arm64-v8a \
+    -o mobile/android/SelfwareSubstrate/app/src/main/jniLibs \
+    build --release -p selfware-mobile
+
+# 2. Verify ELF64 AArch64 + 16 KB LOAD alignment (Align >= 0x4000)
+llvm-readelf -l mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile.so \
+  | grep -E "LOAD"
+
+# 3. Export upload keystore env vars (never commit secrets)
+export SELFWARE_UPLOAD_STORE_FILE="$HOME/.selfware-secrets/selfware-play-upload.jks"
+export SELFWARE_UPLOAD_KEY_ALIAS="selfware-upload"
+read -rs -p "Store password: " SELFWARE_UPLOAD_STORE_PASSWORD; echo
+read -rs -p "Key password: " SELFWARE_UPLOAD_KEY_PASSWORD; echo
+export SELFWARE_UPLOAD_STORE_PASSWORD SELFWARE_UPLOAD_KEY_PASSWORD
+
+# 4. Run JVM tests and build signed Play App Bundle (.aab)
+cd mobile/android/SelfwareSubstrate
+./gradlew :app:testReleaseUnitTest :app:bundleRelease
+
+# 5. Verify bundle signature and inspect contents
+jarsigner -verify -verbose -certs app/build/outputs/bundle/release/app-release.aab | tail -n 10
+# Output AAB:
+# mobile/android/SelfwareSubstrate/app/build/outputs/bundle/release/app-release.aab
+```
+
+### Internal Testing -> Production Promotion
+- [ ] Upload `app-release.aab` to **Internal testing** track; confirm zero Play Console Pre-launch / 16 KB alignment / missing symbol warnings.
+- [ ] Verify install & Airplane Mode launch on a physical Android 12–15 `arm64-v8a` device (including `PrivacyLedgerScreen` showing `TrafficStats` UID TX = `0 B`).
+- [ ] Complete **App Content** declarations (Data Safety = `No data collected / No data shared`, Ads = `No`, IARC rating, App Access = `No special access`, Permission Justifications) from [`android/play_store_metadata.md`](android/play_store_metadata.md).
+- [ ] Upload `512x512` hi-res icon, `1024x500` Feature Graphic, and `1080x1920` phone screenshots, then promote to Production.
+
+---
+
+## 4. Store Screenshot & Graphic Slot Mapping
+
+Generate all store-compliant opaque-RGB PNGs directly from raw simulator/device captures using [`compose_store_assets.py`](compose_store_assets.py):
+
+```bash
+# Example: compose a directory of 5 raw captures into all iOS & Android store slots
+python3 mobile/store-submission/compose_store_assets.py \
+  --input-dir /path/to/raw_screenshots \
+  --output-dir build/store-assets \
+  --targets all
+
+# Or render only the 1024x500 Google Play Feature Graphic
+python3 mobile/store-submission/compose_store_assets.py \
+  --feature-only \
+  --output-dir build/store-assets
+```
+
+### Required Asset Dimensions
+
+| Store Surface | Target Key (`compose_store_assets.py`) | Exact Pixel Size | Format Requirements |
+|---|---|---|---|
+| **Apple App Store — 6.9" iPhone** *(Required)* | `ios_6_9` | `1320 × 2868` | Opaque RGB PNG (zero alpha) |
+| **Apple App Store — 6.7" iPhone** *(Recommended)* | `ios_6_7` | `1290 × 2796` | Opaque RGB PNG (zero alpha) |
+| **Apple App Store — 13" iPad** *(If Universal `"1,2"`)* | `ios_ipad_13` | `2064 × 2752` | Opaque RGB PNG (zero alpha) |
+| **Google Play — Phone Screenshots** *(Min 2, Rec 5)* | `android_phone` | `1080 × 1920` | Opaque RGB PNG (9:16 portrait) |
+| **Google Play — Feature Graphic** *(Required)* | `android_feature` | `1024 × 500` | Opaque RGB PNG (`<= 15 MB`) |
+| **Google Play — Hi-Res App Icon** *(Required)* | *(export from `ic_launcher.xml`)* | `512 × 512` | 32-bit PNG (`<= 1 MB`) |
+
+### Recommended 5-Slot Screenshot Storyboard
+
+| Slot | Raw Capture Source | Caption Badge | Headline |
+|---|---|---|---|
+| **01** | Home Voice Morph Canvas + Phi Orb (`ios_simulator_phi.png` / `android_emulator_phi.png`) | `100% ON-DEVICE VOICE MORPH` | *Speak to Become Any App* |
+| **02** | Generated Micro-App showing live Charts, Sliders, Checklist, Timer (e.g., Migraine or Expense app) | `25 NATIVE 120 HZ WIDGETS` | *Real Native UI. Zero WebViews.* |
+| **03** | Privacy Ledger tab showing `AIR-GAP VERIFIED` + `Cloud Bytes Sent: 0 B` (+ Android `TrafficStats`) | `AIR-GAP VERIFIED · 0 B CLOUD` | *Privacy You Can Audit Live* |
+| **04** | Model Manager tab showing Device RAM Tier + SHA-256 verified FunctionGemma 270M & LFM3-1.7B | `SHA-256 PINNED GGUF WEIGHTS` | *Optional Local AI, Your Rules* |
+| **05** | Post-morph screen with dynamic `accent_hex` theme + 1-tap `Undo / Rollback` snapshot confirmation | `ATOMIC ENCRYPTED SNAPSHOTS` | *Iterate Freely. Undo in One Tap.* |

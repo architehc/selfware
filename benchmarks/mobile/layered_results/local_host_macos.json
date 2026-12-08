@@ -1,0 +1,150 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-06T19:03:18Z",
+  "target": "local_macos_host",
+  "device_model": "arm64",
+  "platform": "macos",
+  "cloud_egress_bytes": 0,
+  "layers": {
+    "unit": {
+      "layer": "unit",
+      "status": "PASS",
+      "passed": 442,
+      "failed": 0,
+      "duration_ms": 166938.48,
+      "checks": [
+        {
+          "name": "cargo_test_lib",
+          "ok": true,
+          "passed": 282
+        },
+        {
+          "name": "swift_test",
+          "ok": true,
+          "passed": 96
+        },
+        {
+          "name": "gradle_testDebugUnitTest",
+          "ok": true,
+          "passed": 64
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "visual": {
+      "layer": "visual",
+      "status": "PASS",
+      "passed": 61,
+      "failed": 0,
+      "duration_ms": 36345.1,
+      "checks": [
+        {
+          "name": "rust_layout_and_grid_suite",
+          "ok": true,
+          "passed": 56
+        },
+        {
+          "name": "swift_ResponsiveGridLayoutTests",
+          "ok": true,
+          "passed": 5
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "text": {
+      "layer": "text",
+      "status": "PASS",
+      "passed": 8,
+      "failed": 0,
+      "duration_ms": 68283.38,
+      "checks": [
+        {
+          "name": "cargo_prompt_policy_rubric",
+          "ok": true,
+          "passed": 7
+        },
+        {
+          "name": "masked_diffusion_bench",
+          "ok": true,
+          "passed": 1
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "audio": {
+      "layer": "audio",
+      "status": "PASS",
+      "passed": 13,
+      "failed": 0,
+      "duration_ms": 12242.12,
+      "checks": [
+        {
+          "name": "voice_context_benchmark",
+          "ok": true,
+          "passed": 1
+        },
+        {
+          "name": "swift_VoiceAndAnimationTests",
+          "ok": true,
+          "passed": 12
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "performance": {
+      "layer": "performance",
+      "status": "PASS",
+      "passed": 11,
+      "failed": 0,
+      "duration_ms": 11815.47,
+      "checks": [
+        {
+          "name": "cargo_model_energy_benchmark",
+          "ok": true,
+          "passed": 6
+        },
+        {
+          "name": "swift_ApplePeripheralBridgeTests",
+          "ok": true,
+          "passed": 5
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "integration": {
+      "layer": "integration",
+      "status": "PASS",
+      "passed": 68,
+      "failed": 0,
+      "duration_ms": 36345.1,
+      "checks": [
+        {
+          "name": "cargo_e2e_substrate_suite",
+          "ok": true,
+          "passed": 56
+        },
+        {
+          "name": "swift_UiNodeDecodingTests",
+          "ok": true,
+          "passed": 12
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "e2e": {
+      "layer": "e2e",
+      "status": "PASS",
+      "passed": 15,
+      "failed": 0,
+      "duration_ms": 11468.6,
+      "checks": [
+        {
+          "name": "swift_E2ESubstrateSuiteTests",
+          "ok": true,
+          "passed": 15
+        }
+      ],
+      "cloud_egress_bytes": 0
+    }
+  }
+}

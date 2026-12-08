@@ -14,15 +14,23 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -33,6 +41,7 @@ import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AddCircle
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.CalendarToday
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Dashboard
@@ -64,6 +73,7 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Tab
@@ -80,6 +90,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -94,6 +105,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
@@ -103,11 +116,13 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import design.selfware.substrate.bridge.InferenceMode
 import design.selfware.substrate.bridge.MicroAppBundle
 import design.selfware.substrate.bridge.RenderedAppState
@@ -115,6 +130,7 @@ import design.selfware.substrate.bridge.UiChartPoint
 import design.selfware.substrate.bridge.UiListItem
 import design.selfware.substrate.bridge.UiNode
 import design.selfware.substrate.bridge.UiNodeKind
+import design.selfware.substrate.bridge.ViewportClass
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -276,6 +292,15 @@ private fun VaultSealRecordsBadge(
 
     val shape = RoundedCornerShape(6.dp)
     val baseColor = if (shimmerActive) SelfwareColors.StatusVerified else SelfwareColors.StatusInfo
+    val textColor = when {
+        shimmerActive && !SelfwareColors.IsDark -> Color(0xFF065F46)
+        else -> baseColor
+    }
+    val bgAlpha = when {
+        shimmerActive -> 0.22f
+        SelfwareColors.IsDark -> 0.14f
+        else -> 0.06f
+    }
     val borderBrush = if (shimmerActive && !calmMode) {
         val x = shimmerSweep.value * 240f
         Brush.linearGradient(
@@ -302,7 +327,7 @@ private fun VaultSealRecordsBadge(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         modifier = modifier
-            .background(baseColor.copy(alpha = if (shimmerActive) 0.22f else 0.14f), shape)
+            .background(baseColor.copy(alpha = bgAlpha), shape)
             .border(BorderStroke(if (shimmerActive) 1.6.dp else 1.dp, borderBrush), shape)
             .padding(horizontal = 8.dp, vertical = 4.dp)
             .semantics { contentDescription = "Encrypted vault records: $totalRecords" }
@@ -311,13 +336,13 @@ private fun VaultSealRecordsBadge(
             Icon(
                 imageVector = Icons.Default.Lock,
                 contentDescription = null,
-                tint = SelfwareColors.StatusVerified,
+                tint = textColor,
                 modifier = Modifier.size(12.dp)
             )
         }
         Text(
             text = "$totalRecords RECORDS",
-            color = baseColor,
+            color = textColor,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.SemiBold,
             fontSize = 11.sp
@@ -327,10 +352,12 @@ private fun VaultSealRecordsBadge(
 
 /**
  * Native Material 3 Jetpack Compose renderer for versioned declarative `MicroAppBundle` trees.
- * Renders all 24 `UiNodeKind` primitives natively (zero WebView / zero dynamic code execution),
- * morphs accent colors via `bundle.accentHex` / `renderedState.accentHex`, and dispatches every
- * interactive control through `sw_mobile_dispatch_action`.
+ * Renders all 25 `UiNodeKind` primitives natively (zero WebView / zero dynamic code execution),
+ * morphs accent colors via `bundle.accentHex` / `renderedState.accentHex`, adapts layout templates
+ * and responsive `Grid` / `HStack` across viewports, and dispatches every interactive control
+ * through `sw_mobile_dispatch_action`.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SubstrateRenderer(
     bundle: MicroAppBundle,
@@ -344,129 +371,217 @@ fun SubstrateRenderer(
     inferenceMode: InferenceMode = InferenceMode.OFFLINE_DETERMINISTIC,
     computeBackend: String? = null,
     reduceMotion: Boolean = false,
-    thermalThrottled: Boolean = false
+    thermalThrottled: Boolean = false,
+    viewportMetrics: ViewportMetrics = LocalViewportMetrics.current
 ) {
     val effectiveState = renderedState ?: bundle.renderedState
-    val accentColor = parseHexColorOrAmber(effectiveState?.accentHex ?: bundle.accentHex)
+    val accentColor = parseHexColorOrAccent(effectiveState?.accentHex ?: bundle.accentHex)
     val searchQueries = remember(bundle.appId) { mutableStateMapOf<String, String>() }
     val activeTabs = remember(bundle.appId) { mutableStateMapOf<String, String>() }
     val bundleVersionKey = "${bundle.appId}-v${bundle.version}"
+    val safeArea = viewportMetrics.safeArea.sanitized()
+    val horizontalPad = when (viewportMetrics.viewportClass) {
+        ViewportClass.COMPACT, ViewportClass.FLAGSHIP -> 16f
+        ViewportClass.FOLDABLE, ViewportClass.TABLET -> 24f
+    }
+    val templateSpec = (effectiveState?.layoutTemplate ?: bundle.layoutTemplate)
+        ?.resolveSpec(viewportMetrics.viewportClass)
 
-    Column(
+    Box(
         modifier = modifier
-            .verticalScroll(rememberScrollState())
-            .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 92.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+            .fillMaxWidth()
+            .imePadding()
+            .padding(top = safeArea.top.dp)
+            .clipToBounds(),
+        contentAlignment = Alignment.TopCenter
     ) {
-        // Header banner with dynamic accent indicator, honest inference badge & atomic rollback
-        Card(
-            colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
-            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f)),
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth()
+        val maxW = templateSpec?.maxContentWidth
+        val columnModifier = Modifier
+            .let { base -> if (maxW != null) base.widthIn(max = maxW.dp) else base }
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(
+                start = (safeArea.leading + horizontalPad).dp,
+                end = (safeArea.trailing + horizontalPad).dp,
+                top = 16.dp,
+                bottom = (safeArea.bottom + 92f).dp
+            )
+
+        Column(
+            modifier = columnModifier,
+            verticalArrangement = Arrangement.spacedBy((templateSpec?.spacing ?: 14f).dp)
         ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            // Header banner with dynamic accent indicator, honest inference badge & atomic rollback
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f)),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.weight(1f)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(10.dp)
-                                .background(accentColor, CircleShape)
-                        )
-                        Text(
-                            text = bundle.name,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = SelfwareColors.TextPrimary,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    HonestStatusBadge("v${bundle.version}", HonestStatusLevel.INFO)
-                }
-
-                if (bundle.summary.isNotEmpty()) {
-                    Text(
-                        text = bundle.summary,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = SelfwareColors.TextSecondary
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        HonestStatusBadge(
-                            label = InferenceMode.formatComputeBadge(inferenceMode, computeBackend),
-                            level = if (inferenceMode == InferenceMode.NEURAL_LIVE) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL
-                        )
-                        val totalRecords = effectiveState?.recordCounts?.values?.sum() ?: 0
-                        if (totalRecords > 0) {
-                            VaultSealRecordsBadge(
-                                totalRecords = totalRecords,
-                                reduceMotion = reduceMotion,
-                                thermalThrottled = thermalThrottled
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(10.dp)
+                                    .background(accentColor, CircleShape)
+                            )
+                            Text(
+                                text = bundle.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = SelfwareColors.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
+                        HonestStatusBadge("v${bundle.version}", HonestStatusLevel.INFO)
                     }
 
-                    if (bundle.canRollback) {
-                        val prevVersion = bundle.previousVersions.lastOrNull() ?: max(1, bundle.version - 1)
-                        TextButton(
-                            onClick = { onRollback(bundle.appId) },
-                            modifier = Modifier.semantics {
-                                contentDescription = "Undo or rollback ${bundle.name} to version $prevVersion"
-                            }
+                    if (bundle.summary.isNotEmpty()) {
+                        Text(
+                            text = bundle.summary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SelfwareColors.TextSecondary
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FlowRow(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Undo,
-                                contentDescription = null,
-                                tint = accentColor,
-                                modifier = Modifier.size(16.dp)
+                            HonestStatusBadge(
+                                label = InferenceMode.formatComputeBadge(inferenceMode, computeBackend),
+                                level = if (inferenceMode == InferenceMode.NEURAL_LIVE) HonestStatusLevel.VERIFIED else HonestStatusLevel.NEUTRAL,
+                                modifier = Modifier.align(Alignment.CenterVertically)
                             )
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = "Undo v$prevVersion",
-                                color = accentColor,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp
-                            )
+                            val totalRecords = effectiveState?.recordCounts?.values?.sum() ?: 0
+                            if (totalRecords > 0) {
+                                VaultSealRecordsBadge(
+                                    totalRecords = totalRecords,
+                                    reduceMotion = reduceMotion,
+                                    thermalThrottled = thermalThrottled,
+                                    modifier = Modifier.align(Alignment.CenterVertically)
+                                )
+                            }
+                        }
+
+                        if (bundle.canRollback) {
+                            val prevVersion = bundle.previousVersions.lastOrNull() ?: max(1, bundle.version - 1)
+                            TextButton(
+                                onClick = { onRollback(bundle.appId) },
+                                modifier = Modifier.semantics {
+                                    contentDescription = "Undo or rollback ${bundle.name} to version $prevVersion"
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Undo,
+                                    contentDescription = null,
+                                    tint = accentColor,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "Undo v$prevVersion",
+                                    color = accentColor,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp
+                                )
+                            }
                         }
                     }
                 }
             }
-        }
 
-        UiNodeRenderer(
-            node = bundle.ui,
-            depth = 0,
-            accentColor = accentColor,
-            renderedState = effectiveState,
-            appState = appState,
-            searchQueries = searchQueries,
-            activeTabs = activeTabs,
-            onStateChanged = onStateChanged,
-            onDispatchAction = onDispatchAction,
-            onVoicePrompt = onVoicePrompt,
-            siblingIndex = 0,
-            bundleVersionKey = bundleVersionKey,
-            reduceMotion = reduceMotion,
-            thermalThrottled = thermalThrottled
-        )
+            val splitRatio = templateSpec?.splitDetailRatio
+            val canSplitRoot = bundle.ui.kind == UiNodeKind.VStack || bundle.ui.kind == UiNodeKind.HStack
+            if (splitRatio != null && canSplitRoot && bundle.ui.children.size >= 2) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(templateSpec.spacing.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Box(modifier = Modifier.weight(splitRatio)) {
+                        UiNodeRenderer(
+                            node = bundle.ui.children.first(),
+                            depth = 0,
+                            accentColor = accentColor,
+                            renderedState = effectiveState,
+                            appState = appState,
+                            searchQueries = searchQueries,
+                            activeTabs = activeTabs,
+                            onStateChanged = onStateChanged,
+                            onDispatchAction = onDispatchAction,
+                            onVoicePrompt = onVoicePrompt,
+                            siblingIndex = 0,
+                            bundleVersionKey = bundleVersionKey,
+                            reduceMotion = reduceMotion,
+                            thermalThrottled = thermalThrottled,
+                            viewportMetrics = viewportMetrics
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f - splitRatio),
+                        verticalArrangement = Arrangement.spacedBy(templateSpec.spacing.dp)
+                    ) {
+                        bundle.ui.children.drop(1).forEachIndexed { idx, detailNode ->
+                            UiNodeRenderer(
+                                node = detailNode,
+                                depth = 0,
+                                accentColor = accentColor,
+                                renderedState = effectiveState,
+                                appState = appState,
+                                searchQueries = searchQueries,
+                                activeTabs = activeTabs,
+                                onStateChanged = onStateChanged,
+                                onDispatchAction = onDispatchAction,
+                                onVoicePrompt = onVoicePrompt,
+                                siblingIndex = idx + 1,
+                                bundleVersionKey = bundleVersionKey,
+                                reduceMotion = reduceMotion,
+                                thermalThrottled = thermalThrottled,
+                                viewportMetrics = viewportMetrics
+                            )
+                        }
+                    }
+                }
+            } else {
+                UiNodeRenderer(
+                    node = bundle.ui,
+                    depth = 0,
+                    accentColor = accentColor,
+                    renderedState = effectiveState,
+                    appState = appState,
+                    searchQueries = searchQueries,
+                    activeTabs = activeTabs,
+                    onStateChanged = onStateChanged,
+                    onDispatchAction = onDispatchAction,
+                    onVoicePrompt = onVoicePrompt,
+                    siblingIndex = 0,
+                    bundleVersionKey = bundleVersionKey,
+                    reduceMotion = reduceMotion,
+                    thermalThrottled = thermalThrottled,
+                    viewportMetrics = viewportMetrics
+                )
+            }
+        }
     }
 }
 
@@ -486,14 +601,15 @@ fun UiNodeRenderer(
     siblingIndex: Int = 0,
     bundleVersionKey: String = "",
     reduceMotion: Boolean = false,
-    thermalThrottled: Boolean = false
+    thermalThrottled: Boolean = false,
+    viewportMetrics: ViewportMetrics = LocalViewportMetrics.current
 ) {
     if (depth > MAX_RENDER_DEPTH) {
         HonestStatusBadge("MAX TREE DEPTH EXCEEDED", HonestStatusLevel.BLOCKED)
         return
     }
 
-    val nodeAccent = if (!node.accentHex.isNullOrBlank()) parseHexColorOrAmber(node.accentHex) else accentColor
+    val nodeAccent = if (!node.accentHex.isNullOrBlank()) parseHexColorOrAccent(node.accentHex, accentColor) else accentColor
     val nodeMaterializationKey = "$bundleVersionKey::${node.id}"
 
     fun dispatchWithContext(
@@ -509,9 +625,10 @@ fun UiNodeRenderer(
 
     when (node.kind) {
         UiNodeKind.VStack -> {
+            val gapDp = node.spacing?.takeIf { it.isFinite() && it >= 0f } ?: 12f
             Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy((node.spacing ?: 12f).dp)
+                verticalArrangement = Arrangement.spacedBy(gapDp.dp)
             ) {
                 node.children.forEachIndexed { idx, child ->
                     LiquidMaterializeBox(
@@ -527,7 +644,8 @@ fun UiNodeRenderer(
                             siblingIndex = idx,
                             bundleVersionKey = bundleVersionKey,
                             reduceMotion = reduceMotion,
-                            thermalThrottled = thermalThrottled
+                            thermalThrottled = thermalThrottled,
+                            viewportMetrics = viewportMetrics
                         )
                     }
                 }
@@ -535,21 +653,119 @@ fun UiNodeRenderer(
         }
 
         UiNodeKind.HStack -> {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy((node.spacing ?: 10f).dp),
-                verticalAlignment = Alignment.Top
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val gap = (node.spacing?.takeIf { it.isFinite() && it >= 0f } ?: 10f).dp
+                val shouldStack = shouldStackHStack(
+                    wrapOnCompact = node.wrapOnCompact,
+                    childCount = node.children.size,
+                    availableWidthDp = maxWidth.value,
+                    viewportClass = viewportMetrics.viewportClass
+                )
+                if (shouldStack) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(gap)
+                    ) {
+                        node.children.forEachIndexed { idx, child ->
+                            UiNodeRenderer(
+                                child, depth + 1, accentColor, renderedState, appState,
+                                searchQueries, activeTabs, onStateChanged, onDispatchAction, onVoicePrompt,
+                                siblingIndex = idx,
+                                bundleVersionKey = bundleVersionKey,
+                                reduceMotion = reduceMotion,
+                                thermalThrottled = thermalThrottled,
+                                viewportMetrics = viewportMetrics
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(gap),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        node.children.forEachIndexed { idx, child ->
+                            Column(modifier = Modifier.weight(1f)) {
+                                UiNodeRenderer(
+                                    child, depth + 1, accentColor, renderedState, appState,
+                                    searchQueries, activeTabs, onStateChanged, onDispatchAction, onVoicePrompt,
+                                    siblingIndex = idx,
+                                    bundleVersionKey = bundleVersionKey,
+                                    reduceMotion = reduceMotion,
+                                    thermalThrottled = thermalThrottled,
+                                    viewportMetrics = viewportMetrics
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        UiNodeKind.Grid -> {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("substrate_grid_${node.id}")
             ) {
-                node.children.forEachIndexed { idx, child ->
-                    Column(modifier = Modifier.weight(1f)) {
-                        UiNodeRenderer(
-                            child, depth + 1, accentColor, renderedState, appState,
-                            searchQueries, activeTabs, onStateChanged, onDispatchAction, onVoicePrompt,
-                            siblingIndex = idx,
-                            bundleVersionKey = bundleVersionKey,
-                            reduceMotion = reduceMotion,
-                            thermalThrottled = thermalThrottled
-                        )
+                val gapDp = node.spacing?.takeIf { it.isFinite() && it >= 0f } ?: 12f
+                val effectivePad = (viewportMetrics.safeContentWidthDp() - maxWidth.value).coerceAtLeast(0f)
+                val resolvedColumns = resolveGridColumns(
+                    columns = node.gridColumns,
+                    minItemWidth = node.minItemWidth,
+                    spacing = gapDp,
+                    viewport = viewportMetrics,
+                    horizontalPadding = effectivePad
+                )
+                val resolvedSpans = node.children.indices.map { idx ->
+                    resolveNodeSpan(
+                        span = node.spans.getOrNull(idx),
+                        viewportClass = viewportMetrics.viewportClass,
+                        resolvedColumns = resolvedColumns
+                    )
+                }
+                val packedRows = packGridRows(
+                    childrenCount = node.children.size,
+                    resolvedColumns = resolvedColumns,
+                    spans = resolvedSpans
+                )
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(gapDp.dp)
+                ) {
+                    packedRows.forEach { rowEntries ->
+                        val rowSpanSum = rowEntries.sumOf { it.second }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(gapDp.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            rowEntries.forEach { (childIdx, span) ->
+                                val child = node.children[childIdx]
+                                LiquidMaterializeBox(
+                                    materializationKey = "$bundleVersionKey::${child.id}",
+                                    siblingIndex = childIdx,
+                                    reduceMotion = reduceMotion,
+                                    thermalThrottled = thermalThrottled,
+                                    modifier = Modifier
+                                        .weight(span.toFloat())
+                                        .testTag("substrate_grid_item_${child.id}")
+                                ) {
+                                    UiNodeRenderer(
+                                        child, depth + 1, accentColor, renderedState, appState,
+                                        searchQueries, activeTabs, onStateChanged, onDispatchAction, onVoicePrompt,
+                                        siblingIndex = childIdx,
+                                        bundleVersionKey = bundleVersionKey,
+                                        reduceMotion = reduceMotion,
+                                        thermalThrottled = thermalThrottled,
+                                        viewportMetrics = viewportMetrics
+                                    )
+                                }
+                            }
+                            if (rowSpanSum < resolvedColumns) {
+                                Spacer(modifier = Modifier.weight((resolvedColumns - rowSpanSum).toFloat()))
+                            }
+                        }
                     }
                 }
             }
@@ -595,7 +811,8 @@ fun UiNodeRenderer(
                                 siblingIndex = idx,
                                 bundleVersionKey = bundleVersionKey,
                                 reduceMotion = reduceMotion,
-                                thermalThrottled = thermalThrottled
+                                thermalThrottled = thermalThrottled,
+                                viewportMetrics = viewportMetrics
                             )
                         }
                     }
@@ -675,7 +892,7 @@ fun UiNodeRenderer(
                         text = resolvedDelta,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.sp,
-                        color = if (resolvedDelta.startsWith("-")) SelfwareColors.StatusBlocked else SelfwareColors.StatusVerified
+                        color = if (resolvedDelta.startsWith("-")) HonestStatusLevel.BLOCKED.textColor() else HonestStatusLevel.VERIFIED.textColor()
                     )
                 }
             }
@@ -707,14 +924,15 @@ fun UiNodeRenderer(
                 node.title?.takeIf { it.isNotEmpty() }?.let {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
                             text = it,
                             style = MaterialTheme.typography.titleSmall,
                             color = SelfwareColors.TextPrimary,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
                         )
                         Text(
                             text = "${items.size}",
@@ -744,7 +962,7 @@ fun UiNodeRenderer(
                                     .fillMaxWidth()
                                     .padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(item.title, color = SelfwareColors.TextPrimary, style = MaterialTheme.typography.bodyMedium)
@@ -753,7 +971,6 @@ fun UiNodeRenderer(
                                     }
                                 }
                                 item.badge?.takeIf { it.isNotEmpty() }?.let { badge ->
-                                    Spacer(Modifier.width(8.dp))
                                     HonestStatusBadge(badge, HonestStatusLevel.INFO)
                                 }
                             }
@@ -854,7 +1071,8 @@ fun UiNodeRenderer(
                                 siblingIndex = idx,
                                 bundleVersionKey = bundleVersionKey,
                                 reduceMotion = reduceMotion,
-                                thermalThrottled = thermalThrottled
+                                thermalThrottled = thermalThrottled,
+                                viewportMetrics = viewportMetrics
                             )
                         }
                         node.action?.takeIf { it.isNotEmpty() }?.let { action ->
@@ -863,7 +1081,7 @@ fun UiNodeRenderer(
                                 colors = ButtonDefaults.buttonColors(containerColor = accentColor),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text(node.text ?: "Submit", fontWeight = FontWeight.SemiBold, color = Color.Black)
+                                Text(node.text ?: "Submit", fontWeight = FontWeight.SemiBold, color = contrastContentColor(accentColor))
                             }
                         }
                     }
@@ -900,12 +1118,13 @@ fun UiNodeRenderer(
                     .background(SelfwareColors.PanelAlt, RoundedCornerShape(8.dp))
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
                     text = node.title ?: node.text ?: "Toggle",
                     color = SelfwareColors.TextPrimary,
-                    style = MaterialTheme.typography.bodyMedium
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f)
                 )
                 Switch(
                     checked = checked,
@@ -928,7 +1147,7 @@ fun UiNodeRenderer(
                 colors = ButtonDefaults.buttonColors(containerColor = accentColor),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(node.title ?: node.text ?: "Run Action", fontWeight = FontWeight.SemiBold, color = Color.Black)
+                Text(node.title ?: node.text ?: "Run Action", fontWeight = FontWeight.SemiBold, color = contrastContentColor(accentColor))
             }
         }
 
@@ -1051,7 +1270,8 @@ fun UiNodeRenderer(
                         siblingIndex = selectedIdx,
                         bundleVersionKey = "$bundleVersionKey::tab-${tabs[selectedIdx].id}",
                         reduceMotion = reduceMotion,
-                        thermalThrottled = thermalThrottled
+                        thermalThrottled = thermalThrottled,
+                        viewportMetrics = viewportMetrics
                     )
                 }
             }
@@ -1082,14 +1302,15 @@ fun UiNodeRenderer(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = node.title ?: "Slider",
                         style = MaterialTheme.typography.bodySmall,
                         color = SelfwareColors.TextSecondary,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
                     )
                     val formatted = formatCompactDouble(sliderValue.toDouble())
                     Text(
@@ -1121,9 +1342,15 @@ fun UiNodeRenderer(
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(formatCompactDouble(minVal.toDouble()), fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = SelfwareColors.TextMuted)
+                    Text(
+                        text = formatCompactDouble(minVal.toDouble()),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        color = SelfwareColors.TextMuted,
+                        modifier = Modifier.weight(1f)
+                    )
                     Text(formatCompactDouble(maxVal.toDouble()), fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = SelfwareColors.TextMuted)
                 }
             }
@@ -1156,7 +1383,7 @@ fun UiNodeRenderer(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
@@ -1164,7 +1391,8 @@ fun UiNodeRenderer(
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = SelfwareColors.TextSecondary
+                        color = SelfwareColors.TextSecondary,
+                        modifier = Modifier.weight(1f)
                     )
                     Text(
                         text = detail,
@@ -1286,27 +1514,110 @@ fun UiNodeRenderer(
                 node.title?.takeIf { it.isNotEmpty() }?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = SelfwareColors.TextSecondary, fontWeight = FontWeight.SemiBold)
                 }
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    choices.forEachIndexed { idx, option ->
-                        SegmentedButton(
-                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = choices.size),
-                            selected = option == selectedValue,
-                            onClick = {
-                                onStateChanged(key, option)
-                                node.action?.takeIf { it.isNotEmpty() }?.let { actionId ->
-                                    val inputs = typedInputsMap(appState).toMutableMap()
-                                    inputs[key] = option
-                                    onDispatchAction(actionId, inputs, null, null)
-                                }
-                            },
-                            colors = SegmentedButtonDefaults.colors(
-                                activeContainerColor = accentColor,
-                                activeContentColor = Color.Black,
-                                inactiveContainerColor = SelfwareColors.PanelAlt,
-                                inactiveContentColor = SelfwareColors.TextPrimary
-                            )
+                if (choices.size < 4) {
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        choices.forEachIndexed { idx, option ->
+                            SegmentedButton(
+                                shape = SegmentedButtonDefaults.itemShape(index = idx, count = choices.size),
+                                selected = option == selectedValue,
+                                onClick = {
+                                    onStateChanged(key, option)
+                                    node.action?.takeIf { it.isNotEmpty() }?.let { actionId ->
+                                        val inputs = typedInputsMap(appState).toMutableMap()
+                                        inputs[key] = option
+                                        onDispatchAction(actionId, inputs, null, null)
+                                    }
+                                },
+                                colors = SegmentedButtonDefaults.colors(
+                                    activeContainerColor = accentColor,
+                                    activeContentColor = contrastContentColor(accentColor),
+                                    inactiveContainerColor = SelfwareColors.PanelAlt,
+                                    inactiveContentColor = SelfwareColors.TextPrimary
+                                )
+                            ) {
+                                Text(option, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                } else {
+                    val activeContent = contrastContentColor(accentColor)
+                    val borderStrokeColor = SelfwareColors.Hairline
+                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                        val segWidthDp = maxWidth.value / choices.size.coerceAtLeast(1)
+                        val compactFontSize = when {
+                            choices.size >= 5 && segWidthDp < 58f -> 10.sp
+                            choices.size >= 5 -> 11.sp
+                            else -> 12.sp
+                        }
+                        val compactLetterSpacing = if (choices.size >= 5 && segWidthDp < 58f) (-0.3).sp else (-0.2).sp
+                        val horizontalPad = if (choices.size >= 5) 1.dp else 4.dp
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .selectableGroup(),
+                            horizontalArrangement = Arrangement.spacedBy((-1).dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(option, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            choices.forEachIndexed { idx, option ->
+                                val isSelected = option == selectedValue
+                                val shape = SegmentedButtonDefaults.itemShape(index = idx, count = choices.size)
+                                val bg = if (isSelected) accentColor else SelfwareColors.PanelAlt
+                                val fg = if (isSelected) activeContent else SelfwareColors.TextPrimary
+                                Surface(
+                                    shape = shape,
+                                    color = bg,
+                                    contentColor = fg,
+                                    border = BorderStroke(
+                                        width = 1.dp,
+                                        color = if (isSelected) accentColor else borderStrokeColor
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 40.dp)
+                                        .zIndex(if (isSelected) 1f else 0f)
+                                        .selectable(
+                                            selected = isSelected,
+                                            role = Role.RadioButton,
+                                            onClick = {
+                                                onStateChanged(key, option)
+                                                node.action?.takeIf { it.isNotEmpty() }?.let { actionId ->
+                                                    val inputs = typedInputsMap(appState).toMutableMap()
+                                                    inputs[key] = option
+                                                    onDispatchAction(actionId, inputs, null, null)
+                                                }
+                                            }
+                                        )
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = horizontalPad, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        if (isSelected && choices.size == 4) {
+                                            Icon(
+                                                imageVector = Icons.Default.Check,
+                                                contentDescription = null,
+                                                tint = fg,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Spacer(Modifier.width(2.dp))
+                                        }
+                                        Text(
+                                            text = option,
+                                            color = fg,
+                                            fontSize = compactFontSize,
+                                            letterSpacing = compactLetterSpacing,
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center,
+                                            modifier = if (choices.size >= 5) Modifier.fillMaxWidth() else Modifier
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1331,7 +1642,7 @@ fun UiNodeRenderer(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
@@ -1629,14 +1940,15 @@ private fun SubstrateLineChart(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = title ?: "Line Chart",
                     style = MaterialTheme.typography.titleSmall,
                     color = SelfwareColors.TextPrimary,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
                 )
                 points.lastOrNull()?.let { last ->
                     Text(
@@ -1659,6 +1971,7 @@ private fun SubstrateLineChart(
                 val minVal = points.minOf { it.value }
                 val maxVal = points.maxOf { it.value }
                 val span = max(maxVal - minVal, 1e-6)
+                val hairlineColor = SelfwareColors.Hairline
 
                 Canvas(
                     modifier = Modifier
@@ -1672,7 +1985,7 @@ private fun SubstrateLineChart(
                     for (step in 0..3) {
                         val y = inset + plotHeight * step / 3f
                         drawLine(
-                            color = SelfwareColors.Hairline,
+                            color = hairlineColor,
                             start = Offset(0f, y),
                             end = Offset(size.width, y),
                             strokeWidth = 1.dp.toPx(),
@@ -1699,22 +2012,25 @@ private fun SubstrateLineChart(
                     )
 
                     coords.forEach { offset ->
-                        drawCircle(color = SelfwareColors.PhiGold, radius = 3.5.dp.toPx(), center = offset)
+                        drawCircle(color = accentColor, radius = 3.5.dp.toPx(), center = offset)
                     }
                 }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(points.first().label, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = SelfwareColors.TextMuted)
+                    Text(points.first().label, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = SelfwareColors.TextMuted, maxLines = 1)
                     Text(
                         text = String.format(Locale.US, "Min %.1f · Max %.1f", minVal, maxVal),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
-                        color = SelfwareColors.TextMuted
+                        color = SelfwareColors.TextMuted,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.weight(1f)
                     )
-                    Text(points.last().label, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = SelfwareColors.TextMuted)
+                    Text(points.last().label, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = SelfwareColors.TextMuted, maxLines = 1)
                 }
             }
         }
@@ -1740,14 +2056,15 @@ private fun SubstrateBarChart(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = title ?: "Bar Chart",
                     style = MaterialTheme.typography.titleSmall,
                     color = SelfwareColors.TextPrimary,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
                 )
                 points.maxByOrNull { it.value }?.let { peak ->
                     Text(
@@ -1768,6 +2085,7 @@ private fun SubstrateBarChart(
                 )
             } else {
                 val maxVal = max(points.maxOf { it.value }, 1e-6)
+                val hairlineColor = SelfwareColors.Hairline
                 Canvas(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1782,7 +2100,7 @@ private fun SubstrateBarChart(
                     for (step in 0..2) {
                         val y = size.height * step / 2f
                         drawLine(
-                            color = SelfwareColors.Hairline,
+                            color = hairlineColor,
                             start = Offset(0f, y),
                             end = Offset(size.width, y),
                             strokeWidth = 1.dp.toPx(),
@@ -1807,7 +2125,7 @@ private fun SubstrateBarChart(
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(if (points.size <= 6) 8.dp else 4.dp)
                 ) {
                     points.forEach { pt ->
                         Text(
@@ -1815,7 +2133,9 @@ private fun SubstrateBarChart(
                             fontFamily = FontFamily.Monospace,
                             fontSize = 9.sp,
                             color = SelfwareColors.TextMuted,
-                            maxLines = 1
+                            maxLines = 1,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.weight(1f)
                         )
                     }
                 }
@@ -1871,14 +2191,15 @@ private fun SubstrateChecklistWidget(
             if (!title.isNullOrEmpty()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = title,
                         style = MaterialTheme.typography.titleSmall,
                         color = SelfwareColors.TextPrimary,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
                     )
                     val doneCount = entries.count { it.third }
                     Text(
@@ -1923,7 +2244,7 @@ private fun SubstrateChecklistWidget(
                                 },
                                 colors = CheckboxDefaults.colors(
                                     checkedColor = accentColor,
-                                    checkmarkColor = Color.Black
+                                    checkmarkColor = contrastContentColor(accentColor)
                                 )
                             )
                             Text(
@@ -2008,9 +2329,9 @@ private fun SubstrateTimerWidget(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(title, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = SelfwareColors.TextSecondary)
                 Text(
                     text = formatted,
@@ -2028,7 +2349,7 @@ private fun SubstrateTimerWidget(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = accentColor)
                 ) {
-                    Text(if (running) "Pause" else "Start", color = Color.Black, fontWeight = FontWeight.SemiBold)
+                    Text(if (running) "Pause" else "Start", color = contrastContentColor(accentColor), fontWeight = FontWeight.SemiBold)
                 }
                 OutlinedButton(
                     onClick = {

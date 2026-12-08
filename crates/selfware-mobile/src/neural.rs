@@ -8,31 +8,40 @@
 //! lifecycle hooks wired directly to [`crate::engine::gpu_metal`] and
 //! `advise_release_weight_pages()`.
 
+use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::{info, warn};
 
+use crate::engine::gguf_preflight::KvCacheDtype;
 use crate::engine::{
-    format_chat_prompt_for_arch, is_gpu_backgrounded, pause_gpu_for_background,
-    resume_gpu_from_background, KvPrecision, MetalLifecycleGuard, NativeCausalModel,
-    NativeChatMessage, NativeGemma3Engine, NativeLfm3Engine,
+    assess_medgemma_e4b_capability, format_chat_prompt_for_arch, inspect_gguf_file,
+    is_gpu_backgrounded, medgemma_e4b_fits_budget, pause_gpu_for_background,
+    resume_gpu_from_background, Gemma4GenerationOutput, Gemma4MultimodalInput, HardwareProfile,
+    KvPrecision, MedGemmaE4bCapability, MedGemmaE4bResidencyTier, MetalLifecycleGuard,
+    MobileThermalLevel, NativeBonsaiEngine, NativeCausalModel, NativeChatMessage,
+    NativeGemma3Engine, NativeGemma4Engine, NativeInkling2Engine, NativeLfm3Engine,
 };
 use crate::grammar::{
     normalize_lfm3_bundle_json, GrammarMaskStats, MicroAppGrammarMask, MicroAppGrammarVocab,
 };
 use crate::micro_app::{validate_micro_app_bundle, MicroAppBundle};
 use crate::privacy::{
-    verify_model_file, PrivacyError, PrivacyLedger, PrivacyMode, VerifiedModelBadge,
+    verify_model_file, verify_model_file_against_digest, PrivacyError, PrivacyLedger, PrivacyMode,
+    VerifiedModelBadge, MEDGEMMA_E4B_MODEL_ID,
 };
 use crate::voice_router::{
     extract_first_json_object, parse_functiongemma_tool_call, plan_mobile_runtime,
     route_voice_intent_deterministic_with_active, MobileDeviceProfile, MobileToolName,
-    RoutedVoiceCommand, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT, FUNCTIONGEMMA_MOBILE_TOOLS,
-    MOBILE_KV_PRECISION, TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID, TIER2_SLQ_BUILDER_MODEL_ID,
+    RoutedVoiceCommand, ThermalState, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT,
+    FUNCTIONGEMMA_MOBILE_TOOLS, MOBILE_KV_PRECISION, TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID,
+    TIER2_SLQ_BUILDER_MODEL_ID,
 };
 
 /// Pinned GGUF filename for Tier 1 FunctionGemma 270M IT router.
@@ -44,8 +53,40 @@ pub const BUILDER_1GB_GGUF_FILENAME: &str = "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf";
 /// Pinned GGUF filename for flagship Tier 2 LFM3-1.7B GSQ+SLQ (1.59 GB) builder.
 pub const BUILDER_SLQ_GGUF_FILENAME: &str = "LFM3-1.7B-GSQ-Q6_K_SLQ.gguf";
 
+/// Canonical model identifier for Tier 3 Ternary-Bonsai-2.5-27B (`PTQ1_0`, 5.58 GiB).
+pub const BONSAI_27B_MODEL_ID: &str = "ternary-bonsai-2.5-27b-ptq1";
+
+/// Pinned GGUF filename for Tier 3 Ternary-Bonsai-2.5-27B (`PTQ1_0`, 5.58 GiB).
+pub const BONSAI_27B_GGUF_FILENAME: &str = "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf";
+
+/// Exact pinned GGUF byte size for Ternary-Bonsai-2.5-27B (`PTQ1_0`).
+pub const BONSAI_27B_SIZE_BYTES: u64 = 5_993_834_848;
+
+/// Canonical model identifier for Tier 4 Inkling-2-Mini GSQ-RCO (`Q2_K_XL`, 9.12 GiB).
+pub const INKLING_2_MINI_MODEL_ID: &str = "inkling-2-mini-gsq-rco-q2k-xl";
+
+/// Pinned GGUF filename for Tier 4 Inkling-2-Mini GSQ-RCO (`Q2_K_XL`, 9.12 GiB).
+pub const INKLING_2_MINI_GGUF_FILENAME: &str = "Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf";
+
+/// Exact pinned GGUF byte size for Inkling-2-Mini GSQ-RCO (`Q2_K_XL`).
+pub const INKLING_2_MINI_SIZE_BYTES: u64 = 9_792_516_224;
+
+/// Exact pinned SHA-256 hex digest for Inkling-2-Mini GSQ-RCO (`Q2_K_XL`).
+pub const INKLING_2_MINI_SHA256: &str =
+    "df264db473adf61660f1968726646a73599e295e882d6a120f675363bd8179e0";
+
+/// OS/Jetsam/LMK safety reserve (MiB) kept free above GGUF model + KV + scratch footprints.
+pub const MOBILE_SAFETY_RESERVE_MB: u64 = 384;
+
 /// Default maximum KV context window for the FunctionGemma 270M IT router.
 const ROUTER_MAX_CONTEXT: usize = 4_096;
+
+/// Maximum completion token budget for a single FunctionGemma 270M IT router tool call.
+///
+/// Streaming terminates immediately on `<end_function_call>`, `<end_of_turn>`, or `<eos>`
+/// (typically 18–35 tokens), so 192 tokens provides ample headroom for verbose multi-field
+/// `create_micro_app` / `run_micro_app_action` payloads without adding latency.
+pub const ROUTER_MAX_TOKENS: usize = 192;
 
 /// KV-cache precision for the Tier 1 FunctionGemma 270M IT router (`n_head_kv = 1`).
 ///
@@ -154,6 +195,241 @@ pub struct LoadedModelsReport {
     pub warnings: Vec<String>,
 }
 
+/// Point-in-time battery, current/energy, thermal, and RAM headroom snapshot (`0 B` cloud egress invariant).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnergyThermalSnapshot {
+    /// Battery state-of-charge percentage (`0..=100`), when exposed by the OS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_percent: Option<i32>,
+    /// Whether external charging power is currently connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_charging: Option<bool>,
+    /// Battery temperature in degrees Celsius, when exposed by the OS.
+    #[serde(
+        default,
+        alias = "battery_temperature_c",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub battery_temp_c: Option<f32>,
+    /// Normalized thermal pressure tier (`nominal`, `light`, `moderate`, `severe`, `critical`, etc.).
+    #[serde(default = "default_thermal_status")]
+    pub thermal_status: String,
+    /// Instantaneous battery current in microamperes (`uA`), when exposed by kernel fuel gauge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_now_ua: Option<i64>,
+    /// Average battery current in microamperes (`uA`), when exposed by kernel fuel gauge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_avg_ua: Option<i64>,
+    /// Remaining battery charge counter in microampere-hours (`uAh`), when exposed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_counter_uah: Option<i64>,
+    /// Remaining battery energy counter in nanowatt-hours (`nWh`), when exposed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_counter_nwh: Option<i64>,
+    /// Battery voltage in millivolts (`mV`), when exposed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voltage_mv: Option<i32>,
+    /// Power source label (`usb`, `ac`, `wireless`, `dock`, `battery`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charging_source: Option<String>,
+    /// Honest caveat explaining USB-tethered charging or platform sensor restrictions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_measurement_note: Option<String>,
+    /// Available system RAM in MiB (`/proc/meminfo` `MemAvailable` or OS equivalent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_ram_mb: Option<u64>,
+    /// Physical iOS Jetsam per-process available memory in MiB (`os_proc_available_memory()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jetsam_available_ram_mb: Option<u64>,
+    /// Whether this snapshot originated from an emulator/simulator rather than physical hardware.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_simulator: Option<bool>,
+    /// Total bytes sent to external cloud hosts during inference (`0` invariant).
+    #[serde(default)]
+    pub cloud_egress_bytes: u64,
+}
+
+fn default_thermal_status() -> String {
+    "unknown".to_string()
+}
+
+impl Default for EnergyThermalSnapshot {
+    fn default() -> Self {
+        Self {
+            battery_percent: None,
+            is_charging: None,
+            battery_temp_c: None,
+            thermal_status: default_thermal_status(),
+            current_now_ua: None,
+            current_avg_ua: None,
+            charge_counter_uah: None,
+            energy_counter_nwh: None,
+            voltage_mv: None,
+            charging_source: None,
+            energy_measurement_note: None,
+            available_ram_mb: None,
+            jetsam_available_ram_mb: None,
+            is_simulator: None,
+            cloud_egress_bytes: 0,
+        }
+    }
+}
+
+impl EnergyThermalSnapshot {
+    /// Enforce the `0 B` post-download cloud egress invariant on this snapshot.
+    pub fn sanitized(mut self) -> Self {
+        self.cloud_egress_bytes = 0;
+        self
+    }
+
+    /// Capture a host-side baseline snapshot when OS battery/fuel-gauge APIs live in Kotlin/Swift.
+    pub fn host_baseline(platform: &str) -> Self {
+        let is_sim = platform.eq_ignore_ascii_case("ios_simulator") || is_runtime_ios_simulator();
+        let jetsam_mb = if platform.eq_ignore_ascii_case("ios") && !is_sim {
+            crate::engine::ios_available_memory_mb()
+        } else {
+            None
+        };
+        let avail_ram = if is_sim {
+            None
+        } else {
+            jetsam_mb.or_else(read_host_available_ram_mb)
+        };
+        Self {
+            thermal_status: "nominal".to_string(),
+            available_ram_mb: avail_ram,
+            jetsam_available_ram_mb: jetsam_mb,
+            is_simulator: Some(is_sim),
+            cloud_egress_bytes: 0,
+            ..Self::default()
+        }
+    }
+}
+
+/// Honest outcome status for a local or remote model benchmark (`AGENTS.md` Rule 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelBenchmarkStatus {
+    /// Real GGUF weights executed locally and throughput was directly measured.
+    Measured,
+    /// Refused before download or model load because RAM/Jetsam/LMK headroom is insufficient.
+    OomPreflightRefused,
+    /// Platform, simulator environment, or missing artifact cannot honestly measure this model.
+    Unsupported,
+}
+
+/// Honest pre-download or header-inspected feasibility status for a model on a target device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFeasibilityStatus {
+    /// Device meets measured RAM/Jetsam/LMK headroom thresholds for this model.
+    Fits,
+    /// Preflight refused because required memory exceeds device RAM/Jetsam/LMK headroom.
+    OomPreflightRefused,
+    /// Device or simulator target cannot run Jetsam/LMK feasibility honestly (e.g. `ios_simulator`).
+    Unsupported,
+}
+
+/// Machine-readable feasibility decision produced by [`evaluate_model_feasibility`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelFeasibilityReport {
+    /// Canonical model identifier.
+    pub model_id: String,
+    /// Pinned artifact size in bytes.
+    pub size_bytes: u64,
+    /// Target device model name.
+    pub device_model: String,
+    /// Target runtime platform (`android`, `android_emulator`, `ios`, `ios_simulator`, `macos`, `linux`).
+    pub platform: String,
+    /// Honest feasibility classification (`fits`, `oom_preflight_refused`, or `unsupported`).
+    pub status: ModelFeasibilityStatus,
+    /// Convenience boolean (`true` ONLY when `status == ModelFeasibilityStatus::Fits`).
+    pub fits: bool,
+    /// Estimated total required RAM in MiB (weights + KV + scratch + OS safety reserve).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_ram_mb: Option<u64>,
+    /// Measured or device-reported available RAM headroom in MiB (`None` on `ios_simulator`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_ram_mb: Option<u64>,
+    /// Total physical RAM reported by device (`0` when gated out on `ios_simulator`).
+    pub total_ram_mb: u64,
+    /// Whether `gguf_preflight::inspect_gguf_file` inspected a real on-disk GGUF header.
+    pub gguf_inspected: bool,
+    /// Target mobile KV-cache precision (`Q8_0` or `RotatedQ4_0`).
+    pub kv_precision: String,
+    /// Explicit refusal or unsupported explanation whenever `status != ModelFeasibilityStatus::Fits`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_reason: Option<String>,
+}
+
+/// Machine-readable per-model benchmark record (`PROJECT.md` M4 contract).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelBenchmarkRecord {
+    /// Canonical model identifier.
+    pub model_id: String,
+    /// Artifact byte size (`0` only if unknown).
+    pub size_bytes: u64,
+    /// Device model name (`Seeker`, `Pixel 11 Pro`, `iPhone 17 Pro`, etc.).
+    pub device_model: String,
+    /// Platform label (`android`, `android_emulator`, `ios`, `ios_simulator`, `macos`, `linux`).
+    pub platform: String,
+    /// Honest execution outcome (`measured`, `oom_preflight_refused`, or `unsupported`).
+    pub status: ModelBenchmarkStatus,
+    /// Measured prompt prefill throughput in tok/s (`None` whenever `status != Measured`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_tps: Option<f64>,
+    /// Measured decode throughput in tok/s (`None` whenever `status != Measured`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_tps: Option<f64>,
+    /// Peak process RSS in MiB observed during the benchmark (`VmHWM` or `ru_maxrss`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_mb: Option<u64>,
+    /// Energy/thermal/RAM snapshot captured immediately before model evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_energy: Option<EnergyThermalSnapshot>,
+    /// Energy/thermal/RAM snapshot captured immediately after model evaluation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_energy: Option<EnergyThermalSnapshot>,
+    /// Total cloud egress bytes during local inference (`0` invariant).
+    #[serde(default)]
+    pub cloud_egress_bytes: u64,
+    /// Explicit refusal or unsupported explanation when `status != Measured`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_reason: Option<String>,
+    /// Estimated required RAM in MiB from GGUF preflight or catalog lower bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_ram_mb: Option<u64>,
+    /// Available RAM/Jetsam headroom in MiB evaluated by preflight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_ram_mb: Option<u64>,
+    /// Active compute backend (`apple-metal`, `cpu-simd`, etc.) when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_backend: Option<String>,
+    /// KV-cache precision (`Q8_0`, `RotatedQ4_0`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_precision: Option<String>,
+}
+
+impl ModelBenchmarkRecord {
+    /// Enforce strict `AGENTS.md` Rule 3 invariants:
+    /// - `cloud_egress_bytes` is always `0`.
+    /// - Whenever `status != Measured`, `prefill_tps` and `decode_tps` MUST be `None`.
+    pub fn sanitized(mut self) -> Self {
+        self.cloud_egress_bytes = 0;
+        if self.status != ModelBenchmarkStatus::Measured {
+            self.prefill_tps = None;
+            self.decode_tps = None;
+        }
+        if let Some(pre) = self.pre_energy.take() {
+            self.pre_energy = Some(pre.sanitized());
+        }
+        if let Some(post) = self.post_energy.take() {
+            self.post_energy = Some(post.sanitized());
+        }
+        self
+    }
+}
+
 /// Honest measured telemetry attached to neural routing and synthesis results.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NeuralTelemetry {
@@ -184,6 +460,43 @@ pub struct NeuralTelemetry {
     /// Explicit fallback explanation when `inference_mode == DeterministicFallback`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    /// Peak process RSS in MiB observed from the OS (`VmHWM` or `getrusage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_mb: Option<u64>,
+    /// Optional pre-inference energy/thermal snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_energy: Option<EnergyThermalSnapshot>,
+    /// Optional post-inference energy/thermal snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_energy: Option<EnergyThermalSnapshot>,
+    /// Total cloud egress bytes during local inference (`0` invariant).
+    #[serde(default)]
+    pub cloud_egress_bytes: u64,
+}
+
+impl NeuralTelemetry {
+    /// Construct a deterministic-fallback [`NeuralTelemetry`] record with zero cloud egress.
+    pub fn deterministic_fallback(model_id: impl Into<String>, reason: String) -> Self {
+        Self {
+            inference_mode: InferenceMode::DeterministicFallback,
+            model_id: model_id.into(),
+            compute_backend: "deterministic".to_string(),
+            kv_precision: "none".to_string(),
+            prompt_tokens: 0,
+            reused_prefix_tokens: 0,
+            generated_tokens: 0,
+            prefill_ms: 0.0,
+            decode_ms: 0.0,
+            prompt_tps: 0.0,
+            decode_tps: 0.0,
+            repair_attempts: 0,
+            fallback_reason: Some(reason),
+            peak_rss_mb: read_process_peak_rss_mb(),
+            pre_energy: None,
+            post_energy: None,
+            cloud_egress_bytes: 0,
+        }
+    }
 }
 
 /// Result returned by [`MobileNeuralRuntime::route_voice_with_functiongemma`].
@@ -236,6 +549,11 @@ pub struct MobileNeuralRuntime {
     builder_max_context: usize,
     router_engine: Option<NativeGemma3Engine>,
     builder_engine: Option<NativeLfm3Engine>,
+    health_path: Option<PathBuf>,
+    health_model_id: Option<String>,
+    health_engine: Option<NativeGemma4Engine>,
+    health_capability: Option<MedGemmaE4bCapability>,
+    health_ephemeral_active: bool,
     builder_grammar_vocab: Option<Arc<MicroAppGrammarVocab>>,
     last_grammar_stats: GrammarMaskStats,
     cumulative_grammar_stats: GrammarMaskStats,
@@ -251,6 +569,9 @@ impl std::fmt::Debug for MobileNeuralRuntime {
             .field("router_loaded", &self.router_engine.is_some())
             .field("builder_loaded", &self.builder_engine.is_some())
             .field("builder_available", &self.builder_path.is_some())
+            .field("health_loaded", &self.health_engine.is_some())
+            .field("health_available", &self.health_path.is_some())
+            .field("health_ephemeral_active", &self.health_ephemeral_active)
             .field("builder_max_context", &self.builder_max_context)
             .field(
                 "grammar_vocab_cached",
@@ -275,6 +596,11 @@ impl MobileNeuralRuntime {
             builder_max_context: 8_192,
             router_engine: None,
             builder_engine: None,
+            health_path: None,
+            health_model_id: None,
+            health_engine: None,
+            health_capability: None,
+            health_ephemeral_active: false,
             builder_grammar_vocab: None,
             last_grammar_stats: GrammarMaskStats::default(),
             cumulative_grammar_stats: GrammarMaskStats::default(),
@@ -320,12 +646,58 @@ impl MobileNeuralRuntime {
             builder_max_context,
             router_engine,
             builder_engine,
+            health_path: None,
+            health_model_id: None,
+            health_engine: None,
+            health_capability: None,
+            health_ephemeral_active: false,
             builder_grammar_vocab,
             last_grammar_stats: GrammarMaskStats::default(),
             cumulative_grammar_stats: GrammarMaskStats::default(),
             isolated_gpu_guard: Some(MetalLifecycleGuard::new()),
             gpu_backgrounded: false,
         }
+    }
+
+    /// Attach a pre-loaded [`NativeGemma4Engine`] (e.g., from synthetic GGUF bytes in tests).
+    pub fn with_health_engine(
+        mut self,
+        engine: NativeGemma4Engine,
+        capability: Option<MedGemmaE4bCapability>,
+    ) -> Self {
+        self.set_health_engine(Some(engine), capability);
+        self
+    }
+
+    /// Replace or clear the resident [`NativeGemma4Engine`] slot.
+    pub fn set_health_engine(
+        &mut self,
+        engine: Option<NativeGemma4Engine>,
+        capability: Option<MedGemmaE4bCapability>,
+    ) {
+        if let Some(mut prev) = self.health_engine.take() {
+            prev.burn_ephemeral_session();
+            let _ = prev.advise_release_weight_pages();
+        }
+        self.health_model_id = engine.as_ref().map(|e| e.model_id().to_string());
+        self.health_engine = engine;
+        self.health_capability = capability;
+        self.health_ephemeral_active = false;
+    }
+
+    /// Returns `true` when MedGemma 2 E4B is loaded in RAM or has a verified GGUF path ready.
+    pub fn has_health_engine(&self) -> bool {
+        self.health_engine.is_some() || self.health_path.is_some()
+    }
+
+    /// Returns `true` when the MedGemma 2 E4B engine is currently resident in RAM.
+    pub fn is_health_engine_loaded(&self) -> bool {
+        self.health_engine.is_some()
+    }
+
+    /// Return the cached [`MedGemmaE4bCapability`] assessment if MedGemma was probed or loaded.
+    pub fn health_capability(&self) -> Option<&MedGemmaE4bCapability> {
+        self.health_capability.as_ref()
     }
 
     /// Returns `true` when this runtime's Metal lifecycle guard is currently backgrounded.
@@ -563,13 +935,15 @@ impl MobileNeuralRuntime {
         let mut streamed = String::new();
         let mut on_piece = |piece: &str| -> bool {
             streamed.push_str(piece);
-            !streamed.contains("<end_function_call>") && !streamed.contains("<end_of_turn>")
+            !streamed.contains("<end_function_call>")
+                && !streamed.contains("<end_of_turn>")
+                && !streamed.contains("<eos>")
         };
 
         let gen_res = NativeCausalModel::generate_streaming_with_prefix_reuse(
             engine,
             &prompt,
-            128,
+            ROUTER_MAX_TOKENS,
             0.0,
             40,
             0.95,
@@ -605,7 +979,8 @@ impl MobileNeuralRuntime {
                     && !transcript_has_lan_intent(trimmed)
                 {
                     Some(format!(
-                        "FunctionGemma hallucinated pair_lan_node without LAN/URL intent (raw: {full_output})"
+                        "FunctionGemma hallucinated pair_lan_node without LAN/URL intent (raw: {})",
+                        compact_raw_preview(&full_output, 240)
                     ))
                 } else if matches!(
                     cmd.tool,
@@ -615,8 +990,9 @@ impl MobileNeuralRuntime {
                 ) && installed_app_ids.is_empty()
                 {
                     Some(format!(
-                        "FunctionGemma selected {} with no installed micro-apps (raw: {full_output})",
-                        cmd.tool.as_str()
+                        "FunctionGemma selected {} with no installed micro-apps (raw: {})",
+                        cmd.tool.as_str(),
+                        compact_raw_preview(&full_output, 240)
                     ))
                 } else if cmd.tool == MobileToolName::RunMicroAppAction
                     && cmd
@@ -627,7 +1003,8 @@ impl MobileNeuralRuntime {
                         .is_none_or(str::is_empty)
                 {
                     Some(format!(
-                        "FunctionGemma omitted required action_id on run_micro_app_action (raw: {full_output})"
+                        "FunctionGemma omitted required action_id on run_micro_app_action (raw: {})",
+                        compact_raw_preview(&full_output, 240)
                     ))
                 } else {
                     None
@@ -666,6 +1043,10 @@ impl MobileNeuralRuntime {
                     decode_tps: stream_res.decode_tps,
                     repair_attempts: 0,
                     fallback_reason: None,
+                    peak_rss_mb: read_process_peak_rss_mb(),
+                    pre_energy: None,
+                    post_energy: None,
+                    cloud_egress_bytes: 0,
                 };
                 Ok(NeuralRouteOutcome {
                     command: cmd,
@@ -683,7 +1064,10 @@ impl MobileNeuralRuntime {
                     trimmed,
                     active_app_id,
                     installed_app_ids,
-                    format!("FunctionGemma output failed tool parse: {parse_err}"),
+                    format!(
+                        "FunctionGemma output failed tool parse: {parse_err} (raw: {})",
+                        compact_raw_preview(&full_output, 240)
+                    ),
                 );
                 fb.raw_output = Some(full_output);
                 fb.telemetry.prompt_tokens = stream_res.prompt_tokens;
@@ -819,6 +1203,10 @@ impl MobileNeuralRuntime {
                         decode_tps: res1.decode_tps,
                         repair_attempts: 0,
                         fallback_reason: None,
+                        peak_rss_mb: read_process_peak_rss_mb(),
+                        pre_energy: None,
+                        post_energy: None,
+                        cloud_egress_bytes: 0,
                     };
                     return Ok(NeuralBuildOutcome {
                         bundle,
@@ -884,6 +1272,10 @@ impl MobileNeuralRuntime {
             decode_tps: combined_decode_tps,
             repair_attempts: 1,
             fallback_reason: None,
+            peak_rss_mb: read_process_peak_rss_mb(),
+            pre_energy: None,
+            post_energy: None,
+            cloud_egress_bytes: 0,
         };
 
         match parse_and_normalize_bundle(&out2, existing_bundle, &model_label, privacy_mode) {
@@ -913,7 +1305,7 @@ impl MobileNeuralRuntime {
     pub fn on_background(&mut self) -> NeuralLifecycleReport {
         if let Some(guard) = &self.isolated_gpu_guard {
             guard.pause_gpu_for_background();
-        } else if self.has_router() || self.has_builder() {
+        } else if self.has_router() || self.has_builder() || self.has_health_engine() {
             pause_gpu_for_background();
         }
         self.gpu_backgrounded = true;
@@ -923,6 +1315,9 @@ impl MobileNeuralRuntime {
         }
         if let Some(builder) = &self.builder_engine {
             released |= builder.advise_release_weight_pages();
+        }
+        if let Some(health) = &self.health_engine {
+            released |= health.advise_release_weight_pages();
         }
         NeuralLifecycleReport {
             gpu_backgrounded: true,
@@ -934,6 +1329,7 @@ impl MobileNeuralRuntime {
 
     /// Real OS MemoryWarning lifecycle hook:
     /// - Evicts the heavy LFM3-1.7B builder (`Option::take()` + GPU/RAM buffer drop)
+    /// - Zeroizes and evicts any resident MedGemma 2 E4B health engine
     /// - Trims FunctionGemma 270M KV cache via `reset_kv()`.
     pub fn on_memory_warning(&mut self) -> NeuralLifecycleReport {
         let mut weight_pages_released = false;
@@ -945,6 +1341,13 @@ impl MobileNeuralRuntime {
         } else {
             false
         };
+        if let Some(mut health) = self.health_engine.take() {
+            health.burn_ephemeral_session();
+            health.set_ephemeral_cpu_only(false);
+            weight_pages_released |= health.advise_release_weight_pages();
+            drop(health);
+            self.health_ephemeral_active = false;
+        }
         let router_kv_reset = if let Some(router) = self.router_engine.as_mut() {
             router.reset_kv();
             weight_pages_released |= router.advise_release_weight_pages();
@@ -965,7 +1368,7 @@ impl MobileNeuralRuntime {
     pub fn on_foreground(&mut self) -> NeuralLifecycleReport {
         if let Some(guard) = &self.isolated_gpu_guard {
             guard.resume_gpu_from_background();
-        } else if self.has_router() || self.has_builder() {
+        } else if self.has_router() || self.has_builder() || self.has_health_engine() {
             resume_gpu_from_background();
         }
         self.gpu_backgrounded = false;
@@ -986,10 +1389,222 @@ impl MobileNeuralRuntime {
         if let Some(router) = self.router_engine.take() {
             let _ = router.advise_release_weight_pages();
         }
+        if let Some(mut health) = self.health_engine.take() {
+            health.burn_ephemeral_session();
+            health.set_ephemeral_cpu_only(false);
+            let _ = health.advise_release_weight_pages();
+        }
         self.router_path = None;
         self.router_model_id = None;
         self.builder_path = None;
         self.builder_model_id = None;
+        self.health_path = None;
+        self.health_model_id = None;
+        self.health_capability = None;
+        self.health_ephemeral_active = false;
+    }
+
+    /// Verify and load a MedGemma 2 4B (E4B) Gemma 4 GGUF file according to the host RAM capability gate.
+    ///
+    /// Fails closed before allocating weights if device RAM/thermal posture is unsupported or
+    /// if the GGUF preflight budget exceeds available RAM headroom. In `SingleResidentSwap`
+    /// mode, evicts sibling router/builder engines before loading MedGemma.
+    pub fn load_medgemma_e4b_from_path(
+        &mut self,
+        path: &Path,
+        expected_sha256_and_size: Option<(&str, u64)>,
+        ledger: &mut PrivacyLedger,
+        device: &MobileDeviceProfile,
+    ) -> Result<MedGemmaE4bCapability, NeuralError> {
+        let thermal_level = match device.thermal_state {
+            ThermalState::Nominal => MobileThermalLevel::Nominal,
+            ThermalState::Fair => MobileThermalLevel::Fair,
+            ThermalState::Serious => MobileThermalLevel::Serious,
+            ThermalState::Critical => MobileThermalLevel::Critical,
+        };
+        let cap = assess_medgemma_e4b_capability(
+            device.total_ram_mb,
+            device.available_ram_mb,
+            false,
+            thermal_level,
+        );
+        self.health_capability = Some(cap.clone());
+        if !cap.supported {
+            return Err(NeuralError::BuilderUnavailable(cap.reason));
+        }
+
+        if let Some((expected_sha, expected_size)) = expected_sha256_and_size {
+            let badge = verify_model_file_against_digest(
+                MEDGEMMA_E4B_MODEL_ID,
+                "gemma4",
+                "RotatedQ4_0",
+                path,
+                expected_sha,
+                expected_size,
+            )?;
+            ledger.register_verified_model(badge);
+        }
+
+        let preflight = inspect_gguf_file(path)
+            .map_err(|e| NeuralError::Engine(format!("MedGemma GGUF preflight failed: {e}")))?;
+        let budget = preflight.estimate_memory_budget(
+            cap.recommended_context.max(512),
+            KvCacheDtype::Q4_0,
+            1,
+            false,
+            512,
+        );
+        let hw_profile = HardwareProfile {
+            ram_total_mb: device.total_ram_mb,
+            ram_available_mb: device.available_ram_mb,
+            ram_available_measured: false,
+            cpu_cores: device.performance_cores.max(1) as usize,
+            thermal_level,
+        };
+        if !medgemma_e4b_fits_budget(budget.total_bytes, &hw_profile) {
+            return Err(NeuralError::BuilderUnavailable(format!(
+                "MedGemma 2 E4B preflight budget ({} MiB) exceeds available RAM ({} MiB)",
+                budget.total_mib(),
+                device.available_ram_mb
+            )));
+        }
+
+        self.residency_policy = if cap.tier == MedGemmaE4bResidencyTier::SingleResidentSwap
+            || device.total_ram_mb <= 4_096
+            || device.available_ram_mb < 1_600
+        {
+            ResidencyPolicy::SingleResidentSwap
+        } else {
+            ResidencyPolicy::DualResident
+        };
+
+        if cap.requires_single_resident_swap
+            || self.residency_policy == ResidencyPolicy::SingleResidentSwap
+        {
+            if let Some(router) = self.router_engine.take() {
+                let _ = router.advise_release_weight_pages();
+            }
+            if let Some(builder) = self.builder_engine.take() {
+                let _ = builder.advise_release_weight_pages();
+            }
+            self.builder_grammar_vocab = None;
+        }
+
+        let engine =
+            NativeGemma4Engine::from_gguf_file(path, cap.recommended_context, cap.kv_precision)
+                .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B load failed: {e}")))?;
+        self.health_path = Some(path.to_path_buf());
+        self.health_model_id = Some(MEDGEMMA_E4B_MODEL_ID.to_string());
+        self.health_engine = Some(engine);
+        self.health_ephemeral_active = false;
+        Ok(cap)
+    }
+
+    /// Execute deterministic greedy MedGemma 2 E4B inference (`temperature = 0.0`).
+    ///
+    /// For `ephemeral == true`, strictly enforces `engine.set_ephemeral_cpu_only(true)`
+    /// prior to inference and guarantees via an RAII `Drop` guard that
+    /// `engine.burn_ephemeral_session()` + `engine.set_ephemeral_cpu_only(false)` run
+    /// before returning (including on error or panic unwind).
+    pub fn run_medgemma_deterministic(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        seed: u64,
+        ephemeral: bool,
+    ) -> Result<Gemma4GenerationOutput, NeuralError> {
+        if self.is_backgrounded() {
+            return Err(NeuralError::Engine(
+                "GPU/neural runtime paused while app is backgrounded".to_string(),
+            ));
+        }
+        self.ensure_health_engine_loaded()?;
+        let engine = self
+            .health_engine
+            .as_mut()
+            .ok_or_else(|| NeuralError::BuilderUnavailable("MedGemma engine unavailable".into()))?;
+        let guard =
+            EphemeralMedGemmaGuard::new(engine, &mut self.health_ephemeral_active, ephemeral);
+        guard
+            .engine
+            .generate_deterministic(prompt, max_tokens, seed, true)
+            .map_err(|e| NeuralError::Engine(e.to_string()))
+    }
+
+    /// Execute multimodal MedGemma 2 E4B inference (image before text, supplied audio after text).
+    ///
+    /// Fails closed when encoder weights are unavailable and enforces the same RAII
+    /// `set_ephemeral_cpu_only(true)` + `burn_ephemeral_session()` guarantees for ephemeral runs.
+    pub fn run_medgemma_multimodal(
+        &mut self,
+        input: &Gemma4MultimodalInput,
+        max_tokens: usize,
+        seed: u64,
+        ephemeral: bool,
+    ) -> Result<Gemma4GenerationOutput, NeuralError> {
+        if self.is_backgrounded() {
+            return Err(NeuralError::Engine(
+                "GPU/neural runtime paused while app is backgrounded".to_string(),
+            ));
+        }
+        self.ensure_health_engine_loaded()?;
+        let engine = self
+            .health_engine
+            .as_mut()
+            .ok_or_else(|| NeuralError::BuilderUnavailable("MedGemma engine unavailable".into()))?;
+        let guard =
+            EphemeralMedGemmaGuard::new(engine, &mut self.health_ephemeral_active, ephemeral);
+        guard
+            .engine
+            .generate_multimodal_embeddings(input, max_tokens, seed, true)
+            .map_err(|e| NeuralError::Engine(e.to_string()))
+    }
+
+    /// Explicitly burn and zeroize any active ephemeral state on the resident MedGemma engine.
+    ///
+    /// Safe and idempotent when no MedGemma engine is loaded. Returns `true` if KV/scratch
+    /// zeroization ran (or no engine was loaded, leaving zero resident KV state).
+    pub fn burn_ephemeral(&mut self) -> bool {
+        if let Some(engine) = self.health_engine.as_mut() {
+            engine.burn_ephemeral_session();
+            engine.set_ephemeral_cpu_only(false);
+        }
+        self.health_ephemeral_active = false;
+        true
+    }
+
+    fn ensure_health_engine_loaded(&mut self) -> Result<(), NeuralError> {
+        if self.health_engine.is_some() {
+            return Ok(());
+        }
+        let Some(path) = self.health_path.clone() else {
+            return Err(NeuralError::BuilderUnavailable(
+                "MedGemma 2 E4B GGUF weights not loaded".to_string(),
+            ));
+        };
+        let swap_needed = self.residency_policy == ResidencyPolicy::SingleResidentSwap
+            || self
+                .health_capability
+                .as_ref()
+                .is_some_and(|c| c.requires_single_resident_swap);
+        if swap_needed {
+            if let Some(router) = self.router_engine.take() {
+                let _ = router.advise_release_weight_pages();
+            }
+            if let Some(builder) = self.builder_engine.take() {
+                let _ = builder.advise_release_weight_pages();
+            }
+            self.builder_grammar_vocab = None;
+        }
+        let (ctx, kv) = self
+            .health_capability
+            .as_ref()
+            .map(|c| (c.recommended_context.max(512), c.kv_precision))
+            .unwrap_or((8_192, KvPrecision::RotatedQ4_0));
+        let engine = NativeGemma4Engine::from_gguf_file(&path, ctx, kv)
+            .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B reload failed: {e}")))?;
+        self.health_engine = Some(engine);
+        Ok(())
     }
 
     fn ensure_router_loaded(&mut self) -> Result<(), NeuralError> {
@@ -1006,6 +1621,14 @@ impl MobileNeuralRuntime {
                 let _ = builder.advise_release_weight_pages();
             }
             self.builder_grammar_vocab = None;
+            if let Some(mut health) = self.health_engine.take() {
+                if self.health_ephemeral_active {
+                    health.burn_ephemeral_session();
+                    health.set_ephemeral_cpu_only(false);
+                    self.health_ephemeral_active = false;
+                }
+                let _ = health.advise_release_weight_pages();
+            }
         }
         let engine =
             NativeGemma3Engine::load_with_kv(&path, ROUTER_MAX_CONTEXT, Some(ROUTER_KV_PRECISION))
@@ -1034,6 +1657,14 @@ impl MobileNeuralRuntime {
             if let Some(router) = self.router_engine.take() {
                 let _ = router.advise_release_weight_pages();
             }
+            if let Some(mut health) = self.health_engine.take() {
+                if self.health_ephemeral_active {
+                    health.burn_ephemeral_session();
+                    health.set_ephemeral_cpu_only(false);
+                    self.health_ephemeral_active = false;
+                }
+                let _ = health.advise_release_weight_pages();
+            }
         }
         let engine = NativeLfm3Engine::load_with_kv(
             &path,
@@ -1045,6 +1676,42 @@ impl MobileNeuralRuntime {
         self.builder_grammar_vocab = Some(grammar_vocab);
         self.builder_engine = Some(engine);
         Ok(())
+    }
+}
+
+/// RAII guard guaranteeing `NativeGemma4Engine` ephemeral CPU-only isolation is cleaned up
+/// (`burn_ephemeral_session()` + `set_ephemeral_cpu_only(false)`) even on error or panic unwind.
+struct EphemeralMedGemmaGuard<'a> {
+    engine: &'a mut NativeGemma4Engine,
+    ephemeral_active_flag: &'a mut bool,
+    enabled: bool,
+}
+
+impl<'a> EphemeralMedGemmaGuard<'a> {
+    fn new(
+        engine: &'a mut NativeGemma4Engine,
+        ephemeral_active_flag: &'a mut bool,
+        enabled: bool,
+    ) -> Self {
+        if enabled {
+            *ephemeral_active_flag = true;
+            engine.set_ephemeral_cpu_only(true);
+        }
+        Self {
+            engine,
+            ephemeral_active_flag,
+            enabled,
+        }
+    }
+}
+
+impl Drop for EphemeralMedGemmaGuard<'_> {
+    fn drop(&mut self) {
+        if self.enabled {
+            self.engine.burn_ephemeral_session();
+            self.engine.set_ephemeral_cpu_only(false);
+            *self.ephemeral_active_flag = false;
+        }
     }
 }
 
@@ -1162,26 +1829,829 @@ fn deterministic_route_fallback(
 ) -> NeuralRouteOutcome {
     let command =
         route_voice_intent_deterministic_with_active(transcript, active_app_id, installed_app_ids);
-    let telemetry = NeuralTelemetry {
-        inference_mode: InferenceMode::DeterministicFallback,
-        model_id: "deterministic-local-router".to_string(),
-        compute_backend: "deterministic".to_string(),
-        kv_precision: "none".to_string(),
-        prompt_tokens: 0,
-        reused_prefix_tokens: 0,
-        generated_tokens: 0,
-        prefill_ms: 0.0,
-        decode_ms: 0.0,
-        prompt_tps: 0.0,
-        decode_tps: 0.0,
-        repair_attempts: 0,
-        fallback_reason: Some(reason),
-    };
+    let telemetry = NeuralTelemetry::deterministic_fallback("deterministic-local-router", reason);
     NeuralRouteOutcome {
         command,
         raw_output: None,
         telemetry,
     }
+}
+
+/// Returns `true` when compiled for or running inside an iOS Simulator process.
+pub fn is_runtime_ios_simulator() -> bool {
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    {
+        true
+    }
+    #[cfg(not(all(target_os = "ios", target_abi = "sim")))]
+    {
+        #[cfg(target_os = "ios")]
+        {
+            std::env::var_os("SIMULATOR_DEVICE_NAME").is_some()
+                || std::env::var_os("SIMULATOR_UDID").is_some()
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            false
+        }
+    }
+}
+
+/// Read the current process peak resident set size (`VmHWM` on Linux/Android or `ru_maxrss` on Apple) in MiB.
+pub fn read_process_peak_rss_mb() -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if let Ok(status) = fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    if let Some(kb_str) = rest.split_whitespace().next() {
+                        if let Ok(kb) = kb_str.parse::<u64>() {
+                            return Some(kb / 1024);
+                        }
+                    }
+                }
+            }
+        }
+        // SAFETY: `getrusage` with `RUSAGE_SELF` writes to an initialized `rusage` struct.
+        unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            if libc::getrusage(libc::RUSAGE_SELF, &mut usage) == 0 && usage.ru_maxrss > 0 {
+                // Linux/Android `ru_maxrss` is reported in KiB.
+                return Some((usage.ru_maxrss as u64) / 1024);
+            }
+        }
+        None
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        // SAFETY: `getrusage` with `RUSAGE_SELF` writes to an initialized `rusage` struct.
+        unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            if libc::getrusage(libc::RUSAGE_SELF, &mut usage) == 0 && usage.ru_maxrss > 0 {
+                // macOS/iOS `ru_maxrss` is reported in bytes.
+                return Some((usage.ru_maxrss as u64) / (1024 * 1024));
+            }
+        }
+        None
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
+    {
+        None
+    }
+}
+
+/// Read live OS available RAM in MiB (`/proc/meminfo` `MemAvailable` on Linux/Android,
+/// or `os_proc_available_memory()` on physical iOS; returns `None` on iOS Simulator).
+pub fn read_host_available_ram_mb() -> Option<u64> {
+    if is_runtime_ios_simulator() {
+        return None;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let content = fs::read_to_string("/proc/meminfo").ok()?;
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb / 1024);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "ios")]
+    {
+        crate::engine::ios_available_memory_mb()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
+    {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BenchmarkModelKind {
+    FunctionGemma270M,
+    Lfm3_1Gb,
+    Lfm3Slq,
+    Bonsai27B,
+    Inkling2Mini,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BenchmarkModelSpec {
+    kind: BenchmarkModelKind,
+    model_id: &'static str,
+    filename: &'static str,
+    size_bytes: u64,
+    sha256: &'static str,
+    kv_precision: KvPrecision,
+    kv_cache_dtype: KvCacheDtype,
+    catalog_overhead_mb: u64,
+    pinned_in_privacy: bool,
+}
+
+fn resolve_benchmark_model_spec(model_id: &str) -> Option<BenchmarkModelSpec> {
+    let norm = model_id.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "functiongemma-270m-it" | "functiongemma-270m" | "functiongemma-270m-it-ud-q6_k_xl" => {
+            Some(BenchmarkModelSpec {
+                kind: BenchmarkModelKind::FunctionGemma270M,
+                model_id: TIER1_ROUTER_MODEL_ID,
+                filename: ROUTER_GGUF_FILENAME,
+                size_bytes: 286_162_144,
+                sha256: "906f29fc5343b33a8d7d5ccd7433a82d8d3cefe61893825ca0e504c402add759",
+                kv_precision: KvPrecision::Q8_0,
+                kv_cache_dtype: KvCacheDtype::Q8_0,
+                catalog_overhead_mb: 203,
+                pinned_in_privacy: true,
+            })
+        }
+        "lfm3-1.7b-gsq-1gb" | "lfm3-1.7b-iq4_xs_rco" | "lfm3-1.7b-gsq-1gb-iq4_xs_rco" => {
+            Some(BenchmarkModelSpec {
+                kind: BenchmarkModelKind::Lfm3_1Gb,
+                model_id: TIER2_BUILDER_MODEL_ID,
+                filename: BUILDER_1GB_GGUF_FILENAME,
+                size_bytes: 999_984_736,
+                sha256: "e606ed8376b95afc09553f424560fb33e47ca95ae0caaedb33073f9b2ad4129f",
+                kv_precision: KvPrecision::RotatedQ4_0,
+                kv_cache_dtype: KvCacheDtype::Q4_0,
+                catalog_overhead_mb: 296,
+                pinned_in_privacy: true,
+            })
+        }
+        "lfm3-1.7b-gsq-slq" | "lfm3-1.7b-q6_k_slq" | "lfm3-1.7b-gsq-q6_k_slq" => {
+            Some(BenchmarkModelSpec {
+                kind: BenchmarkModelKind::Lfm3Slq,
+                model_id: TIER2_SLQ_BUILDER_MODEL_ID,
+                filename: BUILDER_SLQ_GGUF_FILENAME,
+                size_bytes: 1_587_721_664,
+                sha256: "9541a534e5b88e0b9bd180b885b16bb1fd3e252e40a0c6aef95f858c1b2e9506",
+                kv_precision: KvPrecision::RotatedQ4_0,
+                kv_cache_dtype: KvCacheDtype::Q4_0,
+                catalog_overhead_mb: 305,
+                pinned_in_privacy: true,
+            })
+        }
+        "ternary-bonsai-2.5-27b-ptq1" | "ternary-bonsai-2.5-27b-ptq1_0" | "bonsai-27b" => {
+            Some(BenchmarkModelSpec {
+                kind: BenchmarkModelKind::Bonsai27B,
+                model_id: BONSAI_27B_MODEL_ID,
+                filename: BONSAI_27B_GGUF_FILENAME,
+                size_bytes: BONSAI_27B_SIZE_BYTES,
+                sha256: "929560ec9d37cf3cadd4b00cc87b51c570082a628dd830b4692dc0b2ed18dbbe",
+                kv_precision: KvPrecision::RotatedQ4_0,
+                kv_cache_dtype: KvCacheDtype::Q4_0,
+                catalog_overhead_mb: 483,
+                pinned_in_privacy: true,
+            })
+        }
+        "inkling-2-mini-gsq-rco-q2k-xl" | "inkling-2-mini-gsq-rco-q2_k_xl" | "inkling-2-mini" => {
+            Some(BenchmarkModelSpec {
+                kind: BenchmarkModelKind::Inkling2Mini,
+                model_id: INKLING_2_MINI_MODEL_ID,
+                filename: INKLING_2_MINI_GGUF_FILENAME,
+                size_bytes: INKLING_2_MINI_SIZE_BYTES,
+                sha256: INKLING_2_MINI_SHA256,
+                kv_precision: KvPrecision::RotatedQ4_0,
+                kv_cache_dtype: KvCacheDtype::Q4_0,
+                catalog_overhead_mb: 661,
+                pinned_in_privacy: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Return the canonical ordered list of all 5 local & remote-feasibility model IDs.
+pub const BENCHMARK_CATALOG_MODEL_IDS: &[&str] = &[
+    TIER1_ROUTER_MODEL_ID,
+    TIER2_BUILDER_MODEL_ID,
+    TIER2_SLQ_BUILDER_MODEL_ID,
+    BONSAI_27B_MODEL_ID,
+    INKLING_2_MINI_MODEL_ID,
+];
+
+/// Evaluate whether `model_id` fits within device memory/Jetsam/LMK headroom.
+///
+/// - When `model_path` points to an existing GGUF file, inspects the header via
+///   [`crate::engine::inspect_gguf_file`] and computes `estimate_memory_budget(...)`.
+/// - When `model_path` is absent (pre-download catalog preflight), uses exact pinned
+///   byte size plus KV/scratch/safety reserve lower bounds.
+/// - **CRITICAL**: Strictly gates iOS Jetsam feasibility on `platform != "ios_simulator"`.
+///   An `ios_simulator` target ALWAYS returns [`ModelFeasibilityStatus::Unsupported`]
+///   because simulator processes report host macOS RAM and lack physical iPhone Jetsam limits.
+pub fn evaluate_model_feasibility(
+    model_id: &str,
+    model_path: Option<&Path>,
+    device_model: &str,
+    platform: &str,
+    total_ram_mb: u64,
+    available_ram_mb: Option<u64>,
+    jetsam_available_ram_mb: Option<u64>,
+    context_len: usize,
+) -> ModelFeasibilityReport {
+    let Some(spec) = resolve_benchmark_model_spec(model_id) else {
+        return ModelFeasibilityReport {
+            model_id: model_id.to_string(),
+            size_bytes: 0,
+            device_model: device_model.to_string(),
+            platform: platform.to_string(),
+            status: ModelFeasibilityStatus::Unsupported,
+            fits: false,
+            required_ram_mb: None,
+            available_ram_mb,
+            total_ram_mb,
+            gguf_inspected: false,
+            kv_precision: "none".to_string(),
+            refusal_reason: Some(format!(
+                "unrecognized mobile benchmark model_id '{model_id}'"
+            )),
+        };
+    };
+
+    let kv_label = format!("{:?}", spec.kv_precision);
+    let normalized_platform = platform.trim().to_ascii_lowercase();
+
+    // Critical simulator gate: never use host macOS RAM on `ios_simulator` to claim Jetsam fit.
+    if normalized_platform == "ios_simulator"
+        || (normalized_platform == "ios" && is_runtime_ios_simulator())
+    {
+        return ModelFeasibilityReport {
+            model_id: spec.model_id.to_string(),
+            size_bytes: spec.size_bytes,
+            device_model: device_model.to_string(),
+            platform: "ios_simulator".to_string(),
+            status: ModelFeasibilityStatus::Unsupported,
+            fits: false,
+            required_ram_mb: None,
+            available_ram_mb: None,
+            total_ram_mb: 0,
+            gguf_inspected: false,
+            kv_precision: kv_label,
+            refusal_reason: Some(
+                "iOS Simulator reports host macOS RAM and omits physical iPhone Jetsam ceilings; Jetsam feasibility is gated on platform != ios_simulator".to_string(),
+            ),
+        };
+    }
+
+    let effective_ctx = context_len.clamp(512, 32_768);
+    let mut gguf_inspected = false;
+    let required_ram_mb = if let Some(path) = model_path.filter(|p| p.exists()) {
+        match inspect_gguf_file(path) {
+            Ok(preflight) => {
+                gguf_inspected = true;
+                let budget = preflight.estimate_memory_budget(
+                    effective_ctx,
+                    spec.kv_cache_dtype,
+                    1,
+                    false,
+                    512,
+                );
+                budget.total_mib().saturating_add(MOBILE_SAFETY_RESERVE_MB)
+            }
+            Err(err) => {
+                return ModelFeasibilityReport {
+                    model_id: spec.model_id.to_string(),
+                    size_bytes: spec.size_bytes,
+                    device_model: device_model.to_string(),
+                    platform: platform.to_string(),
+                    status: ModelFeasibilityStatus::Unsupported,
+                    fits: false,
+                    required_ram_mb: None,
+                    available_ram_mb: jetsam_available_ram_mb.or(available_ram_mb),
+                    total_ram_mb,
+                    gguf_inspected: false,
+                    kv_precision: kv_label,
+                    refusal_reason: Some(format!(
+                        "GGUF preflight header inspection failed for {}: {err}",
+                        spec.model_id
+                    )),
+                };
+            }
+        }
+    } else {
+        spec.size_bytes
+            .div_ceil(1024 * 1024)
+            .saturating_add(spec.catalog_overhead_mb)
+    };
+
+    if normalized_platform == "ios" {
+        let Some(jetsam_mb) = jetsam_available_ram_mb.or(available_ram_mb) else {
+            return ModelFeasibilityReport {
+                model_id: spec.model_id.to_string(),
+                size_bytes: spec.size_bytes,
+                device_model: device_model.to_string(),
+                platform: platform.to_string(),
+                status: ModelFeasibilityStatus::Unsupported,
+                fits: false,
+                required_ram_mb: Some(required_ram_mb),
+                available_ram_mb: None,
+                total_ram_mb,
+                gguf_inspected,
+                kv_precision: kv_label,
+                refusal_reason: Some(
+                    "physical iOS Jetsam available RAM (os_proc_available_memory) was not supplied"
+                        .to_string(),
+                ),
+            };
+        };
+
+        if required_ram_mb > jetsam_mb {
+            return ModelFeasibilityReport {
+                model_id: spec.model_id.to_string(),
+                size_bytes: spec.size_bytes,
+                device_model: device_model.to_string(),
+                platform: platform.to_string(),
+                status: ModelFeasibilityStatus::OomPreflightRefused,
+                fits: false,
+                required_ram_mb: Some(required_ram_mb),
+                available_ram_mb: Some(jetsam_mb),
+                total_ram_mb,
+                gguf_inspected,
+                kv_precision: kv_label,
+                refusal_reason: Some(format!(
+                    "iOS Jetsam preflight refused {}: required ~{required_ram_mb} MiB exceeds Jetsam available {jetsam_mb} MiB (device total {total_ram_mb} MiB)",
+                    spec.model_id
+                )),
+            };
+        }
+
+        return ModelFeasibilityReport {
+            model_id: spec.model_id.to_string(),
+            size_bytes: spec.size_bytes,
+            device_model: device_model.to_string(),
+            platform: platform.to_string(),
+            status: ModelFeasibilityStatus::Fits,
+            fits: true,
+            required_ram_mb: Some(required_ram_mb),
+            available_ram_mb: Some(jetsam_mb),
+            total_ram_mb,
+            gguf_inspected,
+            kv_precision: kv_label,
+            refusal_reason: None,
+        };
+    }
+
+    let effective_avail_mb = available_ram_mb.or_else(|| {
+        if total_ram_mb > 0 {
+            Some((total_ram_mb * 55) / 100)
+        } else {
+            None
+        }
+    });
+    let Some(avail_mb) = effective_avail_mb else {
+        return ModelFeasibilityReport {
+            model_id: spec.model_id.to_string(),
+            size_bytes: spec.size_bytes,
+            device_model: device_model.to_string(),
+            platform: platform.to_string(),
+            status: ModelFeasibilityStatus::Unsupported,
+            fits: false,
+            required_ram_mb: Some(required_ram_mb),
+            available_ram_mb: None,
+            total_ram_mb,
+            gguf_inspected,
+            kv_precision: kv_label,
+            refusal_reason: Some("device RAM headroom unknown".to_string()),
+        };
+    };
+
+    if required_ram_mb > avail_mb || (total_ram_mb > 0 && required_ram_mb > total_ram_mb) {
+        return ModelFeasibilityReport {
+            model_id: spec.model_id.to_string(),
+            size_bytes: spec.size_bytes,
+            device_model: device_model.to_string(),
+            platform: platform.to_string(),
+            status: ModelFeasibilityStatus::OomPreflightRefused,
+            fits: false,
+            required_ram_mb: Some(required_ram_mb),
+            available_ram_mb: Some(avail_mb),
+            total_ram_mb,
+            gguf_inspected,
+            kv_precision: kv_label,
+            refusal_reason: Some(format!(
+                "preflight refused {}: required ~{required_ram_mb} MiB exceeds available RAM {avail_mb} MiB (total RAM {total_ram_mb} MiB)",
+                spec.model_id
+            )),
+        };
+    }
+
+    ModelFeasibilityReport {
+        model_id: spec.model_id.to_string(),
+        size_bytes: spec.size_bytes,
+        device_model: device_model.to_string(),
+        platform: platform.to_string(),
+        status: ModelFeasibilityStatus::Fits,
+        fits: true,
+        required_ram_mb: Some(required_ram_mb),
+        available_ram_mb: Some(avail_mb),
+        total_ram_mb,
+        gguf_inspected,
+        kv_precision: kv_label,
+        refusal_reason: None,
+    }
+}
+
+/// Evaluate all 5 Selfware cohort models (`FunctionGemma-270M`, `LFM3-1.7B-IQ4_XS_RCO`,
+/// `LFM3-1.7B-Q6_K_SLQ`, `Ternary-Bonsai-2.5-27B-PTQ1_0`, `Inkling-2-Mini-GSQ-RCO-Q2_K_XL`)
+/// against a device profile or live `models_dir`.
+pub fn evaluate_catalog_feasibility(
+    models_dir: Option<&Path>,
+    device_model: &str,
+    platform: &str,
+    total_ram_mb: u64,
+    available_ram_mb: Option<u64>,
+    jetsam_available_ram_mb: Option<u64>,
+    context_len: usize,
+) -> Vec<ModelFeasibilityReport> {
+    BENCHMARK_CATALOG_MODEL_IDS
+        .iter()
+        .map(|&id| {
+            let candidate_path = models_dir.and_then(|dir| {
+                resolve_benchmark_model_spec(id).map(|spec| dir.join(spec.filename))
+            });
+            evaluate_model_feasibility(
+                id,
+                candidate_path.as_deref(),
+                device_model,
+                platform,
+                total_ram_mb,
+                available_ram_mb,
+                jetsam_available_ram_mb,
+                context_len,
+            )
+        })
+        .collect()
+}
+
+fn verify_local_gguf_artifact(spec: &BenchmarkModelSpec, path: &Path) -> Result<(), String> {
+    if spec.pinned_in_privacy {
+        verify_model_file(spec.model_id, path)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    } else {
+        let sym_meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("failed to inspect {}: {e}", path.display()))?;
+        if !sym_meta.file_type().is_file() {
+            return Err("refusing symlinked or non-regular model artifact".to_string());
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        }
+        let mut file = opts
+            .open(path)
+            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+        if meta.len() != spec.size_bytes {
+            return Err(format!(
+                "size mismatch for {}: expected {} bytes, got {} bytes",
+                spec.model_id,
+                spec.size_bytes,
+                meta.len()
+            ));
+        }
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("read error verifying {}: {e}", spec.model_id))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let actual = hex::encode(hasher.finalize());
+        if actual != spec.sha256 {
+            return Err(format!(
+                "SHA-256 mismatch for {}: expected {}, got {actual}",
+                spec.model_id, spec.sha256
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Run an honest preflight + SHA-256 + on-device inference benchmark for any of the 5 models:
+/// `FunctionGemma-270M`, `LFM3-1.7B-IQ4_XS_RCO`, `LFM3-1.7B-Q6_K_SLQ`,
+/// `Ternary-Bonsai-2.5-27B-PTQ1_0`, and `Inkling-2-Mini-GSQ-RCO-Q2_K_XL`.
+///
+/// Guarantees:
+/// - Refuses OOM/Jetsam/LMK mismatches before loading weights (`status = oom_preflight_refused`).
+/// - Rejects `ios_simulator` Jetsam feasibility claims (`status = unsupported`).
+/// - Whenever `status != Measured`, `prefill_tps` and `decode_tps` are strictly `None`.
+/// - `cloud_egress_bytes` is strictly `0`.
+#[allow(clippy::too_many_arguments)]
+pub fn benchmark_local_model(
+    model_id: &str,
+    model_path: Option<&Path>,
+    device_model: &str,
+    platform: &str,
+    total_ram_mb: u64,
+    available_ram_mb: Option<u64>,
+    jetsam_available_ram_mb: Option<u64>,
+    context_len: usize,
+    prompt: &str,
+    max_tokens: usize,
+    pre_energy: Option<EnergyThermalSnapshot>,
+    post_energy: Option<EnergyThermalSnapshot>,
+) -> ModelBenchmarkRecord {
+    let feasibility = evaluate_model_feasibility(
+        model_id,
+        model_path,
+        device_model,
+        platform,
+        total_ram_mb,
+        available_ram_mb,
+        jetsam_available_ram_mb,
+        context_len,
+    );
+    let effective_pre = pre_energy.or_else(|| Some(EnergyThermalSnapshot::host_baseline(platform)));
+
+    if feasibility.status != ModelFeasibilityStatus::Fits {
+        let bench_status = match feasibility.status {
+            ModelFeasibilityStatus::OomPreflightRefused => {
+                ModelBenchmarkStatus::OomPreflightRefused
+            }
+            ModelFeasibilityStatus::Unsupported => ModelBenchmarkStatus::Unsupported,
+            ModelFeasibilityStatus::Fits => unreachable!(),
+        };
+        return ModelBenchmarkRecord {
+            model_id: feasibility.model_id,
+            size_bytes: feasibility.size_bytes,
+            device_model: feasibility.device_model,
+            platform: feasibility.platform,
+            status: bench_status,
+            prefill_tps: None,
+            decode_tps: None,
+            peak_rss_mb: read_process_peak_rss_mb(),
+            pre_energy: effective_pre,
+            post_energy,
+            cloud_egress_bytes: 0,
+            refusal_reason: feasibility.refusal_reason,
+            required_ram_mb: feasibility.required_ram_mb,
+            available_ram_mb: feasibility.available_ram_mb,
+            compute_backend: None,
+            kv_precision: Some(feasibility.kv_precision),
+        }
+        .sanitized();
+    }
+
+    let Some(spec) = resolve_benchmark_model_spec(model_id) else {
+        return ModelBenchmarkRecord {
+            model_id: model_id.to_string(),
+            size_bytes: 0,
+            device_model: device_model.to_string(),
+            platform: platform.to_string(),
+            status: ModelBenchmarkStatus::Unsupported,
+            prefill_tps: None,
+            decode_tps: None,
+            peak_rss_mb: read_process_peak_rss_mb(),
+            pre_energy: effective_pre,
+            post_energy,
+            cloud_egress_bytes: 0,
+            refusal_reason: Some(format!("unknown model_id '{model_id}'")),
+            required_ram_mb: feasibility.required_ram_mb,
+            available_ram_mb: feasibility.available_ram_mb,
+            compute_backend: None,
+            kv_precision: None,
+        }
+        .sanitized();
+    };
+
+    let Some(path) = model_path.filter(|p| p.exists()) else {
+        return ModelBenchmarkRecord {
+            model_id: spec.model_id.to_string(),
+            size_bytes: spec.size_bytes,
+            device_model: device_model.to_string(),
+            platform: platform.to_string(),
+            status: ModelBenchmarkStatus::Unsupported,
+            prefill_tps: None,
+            decode_tps: None,
+            peak_rss_mb: read_process_peak_rss_mb(),
+            pre_energy: effective_pre,
+            post_energy,
+            cloud_egress_bytes: 0,
+            refusal_reason: Some(format!(
+                "GGUF file '{}' is not present on disk for live execution",
+                spec.filename
+            )),
+            required_ram_mb: feasibility.required_ram_mb,
+            available_ram_mb: feasibility.available_ram_mb,
+            compute_backend: None,
+            kv_precision: Some(feasibility.kv_precision),
+        }
+        .sanitized();
+    };
+
+    if let Err(err) = verify_local_gguf_artifact(&spec, path) {
+        return ModelBenchmarkRecord {
+            model_id: spec.model_id.to_string(),
+            size_bytes: spec.size_bytes,
+            device_model: device_model.to_string(),
+            platform: platform.to_string(),
+            status: ModelBenchmarkStatus::Unsupported,
+            prefill_tps: None,
+            decode_tps: None,
+            peak_rss_mb: read_process_peak_rss_mb(),
+            pre_energy: effective_pre,
+            post_energy,
+            cloud_egress_bytes: 0,
+            refusal_reason: Some(format!("model verification failed: {err}")),
+            required_ram_mb: feasibility.required_ram_mb,
+            available_ram_mb: feasibility.available_ram_mb,
+            compute_backend: None,
+            kv_precision: Some(feasibility.kv_precision),
+        }
+        .sanitized();
+    }
+
+    let ctx = context_len.clamp(512, 32_768);
+    let gen_tokens = max_tokens.clamp(1, 256);
+    let user_prompt = if prompt.trim().is_empty() {
+        "Respond briefly with two words: Local ready."
+    } else {
+        prompt.trim()
+    };
+    let messages = vec![NativeChatMessage::new("user", user_prompt)];
+
+    let exec_res: Result<(f64, f64, String, String), String> = match spec.kind {
+        BenchmarkModelKind::FunctionGemma270M => {
+            NativeGemma3Engine::load_with_kv(path, ctx, Some(spec.kv_precision))
+                .map_err(|e| format!("FunctionGemma load failed: {e}"))
+                .and_then(|mut engine| {
+                    let formatted = format_chat_prompt_for_arch("gemma3", &messages, None);
+                    let res = NativeCausalModel::generate_streaming(
+                        &mut engine,
+                        &formatted,
+                        gen_tokens,
+                        0.0,
+                        40,
+                        0.95,
+                        42,
+                        &mut |_| true,
+                    )
+                    .map_err(|e| format!("FunctionGemma inference failed: {e}"))?;
+                    Ok((
+                        res.prompt_tps,
+                        res.decode_tps,
+                        engine.compute_backend().as_str().to_string(),
+                        format!("{:?}", engine.kv_stats().precision),
+                    ))
+                })
+        }
+        BenchmarkModelKind::Lfm3_1Gb | BenchmarkModelKind::Lfm3Slq => {
+            NativeLfm3Engine::load_with_kv(path, ctx, Some(spec.kv_precision))
+                .map_err(|e| format!("LFM3 load failed: {e}"))
+                .and_then(|mut engine| {
+                    let formatted = format_chat_prompt_for_arch("lfm3", &messages, None);
+                    let res = NativeCausalModel::generate_streaming(
+                        &mut engine,
+                        &formatted,
+                        gen_tokens,
+                        0.0,
+                        40,
+                        0.95,
+                        42,
+                        &mut |_| true,
+                    )
+                    .map_err(|e| format!("LFM3 inference failed: {e}"))?;
+                    Ok((
+                        res.prompt_tps,
+                        res.decode_tps,
+                        NativeCausalModel::compute_backend(&engine)
+                            .as_str()
+                            .to_string(),
+                        format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
+                    ))
+                })
+        }
+        BenchmarkModelKind::Bonsai27B => {
+            NativeBonsaiEngine::load_with_kv(path, ctx, Some(spec.kv_precision))
+                .map_err(|e| format!("Ternary-Bonsai load failed: {e}"))
+                .and_then(|mut engine| {
+                    let formatted = format_chat_prompt_for_arch("qwen35", &messages, None);
+                    let res = NativeCausalModel::generate_streaming(
+                        &mut engine,
+                        &formatted,
+                        gen_tokens,
+                        0.0,
+                        40,
+                        0.95,
+                        42,
+                        &mut |_| true,
+                    )
+                    .map_err(|e| format!("Ternary-Bonsai inference failed: {e}"))?;
+                    Ok((
+                        res.prompt_tps,
+                        res.decode_tps,
+                        NativeCausalModel::compute_backend(&engine)
+                            .as_str()
+                            .to_string(),
+                        format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
+                    ))
+                })
+        }
+        BenchmarkModelKind::Inkling2Mini => {
+            NativeInkling2Engine::load_with_kv(path, ctx, Some(spec.kv_precision))
+                .map_err(|e| format!("Inkling-2-Mini load failed: {e}"))
+                .and_then(|mut engine| {
+                    let formatted = NativeCausalModel::format_chat_prompt(&engine, &messages, None);
+                    let res = NativeCausalModel::generate_streaming(
+                        &mut engine,
+                        &formatted,
+                        gen_tokens,
+                        0.0,
+                        40,
+                        0.95,
+                        42,
+                        &mut |_| true,
+                    )
+                    .map_err(|e| format!("Inkling-2-Mini inference failed: {e}"))?;
+                    Ok((
+                        res.prompt_tps,
+                        res.decode_tps,
+                        NativeCausalModel::compute_backend(&engine)
+                            .as_str()
+                            .to_string(),
+                        format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
+                    ))
+                })
+        }
+    };
+
+    let effective_post =
+        post_energy.or_else(|| Some(EnergyThermalSnapshot::host_baseline(platform)));
+    match exec_res {
+        Ok((prefill_tps, decode_tps, backend_label, kv_used)) => ModelBenchmarkRecord {
+            model_id: spec.model_id.to_string(),
+            size_bytes: spec.size_bytes,
+            device_model: device_model.to_string(),
+            platform: platform.to_string(),
+            status: ModelBenchmarkStatus::Measured,
+            prefill_tps: Some(prefill_tps),
+            decode_tps: Some(decode_tps),
+            peak_rss_mb: read_process_peak_rss_mb(),
+            pre_energy: effective_pre,
+            post_energy: effective_post,
+            cloud_egress_bytes: 0,
+            refusal_reason: None,
+            required_ram_mb: feasibility.required_ram_mb,
+            available_ram_mb: feasibility.available_ram_mb,
+            compute_backend: Some(backend_label),
+            kv_precision: Some(kv_used),
+        }
+        .sanitized(),
+        Err(err) => ModelBenchmarkRecord {
+            model_id: spec.model_id.to_string(),
+            size_bytes: spec.size_bytes,
+            device_model: device_model.to_string(),
+            platform: platform.to_string(),
+            status: ModelBenchmarkStatus::Unsupported,
+            prefill_tps: None,
+            decode_tps: None,
+            peak_rss_mb: read_process_peak_rss_mb(),
+            pre_energy: effective_pre,
+            post_energy: effective_post,
+            cloud_egress_bytes: 0,
+            refusal_reason: Some(err),
+            required_ram_mb: feasibility.required_ram_mb,
+            available_ram_mb: feasibility.available_ram_mb,
+            compute_backend: None,
+            kv_precision: Some(feasibility.kv_precision),
+        }
+        .sanitized(),
+    }
+}
+
+fn compact_raw_preview(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut truncated = false;
+    for (count, ch) in raw.chars().enumerate() {
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        match ch {
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
 }
 
 /// Build a small JSON summary of current neural runtime readiness for diagnostics.
@@ -1192,10 +2662,223 @@ pub fn neural_runtime_status_json(rt: &MobileNeuralRuntime) -> Value {
         "router_available": rt.has_router(),
         "builder_loaded": rt.is_builder_loaded(),
         "builder_available": rt.has_builder(),
+        "health_engine_loaded": rt.is_health_engine_loaded(),
+        "health_engine_available": rt.has_health_engine(),
         "grammar_vocab_cached": rt.builder_grammar_vocab.is_some(),
         "last_grammar_stats": rt.last_grammar_stats(),
         "cumulative_grammar_stats": rt.cumulative_grammar_stats(),
         "kv_precision": MOBILE_KV_PRECISION,
         "gpu_backgrounded": rt.is_backgrounded(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apple_a15_functiongemma_missing_closing_brace_and_terminator_recovery() {
+        let turn1 = "Become a private migraine tracker with severity slider and trigger log";
+
+        // 1. Exact A15 drift case: valid `<escape>...<escape>` args with final `}` dropped before `<end_function_call>`.
+        let missing_final_brace = "<start_function_call>call:create_micro_app{prompt:<escape>Become a private migraine tracker with severity slider and trigger log<escape><end_function_call>";
+        let cmd1 = parse_functiongemma_tool_call(missing_final_brace, turn1).expect(
+            "closed <escape> payload missing final '}' before <end_function_call> must parse",
+        );
+        assert_eq!(cmd1.tool, MobileToolName::CreateMicroApp);
+        assert_eq!(cmd1.arguments["prompt"], turn1);
+        assert_eq!(cmd1.routed_by, TIER1_ROUTER_MODEL_ID);
+        assert!(cmd1.confidence < 0.97 && cmd1.confidence >= 0.90);
+
+        // 2. Nested object missing outer `}` (observed when 270M emits nested `prompt:{...}` or `payload:{...}` under FP16 drift).
+        let nested_missing_outer = "<start_function_call>call:run_micro_app_action{app_id:<escape>migraine_log<escape>,action_id:<escape>append_entry<escape>,payload:{severity:7,trigger:<escape>bright screens<escape>}<end_function_call>";
+        let cmd2 = parse_functiongemma_tool_call(nested_missing_outer, "Log severity 7")
+            .expect("nested payload missing outer '}' must parse");
+        assert_eq!(cmd2.tool, MobileToolName::RunMicroAppAction);
+        assert_eq!(cmd2.arguments["app_id"], "migraine_log");
+        assert_eq!(cmd2.arguments["action_id"], "append_entry");
+        assert_eq!(cmd2.arguments["payload"]["severity"], 7);
+        assert_eq!(cmd2.arguments["payload"]["trigger"], "bright screens");
+
+        // 3. Nested object missing two trailing `}}` right before `<end_of_turn>`.
+        let nested_missing_two = "<start_function_call>call:create_micro_app{prompt:{description:<escape>Become a private migraine tracker<escape>,type:<escape>private_app<escape><end_of_turn>";
+        let cmd3 = parse_functiongemma_tool_call(nested_missing_two, turn1)
+            .expect("depth-2 EOS-closed call must recover");
+        assert_eq!(cmd3.tool, MobileToolName::CreateMicroApp);
+        assert_eq!(
+            cmd3.arguments["prompt"]["description"],
+            "Become a private migraine tracker"
+        );
+        assert_eq!(cmd3.arguments["prompt"]["type"], "private_app");
+
+        // 4. Zero-arg call terminated by `<end_of_turn>` instead of `<end_function_call>`.
+        let eot_zero_arg = "<start_function_call>call:check_privacy_ledger<end_of_turn>";
+        let cmd4 = parse_functiongemma_tool_call(eot_zero_arg, "Check privacy ledger")
+            .expect("zero-arg call terminated by <end_of_turn> must parse");
+        assert_eq!(cmd4.tool, MobileToolName::CheckPrivacyLedger);
+        assert_eq!(cmd4.arguments, json!({}));
+
+        // 5. Stray ':' right before '{' (e.g. `call:create_micro_app:{...}`).
+        let stray_colon = "<start_function_call>call:create_micro_app:{prompt:<escape>Build a pomodoro timer<escape>}<end_function_call>";
+        let cmd5 = parse_functiongemma_tool_call(stray_colon, "Build a pomodoro timer")
+            .expect("stray ':' before '{' must parse");
+        assert_eq!(cmd5.tool, MobileToolName::CreateMicroApp);
+        assert_eq!(cmd5.arguments["prompt"], "Build a pomodoro timer");
+
+        // 6. Missing opening '{' with unambiguous closed `<escape>` key-value payload.
+        let braceless_escaped = "<start_function_call>call:create_micro_app prompt:<escape>Become a private migraine tracker<escape>}<end_function_call>";
+        let cmd6 = parse_functiongemma_tool_call(braceless_escaped, turn1)
+            .expect("braceless closed <escape> key-value call must parse");
+        assert_eq!(cmd6.tool, MobileToolName::CreateMicroApp);
+        assert_eq!(
+            cmd6.arguments["prompt"],
+            "Become a private migraine tracker"
+        );
+        assert!(cmd6.confidence < 0.97 && cmd6.confidence >= 0.90);
+
+        // 7. Non-ASCII UTF-8 characters inside bare and JSON-escaped arguments must never panic.
+        let utf8_call = "<start_function_call>call:edit_micro_app{app_id:<escape>migraine_log<escape>,instruction:\"Add café — 💊 tracker\"<end_of_turn>";
+        let cmd7 = parse_functiongemma_tool_call(utf8_call, "Add café tracker")
+            .expect("UTF-8 JSON string missing final '}' before <end_of_turn> must parse");
+        assert_eq!(cmd7.tool, MobileToolName::EditMicroApp);
+        assert_eq!(cmd7.arguments["instruction"], "Add café — 💊 tracker");
+    }
+
+    #[test]
+    fn functiongemma_parser_honestly_rejects_unclosed_escape_truncated_or_malicious_calls() {
+        let reject_cases = [
+            (
+                "unclosed <escape> before '}'",
+                "<start_function_call>call:create_micro_app{prompt:<escape>unclosed}<end_function_call>",
+            ),
+            (
+                "unclosed <escape> without '}'",
+                "<start_function_call>call:create_micro_app{prompt:<escape>unclosed<end_function_call>",
+            ),
+            (
+                "unclosed JSON string",
+                "<start_function_call>call:create_micro_app{prompt:\"unclosed<end_function_call>",
+            ),
+            (
+                "empty unclosed '{'",
+                "<start_function_call>call:create_micro_app{<end_function_call>",
+            ),
+            (
+                "truncated right after colon",
+                "<start_function_call>call:create_micro_app{prompt:<end_function_call>",
+            ),
+            (
+                "empty value before comma",
+                "<start_function_call>call:create_micro_app{prompt:,suggested_id:<escape>m<escape>}<end_function_call>",
+            ),
+            (
+                "unregistered tool missing '}'",
+                "<start_function_call>call:exec_shell{cmd:<escape>id<escape><end_function_call>",
+            ),
+            (
+                "plain prose without <escape> or braces",
+                "<start_function_call>call:create_micro_app I will help you build an app<end_function_call>",
+            ),
+            (
+                "unclosed array inside unclosed object",
+                "<start_function_call>call:run_micro_app_action{app_id:<escape>a<escape>,items:[1,2<end_function_call>",
+            ),
+            (
+                "deeply unbalanced depth > 2",
+                "<start_function_call>call:create_micro_app{a:{b:{c:<escape>x<escape><end_function_call>",
+            ),
+            (
+                "braceless unclosed <escape>",
+                "<start_function_call>call:create_micro_app prompt:<escape>unclosed<end_function_call>",
+            ),
+        ];
+
+        for (label, raw) in reject_cases {
+            assert!(
+                parse_functiongemma_tool_call(raw, "test transcript").is_err(),
+                "honest parser MUST reject case '{label}': {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn router_budget_kv_precision_and_raw_preview_sanitization() {
+        assert_eq!(ROUTER_KV_PRECISION, KvPrecision::Q8_0);
+        const {
+            assert!(ROUTER_MAX_TOKENS >= 128);
+            assert!(ROUTER_MAX_TOKENS <= 512);
+        }
+        assert_eq!(
+            compact_raw_preview("call:create_micro_app{\n\tprompt:\x07ok}", 240),
+            "call:create_micro_app{  prompt:ok}"
+        );
+        let long_utf8 = "é".repeat(300);
+        let preview = compact_raw_preview(&long_utf8, 24);
+        assert!(preview.ends_with("..."));
+        assert_eq!(preview.chars().count(), 27);
+    }
+
+    #[test]
+    #[ignore = "Requires local FunctionGemma 270M GGUF weights in ~/Library/Application Support/selfware/boot"]
+    fn live_functiongemma_q8_0_metal_routes_a15_benchmark_turns_cleanly() {
+        let home = std::env::var("HOME").expect("HOME set");
+        let models_dir = PathBuf::from(home).join("Library/Application Support/selfware/boot");
+        let router_path = models_dir.join(ROUTER_GGUF_FILENAME);
+        if !router_path.exists() {
+            panic!("missing router GGUF at {}", router_path.display());
+        }
+
+        let mut ledger = PrivacyLedger::default();
+        let device =
+            crate::voice_router::probe_host_device_profile(PrivacyMode::SovereignDeviceOnly);
+        let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
+        let report = rt
+            .load_models_from_dir(&models_dir, &mut ledger, &device)
+            .expect("load models");
+        assert!(
+            report.router_loaded,
+            "router should load in DualResident mode"
+        );
+
+        let turn1 = "Become a private migraine tracker with severity slider and trigger log";
+        let out1 = rt
+            .route_voice_with_functiongemma(turn1, None, &[])
+            .expect("turn1 route");
+        println!(
+            "TURN1 mode={:?} backend={} kv={} gen={} raw={:?} cmd={:?}",
+            out1.telemetry.inference_mode,
+            out1.telemetry.compute_backend,
+            out1.telemetry.kv_precision,
+            out1.telemetry.generated_tokens,
+            out1.raw_output,
+            out1.command
+        );
+        assert_eq!(out1.telemetry.inference_mode, InferenceMode::NeuralLive);
+        assert_eq!(out1.command.tool, MobileToolName::CreateMicroApp);
+        assert!(out1.telemetry.fallback_reason.is_none());
+
+        let turn3 = "Add a medication checklist and dark violet theme";
+        let out3 = rt
+            .route_voice_with_functiongemma(
+                turn3,
+                Some("migraine_log"),
+                &["migraine_log".to_string()],
+            )
+            .expect("turn3 route");
+        println!(
+            "TURN3 mode={:?} backend={} kv={} gen={} raw={:?} cmd={:?}",
+            out3.telemetry.inference_mode,
+            out3.telemetry.compute_backend,
+            out3.telemetry.kv_precision,
+            out3.telemetry.generated_tokens,
+            out3.raw_output,
+            out3.command
+        );
+        assert_eq!(out3.telemetry.inference_mode, InferenceMode::NeuralLive);
+        assert!(matches!(
+            out3.command.tool,
+            MobileToolName::EditMicroApp | MobileToolName::CreateMicroApp
+        ));
+        assert!(out3.telemetry.fallback_reason.is_none());
+    }
 }

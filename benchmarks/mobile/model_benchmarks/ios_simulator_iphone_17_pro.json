@@ -1,0 +1,12 @@
+{
+  "target": "ios-sim",
+  "measured_at": "2026-12-06T04:33:55Z",
+  "platform": "ios_simulator",
+  "simulator_udid": "3022F57B-1D74-4F1D-9C58-29E193CEDBFC",
+  "device_model": "iPhone 17 Pro",
+  "xcodebuild_test_passed": true,
+  "jetsam_feasibility_status": "unsupported",
+  "jetsam_gate_reason": "iOS Simulator reports host macOS RAM and omits physical iPhone Jetsam ceilings; Jetsam feasibility is gated on platform != ios_simulator",
+  "cloud_egress_bytes": 0,
+  "xcodebuild_tail": "Test Suite 'SelfwareSubstrateSimulatorTests' passed at 2026-12-05 23:33:55.391.\n\t Executed 12 tests, with 0 failures (0 unexpected) in 3.050 (3.053) seconds\nTest Suite 'SelfwareSubstrateTests.xctest' passed at 2026-12-05 23:33:55.392.\n\t Executed 23 tests, with 0 failures (0 unexpected) in 48.737 (48.745) seconds\nTest Suite 'All tests' passed at 2026-12-05 23:33:55.392.\n\t Executed 23 tests, with 0 failures (0 unexpected) in 48.737 (48.745) seconds\n\nTest session results, code coverage, and logs:\n\t/Users/ivo/Library/Developer/Xcode/DerivedData/SelfwareSubstrate-cmumsmzhitbymvbjokfmwrkzrdpj/Logs/Test/Test-SelfwareSubstrate-2026.12.05_23-33-01--0500.xcresult\n\n** TEST SUCCEEDED **\n\nTesting started\n\n2026-12-05 23:33:55.695 xcodebuild[67109:65439480]  IDETestOperationsObserverDebug: Failure collecting diagnostics from simulator: Process exited with error 72:\n xcrun: error: unable to find utility \"simctl\", not a developer tool or in PATH\n\n2026-12-05 23:33:55.701 xcodebuild[67109:65438298] [MT] IDETestOperationsObserverDebug: 52.296 elapsed -- Testing started completed.\n2026-12-05 23:33:55.701 xcodebuild[67109:65438298] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start\n2026-12-05 23:33:55.701 xcodebuild[67109:65438298] [MT] IDETestOperationsObserverDebug: 52.296 sec, +52.296 sec -- end"
+}

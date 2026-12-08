@@ -137,6 +137,7 @@ private struct VaultSealRecordsBadge: View {
     let thermalThrottled: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @State private var lastSeenCount: Int = 0
     @State private var sealShimmerActive: Bool = false
     @State private var shimmerSweep: CGFloat = -1.0
@@ -147,20 +148,24 @@ private struct VaultSealRecordsBadge: View {
     }
 
     var body: some View {
-        let baseColor = sealShimmerActive ? SelfwarePalette.statusVerified : SelfwarePalette.statusInfo
+        let tintColor = sealShimmerActive ? SelfwarePalette.statusVerified : SelfwarePalette.statusInfo
+        let inkColor = sealShimmerActive ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.chromeAccentInk
+        let backgroundOpacity = colorScheme == .dark
+            ? (sealShimmerActive ? 0.22 : 0.14)
+            : (sealShimmerActive ? 0.10 : 0.06)
         HStack(spacing: 4) {
             if sealShimmerActive {
                 Image(systemName: "lock.fill")
                     .font(.caption2.weight(.bold))
-                    .foregroundStyle(SelfwarePalette.statusVerified)
+                    .foregroundStyle(SelfwarePalette.statusVerifiedInk)
             }
             Text("\(totalRecords) RECORDS")
                 .font(.caption.monospaced().weight(.semibold))
-                .foregroundStyle(baseColor)
+                .foregroundStyle(inkColor)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .background(baseColor.opacity(sealShimmerActive ? 0.22 : 0.14))
+        .background(tintColor.opacity(backgroundOpacity))
         .overlay(
             RoundedRectangle(cornerRadius: 6)
                 .strokeBorder(
@@ -178,7 +183,7 @@ private struct VaultSealRecordsBadge: View {
                                 endPoint: UnitPoint(x: shimmerSweep + 1.0, y: 1.0)
                             )
                         )
-                        : AnyShapeStyle(baseColor.opacity(sealShimmerActive ? 0.92 : 0.45)),
+                        : AnyShapeStyle(tintColor.opacity(sealShimmerActive ? 0.92 : 0.45)),
                     lineWidth: sealShimmerActive ? 1.6 : 1.0
                 )
         )
@@ -225,7 +230,7 @@ private struct VaultSealRecordsBadge: View {
 }
 
 /// Native 120 Hz declarative SwiftUI renderer for versioned `MicroAppBundle` trees.
-/// Renders all 24 `UiNodeKind` primitives directly with SwiftUI + Metal (no WebView or dynamic JS/JIT)
+/// Renders all 25 `UiNodeKind` primitives directly with SwiftUI + Metal (no WebView or dynamic JS/JIT)
 /// and binds every interactive control to `sw_mobile_dispatch_action` + dynamic `accentHex` morphing.
 public struct SubstrateRendererView: View {
     public let bundle: MicroAppBundle
@@ -233,11 +238,13 @@ public struct SubstrateRendererView: View {
     public let inferenceMode: InferenceMode
     public let computeBackend: String?
     public let thermalThrottled: Bool
+    public let viewportOverride: ViewportMetrics?
     @Binding public var appState: [String: String]
     public let onDispatchAction: SubstrateActionDispatcher
     public let onVoicePrompt: (String) -> Void
     public let onRollback: (String) -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var searchQueries: [String: String] = [:]
     @State private var activeTabOverrides: [String: String] = [:]
 
@@ -247,6 +254,7 @@ public struct SubstrateRendererView: View {
         inferenceMode: InferenceMode = .offlineDeterministic,
         computeBackend: String? = nil,
         thermalThrottled: Bool = false,
+        viewportOverride: ViewportMetrics? = nil,
         appState: Binding<[String: String]>,
         onDispatchAction: @escaping SubstrateActionDispatcher,
         onVoicePrompt: @escaping (String) -> Void,
@@ -257,6 +265,7 @@ public struct SubstrateRendererView: View {
         self.inferenceMode = inferenceMode
         self.computeBackend = computeBackend
         self.thermalThrottled = thermalThrottled
+        self.viewportOverride = viewportOverride
         self._appState = appState
         self.onDispatchAction = onDispatchAction
         self.onVoicePrompt = onVoicePrompt
@@ -276,6 +285,7 @@ public struct SubstrateRendererView: View {
             renderedState: bundle.renderedState,
             inferenceMode: .offlineDeterministic,
             thermalThrottled: false,
+            viewportOverride: nil,
             appState: appState,
             onDispatchAction: { actionId, inputs, _, _ in
                 let stringInputs = inputs.mapValues { JsonValue.fromAny($0).stringValue }
@@ -290,8 +300,19 @@ public struct SubstrateRendererView: View {
         renderedState ?? bundle.renderedState
     }
 
+    private var effectiveAccentHex: String? {
+        effectiveRenderedState?.accentHex ?? bundle.accentHex
+    }
+
     private var dynamicAccentColor: Color {
-        Color.fromHexOrAmber(effectiveRenderedState?.accentHex ?? bundle.accentHex)
+        Color.fromHexOrCobalt(effectiveAccentHex)
+    }
+
+    private var dynamicAccentInkColor: Color {
+        SubstrateAppCoordinator.accessibleAccentInkHex(
+            forAccentHex: effectiveAccentHex,
+            colorScheme: colorScheme
+        ).swiftUIColor
     }
 
     private var bundleVersionKey: String {
@@ -313,47 +334,101 @@ public struct SubstrateRendererView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                headerBanner
-                UiNodeView(
-                    node: bundle.ui,
-                    depth: 0,
-                    siblingIndex: 0,
-                    bundleVersionKey: bundleVersionKey,
-                    thermalThrottled: thermalThrottled,
-                    accentColor: dynamicAccentColor,
-                    renderedState: effectiveRenderedState,
-                    appState: $appState,
-                    searchQueries: $searchQueries,
-                    activeTabOverrides: $activeTabOverrides,
-                    onDispatchAction: onDispatchAction,
-                    onVoicePrompt: onVoicePrompt
-                )
+        GeometryReader { geo in
+            let activeViewport = viewportOverride ?? ResponsiveLayoutResolver.fullScreenViewportMetrics(
+                safeAreaSize: geo.size,
+                safeAreaInsets: geo.safeAreaInsets
+            )
+            let templateSpec = ResponsiveLayoutResolver.resolveTemplateSpec(
+                template: effectiveRenderedState?.layoutTemplate ?? bundle.layoutTemplate,
+                viewport: activeViewport
+            )
+            let contentWidth = max(120.0, activeViewport.safeContentWidth() - 32.0)
+
+            ScrollView {
+                TemplateReadableContainer(spec: templateSpec) {
+                    VStack(alignment: .leading, spacing: CGFloat(templateSpec?.spacing ?? 14.0)) {
+                        headerBanner
+                        if let split = ResponsiveLayoutResolver.splitMasterDetailChildren(
+                            root: bundle.ui,
+                            spec: templateSpec
+                        ) {
+                            let splitSpacing = CGFloat(templateSpec?.spacing ?? 16.0)
+                            let usableWidth = max(240.0, CGFloat(contentWidth) - splitSpacing)
+                            let masterWidth = max(160.0, usableWidth * CGFloat(split.ratio))
+                            HStack(alignment: .top, spacing: splitSpacing) {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    ForEach(Array(split.master.enumerated()), id: \.offset) { idx, child in
+                                        UiNodeView(
+                                            node: child,
+                                            depth: 1,
+                                            siblingIndex: idx,
+                                            bundleVersionKey: bundleVersionKey,
+                                            thermalThrottled: thermalThrottled,
+                                            accentColor: dynamicAccentColor,
+                                            renderedState: effectiveRenderedState,
+                                            templateSpec: templateSpec,
+                                            appState: $appState,
+                                            searchQueries: $searchQueries,
+                                            activeTabOverrides: $activeTabOverrides,
+                                            onDispatchAction: onDispatchAction,
+                                            onVoicePrompt: onVoicePrompt
+                                        )
+                                        .withBundleAccentHex(effectiveAccentHex)
+                                    }
+                                }
+                                .frame(width: masterWidth, alignment: .topLeading)
+
+                                VStack(alignment: .leading, spacing: 12) {
+                                    ForEach(Array(split.detail.enumerated()), id: \.offset) { idx, child in
+                                        UiNodeView(
+                                            node: child,
+                                            depth: 1,
+                                            siblingIndex: split.master.count + idx,
+                                            bundleVersionKey: bundleVersionKey,
+                                            thermalThrottled: thermalThrottled,
+                                            accentColor: dynamicAccentColor,
+                                            renderedState: effectiveRenderedState,
+                                            templateSpec: templateSpec,
+                                            appState: $appState,
+                                            searchQueries: $searchQueries,
+                                            activeTabOverrides: $activeTabOverrides,
+                                            onDispatchAction: onDispatchAction,
+                                            onVoicePrompt: onVoicePrompt
+                                        )
+                                        .withBundleAccentHex(effectiveAccentHex)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .topLeading)
+                            }
+                        } else {
+                            UiNodeView(
+                                node: bundle.ui,
+                                depth: 0,
+                                siblingIndex: 0,
+                                bundleVersionKey: bundleVersionKey,
+                                thermalThrottled: thermalThrottled,
+                                accentColor: dynamicAccentColor,
+                                renderedState: effectiveRenderedState,
+                                templateSpec: templateSpec,
+                                appState: $appState,
+                                searchQueries: $searchQueries,
+                                activeTabOverrides: $activeTabOverrides,
+                                onDispatchAction: onDispatchAction,
+                                onVoicePrompt: onVoicePrompt
+                            )
+                            .withBundleAccentHex(effectiveAccentHex)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 24)
             }
-            .padding(16)
-            .padding(.bottom, 84)
+            .environment(\.substrateViewportMetrics, activeViewport)
         }
         .background(SelfwarePalette.canvas.ignoresSafeArea())
         .tint(dynamicAccentColor)
-        .navigationTitle(bundle.name)
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    onRollback(bundle.appId)
-                } label: {
-                    Label("Undo / Rollback Version", systemImage: "arrow.uturn.backward.circle.fill")
-                }
-                .disabled(!bundle.canRollback)
-                .tint(dynamicAccentColor)
-                .accessibilityLabel("Undo or Rollback Micro-App Version")
-                .accessibilityHint(
-                    bundle.canRollback
-                        ? "Atomically reverts \(bundle.name) from version \(bundle.version) to the previous encrypted snapshot."
-                        : "No earlier snapshot is available to roll back."
-                )
-            }
-        }
     }
 
     private var headerBanner: some View {
@@ -391,7 +466,7 @@ public struct SubstrateRendererView: View {
                             Text("Undo -> v\(bundle.previousVersions.last ?? max(1, bundle.version - 1))")
                         }
                         .font(.caption.monospaced().weight(.semibold))
-                        .foregroundStyle(dynamicAccentColor)
+                        .foregroundStyle(dynamicAccentInkColor)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Rollback \(bundle.name) to previous version")
@@ -403,13 +478,13 @@ public struct SubstrateRendererView: View {
         .background(SelfwarePalette.panel)
         .overlay(
             RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(dynamicAccentColor.opacity(0.45), lineWidth: 1)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 }
 
-/// Recursive renderer for a single `UiNode` covering all 24 native widget kinds
+/// Recursive renderer for a single `UiNode` covering all 25 native widget kinds
 /// (bounded to depth 24 for stack safety).
 public struct UiNodeView: View {
     public static let maxRenderDepth = 24
@@ -421,11 +496,17 @@ public struct UiNodeView: View {
     public let thermalThrottled: Bool
     public let accentColor: Color
     public let renderedState: RenderedAppState?
+    public let templateSpec: LayoutTemplateSpec?
     @Binding public var appState: [String: String]
     @Binding public var searchQueries: [String: String]
     @Binding public var activeTabOverrides: [String: String]
     public let onDispatchAction: SubstrateActionDispatcher
     public let onVoicePrompt: (String) -> Void
+
+    @Environment(\.substrateViewportMetrics) private var viewportMetrics
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.self) private var environment
+    private var bundleAccentHex: String? = nil
 
     public init(
         node: UiNode,
@@ -433,8 +514,9 @@ public struct UiNodeView: View {
         siblingIndex: Int = 0,
         bundleVersionKey: String = "",
         thermalThrottled: Bool = false,
-        accentColor: Color = SelfwarePalette.phiAmber,
+        accentColor: Color = SelfwarePalette.chromeAccent,
         renderedState: RenderedAppState? = nil,
+        templateSpec: LayoutTemplateSpec? = nil,
         appState: Binding<[String: String]>,
         searchQueries: Binding<[String: String]> = .constant([:]),
         activeTabOverrides: Binding<[String: String]> = .constant([:]),
@@ -448,6 +530,7 @@ public struct UiNodeView: View {
         self.thermalThrottled = thermalThrottled
         self.accentColor = accentColor
         self.renderedState = renderedState
+        self.templateSpec = templateSpec
         self._appState = appState
         self._searchQueries = searchQueries
         self._activeTabOverrides = activeTabOverrides
@@ -472,7 +555,7 @@ public struct UiNodeView: View {
         switch node.kind {
         case .vStack:
             VStack(alignment: .leading, spacing: CGFloat(node.spacing ?? 12)) {
-                ForEach(Array(node.children.enumerated()), id: \.element.id) { idx, child in
+                ForEach(Array(node.children.enumerated()), id: \.offset) { idx, child in
                     childView(child, siblingIndex: idx)
                         .liquidMaterialize(
                             key: "\(bundleVersionKey)::\(child.id)",
@@ -484,12 +567,35 @@ public struct UiNodeView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
         case .hStack:
-            HStack(alignment: .top, spacing: CGFloat(node.spacing ?? 10)) {
-                ForEach(Array(node.children.enumerated()), id: \.element.id) { idx, child in
-                    childView(child, siblingIndex: idx)
+            if ResponsiveLayoutResolver.shouldWrapHStack(node, viewport: viewportMetrics) {
+                VStack(alignment: .leading, spacing: CGFloat(node.spacing ?? 10)) {
+                    ForEach(Array(node.children.enumerated()), id: \.offset) { idx, child in
+                        childView(child, siblingIndex: idx)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(alignment: .top, spacing: CGFloat(node.spacing ?? 10)) {
+                    ForEach(Array(node.children.enumerated()), id: \.offset) { idx, child in
+                        childView(child, siblingIndex: idx)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+
+        case .grid:
+            ResponsiveGridContainer(
+                node: node,
+                viewport: viewportMetrics,
+                templateSpec: templateSpec
+            ) { idx, child in
+                childView(child, siblingIndex: idx)
+                    .liquidMaterialize(
+                        key: "\(bundleVersionKey)::\(child.id)",
+                        index: idx,
+                        thermalThrottled: thermalThrottled
+                    )
+            }
 
         case .card:
             VStack(alignment: .leading, spacing: 10) {
@@ -503,7 +609,7 @@ public struct UiNodeView: View {
                         .font(.subheadline)
                         .foregroundStyle(SelfwarePalette.textSecondary)
                 }
-                ForEach(Array(node.children.enumerated()), id: \.element.id) { idx, child in
+                ForEach(Array(node.children.enumerated()), id: \.offset) { idx, child in
                     childView(child, siblingIndex: idx)
                 }
             }
@@ -541,7 +647,8 @@ public struct UiNodeView: View {
                 title: node.title,
                 unit: node.unit,
                 points: resolvedChartPoints(maxCount: nil),
-                accentColor: accentColor
+                accentColor: accentColor,
+                accentInkColor: accentInkColor
             )
 
         case .list:
@@ -567,7 +674,9 @@ public struct UiNodeView: View {
                 title: node.title ?? "Timer",
                 initialSeconds: max(1, node.durationSeconds ?? 60),
                 actionId: node.action,
-                accentColor: accentColor,
+                accentColor: prominentButtonTint,
+                prominentForegroundColor: prominentButtonForeground,
+                accentInkColor: borderedButtonInkColor,
                 onSaveSession: { actionId, elapsedSeconds, completed in
                     dispatchWithContext(
                         actionId: actionId,
@@ -597,7 +706,8 @@ public struct UiNodeView: View {
                 title: node.title,
                 unit: node.unit,
                 points: resolvedChartPoints(maxCount: node.maxBars ?? 14),
-                accentColor: resolvedNodeAccent
+                accentColor: resolvedNodeAccent,
+                accentInkColor: resolvedNodeAccentInk
             )
 
         case .checklist:
@@ -609,6 +719,7 @@ public struct UiNodeView: View {
                 checkedField: node.checkedField ?? "checked",
                 canQuickAdd: !(node.addActionId ?? "").isEmpty,
                 accentColor: accentColor,
+                accentInkColor: accentInkColor,
                 onToggle: { itemId, nextChecked in
                     let actionId = node.toggleActionId ?? node.action ?? "toggle_item"
                     let checkedKey = node.checkedField ?? "checked"
@@ -658,19 +769,218 @@ public struct UiNodeView: View {
             thermalThrottled: thermalThrottled,
             accentColor: accentColor,
             renderedState: renderedState,
+            templateSpec: templateSpec,
             appState: $appState,
             searchQueries: $searchQueries,
             activeTabOverrides: $activeTabOverrides,
             onDispatchAction: onDispatchAction,
             onVoicePrompt: onVoicePrompt
         )
+        .withBundleAccentHex(bundleAccentHex)
+    }
+
+    internal func withBundleAccentHex(_ hex: String?) -> UiNodeView {
+        var copy = self
+        copy.bundleAccentHex = hex
+        return copy
+    }
+
+    private var resolvedAccentHexString: String? {
+        if let hex = node.accentHex, !hex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return hex
+        }
+        return bundleAccentHex ?? renderedState?.accentHex
+    }
+
+    private func parsedAccentHex(_ hex: String?) -> HexColor? {
+        guard let raw = hex, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        let sentinel = HexColor(red: -1, green: -1, blue: -1, hex: "")
+        let candidate = HexColor.parse(raw, fallback: sentinel)
+        return candidate.hex.isEmpty ? nil : candidate
+    }
+
+    private var accentInkColor: Color {
+        let resolvedHex = bundleAccentHex ?? renderedState?.accentHex
+        return SubstrateAppCoordinator.accessibleAccentInkHex(
+            forAccentHex: resolvedHex,
+            colorScheme: colorScheme
+        ).swiftUIColor
+    }
+
+    private var prominentButtonTintHex: HexColor {
+        if let parsed = parsedAccentHex(resolvedAccentHexString) {
+            return parsed
+        }
+        return colorScheme == .dark
+            ? SelfwarePalette.darkChromeAccentHex
+            : SelfwarePalette.lightChromeAccentInkHex
+    }
+
+    private var prominentButtonTint: Color {
+        if parsedAccentHex(resolvedAccentHexString) != nil {
+            return resolvedNodeAccent
+        }
+        return SelfwarePalette.chromeAccentInk
+    }
+
+    private var prominentButtonForeground: Color {
+        let bg = prominentButtonTintHex
+        let white = HexColor(red: 1.0, green: 1.0, blue: 1.0, hex: "#FFFFFF")
+        let darkInk = HexColor(red: 0.059, green: 0.090, blue: 0.165, hex: "#0F172A")
+        let whiteRatio = SubstrateAppCoordinator.wcagContrastRatio(white, bg)
+        let darkRatio = SubstrateAppCoordinator.wcagContrastRatio(darkInk, bg)
+        if max(whiteRatio, darkRatio) >= 4.5 {
+            return (whiteRatio >= darkRatio ? white : darkInk).swiftUIColor
+        }
+        return Color.black
+    }
+
+    private func blendHex(_ fg: HexColor, over bg: HexColor, alpha: Double) -> HexColor {
+        HexColor(
+            red: alpha * fg.red + (1.0 - alpha) * bg.red,
+            green: alpha * fg.green + (1.0 - alpha) * bg.green,
+            blue: alpha * fg.blue + (1.0 - alpha) * bg.blue,
+            hex: "#BLEND"
+        )
+    }
+
+    private var voicePromptIconInkColor: Color {
+        let base = parsedAccentHex(bundleAccentHex ?? renderedState?.accentHex)
+            ?? (colorScheme == .dark ? SelfwarePalette.darkChromeAccentHex : SelfwarePalette.lightChromeAccentInkHex)
+        let worstSurface = colorScheme == .dark ? SelfwarePalette.darkPanelAltHex : SelfwarePalette.lightPanelAltHex
+        let worstBg = blendHex(base, over: worstSurface, alpha: 0.10)
+        let minRatio = 4.6
+
+        if colorScheme == .dark {
+            if base.hex == SelfwarePalette.darkChromeAccentHex.hex || base.hex == SelfwarePalette.lightChromeAccentHex.hex {
+                let candidate = SelfwarePalette.darkChromeAccentHex
+                if SubstrateAppCoordinator.wcagContrastRatio(candidate, worstBg) >= minRatio {
+                    return candidate.swiftUIColor
+                }
+            }
+            if SubstrateAppCoordinator.wcagContrastRatio(base, worstBg) >= minRatio {
+                return base.swiftUIColor
+            }
+            var lo = 0.0
+            var hi = 1.0
+            for _ in 0..<24 {
+                let mid = 0.5 * (lo + hi)
+                let candidate = HexColor(
+                    red: base.red + (1.0 - base.red) * mid,
+                    green: base.green + (1.0 - base.green) * mid,
+                    blue: base.blue + (1.0 - base.blue) * mid,
+                    hex: base.hex
+                )
+                if SubstrateAppCoordinator.wcagContrastRatio(candidate, worstBg) >= minRatio {
+                    hi = mid
+                } else {
+                    lo = mid
+                }
+            }
+            return Color(
+                red: base.red + (1.0 - base.red) * hi,
+                green: base.green + (1.0 - base.green) * hi,
+                blue: base.blue + (1.0 - base.blue) * hi
+            )
+        } else {
+            if base.hex == SelfwarePalette.lightChromeAccentHex.hex || base.hex == SelfwarePalette.darkChromeAccentHex.hex {
+                let candidate = SelfwarePalette.lightChromeAccentInkHex
+                if SubstrateAppCoordinator.wcagContrastRatio(candidate, worstBg) >= minRatio {
+                    return candidate.swiftUIColor
+                }
+            }
+            if SubstrateAppCoordinator.wcagContrastRatio(base, worstBg) >= minRatio {
+                return base.swiftUIColor
+            }
+            var lo = 0.0
+            var hi = 1.0
+            for _ in 0..<24 {
+                let mid = 0.5 * (lo + hi)
+                let candidate = HexColor(
+                    red: base.red * mid,
+                    green: base.green * mid,
+                    blue: base.blue * mid,
+                    hex: base.hex
+                )
+                if SubstrateAppCoordinator.wcagContrastRatio(candidate, worstBg) >= minRatio {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+            return Color(red: base.red * lo, green: base.green * lo, blue: base.blue * lo)
+        }
+    }
+
+    private var borderedButtonInkColor: Color {
+        let resolvedHex = bundleAccentHex ?? renderedState?.accentHex
+        let base = SubstrateAppCoordinator.accessibleAccentInkHex(
+            forAccentHex: resolvedHex,
+            colorScheme: colorScheme
+        )
+        let panelBg = colorScheme == .dark ? SelfwarePalette.darkPanelHex : SelfwarePalette.lightPanelHex
+        let minRatio = 4.6
+        if SubstrateAppCoordinator.wcagContrastRatio(base, blendHex(base, over: panelBg, alpha: 0.15)) >= minRatio {
+            return base.swiftUIColor
+        }
+        var lo = 0.0
+        var hi = 1.0
+        if colorScheme == .dark {
+            for _ in 0..<24 {
+                let mid = 0.5 * (lo + hi)
+                let candidate = HexColor(
+                    red: base.red + (1.0 - base.red) * mid,
+                    green: base.green + (1.0 - base.green) * mid,
+                    blue: base.blue + (1.0 - base.blue) * mid,
+                    hex: base.hex
+                )
+                if SubstrateAppCoordinator.wcagContrastRatio(candidate, blendHex(candidate, over: panelBg, alpha: 0.15)) >= minRatio {
+                    hi = mid
+                } else {
+                    lo = mid
+                }
+            }
+            return Color(
+                red: base.red + (1.0 - base.red) * hi,
+                green: base.green + (1.0 - base.green) * hi,
+                blue: base.blue + (1.0 - base.blue) * hi
+            )
+        } else {
+            for _ in 0..<24 {
+                let mid = 0.5 * (lo + hi)
+                let candidate = HexColor(
+                    red: base.red * mid,
+                    green: base.green * mid,
+                    blue: base.blue * mid,
+                    hex: base.hex
+                )
+                if SubstrateAppCoordinator.wcagContrastRatio(candidate, blendHex(candidate, over: panelBg, alpha: 0.15)) >= minRatio {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+            return Color(red: base.red * lo, green: base.green * lo, blue: base.blue * lo)
+        }
     }
 
     private var resolvedNodeAccent: Color {
         if let hex = node.accentHex, !hex.isEmpty {
-            return Color.fromHexOrAmber(hex)
+            return Color.fromHexOrCobalt(hex)
         }
         return accentColor
+    }
+
+    private var resolvedNodeAccentInk: Color {
+        if let hex = node.accentHex, !hex.isEmpty {
+            return SubstrateAppCoordinator.accessibleAccentInkHex(
+                forAccentHex: hex,
+                colorScheme: colorScheme
+            ).swiftUIColor
+        }
+        return accentInkColor
     }
 
     /// Dispatches a declared SWL action while forwarding any active live search query and active tab ID.
@@ -843,7 +1153,7 @@ public struct UiNodeView: View {
         return Text(attributed)
             .font(.body)
             .foregroundStyle(SelfwarePalette.textPrimary)
-            .tint(accentColor)
+            .tint(accentInkColor)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityLabel(source)
     }
@@ -892,7 +1202,7 @@ public struct UiNodeView: View {
                     if let cleanUnit {
                         Text(cleanUnit)
                             .font(.caption.monospaced())
-                            .foregroundStyle(accentColor)
+                            .foregroundStyle(accentInkColor)
                     }
                 }
             }
@@ -901,7 +1211,7 @@ public struct UiNodeView: View {
                 Text(resolvedDelta)
                     .font(.caption.monospaced())
                     .foregroundStyle(
-                        resolvedDelta.hasPrefix("-") ? SelfwarePalette.statusBlocked : SelfwarePalette.statusVerified
+                        resolvedDelta.hasPrefix("-") ? SelfwarePalette.statusBlockedInk : SelfwarePalette.statusVerifiedInk
                     )
             }
         }
@@ -942,7 +1252,7 @@ public struct UiNodeView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10))
             } else {
                 VStack(spacing: 0) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                    ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                         HStack(alignment: .center, spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(item.title)
@@ -1034,7 +1344,7 @@ public struct UiNodeView: View {
                     .font(.headline)
                     .foregroundStyle(SelfwarePalette.textPrimary)
             }
-            ForEach(Array(node.children.enumerated()), id: \.element.id) { idx, child in
+            ForEach(Array(node.children.enumerated()), id: \.offset) { idx, child in
                 childView(child, siblingIndex: idx)
             }
             if let action = node.action, !action.isEmpty {
@@ -1043,11 +1353,12 @@ public struct UiNodeView: View {
                 } label: {
                     Text(node.text ?? "Submit")
                         .font(.callout.weight(.semibold))
+                        .foregroundStyle(prominentButtonForeground)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(accentColor)
+                .tint(prominentButtonTint)
                 .accessibilityLabel(node.text ?? "Submit form")
             }
         }
@@ -1118,11 +1429,12 @@ public struct UiNodeView: View {
         } label: {
             Text(node.title ?? node.text ?? "Run Action")
                 .font(.callout.weight(.semibold))
+                .foregroundStyle(prominentButtonForeground)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
         }
         .buttonStyle(.borderedProminent)
-        .tint(accentColor)
+        .tint(prominentButtonTint)
         .accessibilityLabel(node.title ?? node.text ?? "Action Button")
     }
 
@@ -1134,7 +1446,7 @@ public struct UiNodeView: View {
             HStack(spacing: 8) {
                 Image(systemName: "waveform.circle.fill")
                     .font(.title3)
-                    .foregroundStyle(accentColor)
+                    .foregroundStyle(voicePromptIconInkColor)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(node.title ?? "Speak to Modify")
                         .font(.callout.weight(.semibold))
@@ -1148,7 +1460,8 @@ public struct UiNodeView: View {
             .padding(12)
             .frame(maxWidth: .infinity)
             .foregroundStyle(SelfwarePalette.textPrimary)
-            .background(accentColor.opacity(0.16))
+            .background(accentColor.opacity(0.10))
+            .background(SelfwarePalette.panel)
             .overlay(
                 RoundedRectangle(cornerRadius: 10)
                     .strokeBorder(accentColor, lineWidth: 1)
@@ -1175,7 +1488,7 @@ public struct UiNodeView: View {
             if !tabs.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(tabs) { tab in
+                        ForEach(Array(tabs.enumerated()), id: \.offset) { _, tab in
                             let isSelected = tab.id == selectedTab?.id
                             Button {
                                 withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
@@ -1199,11 +1512,15 @@ public struct UiNodeView: View {
                                 }
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 8)
-                                .foregroundStyle(isSelected ? Color.black : SelfwarePalette.textSecondary)
-                                .background(isSelected ? accentColor : SelfwarePalette.panelAlt)
+                                .foregroundStyle(
+                                    isSelected
+                                        ? prominentButtonForeground
+                                        : SelfwarePalette.textSecondary
+                                )
+                                .background(isSelected ? prominentButtonTint : SelfwarePalette.panelAlt)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 10)
-                                        .strokeBorder(isSelected ? accentColor : SelfwarePalette.hairline, lineWidth: 1)
+                                        .strokeBorder(isSelected ? prominentButtonTint : SelfwarePalette.hairline, lineWidth: 1)
                                 )
                                 .clipShape(RoundedRectangle(cornerRadius: 10))
                             }
@@ -1256,7 +1573,7 @@ public struct UiNodeView: View {
                 Text(formattedDisplay)
                     .font(.callout.monospaced().weight(.bold))
                     .monospacedDigit()
-                    .foregroundStyle(accentColor)
+                    .foregroundStyle(accentInkColor)
             }
             Slider(
                 value: currentBinding,
@@ -1337,7 +1654,7 @@ public struct UiNodeView: View {
                 Text(detailText)
                     .font(.caption.monospaced().weight(.bold))
                     .monospacedDigit()
-                    .foregroundStyle(barTint)
+                    .foregroundStyle(resolvedNodeAccentInk)
             }
             ProgressView(value: ratio, total: 1.0)
                 .tint(barTint)
@@ -1378,13 +1695,15 @@ public struct UiNodeView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(SelfwarePalette.textSecondary)
             }
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 Button {
                     nudge(-stepVal)
                 } label: {
                     Image(systemName: "minus.circle.fill")
                         .font(.title3)
-                        .foregroundStyle(accentColor)
+                        .foregroundStyle(accentInkColor)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Decrease \(node.title ?? "number")")
@@ -1393,6 +1712,7 @@ public struct UiNodeView: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.body.monospaced())
                     .multilineTextAlignment(.center)
+                    .frame(minWidth: 28, maxWidth: .infinity)
                     #if os(iOS)
                     .keyboardType(.decimalPad)
                     #endif
@@ -1402,6 +1722,7 @@ public struct UiNodeView: View {
                     Text(unit)
                         .font(.caption.monospaced().weight(.semibold))
                         .foregroundStyle(SelfwarePalette.textSecondary)
+                        .lineLimit(1)
                 }
 
                 Button {
@@ -1409,7 +1730,9 @@ public struct UiNodeView: View {
                 } label: {
                     Image(systemName: "plus.circle.fill")
                         .font(.title3)
-                        .foregroundStyle(accentColor)
+                        .foregroundStyle(accentInkColor)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Increase \(node.title ?? "number")")
@@ -1443,12 +1766,13 @@ public struct UiNodeView: View {
                     .foregroundStyle(SelfwarePalette.textSecondary)
             }
             Picker(node.title ?? "Select", selection: binding) {
-                ForEach(choices, id: \.self) { option in
+                ForEach(Array(choices.enumerated()), id: \.offset) { _, option in
                     Text(option).tag(option)
                 }
             }
             .pickerStyle(.segmented)
             .tint(accentColor)
+            .frame(maxWidth: .infinity)
             .accessibilityLabel(node.title ?? "Segmented Control")
         }
     }
@@ -1476,16 +1800,49 @@ public struct UiNodeView: View {
             }
         )
 
-        return HStack {
-            DatePicker(
-                node.title ?? "Date",
-                selection: binding,
-                displayedComponents: includeTime ? [.date, .hourAndMinute] : [.date]
-            )
-            .tint(accentColor)
-            .foregroundStyle(SelfwarePalette.textPrimary)
+        return ViewThatFits(in: .horizontal) {
+            HStack {
+                DatePicker(
+                    node.title ?? "Date",
+                    selection: binding,
+                    displayedComponents: includeTime ? [.date, .hourAndMinute] : [.date]
+                )
+                .tint(accentColor)
+                .foregroundStyle(SelfwarePalette.textPrimary)
+            }
+            .frame(minHeight: 44)
+
+            VStack(alignment: .leading, spacing: 6) {
+                if let title = node.title, !title.isEmpty {
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                }
+                DatePicker(
+                    node.title ?? "Date",
+                    selection: binding,
+                    displayedComponents: [.date]
+                )
+                .labelsHidden()
+                .tint(accentColor)
+                .foregroundStyle(SelfwarePalette.textPrimary)
+                .frame(minHeight: 44, alignment: .leading)
+                if includeTime {
+                    DatePicker(
+                        node.title ?? "Time",
+                        selection: binding,
+                        displayedComponents: [.hourAndMinute]
+                    )
+                    .labelsHidden()
+                    .tint(accentColor)
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+                    .frame(minHeight: 44, alignment: .leading)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(SelfwarePalette.panelAlt)
         .overlay(
             RoundedRectangle(cornerRadius: 10)
@@ -1510,6 +1867,7 @@ public struct UiNodeView: View {
                 .textFieldStyle(.plain)
                 .font(.body)
                 .foregroundStyle(SelfwarePalette.textPrimary)
+                .frame(minWidth: 28, maxWidth: .infinity)
                 .submitLabel(.search)
                 .onSubmit {
                     let q = binding.wrappedValue
@@ -1535,6 +1893,8 @@ public struct UiNodeView: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(SelfwarePalette.textMuted)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Clear search")
@@ -1600,6 +1960,7 @@ private struct SubstrateLineChartView: View {
     let unit: String?
     let points: [UiChartPoint]
     let accentColor: Color
+    let accentInkColor: Color
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1613,7 +1974,7 @@ private struct SubstrateLineChartView: View {
                 if let last = points.last {
                     Text(SelfwareUnitFormatter.format(value: String(format: "%.1f", last.value), unit: unit))
                         .font(.caption.monospaced().weight(.semibold))
-                        .foregroundStyle(accentColor)
+                        .foregroundStyle(accentInkColor)
                 }
             }
 
@@ -1656,12 +2017,12 @@ private struct SubstrateLineChartView: View {
                         }
                         .stroke(accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
 
-                        ForEach(Array(points.enumerated()), id: \.element.id) { index, point in
+                        ForEach(Array(points.enumerated()), id: \.offset) { index, point in
                             let x = width * CGFloat(index) / CGFloat(max(points.count - 1, 1))
                             let normalized = (point.value - minVal) / span
                             let y = (height - inset) - CGFloat(normalized) * (height - inset * 2)
                             Circle()
-                                .fill(SelfwarePalette.phiGold)
+                                .fill(accentColor)
                                 .frame(width: 6, height: 6)
                                 .position(x: x, y: y)
                         }
@@ -1699,6 +2060,7 @@ private struct SubstrateBarChartView: View {
     let unit: String?
     let points: [UiChartPoint]
     let accentColor: Color
+    let accentInkColor: Color
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1712,7 +2074,7 @@ private struct SubstrateBarChartView: View {
                 if let maxPoint = points.max(by: { $0.value < $1.value }) {
                     Text("Peak \(SelfwareUnitFormatter.format(value: String(format: "%.1f", maxPoint.value), unit: unit))")
                         .font(.caption.monospaced().weight(.semibold))
-                        .foregroundStyle(accentColor)
+                        .foregroundStyle(accentInkColor)
                 }
             }
 
@@ -1740,7 +2102,7 @@ private struct SubstrateBarChartView: View {
                         .stroke(SelfwarePalette.hairline, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
 
                         HStack(alignment: .bottom, spacing: spacing) {
-                            ForEach(points) { point in
+                            ForEach(Array(points.enumerated()), id: \.offset) { _, point in
                                 let fraction = min(max(point.value / maxVal, 0.04), 1.0)
                                 let barHeight = plotHeight * CGFloat(fraction)
                                 VStack(spacing: 4) {
@@ -1787,6 +2149,7 @@ private struct SubstrateChecklistView: View {
     let checkedField: String
     let canQuickAdd: Bool
     let accentColor: Color
+    let accentInkColor: Color
     let onToggle: (_ itemId: String, _ nextChecked: Bool) -> Void
     let onAdd: (_ text: String) -> Void
 
@@ -1836,7 +2199,7 @@ private struct SubstrateChecklistView: View {
                     let doneCount = rows.filter(\.checked).count
                     Text("\(doneCount)/\(rows.count)")
                         .font(.caption.monospaced().weight(.semibold))
-                        .foregroundStyle(accentColor)
+                        .foregroundStyle(accentInkColor)
                 }
             }
 
@@ -1846,7 +2209,7 @@ private struct SubstrateChecklistView: View {
                     .foregroundStyle(SelfwarePalette.textMuted)
             } else {
                 VStack(spacing: 0) {
-                    ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                    ForEach(Array(rows.enumerated()), id: \.offset) { idx, row in
                         Button {
                             let next = !row.checked
                             localCheckedOverrides[row.id] = next
@@ -1855,7 +2218,7 @@ private struct SubstrateChecklistView: View {
                             HStack(spacing: 10) {
                                 Image(systemName: row.checked ? "checkmark.circle.fill" : "circle")
                                     .font(.title3)
-                                    .foregroundStyle(row.checked ? accentColor : SelfwarePalette.textMuted)
+                                    .foregroundStyle(row.checked ? accentInkColor : SelfwarePalette.textMuted)
                                 Text(row.label)
                                     .font(.body)
                                     .strikethrough(row.checked)
@@ -1887,7 +2250,9 @@ private struct SubstrateChecklistView: View {
                     Button(action: commitQuickAdd) {
                         Image(systemName: "plus.circle.fill")
                             .font(.title2)
-                            .foregroundStyle(accentColor)
+                            .foregroundStyle(accentInkColor)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .disabled(quickAddText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -1919,6 +2284,8 @@ private struct SubstrateTimerView: View {
     let initialSeconds: Int
     let actionId: String?
     let accentColor: Color
+    let prominentForegroundColor: Color
+    let accentInkColor: Color
     let onSaveSession: (_ actionId: String, _ elapsedSeconds: Int, _ completed: Bool) -> Void
 
     @State private var remainingSeconds: Int
@@ -1931,12 +2298,16 @@ private struct SubstrateTimerView: View {
         initialSeconds: Int,
         actionId: String?,
         accentColor: Color,
+        prominentForegroundColor: Color,
+        accentInkColor: Color,
         onSaveSession: @escaping (_ actionId: String, _ elapsedSeconds: Int, _ completed: Bool) -> Void
     ) {
         self.title = title
         self.initialSeconds = initialSeconds
         self.actionId = actionId
         self.accentColor = accentColor
+        self.prominentForegroundColor = prominentForegroundColor
+        self.accentInkColor = accentInkColor
         self.onSaveSession = onSaveSession
         self._remainingSeconds = State(initialValue: initialSeconds)
     }
@@ -1955,13 +2326,16 @@ private struct SubstrateTimerView: View {
                     Text(formattedTime)
                         .font(.title.monospaced().weight(.bold))
                         .monospacedDigit()
-                        .foregroundStyle(remainingSeconds == 0 ? SelfwarePalette.statusVerified : SelfwarePalette.textPrimary)
+                        .foregroundStyle(remainingSeconds == 0 ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.textPrimary)
                 }
                 Spacer()
                 HStack(spacing: 8) {
-                    Button(isRunning ? "Pause" : "Start") {
+                    Button {
                         if remainingSeconds == 0 { remainingSeconds = initialSeconds }
                         isRunning.toggle()
+                    } label: {
+                        Text(isRunning ? "Pause" : "Start")
+                            .foregroundStyle(prominentForegroundColor)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(accentColor)
@@ -1971,6 +2345,7 @@ private struct SubstrateTimerView: View {
                         remainingSeconds = initialSeconds
                     }
                     .buttonStyle(.bordered)
+                    .tint(accentInkColor)
                 }
             }
 
@@ -1984,7 +2359,7 @@ private struct SubstrateTimerView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-                .tint(accentColor)
+                .tint(accentInkColor)
             }
         }
         .padding(12)

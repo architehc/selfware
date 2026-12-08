@@ -30,6 +30,11 @@
 //! - [`native_gemma3`]: Pure-Rust in-process Gemma 3 neural inference engine
 //!   ([`NativeGemma3Engine`], [`EngineKind::InProcessRust`]) with NeoX RoPE,
 //!   5:1 sliding-window + global GQA attention, GEGLU FFN, and tied logits.
+//! - [`native_gemma4`]: Pure-Rust in-process Gemma 4 E4B / MedGemma 2 neural
+//!   inference engine ([`NativeGemma4Engine`]) with Per-Layer Embeddings (PLE),
+//!   heterogeneous local/global head dims (`256`/`512`), `p-RoPE` (`p=0.25`),
+//!   `attention_k_eq_v`, `num_kv_shared_layers`, multimodal validation, and
+//!   ephemeral session zeroization.
 //! - [`native_lfm3`]: Pure-Rust in-process Tier 2 LFM3-1.7B neural inference
 //!   engine ([`NativeLfm3Engine`]) combining causal `ShortConv`, SWA, gated
 //!   GQA, partial RoPE, and paged quantized KV cache (`<1.0 GiB` RSS at 256K).
@@ -78,6 +83,7 @@ pub mod kv_cache;
 pub mod moe_residency;
 pub mod native_bonsai;
 pub mod native_gemma3;
+pub mod native_gemma4;
 pub mod native_inkling2;
 pub mod native_lfm3;
 pub mod native_llama;
@@ -111,8 +117,11 @@ pub use gpu_metal::{
     MetalBatchEncoder, MetalBuffer, MetalComputeBackend, MetalDeviceInfo, MetalMatvecJob, MetalPod,
     MetalWeightRegion,
 };
+#[cfg(unix)]
+pub use gpu_vulkan::verify_vulkan_backend_cpu_parity;
 pub use gpu_vulkan::{
-    VulkanComputeBackend, VulkanDeviceInfo, VulkanKernelKind, VulkanProbeStatus, VulkanVendorFamily,
+    VulkanComputeBackend, VulkanDeviceInfo, VulkanKernelKind, VulkanMatvecJob, VulkanMultiTokenJob,
+    VulkanProbeStatus, VulkanVendorFamily, VulkanWeightRegion,
 };
 pub use hardware_probe::{
     clamp_memory_to_cgroup, has_hardware_vulkan_icd_files, is_m5_metal_quirk_target,
@@ -134,6 +143,7 @@ pub use k_quants::{
     vec_dot_q4_0_q8_0, vec_dot_q4_k_f32, vec_dot_q4_k_q8_0, vec_dot_q5_k_f32, vec_dot_q5_k_q8_0,
     vec_dot_q6_k_q8_0, vec_dot_q8_0_q8_0, vec_dot_row_q8_0, Q8_0Activation,
 };
+pub use k_quants::{verify_sme2_hardware_parity, Sme2HardwareSelftest};
 pub use kv_cache::{
     checkpoint_bytes, measure_kv_bytes, measure_recurrent_state_bytes, recommend_kv_precision,
     resolve_auto_kv_plan, AutoKvSelection, GatedDeltaNetState, KvCache, KvCacheBudgetPlan,
@@ -145,6 +155,11 @@ pub use moe_residency::{
 };
 pub use native_bonsai::{BonsaiConfig, NativeBonsaiEngine};
 pub use native_gemma3::{Gemma3Config, NativeGemma3Engine, NativeGenOptions, NativeGenResult};
+pub use native_gemma4::{
+    Gemma4AudioInput, Gemma4Config, Gemma4Error, Gemma4GenerationOutput, Gemma4ImageInput,
+    Gemma4MultimodalInput, NativeGemma4Engine, GEMMA4_AUDIO_MAX_DURATION_MS,
+    GEMMA4_AUDIO_SAMPLE_RATE_HZ, GEMMA4_VALID_IMAGE_SOFT_TOKENS,
+};
 pub use native_inkling2::{
     format_inkling2_chat_prompt, format_inkling2_chat_prompt_with_effort, Inkling2Config,
     NativeInkling2Engine,
@@ -158,11 +173,11 @@ pub use native_server::{
     DEFAULT_PREFIX_CACHE_IDLE_SECS, NATIVE_ENGINE_LABEL, NATIVE_QUEUE_CAPACITY,
 };
 pub use quant_kernels::{
-    apply_prism_hadamard_activation, bf16_to_f32, dequantize_kv_rotated_q4_0,
+    apply_prism_hadamard_activation, arm64_sme_svl_bytes, bf16_to_f32, dequantize_kv_rotated_q4_0,
     dequantize_ptq1_0_block, dequantize_q2_0_block, dequantize_q4_0_block, dequantize_q6_k_block,
     dequantize_q8_0_block, dequantize_row_f32, detect_cpu_isa, dot_f32_slice, f16_to_f32,
-    f32_to_bf16, f32_to_f16, fwht_normalized_inplace, pack_ptq1_0_block, pack_q2_0_block,
-    permute_gdn_v_tiled_to_grouped, quantize_kv_rotated_q4_0, quantize_q4_0_block,
+    f32_to_bf16, f32_to_f16, fwht_normalized_inplace, host_has_arm64_sme2, pack_ptq1_0_block,
+    pack_q2_0_block, permute_gdn_v_tiled_to_grouped, quantize_kv_rotated_q4_0, quantize_q4_0_block,
     quantize_q8_0_block, resolve_cpu_isa, vec_dot_ptq1_0_f32, vec_dot_q2_0_f32, vec_dot_q4_0_f32,
     vec_dot_q6_k_f32, vec_dot_q8_0_f32, vec_dot_row_f32, CpuIsa, BYTES_Q6_K, QK_Q6_K,
 };

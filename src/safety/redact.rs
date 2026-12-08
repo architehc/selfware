@@ -211,95 +211,104 @@ fn redact_json_argv_array(arr: &mut [serde_json::Value], for_model: bool) -> usi
         s.rsplit(['/', '\\']).next().unwrap_or(s)
     }
 
+    // Track preceding command/subcommand context in a single O(n) forward pass
+    // instead of rescanning `arr[..idx]` on every element.
+    let mut has_httpie = false;
+    let mut has_sshpass = false;
+    let mut has_container = false;
+    let mut has_login = false;
+
     for idx in 0..arr.len().saturating_sub(1) {
         let Some(flag) = arr[idx].as_str() else {
             continue;
         };
-        let flag_lower = flag.to_ascii_lowercase();
-        let flag_norm = flag_lower.replace('_', "-");
 
-        let is_httpie_ctx = arr[..idx].iter().filter_map(|v| v.as_str()).any(|s| {
-            matches!(
-                elem_basename(s).to_ascii_lowercase().as_str(),
-                "http" | "https" | "httpie"
-            )
-        });
+        // Precompute context updates from `arr[idx]` before any mutable borrow of
+        // `arr[idx + 1]`, and apply them after processing `idx` (matching `arr[..idx]`).
+        let base = elem_basename(flag);
+        let mark_httpie = base.eq_ignore_ascii_case("http")
+            || base.eq_ignore_ascii_case("https")
+            || base.eq_ignore_ascii_case("httpie");
+        let mark_sshpass = base.eq_ignore_ascii_case("sshpass");
+        let mark_container = base.eq_ignore_ascii_case("docker")
+            || base.eq_ignore_ascii_case("podman")
+            || base.eq_ignore_ascii_case("nerdctl")
+            || base.eq_ignore_ascii_case("helm")
+            || base.eq_ignore_ascii_case("skopeo")
+            || base.eq_ignore_ascii_case("crane");
+        let mark_login = flag.eq_ignore_ascii_case("login");
 
-        let is_basic_auth_flag = matches!(flag, "-u" | "-U")
-            || matches!(flag_norm.as_str(), "--user" | "--proxy-user" | "--auth")
-            || (flag == "-a" && is_httpie_ctx);
+        if flag.starts_with(['-', '_']) {
+            let flag_norm = (flag.len() > 2).then(|| flag.to_ascii_lowercase().replace('_', "-"));
+            let flag_norm_str = flag_norm.as_deref().unwrap_or("");
 
-        if is_basic_auth_flag {
-            if let Some(next_val) = arr[idx + 1].as_str() {
-                if let Some((user, pass)) = next_val.split_once(':') {
-                    if !(pass.is_empty()
-                        || is_uid_gid_pair(user, pass)
-                        || is_port_or_url(user, pass)
-                        || is_already_redacted(pass)
-                        || (for_model && is_env_template(pass)))
-                    {
-                        let repl = if for_model {
-                            marker("password")
-                        } else {
-                            REDACTED.to_string()
-                        };
-                        arr[idx + 1] = serde_json::Value::String(format!("{user}:{repl}"));
-                        redacted_count += 1;
+            let is_basic_auth_flag = matches!(flag, "-u" | "-U")
+                || matches!(flag_norm_str, "--user" | "--proxy-user" | "--auth")
+                || (flag == "-a" && has_httpie);
+
+            if is_basic_auth_flag {
+                if let Some(next_val) = arr[idx + 1].as_str() {
+                    if let Some((user, pass)) = next_val.split_once(':') {
+                        if !(pass.is_empty()
+                            || is_uid_gid_pair(user, pass)
+                            || is_port_or_url(user, pass)
+                            || is_already_redacted(pass)
+                            || (for_model && is_env_template(pass)))
+                        {
+                            let repl = if for_model {
+                                marker("password")
+                            } else {
+                                REDACTED.to_string()
+                            };
+                            arr[idx + 1] = serde_json::Value::String(format!("{user}:{repl}"));
+                            redacted_count += 1;
+                        }
+                    }
+                }
+            } else {
+                let is_container_login_ctx = has_container && has_login;
+                let secret_kind: Option<&'static str> = if flag_norm_str == "--oauth2-bearer" {
+                    Some("bearer_token")
+                } else if matches!(
+                    flag_norm_str,
+                    "--password"
+                        | "--passwd"
+                        | "--http-password"
+                        | "--http-passwd"
+                        | "--proxy-password"
+                        | "--proxy-passwd"
+                        | "--ftp-password"
+                        | "--ftp-passwd"
+                ) || (flag == "-p" && (has_sshpass || is_container_login_ctx))
+                {
+                    Some("password")
+                } else {
+                    None
+                };
+
+                if let Some(kind) = secret_kind {
+                    if let Some(next_val) = arr[idx + 1].as_str() {
+                        if !(next_val.is_empty()
+                            || is_already_redacted(next_val)
+                            || (for_model && is_env_template(next_val)))
+                        {
+                            let repl = if for_model {
+                                marker(kind)
+                            } else {
+                                REDACTED.to_string()
+                            };
+                            arr[idx + 1] = serde_json::Value::String(repl);
+                            redacted_count += 1;
+                        }
                     }
                 }
             }
-            continue;
         }
 
-        let is_sshpass_ctx = arr[..idx]
-            .iter()
-            .filter_map(|v| v.as_str())
-            .any(|s| elem_basename(s).eq_ignore_ascii_case("sshpass"));
-        let is_container_login_ctx = arr[..idx].iter().filter_map(|v| v.as_str()).any(|s| {
-            matches!(
-                elem_basename(s).to_ascii_lowercase().as_str(),
-                "docker" | "podman" | "nerdctl" | "helm" | "skopeo" | "crane"
-            )
-        }) && arr[..idx]
-            .iter()
-            .filter_map(|v| v.as_str())
-            .any(|s| s.eq_ignore_ascii_case("login"));
-
-        let secret_kind: Option<&'static str> = if flag_norm == "--oauth2-bearer" {
-            Some("bearer_token")
-        } else if matches!(
-            flag_norm.as_str(),
-            "--password"
-                | "--passwd"
-                | "--http-password"
-                | "--http-passwd"
-                | "--proxy-password"
-                | "--proxy-passwd"
-                | "--ftp-password"
-                | "--ftp-passwd"
-        ) || (flag == "-p" && (is_sshpass_ctx || is_container_login_ctx))
-        {
-            Some("password")
-        } else {
-            None
-        };
-
-        if let Some(kind) = secret_kind {
-            if let Some(next_val) = arr[idx + 1].as_str() {
-                if !(next_val.is_empty()
-                    || is_already_redacted(next_val)
-                    || (for_model && is_env_template(next_val)))
-                {
-                    let repl = if for_model {
-                        marker(kind)
-                    } else {
-                        REDACTED.to_string()
-                    };
-                    arr[idx + 1] = serde_json::Value::String(repl);
-                    redacted_count += 1;
-                }
-            }
-        }
+        has_httpie |= mark_httpie;
+        has_sshpass |= mark_sshpass;
+        has_container |= mark_container;
+        has_login |= mark_login;
     }
     redacted_count
 }

@@ -1,0 +1,143 @@
+{
+  "airgap_verified": true,
+  "density_dpi": 480,
+  "device_id": "sim-iphone-17-pro",
+  "device_model": "iPhone 17 Pro",
+  "interfaces": [
+    {
+      "interface": "audio_mic",
+      "mapped_tools": [],
+      "observed_source": "live_ios_simulator",
+      "platform_restriction": "iOS Simulator typically lacks on-device SFSpeechRecognizer offline packs; VoiceGuide falls back to local 16 kHz PCM capture.",
+      "status": "hardware_absent"
+    },
+    {
+      "interface": "audio_speaker",
+      "mapped_tools": [
+        {
+          "app_builder_hint": "Synthesize short progress cues or explicit readouts via offline AVSpeechSynthesizer voices.",
+          "category": "voice",
+          "permission_key": "none",
+          "requires_foreground": false,
+          "tool_name": "tts_speak_offline"
+        }
+      ],
+      "observed_source": "live_ios_simulator",
+      "status": "available"
+    },
+    {
+      "interface": "haptics",
+      "mapped_tools": [],
+      "observed_source": "live_ios_simulator",
+      "platform_restriction": "Physical sensor/actuator absent on iOS Simulator host.",
+      "status": "hardware_absent"
+    },
+    {
+      "interface": "camera_optical",
+      "mapped_tools": [],
+      "observed_source": "live_ios_simulator",
+      "status": "hardware_absent"
+    },
+    {
+      "interface": "imu_motion",
+      "mapped_tools": [],
+      "observed_source": "live_ios_simulator",
+      "platform_restriction": "Physical sensor/actuator absent on iOS Simulator host.",
+      "status": "hardware_absent"
+    },
+    {
+      "interface": "environment_sensors",
+      "mapped_tools": [],
+      "observed_source": "live_ios_simulator",
+      "platform_restriction": "iOS CoreMotion CMAltimeter exposes barometer/relative-altitude only; raw ambient light, ambient temperature, and humidity APIs are unavailable to third-party apps.",
+      "status": "hardware_absent"
+    },
+    {
+      "interface": "ble_gatt",
+      "mapped_tools": [],
+      "observed_source": "live_ios_simulator",
+      "platform_restriction": "CoreBluetooth exposes opaque per-app CBPeripheral UUIDs only; raw Bluetooth MAC addresses are hidden by iOS.",
+      "status": "hardware_absent"
+    },
+    {
+      "interface": "nfc_ndef",
+      "mapped_tools": [],
+      "observed_source": "live_ios_simulator",
+      "platform_restriction": "CoreNFC requires an interactive modal bottom sheet for each scan/write; silent background NDEF polling is blocked, and NFC hardware is absent on iPad and iOS Simulator.",
+      "status": "hardware_absent"
+    },
+    {
+      "interface": "usb_host",
+      "mapped_tools": [],
+      "observed_source": "live_ios_simulator",
+      "platform_restriction": "iOS sandbox blocks raw USB Host transfers (CDC-ACM serial, HID, vendor-specific 0xFF) without Apple MFi or DriverKit entitlements; only standard Audio/MIDI/Storage/UVC classes via system frameworks.",
+      "status": "hardware_absent"
+    },
+    {
+      "interface": "biometric_hsm",
+      "mapped_tools": [
+        {
+          "app_builder_hint": "Gate sensitive vault actions behind Secure Enclave Face ID / Touch ID.",
+          "category": "security",
+          "permission_key": "NSFaceIDUsageDescription",
+          "requires_foreground": true,
+          "tool_name": "biometric_vault_gate"
+        }
+      ],
+      "observed_source": "live_ios_simulator",
+      "platform_restriction": "Face ID / Touch ID + Secure Enclave require NSFaceIDUsageDescription; Simulator uses virtualized enrollment without physical Secure Enclave hardware.",
+      "status": "available"
+    },
+    {
+      "interface": "local_gnss",
+      "mapped_tools": [],
+      "observed_source": "live_ios_simulator",
+      "platform_restriction": "Physical sensor/actuator absent on iOS Simulator host.",
+      "status": "hardware_absent"
+    },
+    {
+      "interface": "system_telemetry",
+      "mapped_tools": [
+        {
+          "app_builder_hint": "Read local RAM, Jetsam headroom, thermal state, storage capacity, and coarse battery state.",
+          "category": "diagnostics",
+          "permission_key": "none",
+          "requires_foreground": false,
+          "tool_name": "system_telemetry_read"
+        }
+      ],
+      "observed_source": "live_ios_simulator",
+      "platform_restriction": "iOS Jetsam enforces a hard per-process dirty-RAM ceiling; instantaneous battery current (uA), energy counter (nWh), and battery temperature (C) are private on stock iOS.",
+      "status": "available"
+    }
+  ],
+  "logical_height": 874,
+  "logical_width": 402,
+  "manufacturer": "Apple",
+  "os_version": "iOS 26.5 (Simulator)",
+  "platform": "ios_simulator",
+  "refresh_rate_hz": 60,
+  "safe_area_bottom_dp": 34,
+  "safe_area_top_dp": 62,
+  "saga_specific": [],
+  "screen_height_px": 2622,
+  "screen_width_px": 1206,
+  "soc_or_platform": "apple-simulator-arm64",
+  "total_ram_mb": 98304,
+  "viewport_class": "flagship",
+  "voice_probe": {
+    "airgap_verified": true,
+    "offline_tts_sample_voices": [
+      "Samantha (en-US)",
+      "Albert (en-US)",
+      "Bad News (en-US)",
+      "Bahh (en-US)",
+      "Bells (en-US)"
+    ],
+    "offline_tts_status": "available",
+    "offline_tts_voice_count": 68,
+    "on_device_stt_available": true,
+    "stt_fallback_mode": "on_device_sfspeech"
+  },
+  "measurement_source": "live_ios_simulator"
+}

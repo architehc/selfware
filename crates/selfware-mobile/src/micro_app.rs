@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::layout::{AppLayoutTemplate, ResponsiveColumns, ResponsiveSpan};
+use crate::peripherals::PeripheralInterface;
 use crate::privacy::{classify_endpoint_privacy_tier, EndpointPrivacyTier, PrivacyMode};
 
 /// Maximum permitted nesting depth for a declarative [`UiNode`] tree.
@@ -91,6 +93,137 @@ pub enum MicroAppError {
     },
 }
 
+/// Semantic trajectory polarity for an [`AmbientCurveBackdrop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CurvePolarity {
+    /// Calm upward trajectory (Mineral Emerald `#059669` / Luminous Seafoam `#34D399`).
+    Rising,
+    /// Quiet equilibrium trajectory (Cool Alpine Slate `#64748B` / Mist Slate `#94A3B8`).
+    Flat,
+    /// Gentle cautionary pullback (Muted Terracotta `#B91C1C` / Warm Signal Rose `#F87171`).
+    Drawdown,
+    /// High-drama swing (Steel Cobalt `#2563EB` / Glacial Blue `#60A5FA`).
+    Volatile,
+}
+
+/// Minimum subtle opacity permitted for [`AmbientCurveBackdrop`] to preserve visibility.
+pub const AMBIENT_CURVE_MIN_INTENSITY: f32 = 0.04;
+/// Maximum subtle opacity permitted for [`AmbientCurveBackdrop`] to guarantee WCAG AAA foreground contrast.
+pub const AMBIENT_CURVE_MAX_INTENSITY: f32 = 0.22;
+/// Maximum number of normalized trajectory samples on an [`AmbientCurveBackdrop`].
+pub const AMBIENT_CURVE_MAX_POINTS: usize = 128;
+
+/// Subtle, unmarked episodic-memory performance curve rendered full-bleed behind the fullscreen canvas.
+///
+/// Strictly decorative and non-interactive (`allowsHitTesting(false)` / `invisibleToUser()`):
+/// zero axis lines, zero tick marks, zero legend boxes, with clamped opacity (`0.04..=0.22`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AmbientCurveBackdrop {
+    /// Normalized `0.0..=1.0` trajectory samples over the observed period (min 2, max 128).
+    pub normalized_points: Vec<f32>,
+    /// Semantic trajectory polarity derived from first-to-last delta and swing.
+    pub polarity: CurvePolarity,
+    /// Subtle wash intensity clamped to `0.04..=0.22` to preserve WCAG AAA foreground contrast.
+    pub intensity: f32,
+    /// Optional local asset/metric identifier (never rendered as noisy axis text on the backdrop).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_subject: Option<String>,
+    /// Observed period window (e.g., `"24h"`, `"7d"`, `"30d"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_label: Option<String>,
+}
+
+impl AmbientCurveBackdrop {
+    /// Deterministically normalize a local numeric series into an [`AmbientCurveBackdrop`].
+    ///
+    /// Returns `None` when fewer than 2 finite samples are provided.
+    pub fn from_series(
+        raw_values: &[f64],
+        observed_subject: Option<String>,
+        window_label: Option<String>,
+    ) -> Option<Self> {
+        let finite: Vec<f64> = raw_values
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .collect();
+        if finite.len() < 2 {
+            return None;
+        }
+        // Downsample deterministically if > 128 samples.
+        let sampled: Vec<f64> = if finite.len() <= AMBIENT_CURVE_MAX_POINTS {
+            finite
+        } else {
+            let last_idx = finite.len() - 1;
+            (0..AMBIENT_CURVE_MAX_POINTS)
+                .map(|i| {
+                    let pos = (i * last_idx) / (AMBIENT_CURVE_MAX_POINTS - 1);
+                    finite[pos]
+                })
+                .collect()
+        };
+
+        let min_v = sampled.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_v = sampled.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let span = max_v - min_v;
+
+        let normalized_points: Vec<f32> = if span.abs() < 1e-9 {
+            vec![0.5; sampled.len()]
+        } else {
+            sampled
+                .iter()
+                .map(|v| (((*v - min_v) / span).clamp(0.0, 1.0)) as f32)
+                .collect()
+        };
+
+        let first = sampled[0];
+        let last = sampled[sampled.len() - 1];
+        let net_delta = last - first;
+        let step_travel: f64 = sampled.windows(2).map(|w| (w[1] - w[0]).abs()).sum();
+        let net_norm = if span.abs() < 1e-9 {
+            0.0
+        } else {
+            net_delta / span
+        };
+        let path_ratio = if net_delta.abs() > 1e-9 {
+            step_travel / net_delta.abs()
+        } else if span.abs() > 1e-9 {
+            10.0
+        } else {
+            0.0
+        };
+
+        let polarity = if span.abs() < 1e-9 || (net_norm.abs() < 0.08 && step_travel <= span * 1.4)
+        {
+            CurvePolarity::Flat
+        } else if path_ratio >= 2.8 && sampled.len() >= 4 {
+            CurvePolarity::Volatile
+        } else if net_norm >= 0.08 {
+            CurvePolarity::Rising
+        } else if net_norm <= -0.08 {
+            CurvePolarity::Drawdown
+        } else {
+            CurvePolarity::Flat
+        };
+
+        let intensity: f32 = match polarity {
+            CurvePolarity::Rising => 0.12,
+            CurvePolarity::Flat => 0.08,
+            CurvePolarity::Drawdown => 0.10,
+            CurvePolarity::Volatile => 0.12,
+        };
+
+        Some(Self {
+            normalized_points,
+            polarity,
+            intensity: intensity.clamp(AMBIENT_CURVE_MIN_INTENSITY, AMBIENT_CURVE_MAX_INTENSITY),
+            observed_subject,
+            window_label,
+        })
+    }
+}
+
 /// Complete declarative Micro-App bundle persisted inside the encrypted vault.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MicroAppBundle {
@@ -105,6 +238,12 @@ pub struct MicroAppBundle {
     /// Optional accent color hex string (`#RRGGBB`) applied to native theme highlights.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accent_hex: Option<String>,
+    /// Optional declarative app layout template preset guiding responsive screen arrangement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_template: Option<AppLayoutTemplate>,
+    /// Optional unmarked episodic-memory performance curve rendered behind the fullscreen canvas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambient_curve: Option<AmbientCurveBackdrop>,
     /// Declarative SWL triggers, local-only actions, and deterministic guardrails.
     pub swl_workflow: SwlMobileWorkflow,
     /// Root declarative native widget tree (SwiftUI / Jetpack Compose).
@@ -168,7 +307,30 @@ pub enum UiNode {
         /// Optional horizontal spacing in logical points/dp.
         #[serde(default)]
         spacing: Option<u16>,
+        /// When `true`, compact viewports (`< 390pt`) wrap or stack children vertically instead of squeezing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wrap_on_compact: Option<bool>,
         /// Ordered child widgets.
+        #[serde(default)]
+        children: Vec<UiNode>,
+    },
+    /// Responsive multi-column grid layout container adapting across viewport breakpoints.
+    Grid {
+        /// Unique node identifier within the bundle.
+        id: String,
+        /// Optional responsive column configuration (integer shorthand or per-breakpoint object).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        columns: Option<ResponsiveColumns>,
+        /// Optional minimum child card width in logical points/dp for adaptive wrapping.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_item_width: Option<f32>,
+        /// Optional grid spacing in logical points/dp (defaults to `12.0` when omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spacing: Option<f32>,
+        /// Optional per-child column spans aligned by child index.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spans: Option<Vec<ResponsiveSpan>>,
+        /// Ordered child widgets arranged in the grid.
         #[serde(default)]
         children: Vec<UiNode>,
     },
@@ -497,6 +659,7 @@ impl UiNode {
         match self {
             Self::VStack { id, .. }
             | Self::HStack { id, .. }
+            | Self::Grid { id, .. }
             | Self::Card { id, .. }
             | Self::Text { id, .. }
             | Self::Markdown { id, .. }
@@ -699,6 +862,21 @@ pub enum SwlAction {
         /// Input field name carrying the new value.
         value_field: String,
     },
+    /// Invoke a hardware peripheral command gated by `PeripheralPolicyEngine` (`0 B` egress).
+    InvokePeripheral {
+        /// Unique action identifier.
+        id: String,
+        /// Target peripheral interface wire identifier (e.g., `"ble_gatt"`, `"nfc_ndef"`).
+        interface: String,
+        /// Canonical peripheral tool or typed `PeripheralCommand` name.
+        command: String,
+        /// JSON-encoded command payload (`"{}"` when empty).
+        #[serde(default)]
+        payload_json: String,
+        /// Optional `MicroAppDataStore::kv` destination key updated upon authorized execution.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_state_key: Option<String>,
+    },
 }
 
 impl SwlAction {
@@ -713,7 +891,8 @@ impl SwlAction {
             | Self::DeleteRecord { id, .. }
             | Self::ToggleRecordField { id, .. }
             | Self::IncrementField { id, .. }
-            | Self::SetStateValue { id, .. } => id,
+            | Self::SetStateValue { id, .. }
+            | Self::InvokePeripheral { id, .. } => id,
         }
     }
 }
@@ -801,6 +980,45 @@ pub fn validate_micro_app_bundle(
     check_non_empty_and_safe("description", &bundle.description, privacy_mode)?;
     if let Some(hex_color) = &bundle.accent_hex {
         check_hex_color("accent_hex", hex_color)?;
+    }
+    if let Some(curve) = &bundle.ambient_curve {
+        if curve.normalized_points.len() < 2
+            || curve.normalized_points.len() > AMBIENT_CURVE_MAX_POINTS
+        {
+            return Err(MicroAppError::InvalidField {
+                field: "ambient_curve.normalized_points".to_string(),
+                reason: format!(
+                    "must contain between 2 and {AMBIENT_CURVE_MAX_POINTS} samples (got {})",
+                    curve.normalized_points.len()
+                ),
+            });
+        }
+        for (idx, pt) in curve.normalized_points.iter().enumerate() {
+            if !pt.is_finite() || *pt < 0.0 || *pt > 1.0 {
+                return Err(MicroAppError::InvalidField {
+                    field: format!("ambient_curve.normalized_points[{idx}]"),
+                    reason: format!("point must be finite within 0.0..=1.0 (got {pt})"),
+                });
+            }
+        }
+        if !curve.intensity.is_finite()
+            || curve.intensity < AMBIENT_CURVE_MIN_INTENSITY
+            || curve.intensity > AMBIENT_CURVE_MAX_INTENSITY
+        {
+            return Err(MicroAppError::InvalidField {
+                field: "ambient_curve.intensity".to_string(),
+                reason: format!(
+                    "intensity must be finite within {AMBIENT_CURVE_MIN_INTENSITY}..={AMBIENT_CURVE_MAX_INTENSITY} (got {})",
+                    curve.intensity
+                ),
+            });
+        }
+        if let Some(subject) = &curve.observed_subject {
+            check_non_empty_and_safe("ambient_curve.observed_subject", subject, privacy_mode)?;
+        }
+        if let Some(window) = &curve.window_label {
+            check_non_empty_and_safe("ambient_curve.window_label", window, privacy_mode)?;
+        }
     }
     check_non_empty_and_safe("created_by_model", &bundle.created_by_model, privacy_mode)?;
     check_non_empty_and_safe("kv_precision", &bundle.kv_precision, privacy_mode)?;
@@ -921,6 +1139,37 @@ pub fn validate_micro_app_bundle(
             } => {
                 check_identifier_field(&format!("{prefix}.key"), key)?;
                 check_identifier_field(&format!("{prefix}.value_field"), value_field)?;
+            }
+            SwlAction::InvokePeripheral {
+                interface,
+                command,
+                payload_json,
+                target_state_key,
+                ..
+            } => {
+                if PeripheralInterface::from_wire(interface).is_none() {
+                    return Err(MicroAppError::InvalidField {
+                        field: format!("{prefix}.interface"),
+                        reason: format!("unknown peripheral interface '{interface}'"),
+                    });
+                }
+                check_identifier_field(&format!("{prefix}.command"), command)?;
+                check_safe_text(
+                    &format!("{prefix}.payload_json"),
+                    payload_json,
+                    privacy_mode,
+                )?;
+                if !payload_json.trim().is_empty() {
+                    serde_json::from_str::<serde_json::Value>(payload_json).map_err(|err| {
+                        MicroAppError::InvalidField {
+                            field: format!("{prefix}.payload_json"),
+                            reason: format!("must be valid JSON: {err}"),
+                        }
+                    })?;
+                }
+                if let Some(target_key) = target_state_key {
+                    check_identifier_field(&format!("{prefix}.target_state_key"), target_key)?;
+                }
             }
         }
     }
@@ -1131,6 +1380,12 @@ pub fn serialize_swl_manifest(bundle: &MicroAppBundle) -> String {
     if let Some(accent) = &bundle.accent_hex {
         out.push_str(&format!("  accent_hex: \"{accent}\"\n"));
     }
+    if let Some(template) = bundle.layout_template {
+        out.push_str(&format!(
+            "  layout_template: \"{}\"\n",
+            template.wire_name()
+        ));
+    }
 
     out.push_str("  triggers: [\n");
     for trigger in &bundle.swl_workflow.triggers {
@@ -1243,6 +1498,21 @@ pub fn serialize_swl_manifest(bundle: &MicroAppBundle) -> String {
                     "    {id}: set_state_value({key} <- {value_field})\n"
                 ));
             }
+            SwlAction::InvokePeripheral {
+                id,
+                interface,
+                command,
+                target_state_key,
+                ..
+            } => {
+                let target_note = target_state_key
+                    .as_deref()
+                    .map(|k| format!(" -> kv:{k}"))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "    {id}: invoke_peripheral({interface}, {command}{target_note})\n"
+                ));
+            }
         }
     }
     out.push_str("  ]\n");
@@ -1346,6 +1616,7 @@ pub fn measure_ui_tree(node: &UiNode) -> (usize, usize) {
         match node {
             UiNode::VStack { children, .. }
             | UiNode::HStack { children, .. }
+            | UiNode::Grid { children, .. }
             | UiNode::Card { children, .. }
             | UiNode::Form { children, .. } => {
                 for child in children {
@@ -1406,6 +1677,75 @@ fn validate_ui_node(
 
     match node {
         UiNode::VStack { children, .. } | UiNode::HStack { children, .. } => {
+            for (idx, child) in children.iter().enumerate() {
+                validate_ui_node(
+                    child,
+                    depth + 1,
+                    &format!("{path}.children[{idx}]"),
+                    privacy_mode,
+                    action_ids,
+                    node_ids,
+                    button_ids,
+                    total_nodes,
+                )?;
+            }
+        }
+        UiNode::Grid {
+            columns,
+            min_item_width,
+            spacing,
+            spans,
+            children,
+            ..
+        } => {
+            if let Some(cols) = columns {
+                for (tier, count) in [
+                    ("compact", cols.compact),
+                    ("flagship", cols.flagship),
+                    ("foldable", cols.foldable),
+                    ("tablet", cols.tablet),
+                ] {
+                    if !(1..=12).contains(&count) {
+                        return Err(MicroAppError::InvalidField {
+                            field: format!("{path}.columns.{tier}"),
+                            reason: format!("grid column count {count} must be within 1..=12"),
+                        });
+                    }
+                }
+            }
+            if let Some(min_w) = min_item_width {
+                if !min_w.is_finite() || *min_w <= 0.0 {
+                    return Err(MicroAppError::InvalidField {
+                        field: format!("{path}.min_item_width"),
+                        reason: "min_item_width must be finite and > 0".to_string(),
+                    });
+                }
+            }
+            if let Some(gap) = spacing {
+                if !gap.is_finite() || *gap < 0.0 {
+                    return Err(MicroAppError::InvalidField {
+                        field: format!("{path}.spacing"),
+                        reason: "spacing must be finite and >= 0".to_string(),
+                    });
+                }
+            }
+            if let Some(span_list) = spans {
+                for (idx, sp) in span_list.iter().enumerate() {
+                    for (tier, count) in [
+                        ("compact", sp.compact),
+                        ("flagship", sp.flagship),
+                        ("foldable", sp.foldable),
+                        ("tablet", sp.tablet),
+                    ] {
+                        if !(1..=12).contains(&count) {
+                            return Err(MicroAppError::InvalidField {
+                                field: format!("{path}.spans[{idx}].{tier}"),
+                                reason: format!("grid span {count} must be within 1..=12"),
+                            });
+                        }
+                    }
+                }
+            }
             for (idx, child) in children.iter().enumerate() {
                 validate_ui_node(
                     child,
@@ -1916,6 +2256,21 @@ fn require_action(
         });
     }
     Ok(())
+}
+
+pub(crate) fn check_safe_text_for_runtime(
+    field: &str,
+    value: &str,
+    privacy_mode: PrivacyMode,
+) -> Result<(), MicroAppError> {
+    check_safe_text(field, value, privacy_mode)
+}
+
+pub(crate) fn check_identifier_field_for_runtime(
+    field: &str,
+    value: &str,
+) -> Result<(), MicroAppError> {
+    check_identifier_field(field, value)
 }
 
 fn check_identifier_field(field: &str, value: &str) -> Result<(), MicroAppError> {

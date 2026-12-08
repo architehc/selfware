@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Selfware Substrate iOS Privacy Manifest (Apple ITMS-91053 / Required Reason APIs).
+
+  Copy this file into:
+    mobile/ios/SelfwareSubstrateApp/Resources/PrivacyInfo.xcprivacy
+  and add it to the `SelfwareSubstrate` target sources/resources in
+  `mobile/ios/SelfwareSubstrateApp/project.yml` so Xcode bundles it at:
+    SelfwareSubstrate.app/PrivacyInfo.xcprivacy
+
+  Audit Notes (verified against mobile/ios + statically linked libselfware_mobile.a):
+  - NSPrivacyAccessedAPICategoryFileTimestamp (C617.1):
+      Required because Rust `std::fs::symlink_metadata` / `File::metadata`
+      (crates/selfware-mobile/src/privacy.rs, neural.rs, vault.rs) and Swift
+      `FileManager` call Darwin `lstat`/`fstat`/`stat` strictly inside the app
+      sandbox container for GGUF symlink checks and atomic vault snapshots.
+  - NSPrivacyAccessedAPICategorySystemBootTime (35F9.1):
+      Required because Rust `std::time::Instant::now()` (jepa_predictor.rs,
+      peripherals.rs, ffi.rs) queries monotonic uptime (`mach_absolute_time` /
+      `clock_gettime`) solely to measure elapsed in-app operation latency.
+  - CONDITIONAL ENTRIES (do NOT enable unless actually called in the iOS binary):
+      1) NSPrivacyAccessedAPICategoryDiskSpace -> Reasons `E174.1` (display free
+         storage to the user) and/or `85F4.1` (verify available space before
+         writing 273 MiB-1.59 GiB GGUF weights). Add if `ModelManagerView` or
+         iOS `SystemTelemetry` adds `volumeAvailableCapacityForImportantUsageKey`
+         or `statfs`.
+      2) NSPrivacyAccessedAPICategoryUserDefaults -> Reason `CA92.1` (app-only
+         preferences). Currently unused (`@AppStorage`/`UserDefaults` count = 0).
+-->
+<plist version="1.0">
+<dict>
+	<key>NSPrivacyTracking</key>
+	<false/>
+	<key>NSPrivacyTrackingDomains</key>
+	<array/>
+	<key>NSPrivacyCollectedDataTypes</key>
+	<array/>
+	<key>NSPrivacyAccessedAPITypes</key>
+	<array>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryFileTimestamp</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>C617.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategorySystemBootTime</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>35F9.1</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

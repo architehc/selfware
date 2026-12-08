@@ -1,6 +1,7 @@
 import Foundation
 import SelfwareCoreBridge
 import SelfwareSubstrateUI
+import SwiftUI
 import XCTest
 
 final class PhiMascotTests: XCTestCase {
@@ -286,5 +287,258 @@ final class PhiMascotTests: XCTestCase {
             ),
             .idle
         )
+    }
+
+    // MARK: - M2 Architectural Theme, Dual-Scale LOD, Almond Eyes & 6-State Tests
+
+    func testArchitecturalLightAndDarkPaletteTokensAndZeroOrangeChrome() {
+        XCTAssertEqual(SelfwarePalette.lightCanvasHex.hex, "#F8F9FA")
+        XCTAssertEqual(SelfwarePalette.darkCanvasHex.hex, "#0A0C0F")
+        XCTAssertEqual(SelfwarePalette.lightPanelHex.hex, "#FFFFFF")
+        XCTAssertEqual(SelfwarePalette.darkPanelHex.hex, "#111418")
+        XCTAssertEqual(SelfwarePalette.lightPanelAltHex.hex, "#F1F5F9")
+        XCTAssertEqual(SelfwarePalette.darkPanelAltHex.hex, "#161B22")
+        XCTAssertEqual(SelfwarePalette.lightHairlineHex.hex, "#E2E8F0")
+        XCTAssertEqual(SelfwarePalette.darkHairlineHex.hex, "#232A34")
+        XCTAssertEqual(SelfwarePalette.lightChromeAccentHex.hex, "#3B82F6")
+        XCTAssertEqual(SelfwarePalette.darkChromeAccentHex.hex, "#60A5FA")
+        XCTAssertEqual(SelfwarePalette.lightStatusVerifiedHex.hex, "#059669")
+        XCTAssertEqual(SelfwarePalette.lightEmeraldAccentHex.hex, "#10B981")
+        XCTAssertEqual(SelfwarePalette.darkStatusVerifiedHex.hex, "#34D399")
+        XCTAssertEqual(SelfwarePalette.lightStatusBlockedHex.hex, "#E11D48")
+        XCTAssertEqual(SelfwarePalette.darkStatusBlockedHex.hex, "#FB7185")
+
+        // Ensure no mood accentHex carries orange/amber/gold chrome (#E07A24, #F59E0B, #FBBF24, #FDE047).
+        let forbiddenOrangeHexes: Set<String> = ["#E07A24", "#F59E0B", "#FBBF24", "#FDE047"]
+        for mood in PhiMood.allCases {
+            XCTAssertFalse(
+                forbiddenOrangeHexes.contains(mood.spec.accentHex.uppercased()),
+                "\(mood) accentHex must not use orange/amber/gold UI chrome"
+            )
+        }
+    }
+
+    func testDualScaleHeroAndCompactOrbLodGeometry() {
+        XCTAssertGreaterThanOrEqual(PhiMascotStyle.hero.defaultDimension, 96)
+        XCTAssertGreaterThanOrEqual(PhiMascotStyle.compact.defaultDimension, 48)
+        XCTAssertLessThanOrEqual(PhiMascotStyle.compact.defaultDimension, 52)
+
+        let heroLayout = PhiMascotLayout.resolve(size: CGSize(width: 164, height: 164), style: .hero)
+        XCTAssertEqual(heroLayout.tier, .hero)
+        XCTAssertEqual(heroLayout.zoom, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(heroLayout.strokeScale, 1.0, accuracy: 1e-6)
+
+        let compactLayout = PhiMascotLayout.resolve(size: CGSize(width: 46, height: 46), style: .compact)
+        XCTAssertEqual(compactLayout.tier, .compact)
+        XCTAssertGreaterThanOrEqual(compactLayout.zoom, 1.40)
+        XCTAssertLessThan(compactLayout.focalPoint.y, 85.0)
+        XCTAssertGreaterThan(compactLayout.strokeScale, 1.25)
+        XCTAssertGreaterThan(compactLayout.eyeScale, 1.05)
+
+        // Small frame with .hero style automatically promotes to compact LOD for legibility.
+        let smallAutoCompact = PhiMascotLayout.resolve(size: CGSize(width: 52, height: 52), style: .hero)
+        XCTAssertEqual(smallAutoCompact.tier, .compact)
+    }
+
+    func testCurvedAlmondEyeAnatomyAndSixStateDifferentiation() {
+        // Curved almond aperture scales monotonically with eyeOpen and is closed only below threshold.
+        let closedEye = PhiMascotEyeGeometry(center: PhiParametricGeometry.EYE_LEFT, isLeft: true, eyeOpen: 0.04)
+        let alertIdleEye = PhiMascotEyeGeometry(center: PhiParametricGeometry.EYE_LEFT, isLeft: true, eyeOpen: 0.68)
+        let wideEye = PhiMascotEyeGeometry(center: PhiParametricGeometry.EYE_LEFT, isLeft: true, eyeOpen: 1.0)
+
+        XCTAssertTrue(closedEye.isClosedOrBlink)
+        XCTAssertFalse(alertIdleEye.isClosedOrBlink)
+        XCTAssertFalse(wideEye.isClosedOrBlink)
+        XCTAssertLessThan(
+            alertIdleEye.almondAperturePath().boundingRect.height,
+            wideEye.almondAperturePath().boundingRect.height
+        )
+        XCTAssertGreaterThan(alertIdleEye.upperLashPath().boundingRect.width, alertIdleEye.apertureWidth)
+
+        // Idle is alert & wry, NOT sleepy.
+        XCTAssertGreaterThanOrEqual(PhiMood.idle.spec.eyeOpen, 0.60)
+
+        // All 6 canonical MascotExpressionStates biject to distinct PhiMoods & facial feature vectors.
+        struct FeatureVector: Hashable {
+            let eyeOpen: Int
+            let eyeArc: Int
+            let browAngle: Int
+            let browAsymmetry: Int
+            let smile: Int
+            let earTilt: Int
+        }
+
+        var vectors = Set<FeatureVector>()
+        var mappedMoods = Set<PhiMood>()
+        for state in MascotExpressionState.allCases {
+            let mood = PhiMood.from(expressionState: state)
+            XCTAssertEqual(mood.expressionState, state, "Round-trip mismatch for \(state)")
+            mappedMoods.insert(mood)
+            let s = mood.spec
+            let vec = FeatureVector(
+                eyeOpen: Int((s.eyeOpen * 100).rounded()),
+                eyeArc: Int((s.eyeArc * 100).rounded()),
+                browAngle: Int((s.browAngle * 10).rounded()),
+                browAsymmetry: Int((s.browAsymmetry * 10).rounded()),
+                smile: Int((s.smile * 100).rounded()),
+                earTilt: Int((s.earTilt * 10).rounded())
+            )
+            vectors.insert(vec)
+        }
+        XCTAssertEqual(mappedMoods.count, 6)
+        XCTAssertEqual(vectors.count, 6, "All 6 expression states must have distinct facial feature vectors")
+    }
+
+    @MainActor
+    func testDerivePhiMoodSupportsActivePeripheralAndEurekaWithoutBreakingLegacyDefaults() {
+        XCTAssertEqual(
+            SubstrateAppCoordinator.derivePhiMood(
+                isPrivacyTab: false,
+                isMorphing: false,
+                morphStreamPreview: "",
+                voiceState: .idle,
+                recentSuccessActive: false,
+                hasError: false,
+                isPeripheralActive: true
+            ),
+            .curious
+        )
+        XCTAssertEqual(
+            SubstrateAppCoordinator.derivePhiMood(
+                isPrivacyTab: false,
+                isMorphing: false,
+                morphStreamPreview: "",
+                voiceState: .idle,
+                recentSuccessActive: false,
+                hasError: false,
+                isEurekaActive: true
+            ),
+            .spark
+        )
+    }
+
+    @MainActor
+    func testPhiMascotRendersNonEmptyDistinctImagesAcrossScalesStatesAndThemes() {
+        var signaturesByState: [MascotExpressionState: [UInt8]] = [:]
+
+        for scheme in [ColorScheme.dark, ColorScheme.light] {
+            for state in MascotExpressionState.allCases {
+                let mood = PhiMood.from(expressionState: state)
+                for style in [PhiMascotStyle.hero, PhiMascotStyle.compact] {
+                    let dim = style.defaultDimension
+                    let view = PhiMascotView(
+                        mood: mood,
+                        viseme: state == .listening ? .ai : .rest,
+                        isListening: state == .listening,
+                        isSpeaking: false,
+                        audioLevel: state == .listening ? 0.65 : 0.0,
+                        reduceMotion: true,
+                        style: style,
+                        size: dim
+                    )
+                    .frame(width: dim, height: dim)
+                    .background(scheme == .dark ? Color(red: 0.04, green: 0.05, blue: 0.06) : Color(red: 0.97, green: 0.98, blue: 0.98))
+                    .environment(\.colorScheme, scheme)
+
+                    let renderer = ImageRenderer(content: view)
+                    renderer.scale = 2.0
+                    let cgImage = renderer.cgImage
+                    XCTAssertNotNil(cgImage, "Expected rendered CGImage for \(state) \(style) \(scheme)")
+                    if let cgImage {
+                        XCTAssertGreaterThanOrEqual(cgImage.width, Int(dim))
+                        XCTAssertGreaterThanOrEqual(cgImage.height, Int(dim))
+                        if scheme == .dark, style == .hero, let bytes = cgImage.dataProvider?.data as Data? {
+                            // Sample deterministic stride across pixel buffer to verify visual differentiation.
+                            let strideStep = max(1, bytes.count / 256)
+                            let sig = stride(from: 0, to: bytes.count, by: strideStep).map { bytes[$0] }
+                            signaturesByState[state] = sig
+                        }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(Set(signaturesByState.values).count, MascotExpressionState.allCases.count)
+    }
+
+    func testCompactLodContainsAllHeadAndEarContoursAcrossEarsAndTiltRange() {
+        let compactLayout = PhiMascotLayout.resolve(size: CGSize(width: 50, height: 50), style: .compact)
+        XCTAssertEqual(compactLayout.tier, .compact)
+        XCTAssertGreaterThanOrEqual(compactLayout.zoom, 1.40)
+        XCTAssertLessThan(compactLayout.focalPoint.y, 85.0)
+
+        let clipRadius = compactLayout.clipRadius
+        let earValues: [Double] = (0...10).map { idx in
+            PhiParametricGeometry.earsMin
+                + (PhiParametricGeometry.earsMax - PhiParametricGeometry.earsMin) * (Double(idx) / 10.0)
+        }
+        let tilts: [Double] = [-7.0, -3.5, -2.5, 0.0, 2.5, 3.5, 7.0]
+        let verticalOffsets: [Double] = [-3.65, -2.5, 0.0, 2.5, 3.65]
+
+        var maxObservedDist: CGFloat = 0.0
+        for ears in earValues {
+            for step in 0...180 {
+                let t = (Double(step) / 180.0) * (Double.pi * 2.0)
+                let screenPt = PhiParametricGeometry.toScreen(PhiParametricGeometry.headPoint(t: t, ears: ears))
+                for tilt in tilts {
+                    for offsetY in verticalOffsets {
+                        let projected = compactLayout.transformHeadPoint(
+                            screenPt,
+                            headAngleDegrees: tilt,
+                            verticalOffset: offsetY
+                        )
+                        let dist = hypot(projected.x - 100.0, projected.y - 100.0)
+                        maxObservedDist = max(maxObservedDist, dist)
+                        XCTAssertLessThan(
+                            dist,
+                            clipRadius,
+                            "Compact LOD contour (\(projected.x), \(projected.y)) exceeded clipRadius \(clipRadius) at dist=\(dist) (ears=\(ears), tilt=\(tilt), offsetY=\(offsetY))"
+                        )
+                    }
+                }
+            }
+        }
+        XCTAssertGreaterThan(maxObservedDist, 60.0)
+    }
+
+    @MainActor
+    func testPhiMoodGuardExpressionStateMapsToIdleWhileNonPrivacyPeripheralPreserved() {
+        XCTAssertEqual(PhiMood.guard.expressionState, .idle)
+
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent(
+            "selfware-guard-expr-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        let modelsDir = tempDir.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = tempDir.appendingPathComponent("vault", isDirectory: true)
+        try? fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        addTeardownBlock { try? fm.removeItem(at: tempDir) }
+
+        let coordinator = SubstrateAppCoordinator(modelsDirectory: modelsDir, vaultDirectory: vaultDir)
+        XCTAssertEqual(coordinator.derivedMascotExpressionState(isPrivacyTab: true), .idle)
+
+        // Active peripheral keeps .activePeripheral on non-privacy screens, while Privacy remains .idle when air-gapped.
+        coordinator.activePeripheralName = "BLE Pulse Ox"
+        XCTAssertEqual(coordinator.derivedMascotExpressionState(isPrivacyTab: false), .activePeripheral)
+        XCTAssertEqual(coordinator.derivedMascotExpressionState(isPrivacyTab: true), .idle)
+
+        // Error or unexpected egress on Privacy tab surfaces .skepticalError.
+        coordinator.lastOperationError = "Unexpected egress detected"
+        XCTAssertEqual(coordinator.derivedMascotExpressionState(isPrivacyTab: true), .skepticalError)
+
+        coordinator.lastOperationError = nil
+        coordinator.ledger = PrivacyLedger(
+            privacyMode: .sovereignDeviceOnly,
+            airGapLocked: false,
+            cloudBytesSent: 64,
+            lanBytesSent: 0,
+            kvPrecision: .rotatedQ4_0,
+            kvCacheBytes: 0,
+            kvCompressionRatio: 3.56,
+            vaultEncrypted: true,
+            activeModels: []
+        )
+        XCTAssertEqual(coordinator.derivedMascotExpressionState(isPrivacyTab: true), .skepticalError)
     }
 }

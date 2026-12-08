@@ -1,0 +1,339 @@
+{
+  "measurement_source": "live_adb",
+  "probed_at_utc": "2026-12-06T02:52:36Z",
+  "device_id": "SM02G4061995835",
+  "platform": "android",
+  "os_version": "Android 16 (API 36)",
+  "total_ram_mb": 7478,
+  "available_ram_mb": 3361,
+  "screen_width_px": 1200,
+  "screen_height_px": 2670,
+  "density_dpi": 480,
+  "interfaces": [
+    {
+      "interface": "audio_mic",
+      "status": "available",
+      "observed_source": "live_adb",
+      "mapped_tools": [
+        {
+          "tool_name": "mic_dictate_local",
+          "category": "voice",
+          "requires_foreground": true,
+          "permission_key": "android.permission.RECORD_AUDIO",
+          "app_builder_hint": "Bind to on-device SpeechRecognizer or 16 kHz PCM capture; never stream audio off-device."
+        },
+        {
+          "tool_name": "audio_decibel_meter",
+          "category": "audio",
+          "requires_foreground": true,
+          "permission_key": "android.permission.RECORD_AUDIO",
+          "app_builder_hint": "Compute local RMS/dBFS acoustic levels from PCM frames in foreground."
+        }
+      ]
+    },
+    {
+      "interface": "audio_speaker",
+      "status": "available",
+      "observed_source": "live_adb",
+      "mapped_tools": [
+        {
+          "tool_name": "tts_speak_offline",
+          "category": "voice",
+          "requires_foreground": false,
+          "permission_key": "none",
+          "app_builder_hint": "Synthesize short progress cues or explicit readouts via offline device TTS voices."
+        }
+      ]
+    },
+    {
+      "interface": "haptics",
+      "status": "available",
+      "observed_source": "live_adb",
+      "mapped_tools": [
+        {
+          "tool_name": "haptic_pulse",
+          "category": "feedback",
+          "requires_foreground": false,
+          "permission_key": "none",
+          "app_builder_hint": "Trigger click, success_pulse, warning_double, or breathing_wave tactile feedback."
+        }
+      ]
+    },
+    {
+      "interface": "camera_optical",
+      "status": "available",
+      "observed_source": "live_adb",
+      "mapped_tools": [
+        {
+          "tool_name": "camera_qr_ocr",
+          "category": "vision",
+          "requires_foreground": true,
+          "permission_key": "android.permission.CAMERA",
+          "app_builder_hint": "Capture local barcode/QR or document OCR text inside the foreground vault."
+        },
+        {
+          "tool_name": "camera_torch_toggle",
+          "category": "vision",
+          "requires_foreground": true,
+          "permission_key": "android.permission.CAMERA",
+          "app_builder_hint": "Toggle local rear LED flashlight when torch hardware is available."
+        }
+      ]
+    },
+    {
+      "interface": "imu_motion",
+      "status": "available",
+      "observed_source": "live_adb",
+      "mapped_tools": [
+        {
+          "tool_name": "imu_motion_sample",
+          "category": "sensors",
+          "requires_foreground": false,
+          "permission_key": "none",
+          "app_builder_hint": "Read local accelerometer, gyroscope, and magnetometer vectors for posture/leveling."
+        }
+      ]
+    },
+    {
+      "interface": "environment_sensors",
+      "status": "available",
+      "observed_source": "live_adb",
+      "mapped_tools": [
+        {
+          "tool_name": "environment_sensor_read",
+          "category": "sensors",
+          "requires_foreground": false,
+          "permission_key": "none",
+          "app_builder_hint": "Read device-present barometer, light, temperature, or humidity via SensorManager."
+        }
+      ],
+      "platform_restriction": "Direct SensorManager access to any device-present barometer, ambient light, proximity, ambient temperature, or relative humidity sensor."
+    },
+    {
+      "interface": "ble_gatt",
+      "status": "available",
+      "observed_source": "live_adb",
+      "mapped_tools": [
+        {
+          "tool_name": "ble_gatt_scan_decode",
+          "category": "wireless",
+          "requires_foreground": false,
+          "permission_key": "android.permission.BLUETOOTH_SCAN+BLUETOOTH_CONNECT",
+          "app_builder_hint": "Scan allowlisted 16/128-bit GATT service UUIDs and decode SIG characteristics locally."
+        }
+      ],
+      "platform_restriction": "Android 12+ requires BLUETOOTH_SCAN (with neverForLocation) and BLUETOOTH_CONNECT runtime permissions; hardware MAC addresses are redacted into opaque handles before reaching Micro-Apps."
+    },
+    {
+      "interface": "nfc_ndef",
+      "status": "available",
+      "observed_source": "live_adb",
+      "mapped_tools": [
+        {
+          "tool_name": "nfc_ndef_read_write",
+          "category": "wireless",
+          "requires_foreground": true,
+          "permission_key": "android.permission.NFC",
+          "app_builder_hint": "Enable foreground NFC ReaderMode for NDEF tag read/write."
+        }
+      ],
+      "platform_restriction": "Direct foreground NfcAdapter.enableReaderMode / NDEF dispatch without a forced modal system sheet when NFC hardware is present."
+    },
+    {
+      "interface": "usb_host",
+      "status": "available",
+      "observed_source": "live_adb",
+      "mapped_tools": [
+        {
+          "tool_name": "usb_host_enumerate_transfer",
+          "category": "wired",
+          "requires_foreground": true,
+          "permission_key": "android.hardware.usb.host+per_device_prompt",
+          "app_builder_hint": "Enumerate VID/PID-allowlisted USB accessories and exchange bounded local frames."
+        }
+      ],
+      "platform_restriction": "Open Android UsbManager Host API supports CDC-ACM serial, HID, MIDI, and vendor-specific bulk/interrupt transfers after per-device user confirmation."
+    },
+    {
+      "interface": "biometric_hsm",
+      "status": "available",
+      "observed_source": "live_adb",
+      "mapped_tools": [
+        {
+          "tool_name": "biometric_vault_gate",
+          "category": "security",
+          "requires_foreground": true,
+          "permission_key": "android.permission.USE_BIOMETRIC",
+          "app_builder_hint": "Gate sensitive vault actions behind StrongBox/Keystore biometric confirmation."
+        }
+      ]
+    },
+    {
+      "interface": "local_gnss",
+      "status": "available",
+      "observed_source": "live_adb",
+      "mapped_tools": [
+        {
+          "tool_name": "gnss_local_fix",
+          "category": "location",
+          "requires_foreground": true,
+          "permission_key": "android.permission.ACCESS_FINE_LOCATION",
+          "app_builder_hint": "Acquire offline satellite GNSS coordinates without network A-GPS exfiltration."
+        }
+      ]
+    },
+    {
+      "interface": "system_telemetry",
+      "status": "available",
+      "observed_source": "live_adb",
+      "mapped_tools": [
+        {
+          "tool_name": "system_telemetry_read",
+          "category": "diagnostics",
+          "requires_foreground": false,
+          "permission_key": "none",
+          "app_builder_hint": "Read local RAM, thermal state, storage capacity, and battery status."
+        }
+      ],
+      "platform_restriction": "Android exposes ThermalStatus, BatteryManager capacity/temp/current properties, and ActivityManager memory stats (LMK/oom_adj rather than iOS Jetsam)."
+    }
+  ],
+  "saga_specific": [
+    {
+      "service_id": "solana_seed_vault",
+      "display_name": "Solana Seeker Seed Vault",
+      "status": "available",
+      "observed_package": "com.solanamobile.seedvaultimpl",
+      "device_family": "Solana Seeker",
+      "platform_restriction": "Hardware-isolated seed custody (ISeedVaultService); requires Seed Vault user authorization.",
+      "mapped_tools": [
+        {
+          "tool_name": "solana_seed_vault_sign",
+          "category": "security",
+          "requires_foreground": true,
+          "permission_key": "com.solanamobile.seedvault.ACCESS_SEED_VAULT",
+          "app_builder_hint": "Sign local transactions inside Seed Vault."
+        }
+      ]
+    },
+    {
+      "service_id": "solana_teepin",
+      "display_name": "Solana Seeker TEEPIN Attestation",
+      "status": "available",
+      "observed_package": "com.google.android.rkpdapp",
+      "device_family": "Solana Seeker",
+      "platform_restriction": "TEEPIN hardware-rooted StrongBox/KeyMint attestation is Solana Seeker specific.",
+      "mapped_tools": [
+        {
+          "tool_name": "solana_teepin_attest",
+          "category": "security",
+          "requires_foreground": true,
+          "permission_key": "android.hardware.keystore.app_attest_key",
+          "app_builder_hint": "Verify hardware-rooted TEEPIN StrongBox/KeyMint attestation locally."
+        }
+      ]
+    },
+    {
+      "service_id": "solana_dapp_store",
+      "display_name": "Solana Mobile dApp Store",
+      "status": "available",
+      "observed_package": "com.solanamobile.dappstore",
+      "device_family": "Solana Seeker",
+      "platform_restriction": "Installed on Solana Seeker builds (alongside updater/rewards).",
+      "mapped_tools": []
+    },
+    {
+      "service_id": "solana_mobile_wallet_adapter",
+      "display_name": "Mobile Wallet Adapter (MWA)",
+      "status": "available",
+      "observed_package": "com.solanamobile.wallet",
+      "device_family": "Solana Seeker",
+      "platform_restriction": "Requires local MWA wallet handler responding to solana-wallet://v1.",
+      "mapped_tools": [
+        {
+          "tool_name": "solana_mwa_connect",
+          "category": "wallet",
+          "requires_foreground": true,
+          "permission_key": "none",
+          "app_builder_hint": "Connect to local Mobile Wallet Adapter session."
+        }
+      ]
+    }
+  ],
+  "device_model": "Seeker",
+  "manufacturer": "Solana Mobile Inc.",
+  "soc_or_platform": "MT6878",
+  "logical_width": 400.0,
+  "logical_height": 890.0,
+  "viewport_class": "flagship",
+  "safe_area_top_dp": 0.0,
+  "safe_area_bottom_dp": 0.0,
+  "refresh_rate_hz": 120.0,
+  "airgap_verified": true,
+  "adb_details": {
+    "ro_product_model": "Seeker",
+    "ro_product_manufacturer": "Solana Mobile Inc.",
+    "ro_product_device": "seeker",
+    "ro_product_brand": "solanamobile",
+    "ro_board_platform": "mt6878",
+    "ro_hardware": "mt6878",
+    "ro_soc_model": "MT6878",
+    "android_sdk": "36",
+    "solana_packages": [
+      "com.solanamobile.dappstore",
+      "com.solanamobile.dappstore.updater",
+      "com.solanamobile.rewards",
+      "com.solanamobile.seedvaultimpl",
+      "com.solanamobile.wallet",
+      "com.weatherxm.app.solana",
+      "com.williamwall.muddogtnt"
+    ],
+    "hardware_features_count": 121,
+    "strongbox_keystore": true,
+    "sensors_sample": [
+      "Corrected Gyroscope Sensor",
+      "Game Rotation Vector Sensor",
+      "GeoMag Rotation Vector Sensor",
+      "Gravity Sensor",
+      "Gyroscope Bias (debug)",
+      "Linear Acceleration Sensor",
+      "Orientation Sensor",
+      "Rotation Vector Sensor",
+      "af6133e",
+      "bmi2xy_acc",
+      "bmi2xy_gyro",
+      "dev_orient",
+      "game_rotvec",
+      "geo_rotvec",
+      "gravity",
+      "hx9031as_a",
+      "hx9031as_b",
+      "linear_acc",
+      "orientation",
+      "rot_vec",
+      "significant",
+      "spl07",
+      "step_count",
+      "step_detect"
+    ],
+    "audio_devices_lines": [
+      "Devices: earpiece(1)",
+      "Devices: speaker(2)",
+      "Devices: speaker(2)",
+      "Devices: speaker(2)",
+      "Devices: speaker(2)",
+      "Devices: speaker(2)",
+      "Devices: speaker(2)",
+      "Devices: speaker(2)"
+    ],
+    "tts_default_synth": "null",
+    "voice_recognition_service": "com.google.android.tts/com.google.android.apps.speech.tts.googletts.service.GoogleTTSRecognitionService",
+    "registered_recognition_services": [
+      "com.google.android.as/com.google.android.apps.miphone.aiai.app.AiAiSpeechRecognitionService",
+      "com.google.android.tts/com.google.android.apps.speech.tts.googletts.service.GoogleTTSRecognitionService"
+    ],
+    "registered_tts_engines": [
+      "com.google.android.tts/com.google.android.apps.speech.tts.googletts.service.GoogleTtsService"
+    ]
+  }
+}

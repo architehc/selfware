@@ -1,0 +1,327 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-06T12:38:51Z",
+  "target": "browserstack:ios:iPhone 17 Pro",
+  "device": "iPhone 17 Pro",
+  "platform": "ios",
+  "session_status": "passed",
+  "build_id": "028c6d2e5802523425ff4b19ce877b256e95da9a",
+  "session_id": "2609d37167e3c231f17dfe937ac5719f6c04c819",
+  "cloud_egress_bytes": 0,
+  "layers": {
+    "unit": {
+      "layer": "unit",
+      "status": "PASS",
+      "passed": 1,
+      "failed": 0,
+      "duration_ms": 0.0,
+      "checks": [
+        {
+          "name": "ios_xcuitest_unit",
+          "ok": true,
+          "passed": 1
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "visual": {
+      "layer": "visual",
+      "status": "PASS",
+      "passed": 1,
+      "failed": 0,
+      "duration_ms": 0.0,
+      "checks": [
+        {
+          "name": "ios_xcuitest_visual",
+          "ok": true,
+          "passed": 1
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "text": {
+      "layer": "text",
+      "status": "PASS",
+      "passed": 1,
+      "failed": 0,
+      "duration_ms": 0.0,
+      "checks": [
+        {
+          "name": "ios_xcuitest_text",
+          "ok": true,
+          "passed": 1
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "audio": {
+      "layer": "audio",
+      "status": "PASS",
+      "passed": 1,
+      "failed": 0,
+      "duration_ms": 0.0,
+      "checks": [
+        {
+          "name": "ios_xcuitest_audio_voice_readiness",
+          "ok": true,
+          "passed": 1,
+          "voice_probe": {
+            "stt_fallback_mode": "local_16khz_pcm_fallback",
+            "offline_tts_status": "available",
+            "offline_tts_sample_voices": [
+              "Daniel (en-GB)",
+              "Eddy (en-GB)",
+              "Flo (en-GB)",
+              "Grandma (en-GB)",
+              "Grandpa (en-GB)"
+            ],
+            "airgap_verified": true,
+            "offline_tts_voice_count": 180,
+            "on_device_stt_available": false
+          }
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "performance": {
+      "layer": "performance",
+      "status": "PASS",
+      "passed": 1,
+      "failed": 0,
+      "duration_ms": 0.0,
+      "checks": [
+        {
+          "name": "ios_xcuitest_jetsam_preflight_and_hal_bench",
+          "ok": true,
+          "passed": 1,
+          "jetsam_available_ram_mb": 3311,
+          "preflight_records": [
+            {
+              "required_ram_mb": 476,
+              "status": "unsupported",
+              "platform": "ios",
+              "size_bytes": 286162144,
+              "available_ram_mb": 3311,
+              "device_model": "iPhone18,1",
+              "kv_precision": "Q8_0",
+              "pre_energy": {
+                "is_simulator": false,
+                "thermal_status": "nominal",
+                "is_charging": true,
+                "available_ram_mb": 3311,
+                "cloud_egress_bytes": 0,
+                "battery_percent": 80,
+                "energy_measurement_note": "External power connected (is_charging=true); batteryLevel reflects charger-connected state.",
+                "jetsam_available_ram_mb": 3311
+              },
+              "cloud_egress_bytes": 0,
+              "peak_rss_mb": 116,
+              "model_id": "functiongemma-270m-it",
+              "refusal_reason": "GGUF file 'functiongemma-270m-it-UD-Q6_K_XL.gguf' is not present on disk for live execution"
+            },
+            {
+              "platform": "ios",
+              "refusal_reason": "GGUF file 'LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf' is not present on disk for live execution",
+              "required_ram_mb": 1250,
+              "cloud_egress_bytes": 0,
+              "model_id": "lfm3-1.7b-gsq-1gb",
+              "kv_precision": "RotatedQ4_0",
+              "device_model": "iPhone18,1",
+              "peak_rss_mb": 116,
+              "pre_energy": {
+                "thermal_status": "nominal",
+                "is_simulator": false,
+                "is_charging": true,
+                "available_ram_mb": 3311,
+                "cloud_egress_bytes": 0,
+                "battery_percent": 80,
+                "energy_measurement_note": "External power connected (is_charging=true); batteryLevel reflects charger-connected state.",
+                "jetsam_available_ram_mb": 3311
+              },
+              "size_bytes": 999984736,
+              "status": "unsupported",
+              "available_ram_mb": 3311
+            },
+            {
+              "peak_rss_mb": 116,
+              "kv_precision": "RotatedQ4_0",
+              "model_id": "ternary-bonsai-2.5-27b-ptq1",
+              "required_ram_mb": 6200,
+              "cloud_egress_bytes": 0,
+              "refusal_reason": "iOS Jetsam preflight refused ternary-bonsai-2.5-27b-ptq1: required ~6200 MiB exceeds Jetsam available 3311 MiB (device total 11721 MiB)",
+              "pre_energy": {
+                "thermal_status": "nominal",
+                "is_simulator": false,
+                "is_charging": true,
+                "available_ram_mb": 3311,
+                "cloud_egress_bytes": 0,
+                "battery_percent": 80,
+                "energy_measurement_note": "External power connected (is_charging=true); batteryLevel reflects charger-connected state.",
+                "jetsam_available_ram_mb": 3311
+              },
+              "device_model": "iPhone18,1",
+              "platform": "ios",
+              "status": "oom_preflight_refused",
+              "size_bytes": 5993834848,
+              "available_ram_mb": 3311
+            }
+          ]
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "integration": {
+      "layer": "integration",
+      "status": "PASS",
+      "passed": 1,
+      "failed": 0,
+      "duration_ms": 0.0,
+      "checks": [
+        {
+          "name": "ios_xcuitest_integration",
+          "ok": true,
+          "passed": 1
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "e2e": {
+      "layer": "e2e",
+      "status": "PASS",
+      "passed": 1,
+      "failed": 0,
+      "duration_ms": 0.0,
+      "checks": [
+        {
+          "name": "ios_xcuitest_e2e",
+          "ok": true,
+          "passed": 1
+        }
+      ],
+      "cloud_egress_bytes": 0
+    }
+  },
+  "ios_probe": {
+    "cloud_egress_bytes": 0,
+    "peripheral_hal_ok": true,
+    "service_map_interfaces": 12,
+    "total_ram_mb": 11721,
+    "preflight_records": [
+      {
+        "required_ram_mb": 476,
+        "status": "unsupported",
+        "platform": "ios",
+        "size_bytes": 286162144,
+        "available_ram_mb": 3311,
+        "device_model": "iPhone18,1",
+        "kv_precision": "Q8_0",
+        "pre_energy": {
+          "is_simulator": false,
+          "thermal_status": "nominal",
+          "is_charging": true,
+          "available_ram_mb": 3311,
+          "cloud_egress_bytes": 0,
+          "battery_percent": 80,
+          "energy_measurement_note": "External power connected (is_charging=true); batteryLevel reflects charger-connected state.",
+          "jetsam_available_ram_mb": 3311
+        },
+        "cloud_egress_bytes": 0,
+        "peak_rss_mb": 116,
+        "model_id": "functiongemma-270m-it",
+        "refusal_reason": "GGUF file 'functiongemma-270m-it-UD-Q6_K_XL.gguf' is not present on disk for live execution"
+      },
+      {
+        "platform": "ios",
+        "refusal_reason": "GGUF file 'LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf' is not present on disk for live execution",
+        "required_ram_mb": 1250,
+        "cloud_egress_bytes": 0,
+        "model_id": "lfm3-1.7b-gsq-1gb",
+        "kv_precision": "RotatedQ4_0",
+        "device_model": "iPhone18,1",
+        "peak_rss_mb": 116,
+        "pre_energy": {
+          "thermal_status": "nominal",
+          "is_simulator": false,
+          "is_charging": true,
+          "available_ram_mb": 3311,
+          "cloud_egress_bytes": 0,
+          "battery_percent": 80,
+          "energy_measurement_note": "External power connected (is_charging=true); batteryLevel reflects charger-connected state.",
+          "jetsam_available_ram_mb": 3311
+        },
+        "size_bytes": 999984736,
+        "status": "unsupported",
+        "available_ram_mb": 3311
+      },
+      {
+        "peak_rss_mb": 116,
+        "kv_precision": "RotatedQ4_0",
+        "model_id": "ternary-bonsai-2.5-27b-ptq1",
+        "required_ram_mb": 6200,
+        "cloud_egress_bytes": 0,
+        "refusal_reason": "iOS Jetsam preflight refused ternary-bonsai-2.5-27b-ptq1: required ~6200 MiB exceeds Jetsam available 3311 MiB (device total 11721 MiB)",
+        "pre_energy": {
+          "thermal_status": "nominal",
+          "is_simulator": false,
+          "is_charging": true,
+          "available_ram_mb": 3311,
+          "cloud_egress_bytes": 0,
+          "battery_percent": 80,
+          "energy_measurement_note": "External power connected (is_charging=true); batteryLevel reflects charger-connected state.",
+          "jetsam_available_ram_mb": 3311
+        },
+        "device_model": "iPhone18,1",
+        "platform": "ios",
+        "status": "oom_preflight_refused",
+        "size_bytes": 5993834848,
+        "available_ram_mb": 3311
+      }
+    ],
+    "gpu_backend": "Metal",
+    "e2e_morph_rollback_ok": true,
+    "ok": true,
+    "platform": "ios",
+    "recommended_max_context": 4096,
+    "device_tier": "mobile",
+    "device_model": "iPhone18,1",
+    "os_version": "Version 26.6.1 (Build 23G83)",
+    "telemetry": {
+      "active_processor_count": 6,
+      "battery_state": "charging",
+      "runtime_environment": "ios",
+      "platform": "ios",
+      "total_storage_mb": 243513,
+      "telemetry_limits_note": "Stock iOS restricts instantaneous battery current (uA), charge counter (uAh), energy counter (nWh), and battery temperature (C) to private kernel entitlements.",
+      "physical_memory_bytes": 12290424832,
+      "jetsam_available_ram_mb": 3311,
+      "available_storage_mb": 205629,
+      "jetsam_gate_eligible": true,
+      "processor_count": 6,
+      "battery_percent": 80,
+      "network_egress_bytes": 0,
+      "low_power_mode": false,
+      "energy_measurement_note": "External power connected (is_charging=true); batteryLevel reflects charger-connected state.",
+      "cloud_egress_bytes": 0,
+      "is_simulator": false,
+      "total_ram_mb": 11721,
+      "thermal_status": "nominal",
+      "is_charging": true,
+      "available_ram_mb": 3311
+    },
+    "jetsam_available_ram_mb": 3311,
+    "voice_probe": {
+      "stt_fallback_mode": "local_16khz_pcm_fallback",
+      "offline_tts_status": "available",
+      "offline_tts_sample_voices": [
+        "Daniel (en-GB)",
+        "Eddy (en-GB)",
+        "Flo (en-GB)",
+        "Grandma (en-GB)",
+        "Grandpa (en-GB)"
+      ],
+      "airgap_verified": true,
+      "offline_tts_voice_count": 180,
+      "on_device_stt_available": false
+    }
+  }
+}

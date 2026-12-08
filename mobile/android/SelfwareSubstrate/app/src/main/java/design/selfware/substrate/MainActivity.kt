@@ -3,12 +3,16 @@ package design.selfware.substrate
 import android.Manifest
 import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -24,43 +28,48 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.LocalFireDepartment
+import androidx.compose.material.icons.filled.MedicalServices
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.Widgets
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -71,14 +80,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -87,31 +98,66 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import design.selfware.substrate.bridge.ClinicalModelRoutingResult
+import design.selfware.substrate.bridge.DevicePromptPreview
 import design.selfware.substrate.bridge.InferenceMode
+import design.selfware.substrate.bridge.InterfaceToggleEntry
+import design.selfware.substrate.bridge.ClarificationOptionModel
+import design.selfware.substrate.bridge.ClarificationPromptModel
 import design.selfware.substrate.bridge.KvPrecision
 import design.selfware.substrate.bridge.LoadedModelsReport
+import design.selfware.substrate.bridge.MascotExpressionState
+import design.selfware.substrate.bridge.MascotScreenContext
+import design.selfware.substrate.bridge.MedicalTemplateEntry
 import design.selfware.substrate.bridge.MicroAppBundle
 import design.selfware.substrate.bridge.MobileLifecycleEvent
 import design.selfware.substrate.bridge.MobileThermalLevel
+import design.selfware.substrate.bridge.ModelCompatibilityReport
+import design.selfware.substrate.bridge.PersonaCopyContext
+import design.selfware.substrate.bridge.PersonaCopyOutput
+import design.selfware.substrate.bridge.PersonaId
+import design.selfware.substrate.bridge.PersonaProfile
 import design.selfware.substrate.bridge.PrivacyLedger
 import design.selfware.substrate.bridge.PrivacyMode
 import design.selfware.substrate.bridge.RenderedAppState
+import design.selfware.substrate.bridge.SelfwareCoreJni
+import design.selfware.substrate.bridge.SelfwarePersonaFallback
 import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
+import design.selfware.substrate.bridge.ViewportClass
+import design.selfware.substrate.peripherals.AndroidPeripheralBridge
+import design.selfware.substrate.ui.AmbientCurveBackdrop
+import design.selfware.substrate.ui.FloatingPhiOrbController
+import design.selfware.substrate.ui.FloatingPhiOrbOverlay
+import design.selfware.substrate.ui.HealthDiagnosticsScreen
+import design.selfware.substrate.ui.HeroStallGuideLogic
+import design.selfware.substrate.ui.HeroStallGuideStage
 import design.selfware.substrate.ui.HonestStatusBadge
 import design.selfware.substrate.ui.HonestStatusLevel
 import design.selfware.substrate.ui.LiquidSubstrateMotion
+import design.selfware.substrate.ui.LocalViewportMetrics
 import design.selfware.substrate.ui.ModelManagerScreen
+import design.selfware.substrate.ui.MorphTypeSheetContent
+import design.selfware.substrate.ui.OrbSheet
 import design.selfware.substrate.ui.PhiMascot
 import design.selfware.substrate.ui.PhiMascotSize
 import design.selfware.substrate.ui.PhiMood
+import design.selfware.substrate.ui.PhiPersonaCaption
+import design.selfware.substrate.ui.PhiPersonaVoiceBridge
 import design.selfware.substrate.ui.PhiStatusPill
 import design.selfware.substrate.ui.PhiViseme
 import design.selfware.substrate.ui.PrivacyLedgerScreen
+import design.selfware.substrate.ui.SafeAreaInsets
 import design.selfware.substrate.ui.SelfwareColors
 import design.selfware.substrate.ui.SelfwareSubstrateTheme
+import design.selfware.substrate.ui.ShiningPrimarySpeakButton
+import design.selfware.substrate.ui.SmartClarificationOrbPill
 import design.selfware.substrate.ui.SubstrateRenderer
-import design.selfware.substrate.ui.parseHexColorOrAmber
+import design.selfware.substrate.ui.ViewportMetrics
+import design.selfware.substrate.ui.WorkspaceScmSheet
+import design.selfware.substrate.ui.accessibleAccentInk
+import design.selfware.substrate.ui.compositeColorOver
+import design.selfware.substrate.ui.parseHexColorOrAccent
 import design.selfware.substrate.voice.PcmSpectrumAnalyzer
 import design.selfware.substrate.voice.VoiceCaptureMode
 import design.selfware.substrate.voice.VoiceGuideManager
@@ -121,6 +167,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
@@ -133,9 +180,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private lateinit var keystoreManager: StrongBoxKeystoreManager
     private lateinit var voiceGuide: VoiceGuideManager
     private var powerManager: PowerManager? = null
-    private var client: SelfwareSubstrateClient? = null
+    private var client by mutableStateOf<SelfwareSubstrateClient?>(null)
 
-    private var selectedTab by mutableIntStateOf(0)
     private var apps by mutableStateOf<List<MicroAppBundle>>(emptyList())
     private var activeApp by mutableStateOf<MicroAppBundle?>(null)
     private var activeAppState by mutableStateOf<Map<String, String>>(emptyMap())
@@ -154,11 +200,30 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private var strongBoxBacked by mutableStateOf(false)
     private var typedInstruction by mutableStateOf("")
     private var statusMessage by mutableStateOf<String?>(null)
+    private var clientInitError by mutableStateOf<String?>(null)
     private var lastOperationSucceeded by mutableStateOf(false)
     private var lastOperationFailed by mutableStateOf(false)
     private var thermalLevel by mutableStateOf(MobileThermalLevel.NOMINAL)
     private var reduceMotionEnabled by mutableStateOf(false)
     private var ledger by mutableStateOf(defaultEmptyLedger())
+    private var activePersona by mutableStateOf(SelfwarePersonaFallback.DEFAULT_PERSONA)
+    private var personaProfiles by mutableStateOf(SelfwarePersonaFallback.profiles)
+    private var activePeripheral by mutableStateOf<String?>(null)
+    private var isEurekaPulse by mutableStateOf(false)
+    private var showHealthDiagnosticsSheet by mutableStateOf(false)
+    private var healthDiagnosticsSessionKey by mutableIntStateOf(0)
+    private var healthTrimResetGeneration by mutableIntStateOf(0)
+    private var healthWipePendingReinit by mutableStateOf(false)
+    private var interfaceToggles by mutableStateOf<List<InterfaceToggleEntry>>(emptyList())
+    private var selectedPermissionAppId by mutableStateOf<String?>(null)
+    private var devicePromptPreview by mutableStateOf<DevicePromptPreview?>(null)
+    private var solanaCapabilities by mutableStateOf<List<AndroidPeripheralBridge.SolanaMobileCapabilityEntry>>(emptyList())
+    private var compatibilityReport by mutableStateOf<ModelCompatibilityReport?>(null)
+    private var medicalTemplates by mutableStateOf<List<MedicalTemplateEntry>>(emptyList())
+    private var clinicalModelRouting by mutableStateOf<ClinicalModelRoutingResult?>(null)
+    private var activeClarification by mutableStateOf<ClarificationPromptModel?>(null)
+    private var heroHasInteracted by mutableStateOf(false)
+    private var heroIdleMillis by mutableStateOf(0L)
 
     private var pendingVoiceSeedPrompt: String? = null
     private var kvReuseRelaxJob: Job? = null
@@ -188,6 +253,16 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.auto(
+                AndroidColor.TRANSPARENT,
+                AndroidColor.TRANSPARENT
+            ),
+            navigationBarStyle = SystemBarStyle.auto(
+                AndroidColor.TRANSPARENT,
+                AndroidColor.TRANSPARENT
+            )
+        )
         super.onCreate(savedInstanceState)
 
         modelsDir = File(noBackupFilesDir, "models").apply { mkdirs() }
@@ -207,12 +282,51 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
 
         initializeClient(PrivacyMode.SOVEREIGN_DEVICE_ONLY)
+        if (intent?.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false) == true) {
+            showHealthDiagnosticsSheet = true
+        }
 
         setContent {
             val dynamicHex = activeRenderedState?.accentHex ?: activeApp?.accentHex
             SelfwareSubstrateTheme(accentHex = dynamicHex) {
-                SubstrateAppScaffold()
+                Box(modifier = Modifier.fillMaxSize()) {
+                    SubstrateFullscreenRoot()
+                    if (showHealthDiagnosticsSheet) {
+                        HealthDiagnosticsScreen(
+                            client = client,
+                            sessionKey = healthDiagnosticsSessionKey,
+                            wipePendingReinit = healthWipePendingReinit,
+                            onDismiss = {
+                                showHealthDiagnosticsSheet = false
+                            },
+                            onWipeCompleted = { handleHealthCryptographicWipeCompleted() },
+                            onRequestReinitAfterWipe = { reinitializeAfterHealthWipe() },
+                            onSyncWipePendingState = { pending ->
+                                val wasPending = healthWipePendingReinit
+                                val active = client
+                                healthWipePendingReinit = active?.vaultWipedPendingReinit ?: pending
+                                if (active != null) {
+                                    strongBoxBacked = active.strongBoxBacked
+                                }
+                                if (wasPending && !healthWipePendingReinit) {
+                                    refreshFromCore()
+                                    loadLocalModels()
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize(),
+                            trimResetTrigger = healthTrimResetGeneration
+                        )
+                    }
+                }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false)) {
+            showHealthDiagnosticsSheet = true
         }
     }
 
@@ -226,12 +340,15 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         super.onStop()
         voiceGuide.cancel()
         client?.onLifecycleEvent(MobileLifecycleEvent.BACKGROUND, thermalLevel)
+        clearBurnableConfidantUiStateIfActive()
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             client?.onLifecycleEvent(MobileLifecycleEvent.MEMORY_WARNING, thermalLevel)
+            clearBurnableConfidantUiStateIfActive()
+            healthTrimResetGeneration++
             statusMessage = "Android onTrimMemory($level) triggered; notified Rust core to trim KV cache."
         }
     }
@@ -272,8 +389,9 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             backend = modelsReport?.backend
         )
 
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
-    private fun SubstrateAppScaffold() {
+    private fun SubstrateFullscreenRoot() {
         val voiceState by voiceGuide.state.collectAsState()
         val captureMode by voiceGuide.captureMode.collectAsState()
         val currentViseme by voiceGuide.currentViseme.collectAsState()
@@ -284,366 +402,535 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         val shouldFocusComposer by voiceGuide.shouldFocusComposer.collectAsState()
         val composerFocusRequester = remember { FocusRequester() }
 
-        LaunchedEffect(shouldFocusComposer) {
-            if (shouldFocusComposer) {
-                runCatching { composerFocusRequester.requestFocus() }
-                voiceGuide.clearComposerFocusRequest()
-            }
-        }
-
-        val phiMood = resolvePhiMood(
-            selectedTab = selectedTab,
-            voiceState = voiceState,
-            isMorphing = isMorphing,
-            morphStreamPreview = morphStreamPreview,
-            lastOperationSucceeded = lastOperationSucceeded,
-            hasError = lastOperationFailed
-        )
-
-        Scaffold(
-            containerColor = SelfwareColors.Canvas,
-            bottomBar = {
-                NavigationBar(containerColor = SelfwareColors.Panel) {
-                    NavigationBarItem(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        icon = { Icon(Icons.Default.Widgets, contentDescription = "Canvas") },
-                        label = { Text("Canvas") }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        icon = { Icon(Icons.Default.Lock, contentDescription = "Privacy") },
-                        label = { Text("Privacy") }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 2,
-                        onClick = { selectedTab = 2 },
-                        icon = { Icon(Icons.Default.Memory, contentDescription = "Models") },
-                        label = { Text("Models") }
-                    )
-                }
-            }
-        ) { innerPadding ->
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .background(SelfwareColors.Canvas)
-            ) {
-                when (selectedTab) {
-                    0 -> VoiceMorphCanvasTab(
-                        voiceState = voiceState,
-                        captureMode = captureMode,
-                        phiMood = phiMood,
-                        phiViseme = currentViseme,
-                        audioLevel = audioLevel,
-                        audioBands = audioBands,
-                        isLocalPcmOnly = isLocalPcmOnly,
-                        localPcmStatusHint = localPcmStatusHint,
-                        composerFocusRequester = composerFocusRequester
-                    )
-                    1 -> PrivacyLedgerScreen(
-                        ledger = ledger,
-                        airGapHardLock = airGapHardLock,
-                        sovereignLanPairingEnabled = sovereignLanPairingEnabled,
-                        strongBoxBacked = strongBoxBacked,
-                        onRefresh = { refreshFromCore() },
-                        onPrivacyModeChanged = { nextMode -> initializeClient(nextMode) },
-                        viseme = currentViseme,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    2 -> ModelManagerScreen(
-                        modelsDir = modelsDir,
-                        airGapHardLock = airGapHardLock,
-                        modelsReport = modelsReport,
-                        inferenceMode = inferenceMode,
-                        onModelsChanged = { loadLocalModels() },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-            }
-        }
-    }
-
-    @Composable
-    private fun VoiceMorphCanvasTab(
-        voiceState: VoiceGuideState,
-        captureMode: VoiceCaptureMode,
-        phiMood: PhiMood,
-        phiViseme: PhiViseme,
-        audioLevel: Float,
-        audioBands: List<Float>,
-        isLocalPcmOnly: Boolean,
-        localPcmStatusHint: String?,
-        composerFocusRequester: FocusRequester
-    ) {
-        val accentColor = parseHexColorOrAmber(activeRenderedState?.accentHex ?: activeApp?.accentHex)
+        val accentColor = parseHexColorOrAccent(activeRenderedState?.accentHex ?: activeApp?.accentHex)
         val isListening = voiceState is VoiceGuideState.Listening
         val calmMode = reduceMotionEnabled || isThermalThrottled
 
-        Box(modifier = Modifier.fillMaxSize()) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                // Vaulted micro-apps switcher strip
-                if (apps.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(SelfwareColors.Panel)
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilterChip(
-                            selected = activeApp == null,
-                            onClick = {
-                                activeApp = null
-                                activeRenderedState = null
-                                activeAppState = emptyMap()
-                                lastOperationSucceeded = false
-                            },
-                            label = { Text("New Morph", fontFamily = FontFamily.Monospace, fontSize = 11.sp) },
-                            leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(14.dp)) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = accentColor,
-                                selectedLabelColor = Color.Black
-                            )
-                        )
-                        apps.forEach { app ->
-                            val chipAccent = parseHexColorOrAmber(app.accentHex)
-                            FilterChip(
-                                selected = activeApp?.appId == app.appId,
-                                onClick = { selectApp(app) },
-                                label = {
-                                    Text("${app.name} v${app.version}", fontFamily = FontFamily.Monospace, fontSize = 11.sp)
-                                },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = chipAccent,
-                                    selectedLabelColor = Color.Black
-                                )
-                            )
-                        }
-                    }
-                    HorizontalDivider(color = SelfwareColors.Hairline)
-                }
+        val density = LocalDensity.current
+        val layoutDirection = LocalLayoutDirection.current
+        val safeInsets = WindowInsets.displayCutout.union(WindowInsets.systemBars)
+        val safeTopDp = with(density) { safeInsets.getTop(density).toDp().value }
+        val safeBottomDp = with(density) { safeInsets.getBottom(density).toDp().value }
+        val safeLeftDp = with(density) { safeInsets.getLeft(density, layoutDirection).toDp().value }
+        val safeRightDp = with(density) { safeInsets.getRight(density, layoutDirection).toDp().value }
 
-                // Living Prefill/Decode Telemetry Ribbon
-                if (isMorphing) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(SelfwareColors.PanelAlt)
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = if (isNeuralLiveActive) "MORPHING · LFM3-1.7B GSQ-RCO" else "MORPHING · LOCAL SYNTHESIS",
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 11.sp,
-                                color = accentColor
-                            )
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                if (lastReusedPrefixTokens > 0) {
-                                    KvReusePulseBadge(
-                                        reusedPrefixTokens = lastReusedPrefixTokens,
-                                        pulseActive = kvReusePulseActive
-                                    )
-                                }
-                                if (streamedTokenCount > 0) {
-                                    Text(
-                                        text = "$streamedTokenCount tok",
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontSize = 10.sp,
-                                        color = SelfwareColors.PhiGold,
-                                        modifier = Modifier
-                                            .background(SelfwareColors.PhiGold.copy(alpha = 0.14f), RoundedCornerShape(999.dp))
-                                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                                    )
-                                }
-                                PhiStatusPill(mood = phiMood)
-                            }
-                        }
-                        LivingTelemetryShimmerRibbon(accentColor = accentColor, calmMode = calmMode)
-                        Text(
-                            text = "\"$morphPrompt\"",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = SelfwareColors.TextPrimary
-                        )
-                        if (morphStreamPreview.isNotEmpty()) {
-                            Text(
-                                text = morphStreamPreview.takeLast(96),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                color = SelfwareColors.PhiGold
-                            )
-                        }
-                    }
-                    HorizontalDivider(color = accentColor.copy(alpha = 0.5f))
-                }
+        val safeArea = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) {
+            SafeAreaInsets(
+                top = safeTopDp,
+                bottom = safeBottomDp,
+                leading = safeRightDp,
+                trailing = safeLeftDp
+            )
+        } else {
+            SafeAreaInsets(
+                top = safeTopDp,
+                bottom = safeBottomDp,
+                leading = safeLeftDp,
+                trailing = safeRightDp
+            )
+        }
 
-                val currentBundle = activeApp
-                if (currentBundle != null) {
-                    SubstrateRenderer(
-                        bundle = currentBundle,
-                        renderedState = activeRenderedState,
-                        inferenceMode = if (isNeuralLiveActive) InferenceMode.NEURAL_LIVE else InferenceMode.OFFLINE_DETERMINISTIC,
-                        computeBackend = modelsReport?.backend,
-                        reduceMotion = reduceMotionEnabled,
-                        thermalThrottled = isThermalThrottled,
-                        appState = activeAppState,
-                        onStateChanged = { k, v -> activeAppState = activeAppState + (k to v) },
-                        onDispatchAction = { actionId, inputs, searchQuery, activeTab ->
-                            dispatchWidgetAction(
-                                appId = currentBundle.appId,
-                                actionId = actionId,
-                                inputs = inputs,
-                                searchQuery = searchQuery,
-                                activeTab = activeTab
-                            )
-                        },
-                        onVoicePrompt = { prompt -> requestMicAndStartVoice(seedPrompt = prompt) },
-                        onRollback = { appId -> rollbackApp(appId) },
-                        modifier = Modifier.weight(1f)
-                    )
-                } else {
-                    HeroVoiceMorphCanvas(
-                        accentColor = accentColor,
-                        isListening = isListening,
-                        voiceState = voiceState,
-                        phiMood = phiMood,
-                        phiViseme = phiViseme,
-                        audioLevel = audioLevel,
-                        audioBands = audioBands,
-                        isLocalPcmOnly = isLocalPcmOnly,
-                        localPcmStatusHint = localPcmStatusHint,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(SelfwareColors.Canvas)
+        ) {
+            val viewportMetrics = ViewportMetrics(
+                widthDp = maxWidth.value,
+                heightDp = maxHeight.value,
+                safeArea = safeArea
+            )
+            val orbController = remember { FloatingPhiOrbController(viewportMetrics) }
+            LaunchedEffect(viewportMetrics) {
+                orbController.updateViewport(viewportMetrics)
+            }
 
-                HorizontalDivider(color = SelfwareColors.Hairline)
-
-                // On-device voice & instruction dock
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(SelfwareColors.Panel)
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    VoiceStateBanner(
-                        voiceState = voiceState,
-                        captureMode = captureMode,
-                        accentColor = accentColor,
-                        audioBands = audioBands,
-                        isLocalPcmOnly = isLocalPcmOnly,
-                        localPcmStatusHint = localPcmStatusHint,
-                        calmMode = calmMode
-                    )
-                    if (isListening && activeApp != null) {
-                        QuickVoiceMorphChipBar()
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = typedInstruction,
-                            onValueChange = { typedInstruction = it },
-                            placeholder = { Text("Speak or type to morph this app...") },
-                            singleLine = true,
-                            modifier = Modifier
-                                .weight(1f)
-                                .focusRequester(composerFocusRequester)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        IconButton(
-                            onClick = {
-                                val prompt = typedInstruction
-                                typedInstruction = ""
-                                handleInstruction(prompt)
-                            },
-                            enabled = typedInstruction.isNotBlank()
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Send,
-                                contentDescription = "Run local voice morph command",
-                                tint = accentColor
-                            )
-                        }
-                    }
+            LaunchedEffect(shouldFocusComposer) {
+                if (shouldFocusComposer) {
+                    orbController.openSheet(OrbSheet.MORPH_TYPE)
+                    delay(120L)
+                    runCatching { composerFocusRequester.requestFocus() }
+                    voiceGuide.clearComposerFocusRequest()
                 }
             }
 
-            // Compact animated Phi companion dock when an active Micro-App is open.
-            if (activeApp != null) {
-                val dockBorderColor = if (isListening) SelfwareColors.StatusVerified else accentColor
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.96f)),
-                    border = BorderStroke(1.5.dp, dockBorderColor.copy(alpha = 0.7f)),
-                    shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(end = 14.dp, bottom = 148.dp)
-                        .shadow(10.dp, RoundedCornerShape(999.dp))
-                        .clickable {
+            val canvasPhiMood = resolvePhiMood(
+                isPrivacySheetOpen = false,
+                voiceState = voiceState,
+                isMorphing = isMorphing,
+                morphStreamPreview = morphStreamPreview,
+                lastOperationSucceeded = lastOperationSucceeded,
+                hasError = lastOperationFailed,
+                activePeripheral = activePeripheral,
+                isEureka = isEurekaPulse
+            )
+            val phiMood = resolvePhiMood(
+                isPrivacySheetOpen = orbController.activeSheet == OrbSheet.PRIVACY_PERIPHERALS,
+                voiceState = voiceState,
+                isMorphing = isMorphing,
+                morphStreamPreview = morphStreamPreview,
+                lastOperationSucceeded = lastOperationSucceeded,
+                hasError = lastOperationFailed,
+                activePeripheral = activePeripheral,
+                isEureka = isEurekaPulse
+            )
+            val expressionState = resolveMascotExpressionState(
+                voiceState = voiceState,
+                isMorphing = isMorphing,
+                lastOperationSucceeded = lastOperationSucceeded,
+                hasError = lastOperationFailed,
+                activePeripheral = activePeripheral,
+                isEureka = isEurekaPulse
+            )
+            val launcherCopy = remember(
+                activePersona,
+                expressionState,
+                activeApp?.name,
+                activePeripheral,
+                airGapHardLock,
+                isNeuralLiveActive
+            ) {
+                PhiPersonaVoiceBridge.resolveCopy(
+                    context = PersonaCopyContext(
+                        personaId = activePersona,
+                        screen = MascotScreenContext.LAUNCHER,
+                        state = expressionState,
+                        activeAppTitle = activeApp?.name,
+                        activePeripheral = activePeripheral,
+                        isAirgapped = airGapHardLock,
+                        isNeuralLive = isNeuralLiveActive
+                    ),
+                    activePersona = activePersona
+                )
+            }
+            val privacyCopy = remember(
+                activePersona,
+                expressionState,
+                activePeripheral,
+                airGapHardLock,
+                isNeuralLiveActive
+            ) {
+                PhiPersonaVoiceBridge.resolveCopy(
+                    context = PersonaCopyContext(
+                        personaId = activePersona,
+                        screen = MascotScreenContext.PRIVACY,
+                        state = expressionState,
+                        activePeripheral = activePeripheral,
+                        isAirgapped = airGapHardLock,
+                        isNeuralLive = isNeuralLiveActive
+                    ),
+                    activePersona = activePersona
+                )
+            }
+
+            val heroStallStage = HeroStallGuideLogic.resolveStage(
+                idleMillis = heroIdleMillis,
+                hasInteracted = heroHasInteracted,
+                isListening = isListening,
+                isMorphing = isMorphing
+            )
+            LaunchedEffect(activeApp, heroHasInteracted, isListening, isMorphing) {
+                if (activeApp != null || heroHasInteracted || isListening || isMorphing) {
+                    heroIdleMillis = 0L
+                } else {
+                    heroIdleMillis = 0L
+                    delay(HeroStallGuideLogic.PRIMARY_CTA_STALL_MS)
+                    heroIdleMillis = HeroStallGuideLogic.PRIMARY_CTA_STALL_MS
+                    delay(HeroStallGuideLogic.FLOATING_ORB_STALL_MS - HeroStallGuideLogic.PRIMARY_CTA_STALL_MS)
+                    heroIdleMillis = HeroStallGuideLogic.FLOATING_ORB_STALL_MS
+                }
+            }
+
+            CompositionLocalProvider(LocalViewportMetrics provides viewportMetrics) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    // 0. Full-bleed unmarked episodic-memory ambient curve backdrop (pointer pass-through)
+                    AmbientCurveBackdrop(
+                        curve = activeApp?.ambientCurve ?: HeroStallGuideLogic.defaultHeroCurve,
+                        isDark = SelfwareColors.IsDark,
+                        modifier = Modifier.fillMaxSize()
+                    )
+
+                    // 1. True edge-to-edge fullscreen substrate canvas with zero fixed chrome
+                    val currentBundle = activeApp
+                    if (currentBundle != null) {
+                        val activeTemplate = medicalTemplates.firstOrNull { it.appId == currentBundle.appId }
+                        val isElderHalShield = currentBundle.appId == "elder_eob_scam_shield" ||
+                            (activeTemplate?.blockedCapabilities?.any {
+                                it == "webview" || it == "tel_dialer" || it == "sms_send" || it == "qr_url_launch"
+                            } == true && activeTemplate.appId == "elder_eob_scam_shield")
+                        val isBurnableConfidant = currentBundle.appId == "burnable_confidant" ||
+                            activeTemplate?.ephemeralBurnSupported == true
+
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            if (isElderHalShield) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(SelfwareColors.PanelAlt)
+                                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                                        .testTag("elder_hal_firewall_banner"),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Shield,
+                                        contentDescription = null,
+                                        tint = HonestStatusLevel.VERIFIED.textColor(),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "HAL FIREWALL ACTIVE · WEBVIEW / TEL / SMS / QR BLOCKED · 0 B CLOUD",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = HonestStatusLevel.VERIFIED.textColor()
+                                    )
+                                }
+                            }
+                            if (isBurnableConfidant) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(SelfwareColors.PanelAlt)
+                                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                                        .testTag("burnable_confidant_bar"),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "EPHEMERAL CONFIDANT · AUTO-BURN ON BACKGROUND",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.sp,
+                                        color = SelfwareColors.TextSecondary,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Button(
+                                        onClick = { burnActiveConfidantSession() },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = SelfwareColors.StatusBlocked,
+                                            contentColor = SelfwareColors.Panel
+                                        ),
+                                        modifier = Modifier.testTag("burnable_confidant_burn_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.LocalFireDepartment,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(" 1-Tap Burn", fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                            SubstrateRenderer(
+                                bundle = currentBundle,
+                                renderedState = activeRenderedState,
+                                inferenceMode = if (isNeuralLiveActive) InferenceMode.NEURAL_LIVE else InferenceMode.OFFLINE_DETERMINISTIC,
+                                computeBackend = modelsReport?.backend,
+                                reduceMotion = reduceMotionEnabled,
+                                thermalThrottled = isThermalThrottled,
+                                appState = activeAppState,
+                                onStateChanged = { k, v -> activeAppState = activeAppState + (k to v) },
+                                onDispatchAction = { actionId, inputs, searchQuery, activeTab ->
+                                    dispatchWidgetAction(
+                                        appId = currentBundle.appId,
+                                        actionId = actionId,
+                                        inputs = inputs,
+                                        searchQuery = searchQuery,
+                                        activeTab = activeTab
+                                    )
+                                },
+                                onVoicePrompt = { prompt -> requestMicAndStartVoice(seedPrompt = prompt) },
+                                onRollback = { appId -> rollbackApp(appId) },
+                                viewportMetrics = viewportMetrics,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                            )
+                        }
+                    } else {
+                        HeroVoiceMorphCanvas(
+                            accentColor = accentColor,
+                            isListening = isListening,
+                            voiceState = voiceState,
+                            phiMood = canvasPhiMood,
+                            phiViseme = currentViseme,
+                            audioLevel = audioLevel,
+                            audioBands = audioBands,
+                            isLocalPcmOnly = isLocalPcmOnly,
+                            localPcmStatusHint = localPcmStatusHint,
+                            viewportMetrics = viewportMetrics,
+                            personaCopy = launcherCopy,
+                            stallStage = heroStallStage,
+                            calmMode = calmMode,
+                            onUserInteracted = {
+                                heroHasInteracted = true
+                                heroIdleMillis = 0L
+                            },
+                            onOpenWorkspaceScm = {
+                                heroHasInteracted = true
+                                orbController.openSheet(OrbSheet.WORKSPACE_SCM)
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+
+                    // 1b. Transient Smart Ambiguity Clarification Pill (<= 4 quick-pick chips, dismissible)
+                    val clarificationPrompt = activeClarification
+                    if (currentBundle != null && clarificationPrompt != null && clarificationPrompt.appId == currentBundle.appId) {
+                        val sa = viewportMetrics.safeArea.sanitized()
+                        SmartClarificationOrbPill(
+                            prompt = clarificationPrompt,
+                            accentColor = accentColor,
+                            onSelectOption = { opt -> applyClarificationOption(clarificationPrompt, opt) },
+                            onDismiss = { activeClarification = null },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(
+                                    start = (sa.leading + 14f).dp,
+                                    end = (sa.trailing + 78f).dp,
+                                    bottom = (sa.bottom + 18f).dp
+                                )
+                                .widthIn(max = 560.dp)
+                        )
+                    }
+
+                    // 2. Transient Prefill/Decode Telemetry Ribbon (visible only while actively morphing)
+                    if (isMorphing) {
+                        val sa = viewportMetrics.safeArea.sanitized()
+                        val panelAltInk = accessibleAccentInk(
+                            accent = accentColor,
+                            background = SelfwareColors.PanelAlt,
+                            isDark = SelfwareColors.IsDark
+                        )
+                        val tokenPillContainer = compositeColorOver(
+                            foreground = accentColor.copy(alpha = 0.14f),
+                            background = SelfwareColors.PanelAlt
+                        )
+                        val tokenPillInk = accessibleAccentInk(
+                            accent = accentColor,
+                            background = tokenPillContainer,
+                            isDark = SelfwareColors.IsDark
+                        )
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = SelfwareColors.PanelAlt.copy(alpha = 0.96f)),
+                            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.6f)),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(
+                                    top = (sa.top + 8f).dp,
+                                    start = (sa.leading + 12f).dp,
+                                    end = (sa.trailing + 12f).dp
+                                )
+                                .widthIn(max = 720.dp)
+                                .fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = if (isNeuralLiveActive) "MORPHING · LFM3-1.7B GSQ-RCO" else "MORPHING · LOCAL SYNTHESIS",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp,
+                                        color = panelAltInk,
+                                        modifier = Modifier.align(Alignment.CenterVertically)
+                                    )
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.align(Alignment.CenterVertically)
+                                    ) {
+                                        if (lastReusedPrefixTokens > 0) {
+                                            KvReusePulseBadge(
+                                                reusedPrefixTokens = lastReusedPrefixTokens,
+                                                pulseActive = kvReusePulseActive
+                                            )
+                                        }
+                                        if (streamedTokenCount > 0) {
+                                            Text(
+                                                text = "$streamedTokenCount tok",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 10.sp,
+                                                color = tokenPillInk,
+                                                modifier = Modifier
+                                                    .background(accentColor.copy(alpha = 0.14f), RoundedCornerShape(999.dp))
+                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                        PhiStatusPill(mood = phiMood)
+                                    }
+                                }
+                                LivingTelemetryShimmerRibbon(accentColor = accentColor, calmMode = calmMode)
+                                Text(
+                                    text = "\"$morphPrompt\"",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = SelfwareColors.TextPrimary
+                                )
+                                if (morphStreamPreview.isNotEmpty()) {
+                                    Text(
+                                        text = morphStreamPreview.takeLast(96),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        color = panelAltInk
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. AssistiveTouch-style Translucent Floating Phi Orb + 6-Action Radial Command Ring + Sheets
+                    FloatingPhiOrbOverlay(
+                        controller = orbController,
+                        phiMood = phiMood,
+                        phiViseme = currentViseme,
+                        isListening = isListening,
+                        audioLevel = audioLevel,
+                        audioBands = audioBands,
+                        streamingTokenCount = if (isMorphing) streamedTokenCount else 0,
+                        reduceMotion = reduceMotionEnabled,
+                        thermalThrottled = isThermalThrottled,
+                        accentColor = accentColor,
+                        apps = apps,
+                        activeApp = activeApp,
+                        canUndo = activeApp?.canRollback == true,
+                        onToggleVoice = {
                             if (isListening) {
                                 voiceGuide.stopListeningAndCommit()
                             } else {
                                 requestMicAndStartVoice(seedPrompt = null)
                             }
-                        }
-                        .semantics {
-                            contentDescription = if (isListening) "Stop voice morph capture" else "Ask Phi voice companion"
-                        }
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(start = 6.dp, end = 12.dp, top = 4.dp, bottom = 4.dp)
-                    ) {
-                        PhiMascot(
-                            mood = phiMood,
-                            viseme = phiViseme,
-                            size = PhiMascotSize.COMPACT,
-                            isListening = isListening,
-                            audioLevel = audioLevel,
-                            audioBands = audioBands,
-                            streamingTokenCount = if (isMorphing) streamedTokenCount else 0,
-                            reduceMotion = reduceMotionEnabled,
-                            thermalThrottled = isThermalThrottled
-                        )
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = if (isListening) "Stop" else "Ask Phi",
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 11.sp,
-                                color = if (isListening) SelfwareColors.StatusVerified else SelfwareColors.TextPrimary
+                        },
+                        onUndo = {
+                            val current = activeApp
+                            if (current != null && current.canRollback) {
+                                rollbackApp(current.appId)
+                            } else {
+                                statusMessage = "No earlier snapshot to undo."
+                            }
+                        },
+                        onSelectApp = { app -> selectApp(app) },
+                        onNewMorph = {
+                            activeApp = null
+                            activeRenderedState = null
+                            activeAppState = emptyMap()
+                            lastOperationSucceeded = false
+                        },
+                        morphSheetContent = {
+                            MorphTypeSheetContent(
+                                typedInstruction = typedInstruction,
+                                onTypedInstructionChange = { typedInstruction = it },
+                                onSubmitInstruction = { prompt ->
+                                    orbController.dismissSheet()
+                                    handleInstruction(prompt)
+                                },
+                                isListening = isListening,
+                                onToggleVoice = {
+                                    if (isListening) {
+                                        voiceGuide.stopListeningAndCommit()
+                                    } else {
+                                        requestMicAndStartVoice(seedPrompt = null)
+                                    }
+                                },
+                                composerFocusRequester = composerFocusRequester,
+                                accentColor = accentColor,
+                                examplePrompts = VOICE_EXAMPLE_CHIPS,
+                                voiceStatusBanner = {
+                                    VoiceStateBanner(
+                                        voiceState = voiceState,
+                                        captureMode = captureMode,
+                                        accentColor = accentColor,
+                                        audioBands = audioBands,
+                                        isLocalPcmOnly = isLocalPcmOnly,
+                                        localPcmStatusHint = localPcmStatusHint,
+                                        calmMode = calmMode
+                                    )
+                                },
+                                quickChipsBar = if (isListening) {
+                                    { QuickVoiceMorphChipBar() }
+                                } else {
+                                    null
+                                }
                             )
-                            Text(
-                                text = phiMood.spec.label,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.sp,
-                                color = SelfwareColors.TextSecondary
+                        },
+                        privacySheetContent = {
+                            PrivacyLedgerScreen(
+                                ledger = ledger,
+                                airGapHardLock = airGapHardLock,
+                                sovereignLanPairingEnabled = sovereignLanPairingEnabled,
+                                strongBoxBacked = strongBoxBacked,
+                                onRefresh = { refreshFromCore() },
+                                onPrivacyModeChanged = { nextMode -> initializeClient(nextMode) },
+                                viseme = currentViseme,
+                                selectedPersona = activePersona,
+                                personaProfiles = personaProfiles,
+                                personaCopy = privacyCopy,
+                                onSelectPersona = { selectPersona(it) },
+                                selectedAppId = selectedPermissionAppId,
+                                availableAppIds = apps.map { it.appId },
+                                onSelectAppId = { nextAppId ->
+                                    selectedPermissionAppId = nextAppId
+                                    refreshInterfaceTogglesAndPrompt(nextAppId)
+                                },
+                                interfaceToggles = interfaceToggles,
+                                devicePromptPreview = devicePromptPreview,
+                                solanaCapabilities = solanaCapabilities,
+                                onSetInterfaceEnabled = { appId, ifaceId, enabled ->
+                                    toggleInterfaceEnabled(appId, ifaceId, enabled)
+                                },
+                                onGrantInterface = { appId, ifaceId ->
+                                    grantAppInterface(appId, ifaceId)
+                                },
+                                onRevokeInterface = { appId, ifaceId ->
+                                    revokeAppInterface(appId, ifaceId)
+                                },
+                                onRevokeAllKillSwitch = { triggerGlobalKillSwitch() },
+                                onRefreshCapabilitiesAndPrompt = {
+                                    refreshInterfaceTogglesAndPrompt(selectedPermissionAppId)
+                                },
+                                onReenableAllGlobal = { reenableAllGlobalInterfaces() },
+                                modifier = Modifier.fillMaxSize()
                             )
-                        }
-                        Icon(
-                            imageVector = if (isListening) Icons.Default.Stop else Icons.Default.GraphicEq,
-                            contentDescription = null,
-                            tint = dockBorderColor,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
+                        },
+                        modelsSheetContent = {
+                            ModelManagerScreen(
+                                modelsDir = modelsDir,
+                                airGapHardLock = airGapHardLock,
+                                modelsReport = modelsReport,
+                                inferenceMode = inferenceMode,
+                                onModelsChanged = { loadLocalModels() },
+                                compatibilityReport = compatibilityReport,
+                                onEvaluateCompatibility = { evaluateLiveModelCompatibility() },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        },
+                        workspaceSheetContent = {
+                            WorkspaceScmSheet(
+                                client = client,
+                                onVaultStateChanged = {
+                                    val wasPending = healthWipePendingReinit
+                                    val activeClient = client
+                                    healthWipePendingReinit = activeClient?.vaultWipedPendingReinit ?: false
+                                    if (activeClient != null) {
+                                        strongBoxBacked = activeClient.strongBoxBacked
+                                    }
+                                    refreshFromCore()
+                                    if (wasPending && !healthWipePendingReinit) {
+                                        loadLocalModels()
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
             }
         }
@@ -672,12 +959,14 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             ),
             label = "shimmer_phase"
         )
+        val hairlineColor = SelfwareColors.Hairline
+        val secondarySweep = SelfwareColors.AccentAlt
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(4.dp)
                 .clip(RoundedCornerShape(999.dp))
-                .background(SelfwareColors.Hairline)
+                .background(hairlineColor)
         ) {
             val sweepW = max(size.width * 0.42f, 64f)
             val startX = phase * size.width - sweepW * 0.5f
@@ -686,7 +975,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     colors = listOf(
                         accentColor.copy(alpha = 0f),
                         accentColor.copy(alpha = 0.9f),
-                        SelfwareColors.PhiGold,
+                        secondarySweep,
                         accentColor.copy(alpha = 0.9f),
                         accentColor.copy(alpha = 0f)
                     ),
@@ -726,7 +1015,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 fontSize = 10.sp,
-                color = emerald
+                color = if (SelfwareColors.IsDark) emerald else Color(0xFF065F46)
             )
         }
     }
@@ -747,7 +1036,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         .width(3.dp)
                         .height(barDp)
                         .clip(RoundedCornerShape(999.dp))
-                        .background(if (clamped > 0.62f) SelfwareColors.PhiGold else SelfwareColors.StatusVerified)
+                        .background(if (clamped > 0.62f) SelfwareColors.Accent else SelfwareColors.StatusVerified)
                 )
             }
         }
@@ -795,6 +1084,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun HeroVoiceMorphCanvas(
         accentColor: Color,
@@ -806,65 +1096,85 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         audioBands: List<Float>,
         isLocalPcmOnly: Boolean,
         localPcmStatusHint: String?,
+        viewportMetrics: ViewportMetrics,
+        personaCopy: PersonaCopyOutput,
+        stallStage: HeroStallGuideStage,
+        calmMode: Boolean,
+        onUserInteracted: () -> Unit,
+        onOpenWorkspaceScm: () -> Unit,
         modifier: Modifier = Modifier
     ) {
-        val phiSpeechBubbleText = when (voiceState) {
+        val phiWhisperText = when (voiceState) {
             is VoiceGuideState.Listening ->
                 if (isLocalPcmOnly) {
                     localPcmStatusHint ?: VoiceGuideManager.DEFAULT_LOCAL_PCM_HINT
                 } else {
-                    voiceState.partialTranscript.ifBlank { "Listening strictly on-device... tap Phi to finish." }
+                    voiceState.partialTranscript.ifBlank { "Listening strictly on-device — say what private app to build." }
                 }
             is VoiceGuideState.RoutingIntent ->
-                "Routing \"${voiceState.transcript}\" locally with FunctionGemma..."
+                "Routing \"${voiceState.transcript}\" locally..."
             is VoiceGuideState.BuildingMicroApp ->
-                "Morphing \"${voiceState.instruction}\" into native Compose widgets..."
+                "Morphing \"${voiceState.instruction}\" on-device..."
             is VoiceGuideState.Speaking ->
                 voiceState.reply
             is VoiceGuideState.Error ->
                 voiceState.message
             is VoiceGuideState.UnavailableOnDevice ->
-                "Tap a prompt below or type an instruction — on-device speech pack is not installed yet."
+                "Tap a starter below or open Morph / Type from the Phi Orb."
             VoiceGuideState.Idle -> if (isMorphing) {
                 "Morphing \"$morphPrompt\" locally..."
             } else {
-                "Hi! I'm Phi. Tap me to speak on-device or choose a micro-app morph below."
+                personaCopy.caption
             }
         }
 
-        Column(
-            modifier = modifier
-                .verticalScroll(rememberScrollState())
-                .padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                HonestStatusBadge(
-                    if (airGapHardLock) "AIR-GAP · 0 B CLOUD" else "LOCAL LAN ENABLED",
-                    if (airGapHardLock) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO
-                )
-                HonestStatusBadge(
-                    activeComputeBackendLabel,
-                    if (isNeuralLiveActive) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL
-                )
-            }
+        val sa = viewportMetrics.safeArea.sanitized()
+        val horizontalPad = when (viewportMetrics.viewportClass) {
+            ViewportClass.COMPACT, ViewportClass.FLAGSHIP -> 20f
+            ViewportClass.FOLDABLE, ViewportClass.TABLET -> 32f
+        }
 
-            // Hero Animated Phi the Fox Stage + Status Pill + Live Speech Bubble
-            Card(
-                colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
-                border = BorderStroke(
-                    1.5.dp,
-                    (if (isListening) SelfwareColors.StatusVerified else accentColor).copy(alpha = 0.55f)
-                ),
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.fillMaxWidth()
+        Box(
+            modifier = modifier
+                .fillMaxSize()
+                .imePadding()
+                .padding(top = sa.top.dp)
+                .clipToBounds(),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 720.dp)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(
+                        start = (sa.leading + horizontalPad).dp,
+                        end = (sa.trailing + horizontalPad).dp,
+                        top = 14.dp,
+                        bottom = (sa.bottom + 96f).dp
+                    ),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                // Single calm top privacy indicator + live Phi status (engine details live in Model Manager)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    HonestStatusBadge(
+                        if (airGapHardLock) "AIR-GAP · 0 B CLOUD" else "LOCAL LAN ENABLED",
+                        if (airGapHardLock) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO
+                    )
+                    PhiStatusPill(mood = phiMood)
+                }
+
+                // Unboxed, breathing Phi centerpiece floating seamlessly over AmbientCurveBackdrop
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .padding(top = 4.dp)
                 ) {
                     PhiMascot(
                         mood = phiMood,
@@ -877,6 +1187,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         reduceMotion = reduceMotionEnabled,
                         thermalThrottled = isThermalThrottled,
                         onClick = {
+                            onUserInteracted()
                             if (isListening) {
                                 voiceGuide.stopListeningAndCommit()
                             } else {
@@ -885,99 +1196,286 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         }
                     )
 
+                    Text(
+                        text = "Speak to become any app.",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = SelfwareColors.TextPrimary
+                    )
+
+                    Text(
+                        text = phiWhisperText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SelfwareColors.TextSecondary,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        maxLines = 2,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp)
+                            .testTag("phi_persona_caption")
+                    )
+
                     if (isListening) {
                         QuickVoiceMorphChipBar()
                     }
+                }
 
-                    PhiStatusPill(mood = phiMood)
+                // Prominent primary Speak CTA with sweeping specular shine + idle stall-guidance cue
+                ShiningPrimarySpeakButton(
+                    isListening = isListening,
+                    isLocalPcmOnly = isLocalPcmOnly,
+                    stallStage = stallStage,
+                    calmMode = calmMode,
+                    accentColor = accentColor,
+                    onClick = {
+                        onUserInteracted()
+                        if (isListening) {
+                            voiceGuide.stopListeningAndCommit()
+                        } else {
+                            requestMicAndStartVoice(seedPrompt = null)
+                        }
+                    }
+                )
 
-                    // Live speech bubble
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = SelfwareColors.PanelAlt),
-                        border = BorderStroke(1.dp, SelfwareColors.Hairline),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
+                // Compact equal-weight non-clipping 3-persona selector (zero Sable clipping at 320dp)
+                PhiPersonaCaption(
+                    selectedPersona = activePersona,
+                    copyOutput = personaCopy,
+                    onSelectPersona = {
+                        onUserInteracted()
+                        selectPersona(it)
+                    },
+                    profiles = personaProfiles,
+                    showCaptionCard = false
+                )
+
+                Text(
+                    text = "STARTER APPS",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SelfwareColors.TextMuted
+                )
+
+                val chipCols = if (viewportMetrics.viewportClass == ViewportClass.FOLDABLE ||
+                    viewportMetrics.viewportClass == ViewportClass.TABLET
+                ) 2 else 1
+                VOICE_EXAMPLE_CHIPS.chunked(chipCols).forEach { rowItems ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (isListening) Icons.Default.Stop else Icons.Default.Mic,
-                                contentDescription = null,
-                                tint = if (isListening) SelfwareColors.StatusVerified else accentColor,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = phiSpeechBubbleText,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SelfwareColors.TextPrimary,
-                                modifier = Modifier.weight(1f)
-                            )
+                        rowItems.forEach { example ->
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = SelfwareColors.PanelAlt.copy(alpha = 0.92f)),
+                                border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable {
+                                        onUserInteracted()
+                                        handleInstruction(example)
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(Icons.Default.Mic, contentDescription = null, tint = accentColor, modifier = Modifier.size(16.dp))
+                                    Text(
+                                        text = "\"$example\"",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = SelfwareColors.TextPrimary,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
-            }
 
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = "Speak to become any app.",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = SelfwareColors.TextPrimary
-                )
-                Text(
-                    text = "On-device FunctionGemma 270M + LFM3-1.7B GSQ-RCO morphs this screen into native Material 3 Jetpack Compose widgets encrypted with Android StrongBox/TEE.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = SelfwareColors.TextSecondary
-                )
-            }
-
-            Text(
-                text = "TRY SPEAKING OR TAPPING A MORPH",
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = SelfwareColors.TextMuted
-            )
-
-            VOICE_EXAMPLE_CHIPS.forEach { example ->
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.PanelAlt),
-                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
-                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.95f)),
+                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.40f)),
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { handleInstruction(example) }
+                        .testTag("health_diagnostics_entry_card")
+                        .clickable {
+                            onUserInteracted()
+                            showHealthDiagnosticsSheet = true
+                        }
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Icon(Icons.Default.Mic, contentDescription = null, tint = accentColor, modifier = Modifier.size(18.dp))
-                        Text(
-                            text = "\"$example\"",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = SelfwareColors.TextPrimary,
-                            modifier = Modifier.weight(1f)
+                        Icon(
+                            imageVector = Icons.Default.MedicalServices,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(22.dp)
                         )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Private Health & Self-Diagnostics",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SelfwareColors.TextPrimary
+                            )
+                            Text(
+                                text = "MedGemma 2 E4B · 0 B Cloud · Burn or Encrypted Timeline",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SelfwareColors.TextSecondary
+                            )
+                        }
+                        HonestStatusBadge("0 B", HonestStatusLevel.VERIFIED)
                     }
                 }
-            }
 
-            statusMessage?.let { msg ->
-                Text(
-                    text = msg,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    color = SelfwareColors.StatusPartial
-                )
+                // Encrypted Virtual Workspaces & Lightweight SCM entry card (zero banned chrome labels)
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("workspace_scm_entry_card")
+                        .clickable(onClick = onOpenWorkspaceScm)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Folder,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Encrypted Workspaces & SCM",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SelfwareColors.TextPrimary
+                            )
+                            Text(
+                                text = "AES-256-GCM Virtual Filesystem · Commits · Branches · Rollback",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SelfwareColors.TextSecondary
+                            )
+                        }
+                        HonestStatusBadge("0 B", HonestStatusLevel.VERIFIED)
+                    }
+                }
+
+                // Sovereign Medical Mini-App Templates Section (all 6 templates + >= 8 GB MedGemma vs 4 GB fallback routing)
+                if (medicalTemplates.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("medical_templates_section"),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val medgemmaSupported = clinicalModelRouting?.medgemmaE4bSupported == true
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "SOVEREIGN MEDICAL MINI-APP TEMPLATES",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SelfwareColors.TextMuted,
+                                modifier = Modifier.align(Alignment.CenterVertically)
+                            )
+                            HonestStatusBadge(
+                                label = if (medgemmaSupported) "MEDGEMMA 2 E4B (8 GB+)" else "4 GB TIER FALLBACK",
+                                level = if (medgemmaSupported) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO,
+                                modifier = Modifier
+                                    .align(Alignment.CenterVertically)
+                                    .testTag("medical_routing_tier_badge")
+                            )
+                        }
+                        Text(
+                            text = medicalTemplates.firstOrNull()?.haiDefDisclaimer?.takeIf { it.isNotBlank() }
+                                ?: "HAI-DEF Educational Notice: Strictly educational & clinician-discussion prep; no prescribing or diagnosing.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SelfwareColors.TextSecondary
+                        )
+                        medicalTemplates.forEach { tpl ->
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = SelfwareColors.PanelAlt),
+                                border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("medical_template_${tpl.templateId}")
+                                    .clickable { handleInstruction(tpl.launchPrompt) }
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    FlowRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = tpl.title,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = SelfwareColors.TextPrimary,
+                                            modifier = Modifier.align(Alignment.CenterVertically)
+                                        )
+                                        if (tpl.layoutLock) {
+                                            HonestStatusBadge("LAYOUT-LOCK", HonestStatusLevel.INFO)
+                                        }
+                                        if (tpl.ephemeralBurnSupported) {
+                                            HonestStatusBadge("BURNABLE", HonestStatusLevel.PARTIAL)
+                                        }
+                                        if (tpl.appId == "elder_eob_scam_shield") {
+                                            HonestStatusBadge("HAL FIREWALL", HonestStatusLevel.VERIFIED)
+                                        }
+                                    }
+                                    Text(
+                                        text = tpl.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = SelfwareColors.TextSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                statusMessage?.let { msg ->
+                    Text(
+                        text = msg,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        color = if (lastOperationFailed) HonestStatusLevel.BLOCKED.textColor() else SelfwareColors.TextSecondary
+                    )
+                }
             }
         }
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun VoiceStateBanner(
         voiceState: VoiceGuideState,
@@ -988,16 +1486,21 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         localPcmStatusHint: String?,
         calmMode: Boolean
     ) {
+        val bannerAccentInk = accessibleAccentInk(
+            accent = accentColor,
+            background = SelfwareColors.PanelAlt,
+            isDark = SelfwareColors.IsDark
+        )
         when (voiceState) {
             VoiceGuideState.Idle -> {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier.weight(1f)
                     ) {
                         val timingSuffix = lastTimingsMs["total_ms"]?.let {
@@ -1007,7 +1510,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                             text = "On-Device · ${thermalLevel.label}$timingSuffix",
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
-                            color = SelfwareColors.TextMuted
+                            color = SelfwareColors.TextMuted,
+                            modifier = Modifier.align(Alignment.CenterVertically)
                         )
                         if (lastReusedPrefixTokens > 0) {
                             KvReusePulseBadge(
@@ -1026,7 +1530,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                             voiceGuide.setCaptureMode(next)
                         }
                     ) {
-                        Text(captureMode.label, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = accentColor)
+                        Text(captureMode.label, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = bannerAccentInk)
                     }
                 }
             }
@@ -1044,7 +1548,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     },
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
-                    color = if (isLocalPcmOnly) SelfwareColors.StatusVerified else accentColor,
+                    color = if (isLocalPcmOnly) HonestStatusLevel.VERIFIED.textColor() else bannerAccentInk,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -1052,30 +1556,42 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 text = "Routing locally (FunctionGemma 270M): \"${voiceState.transcript}\"",
                 fontFamily = FontFamily.Monospace,
                 fontSize = 12.sp,
-                color = SelfwareColors.StatusInfo
+                color = HonestStatusLevel.INFO.textColor()
             )
             is VoiceGuideState.BuildingMicroApp -> Text(
                 text = "Morphing ui.json (LFM3-1.7B): ${voiceState.streamedTokens.takeLast(64)}",
                 fontFamily = FontFamily.Monospace,
                 fontSize = 12.sp,
-                color = SelfwareColors.PhiGold
+                color = accessibleAccentInk(
+                    accent = SelfwareColors.Accent,
+                    background = SelfwareColors.PanelAlt,
+                    isDark = SelfwareColors.IsDark
+                )
             )
             is VoiceGuideState.Speaking -> Text(
                 text = "Speaking offline: ${voiceState.reply}",
                 fontFamily = FontFamily.Monospace,
                 fontSize = 12.sp,
-                color = SelfwareColors.StatusVerified
+                color = HonestStatusLevel.VERIFIED.textColor()
             )
             is VoiceGuideState.UnavailableOnDevice -> Text(
                 text = voiceState.reason,
                 style = MaterialTheme.typography.bodySmall,
-                color = SelfwareColors.StatusBlocked
+                color = HonestStatusLevel.BLOCKED.textColor()
             )
             is VoiceGuideState.Error -> Text(
                 text = voiceState.message,
                 style = MaterialTheme.typography.bodySmall,
-                color = SelfwareColors.StatusBlocked
+                color = HonestStatusLevel.BLOCKED.textColor()
             )
+        }
+    }
+
+    private fun selectPersona(personaId: PersonaId) {
+        activePersona = personaId
+        val activeClient = client ?: return
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { activeClient.setPersona(personaId) }
         }
     }
 
@@ -1117,15 +1633,26 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             )
             strongBoxBacked = nextClient.strongBoxBacked
             client = nextClient
+            personaProfiles = runCatching { nextClient.listPersonas() }.getOrDefault(SelfwarePersonaFallback.profiles)
+            runCatching { nextClient.setPersona(activePersona) }
             statusMessage = null
+            clientInitError = null
             lastOperationFailed = false
             refreshFromCore()
             loadLocalModels()
         } catch (err: Exception) {
             lastOperationFailed = true
-            statusMessage = err.message ?: "Unable to initialize native Rust substrate."
+            clientInitError = err.message ?: err.javaClass.simpleName
+            statusMessage = resolveSubstrateUnavailableMessage(
+                jniLoaded = SelfwareCoreJni.isLoaded,
+                jniLoadError = SelfwareCoreJni.loadError,
+                clientInitError = clientInitError
+            )
         }
     }
+
+    internal fun isSubstrateClientReadyForTest(): Boolean =
+        client != null && !lastOperationFailed && clientInitError == null
 
     private fun loadLocalModels() {
         val activeClient = client ?: return
@@ -1152,16 +1679,55 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
 
     private fun refreshFromCore() {
         val activeClient = client ?: return
+        val appContext = applicationContext ?: this
+        val scopeAppId = selectedPermissionAppId
         lifecycleScope.launch(Dispatchers.IO) {
             try {
+                runCatching { activeClient.syncPeripheralInventory(appContext) }
                 val loadedApps = activeClient.listMicroApps()
                 val currentLedger = activeClient.privacyLedger()
+                val togglesReport = runCatching { activeClient.getInterfaceToggles(scopeAppId) }.getOrNull()
+                val promptPreview = runCatching {
+                    activeClient.buildDevicePromptForContext(appContext, scopeAppId)
+                }.getOrNull()
+                val solanaCaps = runCatching {
+                    AndroidPeripheralBridge.probeSolanaMobileCapabilities(appContext)
+                }.getOrDefault(emptyList())
+                val compat = runCatching {
+                    activeClient.evaluateModelCompatibility(appContext, modelsDir)
+                }.getOrNull()
+                val templatesReport = runCatching { activeClient.listMedicalTemplates() }.getOrNull()
+                val routingResult = runCatching {
+                    val override = AndroidPeripheralBridge.buildCompatibilityProbeOverrideJson(appContext, modelsDir)
+                    val tierProbe = JSONObject()
+                        .put("platform", override.optString("platform", "android"))
+                        .put("total_ram_mb", override.optLong("total_ram_mb", 0L))
+                        .put("available_ram_mb", override.optLong("available_ram_mb", 0L))
+                        .put("thermal_state", override.optString("thermal_state", "nominal"))
+                    activeClient.selectClinicalModelTier(tierProbe.toString())
+                }.getOrNull()
                 withContext(Dispatchers.Main) {
                     apps = loadedApps
                     activeApp?.let { current ->
                         loadedApps.firstOrNull { it.appId == current.appId }?.let { selectApp(it) }
                     }
                     ledger = currentLedger
+                    if (togglesReport != null && togglesReport.ok) {
+                        interfaceToggles = togglesReport.interfaces
+                    }
+                    if (promptPreview != null && promptPreview.ok) {
+                        devicePromptPreview = promptPreview
+                    }
+                    solanaCapabilities = solanaCaps
+                    if (compat != null && compat.ok) {
+                        compatibilityReport = compat
+                    }
+                    if (templatesReport != null && templatesReport.ok) {
+                        medicalTemplates = templatesReport.templates
+                    }
+                    if (routingResult != null && routingResult.ok) {
+                        clinicalModelRouting = routingResult
+                    }
                 }
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {
@@ -1171,11 +1737,232 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
     }
 
+    private fun refreshInterfaceTogglesAndPrompt(appId: String? = selectedPermissionAppId) {
+        val activeClient = client ?: return
+        val appContext = applicationContext ?: this
+        lifecycleScope.launch(Dispatchers.IO) {
+            val toggles = runCatching { activeClient.getInterfaceToggles(appId) }.getOrNull()
+            val prompt = runCatching { activeClient.buildDevicePromptForContext(appContext, appId) }.getOrNull()
+            val solanaCaps = runCatching { AndroidPeripheralBridge.probeSolanaMobileCapabilities(appContext) }.getOrDefault(emptyList())
+            withContext(Dispatchers.Main) {
+                if (toggles != null && toggles.ok) {
+                    interfaceToggles = toggles.interfaces
+                }
+                if (prompt != null && prompt.ok) {
+                    devicePromptPreview = prompt
+                }
+                solanaCapabilities = solanaCaps
+            }
+        }
+    }
+
+    private fun toggleInterfaceEnabled(appId: String?, interfaceId: String, enabled: Boolean) {
+        val activeClient = client ?: return
+        val appContext = applicationContext ?: this
+        lifecycleScope.launch(Dispatchers.IO) {
+            if (appId != null && enabled) {
+                val currentToggles = runCatching { activeClient.getInterfaceToggles(appId) }.getOrNull()
+                val entry = currentToggles?.interfaces?.firstOrNull { it.interfaceId == interfaceId }
+                if (entry?.globallyDisabled == true) {
+                    val prompt = runCatching { activeClient.buildDevicePromptForContext(appContext, appId) }.getOrNull()
+                    withContext(Dispatchers.Main) {
+                        if (currentToggles.ok) {
+                            interfaceToggles = currentToggles.interfaces
+                        }
+                        if (prompt != null && prompt.ok) {
+                            devicePromptPreview = prompt
+                        }
+                        statusMessage = "Interface '$interfaceId' is globally locked by Kill-Switch. Clear Kill-Switch first."
+                    }
+                    return@launch
+                }
+            }
+            val res = runCatching { activeClient.setInterfaceEnabled(appId, interfaceId, enabled) }.getOrNull()
+            val toggles = runCatching { activeClient.getInterfaceToggles(appId) }.getOrNull()
+            val prompt = runCatching { activeClient.buildDevicePromptForContext(appContext, appId) }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (res != null && !res.ok && res.error != null) {
+                    statusMessage = res.error
+                }
+                if (toggles != null && toggles.ok) {
+                    interfaceToggles = toggles.interfaces
+                }
+                if (prompt != null && prompt.ok) {
+                    devicePromptPreview = prompt
+                }
+            }
+        }
+    }
+
+    private fun grantAppInterface(appId: String, interfaceId: String) {
+        val activeClient = client ?: return
+        val appContext = applicationContext ?: this
+        lifecycleScope.launch(Dispatchers.IO) {
+            val currentToggles = runCatching { activeClient.getInterfaceToggles(appId) }.getOrNull()
+            val existing = currentToggles?.interfaces?.firstOrNull { it.interfaceId == interfaceId }
+            if (existing?.globallyDisabled == true) {
+                val prompt = runCatching { activeClient.buildDevicePromptForContext(appContext, appId) }.getOrNull()
+                withContext(Dispatchers.Main) {
+                    if (currentToggles.ok) {
+                        interfaceToggles = currentToggles.interfaces
+                    }
+                    if (prompt != null && prompt.ok) {
+                        devicePromptPreview = prompt
+                    }
+                    statusMessage = "Cannot grant '$interfaceId': globally locked by Kill-Switch. Tap Re-Enable All first."
+                }
+                return@launch
+            }
+            val grantJson = JSONObject()
+                .put("app_id", appId)
+                .put("interface", interfaceId)
+                .put("scope", JSONObject().put("kind", "foreground_session"))
+                .put("user_confirmed", true)
+                .put("granted_at_ms", System.currentTimeMillis())
+                .toString()
+            runCatching { activeClient.setInterfaceEnabled(appId, interfaceId, true) }
+            runCatching { activeClient.authorizePeripheralGrant(grantJson) }
+            val toggles = runCatching { activeClient.getInterfaceToggles(appId) }.getOrNull()
+            val prompt = runCatching { activeClient.buildDevicePromptForContext(appContext, appId) }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (toggles != null && toggles.ok) {
+                    interfaceToggles = toggles.interfaces
+                }
+                if (prompt != null && prompt.ok) {
+                    devicePromptPreview = prompt
+                }
+            }
+        }
+    }
+
+    private fun revokeAppInterface(appId: String, interfaceId: String) {
+        val activeClient = client ?: return
+        val appContext = applicationContext ?: this
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { activeClient.revokePeripheralInterface(appId, interfaceId) }
+            runCatching { activeClient.setInterfaceEnabled(appId, interfaceId, false) }
+            val toggles = runCatching { activeClient.getInterfaceToggles(appId) }.getOrNull()
+            val prompt = runCatching { activeClient.buildDevicePromptForContext(appContext, appId) }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (toggles != null && toggles.ok) {
+                    interfaceToggles = toggles.interfaces
+                }
+                if (prompt != null && prompt.ok) {
+                    devicePromptPreview = prompt
+                }
+            }
+        }
+    }
+
+    private fun triggerGlobalKillSwitch() {
+        val activeClient = client ?: return
+        val appContext = applicationContext ?: this
+        val scopeAppId = selectedPermissionAppId
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { activeClient.revokePeripherals(null) }
+            runCatching { activeClient.setInterfaceEnabled(null, "*", false) }
+            val toggles = runCatching { activeClient.getInterfaceToggles(scopeAppId) }.getOrNull()
+            val prompt = runCatching { activeClient.buildDevicePromptForContext(appContext, scopeAppId) }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (toggles != null && toggles.ok) {
+                    interfaceToggles = toggles.interfaces
+                }
+                if (prompt != null && prompt.ok) {
+                    devicePromptPreview = prompt
+                }
+                statusMessage = "Global Panic Kill-Switch activated: all peripheral grants revoked (0 B egress)."
+            }
+        }
+    }
+
+    private fun reenableAllGlobalInterfaces() {
+        val activeClient = client ?: return
+        val appContext = applicationContext ?: this
+        val scopeAppId = selectedPermissionAppId
+        lifecycleScope.launch(Dispatchers.IO) {
+            val res = runCatching { activeClient.setInterfaceEnabled(null, "*", true) }.getOrNull()
+            val toggles = runCatching { activeClient.getInterfaceToggles(scopeAppId) }.getOrNull()
+            val prompt = runCatching { activeClient.buildDevicePromptForContext(appContext, scopeAppId) }.getOrNull()
+            withContext(Dispatchers.Main) {
+                statusMessage = if (res != null && !res.ok && res.error != null) {
+                    res.error
+                } else {
+                    "Global Kill-Switch cleared: hardware interfaces re-enabled (0 B egress)."
+                }
+                if (toggles != null && toggles.ok) {
+                    interfaceToggles = toggles.interfaces
+                }
+                if (prompt != null && prompt.ok) {
+                    devicePromptPreview = prompt
+                }
+            }
+        }
+    }
+
+    private fun evaluateLiveModelCompatibility() {
+        val activeClient = client ?: return
+        val appContext = applicationContext ?: this
+        lifecycleScope.launch(Dispatchers.IO) {
+            val compat = runCatching { activeClient.evaluateModelCompatibility(appContext, modelsDir) }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (compat != null && compat.ok) {
+                    compatibilityReport = compat
+                } else if (compat?.error != null) {
+                    statusMessage = compat.error
+                }
+            }
+        }
+    }
+
+    private fun burnActiveConfidantSession() {
+        val activeClient = client
+        clearBurnableConfidantUiStateIfActive(forceClear = true)
+        if (activeClient == null) return
+        lifecycleScope.launch(Dispatchers.IO) {
+            val burn = runCatching { activeClient.burnConfidantSession(burnNow = true) }.getOrNull()
+            val updatedApps = runCatching { activeClient.listMicroApps() }.getOrDefault(emptyList())
+            withContext(Dispatchers.Main) {
+                apps = updatedApps
+                statusMessage = if (burn?.ok == true && burn.burned) {
+                    "Burnable Confidant session shredded (KV zeroized=${burn.kvZeroized}, 0 B egress)."
+                } else {
+                    burn?.error ?: "Confidant session cleared."
+                }
+            }
+        }
+    }
+
+    private fun clearBurnableConfidantUiStateIfActive(forceClear: Boolean = false) {
+        val currentId = activeApp?.appId
+        val hadConfidantInList = apps.any { it.appId == "burnable_confidant" }
+        if (forceClear || currentId == "burnable_confidant" || hadConfidantInList) {
+            morphPrompt = ""
+            if (forceClear || currentId == "burnable_confidant") {
+                activeAppState = emptyMap()
+                activeRenderedState = null
+                morphStreamPreview = ""
+                typedInstruction = ""
+                activeApp = null
+            }
+            if (hadConfidantInList) {
+                apps = apps.filterNot { it.appId == "burnable_confidant" }
+            }
+            if (currentId == "burnable_confidant" || hadConfidantInList) {
+                runCatching { client?.burnConfidantSession(burnNow = true) }
+            }
+        }
+    }
+
     private fun handleInstruction(instruction: String) {
         val trimmed = instruction.trim()
         if (trimmed.isEmpty()) return
         val activeClient = client ?: run {
-            statusMessage = "Native libselfware_mobile.so is not loaded."
+            lastOperationFailed = true
+            statusMessage = resolveSubstrateUnavailableMessage(
+                jniLoaded = SelfwareCoreJni.isLoaded,
+                jniLoadError = SelfwareCoreJni.loadError,
+                clientInitError = clientInitError
+            )
             return
         }
 
@@ -1186,8 +1973,15 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         morphPrompt = trimmed
         morphStreamPreview = ""
         streamedTokenCount = 0
-        voiceGuide.speakSpeculativeAcknowledgment(trimmed)
+        val ack = PhiPersonaVoiceBridge.renderSpeculativeAcknowledgment(
+            personaId = activePersona,
+            instruction = trimmed,
+            activeAppTitle = activeApp?.name
+        )
+        val speakableAck = PhiPersonaVoiceBridge.formatSpeakableAcknowledgment(ack)
+        voiceGuide.speakBackgroundProgress(speakableAck, maxWords = 24)
         val currentAppId = activeApp?.appId
+        val wasPendingReinit = healthWipePendingReinit
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -1211,6 +2005,11 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 val updatedLedger = result.privacyLedger ?: runCatching { activeClient.privacyLedger() }.getOrNull()
 
                 withContext(Dispatchers.Main) {
+                    healthWipePendingReinit = activeClient.vaultWipedPendingReinit
+                    strongBoxBacked = activeClient.strongBoxBacked
+                    if (wasPendingReinit && !healthWipePendingReinit) {
+                        loadLocalModels()
+                    }
                     isMorphing = false
                     lastOperationSucceeded = true
                     lastOperationFailed = false
@@ -1233,6 +2032,11 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         }
                         apps = merged
                         activeApp = morphed
+                        activeClarification = activeClient.detectClarification(
+                            instruction = trimmed,
+                            appId = morphed.appId,
+                            localeCurrency = Locale.getDefault().toString()
+                        )
                         val resolvedState = result.renderedState ?: morphed.renderedState
                         activeRenderedState = resolvedState
                         activeAppState = if (resolvedState != null) {
@@ -1257,11 +2061,42 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 }
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {
+                    healthWipePendingReinit = activeClient.vaultWipedPendingReinit
+                    strongBoxBacked = activeClient.strongBoxBacked
                     isMorphing = false
                     lastOperationSucceeded = false
                     lastOperationFailed = true
                     statusMessage = err.message
                     voiceGuide.cancel()
+                }
+            }
+        }
+    }
+
+    private fun applyClarificationOption(
+        prompt: ClarificationPromptModel,
+        option: ClarificationOptionModel
+    ) {
+        val activeClient = client ?: return
+        activeClarification = null
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                activeClient.applyClarification(
+                    appId = prompt.appId,
+                    domain = prompt.domain,
+                    choiceId = option.id
+                )
+            }.onSuccess { updated ->
+                withContext(Dispatchers.Main) {
+                    apps = apps.map { if (it.appId == updated.appId) updated else it }
+                    if (activeApp?.appId == updated.appId) {
+                        activeApp = updated
+                    }
+                    statusMessage = "Updated to ${option.label} · 0 B cloud."
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    statusMessage = err.message
                 }
             }
         }
@@ -1276,9 +2111,14 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     ) {
         val activeClient = client ?: run {
             lastOperationFailed = true
-            statusMessage = "Native libselfware_mobile.so is not loaded."
+            statusMessage = resolveSubstrateUnavailableMessage(
+                jniLoaded = SelfwareCoreJni.isLoaded,
+                jniLoadError = SelfwareCoreJni.loadError,
+                clientInitError = clientInitError
+            )
             return
         }
+        val wasPendingReinit = healthWipePendingReinit
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val result = activeClient.dispatchAction(
@@ -1289,6 +2129,11 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     activeTab = activeTab
                 )
                 withContext(Dispatchers.Main) {
+                    healthWipePendingReinit = activeClient.vaultWipedPendingReinit
+                    strongBoxBacked = activeClient.strongBoxBacked
+                    if (wasPendingReinit && !healthWipePendingReinit) {
+                        loadLocalModels()
+                    }
                     lastOperationSucceeded = true
                     lastOperationFailed = false
                     activeRenderedState = result.renderedState
@@ -1302,6 +2147,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 }
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {
+                    healthWipePendingReinit = activeClient.vaultWipedPendingReinit
+                    strongBoxBacked = activeClient.strongBoxBacked
                     lastOperationSucceeded = false
                     lastOperationFailed = true
                     statusMessage = err.message
@@ -1312,11 +2159,17 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
 
     private fun rollbackApp(appId: String) {
         val activeClient = client ?: return
+        val wasPendingReinit = healthWipePendingReinit
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val reverted = activeClient.rollbackMicroApp(appId)
                 val updatedList = activeClient.listMicroApps()
                 withContext(Dispatchers.Main) {
+                    healthWipePendingReinit = activeClient.vaultWipedPendingReinit
+                    strongBoxBacked = activeClient.strongBoxBacked
+                    if (wasPendingReinit && !healthWipePendingReinit) {
+                        loadLocalModels()
+                    }
                     lastOperationSucceeded = true
                     lastOperationFailed = false
                     apps = updatedList
@@ -1325,6 +2178,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 }
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {
+                    healthWipePendingReinit = activeClient.vaultWipedPendingReinit
+                    strongBoxBacked = activeClient.strongBoxBacked
                     lastOperationSucceeded = false
                     lastOperationFailed = true
                     statusMessage = err.message
@@ -1333,7 +2188,39 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
     }
 
+    private fun handleHealthCryptographicWipeCompleted() {
+        healthWipePendingReinit = true
+        apps = emptyList()
+        activeApp = null
+        activeAppState = emptyMap()
+        activeRenderedState = null
+        ledger = defaultEmptyLedger()
+        statusMessage = "Cryptographic panic-wipe complete (vault & hardware key erased)."
+    }
+
+    private fun reinitializeAfterHealthWipe(): SelfwareSubstrateClient? {
+        val activeClient = client
+        if (activeClient != null) {
+            if (activeClient.reinitializeAfterWipe()) {
+                healthWipePendingReinit = false
+                strongBoxBacked = activeClient.strongBoxBacked
+                refreshFromCore()
+                loadLocalModels()
+            }
+            return activeClient
+        }
+        healthWipePendingReinit = false
+        val mode = if (airGapHardLock) {
+            PrivacyMode.SOVEREIGN_DEVICE_ONLY
+        } else {
+            PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
+        }
+        initializeClient(mode)
+        return client
+    }
+
     companion object {
+        const val EXTRA_OPEN_HEALTH_DIAGNOSTICS = "open_health_diagnostics"
         val VOICE_EXAMPLE_CHIPS = listOf(
             "Become a Pomodoro focus timer",
             "Become a private migraine tracker",
@@ -1342,26 +2229,46 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         )
 
         internal fun resolvePhiMood(
-            selectedTab: Int,
+            isPrivacySheetOpen: Boolean,
             voiceState: VoiceGuideState,
             isMorphing: Boolean,
             morphStreamPreview: String,
             lastOperationSucceeded: Boolean,
-            hasError: Boolean
+            hasError: Boolean,
+            activePeripheral: String? = null,
+            isEureka: Boolean = false
         ): PhiMood = when {
-            selectedTab == 1 -> PhiMood.GUARD
+            isPrivacySheetOpen -> PhiMood.GUARD
             voiceState is VoiceGuideState.Error || hasError -> PhiMood.ERROR
             isMorphing || voiceState is VoiceGuideState.BuildingMicroApp -> {
                 val streamed = (voiceState as? VoiceGuideState.BuildingMicroApp)?.streamedTokens.orEmpty()
                 if (morphStreamPreview.isNotEmpty() || streamed.isNotEmpty()) PhiMood.FLOW else PhiMood.EVOLVE
             }
             voiceState is VoiceGuideState.RoutingIntent -> PhiMood.THINKING
-            voiceState is VoiceGuideState.Listening -> {
-                if (voiceState.partialTranscript.isNotBlank()) PhiMood.CURIOUS else PhiMood.GREETING
-            }
+            voiceState is VoiceGuideState.Listening -> PhiMood.GREETING
+            isEureka -> PhiMood.SPARK
+            !activePeripheral.isNullOrBlank() -> PhiMood.CURIOUS
             voiceState is VoiceGuideState.Speaking || lastOperationSucceeded -> PhiMood.SUCCESS
             else -> PhiMood.IDLE
         }
+
+        internal fun resolveMascotExpressionState(
+            voiceState: VoiceGuideState,
+            isMorphing: Boolean,
+            lastOperationSucceeded: Boolean,
+            hasError: Boolean,
+            activePeripheral: String? = null,
+            isEureka: Boolean = false
+        ): MascotExpressionState = resolvePhiMood(
+            isPrivacySheetOpen = false,
+            voiceState = voiceState,
+            isMorphing = isMorphing,
+            morphStreamPreview = "",
+            lastOperationSucceeded = lastOperationSucceeded,
+            hasError = hasError,
+            activePeripheral = activePeripheral,
+            isEureka = isEureka
+        ).toExpressionState(isListening = voiceState is VoiceGuideState.Listening)
 
         internal fun mapAndroidThermalStatus(status: Int): MobileThermalLevel = when (status) {
             PowerManager.THERMAL_STATUS_NONE,
@@ -1369,6 +2276,21 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             PowerManager.THERMAL_STATUS_MODERATE -> MobileThermalLevel.FAIR
             PowerManager.THERMAL_STATUS_SEVERE -> MobileThermalLevel.SERIOUS
             else -> MobileThermalLevel.CRITICAL
+        }
+
+        internal fun resolveSubstrateUnavailableMessage(
+            jniLoaded: Boolean,
+            jniLoadError: String?,
+            clientInitError: String?
+        ): String = when {
+            !jniLoaded ->
+                jniLoadError?.takeIf { it.isNotBlank() }?.let {
+                    "Native libselfware_mobile.so failed to load: $it"
+                } ?: "Native libselfware_mobile.so is not loaded."
+            !clientInitError.isNullOrBlank() ->
+                "Native substrate vault initialization failed: $clientInitError"
+            else ->
+                "Native Rust substrate is not initialized."
         }
 
         private fun defaultEmptyLedger() = PrivacyLedger(

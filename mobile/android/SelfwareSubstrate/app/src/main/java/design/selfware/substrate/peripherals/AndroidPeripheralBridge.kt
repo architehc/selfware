@@ -1,0 +1,2207 @@
+package design.selfware.substrate.peripherals
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.ActivityManager
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.hardware.display.DisplayManager
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+import android.net.Uri
+import android.nfc.NfcAdapter
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.ParcelUuid
+import android.os.PowerManager
+import android.os.StatFs
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.view.Display
+import android.view.WindowInsets
+import android.view.WindowManager
+import androidx.core.content.ContextCompat
+import design.selfware.substrate.bridge.ViewportClass
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
+
+/**
+ * Sovereign Android Peripheral & Hardware Interface Bridge.
+ *
+ * Implements the native Android HAL counterpart to `crates/selfware-mobile/src/peripherals.rs`:
+ * - Probes real hardware capabilities, live sensors, radios, StrongBox/TEE HSM, cameras,
+ *   and OS runtime permission states without crashing on emulators or API 28-36 devices.
+ * - Executes local-only hardware commands (Haptics, IMU/Barometer snapshot, Camera Torch,
+ *   USB Host enumeration, bounded BLE GATT scanning, and System Telemetry) with zero cloud
+ *   egress (`airgap_verified = true`).
+ * - Exposes pure-Kotlin contract builders, USB classifiers, haptic waveform generators, and
+ *   BLE UUID filter validators so the full wire protocol is verified in JVM unit tests.
+ */
+object AndroidPeripheralBridge {
+
+    const val BLUETOOTH_BASE_UUID_SUFFIX: String = "-0000-1000-8000-00805F9B34FB"
+    const val MIN_HAPTIC_DURATION_MS: Long = 10L
+    const val MAX_HAPTIC_DURATION_MS: Long = 10_000L
+    const val MIN_BLE_SCAN_TIMEOUT_MS: Long = 100L
+    const val MAX_BLE_SCAN_TIMEOUT_MS: Long = 15_000L
+    const val MIN_IMU_TIMEOUT_MS: Long = 50L
+    const val MAX_IMU_TIMEOUT_MS: Long = 5_000L
+
+    /** All 12 canonical `PeripheralInterface` snake_case identifiers matching Rust. */
+    val ALL_INTERFACES: List<String> = listOf(
+        "audio_mic",
+        "audio_speaker",
+        "haptics",
+        "camera_optical",
+        "imu_motion",
+        "environment_sensors",
+        "ble_gatt",
+        "nfc_ndef",
+        "usb_host",
+        "biometric_hsm",
+        "local_gnss",
+        "system_telemetry"
+    )
+
+    /** Pure-Kotlin haptic waveform descriptor mapped onto `VibrationEffect`. */
+    data class HapticWaveformSpec(
+        val pattern: String,
+        val timingsMs: LongArray,
+        val amplitudes: IntArray,
+        val isOneShot: Boolean
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is HapticWaveformSpec) return false
+            return pattern == other.pattern &&
+                timingsMs.contentEquals(other.timingsMs) &&
+                amplitudes.contentEquals(other.amplitudes) &&
+                isOneShot == other.isOneShot
+        }
+
+        override fun hashCode(): Int {
+            var result = pattern.hashCode()
+            result = 31 * result + timingsMs.contentHashCode()
+            result = 31 * result + amplitudes.contentHashCode()
+            result = 31 * result + isOneShot.hashCode()
+            return result
+        }
+    }
+
+    /** USB-IF device/interface classification matching Rust `classify_usb_device`. */
+    data class UsbClassInfo(
+        val deviceClass: String,
+        val classCode: Int,
+        val subclass: Int,
+        val protocol: Int,
+        val description: String,
+        val iosStandardAccessible: Boolean,
+        val androidHostAccessible: Boolean
+    )
+
+    /** Validation result for requested BLE scan service UUID filters. */
+    data class BleFilterValidationResult(
+        val ok: Boolean,
+        val canonicalUuids: List<String>,
+        val error: String? = null
+    )
+
+    /** Per-interface status tuple serialized inside `DevicePeripheralInventory`. */
+    data class InterfaceProbeStatus(
+        val interfaceName: String,
+        val availability: String,
+        val permission: String,
+        val detail: String? = null
+    )
+
+    /** Display and screen-fit metrics for visual capability mapping. */
+    data class DisplayCapabilityMetrics(
+        val screenWidthPx: Int,
+        val screenHeightPx: Int,
+        val densityDpi: Int,
+        val widthDp: Float,
+        val heightDp: Float,
+        val viewportClass: String,
+        val safeAreaTopDp: Float,
+        val safeAreaBottomDp: Float,
+        val refreshRateHz: Float
+    )
+
+    /** Concrete Micro-App / agent tool descriptor mapped from a peripheral interface. */
+    data class MappedToolDescriptor(
+        val toolName: String,
+        val category: String,
+        val requiresForeground: Boolean,
+        val permissionKey: String,
+        val appBuilderHint: String
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("tool_name", toolName)
+            .put("category", category)
+            .put("requires_foreground", requiresForeground)
+            .put("permission_key", permissionKey)
+            .put("app_builder_hint", appBuilderHint)
+    }
+
+    /** Per-interface service capability entry matching Rust `InterfaceServiceEntry`. */
+    data class InterfaceServiceEntry(
+        val interfaceName: String,
+        val status: String,
+        val observedSource: String,
+        val platformRestriction: String? = null,
+        val mappedTools: List<MappedToolDescriptor> = emptyList()
+    ) {
+        fun toJson(): JSONObject {
+            val toolsArr = JSONArray()
+            mappedTools.forEach { toolsArr.put(it.toJson()) }
+            val obj = JSONObject()
+                .put("interface", interfaceName)
+                .put("status", status)
+                .put("observed_source", observedSource)
+                .put("mapped_tools", toolsArr)
+            if (!platformRestriction.isNullOrBlank()) {
+                obj.put("platform_restriction", platformRestriction)
+            }
+            return obj
+        }
+    }
+
+    /** Solana Mobile / Solana Seeker service entry matching Rust `SagaCapabilityEntry`. */
+    data class SolanaMobileCapabilityEntry(
+        val serviceId: String,
+        val displayName: String,
+        val status: String,
+        val observedPackage: String? = null,
+        val deviceFamily: String = "Solana Seeker",
+        val platformRestriction: String? = null,
+        val mappedTools: List<MappedToolDescriptor> = emptyList()
+    ) {
+        fun toJson(): JSONObject {
+            val toolsArr = JSONArray()
+            mappedTools.forEach { toolsArr.put(it.toJson()) }
+            val obj = JSONObject()
+                .put("service_id", serviceId)
+                .put("display_name", displayName)
+                .put("status", status)
+                .put("device_family", deviceFamily)
+                .put("mapped_tools", toolsArr)
+            if (!observedPackage.isNullOrBlank()) {
+                obj.put("observed_package", observedPackage)
+            }
+            if (!platformRestriction.isNullOrBlank()) {
+                obj.put("platform_restriction", platformRestriction)
+            }
+            return obj
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. Live Android Hardware Bridge Operations (Crash-Safe on API 28-36)
+    // -----------------------------------------------------------------------
+
+    /**
+     * Probes live Android hardware features, `SensorManager`, BLE/NFC adapters, USB Host
+     * devices, Camera2 capabilities, Vibrator amplitude support, StrongBox HSM, Battery/Thermal,
+     * and OS runtime permissions. Returns a JSON object matching Rust `DevicePeripheralInventory`.
+     */
+    fun probeInventory(context: Context): JSONObject {
+        val appContext = context.applicationContext ?: context
+        val pm = safeCall { appContext.packageManager }
+
+        fun hasFeature(feature: String): Boolean =
+            safeCall { pm?.hasSystemFeature(feature) } ?: false
+
+        val hasMic = hasFeature(PackageManager.FEATURE_MICROPHONE)
+        val hasAudioOutput = hasFeature(PackageManager.FEATURE_AUDIO_OUTPUT)
+        val hasCameraAny = hasFeature(PackageManager.FEATURE_CAMERA_ANY)
+        val hasCameraFlashFeature = hasFeature(PackageManager.FEATURE_CAMERA_FLASH)
+        val hasBleFeature = hasFeature(PackageManager.FEATURE_BLUETOOTH_LE)
+        val hasNfcFeature = hasFeature(PackageManager.FEATURE_NFC)
+        val hasUsbHost = hasFeature(PackageManager.FEATURE_USB_HOST)
+        val hasAccelFeature = hasFeature(PackageManager.FEATURE_SENSOR_ACCELEROMETER)
+        val hasGyroFeature = hasFeature(PackageManager.FEATURE_SENSOR_GYROSCOPE)
+        val hasBarometerFeature = hasFeature(PackageManager.FEATURE_SENSOR_BAROMETER)
+        val hasGpsFeature = hasFeature(PackageManager.FEATURE_LOCATION_GPS)
+        val hasStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            hasFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
+        val hasBiometricHw = hasFeature(PackageManager.FEATURE_FINGERPRINT) ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                (hasFeature(PackageManager.FEATURE_FACE) || hasFeature(PackageManager.FEATURE_IRIS)))
+
+        // Live sensors via SensorManager.
+        val sensorManager = safeCall { appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager }
+        val allSensors: List<Sensor> = safeCall { sensorManager?.getSensorList(Sensor.TYPE_ALL) }.orEmpty()
+        val sensorNames = allSensors.mapNotNull { sensor ->
+            safeCall { sensor.name }?.takeIf { it.isNotBlank() }
+        }.distinct()
+        val hasImuLive = hasAccelFeature || hasGyroFeature || allSensors.any {
+            it.type == Sensor.TYPE_ACCELEROMETER || it.type == Sensor.TYPE_GYROSCOPE
+        }
+        val hasEnvLive = hasBarometerFeature || allSensors.any {
+            it.type == Sensor.TYPE_PRESSURE ||
+                it.type == Sensor.TYPE_LIGHT ||
+                it.type == Sensor.TYPE_RELATIVE_HUMIDITY ||
+                it.type == Sensor.TYPE_AMBIENT_TEMPERATURE
+        }
+
+        // Runtime permission states.
+        val micPerm = runtimePermissionStatus(appContext, Manifest.permission.RECORD_AUDIO)
+        val cameraPerm = runtimePermissionStatus(appContext, Manifest.permission.CAMERA)
+        val gpsPerm = runtimePermissionStatus(appContext, Manifest.permission.ACCESS_FINE_LOCATION)
+        val blePerm = blePermissionStatus(appContext)
+
+        // Bluetooth LE adapter state.
+        val bluetoothManager = safeCall {
+            appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        }
+        val bluetoothAdapter = safeCall { bluetoothManager?.adapter }
+        val bleState = when {
+            !hasBleFeature || bluetoothAdapter == null -> "unsupported"
+            blePerm == "denied" -> "unauthorized"
+            safeCall { bluetoothAdapter.isEnabled } == true -> "on"
+            else -> "off"
+        }
+
+        // NFC adapter state.
+        val nfcAdapter = safeCall { NfcAdapter.getDefaultAdapter(appContext) }
+        val nfcState = when {
+            !hasNfcFeature || nfcAdapter == null -> "unsupported"
+            safeCall { nfcAdapter.isEnabled } == true -> "on"
+            else -> "off"
+        }
+
+        // USB Host count.
+        val usbManager = safeCall { appContext.getSystemService(Context.USB_SERVICE) as? UsbManager }
+        val attachedUsbCount = if (hasUsbHost) {
+            safeCall { usbManager?.deviceList?.size } ?: 0
+        } else {
+            0
+        }
+
+        // Camera2 inventory (camera count, front/back, flash/torch).
+        val cameraManager = safeCall {
+            appContext.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+        }
+        val cameraIds = safeCall { cameraManager?.cameraIdList?.toList() }.orEmpty()
+        var hasBackCam = false
+        var hasFrontCam = false
+        var hasTorch = hasCameraFlashFeature
+        for (camId in cameraIds) {
+            val chars = safeCall { cameraManager?.getCameraCharacteristics(camId) } ?: continue
+            val facing = safeCall { chars.get(CameraCharacteristics.LENS_FACING) }
+            if (facing == CameraCharacteristics.LENS_FACING_BACK) hasBackCam = true
+            if (facing == CameraCharacteristics.LENS_FACING_FRONT) hasFrontCam = true
+            if (safeCall { chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) } == true) {
+                hasTorch = true
+            }
+        }
+        val cameraCount = cameraIds.size.coerceAtMost(255)
+
+        // Vibrator / Haptics probe.
+        val vibrator = resolveVibrator(appContext)
+        val hasVibrator = safeCall { vibrator?.hasVibrator() } == true
+        val hasAmplitude = safeCall { vibrator?.hasAmplitudeControl() } == true
+
+        // Battery & thermal summary for SystemTelemetry detail.
+        val powerManager = safeCall { appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager }
+        val thermalLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            mapThermalStatus(safeCall { powerManager?.currentThermalStatus } ?: -1)
+        } else {
+            "nominal"
+        }
+        val batteryManager = safeCall { appContext.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager }
+        val batteryPct = safeCall {
+            batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        }?.takeIf { it in 0..100 }
+
+        val interfaces = listOf(
+            InterfaceProbeStatus(
+                interfaceName = "audio_mic",
+                availability = resolveAvailability(hasMic, micPerm),
+                permission = micPerm,
+                detail = if (hasMic) "on_device_pcm" else null
+            ),
+            InterfaceProbeStatus(
+                interfaceName = "audio_speaker",
+                availability = if (hasAudioOutput) "available" else "hardware_absent",
+                permission = "not_applicable",
+                detail = if (hasAudioOutput) "local_audio_output" else null
+            ),
+            InterfaceProbeStatus(
+                interfaceName = "haptics",
+                availability = if (hasVibrator) "available" else "hardware_absent",
+                permission = "not_applicable",
+                detail = if (hasVibrator) "amplitude_control=$hasAmplitude" else null
+            ),
+            InterfaceProbeStatus(
+                interfaceName = "camera_optical",
+                availability = resolveAvailability(hasCameraAny || cameraCount > 0, cameraPerm),
+                permission = cameraPerm,
+                detail = "cameras=$cameraCount,torch=$hasTorch"
+            ),
+            InterfaceProbeStatus(
+                interfaceName = "imu_motion",
+                availability = if (hasImuLive) "available" else "hardware_absent",
+                permission = "not_applicable",
+                detail = "accel=$hasAccelFeature,gyro=$hasGyroFeature"
+            ),
+            InterfaceProbeStatus(
+                interfaceName = "environment_sensors",
+                availability = if (hasEnvLive) "available" else "hardware_absent",
+                permission = "not_applicable",
+                detail = "barometer=$hasBarometerFeature"
+            ),
+            InterfaceProbeStatus(
+                interfaceName = "ble_gatt",
+                availability = when {
+                    !hasBleFeature || bluetoothAdapter == null -> "hardware_absent"
+                    blePerm != "granted" -> "permission_required"
+                    bleState == "off" -> "disabled_by_user"
+                    bleState == "on" -> "available"
+                    else -> "disabled_by_user"
+                },
+                permission = blePerm,
+                detail = "state=$bleState"
+            ),
+            InterfaceProbeStatus(
+                interfaceName = "nfc_ndef",
+                availability = when (nfcState) {
+                    "on" -> "available"
+                    "off" -> "disabled_by_user"
+                    else -> "hardware_absent"
+                },
+                permission = "not_applicable",
+                detail = "state=$nfcState"
+            ),
+            InterfaceProbeStatus(
+                interfaceName = "usb_host",
+                availability = if (hasUsbHost) "available" else "hardware_absent",
+                permission = "not_applicable",
+                detail = "attached_devices=$attachedUsbCount"
+            ),
+            InterfaceProbeStatus(
+                interfaceName = "biometric_hsm",
+                availability = if (hasBiometricHw || hasStrongBox) "available" else "hardware_absent",
+                permission = "not_applicable",
+                detail = "strongbox=$hasStrongBox,biometric_hw=$hasBiometricHw"
+            ),
+            InterfaceProbeStatus(
+                interfaceName = "local_gnss",
+                availability = resolveAvailability(hasGpsFeature, gpsPerm),
+                permission = gpsPerm,
+                detail = if (hasGpsFeature) "gps_receiver_present" else null
+            ),
+            InterfaceProbeStatus(
+                interfaceName = "system_telemetry",
+                availability = "available",
+                permission = "not_applicable",
+                detail = "thermal=$thermalLabel,battery_pct=${batteryPct ?: -1}"
+            )
+        )
+
+        return buildInventoryJson(
+            platform = "android",
+            osVersion = "Android ${Build.VERSION.RELEASE ?: "unknown"} (API ${Build.VERSION.SDK_INT})",
+            probedAtMs = System.currentTimeMillis(),
+            interfaces = interfaces,
+            sensorNames = sensorNames,
+            bleState = bleState,
+            nfcState = nfcState,
+            usbHostSupported = hasUsbHost,
+            attachedUsbCount = attachedUsbCount,
+            strongBoxOrSecureEnclave = hasStrongBox,
+            hardwareBiometricEnrolled = hasBiometricHw,
+            cameraCount = cameraCount,
+            hasBackCamera = hasBackCam,
+            hasFrontCamera = hasFrontCam,
+            hasTorch = hasTorch
+        )
+    }
+
+    /**
+     * Triggers a local tactile haptic pattern via `VibrationEffect.createOneShot` /
+     * `VibrationEffect.createWaveform`. Safe on emulators or devices without vibrators.
+     */
+    fun triggerHaptic(
+        context: Context,
+        pattern: String,
+        intensity: Float = 0.8f,
+        durationMs: Long = 40L
+    ): JSONObject {
+        val startNs = System.nanoTime()
+        val spec = buildHapticWaveform(pattern, intensity, durationMs)
+        val appContext = context.applicationContext ?: context
+        val vibrator = resolveVibrator(appContext)
+        if (vibrator == null || safeCall { vibrator.hasVibrator() } != true) {
+            return buildPeripheralResultJson(
+                ok = false,
+                iface = "haptics",
+                latencyUs = elapsedUs(startNs),
+                error = "Device has no haptic vibrator hardware"
+            )
+        }
+
+        return try {
+            val hasAmplitude = safeCall { vibrator.hasAmplitudeControl() } == true
+            val effect = if (spec.isOneShot) {
+                val amp = if (hasAmplitude) spec.amplitudes.first() else VibrationEffect.DEFAULT_AMPLITUDE
+                VibrationEffect.createOneShot(spec.timingsMs.first(), amp)
+            } else if (hasAmplitude) {
+                VibrationEffect.createWaveform(spec.timingsMs, spec.amplitudes, -1)
+            } else {
+                VibrationEffect.createWaveform(spec.timingsMs, -1)
+            }
+            vibrator.vibrate(effect)
+
+            val payload = JSONObject()
+                .put("pattern", spec.pattern)
+                .put("is_one_shot", spec.isOneShot)
+                .put("amplitude_control", hasAmplitude)
+                .put("timings_ms", JSONArray(spec.timingsMs.toList()))
+                .put("amplitudes", JSONArray(spec.amplitudes.toList()))
+            buildPeripheralResultJson(
+                ok = true,
+                iface = "haptics",
+                payload = payload,
+                latencyUs = elapsedUs(startNs)
+            )
+        } catch (t: Throwable) {
+            buildPeripheralResultJson(
+                ok = false,
+                iface = "haptics",
+                latencyUs = elapsedUs(startNs),
+                error = "Haptic playback failed: ${t.message ?: t.javaClass.simpleName}"
+            )
+        }
+    }
+
+    /**
+     * Captures a bounded one-shot snapshot from accelerometer, gyroscope, and optionally
+     * magnetometer and barometer via `SensorManager` on a dedicated `HandlerThread`,
+     * guaranteeing clean listener unregistration in `finally`.
+     */
+    fun readImuSnapshot(
+        context: Context,
+        timeoutMs: Long = 500L,
+        includeBarometer: Boolean = true,
+        includeMagnetometer: Boolean = true
+    ): JSONObject {
+        val startNs = System.nanoTime()
+        val boundedTimeout = timeoutMs.coerceIn(MIN_IMU_TIMEOUT_MS, MAX_IMU_TIMEOUT_MS)
+        val appContext = context.applicationContext ?: context
+        val sensorManager = safeCall {
+            appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        } ?: return buildPeripheralResultJson(
+            ok = false,
+            iface = "imu_motion",
+            latencyUs = elapsedUs(startNs),
+            error = "SensorManager unavailable on this host"
+        )
+
+        val accelSensor = safeCall { sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) }
+        val gyroSensor = safeCall { sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE) }
+        val magSensor = if (includeMagnetometer) {
+            safeCall { sensorManager.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD) }
+        } else {
+            null
+        }
+        val baroSensor = if (includeBarometer) {
+            safeCall { sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE) }
+        } else {
+            null
+        }
+
+        val activeSensors = listOfNotNull(accelSensor, gyroSensor, magSensor, baroSensor)
+        if (activeSensors.isEmpty()) {
+            return buildPeripheralResultJson(
+                ok = false,
+                iface = "imu_motion",
+                latencyUs = elapsedUs(startNs),
+                error = "No IMU or barometer sensors present on device"
+            )
+        }
+
+        val accelRef = AtomicReference<FloatArray?>(null)
+        val gyroRef = AtomicReference<FloatArray?>(null)
+        val magRef = AtomicReference<FloatArray?>(null)
+        val pressureRef = AtomicReference<Float?>(null)
+        val latch = CountDownLatch(activeSensors.size)
+
+        val thread = HandlerThread("selfware-imu-snapshot")
+        thread.start()
+        val handler = Handler(thread.looper)
+
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                when (event.sensor.type) {
+                    Sensor.TYPE_ACCELEROMETER -> {
+                        if (accelRef.compareAndSet(null, event.values.copyOf())) latch.countDown()
+                    }
+                    Sensor.TYPE_GYROSCOPE -> {
+                        if (gyroRef.compareAndSet(null, event.values.copyOf())) latch.countDown()
+                    }
+                    Sensor.TYPE_MAGNETIC_FIELD -> {
+                        if (magRef.compareAndSet(null, event.values.copyOf())) latch.countDown()
+                    }
+                    Sensor.TYPE_PRESSURE -> {
+                        val hpa = event.values.firstOrNull()
+                        if (hpa != null && pressureRef.compareAndSet(null, hpa)) latch.countDown()
+                    }
+                }
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        }
+
+        try {
+            for (sensor in activeSensors) {
+                sensorManager.registerListener(
+                    listener,
+                    sensor,
+                    SensorManager.SENSOR_DELAY_FASTEST,
+                    handler
+                )
+            }
+            latch.await(boundedTimeout, TimeUnit.MILLISECONDS)
+        } catch (t: Throwable) {
+            return buildPeripheralResultJson(
+                ok = false,
+                iface = "imu_motion",
+                latencyUs = elapsedUs(startNs),
+                error = "IMU sampling interrupted: ${t.message ?: t.javaClass.simpleName}"
+            )
+        } finally {
+            safeCall { sensorManager.unregisterListener(listener) }
+            safeCall { thread.quitSafely() }
+        }
+
+        val payload = JSONObject()
+        accelRef.get()?.let { v -> payload.put("accelerometer_mps2", vec3Json(v)) }
+        gyroRef.get()?.let { v -> payload.put("gyroscope_rads", vec3Json(v)) }
+        magRef.get()?.let { v -> payload.put("magnetometer_ut", vec3Json(v)) }
+        pressureRef.get()?.let { hpa -> payload.put("barometer_hpa", sanitizeFloat(hpa)) }
+        payload.put("sampled_sensor_count", payload.length())
+
+        val ok = payload.optInt("sampled_sensor_count", 0) > 0
+        return buildPeripheralResultJson(
+            ok = ok,
+            iface = "imu_motion",
+            payload = payload,
+            latencyUs = elapsedUs(startNs),
+            error = if (ok) null else "Timed out waiting ${boundedTimeout}ms for IMU samples"
+        )
+    }
+
+    /**
+     * Toggles the device's rear LED camera torch via `CameraManager.setTorchMode`.
+     * Returns an honest error result when no flash-equipped camera is present.
+     */
+    fun toggleTorch(context: Context, enabled: Boolean): JSONObject {
+        val startNs = System.nanoTime()
+        val appContext = context.applicationContext ?: context
+        val cameraManager = safeCall {
+            appContext.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+        } ?: return buildPeripheralResultJson(
+            ok = false,
+            iface = "camera_optical",
+            latencyUs = elapsedUs(startNs),
+            error = "CameraManager unavailable on this host"
+        )
+
+        return try {
+            val cameraIds = cameraManager.cameraIdList
+            var backFlashId: String? = null
+            var anyFlashId: String? = null
+            for (id in cameraIds) {
+                val chars = cameraManager.getCameraCharacteristics(id)
+                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                if (!hasFlash) continue
+                if (anyFlashId == null) anyFlashId = id
+                if (chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK) {
+                    backFlashId = id
+                    break
+                }
+            }
+            val chosenId = backFlashId ?: anyFlashId
+                ?: return buildPeripheralResultJson(
+                    ok = false,
+                    iface = "camera_optical",
+                    latencyUs = elapsedUs(startNs),
+                    error = "No camera with LED torch hardware available"
+                )
+
+            cameraManager.setTorchMode(chosenId, enabled)
+            val payload = JSONObject()
+                .put("camera_id", chosenId)
+                .put("torch_enabled", enabled)
+            buildPeripheralResultJson(
+                ok = true,
+                iface = "camera_optical",
+                payload = payload,
+                latencyUs = elapsedUs(startNs)
+            )
+        } catch (t: Throwable) {
+            buildPeripheralResultJson(
+                ok = false,
+                iface = "camera_optical",
+                latencyUs = elapsedUs(startNs),
+                error = "Torch toggle failed: ${t.message ?: t.javaClass.simpleName}"
+            )
+        }
+    }
+
+    /**
+     * Enumerates attached USB Host peripherals via `UsbManager.deviceList`, classifying
+     * every device and interface triple using [`classifyUsbClass`].
+     */
+    fun enumerateUsbDevices(context: Context): JSONObject {
+        val startNs = System.nanoTime()
+        val appContext = context.applicationContext ?: context
+        val hasUsbHost = safeCall {
+            appContext.packageManager?.hasSystemFeature(PackageManager.FEATURE_USB_HOST)
+        } == true
+        if (!hasUsbHost) {
+            return buildPeripheralResultJson(
+                ok = false,
+                iface = "usb_host",
+                latencyUs = elapsedUs(startNs),
+                error = "USB Host mode is not supported on this device"
+            )
+        }
+
+        val usbManager = safeCall {
+            appContext.getSystemService(Context.USB_SERVICE) as? UsbManager
+        } ?: return buildPeripheralResultJson(
+            ok = false,
+            iface = "usb_host",
+            latencyUs = elapsedUs(startNs),
+            error = "UsbManager unavailable"
+        )
+
+        return try {
+            val devicesJson = JSONArray()
+            val devices: Collection<UsbDevice> = usbManager.deviceList?.values ?: emptyList()
+            for (device in devices) {
+                val devClass = classifyUsbClass(
+                    device.deviceClass,
+                    device.deviceSubclass,
+                    device.deviceProtocol
+                )
+                val ifacesJson = JSONArray()
+                for (idx in 0 until device.interfaceCount) {
+                    val usbIface = device.getInterface(idx)
+                    val ifaceClass = classifyUsbClass(
+                        usbIface.interfaceClass,
+                        usbIface.interfaceSubclass,
+                        usbIface.interfaceProtocol
+                    )
+                    ifacesJson.put(
+                        JSONObject()
+                            .put("id", usbIface.id)
+                            .put("device_class", ifaceClass.deviceClass)
+                            .put("class_code", ifaceClass.classCode)
+                            .put("subclass", ifaceClass.subclass)
+                            .put("protocol", ifaceClass.protocol)
+                            .put("description", ifaceClass.description)
+                            .put("endpoint_count", usbIface.endpointCount)
+                    )
+                }
+
+                devicesJson.put(
+                    JSONObject()
+                        .put("device_id", device.deviceId)
+                        .put("device_name", device.deviceName)
+                        .put("vendor_id", device.vendorId)
+                        .put("product_id", device.productId)
+                        .put("product_name", safeCall { device.productName } ?: "")
+                        .put("manufacturer_name", safeCall { device.manufacturerName } ?: "")
+                        .put("device_class", devClass.deviceClass)
+                        .put("class_code", devClass.classCode)
+                        .put("has_permission", safeCall { usbManager.hasPermission(device) } == true)
+                        .put("interfaces", ifacesJson)
+                )
+            }
+
+            val payload = JSONObject()
+                .put("count", devicesJson.length())
+                .put("devices", devicesJson)
+            buildPeripheralResultJson(
+                ok = true,
+                iface = "usb_host",
+                payload = payload,
+                latencyUs = elapsedUs(startNs)
+            )
+        } catch (t: Throwable) {
+            buildPeripheralResultJson(
+                ok = false,
+                iface = "usb_host",
+                latencyUs = elapsedUs(startNs),
+                error = "USB enumeration failed: ${t.message ?: t.javaClass.simpleName}"
+            )
+        }
+    }
+
+    /**
+     * Performs a bounded, permission-checked Bluetooth LE scan via `BluetoothLeScanner`.
+     * Never crashes when BLE hardware is absent, powered off, or lacking runtime permissions.
+     */
+    @SuppressLint("MissingPermission")
+    fun scanBleOnce(
+        context: Context,
+        serviceUuids: List<String> = emptyList(),
+        timeoutMs: Long = 3_000L
+    ): JSONObject {
+        val startNs = System.nanoTime()
+        val filterValidation = validateBleScanFilters(serviceUuids)
+        if (!filterValidation.ok) {
+            return buildPeripheralResultJson(
+                ok = false,
+                iface = "ble_gatt",
+                latencyUs = elapsedUs(startNs),
+                error = filterValidation.error ?: "Invalid BLE service UUID filter"
+            )
+        }
+
+        val appContext = context.applicationContext ?: context
+        val hasBle = safeCall {
+            appContext.packageManager?.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE)
+        } == true
+        if (!hasBle) {
+            return buildPeripheralResultJson(
+                ok = false,
+                iface = "ble_gatt",
+                latencyUs = elapsedUs(startNs),
+                error = "Bluetooth LE hardware is absent on this device"
+            )
+        }
+
+        if (blePermissionStatus(appContext) != "granted") {
+            return buildPeripheralResultJson(
+                ok = false,
+                iface = "ble_gatt",
+                latencyUs = elapsedUs(startNs),
+                error = "BLUETOOTH_SCAN runtime permission not granted"
+            )
+        }
+
+        val bluetoothManager = safeCall {
+            appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        }
+        val adapter: BluetoothAdapter? = safeCall { bluetoothManager?.adapter }
+        if (adapter == null || safeCall { adapter.isEnabled } != true) {
+            return buildPeripheralResultJson(
+                ok = false,
+                iface = "ble_gatt",
+                latencyUs = elapsedUs(startNs),
+                error = "Bluetooth adapter is disabled"
+            )
+        }
+
+        val scanner = safeCall { adapter.bluetoothLeScanner }
+            ?: return buildPeripheralResultJson(
+                ok = false,
+                iface = "ble_gatt",
+                latencyUs = elapsedUs(startNs),
+                error = "BluetoothLeScanner unavailable"
+            )
+
+        val boundedTimeout = timeoutMs.coerceIn(MIN_BLE_SCAN_TIMEOUT_MS, MAX_BLE_SCAN_TIMEOUT_MS)
+        val discovered = ConcurrentHashMap<String, JSONObject>()
+        val scanFailureCode = AtomicReference<Int?>(null)
+        val doneLatch = CountDownLatch(1)
+
+        val filters = filterValidation.canonicalUuids.map { canon ->
+            ScanFilter.Builder()
+                .setServiceUuid(ParcelUuid(UUID.fromString(canon)))
+                .build()
+        }
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .build()
+
+        val callback = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult) {
+                val rawAddr = safeCall { result.device?.address } ?: return
+                val opaqueId = hashOpaqueDeviceId(rawAddr)
+                val advertisedUuids = JSONArray()
+                result.scanRecord?.serviceUuids?.forEach { parcelUuid ->
+                    advertisedUuids.put(parcelUuid.uuid.toString().uppercase(Locale.US))
+                }
+                val descriptor = JSONObject()
+                    .put("device_id", opaqueId)
+                    .put("rssi", result.rssi)
+                    .put("is_connectable", result.isConnectable)
+                    .put("service_uuids", advertisedUuids)
+                    .put("local_name", result.scanRecord?.deviceName ?: "")
+                discovered[opaqueId] = descriptor
+            }
+
+            override fun onBatchScanResults(results: MutableList<ScanResult>) {
+                results.forEach { onScanResult(ScanSettings.CALLBACK_TYPE_ALL_MATCHES, it) }
+            }
+
+            override fun onScanFailed(errorCode: Int) {
+                scanFailureCode.set(errorCode)
+                doneLatch.countDown()
+            }
+        }
+
+        return try {
+            scanner.startScan(filters, settings, callback)
+            doneLatch.await(boundedTimeout, TimeUnit.MILLISECONDS)
+            val errCode = scanFailureCode.get()
+            if (errCode != null) {
+                buildPeripheralResultJson(
+                    ok = false,
+                    iface = "ble_gatt",
+                    latencyUs = elapsedUs(startNs),
+                    error = "BLE scan failed with OS error code $errCode"
+                )
+            } else {
+                val peripherals = JSONArray()
+                discovered.values.forEach { peripherals.put(it) }
+                val payload = JSONObject()
+                    .put("count", peripherals.length())
+                    .put("filtered_services", JSONArray(filterValidation.canonicalUuids))
+                    .put("peripherals", peripherals)
+                buildPeripheralResultJson(
+                    ok = true,
+                    iface = "ble_gatt",
+                    payload = payload,
+                    latencyUs = elapsedUs(startNs)
+                )
+            }
+        } catch (sec: SecurityException) {
+            buildPeripheralResultJson(
+                ok = false,
+                iface = "ble_gatt",
+                latencyUs = elapsedUs(startNs),
+                error = "BLE scan blocked by OS SecurityException: ${sec.message}"
+            )
+        } catch (t: Throwable) {
+            buildPeripheralResultJson(
+                ok = false,
+                iface = "ble_gatt",
+                latencyUs = elapsedUs(startNs),
+                error = "BLE scan failed: ${t.message ?: t.javaClass.simpleName}"
+            )
+        } finally {
+            safeCall { scanner.stopScan(callback) }
+        }
+    }
+
+    /**
+     * Reads strictly local battery %, charging state, battery current/charge/energy counters
+     * (filtering kernel sentinel values to null), battery temperature (°C), thermal status,
+     * `/proc/meminfo` `MemAvailable` (MB), ActivityManager RAM (MB), and internal storage (MB).
+     */
+    fun readSystemTelemetry(context: Context): JSONObject {
+        val startNs = System.nanoTime()
+        val appContext = context.applicationContext ?: context
+        return try {
+            val batteryIntent = safeCall {
+                appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            }
+            val batteryManager = safeCall {
+                appContext.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            }
+            val batteryPct = safeCall {
+                batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            }?.takeIf { it in 0..100 } ?: run {
+                val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+                if (level >= 0 && scale > 0) ((level * 100f) / scale).roundToInt().coerceIn(0, 100) else -1
+            }
+
+            val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+            val plugged = batteryIntent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+            val chargingSource = mapChargingSource(plugged, isCharging)
+            val tempTenthsC = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+                ?: Int.MIN_VALUE
+            val batteryTempC = if (tempTenthsC != Int.MIN_VALUE && tempTenthsC > -2730) {
+                tempTenthsC / 10.0
+            } else {
+                null
+            }
+            val rawVoltageMv = batteryIntent?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1) ?: -1
+            val voltageMv = rawVoltageMv.takeIf { it > 0 }
+
+            val currentNowUa = filterBatteryCurrentUa(
+                safeCall { batteryManager?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) }
+                    ?.takeIf { it != Long.MIN_VALUE }
+                    ?: safeCall { batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)?.toLong() }
+            )
+            val currentAvgUa = filterBatteryCurrentUa(
+                safeCall { batteryManager?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE) }
+                    ?.takeIf { it != Long.MIN_VALUE }
+                    ?: safeCall { batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)?.toLong() }
+            )
+            val chargeCounterUah = filterPositiveBatteryCounter(
+                safeCall { batteryManager?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER) }
+                    ?.takeIf { it != Long.MIN_VALUE }
+                    ?: safeCall { batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)?.toLong() }
+            )
+            val energyCounterNwh = filterPositiveBatteryCounter(
+                safeCall { batteryManager?.getLongProperty(BatteryManager.BATTERY_PROPERTY_ENERGY_COUNTER) }
+            )
+
+            val powerManager = safeCall {
+                appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            }
+            val thermalStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                mapThermalStatus(safeCall { powerManager?.currentThermalStatus } ?: -1)
+            } else {
+                "nominal"
+            }
+            val powerSaveMode = safeCall { powerManager?.isPowerSaveMode } == true
+
+            val activityManager = safeCall {
+                appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            }
+            val memInfo = ActivityManager.MemoryInfo()
+            safeCall { activityManager?.getMemoryInfo(memInfo) }
+            val availRamMb = memInfo.availMem / (1024L * 1024L)
+            val totalRamMb = memInfo.totalMem / (1024L * 1024L)
+            val memAvailableMb = readProcMemAvailableMb()
+
+            val statFs = safeCall { StatFs(Environment.getDataDirectory().path) }
+            val availStorageMb = safeCall { statFs?.availableBytes }?.div(1024L * 1024L) ?: 0L
+            val totalStorageMb = safeCall { statFs?.totalBytes }?.div(1024L * 1024L) ?: 0L
+
+            val payload = buildSystemTelemetryPayload(
+                batteryPercent = batteryPct.takeIf { it >= 0 },
+                isCharging = isCharging,
+                chargingSource = chargingSource,
+                batteryTempC = batteryTempC,
+                thermalStatus = thermalStatus,
+                powerSaveMode = powerSaveMode,
+                currentNowUa = currentNowUa,
+                currentAvgUa = currentAvgUa,
+                chargeCounterUah = chargeCounterUah,
+                energyCounterNwh = energyCounterNwh,
+                voltageMv = voltageMv,
+                availableRamMb = availRamMb,
+                memAvailableMb = memAvailableMb,
+                totalRamMb = totalRamMb,
+                lowMemory = memInfo.lowMemory,
+                availableStorageMb = availStorageMb,
+                totalStorageMb = totalStorageMb
+            )
+
+            buildPeripheralResultJson(
+                ok = true,
+                iface = "system_telemetry",
+                payload = payload,
+                latencyUs = elapsedUs(startNs)
+            )
+        } catch (t: Throwable) {
+            buildPeripheralResultJson(
+                ok = false,
+                iface = "system_telemetry",
+                latencyUs = elapsedUs(startNs),
+                error = "Telemetry probe failed: ${t.message ?: t.javaClass.simpleName}"
+            )
+        }
+    }
+
+    /** Filters unsupported Android `BatteryManager` current sentinels (`Int.MIN_VALUE`, `Long.MIN_VALUE`) to `null`. */
+    fun filterBatteryCurrentUa(raw: Long?): Long? {
+        if (raw == null || raw == Long.MIN_VALUE || raw == Int.MIN_VALUE.toLong()) {
+            return null
+        }
+        return raw
+    }
+
+    /** Filters unsupported/invalid Android `BatteryManager` cumulative counters (`<= 0`, `Int.MIN_VALUE`, `Long.MIN_VALUE`) to `null`. */
+    fun filterPositiveBatteryCounter(raw: Long?): Long? {
+        if (raw == null || raw <= 0L || raw == Long.MIN_VALUE || raw == Int.MIN_VALUE.toLong()) {
+            return null
+        }
+        return raw
+    }
+
+    /** Maps `BatteryManager.EXTRA_PLUGGED` bitmask to a canonical charging source label. */
+    fun mapChargingSource(pluggedMask: Int, isCharging: Boolean): String = when {
+        (pluggedMask and BatteryManager.BATTERY_PLUGGED_USB) != 0 -> "usb"
+        (pluggedMask and BatteryManager.BATTERY_PLUGGED_AC) != 0 -> "ac"
+        (pluggedMask and BatteryManager.BATTERY_PLUGGED_WIRELESS) != 0 -> "wireless"
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            (pluggedMask and BatteryManager.BATTERY_PLUGGED_DOCK) != 0 -> "dock"
+        pluggedMask > 0 -> "external"
+        isCharging -> "external"
+        else -> "battery"
+    }
+
+    /** Parses a `MemAvailable:` line from `/proc/meminfo` into MiB. */
+    fun parseProcMemAvailableMbLine(line: String): Long? {
+        if (!line.startsWith("MemAvailable:")) return null
+        val kb = line.removePrefix("MemAvailable:")
+            .trim()
+            .split(Regex("\\s+"))
+            .firstOrNull()
+            ?.toLongOrNull()
+            ?: return null
+        return (kb / 1024L).coerceAtLeast(0L)
+    }
+
+    private fun readProcMemAvailableMb(): Long? = safeCall {
+        java.io.File("/proc/meminfo").useLines { lines ->
+            lines.firstNotNullOfOrNull { parseProcMemAvailableMbLine(it) }
+        }
+    }
+
+    /** Builds a sanitized `system_telemetry` JSON payload (pure Kotlin, JVM unit-testable). */
+    fun buildSystemTelemetryPayload(
+        batteryPercent: Int?,
+        isCharging: Boolean,
+        chargingSource: String,
+        batteryTempC: Double?,
+        thermalStatus: String,
+        powerSaveMode: Boolean,
+        currentNowUa: Long?,
+        currentAvgUa: Long?,
+        chargeCounterUah: Long?,
+        energyCounterNwh: Long?,
+        voltageMv: Int?,
+        availableRamMb: Long,
+        memAvailableMb: Long?,
+        totalRamMb: Long,
+        lowMemory: Boolean,
+        availableStorageMb: Long,
+        totalStorageMb: Long
+    ): JSONObject {
+        val cleanCurrentNow = filterBatteryCurrentUa(currentNowUa)
+        val cleanCurrentAvg = filterBatteryCurrentUa(currentAvgUa)
+        val cleanCharge = filterPositiveBatteryCounter(chargeCounterUah)
+        val cleanEnergy = filterPositiveBatteryCounter(energyCounterNwh)
+        val effectiveAvailMb = memAvailableMb ?: availableRamMb
+
+        val payload = JSONObject()
+            .put("battery_percent", batteryPercent ?: -1)
+            .put("is_charging", isCharging)
+            .put("charging_source", chargingSource)
+            .put("thermal_status", thermalStatus)
+            .put("power_save_mode", powerSaveMode)
+            .put("available_ram_mb", effectiveAvailMb.coerceAtLeast(0L))
+            .put("activity_manager_available_ram_mb", availableRamMb.coerceAtLeast(0L))
+            .put("total_ram_mb", totalRamMb.coerceAtLeast(0L))
+            .put("low_memory", lowMemory)
+            .put("available_storage_mb", availableStorageMb.coerceAtLeast(0L))
+            .put("total_storage_mb", totalStorageMb.coerceAtLeast(0L))
+            .put("cloud_egress_bytes", 0L)
+        if (memAvailableMb != null) {
+            payload.put("mem_available_mb", memAvailableMb.coerceAtLeast(0L))
+        }
+        if (batteryTempC != null && batteryTempC.isFinite()) {
+            payload.put("battery_temp_c", batteryTempC)
+        }
+        if (cleanCurrentNow != null) {
+            payload.put("current_now_ua", cleanCurrentNow)
+        }
+        if (cleanCurrentAvg != null) {
+            payload.put("current_avg_ua", cleanCurrentAvg)
+        }
+        if (cleanCharge != null) {
+            payload.put("charge_counter_uah", cleanCharge)
+        }
+        if (cleanEnergy != null) {
+            payload.put("energy_counter_nwh", cleanEnergy)
+        }
+        if (voltageMv != null && voltageMv > 0) {
+            payload.put("voltage_mv", voltageMv)
+        }
+        if (isCharging) {
+            payload.put(
+                "energy_measurement_note",
+                "External charger connected (is_charging=true, source=$chargingSource); current_now_ua and charge/energy counters reflect net charger+load rather than isolated battery discharge."
+            )
+        }
+        return payload
+    }
+
+    /**
+     * Probes physical/logical screen dimensions, DPI, `ViewportClass`, safe-area insets,
+     * and refresh rate using `WindowManager.currentWindowMetrics` (API 31+) with `DisplayMetrics`
+     * fallback.
+     */
+    fun probeDisplayMetrics(context: Context): DisplayCapabilityMetrics {
+        val appContext = context.applicationContext ?: context
+        val dm = safeCall { appContext.resources.displayMetrics }
+        val densityDpi = (dm?.densityDpi ?: 160).coerceAtLeast(1)
+        val wm = safeCall { appContext.getSystemService(WindowManager::class.java) }
+        val windowMetrics = safeCall { wm?.currentWindowMetrics }
+        val bounds = safeCall { windowMetrics?.bounds }
+        val widthPx = (bounds?.width()?.takeIf { it > 0 } ?: dm?.widthPixels ?: 0).coerceAtLeast(0)
+        val heightPx = (bounds?.height()?.takeIf { it > 0 } ?: dm?.heightPixels ?: 0).coerceAtLeast(0)
+        val (widthDp, viewportClass) = computeViewportClassFromPx(widthPx, densityDpi)
+        val heightDp = if (densityDpi > 0) heightPx * 160f / densityDpi.toFloat() else 0f
+        val insets = safeCall {
+            windowMetrics?.windowInsets?.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            )
+        }
+        val densityScale = densityDpi.toFloat() / 160f
+        val safeTopDp = if (insets != null && densityScale > 0f) insets.top / densityScale else 0f
+        val safeBottomDp = if (insets != null && densityScale > 0f) insets.bottom / densityScale else 0f
+        val displayManager = safeCall { appContext.getSystemService(DisplayManager::class.java) }
+        val defaultDisplay = safeCall { displayManager?.getDisplay(Display.DEFAULT_DISPLAY) }
+        val refreshRateHz = (safeCall { defaultDisplay?.refreshRate } ?: 60f)
+            .let { if (it.isFinite() && it > 0f) it else 60f }
+
+        return DisplayCapabilityMetrics(
+            screenWidthPx = widthPx,
+            screenHeightPx = heightPx,
+            densityDpi = densityDpi,
+            widthDp = widthDp,
+            heightDp = heightDp,
+            viewportClass = viewportClass,
+            safeAreaTopDp = safeTopDp,
+            safeAreaBottomDp = safeBottomDp,
+            refreshRateHz = refreshRateHz
+        )
+    }
+
+    /**
+     * Probes live Solana Mobile / Solana Seeker capabilities (Seed Vault, TEEPIN, dApp Store,
+     * and Mobile Wallet Adapter) via `PackageManager` without assuming Solana Saga specs.
+     */
+    @Suppress("DEPRECATION")
+    fun probeSolanaMobileCapabilities(context: Context): List<SolanaMobileCapabilityEntry> {
+        val appContext = context.applicationContext ?: context
+        val pm = safeCall { appContext.packageManager }
+        val isSeekerHardware = (Build.MANUFACTURER ?: "").contains("Solana", ignoreCase = true) ||
+            (Build.MODEL ?: "").contains("Seeker", ignoreCase = true)
+        val deviceFamily = if (isSeekerHardware) "Solana Seeker" else "Solana Mobile"
+
+        fun findInstalledPackage(candidates: List<String>): String? {
+            if (pm == null) return null
+            for (pkg in candidates) {
+                val found = safeCall { pm.getPackageInfo(pkg, 0) }
+                if (found != null) return pkg
+            }
+            return null
+        }
+
+        fun hasAnyFeature(features: List<String>): String? {
+            if (pm == null) return null
+            return features.firstOrNull { feat -> safeCall { pm.hasSystemFeature(feat) } == true }
+        }
+
+        val seedVaultIntentPkg = safeCall {
+            val intent = Intent("com.solanamobile.seedvault.wallet.v1.ACTION_AUTHORIZE_SEED_ACCESS")
+            pm?.queryIntentActivities(intent, 0)?.mapNotNull { it.activityInfo?.packageName }?.firstOrNull()
+        }
+        val seedVaultPkg = findInstalledPackage(
+            listOf(
+                "com.solanamobile.seedvaultimpl",
+                "com.solanamobile.seedvault",
+                "com.solanamobile.seedvault.wallet"
+            )
+        ) ?: seedVaultIntentPkg
+        val seedVaultFeature = hasAnyFeature(
+            listOf(
+                "com.solanamobile.seedvault",
+                "android.hardware.solana.seedvault"
+            )
+        )
+        val seedVaultPresent = seedVaultPkg != null || seedVaultFeature != null
+
+        val hasStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            hasAnyFeature(listOf(PackageManager.FEATURE_STRONGBOX_KEYSTORE)) != null
+        val hasAppAttestKey = hasAnyFeature(listOf("android.hardware.keystore.app_attest_key")) != null
+        val teepinPkg = findInstalledPackage(
+            listOf(
+                "com.solanamobile.teepin",
+                "com.solanamobile.teepin.service",
+                "com.solanamobile.attestation"
+            )
+        )
+        val teepinFeature = hasAnyFeature(
+            listOf(
+                "com.solanamobile.teepin",
+                "android.hardware.solana.teepin"
+            )
+        )
+        val teepinHardwareRoot = if (isSeekerHardware && hasStrongBox && hasAppAttestKey) {
+            findInstalledPackage(listOf("com.google.android.rkpdapp"))
+                ?: "android.hardware.strongbox_keystore+app_attest_key"
+        } else {
+            null
+        }
+        val teepinObserved = teepinPkg ?: teepinFeature ?: teepinHardwareRoot
+        val teepinPresent = teepinObserved != null
+
+        val dappStorePkg = findInstalledPackage(
+            listOf(
+                "com.solanamobile.dappstore",
+                "com.solanamobile.dappstore.updater",
+                "com.solanamobile.dappstore.app",
+                "com.solanamobile.apps"
+            )
+        )
+        val rewardsPkg = findInstalledPackage(listOf("com.solanamobile.rewards"))
+
+        val mwaIntentMatches = safeCall {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("solana-wallet://v1"))
+            pm?.queryIntentActivities(intent, 0)?.mapNotNull { it.activityInfo?.packageName }.orEmpty()
+        }.orEmpty()
+        val mwaPkg = mwaIntentMatches.firstOrNull { it == "com.solanamobile.wallet" }
+            ?: findInstalledPackage(
+                listOf(
+                    "com.solanamobile.wallet",
+                    "com.solana.mobilewalletadapter.fakewallet"
+                )
+            )
+            ?: mwaIntentMatches.firstOrNull()
+
+        return listOf(
+            SolanaMobileCapabilityEntry(
+                serviceId = "solana_seed_vault",
+                displayName = "Solana Seeker Seed Vault",
+                status = if (seedVaultPresent) "available" else "hardware_absent",
+                observedPackage = seedVaultPkg ?: seedVaultFeature,
+                deviceFamily = deviceFamily,
+                platformRestriction = "Hardware-isolated seed signing (ISeedVaultService); requires Seed Vault user permission.",
+                mappedTools = if (seedVaultPresent) {
+                    listOf(
+                        MappedToolDescriptor(
+                            toolName = "solana_seed_vault_sign",
+                            category = "security",
+                            requiresForeground = true,
+                            permissionKey = "com.solanamobile.seedvault.ACCESS_SEED_VAULT",
+                            appBuilderHint = "Request Seed Vault authorization for local signing without exposing private keys."
+                        )
+                    )
+                } else {
+                    emptyList()
+                }
+            ),
+            SolanaMobileCapabilityEntry(
+                serviceId = "solana_teepin",
+                displayName = "Solana Seeker TEEPIN Attestation",
+                status = if (teepinPresent) "available" else "hardware_absent",
+                observedPackage = teepinObserved,
+                deviceFamily = deviceFamily,
+                platformRestriction = "TEEPIN hardware-rooted StrongBox/KeyMint attestation is Solana Seeker specific and absent on generic Android/iOS devices.",
+                mappedTools = if (teepinPresent) {
+                    listOf(
+                        MappedToolDescriptor(
+                            toolName = "solana_teepin_attest",
+                            category = "security",
+                            requiresForeground = true,
+                            permissionKey = "android.hardware.keystore.app_attest_key",
+                            appBuilderHint = "Verify hardware-rooted TEEPIN StrongBox/KeyMint attestation locally."
+                        )
+                    )
+                } else {
+                    emptyList()
+                }
+            ),
+            SolanaMobileCapabilityEntry(
+                serviceId = "solana_dapp_store",
+                displayName = "Solana Mobile dApp Store",
+                status = if (dappStorePkg != null) "available" else "hardware_absent",
+                observedPackage = dappStorePkg ?: rewardsPkg,
+                deviceFamily = deviceFamily,
+                platformRestriction = "Installed on Solana Seeker builds (alongside updater/rewards); absent on stock AOSP/iOS.",
+                mappedTools = emptyList()
+            ),
+            SolanaMobileCapabilityEntry(
+                serviceId = "solana_mobile_wallet_adapter",
+                displayName = "Mobile Wallet Adapter (MWA)",
+                status = if (mwaPkg != null) "available" else "hardware_absent",
+                observedPackage = mwaPkg,
+                deviceFamily = deviceFamily,
+                platformRestriction = "Requires a local MWA-compatible wallet handler responding to solana-wallet://v1.",
+                mappedTools = if (mwaPkg != null) {
+                    listOf(
+                        MappedToolDescriptor(
+                            toolName = "solana_mwa_connect",
+                            category = "wallet",
+                            requiresForeground = true,
+                            permissionKey = "none",
+                            appBuilderHint = "Connect to local Mobile Wallet Adapter session."
+                        )
+                    )
+                } else {
+                    emptyList()
+                }
+            )
+        )
+    }
+
+    /**
+     * Probes the complete cross-device `DeviceServiceMap` JSON payload matching Rust
+     * `crates/selfware-mobile/src/peripherals.rs::DeviceServiceMap`.
+     */
+    fun probeDeviceServiceMap(context: Context): JSONObject {
+        val appContext = context.applicationContext ?: context
+        val inventory = probeInventory(appContext)
+        val display = probeDisplayMetrics(appContext)
+        val solanaMobile = probeSolanaMobileCapabilities(appContext)
+
+        val activityManager = safeCall {
+            appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        }
+        val memInfo = ActivityManager.MemoryInfo()
+        safeCall { activityManager?.getMemoryInfo(memInfo) }
+        val totalRamMb = (memInfo.totalMem / (1024L * 1024L)).coerceAtLeast(0L)
+
+        val platform = detectAndroidPlatform(
+            fingerprint = Build.FINGERPRINT ?: "",
+            hardware = Build.HARDWARE ?: "",
+            product = Build.PRODUCT ?: "",
+            model = Build.MODEL ?: ""
+        )
+        val socOrPlatform = listOfNotNull(
+            safeCall { Build.SOC_MODEL }?.takeIf { it.isNotBlank() && it != "unknown" },
+            (Build.HARDWARE ?: "").takeIf { it.isNotBlank() }
+        ).firstOrNull()
+
+        val deviceModel = Build.MODEL ?: "unknown"
+        val manufacturer = Build.MANUFACTURER ?: "unknown"
+        val deviceId = "${platform}_${deviceModel.lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), "_")}"
+
+        val ifacesJson = inventory.optJSONArray("interfaces") ?: JSONArray()
+        val parsedInterfaces = buildList {
+            for (i in 0 until ifacesJson.length()) {
+                val obj = ifacesJson.optJSONObject(i) ?: continue
+                add(
+                    InterfaceProbeStatus(
+                        interfaceName = obj.optString("interface"),
+                        availability = obj.optString("availability", "hardware_absent"),
+                        permission = obj.optString("permission", "not_applicable"),
+                        detail = obj.optString("detail").takeIf { it.isNotBlank() }
+                    )
+                )
+            }
+        }
+
+        val osType = if (platform == "android_emulator") "Android Emulator" else "Android"
+        val apiLevel = Build.VERSION.SDK_INT
+        val computeBackend = if (hasVulkanCompute(appContext)) "vulkan-gpu" else "cpu-simd"
+
+        return buildDeviceServiceMapJson(
+            deviceId = deviceId,
+            platform = platform,
+            osVersion = inventory.optString("os_version", "Android ${Build.VERSION.RELEASE ?: "unknown"} (API ${Build.VERSION.SDK_INT})"),
+            totalRamMb = totalRamMb,
+            deviceModel = deviceModel,
+            manufacturer = manufacturer,
+            socOrPlatform = socOrPlatform,
+            display = display,
+            interfaces = parsedInterfaces,
+            observedSource = "live_android_instrumented",
+            solanaMobileSpecific = solanaMobile,
+            osType = osType,
+            apiLevel = apiLevel,
+            computeBackend = computeBackend
+        )
+    }
+
+    /** Returns `true` when the device advertises Vulkan compute support (Android N / API 24+). */
+    fun hasVulkanCompute(context: Context): Boolean {
+        val appContext = context.applicationContext ?: context
+        val pm = safeCall { appContext.packageManager } ?: return false
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+            (safeCall { pm.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL) } == true ||
+                safeCall { pm.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_VERSION) } == true)
+    }
+
+    /** Probes live free storage in MiB for `modelsDir` via `StatFs`, walking up to an existing ancestor or `/data`. */
+    fun probeModelsDirFreeStorageMb(modelsDir: File): Long {
+        val existingPath = generateSequence(modelsDir) { it.parentFile }
+            .firstOrNull { it.exists() }
+            ?: Environment.getDataDirectory()
+        val statFs = safeCall { StatFs(existingPath.path) }
+        val bytes = safeCall { statFs?.availableBytes } ?: 0L
+        return (bytes / (1024L * 1024L)).coerceAtLeast(0L)
+    }
+
+    /** Normalizes Android `PowerManager` thermal labels onto Rust's `ThermalState` (`nominal|fair|serious|critical`). */
+    fun normalizeAndroidThermalToRustState(thermalStatus: String): String =
+        when (thermalStatus.trim().lowercase(Locale.US)) {
+            "light", "fair" -> "fair"
+            "moderate", "severe", "serious" -> "serious"
+            "critical", "emergency", "shutdown" -> "critical"
+            else -> "nominal"
+        }
+
+    /** Builds a pure-Kotlin `CompatibilityProbeOverride` JSON payload (JVM unit-testable). */
+    fun buildCompatibilityProbeJson(
+        platform: String,
+        deviceModel: String,
+        totalRamMb: Long,
+        availableRamMb: Long,
+        freeStorageMb: Long,
+        thermalStatus: String,
+        soc: String?,
+        accelerators: List<String> = emptyList(),
+        isSimulator: Boolean = false
+    ): JSONObject {
+        val root = JSONObject()
+            .put("platform", platform)
+            .put("device_model", deviceModel)
+            .put("total_ram_mb", totalRamMb.coerceAtLeast(0L))
+            .put("available_ram_mb", availableRamMb.coerceAtLeast(0L))
+            .put("free_storage_mb", freeStorageMb.coerceAtLeast(0L))
+            .put("thermal_state", normalizeAndroidThermalToRustState(thermalStatus))
+            .put("is_simulator", isSimulator)
+        if (!soc.isNullOrBlank()) {
+            root.put("soc", soc)
+        }
+        if (accelerators.isNotEmpty()) {
+            val arr = JSONArray()
+            accelerators.forEach { arr.put(it) }
+            root.put("accelerators", arr)
+        }
+        return root
+    }
+
+    /**
+     * Probes live Android RAM (`MemAvailable` / `ActivityManager`), `StatFs(modelsDir)` storage,
+     * `PowerManager` thermal status, SoC, and Vulkan/NEON accelerators into a `CompatibilityProbeOverride` JSON.
+     */
+    fun buildCompatibilityProbeOverrideJson(context: Context, modelsDir: File): JSONObject {
+        val appContext = context.applicationContext ?: context
+        val telemetry = readSystemTelemetry(appContext)
+        val payload = telemetry.optJSONObject("payload") ?: JSONObject()
+        val platform = detectAndroidPlatform(
+            fingerprint = Build.FINGERPRINT ?: "",
+            hardware = Build.HARDWARE ?: "",
+            product = Build.PRODUCT ?: "",
+            model = Build.MODEL ?: ""
+        )
+        val soc = listOfNotNull(
+            safeCall { Build.SOC_MODEL }?.takeIf { it.isNotBlank() && it != "unknown" },
+            (Build.HARDWARE ?: "").takeIf { it.isNotBlank() }
+        ).firstOrNull()
+        val accelerators = buildList {
+            if (Build.SUPPORTED_ABIS.any { it.contains("arm64", ignoreCase = true) }) {
+                add("aarch64-neon-dotprod")
+            }
+            if (hasVulkanCompute(appContext)) {
+                add("vulkan_compute")
+            }
+        }
+        val totalRamMb = payload.optLong("total_ram_mb", 0L)
+        val availRamMb = if (payload.has("mem_available_mb")) {
+            payload.optLong("mem_available_mb", payload.optLong("available_ram_mb", 0L))
+        } else {
+            payload.optLong("available_ram_mb", 0L)
+        }
+        val freeStorageMb = probeModelsDirFreeStorageMb(modelsDir)
+        val thermalStatus = payload.optString("thermal_status", "nominal")
+
+        return buildCompatibilityProbeJson(
+            platform = platform,
+            deviceModel = Build.MODEL ?: "unknown",
+            totalRamMb = totalRamMb,
+            availableRamMb = availRamMb,
+            freeStorageMb = freeStorageMb,
+            thermalStatus = thermalStatus,
+            soc = soc,
+            accelerators = accelerators,
+            isSimulator = false
+        )
+    }
+
+    /**
+     * Dispatches a serialized Rust `PeripheralCommand` JSON envelope onto the corresponding
+     * Android HAL handler. Interactive Activity-bound commands (e.g., `biometric_challenge`,
+     * `nfc_read_tag`) return an honest structured status directing the host Activity sheet.
+     */
+    fun dispatchCommandJson(context: Context, commandJson: String): JSONObject {
+        val startNs = System.nanoTime()
+        val parsed = try {
+            JSONObject(commandJson)
+        } catch (t: Throwable) {
+            return buildPeripheralResultJson(
+                ok = false,
+                iface = "system_telemetry",
+                latencyUs = elapsedUs(startNs),
+                error = "Invalid PeripheralCommand JSON: ${t.message}"
+            )
+        }
+        return when (val cmd = parsed.optString("cmd", "")) {
+            "probe_inventory" -> buildPeripheralResultJson(
+                ok = true,
+                iface = "system_telemetry",
+                payload = probeInventory(context),
+                latencyUs = elapsedUs(startNs)
+            )
+            "trigger_haptic" -> triggerHaptic(
+                context = context,
+                pattern = parsed.optString("pattern", "click"),
+                intensity = parsed.optDouble("intensity", 0.8).toFloat(),
+                durationMs = parsed.optLong("duration_ms", 40L)
+            )
+            "read_imu" -> readImuSnapshot(
+                context = context,
+                timeoutMs = parsed.optLong("timeout_ms", 500L),
+                includeBarometer = parsed.optBoolean("include_barometer", true),
+                includeMagnetometer = parsed.optBoolean("include_magnetometer", true)
+            )
+            "camera_torch" -> toggleTorch(
+                context = context,
+                enabled = parsed.optBoolean("enabled", false)
+            )
+            "usb_enumerate" -> enumerateUsbDevices(context)
+            "ble_scan" -> {
+                val uuidsArray = parsed.optJSONArray("service_uuids")
+                val uuids = buildList {
+                    if (uuidsArray != null) {
+                        for (i in 0 until uuidsArray.length()) {
+                            add(uuidsArray.optString(i, ""))
+                        }
+                    }
+                }
+                scanBleOnce(
+                    context = context,
+                    serviceUuids = uuids,
+                    timeoutMs = parsed.optLong("timeout_ms", 3_000L)
+                )
+            }
+            "read_system_telemetry" -> readSystemTelemetry(context)
+            else -> buildPeripheralResultJson(
+                ok = false,
+                iface = "system_telemetry",
+                latencyUs = elapsedUs(startNs),
+                error = "Command '$cmd' requires interactive Activity flow or is unsupported in headless HAL"
+            )
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Pure-Kotlin Helpers & Wire-Contract Builders (JVM Unit-Testable)
+    // -----------------------------------------------------------------------
+
+    /**
+     * Generates a validated Android `VibrationEffect` waveform specification for all 7
+     * Rust `HapticPattern` variants, clamping non-finite intensity and extreme durations.
+     */
+    fun buildHapticWaveform(
+        pattern: String,
+        intensity: Float = 0.8f,
+        durationMs: Long = 40L
+    ): HapticWaveformSpec {
+        val safeIntensity = if (intensity.isFinite()) intensity.coerceIn(0.05f, 1.0f) else 0.5f
+        val peakAmp = (safeIntensity * 255f).roundToInt().coerceIn(1, 255)
+        val softAmp = (peakAmp * 0.55f).roundToInt().coerceIn(1, 255)
+        val clampedMs = durationMs.coerceIn(MIN_HAPTIC_DURATION_MS, MAX_HAPTIC_DURATION_MS)
+        val normalized = pattern.trim().lowercase(Locale.US)
+
+        return when (normalized) {
+            "click" -> HapticWaveformSpec(
+                pattern = "click",
+                timingsMs = longArrayOf(clampedMs.coerceAtMost(60L)),
+                amplitudes = intArrayOf(peakAmp),
+                isOneShot = true
+            )
+            "double_click" -> HapticWaveformSpec(
+                pattern = "double_click",
+                timingsMs = longArrayOf(0L, 25L, 45L, 25L),
+                amplitudes = intArrayOf(0, peakAmp, 0, peakAmp),
+                isOneShot = false
+            )
+            "heavy_thud" -> HapticWaveformSpec(
+                pattern = "heavy_thud",
+                timingsMs = longArrayOf(clampedMs.coerceIn(45L, 140L)),
+                amplitudes = intArrayOf(255.coerceAtMost((peakAmp * 1.15f).roundToInt().coerceAtLeast(peakAmp))),
+                isOneShot = true
+            )
+            "success_pulse" -> HapticWaveformSpec(
+                pattern = "success_pulse",
+                timingsMs = longArrayOf(0L, 30L, 55L, 55L),
+                amplitudes = intArrayOf(0, softAmp, 0, peakAmp),
+                isOneShot = false
+            )
+            "warning_double" -> HapticWaveformSpec(
+                pattern = "warning_double",
+                timingsMs = longArrayOf(0L, 65L, 70L, 65L),
+                amplitudes = intArrayOf(0, peakAmp, 0, peakAmp),
+                isOneShot = false
+            )
+            "error_buzz" -> HapticWaveformSpec(
+                pattern = "error_buzz",
+                timingsMs = longArrayOf(0L, 45L, 40L, 45L, 40L, 80L),
+                amplitudes = intArrayOf(0, peakAmp, 0, peakAmp, 0, peakAmp),
+                isOneShot = false
+            )
+            "breathing_wave" -> {
+                val step = (clampedMs / 4L).coerceIn(40L, 1_000L)
+                HapticWaveformSpec(
+                    pattern = "breathing_wave",
+                    timingsMs = longArrayOf(0L, step, step, step, step),
+                    amplitudes = intArrayOf(0, (peakAmp * 0.30f).roundToInt().coerceAtLeast(1), softAmp, peakAmp, softAmp),
+                    isOneShot = false
+                )
+            }
+            else -> HapticWaveformSpec(
+                pattern = "click",
+                timingsMs = longArrayOf(clampedMs.coerceAtMost(60L)),
+                amplitudes = intArrayOf(peakAmp),
+                isOneShot = true
+            )
+        }
+    }
+
+    /**
+     * Classifies a USB-IF `(classCode, subclass, protocol)` triple identically to Rust
+     * `crates/selfware-mobile/src/peripherals.rs::classify_usb_device`.
+     */
+    fun classifyUsbClass(classCode: Int, subclass: Int = 0, protocol: Int = 0): UsbClassInfo {
+        return when {
+            classCode == 0x01 && subclass == 0x03 -> UsbClassInfo(
+                deviceClass = "midi",
+                classCode = classCode,
+                subclass = subclass,
+                protocol = protocol,
+                description = "USB MIDI Streaming",
+                iosStandardAccessible = true,
+                androidHostAccessible = true
+            )
+            classCode == 0x01 -> UsbClassInfo(
+                deviceClass = "audio",
+                classCode = classCode,
+                subclass = subclass,
+                protocol = protocol,
+                description = "USB Audio Interface",
+                iosStandardAccessible = true,
+                androidHostAccessible = true
+            )
+            classCode == 0x02 || classCode == 0x0A -> UsbClassInfo(
+                deviceClass = "cdc_serial",
+                classCode = classCode,
+                subclass = subclass,
+                protocol = protocol,
+                description = "USB CDC Serial / UART",
+                iosStandardAccessible = false,
+                androidHostAccessible = true
+            )
+            classCode == 0x03 -> UsbClassInfo(
+                deviceClass = "hid",
+                classCode = classCode,
+                subclass = subclass,
+                protocol = protocol,
+                description = "USB Human Interface Device (HID)",
+                iosStandardAccessible = false,
+                androidHostAccessible = true
+            )
+            classCode == 0x08 -> UsbClassInfo(
+                deviceClass = "mass_storage",
+                classCode = classCode,
+                subclass = subclass,
+                protocol = protocol,
+                description = "USB Mass Storage",
+                iosStandardAccessible = true,
+                androidHostAccessible = true
+            )
+            classCode == 0x0E -> UsbClassInfo(
+                deviceClass = "video",
+                classCode = classCode,
+                subclass = subclass,
+                protocol = protocol,
+                description = "USB Video Class (UVC)",
+                iosStandardAccessible = true,
+                androidHostAccessible = true
+            )
+            classCode == 0xFF -> UsbClassInfo(
+                deviceClass = "vendor_specific",
+                classCode = classCode,
+                subclass = subclass,
+                protocol = protocol,
+                description = "Vendor-Specific USB Device",
+                iosStandardAccessible = false,
+                androidHostAccessible = true
+            )
+            else -> UsbClassInfo(
+                deviceClass = "unknown",
+                classCode = classCode,
+                subclass = subclass,
+                protocol = protocol,
+                description = "Other USB Device Class",
+                iosStandardAccessible = false,
+                androidHostAccessible = true
+            )
+        }
+    }
+
+    /**
+     * Canonicalizes a 16-bit (`0x180D` / `180d`), 32-bit, or full 128-bit BLE UUID into
+     * uppercase RFC-4122 format matching Rust `BleUuidCatalog::canonicalize`.
+     */
+    fun canonicalizeBleUuid(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val stripped = when {
+            trimmed.startsWith("0x") || trimmed.startsWith("0X") -> trimmed.substring(2)
+            else -> trimmed
+        }
+        if (stripped.length == 4 && stripped.all { isAsciiHex(it) }) {
+            return "0000${stripped.uppercase(Locale.US)}$BLUETOOTH_BASE_UUID_SUFFIX"
+        }
+        if (stripped.length == 8 && stripped.all { isAsciiHex(it) }) {
+            return "${stripped.uppercase(Locale.US)}$BLUETOOTH_BASE_UUID_SUFFIX"
+        }
+        if (trimmed.length == 36) {
+            for (idx in trimmed.indices) {
+                val ch = trimmed[idx]
+                val expectHyphen = idx == 8 || idx == 13 || idx == 18 || idx == 23
+                if (expectHyphen && ch != '-') return null
+                if (!expectHyphen && !isAsciiHex(ch)) return null
+            }
+            return trimmed.uppercase(Locale.US)
+        }
+        return null
+    }
+
+    /** Validates and deduplicates a list of BLE scan service UUID filters. */
+    fun validateBleScanFilters(serviceUuids: List<String>): BleFilterValidationResult {
+        val canonical = LinkedHashSet<String>(serviceUuids.size)
+        for (raw in serviceUuids) {
+            val normalized = canonicalizeBleUuid(raw)
+                ?: return BleFilterValidationResult(
+                    ok = false,
+                    canonicalUuids = emptyList(),
+                    error = "Malformed BLE service UUID filter: '$raw'"
+                )
+            canonical.add(normalized)
+        }
+        return BleFilterValidationResult(ok = true, canonicalUuids = canonical.toList())
+    }
+
+    /** Maps Android `PowerManager.THERMAL_STATUS_*` constants into canonical wire strings. */
+    fun mapThermalStatus(rawStatus: Int): String = when (rawStatus) {
+        0 -> "nominal"
+        1 -> "light"
+        2 -> "moderate"
+        3 -> "severe"
+        4 -> "critical"
+        5 -> "emergency"
+        6 -> "shutdown"
+        else -> "unknown"
+    }
+
+    /** Builds a Rust-compatible `PeripheralResult` JSON envelope. */
+    fun buildPeripheralResultJson(
+        ok: Boolean,
+        iface: String,
+        payload: JSONObject = JSONObject(),
+        latencyUs: Long = 0L,
+        error: String? = null
+    ): JSONObject {
+        val root = JSONObject()
+            .put("ok", ok)
+            .put("interface", iface)
+            .put("payload", payload)
+            .put("latency_us", latencyUs.coerceAtLeast(0L))
+            .put("airgap_verified", true)
+        if (!error.isNullOrBlank()) {
+            root.put("error", error)
+        }
+        return root
+    }
+
+    /** Builds a Rust-compatible `DevicePeripheralInventory` JSON payload. */
+    fun buildInventoryJson(
+        platform: String,
+        osVersion: String,
+        probedAtMs: Long,
+        interfaces: List<InterfaceProbeStatus>,
+        sensorNames: List<String>,
+        bleState: String,
+        nfcState: String,
+        usbHostSupported: Boolean,
+        attachedUsbCount: Int,
+        strongBoxOrSecureEnclave: Boolean,
+        hardwareBiometricEnrolled: Boolean,
+        cameraCount: Int,
+        hasBackCamera: Boolean,
+        hasFrontCamera: Boolean,
+        hasTorch: Boolean
+    ): JSONObject {
+        val ifacesJson = JSONArray()
+        for (item in interfaces) {
+            val obj = JSONObject()
+                .put("interface", item.interfaceName)
+                .put("availability", item.availability)
+                .put("permission", item.permission)
+            if (!item.detail.isNullOrBlank()) {
+                obj.put("detail", item.detail)
+            }
+            ifacesJson.put(obj)
+        }
+        val camerasJson = JSONObject()
+            .put("camera_count", cameraCount.coerceIn(0, 255))
+            .put("has_back_camera", hasBackCamera)
+            .put("has_front_camera", hasFrontCamera)
+            .put("has_torch", hasTorch)
+
+        return JSONObject()
+            .put("platform", platform)
+            .put("os_version", osVersion)
+            .put("probed_at_ms", probedAtMs)
+            .put("interfaces", ifacesJson)
+            .put("sensor_names", JSONArray(sensorNames))
+            .put("ble_state", bleState)
+            .put("nfc_state", nfcState)
+            .put("usb_host_supported", usbHostSupported)
+            .put("attached_usb_count", attachedUsbCount.coerceAtLeast(0))
+            .put("strongbox_or_secure_enclave", strongBoxOrSecureEnclave)
+            .put("hardware_biometric_enrolled", hardwareBiometricEnrolled)
+            .put("cameras", camerasJson)
+            .put("airgap_verified", true)
+    }
+
+    /** Computes logical `dp` width and canonical `ViewportClass` wire name from pixel width & DPI. */
+    fun computeViewportClassFromPx(widthPx: Int, densityDpi: Int): Pair<Float, String> {
+        val safeDpi = densityDpi.coerceAtLeast(1)
+        val widthDp = if (widthPx > 0) widthPx.toFloat() * 160f / safeDpi.toFloat() else 0f
+        val wire = ViewportClass.fromWidth(widthDp).wireName
+        return widthDp to wire
+    }
+
+    /** Detects `"android_emulator"` vs physical `"android"` from Build metadata. */
+    fun detectAndroidPlatform(
+        fingerprint: String,
+        hardware: String,
+        product: String,
+        model: String
+    ): String {
+        val combined = "$fingerprint $hardware $product $model".lowercase(Locale.US)
+        val isEmu = combined.contains("ranchu") ||
+            combined.contains("goldfish") ||
+            combined.contains("sdk_gphone") ||
+            combined.contains("emu64") ||
+            combined.contains("emulator") ||
+            combined.contains("generic")
+        return if (isEmu) "android_emulator" else "android"
+    }
+
+    /** Returns explicit Android platform restriction/capability note for an interface. */
+    fun platformRestrictionForAndroid(iface: String, platform: String): String? {
+        val isEmulator = platform == "android_emulator"
+        return when (iface) {
+            "usb_host" -> if (isEmulator) {
+                "Android emulator generally lacks physical USB OTG host controller unless USB passthrough is attached."
+            } else {
+                "Open Android UsbManager Host API supports CDC-ACM serial, HID, MIDI, and vendor-specific bulk/interrupt transfers after per-device user confirmation."
+            }
+            "nfc_ndef" -> if (isEmulator) {
+                "Android emulator lacks physical NFC reader hardware."
+            } else {
+                "Direct foreground NfcAdapter.enableReaderMode / NDEF dispatch without a forced modal system sheet when NFC hardware is present."
+            }
+            "environment_sensors" ->
+                "Direct SensorManager access to any device-present barometer, ambient light, proximity, ambient temperature, or relative humidity sensor."
+            "system_telemetry" ->
+                "Android exposes ThermalStatus, BatteryManager capacity/temp/current properties, and ActivityManager memory stats (LMK/oom_adj rather than iOS Jetsam)."
+            "ble_gatt" ->
+                "Android 12+ requires BLUETOOTH_SCAN (with neverForLocation) and BLUETOOTH_CONNECT runtime permissions; hardware MAC addresses are redacted into opaque handles before reaching Micro-Apps."
+            else -> null
+        }
+    }
+
+    /** Maps a canonical Android interface and availability state into concrete Micro-App tools. */
+    fun mapToolsForAndroidInterface(iface: String, availability: String): List<MappedToolDescriptor> {
+        if (availability == "hardware_absent" || availability == "restricted_by_air_gap") {
+            return emptyList()
+        }
+        return when (iface) {
+            "audio_mic" -> listOf(
+                MappedToolDescriptor(
+                    toolName = "mic_dictate_local",
+                    category = "voice",
+                    requiresForeground = true,
+                    permissionKey = "android.permission.RECORD_AUDIO",
+                    appBuilderHint = "Bind to on-device SpeechRecognizer or 16 kHz PCM capture; never stream audio off-device."
+                ),
+                MappedToolDescriptor(
+                    toolName = "audio_decibel_meter",
+                    category = "audio",
+                    requiresForeground = true,
+                    permissionKey = "android.permission.RECORD_AUDIO",
+                    appBuilderHint = "Compute local RMS/dBFS acoustic levels from PCM frames in foreground."
+                )
+            )
+            "audio_speaker" -> listOf(
+                MappedToolDescriptor(
+                    toolName = "tts_speak_offline",
+                    category = "voice",
+                    requiresForeground = false,
+                    permissionKey = "none",
+                    appBuilderHint = "Synthesize short progress cues or explicit readouts via offline device TTS voices."
+                )
+            )
+            "haptics" -> listOf(
+                MappedToolDescriptor(
+                    toolName = "haptic_pulse",
+                    category = "feedback",
+                    requiresForeground = false,
+                    permissionKey = "none",
+                    appBuilderHint = "Trigger click, success_pulse, warning_double, or breathing_wave tactile feedback."
+                )
+            )
+            "camera_optical" -> listOf(
+                MappedToolDescriptor(
+                    toolName = "camera_qr_ocr",
+                    category = "vision",
+                    requiresForeground = true,
+                    permissionKey = "android.permission.CAMERA",
+                    appBuilderHint = "Capture local barcode/QR or document OCR text inside the foreground vault."
+                ),
+                MappedToolDescriptor(
+                    toolName = "camera_torch_toggle",
+                    category = "vision",
+                    requiresForeground = true,
+                    permissionKey = "android.permission.CAMERA",
+                    appBuilderHint = "Toggle local rear LED flashlight when torch hardware is available."
+                )
+            )
+            "imu_motion" -> listOf(
+                MappedToolDescriptor(
+                    toolName = "imu_motion_sample",
+                    category = "sensors",
+                    requiresForeground = false,
+                    permissionKey = "none",
+                    appBuilderHint = "Read local accelerometer, gyroscope, and magnetometer vectors for posture/leveling."
+                )
+            )
+            "environment_sensors" -> listOf(
+                MappedToolDescriptor(
+                    toolName = "environment_sensor_read",
+                    category = "sensors",
+                    requiresForeground = false,
+                    permissionKey = "none",
+                    appBuilderHint = "Read device-present barometer, light, temperature, or humidity via SensorManager."
+                )
+            )
+            "ble_gatt" -> listOf(
+                MappedToolDescriptor(
+                    toolName = "ble_gatt_scan_decode",
+                    category = "wireless",
+                    requiresForeground = false,
+                    permissionKey = "android.permission.BLUETOOTH_SCAN+BLUETOOTH_CONNECT",
+                    appBuilderHint = "Scan allowlisted 16/128-bit GATT service UUIDs and decode SIG characteristics locally."
+                )
+            )
+            "nfc_ndef" -> listOf(
+                MappedToolDescriptor(
+                    toolName = "nfc_ndef_read_write",
+                    category = "wireless",
+                    requiresForeground = true,
+                    permissionKey = "android.permission.NFC",
+                    appBuilderHint = "Enable foreground NFC ReaderMode for NDEF tag read/write."
+                )
+            )
+            "usb_host" -> listOf(
+                MappedToolDescriptor(
+                    toolName = "usb_host_enumerate_transfer",
+                    category = "wired",
+                    requiresForeground = true,
+                    permissionKey = "android.hardware.usb.host+per_device_prompt",
+                    appBuilderHint = "Enumerate VID/PID-allowlisted USB accessories and exchange bounded local frames."
+                )
+            )
+            "biometric_hsm" -> listOf(
+                MappedToolDescriptor(
+                    toolName = "biometric_vault_gate",
+                    category = "security",
+                    requiresForeground = true,
+                    permissionKey = "android.permission.USE_BIOMETRIC",
+                    appBuilderHint = "Gate sensitive vault actions behind StrongBox/Keystore biometric confirmation."
+                )
+            )
+            "local_gnss" -> listOf(
+                MappedToolDescriptor(
+                    toolName = "gnss_local_fix",
+                    category = "location",
+                    requiresForeground = true,
+                    permissionKey = "android.permission.ACCESS_FINE_LOCATION",
+                    appBuilderHint = "Acquire offline satellite GNSS coordinates without network A-GPS exfiltration."
+                )
+            )
+            "system_telemetry" -> listOf(
+                MappedToolDescriptor(
+                    toolName = "system_telemetry_read",
+                    category = "diagnostics",
+                    requiresForeground = false,
+                    permissionKey = "none",
+                    appBuilderHint = "Read local RAM, thermal state, storage capacity, and battery status."
+                )
+            )
+            else -> emptyList()
+        }
+    }
+
+    /** Builds a Rust-compatible `DeviceServiceMap` JSON payload (pure Kotlin, JVM unit-testable). */
+    fun buildDeviceServiceMapJson(
+        deviceId: String,
+        platform: String,
+        osVersion: String,
+        totalRamMb: Long,
+        deviceModel: String,
+        manufacturer: String,
+        socOrPlatform: String?,
+        display: DisplayCapabilityMetrics,
+        interfaces: List<InterfaceProbeStatus>,
+        observedSource: String,
+        solanaMobileSpecific: List<SolanaMobileCapabilityEntry>,
+        osType: String = if (platform == "android_emulator") "Android Emulator" else "Android",
+        apiLevel: Int? = null,
+        computeBackend: String = "cpu-simd"
+    ): JSONObject {
+        val statusByIface = interfaces.associateBy { it.interfaceName }
+        val entriesJson = JSONArray()
+        for (iface in ALL_INTERFACES) {
+            val status = statusByIface[iface]?.availability ?: "hardware_absent"
+            val entry = InterfaceServiceEntry(
+                interfaceName = iface,
+                status = status,
+                observedSource = observedSource,
+                platformRestriction = platformRestrictionForAndroid(iface, platform),
+                mappedTools = mapToolsForAndroidInterface(iface, status)
+            )
+            entriesJson.put(entry.toJson())
+        }
+
+        val solanaArr = JSONArray()
+        for (cap in solanaMobileSpecific) {
+            solanaArr.put(cap.toJson())
+        }
+
+        val root = JSONObject()
+            .put("device_id", deviceId)
+            .put("platform", platform)
+            .put("os_type", osType)
+            .put("os_version", osVersion)
+            .put("compute_backend", computeBackend)
+            .put("total_ram_mb", totalRamMb.coerceAtLeast(0L))
+            .put("screen_width_px", display.screenWidthPx.coerceAtLeast(0))
+            .put("screen_height_px", display.screenHeightPx.coerceAtLeast(0))
+            .put("density_dpi", display.densityDpi.coerceAtLeast(1))
+            .put("interfaces", entriesJson)
+            .put("saga_specific", solanaArr)
+            .put("device_model", deviceModel)
+            .put("manufacturer", manufacturer)
+            .put("logical_width", sanitizeFloat(display.widthDp))
+            .put("logical_height", sanitizeFloat(display.heightDp))
+            .put("viewport_class", display.viewportClass)
+            .put("safe_area_top_dp", sanitizeFloat(display.safeAreaTopDp))
+            .put("safe_area_bottom_dp", sanitizeFloat(display.safeAreaBottomDp))
+            .put("refresh_rate_hz", sanitizeFloat(display.refreshRateHz))
+            .put("airgap_verified", true)
+        if (apiLevel != null) {
+            root.put("api_level", apiLevel)
+        }
+        if (!socOrPlatform.isNullOrBlank()) {
+            root.put("soc_or_platform", socOrPlatform)
+        }
+        return root
+    }
+
+    /**
+     * Hashes a raw Bluetooth MAC address into a non-reversible local opaque handle
+     * (`ble_<16 lowercase hex>`) so raw hardware MAC PII never enters Micro-App logs.
+     */
+    fun hashOpaqueDeviceId(rawAddress: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(rawAddress.trim().uppercase(Locale.US).toByteArray(Charsets.UTF_8))
+        val hex = StringBuilder(16)
+        for (i in 0 until 8) {
+            hex.append(String.format(Locale.US, "%02x", digest[i].toInt() and 0xFF))
+        }
+        return "ble_$hex"
+    }
+
+    /** Replaces `NaN` or infinite sensor floats with `0.0` so JSON serialization stays valid. */
+    fun sanitizeFloat(value: Float): Double = if (value.isFinite()) value.toDouble() else 0.0
+
+    /** Maps a hardware presence bit and permission string into `InterfaceAvailability`. */
+    fun resolveAvailability(hardwarePresent: Boolean, permissionStatus: String): String = when {
+        !hardwarePresent -> "hardware_absent"
+        permissionStatus == "granted" || permissionStatus == "not_applicable" -> "available"
+        else -> "permission_required"
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Internal Android Helpers
+    // -----------------------------------------------------------------------
+
+    private fun runtimePermissionStatus(context: Context, permission: String): String {
+        val granted = safeCall {
+            ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+        } == true
+        return if (granted) "granted" else "denied"
+    }
+
+    private fun blePermissionStatus(context: Context): String {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val scan = runtimePermissionStatus(context, Manifest.permission.BLUETOOTH_SCAN)
+            val connect = runtimePermissionStatus(context, Manifest.permission.BLUETOOTH_CONNECT)
+            if (scan == "granted" && connect == "granted") "granted" else "denied"
+        } else {
+            runtimePermissionStatus(context, Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveVibrator(context: Context): Vibrator? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val mgr = safeCall {
+                context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+            }
+            safeCall { mgr?.defaultVibrator }
+        } else {
+            safeCall { context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator }
+        }
+    }
+
+    private fun vec3Json(values: FloatArray): JSONObject {
+        val x = if (values.isNotEmpty()) sanitizeFloat(values[0]) else 0.0
+        val y = if (values.size > 1) sanitizeFloat(values[1]) else 0.0
+        val z = if (values.size > 2) sanitizeFloat(values[2]) else 0.0
+        return JSONObject().put("x", x).put("y", y).put("z", z)
+    }
+
+    private fun elapsedUs(startNs: Long): Long = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000L
+
+    private fun isAsciiHex(ch: Char): Boolean =
+        ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+
+    private inline fun <T> safeCall(block: () -> T): T? = try {
+        block()
+    } catch (_: Throwable) {
+        null
+    }
+}

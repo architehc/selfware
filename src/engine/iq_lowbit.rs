@@ -608,7 +608,10 @@ pub fn vec_dot_iq2_xxs_f32(w_raw: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> 
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON verified above; buffer lengths validated above.
@@ -807,7 +810,10 @@ pub fn vec_dot_iq2_xs_f32(w_raw: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> {
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON verified above; buffer lengths validated above.
@@ -1060,7 +1066,10 @@ pub fn vec_dot_iq2_s_f32(w_raw: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> {
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON verified above; buffer lengths validated above.
@@ -1324,7 +1333,10 @@ pub fn vec_dot_iq3_xxs_f32(w_raw: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> 
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON verified above; buffer lengths validated above.
@@ -1553,7 +1565,10 @@ pub fn vec_dot_iq1_s_f32(w_raw: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> {
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON verified above; buffer lengths validated above.
@@ -1833,7 +1848,10 @@ pub fn vec_dot_iq1_m_f32(w_raw: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> {
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON verified above; buffer lengths validated above.

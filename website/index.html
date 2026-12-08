@@ -1,0 +1,759 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light" data-place="zurich" data-era="2026">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Selfware v0.9.15 — Local-First Agentic Coding &amp; Sovereign Mobile Substrate, Proved in Lean 4</title>
+  <meta name="description" content="Open-source Rust coding agent (v0.9.15) and pure-Rust on-device mobile substrate (v0.10.0-alpha.1) for iOS &amp; Android. 11 Lean 4 formal specifications (681 theorems, 1,063 bisimulation rows), real-silicon Metal/ARMv9/Vulkan benchmarks, 12 zero-trust phone peripherals, and 0 B cloud egress.">
+  <meta property="og:title" content="Selfware v0.9.15 — Local-First Agentic Coding &amp; Mobile Substrate, Proved in Lean 4">
+  <meta property="og:description" content="681 machine-checked Lean 4 theorems, 1,063 Rust bisimulation rows, 84.1 tok/s on-device Apple M5 &amp; ARMv9 SME2 v2 mobile substrate, 12 zero-trust phone peripherals, 0 B cloud egress.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://selfware.design/">
+  <link rel="icon" type="image/svg+xml" href="assets/selfware-phi-icon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Arvo:wght@400;700&family=Barlow+Condensed:wght@500;600;700&family=Cormorant+Garamond:wght@500;600;700&family=Courier+Prime:wght@400;700&family=Fraunces:opsz,wght@9..144,500;9..144,600&family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Jost:wght@400;500;600;700&family=Libre+Baskerville:wght@400;700&family=Michroma&family=Space+Grotesk:wght@400;500;600;700&family=VT323&display=swap">
+  <link rel="stylesheet" href="styles.css">
+  <script>
+    (function () {
+      var VALID_PLACES = {
+        mostar: 1, kupres: 1, blidinje: 1, cvrsnica: 1,
+        makarska: 1, dubrovnik: 1, split: 1,
+        vienna: 1, zurich: 1, innsbruck: 1, salzburg: 1,
+        london: 1, "new-york": 1, miami: 1, "san-francisco": 1, virginia: 1, "ny-upstate": 1
+      };
+      var VALID_ERAS = {
+        "1890s": 1, "1910s": 1, "1920s": 1, "1930s": 1, "1940s": 1,
+        "1950s": 1, "1960s": 1, "1970s": 1, "1980s": 1, "2026": 1
+      };
+      var params = new URLSearchParams(window.location.search);
+      var qpTheme = params.get("theme");
+      var qpPlace = params.get("place");
+      var qpEra = params.get("era");
+
+      var savedTheme = null, savedPlace = null, savedEra = null;
+      try {
+        savedTheme = localStorage.getItem("selfware_theme");
+        savedPlace = localStorage.getItem("selfware_place");
+        savedEra = localStorage.getItem("selfware_era");
+      } catch (e) {}
+
+      var sysDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      var theme = (qpTheme === "light" || qpTheme === "dark")
+        ? qpTheme
+        : ((savedTheme === "light" || savedTheme === "dark") ? savedTheme : (sysDark ? "dark" : "light"));
+      var place = (qpPlace && VALID_PLACES[qpPlace])
+        ? qpPlace
+        : ((savedPlace && VALID_PLACES[savedPlace]) ? savedPlace : "zurich");
+      var era = (qpEra && VALID_ERAS[qpEra])
+        ? qpEra
+        : ((savedEra && VALID_ERAS[savedEra]) ? savedEra : "2026");
+
+      var root = document.documentElement;
+      root.setAttribute("data-theme", theme);
+      root.setAttribute("data-place", place);
+      root.setAttribute("data-era", era);
+    })();
+  </script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Selfware",
+    "softwareVersion": "0.9.15",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, macOS, Windows, iOS, Android",
+    "license": "https://opensource.org/licenses/MIT",
+    "codeRepository": "https://github.com/architehc/selfware",
+    "programmingLanguage": ["Rust", "Lean 4", "Swift", "Kotlin"],
+    "downloadUrl": "https://crates.io/crates/selfware",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
+</head>
+<body>
+  <header class="topbar" role="banner">
+    <div class="container topbar-inner">
+      <a class="brand" href="#hero" aria-label="Selfware home">
+        <img class="brand-mark" src="assets/selfware-phi-icon.svg" alt="" width="22" height="22">
+        <span>selfware</span>
+        <span class="brand-ver">v0.9.15</span>
+      </a>
+
+      <nav aria-label="Primary sections">
+        <ul class="nav-links">
+          <li><a href="#surfaces">Surfaces</a></li>
+          <li><a href="#benchmarks">Benchmarks</a></li>
+          <li><a href="#formal-verification">Lean 4</a></li>
+          <li><a href="#peripherals">Peripherals</a></li>
+          <li><a href="#micro-apps">Micro-Apps</a></li>
+          <li><a href="#atlas-studio">Atlas &amp; Eras</a></li>
+          <li><a href="#boundaries">Boundaries</a></li>
+        </ul>
+      </nav>
+
+      <div class="nav-actions">
+        <div class="atlas-select-wrap">
+          <label class="sr-only" for="nav-place-select">Place palette</label>
+          <select id="nav-place-select" class="atlas-select atlas-select-place" aria-label="Select place palette">
+            <optgroup label="Herzegovina &amp; Dinaric">
+              <option value="mostar">Mostar</option>
+              <option value="kupres">Kupres</option>
+              <option value="blidinje">Blidinje</option>
+              <option value="cvrsnica">Čvrsnica</option>
+            </optgroup>
+            <optgroup label="Dalmatian Adriatic">
+              <option value="makarska">Makarska</option>
+              <option value="dubrovnik">Dubrovnik</option>
+              <option value="split">Split</option>
+            </optgroup>
+            <optgroup label="Alps &amp; Central Europe">
+              <option value="vienna">Vienna</option>
+              <option value="zurich" selected>Zurich</option>
+              <option value="innsbruck">Innsbruck</option>
+              <option value="salzburg">Salzburg</option>
+            </optgroup>
+            <optgroup label="Atlantic &amp; America">
+              <option value="london">London</option>
+              <option value="new-york">New York</option>
+              <option value="miami">Miami</option>
+              <option value="san-francisco">San Francisco</option>
+              <option value="virginia">Virginia</option>
+              <option value="ny-upstate">NY Upstate</option>
+            </optgroup>
+          </select>
+
+          <label class="sr-only" for="nav-era-select">Historical era</label>
+          <select id="nav-era-select" class="atlas-select atlas-select-era" aria-label="Select typography era">
+            <option value="1890s">1890s</option>
+            <option value="1910s">1910s</option>
+            <option value="1920s">1920s</option>
+            <option value="1930s">1930s</option>
+            <option value="1940s">1940s</option>
+            <option value="1950s">1950s</option>
+            <option value="1960s">1960s</option>
+            <option value="1970s">1970s</option>
+            <option value="1980s">1980s</option>
+            <option value="2026" selected>2026</option>
+          </select>
+        </div>
+
+        <button type="button" id="theme-toggle" class="theme-toggle" aria-label="Switch between Paper Light and Ink Dark mode">
+          <span id="theme-icon" aria-hidden="true"></span>
+          <span id="theme-label">Paper</span>
+        </button>
+
+        <a class="nav-ext nav-hide-xs" href="https://github.com/architehc/selfware" target="_blank" rel="noopener">GitHub ↗</a>
+        <a class="nav-ext nav-ext-primary nav-hide-xs" href="https://crates.io/crates/selfware" target="_blank" rel="noopener">Crates.io ↗</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- HERO -->
+    <section id="hero" class="hero">
+      <div class="container">
+        <div class="hero-grid">
+          <div>
+            <div class="hero-eyebrow">
+              <span class="dot" aria-hidden="true"></span>
+              <span>CLI v0.9.15 · MOBILE v0.10.0-alpha.1 · RUST 1.95+ · MIT</span>
+              <span id="hero-atlas-stamp" class="era-stamp">ZURICH · REV 2026</span>
+            </div>
+
+            <h1 class="hero-h1">Local-first agentic coding &amp; sovereign mobile substrate — proved in Lean 4.</h1>
+
+            <p class="hero-lead">
+              One Rust engineering architecture across two zero-egress surfaces: run coverage-gated code review and 4-gate self-improvement against your local GPU, or speak encrypted native micro-apps into existence on iPhone and Android with <code>0 B</code> cloud egress. Every state machine is bisimulation-tested against Lean 4 decision tables; every reported number comes from real hardware receipts.
+            </p>
+
+            <div class="install-box" aria-label="Installation commands">
+              <div class="install-tabs" role="tablist" id="install-tabs"></div>
+              <div class="install-cmd-row">
+                <pre class="install-cmd"><span class="prompt-glyph">$</span><code id="install-command">cargo install selfware &amp;&amp; selfware llm-doctor</code></pre>
+                <button type="button" id="install-copy-btn" class="copy-btn">Copy</button>
+              </div>
+              <div class="install-note" id="install-note">Installs the zero-egress Rust CLI (v0.9.15) and probes your local SGLang, vLLM, llama.cpp, MLX, or Ollama endpoint.</div>
+            </div>
+          </div>
+
+          <div class="receipt-grid" aria-label="Verified repository and hardware receipts">
+            <article class="receipt-cell">
+              <span class="receipt-label">Lean 4 Formal Proofs</span>
+              <div class="receipt-metric">681 <span style="font-size:13px;font-weight:500;color:var(--ink-2)">theorems</span></div>
+              <p class="receipt-desc">11 <code>.lean</code> specs (14,988 LOC), 0 <code>sorry</code>/<code>axiom</code>, 1,063 exported JSON bisimulation rows enforced by <code>cargo test --lib</code>.</p>
+              <a class="receipt-link" href="#formal-verification">Inspect decision table →</a>
+            </article>
+
+            <article class="receipt-cell">
+              <span class="receipt-label">On-Device Silicon</span>
+              <div class="receipt-metric">84.1 <span style="font-size:13px;font-weight:500;color:var(--ink-2)">tok/s</span></div>
+              <p class="receipt-desc">LFM3-1.7B decode on Apple M5; <code>101.1 tok/s</code> prefill on Galaxy S26 ARMv9 SME2 v2; <code>0</code> JSON repairs, <code>0 B</code> egress.</p>
+              <a class="receipt-link" href="#benchmarks">Explore 16 silicon runs →</a>
+            </article>
+
+            <article class="receipt-cell">
+              <span class="receipt-label">Zero-Trust Peripherals</span>
+              <div class="receipt-metric">156 <span style="font-size:13px;font-weight:500;color:var(--ink-2)">ns deny</span></div>
+              <p class="receipt-desc">12 phone hardware interfaces deny-by-default; 12-grant panic kill-switch runs in <code>1.6–4.2 µs</code> across iPhone &amp; Android.</p>
+              <a class="receipt-link" href="#peripherals">Inspect 12 HAL budgets →</a>
+            </article>
+
+            <article class="receipt-cell">
+              <span class="receipt-label">Red-Team &amp; Citations</span>
+              <div class="receipt-metric">224,516 <span style="font-size:13px;font-weight:500;color:var(--ink-2)">cases</span></div>
+              <p class="receipt-desc">Adversarial tool-attack corpus + 6/6 containerized Boundary Lab proofs (<code>E1–E6</code>) + 0 wrong line citations shipped.</p>
+              <a class="receipt-link" href="#boundaries">Read honest boundaries →</a>
+            </article>
+          </div>
+        </div>
+
+        <div class="status-band" aria-label="Honest status contract (AGENTS.md Rule 3)">
+          <div class="status-item">
+            <span class="badge badge-verified">✅ VERIFIED</span>
+            <p>Checks ran on the final tree and passed; inline citations matched exact workspace bytes.</p>
+          </div>
+          <div class="status-item">
+            <span class="badge badge-info">ℹ️ LOCATION-ONLY</span>
+            <p><code>path:line</code> exists in the workspace, but no verbatim inline code quote was attached.</p>
+          </div>
+          <div class="status-item">
+            <span class="badge badge-partial">⚠️ PARTIAL</span>
+            <p>Time/token reserve tripped or verification did not run — reported honestly, never painted green.</p>
+          </div>
+          <div class="status-item">
+            <span class="badge badge-blocked">✗ BLOCKED</span>
+            <p>Stopped by <code>DENIED_PATHS</code>, <code>PROTECTED_PATHS</code>, untrusted repo (exit 5), or headless gate (exit 6).</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 1: UNIFIED DUAL-SURFACE SHOWCASE -->
+    <section id="surfaces" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <p class="eyebrow">01 · Unified Dual-Surface Architecture</p>
+            <h2 class="section-title">One Rust core: workstation CLI &amp; living mobile substrate.</h2>
+            <p class="section-lead">Switch between authentic CLI verification receipts (zero fake timers) and the interactive zero-chrome Mobile Substrate preview with its draggable Floating Phi Orb and 6-action radial command ring.</p>
+          </div>
+          <div class="segmented" role="tablist" aria-label="Surface switcher">
+            <button type="button" class="seg-btn" id="tab-surface-cli" role="tab" aria-selected="true" data-surface="cli">CLI &amp; Formal Engine</button>
+            <button type="button" class="seg-btn" id="tab-surface-mobile" role="tab" aria-selected="false" data-surface="mobile">Living Mobile Substrate</button>
+          </div>
+        </div>
+
+        <!-- Surface A: CLI & Formal Engine -->
+        <div id="pane-surface-cli" class="surface-pane active" role="tabpanel" aria-labelledby="tab-surface-cli">
+          <div class="surface-cli-grid">
+            <div class="panel">
+              <div class="receipt-tabs" role="tablist" id="cli-receipt-tabs"></div>
+              <div class="console-body" id="cli-console-body" aria-live="polite"></div>
+              <div class="console-foot">
+                <span id="cli-console-summary"></span>
+                <span class="mono" id="cli-console-source"></span>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <h3 class="panel-title">Parametric Phi Specimen (Optional)</h3>
+                <span class="badge badge-neutral">design/mascot/mascot.js</span>
+              </div>
+              <div class="panel-body">
+                <div class="phi-specimen-stage">
+                  <div class="phi-specimen-svg" id="phi-specimen-svg" aria-label="Parametric SVG geometry of Phi"></div>
+                  <div class="phi-equations">
+                    <div><strong>Body:</strong> |x/0.455|<sup>2.4</sup> + |(y−0.55)/0.52|<sup>2.4</sup> = 1</div>
+                    <div><strong>Ears:</strong> G(z) = exp(−z² / 0.025)</div>
+                    <div><strong>Tail:</strong> r(u) = 0.98 · φ<sup>−2ωu/π</sup></div>
+                    <div style="margin-top:4px;color:var(--ink-3)">Warm fox tones stay confined here; UI chrome obeys Place × Era tokens.</div>
+                  </div>
+                </div>
+
+                <label class="phi-toggle-label">
+                  <input type="checkbox" id="phi-construction-toggle">
+                  <span>Show mathematical construction lines</span>
+                </label>
+
+                <div class="pill-row" id="phi-mood-pills" aria-label="WorkLedger Phi posture selector"></div>
+                <p class="phi-caption" id="phi-caption"></p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Surface B: Living Mobile Substrate -->
+        <div id="pane-surface-mobile" class="surface-pane" role="tabpanel" aria-labelledby="tab-surface-mobile">
+          <div class="surface-mobile-grid">
+            <div class="phone-column">
+              <div class="phone-frame" id="phone-frame" aria-label="Interactive Mobile Substrate device preview">
+                <div class="phone-statusbar">
+                  <span id="phone-status-backend">NEURAL LIVE · METAL</span>
+                  <span class="phone-egress-pill">0 B EGRESS</span>
+                </div>
+
+                <div class="phone-canvas" id="phone-canvas"></div>
+
+                <!-- Real Draggable Translucent Floating Phi Orb + 6-Action Radial Ring -->
+                <div class="phi-orb-layer" id="phi-orb-layer">
+                  <div class="phi-orb-anchor" id="phi-orb-anchor" style="left: 254px; top: 472px;">
+                    <div class="phi-radial-ring" id="phi-radial-ring" role="menu" aria-label="Floating Phi Orb radial command ring">
+                      <button type="button" class="phi-radial-item" data-orb-action="morph">Voice Morph</button>
+                      <button type="button" class="phi-radial-item" data-orb-action="apps">Switch App</button>
+                      <button type="button" class="phi-radial-item" data-orb-action="models">Models</button>
+                      <button type="button" class="phi-radial-item danger" data-orb-action="peripherals">Kill-Switch</button>
+                      <button type="button" class="phi-radial-item" data-orb-action="vault">Vault</button>
+                      <button type="button" class="phi-radial-item" data-orb-action="undo">Undo v1</button>
+                    </div>
+                    <button type="button" class="phi-orb-btn" id="phi-orb-btn" aria-expanded="false" aria-label="Drag or click Floating Phi Orb to open 6-action radial menu">
+                      <img src="assets/selfware-phi-icon.svg" alt="" width="32" height="32">
+                      <span class="phi-orb-ring-dot" aria-hidden="true"></span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="phone-overlay-sheet" id="phone-overlay-sheet" role="dialog" aria-modal="false" aria-labelledby="phone-sheet-title">
+                  <div class="phone-sheet-head">
+                    <span class="phone-sheet-title" id="phone-sheet-title">Inspector</span>
+                    <button type="button" class="phone-sheet-close" id="phone-sheet-close">Close</button>
+                  </div>
+                  <div id="phone-sheet-body"></div>
+                </div>
+              </div>
+              <div class="phone-hint">Drag the translucent Phi Orb anywhere inside the phone, or click it to open the 6-action radial command ring.</div>
+            </div>
+
+            <div>
+              <div class="spec-matrix">
+                <div class="spec-cell">
+                  <h4>Zero-Chrome Fullscreen Canvas</h4>
+                  <p>No bottom tab bars or SaaS chrome. Your spoken micro-app owns 100% of the screen; the draggable Floating Phi Orb holds Voice Morph, Apps, Models, Peripherals, Vault, and Undo.</p>
+                </div>
+                <div class="spec-cell">
+                  <h4>24 Native Widgets · 9 SWL Actions</h4>
+                  <p>Pre-compiled SwiftUI &amp; Jetpack Compose primitives (<code>max depth 12</code>, <code>max 256 nodes</code>) constrained by zero-alloc <code>MicroAppGrammarMask</code> — 0 JSON repairs across all devices.</p>
+                </div>
+                <div class="spec-cell">
+                  <h4>RotatedQ4_0 KV &amp; 91% Prefix Reuse</h4>
+                  <p>4-bit FWHT quantized KV cache (<code>3.56×</code> compression) keeps both pinned GGUFs dual-resident at <code>315–351 MiB</code> dirty RAM on iPhone; Turn-3 morphs reuse <code>1,085</code> KV tokens (<code>9.3×–11.7×</code> faster).</p>
+                </div>
+                <div class="spec-cell">
+                  <h4>Hardware-Bound SWMV Vault</h4>
+                  <p>Every record encrypts with AES-256-GCM bound to AAD <code>(app_id, data)</code> and Secure Enclave / StrongBox keys. Schema morphs and rollbacks preserve encrypted records intact.</p>
+                </div>
+              </div>
+
+              <div class="panel">
+                <div class="panel-head">
+                  <h3 class="panel-title">Live Mobile Substrate Telemetry (Synced with Preview)</h3>
+                  <span class="badge badge-verified" id="mobile-preview-badge">0 B CLOUD EGRESS</span>
+                </div>
+                <div class="panel-body">
+                  <div class="kv-list" id="mobile-preview-telemetry"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: REAL-SILICON MULTI-DEVICE BENCHMARK EXPLORER -->
+    <section id="benchmarks" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <p class="eyebrow">02 · Measured Multi-Silicon Benchmarks (AGENTS.md Rule 4)</p>
+            <h2 class="section-title">Real physical phones, tablets &amp; workstations — zero synthetic estimates.</h2>
+            <p class="section-lead">Every run executes the unmodified pure-Rust <code>selfware-mobile</code> engine with SHA-256 pinned GGUF weights, constrained JSON grammar decoding, <code>0</code> repair retries, and <code>0 B</code> post-download egress.</p>
+          </div>
+          <div class="section-meta">Apple Metal · ARMv9 SME2 v2 · Vulkan v3 Auto-Gate</div>
+        </div>
+
+        <div class="cohort-strip" id="bench-cohort-strip"></div>
+
+        <div class="controls-bar">
+          <div class="pill-row" id="bench-platform-filters" role="group" aria-label="Filter benchmarks by compute platform"></div>
+          <div class="pill-row" id="bench-sort-buttons" role="group" aria-label="Sort benchmarks by metric"></div>
+        </div>
+
+        <div class="bench-bars" id="bench-bars" aria-live="polite"></div>
+
+        <div class="table-scroll">
+          <table class="data-table" id="bench-table">
+            <thead>
+              <tr>
+                <th>Physical Device &amp; Silicon</th>
+                <th>Backend &amp; Commit</th>
+                <th class="num">LFM3 Decode</th>
+                <th class="num">LFM3 Prefill</th>
+                <th class="num">FG Router (p / d)</th>
+                <th class="num">T3 KV Reuse</th>
+                <th>Receipt &amp; Notes</th>
+              </tr>
+            </thead>
+            <tbody id="bench-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="findings-grid">
+          <div class="panel">
+            <div class="panel-head">
+              <h3 class="panel-title">ARMv9 SME2 v2 (SMOPA + vqtbl1q_s8 · 64 B SVL)</h3>
+              <span class="badge badge-verified">0.0 BIT-EXACT · 7/7 FORMATS</span>
+            </div>
+            <div class="panel-body">
+              <p style="margin:0 0 12px;font-size:13px;color:var(--ink-2)">Measured on physical <code>64 B</code> SVL ARMv9 silicon (build <code>34d81b77</code>): hoisted <code>smstart..smstop</code> + NEON LUT unpacking lifted SME2 v2 up to <strong>10.7× faster than SME v1</strong> and beat NEON <code>i8mm</code> on Snapdragon SM8850.</p>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>ARMv9 Chip</th>
+                      <th>SME v1</th>
+                      <th>SME2 v2</th>
+                      <th class="num">Gain</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sme2-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h3 class="panel-title">Vulkan v3 Parity &amp; Measured Auto-Gate</h3>
+              <span class="badge badge-partial">HONEST REALITY · AUTO-GATE</span>
+            </div>
+            <div class="panel-body">
+              <ul class="limit-list">
+                <li><strong>19/19 SPIR-V 1.3 Kernel Parity:</strong> Verified across <code>Mali-G1-Ultra</code>, <code>Xclipse 940</code>, <code>PowerVR CXTP</code> (<code>row=96</code> fixed), and <code>Adreno 619</code> (+17% to +58% faster than Vulkan v2).</li>
+                <li><strong>Adreno 840 Fault Isolation:</strong> Driver <code>Q8_0</code> shader quirk caught in <code>&lt;10 ms</code> by <code>verify_vulkan_backend_cpu_parity</code>; clean fallback to <code>cpu-simd</code> (SME2 v2) at <code>91.7 / 19.0 tok/s</code> with <code>0</code> crashes.</li>
+                <li><strong>Why Auto-Gate Chooses CPU on Phones:</strong> Synchronous per-layer <code>vkQueueSubmit + vkWaitForFences</code> still trails multi-core ARMv9 CPU-SIMD by <code>3.0×–7.2×</code>. <code>compute_backend.rs</code> runs a cached <code>1024×1024 IQ4_XS</code> microbench so <code>Auto</code> activates Vulkan only where it wins (desktop discrete GPUs); <code>--device vulkan</code> stays available on demand.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-top:16px">
+          <div class="panel-head">
+            <h3 class="panel-title">Desktop CLI &amp; Endpoint Benchmarks (SAB · Live Eval · Phi Swarm)</h3>
+            <span class="badge badge-verified">REPRODUCIBLE RECEIPTS</span>
+          </div>
+          <div class="table-scroll" style="border:0;border-radius:0">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Benchmark Suite</th>
+                  <th>Scenario / Scope</th>
+                  <th>Measured Result</th>
+                  <th>Source Path</th>
+                </tr>
+              </thead>
+              <tbody id="desktop-bench-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 3: LEAN 4 <-> RUST BISIMULATION INSPECTOR -->
+    <section id="formal-verification" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <p class="eyebrow">03 · Formal Verification (Lean 4 ↔ Rust Bisimulation)</p>
+            <h2 class="section-title">681 machine-checked theorems. 1,063 exported decision rows.</h2>
+            <p class="section-lead">Every state transition, trust badge, circuit breaker, guardrail, and context-fit tier is proved in Lean 4 with zero escape hatches (<code>0 sorry</code>, <code>0 admit</code>, <code>0 axiom</code>) and exported to canonical JSON tables enforced by <code>src/phi/policy_tests.rs</code>.</p>
+          </div>
+          <div class="section-meta">./scripts/check_formal.sh</div>
+        </div>
+
+        <div class="kpi-strip" id="formal-kpis"></div>
+
+        <div class="controls-bar">
+          <div class="pill-row" id="lean-category-filters" role="group" aria-label="Filter decision rows by invariant category"></div>
+          <div>
+            <label class="sr-only" for="lean-search">Search decision table rows</label>
+            <input type="search" id="lean-search" class="search-input" placeholder="Search row ID, theorem, input...">
+          </div>
+        </div>
+
+        <div class="lean-layout">
+          <div class="table-scroll">
+            <table class="data-table" id="lean-table">
+              <thead>
+                <tr>
+                  <th class="num">Row</th>
+                  <th>Decision Key &amp; Category</th>
+                  <th>Expected Outcome</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="lean-tbody"></tbody>
+            </table>
+          </div>
+
+          <aside class="panel proof-drawer" aria-label="Selected Lean theorem proof receipt">
+            <div class="panel-head">
+              <h3 class="panel-title">Proof &amp; Bisimulation Receipt</h3>
+              <span class="badge badge-verified" id="proof-row-badge">Row #1</span>
+            </div>
+            <div class="panel-body">
+              <div class="kv-list" id="proof-drawer-body"></div>
+            </div>
+          </aside>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">Complete 11-File Lean 4 Specification Matrix (formal/*.lean)</h3>
+            <span class="badge badge-verified">0 ESCAPE HATCHES</span>
+          </div>
+          <div class="table-scroll" style="border:0;border-radius:0">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Lean 4 File</th>
+                  <th class="num">LOC</th>
+                  <th class="num">Theorems</th>
+                  <th class="num">JSON Rows</th>
+                  <th>Proved Invariants &amp; Rust Target</th>
+                </tr>
+              </thead>
+              <tbody id="formal-specs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: 12-INTERFACE PHONE PERIPHERALS HAL -->
+    <section id="peripherals" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <p class="eyebrow">04 · Universal Phone Peripherals HAL &amp; "What to Expect"</p>
+            <h2 class="section-title">12 hardware interfaces. Nanosecond policy gates. Zero surprises.</h2>
+            <p class="section-lead">Our pure-Rust deny-by-default HAL and JNI/Swift bridges add under <code>0.05 ms</code>. Over <code>99.9%</code> of user-perceived latency comes from physical radio or OS hardware — inspect exact measured overhead alongside real-world radio budgets below.</p>
+          </div>
+          <div class="section-meta">crates/selfware-mobile/src/peripherals.rs</div>
+        </div>
+
+        <div class="kpi-strip" id="periph-kpis"></div>
+
+        <div class="periph-layout">
+          <div class="periph-grid" id="periph-grid" role="tablist" aria-label="12 phone peripheral interfaces"></div>
+
+          <div class="panel" id="periph-detail-panel" aria-live="polite">
+            <div class="panel-head">
+              <h3 class="panel-title" id="periph-detail-title">BLE GATT</h3>
+              <span class="badge badge-verified" id="periph-detail-api">CoreBluetooth / BluetoothGatt</span>
+            </div>
+            <div class="panel-body" id="periph-detail-body"></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h3 class="panel-title">Measured Real-Silicon Rust HAL &amp; Native Bridge Latencies (7 Devices)</h3>
+            <span class="badge badge-verified">BS 34d81b77 + iOS 26.5 SIM</span>
+          </div>
+          <div class="table-scroll" style="border:0;border-radius:0">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Device / Silicon</th>
+                  <th>OS / ABI</th>
+                  <th class="num">Deny p50</th>
+                  <th class="num">Allow BLE</th>
+                  <th class="num">12-Grant Kill</th>
+                  <th class="num">BLE 0x2A37</th>
+                  <th class="num">NDEF 2-Rec</th>
+                  <th class="num">Bridge Gate</th>
+                  <th class="num">Warm Probe</th>
+                </tr>
+              </thead>
+              <tbody id="periph-silicon-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 5: 10 SOVEREIGN MICRO-APP SHOWCASE GALLERY -->
+    <section id="micro-apps" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <p class="eyebrow">05 · Sovereign Micro-App Catalog (SUBSTRATE_EXAMPLE_APPS.md)</p>
+            <h2 class="section-title">10 personal apps you can speak into existence — 0 B cloud egress.</h2>
+            <p class="section-lead">Built strictly from Selfware's 24 pre-compiled native widgets, 9 closed local SWL actions, 6 deterministic guardrails, and deny-by-default hardware manifests.</p>
+          </div>
+          <div class="pill-row" id="apps-category-filters" role="group" aria-label="Filter micro-apps by category"></div>
+        </div>
+
+        <div class="apps-grid" id="apps-grid"></div>
+
+        <div class="disclaimer-bar">
+          <strong>Honest Scope Notice:</strong> Health, biometric, and wellness micro-apps in this catalog are strictly for personal self-logging and private organization. Selfware is not a medical device and does not provide clinical diagnosis or treatment advice.
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 6: 17-PLACE × 10-ERA LIVING DESIGN ATLAS STUDIO -->
+    <section id="atlas-studio" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <p class="eyebrow">06 · Living Design Atlas (17 Places × 10 Historical Eras)</p>
+            <h2 class="section-title">Grounded in stone, water, mountain air &amp; print history.</h2>
+            <p class="section-lead">Zero default SaaS gradients or generic color slop. Choose any of 17 real places across 4 geographic chapters and pair it orthogonally with authentic typography &amp; print craft from <code>1890s</code> through <code>1980s</code> and <code>2026</code> — all 340 combinations preserve WCAG AA/AAA contrast in both Paper and Ink polarities.</p>
+          </div>
+          <div class="segmented" role="group" aria-label="Quick polarity toggle">
+            <button type="button" class="seg-btn" id="studio-light-btn" data-set-theme="light">Paper (Light)</button>
+            <button type="button" class="seg-btn" id="studio-dark-btn" data-set-theme="dark">Ink (Dark)</button>
+          </div>
+        </div>
+
+        <div class="plates-grid" id="atlas-plates" aria-label="Archival studio era plates — click to activate place and era"></div>
+
+        <div class="atlas-studio-grid">
+          <div class="atlas-chapters" id="atlas-chapters"></div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h3 class="panel-title">Historical Typography &amp; Era Machine</h3>
+              <span class="era-stamp" id="studio-era-mark">REV 2026</span>
+            </div>
+            <div class="panel-body">
+              <div class="era-timeline" id="era-timeline" role="group" aria-label="Select historical era"></div>
+
+              <div class="atlas-specimen" id="atlas-specimen">
+                <div class="mono" style="font-size:11px;color:var(--accent)" id="specimen-place-line">Zurich · 47.37°N 8.54°E · 408 m</div>
+                <div class="atlas-specimen-title" id="specimen-title">2026 — Studio Precision</div>
+                <p style="margin:0;font-size:13px;color:var(--ink-2)" id="specimen-craft"></p>
+                <div class="atlas-specimen-meta">
+                  <div>
+                    <span class="k">Place Material Palette</span>
+                    <span class="v" id="specimen-material"></span>
+                  </div>
+                  <div>
+                    <span class="k">Historical Typeface Lineage</span>
+                    <span class="v mono" id="specimen-lineage"></span>
+                  </div>
+                  <div>
+                    <span class="k">Active Web Revival Stack</span>
+                    <span class="v mono" id="specimen-revival"></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 7: DEFENSE-IN-DEPTH BOUNDARIES & EXIT CODES -->
+    <section id="boundaries" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <p class="eyebrow">07 · Security Boundaries, Known Limitations &amp; CLI Contract</p>
+            <h2 class="section-title">What Selfware enforces — and where cooperative containment stops.</h2>
+            <p class="section-lead">Verified continuously by <code>224,516</code> adversarial tool-attack cases, <code>112</code> hermetic Boundary Lab unit tests, and <code>6</code> live containerized experiments (<code>E1–E6</code>), paired with an explicit disclosure of <code>docs/limitations.md</code>.</p>
+          </div>
+          <div class="section-meta">docs/redteam_boundary_lab.md · docs/limitations.md</div>
+        </div>
+
+        <div class="panel" style="margin-bottom:18px">
+          <div class="panel-head">
+            <h3 class="panel-title">Red-Team Boundary Lab (E1–E6 Containerized &amp; Runtime Proofs)</h3>
+            <span class="badge badge-verified">6 / 6 EXPERIMENTS PASS</span>
+          </div>
+          <div class="table-scroll" style="border:0;border-radius:0">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Module / Harness</th>
+                  <th>Boundary Under Test</th>
+                  <th>Measured Outcome</th>
+                </tr>
+              </thead>
+              <tbody id="boundary-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="panel">
+            <div class="panel-head">
+              <h3 class="panel-title">Honest Scope &amp; Limitations (docs/limitations.md)</h3>
+              <span class="badge badge-partial">COOPERATIVE CONTAINMENT</span>
+            </div>
+            <div class="panel-body">
+              <ul class="limit-list">
+                <li><strong>Probabilistic code generation:</strong> Formal Lean 4 proofs verify Selfware's own state machines, trust gates, and safety classifiers — LLM-authored application code remains probabilistic and requires human review.</li>
+                <li><strong><code>DENIED_PATHS</code> vs <code>shell_exec</code>:</strong> Descriptor-pinned path guards bind all structured file, git, MCP, and evolution tools (even in <code>--mode yolo</code>). When <code>shell_exec</code> is enabled outside a container, commands are screened by regex rules rather than a kernel sandbox — run untrusted repos with <code>--plan</code>, <code>artifact-harness</code>, or inside Docker (<code>scripts/boundary_lab/</code>).</li>
+                <li><strong>Git &amp; environment quarantine:</strong> Internal git spawns enforce <code>-c core.fsmonitor=false -c core.hooksPath=/dev/null</code> and scrub host API keys from subprocess environments.</li>
+                <li><strong>Hardware &amp; context reality:</strong> Very large codebases still require measured tiering (<code>TierMeasurer</code>); small 1.5B–4B models suit scoped edits while multi-file refactors and evolution benefit from 27B–35B+ weights.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h3 class="panel-title">Deterministic CLI Exit Codes (--output-format json)</h3>
+              <span class="badge badge-verified">PROVED PARTITION</span>
+            </div>
+            <div class="table-scroll" style="border:0;border-radius:0">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th class="num">Code</th>
+                    <th>Typed Meaning</th>
+                  </tr>
+                </thead>
+                <tbody id="exit-codes-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer" role="contentinfo">
+    <div class="container">
+      <div class="footer-grid">
+        <div>
+          <div class="brand" style="margin-bottom:6px">
+            <img class="brand-mark" src="assets/selfware-phi-icon.svg" alt="" width="20" height="20">
+            <span>selfware</span>
+            <span class="brand-ver">v0.9.15 · MIT</span>
+          </div>
+          <div class="footer-meta">Zero trackers · Zero fake telemetry · Zero fabricated quotes · Pure static HTML/CSS/ES6</div>
+        </div>
+
+        <div class="footer-links">
+          <a href="https://github.com/architehc/selfware" target="_blank" rel="noopener">GitHub Repository ↗</a>
+          <a href="https://crates.io/crates/selfware" target="_blank" rel="noopener">Crates.io ↗</a>
+          <a href="https://github.com/architehc/selfware/tree/main/formal" target="_blank" rel="noopener">Lean 4 Proofs ↗</a>
+          <a href="https://github.com/architehc/selfware/blob/main/docs/getting-started.md" target="_blank" rel="noopener">Getting Started ↗</a>
+          <a href="https://github.com/architehc/selfware/blob/main/docs/limitations.md" target="_blank" rel="noopener">Limitations ↗</a>
+          <a href="https://github.com/architehc/selfware/blob/main/LICENSE" target="_blank" rel="noopener">MIT License ↗</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

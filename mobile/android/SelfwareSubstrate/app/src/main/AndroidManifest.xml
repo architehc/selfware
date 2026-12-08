@@ -5,6 +5,9 @@
     <!-- Microphone access strictly for 100% on-device speech recognition (API 31+ createOnDeviceSpeechRecognizer). -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- Local tactile feedback via AndroidPeripheralBridge (VibratorManager / VibrationEffect). -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
     <!--
         INTERNET permission is strictly gated in code behind explicit user opt-in for:
           1. Resumable SHA-256 verified GGUF model download in ModelManagerScreen, OR
@@ -16,6 +19,48 @@
 
     <!-- Explicitly strip advertising ID or third-party telemetry permissions if ever pulled transitively. -->
     <uses-permission android:name="com.google.android.gms.permission.AD_ID" tools:node="remove" />
+
+    <!-- Declare optional hardware features explicitly so Google Play never filters out tablets or devices lacking a sensor/radio. -->
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+    <uses-feature android:name="android.hardware.nfc" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.flash" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+    <uses-feature android:name="android.hardware.sensor.accelerometer" android:required="false" />
+    <uses-feature android:name="android.hardware.sensor.gyroscope" android:required="false" />
+    <uses-feature android:name="android.hardware.sensor.compass" android:required="false" />
+    <uses-feature android:name="android.hardware.sensor.barometer" android:required="false" />
+    <uses-feature android:name="android.hardware.sensor.light" android:required="false" />
+    <uses-feature android:name="android.hardware.fingerprint" android:required="false" />
+    <uses-feature android:name="android.hardware.strongbox_keystore" android:required="false" />
+
+    <!-- Android 11+ (API 30+) package visibility for Solana Seeker / Mobile Wallet Adapter / Seed Vault / TEEPIN probing. -->
+    <queries>
+        <package android:name="com.solanamobile.dappstore" />
+        <package android:name="com.solanamobile.dappstore.updater" />
+        <package android:name="com.solanamobile.dappstore.app" />
+        <package android:name="com.solanamobile.apps" />
+        <package android:name="com.solanamobile.rewards" />
+        <package android:name="com.solanamobile.wallet" />
+        <package android:name="com.solana.mobilewalletadapter.fakewallet" />
+        <package android:name="com.solanamobile.seedvaultimpl" />
+        <package android:name="com.solanamobile.seedvault" />
+        <package android:name="com.solanamobile.seedvault.wallet" />
+        <package android:name="com.solanamobile.teepin" />
+        <package android:name="com.solanamobile.teepin.service" />
+        <package android:name="com.solanamobile.attestation" />
+        <package android:name="com.google.android.rkpdapp" />
+        <intent>
+            <action android:name="com.solanamobile.seedvault.wallet.v1.ACTION_AUTHORIZE_SEED_ACCESS" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="solana-wallet" />
+        </intent>
+    </queries>
 
     <application
         android:allowBackup="false"

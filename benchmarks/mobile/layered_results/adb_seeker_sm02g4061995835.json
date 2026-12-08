@@ -1,0 +1,673 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-06T19:29:50Z",
+  "target": "seeker:SM02G4061995835",
+  "device_serial": "SM02G4061995835",
+  "device_model": "Seeker",
+  "device_manufacturer": "Solana Mobile Inc.",
+  "sdk_int": 36,
+  "os_version": "16",
+  "lockscreen_detected": true,
+  "lock_reason": "mWakefulness=Asleep,keyguard_showing=true,deviceLocked=1",
+  "non_compose_classes": [
+    "design.selfware.substrate.HardwareProbeInstrumentedTest",
+    "design.selfware.substrate.SelfwareNeuralBenchmarkTest"
+  ],
+  "compose_classes": [
+    "design.selfware.substrate.SelfwareSubstrateInstrumentedTest",
+    "design.selfware.substrate.ResponsiveViewportComposeTest"
+  ],
+  "cloud_egress_bytes": 0,
+  "layers": {
+    "unit": {
+      "layer": "unit",
+      "status": "PASS",
+      "passed": 346,
+      "failed": 0,
+      "duration_ms": 39897.16,
+      "checks": [
+        {
+          "name": "cargo_test_lib",
+          "ok": true,
+          "passed": 282
+        },
+        {
+          "name": "gradle_testDebugUnitTest",
+          "ok": true,
+          "passed": 64
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "visual": {
+      "layer": "visual",
+      "status": "SKIPPED",
+      "reason": "SKIPPED_LOCKED_SCREEN",
+      "skip_reason": "SKIPPED_LOCKED_SCREEN",
+      "passed": 0,
+      "failed": 0,
+      "duration_ms": 0.0,
+      "lockscreen_detected": true,
+      "lock_reason": "mWakefulness=Asleep,keyguard_showing=true,deviceLocked=1",
+      "note": "Physical device screen asleep/locked; Compose UI cannot render behind keyguard",
+      "checks": [
+        {
+          "name": "android_compose_live_screen_fit_and_responsive_viewports",
+          "ok": false,
+          "status": "SKIPPED",
+          "reason": "SKIPPED_LOCKED_SCREEN",
+          "skip_reason": "SKIPPED_LOCKED_SCREEN",
+          "lockscreen_detected": true,
+          "lock_reason": "mWakefulness=Asleep,keyguard_showing=true,deviceLocked=1",
+          "classes": [
+            "design.selfware.substrate.SelfwareSubstrateInstrumentedTest",
+            "design.selfware.substrate.ResponsiveViewportComposeTest"
+          ]
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "text": {
+      "layer": "text",
+      "status": "PASS",
+      "passed": 8,
+      "failed": 0,
+      "duration_ms": 1327.8,
+      "checks": [
+        {
+          "name": "cargo_prompt_policy_rubric",
+          "ok": true,
+          "passed": 7
+        },
+        {
+          "name": "android_jni_voice_text_and_f5_shaping",
+          "ok": true,
+          "passed": 1
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "audio": {
+      "layer": "audio",
+      "status": "PASS",
+      "passed": 2,
+      "failed": 0,
+      "duration_ms": 1387.78,
+      "checks": [
+        {
+          "name": "android_stt_pcm_and_offline_tts_wav",
+          "ok": true,
+          "passed": 1,
+          "offline_tts_status": "available_wav_verified",
+          "offline_tts_voice_count": 9,
+          "offline_tts_wav_verified": true,
+          "offline_tts_wav_bytes": 47334,
+          "on_device_stt_available": true
+        },
+        {
+          "name": "voice_context_benchmark_fft",
+          "ok": true,
+          "passed": 1
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "performance": {
+      "layer": "performance",
+      "status": "PASS",
+      "passed": 7,
+      "failed": 0,
+      "duration_ms": 1231.27,
+      "checks": [
+        {
+          "name": "android_neural_preflight_energy_and_hal_bench",
+          "ok": true,
+          "passed": 1,
+          "peripheral_hal_metrics": 10,
+          "preflight_records": [
+            {
+              "available_ram_mb": 2641,
+              "cloud_egress_bytes": 0,
+              "device_model": "Seeker",
+              "kv_precision": "Q8_0",
+              "model_id": "functiongemma-270m-it",
+              "peak_rss_mb": 260,
+              "platform": "android",
+              "pre_energy": {
+                "available_ram_mb": 2641,
+                "battery_percent": 100,
+                "battery_temp_c": 25,
+                "charge_counter_uah": 2946000,
+                "charging_source": "usb",
+                "cloud_egress_bytes": 0,
+                "current_avg_ua": -300,
+                "current_now_ua": 2500,
+                "energy_measurement_note": "External charger connected (is_charging=true, source=usb); current_now_ua and charge/energy counters reflect net charger+load rather than isolated battery discharge.",
+                "is_charging": true,
+                "thermal_status": "nominal",
+                "voltage_mv": 4444
+              },
+              "refusal_reason": "GGUF file 'functiongemma-270m-it-UD-Q6_K_XL.gguf' is not present on disk for live execution",
+              "required_ram_mb": 476,
+              "size_bytes": 286162144,
+              "status": "unsupported"
+            },
+            {
+              "available_ram_mb": 2641,
+              "cloud_egress_bytes": 0,
+              "device_model": "Seeker",
+              "kv_precision": "RotatedQ4_0",
+              "model_id": "lfm3-1.7b-gsq-1gb",
+              "peak_rss_mb": 260,
+              "platform": "android",
+              "pre_energy": {
+                "available_ram_mb": 2641,
+                "battery_percent": 100,
+                "battery_temp_c": 25,
+                "charge_counter_uah": 2946000,
+                "charging_source": "usb",
+                "cloud_egress_bytes": 0,
+                "current_avg_ua": -300,
+                "current_now_ua": 2500,
+                "energy_measurement_note": "External charger connected (is_charging=true, source=usb); current_now_ua and charge/energy counters reflect net charger+load rather than isolated battery discharge.",
+                "is_charging": true,
+                "thermal_status": "nominal",
+                "voltage_mv": 4444
+              },
+              "refusal_reason": "GGUF file 'LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf' is not present on disk for live execution",
+              "required_ram_mb": 1250,
+              "size_bytes": 999984736,
+              "status": "unsupported"
+            },
+            {
+              "available_ram_mb": 2641,
+              "cloud_egress_bytes": 0,
+              "device_model": "Seeker",
+              "kv_precision": "RotatedQ4_0",
+              "model_id": "ternary-bonsai-2.5-27b-ptq1",
+              "peak_rss_mb": 260,
+              "platform": "android",
+              "pre_energy": {
+                "available_ram_mb": 2641,
+                "battery_percent": 100,
+                "battery_temp_c": 25,
+                "charge_counter_uah": 2946000,
+                "charging_source": "usb",
+                "cloud_egress_bytes": 0,
+                "current_avg_ua": -300,
+                "current_now_ua": 2500,
+                "energy_measurement_note": "External charger connected (is_charging=true, source=usb); current_now_ua and charge/energy counters reflect net charger+load rather than isolated battery discharge.",
+                "is_charging": true,
+                "thermal_status": "nominal",
+                "voltage_mv": 4444
+              },
+              "refusal_reason": "preflight refused ternary-bonsai-2.5-27b-ptq1: required ~6200 MiB exceeds available RAM 2641 MiB (total RAM 7494 MiB)",
+              "required_ram_mb": 6200,
+              "size_bytes": 5993834848,
+              "status": "oom_preflight_refused"
+            }
+          ],
+          "os_uid_tx_delta_bytes": 0
+        },
+        {
+          "name": "cargo_model_energy_benchmark",
+          "ok": true,
+          "passed": 6
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "integration": {
+      "layer": "integration",
+      "status": "PASS",
+      "passed": 7,
+      "failed": 0,
+      "duration_ms": 2444.03,
+      "checks": [
+        {
+          "name": "HardwareProbeInstrumentedTest_and_SelfwareNeuralBenchmarkTest",
+          "ok": true,
+          "passed": 6,
+          "classes": [
+            "design.selfware.substrate.HardwareProbeInstrumentedTest",
+            "design.selfware.substrate.SelfwareNeuralBenchmarkTest"
+          ]
+        },
+        {
+          "name": "probe_solana_seeker_adb",
+          "ok": true,
+          "passed": 1
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "e2e": {
+      "layer": "e2e",
+      "status": "SKIPPED",
+      "reason": "SKIPPED_LOCKED_SCREEN",
+      "skip_reason": "SKIPPED_LOCKED_SCREEN",
+      "passed": 0,
+      "failed": 0,
+      "duration_ms": 3178.65,
+      "lockscreen_detected": true,
+      "lock_reason": "mWakefulness=Asleep,keyguard_showing=true,deviceLocked=1",
+      "core_jni_morph_rollback_ok": true,
+      "note": "Core JNI E2E passed, but Compose UI E2E skipped because physical screen is asleep/locked",
+      "checks": [
+        {
+          "name": "android_core_jni_voice_morph_vault_rollback",
+          "ok": true,
+          "passed": 6
+        },
+        {
+          "name": "android_compose_ui_full_cycle",
+          "ok": false,
+          "status": "SKIPPED",
+          "reason": "SKIPPED_LOCKED_SCREEN",
+          "skip_reason": "SKIPPED_LOCKED_SCREEN",
+          "lockscreen_detected": true,
+          "lock_reason": "mWakefulness=Asleep,keyguard_showing=true,deviceLocked=1"
+        }
+      ],
+      "cloud_egress_bytes": 0
+    }
+  },
+  "non_compose_probe": {
+    "device_model": "Seeker",
+    "device_manufacturer": "Solana Mobile Inc.",
+    "android_sdk": 36,
+    "platform": "android",
+    "keystore_mode": "ephemeral_bench_key (ProviderException: Keystore key generation failed)",
+    "device_tier": "",
+    "v1_title": "Migraine & Symptom Tracker",
+    "dispatch": "dispatched",
+    "morph": "v2->v1",
+    "offline_tts_voice_count": 9,
+    "offline_tts_status": "available_wav_verified",
+    "offline_tts_wav_verified": true,
+    "offline_tts_wav_bytes": 47334,
+    "on_device_stt_available": true,
+    "telemetry": {
+      "battery_percent": 100,
+      "is_charging": true,
+      "charging_source": "usb",
+      "thermal_status": "nominal",
+      "power_save_mode": false,
+      "available_ram_mb": 2641,
+      "activity_manager_available_ram_mb": 2641,
+      "total_ram_mb": 7494,
+      "low_memory": false,
+      "available_storage_mb": 52670,
+      "total_storage_mb": 110797,
+      "cloud_egress_bytes": 0,
+      "mem_available_mb": 2641,
+      "battery_temp_c": 25,
+      "current_now_ua": 2500,
+      "current_avg_ua": -300,
+      "charge_counter_uah": 2946000,
+      "voltage_mv": 4444,
+      "energy_measurement_note": "External charger connected (is_charging=true, source=usb); current_now_ua and charge/energy counters reflect net charger+load rather than isolated battery discharge."
+    },
+    "peripheral_hal_metrics": 10,
+    "preflight_records": [
+      {
+        "available_ram_mb": 2641,
+        "cloud_egress_bytes": 0,
+        "device_model": "Seeker",
+        "kv_precision": "Q8_0",
+        "model_id": "functiongemma-270m-it",
+        "peak_rss_mb": 260,
+        "platform": "android",
+        "pre_energy": {
+          "available_ram_mb": 2641,
+          "battery_percent": 100,
+          "battery_temp_c": 25,
+          "charge_counter_uah": 2946000,
+          "charging_source": "usb",
+          "cloud_egress_bytes": 0,
+          "current_avg_ua": -300,
+          "current_now_ua": 2500,
+          "energy_measurement_note": "External charger connected (is_charging=true, source=usb); current_now_ua and charge/energy counters reflect net charger+load rather than isolated battery discharge.",
+          "is_charging": true,
+          "thermal_status": "nominal",
+          "voltage_mv": 4444
+        },
+        "refusal_reason": "GGUF file 'functiongemma-270m-it-UD-Q6_K_XL.gguf' is not present on disk for live execution",
+        "required_ram_mb": 476,
+        "size_bytes": 286162144,
+        "status": "unsupported"
+      },
+      {
+        "available_ram_mb": 2641,
+        "cloud_egress_bytes": 0,
+        "device_model": "Seeker",
+        "kv_precision": "RotatedQ4_0",
+        "model_id": "lfm3-1.7b-gsq-1gb",
+        "peak_rss_mb": 260,
+        "platform": "android",
+        "pre_energy": {
+          "available_ram_mb": 2641,
+          "battery_percent": 100,
+          "battery_temp_c": 25,
+          "charge_counter_uah": 2946000,
+          "charging_source": "usb",
+          "cloud_egress_bytes": 0,
+          "current_avg_ua": -300,
+          "current_now_ua": 2500,
+          "energy_measurement_note": "External charger connected (is_charging=true, source=usb); current_now_ua and charge/energy counters reflect net charger+load rather than isolated battery discharge.",
+          "is_charging": true,
+          "thermal_status": "nominal",
+          "voltage_mv": 4444
+        },
+        "refusal_reason": "GGUF file 'LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf' is not present on disk for live execution",
+        "required_ram_mb": 1250,
+        "size_bytes": 999984736,
+        "status": "unsupported"
+      },
+      {
+        "available_ram_mb": 2641,
+        "cloud_egress_bytes": 0,
+        "device_model": "Seeker",
+        "kv_precision": "RotatedQ4_0",
+        "model_id": "ternary-bonsai-2.5-27b-ptq1",
+        "peak_rss_mb": 260,
+        "platform": "android",
+        "pre_energy": {
+          "available_ram_mb": 2641,
+          "battery_percent": 100,
+          "battery_temp_c": 25,
+          "charge_counter_uah": 2946000,
+          "charging_source": "usb",
+          "cloud_egress_bytes": 0,
+          "current_avg_ua": -300,
+          "current_now_ua": 2500,
+          "energy_measurement_note": "External charger connected (is_charging=true, source=usb); current_now_ua and charge/energy counters reflect net charger+load rather than isolated battery discharge.",
+          "is_charging": true,
+          "thermal_status": "nominal",
+          "voltage_mv": 4444
+        },
+        "refusal_reason": "preflight refused ternary-bonsai-2.5-27b-ptq1: required ~6200 MiB exceeds available RAM 2641 MiB (total RAM 7494 MiB)",
+        "required_ram_mb": 6200,
+        "size_bytes": 5993834848,
+        "status": "oom_preflight_refused"
+      }
+    ],
+    "cloud_egress_bytes": 0,
+    "os_uid_tx_delta_bytes": 0
+  },
+  "device_service_map": {
+    "device_id": "android_seeker",
+    "platform": "android",
+    "os_version": "Android 16 (API 36)",
+    "total_ram_mb": 7494,
+    "screen_width_px": 1200,
+    "screen_height_px": 2670,
+    "density_dpi": 480,
+    "interfaces": [
+      {
+        "interface": "audio_mic",
+        "status": "permission_required",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "mic_dictate_local",
+            "category": "voice",
+            "requires_foreground": true,
+            "permission_key": "android.permission.RECORD_AUDIO",
+            "app_builder_hint": "Bind to on-device SpeechRecognizer or 16 kHz PCM capture; never stream audio off-device."
+          },
+          {
+            "tool_name": "audio_decibel_meter",
+            "category": "audio",
+            "requires_foreground": true,
+            "permission_key": "android.permission.RECORD_AUDIO",
+            "app_builder_hint": "Compute local RMS/dBFS acoustic levels from PCM frames in foreground."
+          }
+        ]
+      },
+      {
+        "interface": "audio_speaker",
+        "status": "available",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "tts_speak_offline",
+            "category": "voice",
+            "requires_foreground": false,
+            "permission_key": "none",
+            "app_builder_hint": "Synthesize short progress cues or explicit readouts via offline device TTS voices."
+          }
+        ]
+      },
+      {
+        "interface": "haptics",
+        "status": "available",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "haptic_pulse",
+            "category": "feedback",
+            "requires_foreground": false,
+            "permission_key": "none",
+            "app_builder_hint": "Trigger click, success_pulse, warning_double, or breathing_wave tactile feedback."
+          }
+        ]
+      },
+      {
+        "interface": "camera_optical",
+        "status": "permission_required",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "camera_qr_ocr",
+            "category": "vision",
+            "requires_foreground": true,
+            "permission_key": "android.permission.CAMERA",
+            "app_builder_hint": "Capture local barcode/QR or document OCR text inside the foreground vault."
+          },
+          {
+            "tool_name": "camera_torch_toggle",
+            "category": "vision",
+            "requires_foreground": true,
+            "permission_key": "android.permission.CAMERA",
+            "app_builder_hint": "Toggle local rear LED flashlight when torch hardware is available."
+          }
+        ]
+      },
+      {
+        "interface": "imu_motion",
+        "status": "available",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "imu_motion_sample",
+            "category": "sensors",
+            "requires_foreground": false,
+            "permission_key": "none",
+            "app_builder_hint": "Read local accelerometer, gyroscope, and magnetometer vectors for posture/leveling."
+          }
+        ]
+      },
+      {
+        "interface": "environment_sensors",
+        "status": "available",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "environment_sensor_read",
+            "category": "sensors",
+            "requires_foreground": false,
+            "permission_key": "none",
+            "app_builder_hint": "Read device-present barometer, light, temperature, or humidity via SensorManager."
+          }
+        ],
+        "platform_restriction": "Direct SensorManager access to any device-present barometer, ambient light, proximity, ambient temperature, or relative humidity sensor."
+      },
+      {
+        "interface": "ble_gatt",
+        "status": "permission_required",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "ble_gatt_scan_decode",
+            "category": "wireless",
+            "requires_foreground": false,
+            "permission_key": "android.permission.BLUETOOTH_SCAN+BLUETOOTH_CONNECT",
+            "app_builder_hint": "Scan allowlisted 16/128-bit GATT service UUIDs and decode SIG characteristics locally."
+          }
+        ],
+        "platform_restriction": "Android 12+ requires BLUETOOTH_SCAN (with neverForLocation) and BLUETOOTH_CONNECT runtime permissions; hardware MAC addresses are redacted into opaque handles before reaching Micro-Apps."
+      },
+      {
+        "interface": "nfc_ndef",
+        "status": "available",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "nfc_ndef_read_write",
+            "category": "wireless",
+            "requires_foreground": true,
+            "permission_key": "android.permission.NFC",
+            "app_builder_hint": "Enable foreground NFC ReaderMode for NDEF tag read/write."
+          }
+        ],
+        "platform_restriction": "Direct foreground NfcAdapter.enableReaderMode / NDEF dispatch without a forced modal system sheet when NFC hardware is present."
+      },
+      {
+        "interface": "usb_host",
+        "status": "available",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "usb_host_enumerate_transfer",
+            "category": "wired",
+            "requires_foreground": false,
+            "permission_key": "android.hardware.usb.host+per_device_prompt",
+            "app_builder_hint": "Enumerate VID/PID-allowlisted USB accessories and exchange bounded local frames."
+          }
+        ],
+        "platform_restriction": "Open Android UsbManager Host API supports CDC-ACM serial, HID, MIDI, and vendor-specific bulk/interrupt transfers after per-device user confirmation."
+      },
+      {
+        "interface": "biometric_hsm",
+        "status": "available",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "biometric_vault_gate",
+            "category": "security",
+            "requires_foreground": true,
+            "permission_key": "android.permission.USE_BIOMETRIC",
+            "app_builder_hint": "Gate sensitive vault actions behind StrongBox/Keystore biometric confirmation."
+          }
+        ]
+      },
+      {
+        "interface": "local_gnss",
+        "status": "permission_required",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "gnss_local_fix",
+            "category": "location",
+            "requires_foreground": true,
+            "permission_key": "android.permission.ACCESS_FINE_LOCATION",
+            "app_builder_hint": "Acquire offline satellite GNSS coordinates without network A-GPS exfiltration."
+          }
+        ]
+      },
+      {
+        "interface": "system_telemetry",
+        "status": "available",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "system_telemetry_read",
+            "category": "diagnostics",
+            "requires_foreground": false,
+            "permission_key": "none",
+            "app_builder_hint": "Read local RAM, thermal state, storage capacity, and battery status."
+          }
+        ],
+        "platform_restriction": "Android exposes ThermalStatus, BatteryManager capacity/temp/current properties, and ActivityManager memory stats (LMK/oom_adj rather than iOS Jetsam)."
+      }
+    ],
+    "saga_specific": [
+      {
+        "service_id": "solana_seed_vault",
+        "display_name": "Solana Seeker Seed Vault",
+        "status": "available",
+        "device_family": "Solana Seeker",
+        "mapped_tools": [
+          {
+            "tool_name": "solana_seed_vault_sign",
+            "category": "security",
+            "requires_foreground": true,
+            "permission_key": "com.solanamobile.seedvault.ACCESS_SEED_VAULT",
+            "app_builder_hint": "Request Seed Vault authorization for local signing without exposing private keys."
+          }
+        ],
+        "observed_package": "com.solanamobile.seedvaultimpl",
+        "platform_restriction": "Hardware-isolated seed signing (ISeedVaultService); requires Seed Vault user permission."
+      },
+      {
+        "service_id": "solana_teepin",
+        "display_name": "Solana Seeker TEEPIN Attestation",
+        "status": "available",
+        "device_family": "Solana Seeker",
+        "mapped_tools": [
+          {
+            "tool_name": "solana_teepin_attest",
+            "category": "security",
+            "requires_foreground": true,
+            "permission_key": "android.hardware.keystore.app_attest_key",
+            "app_builder_hint": "Verify hardware-rooted TEEPIN StrongBox/KeyMint attestation locally."
+          }
+        ],
+        "observed_package": "android.hardware.strongbox_keystore+app_attest_key",
+        "platform_restriction": "TEEPIN hardware-rooted StrongBox/KeyMint attestation is Solana Seeker specific and absent on generic Android/iOS devices."
+      },
+      {
+        "service_id": "solana_dapp_store",
+        "display_name": "Solana Mobile dApp Store",
+        "status": "hardware_absent",
+        "device_family": "Solana Seeker",
+        "mapped_tools": [],
+        "platform_restriction": "Installed on Solana Seeker builds (alongside updater/rewards); absent on stock AOSP/iOS."
+      },
+      {
+        "service_id": "solana_mobile_wallet_adapter",
+        "display_name": "Mobile Wallet Adapter (MWA)",
+        "status": "hardware_absent",
+        "device_family": "Solana Seeker",
+        "mapped_tools": [],
+        "platform_restriction": "Requires a local MWA-compatible wallet handler responding to solana-wallet://v1."
+      }
+    ],
+    "device_model": "Seeker",
+    "manufacturer": "Solana Mobile Inc.",
+    "logical_width": 400,
+    "logical_height": 890,
+    "viewport_class": "flagship",
+    "safe_area_top_dp": 36.66666793823242,
+    "safe_area_bottom_dp": 24,
+    "refresh_rate_hz": 120.00000762939453,
+    "airgap_verified": true,
+    "soc_or_platform": "MT6878",
+    "voice_probe": {
+      "on_device_stt_available": true,
+      "pcm_16khz_min_buffer_bytes": 1280,
+      "pcm_16khz_supported": true,
+      "tts_init_ok": true,
+      "offline_tts_voice_count": 9,
+      "offline_tts_status": "available",
+      "offline_tts_sample_voices": [
+        "en-us-x-tpf-local",
+        "en-us-x-sfg-local",
+        "en-us-x-iob-local",
+        "en-us-x-iom-local",
+        "en-US-language"
+      ]
+    }
+  }
+}

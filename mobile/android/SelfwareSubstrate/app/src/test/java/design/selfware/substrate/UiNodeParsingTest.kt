@@ -1,13 +1,17 @@
 package design.selfware.substrate
 
+import design.selfware.substrate.bridge.AppLayoutTemplate
 import design.selfware.substrate.bridge.HexColor
 import design.selfware.substrate.bridge.InferenceMode
 import design.selfware.substrate.bridge.KvPrecision
 import design.selfware.substrate.bridge.MobileLifecycleEvent
 import design.selfware.substrate.bridge.MobileThermalLevel
 import design.selfware.substrate.bridge.PrivacyMode
+import design.selfware.substrate.bridge.ResponsiveColumns
+import design.selfware.substrate.bridge.ResponsiveSpan
 import design.selfware.substrate.bridge.SelfwareJsonParser
 import design.selfware.substrate.bridge.UiNodeKind
+import design.selfware.substrate.bridge.ViewportClass
 import design.selfware.substrate.ui.cleanDisplayUnit
 import design.selfware.substrate.ui.formatNumericValueWithUnit
 import design.selfware.substrate.ui.isPrefixCurrencyUnit
@@ -21,14 +25,15 @@ import org.junit.Test
 class UiNodeParsingTest {
 
     @Test
-    fun parsesFullMicroAppBundleCoveringAll24WidgetKinds() {
+    fun parsesFullMicroAppBundleCoveringAll25WidgetKinds() {
         val json = """
             {
               "app_id": "offline-migraine-workout-log",
               "name": "Offline Migraine & Habit Lab",
               "version": 3,
               "accent_hex": "#7C3AED",
-              "summary": "Encrypted local voice-morphed app covering all 24 widgets",
+              "layout_template": "dashboard_grid",
+              "summary": "Encrypted local voice-morphed app covering all 25 widgets",
               "previous_versions": [1, 2],
               "state": { "notes": "Warmup complete", "audio_cues": "true", "severity": "6" },
               "ui": {
@@ -41,6 +46,21 @@ class UiNodeParsingTest {
                     "placeholder": "Search logs...",
                     "target_collection": "entries",
                     "filter_fields": ["title", "notes"]
+                  },
+                  {
+                    "type": "Grid",
+                    "id": "kpi-grid",
+                    "columns": { "compact": 1, "flagship": 2, "foldable": 3, "tablet": 4 },
+                    "min_item_width": 150,
+                    "spacing": 12,
+                    "spans": [
+                      { "compact": 1, "flagship": 2 },
+                      1
+                    ],
+                    "children": [
+                      { "id": "gm1", "type": "Metric", "title": "Streak", "value": "7", "unit": "days" },
+                      { "id": "gm2", "type": "Metric", "title": "Hydration", "value": "1800", "unit": "ml" }
+                    ]
                   },
                   {
                     "type": "TabGroup",
@@ -199,16 +219,25 @@ class UiNodeParsingTest {
         assertEquals("offline-migraine-workout-log", bundle.appId)
         assertEquals(3, bundle.version)
         assertEquals("#7C3AED", bundle.accentHex)
+        assertEquals(AppLayoutTemplate.DASHBOARD_GRID, bundle.layoutTemplate)
         assertTrue(bundle.canRollback)
         assertEquals(UiNodeKind.entries.toSet(), bundle.ui.distinctKinds())
-        assertEquals(24, bundle.ui.distinctKinds().size)
+        assertEquals(25, bundle.ui.distinctKinds().size)
 
         val searchBar = bundle.ui.children[0]
         assertEquals(UiNodeKind.SearchBar, searchBar.kind)
         assertEquals("entries", searchBar.collection)
         assertEquals(listOf("title", "notes"), searchBar.filterFields)
 
-        val tabGroup = bundle.ui.children[1]
+        val grid = bundle.ui.children[1]
+        assertEquals(UiNodeKind.Grid, grid.kind)
+        assertEquals(ResponsiveColumns(1, 2, 3, 4), grid.gridColumns)
+        assertEquals(150f, grid.minItemWidth ?: 0f, 0.01f)
+        assertEquals(12f, grid.spacing ?: 0f, 0.01f)
+        assertEquals(listOf(ResponsiveSpan(1, 2, 2, 2), ResponsiveSpan.fixed(1)), grid.spans)
+        assertTrue(grid.columns.isEmpty())
+
+        val tabGroup = bundle.ui.children[2]
         assertEquals(UiNodeKind.TabGroup, tabGroup.kind)
         assertEquals("overview", tabGroup.activeTabId)
         assertEquals(2, tabGroup.tabs.size)
@@ -679,5 +708,109 @@ class UiNodeParsingTest {
         assertEquals("25 min", formatNumericValueWithUnit("25", "min"))
         assertEquals("72 bpm", formatNumericValueWithUnit("72", "bpm"))
         assertEquals("8 hrs", formatNumericValueWithUnit("8", "hrs"))
+    }
+
+    @Test
+    fun parsesResponsiveGridColumnsSpansHStackWrapAndAllSixLayoutTemplates() {
+        assertEquals(ViewportClass.COMPACT, ViewportClass.fromWidth(Float.NaN))
+        assertEquals(ViewportClass.COMPACT, ViewportClass.fromWidth(360f))
+        assertEquals(ViewportClass.COMPACT, ViewportClass.fromWidth(389.9f))
+        assertEquals(ViewportClass.FLAGSHIP, ViewportClass.fromWidth(390f))
+        assertEquals(ViewportClass.FLAGSHIP, ViewportClass.fromWidth(599.9f))
+        assertEquals(ViewportClass.FOLDABLE, ViewportClass.fromWidth(600f))
+        assertEquals(ViewportClass.FOLDABLE, ViewportClass.fromWidth(839.9f))
+        assertEquals(ViewportClass.TABLET, ViewportClass.fromWidth(840f))
+
+        // ResponsiveColumns tolerant decoding
+        assertEquals(ResponsiveColumns.fixed(3), ResponsiveColumns.fromJsonAny(3))
+        assertEquals(ResponsiveColumns.fixed(12), ResponsiveColumns.fromJsonAny(99))
+        val partialCols = ResponsiveColumns.fromJsonAny(JSONObject("""{"compact": 1, "tablet": 6}"""))
+        assertEquals(ResponsiveColumns(1, 2, 3, 6), partialCols)
+        val clampedCols = ResponsiveColumns.fromJsonAny(JSONObject("""{"compact": 0, "flagship": 2, "foldable": 3, "tablet": 15}"""))
+        assertEquals(ResponsiveColumns(1, 2, 3, 12), clampedCols)
+
+        // ResponsiveSpan narrower -> wider cascade
+        assertEquals(ResponsiveSpan.fixed(2), ResponsiveSpan.fromJsonAny(2))
+        assertEquals(
+            ResponsiveSpan(1, 1, 3, 3),
+            ResponsiveSpan.fromJsonAny(JSONObject("""{"compact": 1, "foldable": 3}"""))
+        )
+        assertEquals(
+            ResponsiveSpan(1, 2, 2, 2),
+            ResponsiveSpan.fromJsonAny(JSONObject("""{"flagship": 2}"""))
+        )
+
+        // Integer shorthand columns + wrap_on_compact on HStack + Table columns preserved
+        val wireBundle = """
+            {
+              "app_id": "grid-and-table",
+              "name": "Grid & Table",
+              "version": 1,
+              "layout_template": "master_detail_split",
+              "ui_tree": {
+                "id": "root",
+                "type": "VStack",
+                "children": [
+                  {
+                    "id": "g1",
+                    "type": "Grid",
+                    "columns": 2,
+                    "spans": [2, { "compact": 1, "tablet": 2 }],
+                    "children": [
+                      { "id": "c1", "type": "Text", "text": "One" },
+                      { "id": "c2", "type": "Text", "text": "Two" }
+                    ]
+                  },
+                  {
+                    "id": "hs",
+                    "type": "HStack",
+                    "wrap_on_compact": true,
+                    "children": [
+                      { "id": "h1", "type": "Text", "text": "Left" },
+                      { "id": "h2", "type": "Text", "text": "Right" }
+                    ]
+                  },
+                  {
+                    "id": "tbl",
+                    "type": "Table",
+                    "columns": ["ColA", "ColB"],
+                    "rows": [["1", "2"]]
+                  }
+                ]
+              },
+              "rendered_state": {
+                "app_id": "grid-and-table",
+                "version": 1,
+                "layout_template": "master_detail_split"
+              }
+            }
+        """.trimIndent()
+        val parsed = SelfwareJsonParser.parseMicroAppBundle(wireBundle)
+        assertEquals(AppLayoutTemplate.MASTER_DETAIL_SPLIT, parsed.layoutTemplate)
+        assertEquals(AppLayoutTemplate.MASTER_DETAIL_SPLIT, parsed.renderedState?.layoutTemplate)
+        val gridNode = parsed.ui.children[0]
+        assertEquals(ResponsiveColumns.fixed(2), gridNode.gridColumns)
+        assertTrue(gridNode.columns.isEmpty())
+        assertEquals(listOf(ResponsiveSpan.fixed(2), ResponsiveSpan(1, 1, 1, 2)), gridNode.spans)
+        val hstackNode = parsed.ui.children[1]
+        assertEquals(true, hstackNode.wrapOnCompact)
+        val tableNode = parsed.ui.children[2]
+        assertEquals(listOf("ColA", "ColB"), tableNode.columns)
+        assertNull(tableNode.gridColumns)
+
+        // All 6 AppLayoutTemplate wire values roundtrip cleanly
+        val expectedTemplates = listOf(
+            "dashboard_grid" to AppLayoutTemplate.DASHBOARD_GRID,
+            "master_detail_split" to AppLayoutTemplate.MASTER_DETAIL_SPLIT,
+            "focus_stage" to AppLayoutTemplate.FOCUS_STAGE,
+            "tracker_log" to AppLayoutTemplate.TRACKER_LOG,
+            "feed_journal" to AppLayoutTemplate.FEED_JOURNAL,
+            "hardware_console" to AppLayoutTemplate.HARDWARE_CONSOLE
+        )
+        assertEquals(6, AppLayoutTemplate.entries.size)
+        for ((wire, expected) in expectedTemplates) {
+            assertEquals(expected, AppLayoutTemplate.fromWire(wire))
+            assertEquals(wire, expected.wireName)
+        }
     }
 }

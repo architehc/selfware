@@ -40,6 +40,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -49,6 +50,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import design.selfware.substrate.bridge.HexColor
+import design.selfware.substrate.bridge.MascotExpressionState
 import design.selfware.substrate.bridge.MobileThermalLevel
 import kotlin.math.PI
 import kotlin.math.abs
@@ -66,10 +68,12 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Canonical Phi the Fox palette ported verbatim from `src/evolve/web/phi/phi_fox.js`.
+ * Canonical Phi the Fox palette ported from `src/evolve/web/phi/phi_fox.js` plus
+ * architectural copper/cream character shading, eye anatomy, and Cool Steel-Cobalt / Emerald / Slate / Rose tokens.
  * Stored as pure 32-bit ARGB longs so JVM unit tests can assert values without Android dependencies.
  */
 object PhiPalette {
+    // Existing asserted canonical constants (must remain unchanged for PhiMascotTest)
     const val FUR_ARGB: Long = 0xFFD4A373L
     const val FUR_LIGHT_ARGB: Long = 0xFFE0B68CL
     const val TAIL_ARGB: Long = 0xFFB87333L
@@ -81,6 +85,40 @@ object PhiPalette {
     const val SPARK_ARGB: Long = 0xFFE8C468L
     const val MOUTH_CAVITY_ARGB: Long = 0xFF5A2E22L
     const val MOUTH_TONGUE_ARGB: Long = 0xFFC97B6BL
+
+    // Architectural lifelike fox fur & cream shading (strictly on character illustration)
+    const val FUR_HIGHLIGHT_ARGB: Long = 0xFFE8C9A8L
+    const val FUR_ARCHITECTURAL_ARGB: Long = 0xFFC8834BL
+    const val FUR_COPPER_DEEP_ARGB: Long = 0xFF9C5B2CL
+    const val TAIL_DEEP_ARGB: Long = 0xFF8F4E22L
+    const val CREAM_HIGHLIGHT_ARGB: Long = 0xFFFFF8EEL
+    const val CREAM_SHADOW_ARGB: Long = 0xFFEBD7BFL
+    const val RIM_LIGHT_SURFACE_ARGB: Long = 0xFF6B4226L
+    const val RIM_DARK_SURFACE_ARGB: Long = 0xFFF5DFC8L
+    const val NECK_SHADOW_ARGB: Long = 0xFF8C5328L
+
+    // Lifelike eye anatomy & nose highlight
+    const val SCLERA_ARGB: Long = 0xFFFBF7F1L
+    const val SCLERA_SHADOW_ARGB: Long = 0xFFE2D8CCL
+    const val IRIS_OUTER_ARGB: Long = 0xFF8C4A1FL
+    const val IRIS_INNER_ARGB: Long = 0xFFD48844L
+    const val PUPIL_ARGB: Long = 0xFF17110DL
+    const val NOSE_HIGHLIGHT_ARGB: Long = 0xFF7A6358L
+
+    // Architectural Light + Dark chrome tokens (non-orange)
+    const val COBALT_LIGHT_ARGB: Long = 0xFF2563EBL
+    const val COBALT_DARK_ARGB: Long = 0xFF60A5FAL
+    const val COBALT_ALT_ARGB: Long = 0xFF3B82F6L
+    const val EMERALD_LIGHT_ARGB: Long = 0xFF059669L
+    const val EMERALD_TEXT_LIGHT_ARGB: Long = 0xFF047857L
+    const val EMERALD_DARK_ARGB: Long = 0xFF34D399L
+    const val EMERALD_ALT_ARGB: Long = 0xFF10B981L
+    const val SLATE_LIGHT_ARGB: Long = 0xFF526071L
+    const val SLATE_BASE_ARGB: Long = 0xFF64748BL
+    const val SLATE_DARK_ARGB: Long = 0xFF94A3B8L
+    const val ROSE_LIGHT_ARGB: Long = 0xFFE11D48L
+    const val ROSE_TEXT_LIGHT_ARGB: Long = 0xFFBE123CL
+    const val ROSE_DARK_ARGB: Long = 0xFFFB7185L
 }
 
 /**
@@ -104,7 +142,8 @@ data class PhiExpressionSpec(
 )
 
 /**
- * The 12 canonical Selfware Phi moods matching `EXPRESSIONS` in `phi_expression.js`.
+ * The 12 canonical Selfware Phi moods matching `EXPRESSIONS` in `phi_expression.js`,
+ * paired with restrained Architectural Steel-Cobalt / Emerald / Slate / Rose chrome accents.
  */
 enum class PhiMood(val spec: PhiExpressionSpec) {
     GREETING(
@@ -130,7 +169,7 @@ enum class PhiMood(val spec: PhiExpressionSpec) {
             id = "thinking",
             label = "Thinking",
             statusText = "Phi · Thinking",
-            accentHex = "#a78bfa",
+            accentHex = "#3b82f6",
             browAngle = 4f,
             browLift = 1f,
             browAsymmetry = 3f,
@@ -148,7 +187,7 @@ enum class PhiMood(val spec: PhiExpressionSpec) {
             id = "working",
             label = "Working",
             statusText = "Phi · Reading it",
-            accentHex = "#fbbf24",
+            accentHex = "#3b82f6",
             browAngle = -6f,
             browLift = -1f,
             browAsymmetry = 0f,
@@ -166,7 +205,7 @@ enum class PhiMood(val spec: PhiExpressionSpec) {
             id = "success",
             label = "Bloom",
             statusText = "Phi · Green for now",
-            accentHex = "#22c55e",
+            accentHex = "#10b981",
             browAngle = 0f,
             browLift = 3f,
             browAsymmetry = 0f,
@@ -184,7 +223,7 @@ enum class PhiMood(val spec: PhiExpressionSpec) {
             id = "error",
             label = "Concerned",
             statusText = "Phi · Concerned",
-            accentHex = "#f43f5e",
+            accentHex = "#e11d48",
             browAngle = 14f,
             browLift = -2f,
             browAsymmetry = 0f,
@@ -206,11 +245,11 @@ enum class PhiMood(val spec: PhiExpressionSpec) {
             browAngle = 0f,
             browLift = 0f,
             browAsymmetry = 0f,
-            eyeOpen = 0.3f,
+            eyeOpen = 0.74f,
             eyeArc = 0f,
-            pupilScale = 0.9f,
+            pupilScale = 0.95f,
             earTilt = -6f,
-            smile = 0.15f,
+            smile = 0.18f,
             tailEnergy = 0.45f,
             accessory = null
         )
@@ -220,7 +259,7 @@ enum class PhiMood(val spec: PhiExpressionSpec) {
             id = "curious",
             label = "Inspect",
             statusText = "Phi · Inspecting",
-            accentHex = "#38bdf8",
+            accentHex = "#3b82f6",
             browAngle = 2f,
             browLift = 4f,
             browAsymmetry = 5f,
@@ -238,7 +277,7 @@ enum class PhiMood(val spec: PhiExpressionSpec) {
             id = "evolve",
             label = "Evolve",
             statusText = "Phi · Reworking",
-            accentHex = "#fbbf24",
+            accentHex = "#3b82f6",
             browAngle = 0f,
             browLift = 3f,
             browAsymmetry = 0f,
@@ -256,13 +295,13 @@ enum class PhiMood(val spec: PhiExpressionSpec) {
             id = "flow",
             label = "Flow",
             statusText = "Phi · In flow",
-            accentHex = "#f59e0b",
+            accentHex = "#60a5fa",
             browAngle = -4f,
             browLift = -2f,
             browAsymmetry = 0f,
-            eyeOpen = 0.38f,
+            eyeOpen = 0.76f,
             eyeArc = 0f,
-            pupilScale = 0.8f,
+            pupilScale = 0.92f,
             earTilt = -12f,
             smile = 0.25f,
             tailEnergy = 1.5f,
@@ -274,13 +313,13 @@ enum class PhiMood(val spec: PhiExpressionSpec) {
             id = "guard",
             label = "Guarded",
             statusText = "Phi · Guarding",
-            accentHex = "#f43f5e",
+            accentHex = "#10b981",
             browAngle = -10f,
             browLift = -3f,
             browAsymmetry = 0f,
-            eyeOpen = 0.72f,
+            eyeOpen = 0.80f,
             eyeArc = 0f,
-            pupilScale = 0.95f,
+            pupilScale = 0.98f,
             earTilt = 2f,
             smile = 0f,
             tailEnergy = 0.7f,
@@ -292,7 +331,7 @@ enum class PhiMood(val spec: PhiExpressionSpec) {
             id = "spark",
             label = "Eureka",
             statusText = "Phi · That one held",
-            accentHex = "#fde047",
+            accentHex = "#10b981",
             browAngle = 0f,
             browLift = 5f,
             browAsymmetry = 0f,
@@ -310,7 +349,7 @@ enum class PhiMood(val spec: PhiExpressionSpec) {
             id = "sleep",
             label = "Dormant",
             statusText = "Phi · Resting",
-            accentHex = "#475569",
+            accentHex = "#64748b",
             browAngle = 0f,
             browLift = 0f,
             browAsymmetry = 0f,
@@ -324,10 +363,341 @@ enum class PhiMood(val spec: PhiExpressionSpec) {
         )
     );
 
+    /** Maps this [PhiMood] to the 6 canonical live [MascotExpressionState]s. */
+    fun toExpressionState(isListening: Boolean = false): MascotExpressionState = when {
+        this == ERROR -> MascotExpressionState.SKEPTICAL_ERROR
+        this == THINKING || this == EVOLVE || this == FLOW || this == WORKING -> MascotExpressionState.THINKING
+        this == GUARD || this == SLEEP -> MascotExpressionState.IDLE
+        isListening || this == GREETING -> MascotExpressionState.LISTENING
+        this == CURIOUS -> MascotExpressionState.ACTIVE_PERIPHERAL
+        this == SUCCESS || this == SPARK -> MascotExpressionState.SUCCESS
+        else -> MascotExpressionState.IDLE
+    }
+
     companion object {
         fun fromId(id: String?): PhiMood =
             entries.firstOrNull { it.spec.id.equals(id?.trim(), ignoreCase = true) } ?: GREETING
     }
+}
+
+/**
+ * Dual-scale Level-of-Detail framing specification so Phi renders as a full seated studio portrait
+ * at Hero/Surface scale (`>= 96dp`) and as a crisp bust/head-focused portrait inside the ~48–56dp Orb.
+ */
+enum class PhiMascotLod {
+    HERO,
+    COMPACT
+}
+
+data class PhiMascotLodSpec(
+    val lod: PhiMascotLod,
+    val zoom: Float,
+    val pivotX: Float,
+    val pivotY: Float,
+    val targetCenterX: Float,
+    val targetCenterY: Float,
+    val featureScale: Float,
+    val strokeScale: Float,
+    val showSubPixelDetails: Boolean,
+    val compactTiltScale: Float = 1.0f
+) {
+    fun transformPoint(x: Float, y: Float): Pair<Float, Float> =
+        (targetCenterX + (x - pivotX) * zoom) to (targetCenterY + (y - pivotY) * zoom)
+
+    fun effectiveHeadTiltDeg(rawHeadTiltDeg: Float): Float =
+        if (lod == PhiMascotLod.COMPACT) rawHeadTiltDeg * compactTiltScale else rawHeadTiltDeg
+
+    fun transformHeadPoint(
+        x: Float,
+        y: Float,
+        rawHeadTiltDeg: Float = 0f,
+        headCounterBob: Float = 0f,
+        breathY: Float = 0f
+    ): Pair<Float, Float> {
+        val tiltRad = Math.toRadians(effectiveHeadTiltDeg(rawHeadTiltDeg).toDouble())
+        val cosA = cos(tiltRad)
+        val sinA = sin(tiltRad)
+        val neckX = PhiParametricGeometry.NECK.first
+        val neckY = PhiParametricGeometry.NECK.second
+        val dx = x.toDouble() - neckX
+        val dy = y.toDouble() - neckY
+        val rx = (neckX + dx * cosA - dy * sinA).toFloat()
+        val ry = (neckY + dx * sinA + dy * cosA).toFloat() + headCounterBob + breathY
+        return transformPoint(rx, ry)
+    }
+
+    companion object {
+        fun resolve(size: PhiMascotSize, minDimensionDp: Float = size.defaultDp.toFloat()): PhiMascotLodSpec =
+            if (size == PhiMascotSize.HERO && minDimensionDp >= 96f) {
+                PhiMascotLodSpec(
+                    lod = PhiMascotLod.HERO,
+                    zoom = 1.0f,
+                    pivotX = 100f,
+                    pivotY = 100f,
+                    targetCenterX = 100f,
+                    targetCenterY = 100f,
+                    featureScale = 1.0f,
+                    strokeScale = 1.0f,
+                    showSubPixelDetails = true,
+                    compactTiltScale = 1.0f
+                )
+            } else {
+                PhiMascotLodSpec(
+                    lod = PhiMascotLod.COMPACT,
+                    zoom = 1.11f,
+                    pivotX = 100f,
+                    pivotY = 62f,
+                    targetCenterX = 100f,
+                    targetCenterY = 104f,
+                    featureScale = 1.26f,
+                    strokeScale = 1.45f,
+                    showSubPixelDetails = false,
+                    compactTiltScale = 0.55f
+                )
+            }
+    }
+}
+
+/**
+ * Per-eye, brow, gaze, and mouth asymmetry parameters giving each of the 6 live expression states
+ * (and 12 canonical moods) unmistakable facial silhouette at both Hero and Compact Orb scales.
+ */
+data class PhiFacialPose(
+    val expressionState: MascotExpressionState,
+    val eyeOpenL: Float,
+    val eyeOpenR: Float,
+    val gazeX: Float,
+    val gazeY: Float,
+    val browAngleL: Float,
+    val browAngleR: Float,
+    val browLiftL: Float,
+    val browLiftR: Float,
+    val smirkSkew: Float,
+    val pupilScale: Float,
+    val eyeArc: Float,
+    val smile: Float,
+    val lidSlopeL: Float,
+    val lidSlopeR: Float
+) {
+    companion object {
+        fun forState(state: MascotExpressionState): PhiFacialPose = when (state) {
+            MascotExpressionState.IDLE -> forMood(PhiMood.IDLE, isListening = false)
+            MascotExpressionState.LISTENING -> forMood(PhiMood.GREETING, isListening = true)
+            MascotExpressionState.THINKING -> forMood(PhiMood.THINKING, isListening = false)
+            MascotExpressionState.ACTIVE_PERIPHERAL -> forMood(PhiMood.CURIOUS, isListening = false)
+            MascotExpressionState.SUCCESS -> forMood(PhiMood.SUCCESS, isListening = false)
+            MascotExpressionState.SKEPTICAL_ERROR -> forMood(PhiMood.ERROR, isListening = false)
+        }
+
+        fun forMood(mood: PhiMood, isListening: Boolean = false): PhiFacialPose {
+            val expr = mood.toExpressionState(isListening)
+            if (isListening && expr == MascotExpressionState.LISTENING) {
+                return PhiFacialPose(
+                    expressionState = MascotExpressionState.LISTENING,
+                    eyeOpenL = 1.0f,
+                    eyeOpenR = 1.0f,
+                    gazeX = 0f,
+                    gazeY = -0.45f,
+                    browAngleL = 0f,
+                    browAngleR = 0f,
+                    browLiftL = 2.6f,
+                    browLiftR = 2.6f,
+                    smirkSkew = 0.08f,
+                    pupilScale = max(mood.spec.pupilScale, 1.08f),
+                    eyeArc = 0f,
+                    smile = max(mood.spec.smile, 0.52f),
+                    lidSlopeL = -0.05f,
+                    lidSlopeR = -0.05f
+                )
+            }
+            return when (mood) {
+                PhiMood.GREETING -> PhiFacialPose(
+                    expressionState = expr,
+                    eyeOpenL = 1.0f,
+                    eyeOpenR = 1.0f,
+                    gazeX = 0f,
+                    gazeY = -0.45f,
+                    browAngleL = 0f,
+                    browAngleR = 0f,
+                    browLiftL = 2.6f,
+                    browLiftR = 2.6f,
+                    smirkSkew = 0.08f,
+                    pupilScale = 1.08f,
+                    eyeArc = 0f,
+                    smile = 0.5f,
+                    lidSlopeL = -0.05f,
+                    lidSlopeR = -0.05f
+                )
+                PhiMood.THINKING -> PhiFacialPose(
+                    expressionState = expr,
+                    eyeOpenL = 0.84f,
+                    eyeOpenR = 0.68f,
+                    gazeX = 1.65f,
+                    gazeY = -1.25f,
+                    browAngleL = 5f,
+                    browAngleR = -4f,
+                    browLiftL = 2.6f,
+                    browLiftR = 0.4f,
+                    smirkSkew = 0.48f,
+                    pupilScale = 0.92f,
+                    eyeArc = 0f,
+                    smile = 0.14f,
+                    lidSlopeL = -0.08f,
+                    lidSlopeR = 0.14f
+                )
+                PhiMood.WORKING, PhiMood.EVOLVE, PhiMood.FLOW -> PhiFacialPose(
+                    expressionState = expr,
+                    eyeOpenL = 0.82f,
+                    eyeOpenR = 0.78f,
+                    gazeX = 0.85f,
+                    gazeY = -0.45f,
+                    browAngleL = -4f,
+                    browAngleR = -2f,
+                    browLiftL = 1.0f,
+                    browLiftR = 1.8f,
+                    smirkSkew = 0.25f,
+                    pupilScale = 0.95f,
+                    eyeArc = 0f,
+                    smile = max(mood.spec.smile, 0.22f),
+                    lidSlopeL = 0.04f,
+                    lidSlopeR = 0.04f
+                )
+                PhiMood.CURIOUS -> PhiFacialPose(
+                    expressionState = expr,
+                    eyeOpenL = 1.0f,
+                    eyeOpenR = 0.94f,
+                    gazeX = 1.2f,
+                    gazeY = -0.4f,
+                    browAngleL = -3f,
+                    browAngleR = 5f,
+                    browLiftL = 2.2f,
+                    browLiftR = 6.2f,
+                    smirkSkew = 0.22f,
+                    pupilScale = 1.25f,
+                    eyeArc = 0f,
+                    smile = 0.25f,
+                    lidSlopeL = -0.06f,
+                    lidSlopeR = -0.10f
+                )
+                PhiMood.SUCCESS, PhiMood.SPARK -> PhiFacialPose(
+                    expressionState = expr,
+                    eyeOpenL = 0.25f,
+                    eyeOpenR = 0.25f,
+                    gazeX = 0f,
+                    gazeY = 0f,
+                    browAngleL = 0f,
+                    browAngleR = 0f,
+                    browLiftL = 3.5f,
+                    browLiftR = 3.5f,
+                    smirkSkew = 0f,
+                    pupilScale = 1.0f,
+                    eyeArc = 1.0f,
+                    smile = 1.0f,
+                    lidSlopeL = 0f,
+                    lidSlopeR = 0f
+                )
+                PhiMood.ERROR -> PhiFacialPose(
+                    expressionState = expr,
+                    eyeOpenL = 0.92f,
+                    eyeOpenR = 0.48f,
+                    gazeX = -1.75f,
+                    gazeY = -0.25f,
+                    browAngleL = -10f,
+                    browAngleR = 14f,
+                    browLiftL = 2.8f,
+                    browLiftR = -2.4f,
+                    smirkSkew = -0.52f,
+                    pupilScale = 1.08f,
+                    eyeArc = 0f,
+                    smile = -0.8f,
+                    lidSlopeL = -0.18f,
+                    lidSlopeR = 0.25f
+                )
+                PhiMood.GUARD -> PhiFacialPose(
+                    expressionState = expr,
+                    eyeOpenL = 0.80f,
+                    eyeOpenR = 0.80f,
+                    gazeX = 0f,
+                    gazeY = -0.2f,
+                    browAngleL = -10f,
+                    browAngleR = -10f,
+                    browLiftL = -2.5f,
+                    browLiftR = -2.5f,
+                    smirkSkew = 0f,
+                    pupilScale = 0.98f,
+                    eyeArc = 0f,
+                    smile = 0f,
+                    lidSlopeL = 0.08f,
+                    lidSlopeR = 0.08f
+                )
+                PhiMood.IDLE -> PhiFacialPose(
+                    expressionState = expr,
+                    eyeOpenL = 0.74f,
+                    eyeOpenR = 0.74f,
+                    gazeX = 0f,
+                    gazeY = 0f,
+                    browAngleL = 0f,
+                    browAngleR = 0f,
+                    browLiftL = 0.5f,
+                    browLiftR = 0.5f,
+                    smirkSkew = 0f,
+                    pupilScale = 0.95f,
+                    eyeArc = 0f,
+                    smile = 0.18f,
+                    lidSlopeL = 0f,
+                    lidSlopeR = 0f
+                )
+                PhiMood.SLEEP -> PhiFacialPose(
+                    expressionState = expr,
+                    eyeOpenL = 0.04f,
+                    eyeOpenR = 0.04f,
+                    gazeX = 0f,
+                    gazeY = 0f,
+                    browAngleL = 0f,
+                    browAngleR = 0f,
+                    browLiftL = 0f,
+                    browLiftR = 0f,
+                    smirkSkew = 0f,
+                    pupilScale = 0.8f,
+                    eyeArc = 0f,
+                    smile = 0.2f,
+                    lidSlopeL = 0f,
+                    lidSlopeR = 0f
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Resolves `(pillAccentArgb, pillTextArgb)` for [PhiStatusPill] so status pills harmonize with
+ * Architectural Light + Dark surfaces and meet WCAG AA (`>= 4.5:1`) contrast without amber/orange chrome.
+ */
+fun resolvePhiStatusPillColors(mood: PhiMood, isDark: Boolean): Pair<Long, Long> = when (mood) {
+    PhiMood.GREETING, PhiMood.SUCCESS, PhiMood.SPARK, PhiMood.GUARD ->
+        if (isDark) {
+            PhiPalette.EMERALD_DARK_ARGB to PhiPalette.EMERALD_DARK_ARGB
+        } else {
+            PhiPalette.EMERALD_LIGHT_ARGB to PhiPalette.EMERALD_TEXT_LIGHT_ARGB
+        }
+    PhiMood.ERROR ->
+        if (isDark) {
+            PhiPalette.ROSE_DARK_ARGB to PhiPalette.ROSE_DARK_ARGB
+        } else {
+            PhiPalette.ROSE_LIGHT_ARGB to PhiPalette.ROSE_TEXT_LIGHT_ARGB
+        }
+    PhiMood.IDLE, PhiMood.SLEEP ->
+        if (isDark) {
+            PhiPalette.SLATE_DARK_ARGB to PhiPalette.SLATE_DARK_ARGB
+        } else {
+            PhiPalette.SLATE_BASE_ARGB to PhiPalette.SLATE_LIGHT_ARGB
+        }
+    PhiMood.THINKING, PhiMood.WORKING, PhiMood.CURIOUS, PhiMood.EVOLVE, PhiMood.FLOW ->
+        if (isDark) {
+            PhiPalette.COBALT_DARK_ARGB to PhiPalette.COBALT_DARK_ARGB
+        } else {
+            PhiPalette.COBALT_LIGHT_ARGB to PhiPalette.COBALT_LIGHT_ARGB
+        }
 }
 
 /**
@@ -663,20 +1033,25 @@ enum class PhiMascotSize(val defaultDp: Int) {
 
 /**
  * Compact mood status pill displaying Phi's live state (e.g. `"Phi · Listening"`, `"Phi · Reworking"`).
+ * Adapts cleanly across Architectural Light (`Crisp Paper`) and Dark (`Studio Carbon`) surfaces.
  */
 @Composable
 fun PhiStatusPill(
     mood: PhiMood,
-    customStatus: String? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    customStatus: String? = null
 ) {
-    val accent = Color(HexColor.parseArgb(mood.spec.accentHex))
+    val isDark = LocalSelfwarePalette.current.isDark
+    val (accentArgb, textArgb) = resolvePhiStatusPillColors(mood, isDark)
+    val accent = Color(accentArgb)
+    val textColor = Color(textArgb)
     val text = customStatus?.takeIf { it.isNotBlank() } ?: mood.spec.statusText
+    val bgAlpha = if (isDark) 0.14f else 0.08f
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         modifier = modifier
-            .background(accent.copy(alpha = 0.14f), RoundedCornerShape(999.dp))
+            .background(accent.copy(alpha = bgAlpha), RoundedCornerShape(999.dp))
             .border(BorderStroke(1.dp, accent.copy(alpha = 0.45f)), RoundedCornerShape(999.dp))
             .padding(horizontal = 10.dp, vertical = 4.dp)
     ) {
@@ -688,10 +1063,12 @@ fun PhiStatusPill(
         )
         Text(
             text = text,
-            color = accent,
+            color = textColor,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.SemiBold,
-            fontSize = 11.sp
+            fontSize = 10.sp,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }
@@ -775,14 +1152,15 @@ object LiquidSubstrateMotion {
 /**
  * Native 120 Hz parametric Jetpack Compose Canvas renderer for Selfware's mascot **Phi the Fox (Φ)**.
  *
- * Ports the canonical superellipse body, mirrored Gaussian-ear head, golden-spiral tail,
- * 12 mood expressions with accessories, thoracic breathing, Gaussian blinking, Preston Blair
- * 10-viseme mouth articulation, a 16-band audio-reactive organic radial soundwave halo,
- * rotating routing spark ring, and token-synced decode breathing glow.
+ * Renders multi-stop architectural copper/cream fur shading, almond sclera/iris/pupil/dual-catchlight
+ * eyes with curved upper-lash eyelids, nuanced 6-state facial expression geometry, Light/Dark surface
+ * rim separation, Hero vs Compact Orb (`~48–56dp`) Level-of-Detail framing, Preston Blair 10-viseme
+ * mouth articulation, and Cool Steel-Cobalt / Emerald / Slate / Muted Rose halos and accessories.
  */
 @Composable
 fun PhiMascot(
     mood: PhiMood,
+    modifier: Modifier = Modifier,
     viseme: PhiViseme = PhiViseme.REST,
     size: PhiMascotSize = PhiMascotSize.HERO,
     isListening: Boolean = false,
@@ -791,46 +1169,84 @@ fun PhiMascot(
     streamingTokenCount: Int = 0,
     reduceMotion: Boolean = false,
     thermalThrottled: Boolean = false,
-    onClick: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    onClick: (() -> Unit)? = null
 ) {
     val calmMode = reduceMotion || thermalThrottled
+    val isDarkSurface = LocalSelfwarePalette.current.isDark
     val spec = mood.spec
-    val accentColor = remember(spec.accentHex, isListening) {
-        if (isListening) Color(0xFF10B981) else Color(HexColor.parseArgb(spec.accentHex))
+    val targetPose = remember(mood, isListening) { PhiFacialPose.forMood(mood, isListening) }
+    val (pillAccentArgb, _) = remember(mood, isDarkSurface) {
+        resolvePhiStatusPillColors(mood, isDarkSurface)
+    }
+    val accentColor = remember(pillAccentArgb, isListening, isDarkSurface) {
+        if (isListening) {
+            Color(if (isDarkSurface) PhiPalette.EMERALD_DARK_ARGB else PhiPalette.EMERALD_ALT_ARGB)
+        } else {
+            Color(pillAccentArgb)
+        }
     }
     val clampedAudio = if (audioLevel.isFinite()) audioLevel.coerceIn(0f, 1f) else 0f
 
-    // Smooth expression interpolation across mood transitions.
-    val animBrowAngle by animateFloatAsState(
-        targetValue = spec.browAngle,
+    // Smooth expression interpolation across mood & 6-state facial pose transitions.
+    val animBrowAngleL by animateFloatAsState(
+        targetValue = targetPose.browAngleL,
         animationSpec = tween(durationMillis = if (calmMode) 0 else 260, easing = FastOutSlowInEasing),
-        label = "phi_brow_angle"
+        label = "phi_brow_angle_l"
     )
-    val animBrowLift by animateFloatAsState(
-        targetValue = spec.browLift,
+    val animBrowAngleR by animateFloatAsState(
+        targetValue = targetPose.browAngleR,
         animationSpec = tween(durationMillis = if (calmMode) 0 else 260, easing = FastOutSlowInEasing),
-        label = "phi_brow_lift"
+        label = "phi_brow_angle_r"
     )
-    val animBrowAsym by animateFloatAsState(
-        targetValue = spec.browAsymmetry,
+    val animBrowLiftL by animateFloatAsState(
+        targetValue = targetPose.browLiftL,
         animationSpec = tween(durationMillis = if (calmMode) 0 else 260, easing = FastOutSlowInEasing),
-        label = "phi_brow_asym"
+        label = "phi_brow_lift_l"
     )
-    val animEyeOpen by animateFloatAsState(
-        targetValue = spec.eyeOpen,
+    val animBrowLiftR by animateFloatAsState(
+        targetValue = targetPose.browLiftR,
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 260, easing = FastOutSlowInEasing),
+        label = "phi_brow_lift_r"
+    )
+    val animEyeOpenL by animateFloatAsState(
+        targetValue = targetPose.eyeOpenL,
         animationSpec = tween(durationMillis = if (calmMode) 0 else 220, easing = FastOutSlowInEasing),
-        label = "phi_eye_open"
+        label = "phi_eye_open_l"
+    )
+    val animEyeOpenR by animateFloatAsState(
+        targetValue = targetPose.eyeOpenR,
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 220, easing = FastOutSlowInEasing),
+        label = "phi_eye_open_r"
+    )
+    val animGazeX by animateFloatAsState(
+        targetValue = targetPose.gazeX,
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 240, easing = FastOutSlowInEasing),
+        label = "phi_gaze_x"
+    )
+    val animGazeY by animateFloatAsState(
+        targetValue = targetPose.gazeY,
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 240, easing = FastOutSlowInEasing),
+        label = "phi_gaze_y"
     )
     val animEyeArc by animateFloatAsState(
-        targetValue = spec.eyeArc,
+        targetValue = targetPose.eyeArc,
         animationSpec = tween(durationMillis = if (calmMode) 0 else 220, easing = FastOutSlowInEasing),
         label = "phi_eye_arc"
     )
     val animPupilScale by animateFloatAsState(
-        targetValue = spec.pupilScale,
+        targetValue = targetPose.pupilScale,
         animationSpec = tween(durationMillis = if (calmMode) 0 else 240, easing = FastOutSlowInEasing),
         label = "phi_pupil_scale"
+    )
+    val animLidSlopeL by animateFloatAsState(
+        targetValue = targetPose.lidSlopeL,
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 220, easing = FastOutSlowInEasing),
+        label = "phi_lid_slope_l"
+    )
+    val animLidSlopeR by animateFloatAsState(
+        targetValue = targetPose.lidSlopeR,
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 220, easing = FastOutSlowInEasing),
+        label = "phi_lid_slope_r"
     )
     val targetEarTilt = if (isListening) {
         (max(spec.earTilt, 4f) + clampedAudio * 8.5f).coerceIn(-20f, 14f)
@@ -843,9 +1259,14 @@ fun PhiMascot(
         label = "phi_ear_tilt"
     )
     val animSmile by animateFloatAsState(
-        targetValue = spec.smile,
+        targetValue = targetPose.smile,
         animationSpec = tween(durationMillis = if (calmMode) 0 else 240, easing = FastOutSlowInEasing),
         label = "phi_smile"
+    )
+    val animSmirkSkew by animateFloatAsState(
+        targetValue = targetPose.smirkSkew,
+        animationSpec = tween(durationMillis = if (calmMode) 0 else 240, easing = FastOutSlowInEasing),
+        label = "phi_smirk_skew"
     )
     val animTailEnergy by animateFloatAsState(
         targetValue = if (isListening) max(spec.tailEnergy, 1.15f) else spec.tailEnergy,
@@ -999,10 +1420,15 @@ fun PhiMascot(
     val haunchPath = remember { buildHaunchPath() }
     val toesPath = remember { buildToesPath() }
 
-    // Reusable mutable paths for dynamic ear alertness, brows, and mouth lip-sync.
+    // Reusable mutable paths for dynamic ear alertness, eyes, brows, and mouth lip-sync.
     val headPath = remember { Path() }
     val leftInnerEarPath = remember { Path() }
     val rightInnerEarPath = remember { Path() }
+    val leftEarCavityPath = remember { Path() }
+    val rightEarCavityPath = remember { Path() }
+    val eyeAlmondPath = remember { Path() }
+    val eyeLidPath = remember { Path() }
+    val eyeLashPath = remember { Path() }
     val mouthCavityPath = remember { Path() }
     val mouthLipPath = remember { Path() }
     val mouthTonguePath = remember { Path() }
@@ -1011,35 +1437,90 @@ fun PhiMascot(
     val eyeArcsPath = remember { Path() }
     val accessoryPath = remember { Path() }
 
-    // Canonical colors.
+    // Architectural copper & cream character fur colors + ink & eye anatomy colors.
+    val furHighlight = Color(PhiPalette.FUR_HIGHLIGHT_ARGB)
     val furLight = Color(PhiPalette.FUR_LIGHT_ARGB)
-    val furMid = Color(PhiPalette.FUR_ARGB)
-    val furShade = Color(PhiPalette.SHADE_ARGB)
+    val furArchitectural = Color(PhiPalette.FUR_ARCHITECTURAL_ARGB)
+    val furCopperDeep = Color(PhiPalette.FUR_COPPER_DEEP_ARGB)
     val tailLight = Color(PhiPalette.TAIL_LIGHT_ARGB)
     val tailBase = Color(PhiPalette.TAIL_ARGB)
+    val tailDeep = Color(PhiPalette.TAIL_DEEP_ARGB)
+    val creamHighlight = Color(PhiPalette.CREAM_HIGHLIGHT_ARGB)
     val cream = Color(PhiPalette.CREAM_ARGB)
+    val creamShadow = Color(PhiPalette.CREAM_SHADOW_ARGB)
     val ink = Color(PhiPalette.INK_ARGB)
-    val spark = Color(PhiPalette.SPARK_ARGB)
+    val neckShadowColor = Color(PhiPalette.NECK_SHADOW_ARGB)
+    val scleraColor = Color(PhiPalette.SCLERA_ARGB)
+    val scleraShadowColor = Color(PhiPalette.SCLERA_SHADOW_ARGB)
+    val irisOuterColor = Color(PhiPalette.IRIS_OUTER_ARGB)
+    val irisInnerColor = Color(PhiPalette.IRIS_INNER_ARGB)
+    val pupilColor = Color(PhiPalette.PUPIL_ARGB)
+    val noseHighlightColor = Color(PhiPalette.NOSE_HIGHLIGHT_ARGB)
     val mouthCavityColor = Color(PhiPalette.MOUTH_CAVITY_ARGB)
     val mouthTongueColor = Color(PhiPalette.MOUTH_TONGUE_ARGB)
 
-    val furBrush = remember(furLight, furMid, furShade) {
+    val furBrush = remember(furHighlight, furLight, furArchitectural, furCopperDeep) {
         Brush.linearGradient(
             colorStops = arrayOf(
-                0.0f to furLight,
-                0.55f to furMid,
-                1.0f to furShade
+                0.0f to furHighlight,
+                0.35f to furLight,
+                0.74f to furArchitectural,
+                1.0f to furCopperDeep
             ),
-            start = Offset(30f, 15f),
-            end = Offset(175f, 190f)
+            start = Offset(40f, 12f),
+            end = Offset(172f, 192f)
         )
     }
-    val tailBrush = remember(tailLight, tailBase) {
-        Brush.linearGradient(
-            colors = listOf(tailLight, tailBase),
-            start = Offset(90f, 60f),
-            end = Offset(195f, 185f)
+    val headCrownBrush = remember(furHighlight, furLight, furArchitectural) {
+        Brush.radialGradient(
+            colorStops = arrayOf(
+                0.0f to furHighlight.copy(alpha = 0.72f),
+                0.55f to furLight.copy(alpha = 0.25f),
+                1.0f to furArchitectural.copy(alpha = 0f)
+            ),
+            center = Offset(94f, 52f),
+            radius = 52f
         )
+    }
+    val tailBrush = remember(tailLight, tailBase, tailDeep) {
+        Brush.linearGradient(
+            colorStops = arrayOf(
+                0.0f to tailLight,
+                0.55f to tailBase,
+                1.0f to tailDeep
+            ),
+            start = Offset(92f, 65f),
+            end = Offset(192f, 188f)
+        )
+    }
+    val creamMuzzleBrush = remember(creamHighlight, cream, creamShadow) {
+        Brush.linearGradient(
+            colorStops = arrayOf(
+                0.0f to creamHighlight,
+                0.6f to cream,
+                1.0f to creamShadow
+            ),
+            start = Offset(100f, 76f),
+            end = Offset(100f, 122f)
+        )
+    }
+    val creamChestBrush = remember(creamHighlight, cream, creamShadow) {
+        Brush.linearGradient(
+            colorStops = arrayOf(
+                0.0f to creamHighlight,
+                0.5f to cream,
+                1.0f to creamShadow
+            ),
+            start = Offset(100f, 115f),
+            end = Offset(100f, 180f)
+        )
+    }
+    val surfaceRimColor = remember(isDarkSurface) {
+        if (isDarkSurface) {
+            Color(PhiPalette.RIM_DARK_SURFACE_ARGB).copy(alpha = 0.22f)
+        } else {
+            Color(PhiPalette.RIM_LIGHT_SURFACE_ARGB).copy(alpha = 0.30f)
+        }
     }
 
     val accessibilityLabel = if (isListening) {
@@ -1063,9 +1544,13 @@ fun PhiMascot(
     }
 
     Canvas(modifier = interactiveModifier) {
-        val viewScale = min(this.size.width, this.size.height) / 200f
+        val minDimPx = min(this.size.width, this.size.height)
+        val viewScale = minDimPx / 200f
         val offsetX = (this.size.width - 200f * viewScale) * 0.5f
         val offsetY = (this.size.height - 200f * viewScale) * 0.5f
+        val minDimDp = minDimPx / density
+        val lodSpec = PhiMascotLodSpec.resolve(size = size, minDimensionDp = minDimDp)
+        val isCompactLod = lodSpec.lod == PhiMascotLod.COMPACT
 
         val earsParam = PhiParametricGeometry.earAlertnessFromTilt(animEarTilt)
         headPath.reset()
@@ -1074,8 +1559,10 @@ fun PhiMascot(
         val earPeakY = PhiParametricGeometry.innerEarPeakY(earsParam)
         populateInnerEarPath(rightInnerEarPath, earPeakY, mirrorX = false)
         populateInnerEarPath(leftInnerEarPath, earPeakY, mirrorX = true)
+        populateInnerEarCavityPath(rightEarCavityPath, earPeakY, mirrorX = false)
+        populateInnerEarCavityPath(leftEarCavityPath, earPeakY, mirrorX = true)
 
-        val breathY = if (calmMode) 0f else 1.6f * sin(breathPhase)
+        val breathY = if (calmMode) 0f else (if (isCompactLod) 0.9f else 1.6f) * sin(breathPhase)
         val breathScaleX = if (calmMode) 1f else 1f + 0.010f * cos(breathPhase)
         val breathScaleY = if (calmMode) 1f else 1f - 0.007f * cos(breathPhase)
         val headCounterBob = if (calmMode) 0f else -0.9f * sin(breathPhase - 0.4f)
@@ -1085,13 +1572,15 @@ fun PhiMascot(
             4.2f * sin(tailCycle - 0.4f) * animTailEnergy +
                 1.1f * sin(2f * tailCycle - 0.8f) * (animTailEnergy - 0.5f).coerceAtLeast(0f)
         }
-        val headTiltDeg = when {
+        val rawHeadTiltDeg = when {
             calmMode -> 0f
             mood == PhiMood.CURIOUS -> 5.5f + 1.5f * sin(breathPhase)
             mood == PhiMood.THINKING -> -4.0f + 1.0f * sin(breathPhase)
+            mood == PhiMood.ERROR -> -3.2f
             mood == PhiMood.SLEEP -> -6.0f
             else -> 0.8f * sin(breathPhase)
         }
+        val headTiltDeg = lodSpec.effectiveHeadTiltDeg(rawHeadTiltDeg)
 
         // Exact Gaussian blink curve from phi_rig.js (paused when sleeping or calmMode).
         val blinkProgress = when {
@@ -1103,51 +1592,55 @@ fun PhiMascot(
             }
         }
 
+        val cobaltTone = Color(if (isDarkSurface) PhiPalette.COBALT_DARK_ARGB else PhiPalette.COBALT_LIGHT_ARGB)
+        val cobaltAltTone = Color(PhiPalette.COBALT_ALT_ARGB)
+        val emeraldTone = Color(if (isDarkSurface) PhiPalette.EMERALD_DARK_ARGB else PhiPalette.EMERALD_ALT_ARGB)
+        val emeraldBrightTone = Color(PhiPalette.EMERALD_DARK_ARGB)
+        val slateTone = Color(if (isDarkSurface) PhiPalette.SLATE_DARK_ARGB else PhiPalette.SLATE_BASE_ARGB)
+
         withTransform({
             translate(left = offsetX, top = offsetY)
             scale(scaleX = viewScale, scaleY = viewScale, pivot = Offset.Zero)
         }) {
-            // 1. Subtle mood aura behind Phi (amplified during voice capture & decode token stream).
+            // 1. Subtle mood aura behind Phi (Cool Cobalt / Emerald / Slate / Rose).
             val baseAuraAlpha = when {
-                isListening -> 0.24f + 0.14f * pulse
-                mood == PhiMood.EVOLVE || mood == PhiMood.FLOW || mood == PhiMood.SPARK -> 0.20f + 0.10f * pulse
-                mood == PhiMood.GUARD -> 0.16f + 0.08f * pulse
-                else -> 0.12f + 0.05f * pulse
+                isListening -> 0.22f + 0.12f * pulse
+                mood == PhiMood.EVOLVE || mood == PhiMood.FLOW || mood == PhiMood.SPARK -> 0.18f + 0.08f * pulse
+                mood == PhiMood.GUARD || mood == PhiMood.ERROR -> 0.15f + 0.06f * pulse
+                else -> 0.10f + 0.04f * pulse
             }
-            val auraAlpha = (baseAuraAlpha + animDecodeGlow * 0.22f).coerceIn(0f, 0.65f)
+            val auraAlpha = (baseAuraAlpha + animDecodeGlow * 0.20f).coerceIn(0f, 0.55f)
             val auraRadius = if (calmMode) 94f else (94f + animDecodeGlow * 5f)
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(accentColor.copy(alpha = auraAlpha), Color.Transparent),
-                    center = Offset(100f, 104f),
+                    center = Offset(100f, 102f),
                     radius = auraRadius
                 ),
                 radius = auraRadius,
-                center = Offset(100f, 104f)
+                center = Offset(100f, 102f)
             )
 
-            // 1a. 16-band organic radial soundwave halo while listening (calm static ring under calmMode).
+            // 1a. 16-band organic radial soundwave halo while listening (Emerald + Cobalt peaks, zero yellow).
             if (isListening) {
-                val emerald = Color(0xFF10B981)
-                val mint = Color(0xFF34D399)
                 if (calmMode) {
                     drawCircle(
-                        color = emerald.copy(alpha = 0.55f),
+                        color = emeraldTone.copy(alpha = 0.55f),
                         radius = 84f,
                         center = Offset(100f, 104f),
-                        style = Stroke(width = if (size == PhiMascotSize.HERO) 2.0f else 3.0f)
+                        style = Stroke(width = if (!isCompactLod) 2.0f else 3.0f)
                     )
                 } else {
                     drawCircle(
-                        color = emerald.copy(alpha = 0.24f),
+                        color = emeraldTone.copy(alpha = 0.24f),
                         radius = 80f,
                         center = Offset(100f, 104f),
                         style = Stroke(width = 1.0f)
                     )
                     val bandCount = LiquidSubstrateMotion.HALO_BAND_COUNT
                     val baseR = 80.5f
-                    val maxExt = if (size == PhiMascotSize.HERO) 16.5f else 13f
-                    val barStroke = if (size == PhiMascotSize.HERO) 3.2f else 4.2f
+                    val maxExt = if (!isCompactLod) 16.5f else 13f
+                    val barStroke = if (!isCompactLod) 3.2f else 4.2f
                     for (idx in 0 until bandCount) {
                         val angle = ((idx.toDouble() / bandCount.toDouble()) * 2.0 * PI - PI * 0.5).toFloat()
                         val rawBand = animHaloBands.getOrElse(idx) { 0f }
@@ -1158,9 +1651,9 @@ fun PhiMascot(
                         val start = Offset(100f + cos(angle) * innerR, 104f + sin(angle) * innerR)
                         val end = Offset(100f + cos(angle) * outerR, 104f + sin(angle) * outerR)
                         val barColor = when {
-                            energy > 0.62f -> spark
-                            idx % 2 == 0 -> emerald
-                            else -> mint
+                            energy > 0.62f -> cobaltAltTone
+                            idx % 2 == 0 -> emeraldTone
+                            else -> emeraldBrightTone
                         }
                         drawLine(
                             color = barColor.copy(alpha = (0.42f + 0.54f * energy).coerceIn(0f, 1f)),
@@ -1173,9 +1666,9 @@ fun PhiMascot(
                 }
             }
 
-            // 1b. Rotating golden/accent routing spark ring while thinking / evolving / streaming.
-            if (mood == PhiMood.THINKING || mood == PhiMood.EVOLVE || mood == PhiMood.FLOW) {
-                val ringColor = if (mood == PhiMood.THINKING) accentColor else spark
+            // 1b. Rotating Steel-Cobalt & Slate routing ring while thinking / evolving / streaming / peripheral.
+            if (mood == PhiMood.THINKING || mood == PhiMood.EVOLVE || mood == PhiMood.FLOW || mood == PhiMood.CURIOUS) {
+                val ringColor = if (mood == PhiMood.CURIOUS) cobaltAltTone else cobaltTone
                 if (calmMode) {
                     drawCircle(
                         color = ringColor.copy(alpha = 0.45f),
@@ -1196,7 +1689,7 @@ fun PhiMascot(
                             style = Stroke(width = 1.6f, cap = StrokeCap.Round, pathEffect = dashEffect)
                         )
                         drawCircle(
-                            color = Color(PhiPalette.SAGE_ARGB).copy(alpha = 0.65f),
+                            color = slateTone.copy(alpha = 0.55f),
                             radius = 92f,
                             center = Offset(100f, 104f),
                             style = Stroke(
@@ -1204,7 +1697,7 @@ fun PhiMascot(
                                 pathEffect = PathEffect.dashPathEffect(floatArrayOf(20f, 8f, 4f, 8f), 0f)
                             )
                         )
-                        // 3 luminous orbital routing sparks
+                        // 3 luminous orbital routing nodes
                         for (sparkIdx in 0 until 3) {
                             val theta = ((sparkIdx.toDouble() / 3.0) * 2.0 * PI).toFloat()
                             val sx = 100f + cos(theta) * 84f
@@ -1219,203 +1712,354 @@ fun PhiMascot(
                 }
             }
 
-            // 2. Body + Tail Group with thoracic breathing about (100, 152).
+            // Dual-scale LOD transform: bust/head-focused crop inside compact ~48-56dp orb.
             withTransform({
-                translate(left = 0f, top = breathY)
-                scale(scaleX = breathScaleX, scaleY = breathScaleY, pivot = Offset(100f, 152f))
+                translate(left = lodSpec.targetCenterX, top = lodSpec.targetCenterY)
+                scale(scaleX = lodSpec.zoom, scaleY = lodSpec.zoom, pivot = Offset.Zero)
+                translate(left = -lodSpec.pivotX, top = -lodSpec.pivotY)
             }) {
-                // Golden-spiral tail rotated about TAIL_PIVOT.
-                withTransform({
-                    rotate(
-                        degrees = tailSwayDeg,
-                        pivot = Offset(
-                            PhiParametricGeometry.TAIL_PIVOT.first.toFloat(),
-                            PhiParametricGeometry.TAIL_PIVOT.second.toFloat()
-                        )
+                // Ground contact shadow (Hero LOD only)
+                if (lodSpec.showSubPixelDetails) {
+                    drawOval(
+                        brush = Brush.radialGradient(
+                            colors = listOf(ink.copy(alpha = if (isDarkSurface) 0.34f else 0.14f), Color.Transparent),
+                            center = Offset(104f, 190f),
+                            radius = 48f
+                        ),
+                        topLeft = Offset(56f, 178f),
+                        size = Size(96f, 20f)
                     )
-                }) {
-                    drawPath(path = tailRibbonPath, brush = tailBrush)
-                    drawPath(path = tailTipPath, color = cream)
                 }
 
-                // Seated superellipse body, cream chest patch, haunch & toe lines.
-                drawPath(path = bodyPath, brush = furBrush)
-                drawPath(path = chestPath, color = cream)
-                drawPath(
-                    path = haunchPath,
-                    color = tailBase.copy(alpha = 0.70f),
-                    style = Stroke(width = 0.92f, cap = StrokeCap.Round)
-                )
-                drawPath(
-                    path = toesPath,
-                    color = tailBase,
-                    style = Stroke(width = 0.92f, cap = StrokeCap.Round)
-                )
-
-                // 3. Head Group with lagged counter-bob & neck pivot.
-                val neckPivot = Offset(
-                    PhiParametricGeometry.NECK.first.toFloat(),
-                    PhiParametricGeometry.NECK.second.toFloat()
-                )
+                // 2. Body + Tail Group with thoracic breathing about (100, 152).
                 withTransform({
-                    translate(left = 0f, top = headCounterBob)
-                    rotate(degrees = headTiltDeg, pivot = neckPivot)
+                    translate(left = 0f, top = breathY)
+                    scale(scaleX = breathScaleX, scaleY = breathScaleY, pivot = Offset(100f, 152f))
                 }) {
-                    drawPath(path = headPath, brush = furBrush)
-                    drawPath(path = leftInnerEarPath, color = tailBase)
-                    drawPath(path = rightInnerEarPath, color = tailBase)
-                    drawPath(path = muzzlePath, color = cream)
-                    drawPath(path = nosePath, color = ink)
-
-                    // Ear equalizer bars (reacting to live mic audioLevel or speech).
-                    val speakingActive = viseme != PhiViseme.REST
-                    val eqIntensity = when {
-                        isListening && clampedAudio > 0.02f -> (0.35f + 0.65f * clampedAudio).coerceIn(0f, 1f)
-                        isListening -> 0.55f + 0.45f * pulse
-                        speakingActive -> 0.85f
-                        else -> 0.25f
+                    // Golden-spiral tail rotated about TAIL_PIVOT.
+                    withTransform({
+                        rotate(
+                            degrees = tailSwayDeg,
+                            pivot = Offset(
+                                PhiParametricGeometry.TAIL_PIVOT.first.toFloat(),
+                                PhiParametricGeometry.TAIL_PIVOT.second.toFloat()
+                            )
+                        )
+                    }) {
+                        drawPath(path = tailRibbonPath, brush = tailBrush)
+                        drawPath(path = tailTipPath, brush = creamChestBrush)
+                        drawPath(
+                            path = tailRibbonPath,
+                            color = surfaceRimColor,
+                            style = Stroke(width = 0.85f * lodSpec.strokeScale, join = StrokeJoin.Round)
+                        )
                     }
-                    drawEarEqualizerBars(
-                        cream = cream,
-                        spark = spark,
-                        intensity = eqIntensity,
-                        pulse = pulse
+
+                    // Seated superellipse body, cream chest patch, chin shadow & hero-only haunch/toe details.
+                    drawPath(path = bodyPath, brush = furBrush)
+                    drawPath(path = chestPath, brush = creamChestBrush)
+                    drawPath(
+                        path = bodyPath,
+                        color = surfaceRimColor,
+                        style = Stroke(width = 0.9f * lodSpec.strokeScale, join = StrokeJoin.Round)
                     )
-
-                    // Brows
-                    val eyeLX = PhiParametricGeometry.EYE_LEFT.first.toFloat()
-                    val eyeLY = PhiParametricGeometry.EYE_LEFT.second.toFloat()
-                    val eyeRX = PhiParametricGeometry.EYE_RIGHT.first.toFloat()
-                    val eyeRY = PhiParametricGeometry.EYE_RIGHT.second.toFloat()
-
-                    leftBrowPath.reset()
-                    leftBrowPath.moveTo(eyeLX - 7f, eyeLY - 7.5f)
-                    leftBrowPath.quadraticTo(eyeLX, eyeLY - 11f, eyeLX + 7f, eyeLY - 7.5f)
-                    withTransform({
-                        translate(left = 0f, top = -animBrowLift)
-                        rotate(degrees = -animBrowAngle, pivot = Offset(eyeLX, eyeLY - 8f))
-                    }) {
-                        drawPath(
-                            path = leftBrowPath,
-                            color = ink,
-                            style = Stroke(width = 2.0f, cap = StrokeCap.Round)
-                        )
-                    }
-
-                    rightBrowPath.reset()
-                    rightBrowPath.moveTo(eyeRX - 7f, eyeRY - 7.5f)
-                    rightBrowPath.quadraticTo(eyeRX, eyeRY - 11f, eyeRX + 7f, eyeRY - 7.5f)
-                    withTransform({
-                        translate(left = 0f, top = -animBrowLift - animBrowAsym)
-                        rotate(degrees = animBrowAngle, pivot = Offset(eyeRX, eyeRY - 8f))
-                    }) {
-                        drawPath(
-                            path = rightBrowPath,
-                            color = ink,
-                            style = Stroke(width = 2.0f, cap = StrokeCap.Round)
-                        )
-                    }
-
-                    // Almond eyes + catchlights + fur eyelids + happy eye arcs.
-                    val pupil = animPupilScale.coerceIn(0.4f, 1.8f)
-                    val rx = 2.6f * pupil
-                    val ry = 4.2f * (1f + (pupil - 1f) * 0.25f)
-                    val lidCoverage = max(
-                        max(1f - animEyeOpen.coerceIn(0f, 1f), blinkProgress),
-                        animEyeArc.coerceIn(0f, 1f)
+                    // Chin / neck occlusion shadow beneath head
+                    drawOval(
+                        brush = Brush.radialGradient(
+                            colors = listOf(neckShadowColor.copy(alpha = 0.34f), Color.Transparent),
+                            center = Offset(100f, 121f),
+                            radius = 24f
+                        ),
+                        topLeft = Offset(76f, 111f),
+                        size = Size(48f, 20f)
                     )
-                    val lidHeight = lidCoverage * 13f
-
-                    drawPhiEye(eyeLX, eyeLY, rx, ry, lidHeight, ink, cream, furBrush)
-                    drawPhiEye(eyeRX, eyeRY, rx, ry, lidHeight, ink, cream, furBrush)
-
-                    if (animEyeArc > 0.04f) {
-                        eyeArcsPath.reset()
-                        eyeArcsPath.moveTo(eyeLX - 4.6f, eyeLY + 2f)
-                        eyeArcsPath.quadraticTo(eyeLX, eyeLY - 4.6f, eyeLX + 4.6f, eyeLY + 2f)
-                        eyeArcsPath.moveTo(eyeRX - 4.6f, eyeRY + 2f)
-                        eyeArcsPath.quadraticTo(eyeRX, eyeRY - 4.6f, eyeRX + 4.6f, eyeRY + 2f)
+                    if (lodSpec.showSubPixelDetails) {
                         drawPath(
-                            path = eyeArcsPath,
-                            color = ink.copy(alpha = animEyeArc.coerceIn(0f, 1f)),
-                            style = Stroke(width = 1.9f, cap = StrokeCap.Round)
+                            path = haunchPath,
+                            color = tailDeep.copy(alpha = 0.58f),
+                            style = Stroke(width = 0.95f, cap = StrokeCap.Round)
+                        )
+                        drawPath(
+                            path = toesPath,
+                            color = tailDeep.copy(alpha = 0.78f),
+                            style = Stroke(width = 0.95f, cap = StrokeCap.Round)
                         )
                     }
 
-                    // Preston Blair 10-viseme mouth articulation.
-                    val mouthShiftX = (PhiParametricGeometry.MOUTH_CENTRE.first - 100.0).toFloat()
-                    val mouthShiftY = (PhiParametricGeometry.MOUTH_CENTRE.second - 103.0).toFloat()
+                    // 3. Head Group with lagged counter-bob & neck pivot.
+                    val neckPivot = Offset(
+                        PhiParametricGeometry.NECK.first.toFloat(),
+                        PhiParametricGeometry.NECK.second.toFloat()
+                    )
                     withTransform({
-                        translate(left = mouthShiftX, top = mouthShiftY)
+                        translate(left = 0f, top = headCounterBob)
+                        rotate(degrees = headTiltDeg, pivot = neckPivot)
                     }) {
-                        val w = animMouthHalfW
-                        val cy = 103f
-                        val top = animMouthTopY
-                        val bottom = animMouthBottomY
-                        val round = animMouthRound
-
-                        mouthCavityPath.reset()
-                        mouthCavityPath.moveTo(100f - w, cy)
-                        mouthCavityPath.cubicTo(100f - w, top, 100f - w * round, top, 100f, top)
-                        mouthCavityPath.cubicTo(100f + w * round, top, 100f + w, top, 100f + w, cy)
-                        mouthCavityPath.cubicTo(100f + w, bottom, 100f + w * round, bottom, 100f, bottom)
-                        mouthCavityPath.cubicTo(100f - w * round, bottom, 100f - w, bottom, 100f - w, cy)
-                        mouthCavityPath.close()
-
-                        if (abs(bottom - top) > 0.35f) {
-                            drawPath(path = mouthCavityPath, color = mouthCavityColor)
-                        }
-
-                        if (animTongueAlpha > 0.03f) {
-                            mouthTonguePath.reset()
-                            mouthTonguePath.moveTo(100f - animTongueWidth, animTongueY)
-                            mouthTonguePath.quadraticTo(100f, animTongueY - 2f, 100f + animTongueWidth, animTongueY)
-                            mouthTonguePath.quadraticTo(100f, bottom, 100f - animTongueWidth, animTongueY)
-                            mouthTonguePath.close()
-                            drawPath(
-                                path = mouthTonguePath,
-                                color = mouthTongueColor.copy(alpha = animTongueAlpha.coerceIn(0f, 1f))
-                            )
-                        }
-
-                        if (animTeethAlpha > 0.03f) {
-                            drawLine(
-                                color = cream.copy(alpha = animTeethAlpha.coerceIn(0f, 1f)),
-                                start = Offset(100f - w * 0.72f, top + 1f),
-                                end = Offset(100f + w * 0.72f, top + 1f),
-                                strokeWidth = 1.6f,
-                                cap = StrokeCap.Round
-                            )
-                        }
-
-                        if (viseme == PhiViseme.REST && abs(animSmile) > 0.02f) {
-                            val curve = animSmile * 7f
-                            val half = 8.5f
-                            mouthLipPath.reset()
-                            mouthLipPath.moveTo(100f - half, cy - curve * 0.3f)
-                            mouthLipPath.quadraticTo(100f, cy + curve, 100f + half, cy - curve * 0.3f)
-                            drawPath(
-                                path = mouthLipPath,
-                                color = ink,
-                                style = Stroke(width = 1.5f, cap = StrokeCap.Round)
-                            )
-                        } else {
-                            drawPath(
-                                path = mouthCavityPath,
-                                color = ink,
-                                style = Stroke(width = 1.5f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-                            )
-                        }
-                    }
-
-                    // 4. Mood-specific accessories from phi_expression.js.
-                    if (!thermalThrottled || spec.accessory != "sparkles") {
-                        drawPhiAccessory(
-                            accessory = spec.accessory,
-                            accent = accentColor,
-                            pulse = pulse,
-                            scratchPath = accessoryPath
+                        // Head silhouette + forehead crown light + crisp Light/Dark rim separation
+                        drawPath(path = headPath, brush = furBrush)
+                        drawPath(path = headPath, brush = headCrownBrush)
+                        drawPath(
+                            path = headPath,
+                            color = surfaceRimColor,
+                            style = Stroke(width = 1.0f * lodSpec.strokeScale, join = StrokeJoin.Round)
                         )
+
+                        // Layered inner ear cavities + cream fur tuft accents
+                        drawPath(path = leftInnerEarPath, color = tailBase)
+                        drawPath(path = rightInnerEarPath, color = tailBase)
+                        drawPath(path = leftEarCavityPath, color = tailDeep.copy(alpha = 0.72f))
+                        drawPath(path = rightEarCavityPath, color = tailDeep.copy(alpha = 0.72f))
+
+                        // Sculpted muzzle + subtle cheek-ruff contour
+                        drawPath(path = muzzlePath, brush = creamMuzzleBrush)
+                        drawPath(
+                            path = muzzlePath,
+                            color = surfaceRimColor.copy(alpha = surfaceRimColor.alpha * 0.75f),
+                            style = Stroke(width = 0.75f * lodSpec.strokeScale, join = StrokeJoin.Round)
+                        )
+
+                        // Nose + soft bridge highlight
+                        drawPath(
+                            path = nosePath,
+                            brush = Brush.radialGradient(
+                                colors = listOf(ink, pupilColor),
+                                center = Offset(100f, 107.2f),
+                                radius = 4.5f
+                            )
+                        )
+                        drawOval(
+                            color = noseHighlightColor.copy(alpha = 0.60f),
+                            topLeft = Offset(97.9f, 105.5f),
+                            size = Size(2.4f, 1.15f)
+                        )
+
+                        // Ear equalizer bars (Hero scale only — avoids sub-pixel specks in 52dp Orb)
+                        if (lodSpec.showSubPixelDetails) {
+                            val speakingActive = viseme != PhiViseme.REST
+                            val eqIntensity = when {
+                                isListening && clampedAudio > 0.02f -> (0.35f + 0.65f * clampedAudio).coerceIn(0f, 1f)
+                                isListening -> 0.55f + 0.45f * pulse
+                                speakingActive -> 0.85f
+                                else -> 0.25f
+                            }
+                            drawEarEqualizerBars(
+                                cream = creamHighlight,
+                                activeAccent = if (isListening) emeraldTone else cobaltAltTone,
+                                intensity = eqIntensity,
+                                pulse = pulse
+                            )
+                        }
+
+                        // Brows (per-eye angle & lift, scaled cleanly for Hero & Compact Orb)
+                        val eyeLX = PhiParametricGeometry.EYE_LEFT.first.toFloat()
+                        val eyeLY = PhiParametricGeometry.EYE_LEFT.second.toFloat()
+                        val eyeRX = PhiParametricGeometry.EYE_RIGHT.first.toFloat()
+                        val eyeRY = PhiParametricGeometry.EYE_RIGHT.second.toFloat()
+                        val fScale = lodSpec.featureScale
+                        val sScale = lodSpec.strokeScale
+                        val browSpan = 7.4f * fScale
+                        val browYOffset = 8.4f * fScale
+                        val browArchOffset = 12.2f * fScale
+
+                        leftBrowPath.reset()
+                        leftBrowPath.moveTo(eyeLX - browSpan, eyeLY - browYOffset)
+                        leftBrowPath.quadraticTo(eyeLX, eyeLY - browArchOffset, eyeLX + browSpan, eyeLY - browYOffset)
+                        withTransform({
+                            translate(left = 0f, top = -animBrowLiftL * fScale)
+                            rotate(degrees = -animBrowAngleL, pivot = Offset(eyeLX, eyeLY - browYOffset))
+                        }) {
+                            drawPath(
+                                path = leftBrowPath,
+                                color = ink,
+                                style = Stroke(width = 2.0f * sScale, cap = StrokeCap.Round)
+                            )
+                        }
+
+                        rightBrowPath.reset()
+                        rightBrowPath.moveTo(eyeRX - browSpan, eyeRY - browYOffset)
+                        rightBrowPath.quadraticTo(eyeRX, eyeRY - browArchOffset, eyeRX + browSpan, eyeRY - browYOffset)
+                        withTransform({
+                            translate(left = 0f, top = -animBrowLiftR * fScale)
+                            rotate(degrees = animBrowAngleR, pivot = Offset(eyeRX, eyeRY - browYOffset))
+                        }) {
+                            drawPath(
+                                path = rightBrowPath,
+                                color = ink,
+                                style = Stroke(width = 2.0f * sScale, cap = StrokeCap.Round)
+                            )
+                        }
+
+                        // Lifelike almond eyes (sclera, copper iris, pupil, dual catchlights, curved eyelids)
+                        val pupil = animPupilScale.coerceIn(0.6f, 1.5f)
+                        val lidCoverageL = max(
+                            max(1f - animEyeOpenL.coerceIn(0f, 1f), blinkProgress),
+                            animEyeArc.coerceIn(0f, 1f)
+                        )
+                        val lidCoverageR = max(
+                            max(1f - animEyeOpenR.coerceIn(0f, 1f), blinkProgress),
+                            animEyeArc.coerceIn(0f, 1f)
+                        )
+
+                        if (animEyeArc < 0.88f) {
+                            drawPhiEye(
+                                cx = eyeLX,
+                                cy = eyeLY,
+                                featureScale = fScale,
+                                strokeScale = sScale,
+                                pupilScale = pupil,
+                                gazeX = animGazeX,
+                                gazeY = animGazeY,
+                                lidCoverage = lidCoverageL,
+                                lidSlope = animLidSlopeL,
+                                isDarkSurface = isDarkSurface,
+                                sclera = scleraColor,
+                                scleraShadow = scleraShadowColor,
+                                irisOuter = irisOuterColor,
+                                irisInner = irisInnerColor,
+                                pupilColor = pupilColor,
+                                catchlightColor = creamHighlight,
+                                ink = ink,
+                                furBrush = furBrush,
+                                almondPath = eyeAlmondPath,
+                                lidPath = eyeLidPath,
+                                lashPath = eyeLashPath
+                            )
+                            drawPhiEye(
+                                cx = eyeRX,
+                                cy = eyeRY,
+                                featureScale = fScale,
+                                strokeScale = sScale,
+                                pupilScale = pupil,
+                                gazeX = animGazeX,
+                                gazeY = animGazeY,
+                                lidCoverage = lidCoverageR,
+                                lidSlope = animLidSlopeR,
+                                isDarkSurface = isDarkSurface,
+                                sclera = scleraColor,
+                                scleraShadow = scleraShadowColor,
+                                irisOuter = irisOuterColor,
+                                irisInner = irisInnerColor,
+                                pupilColor = pupilColor,
+                                catchlightColor = creamHighlight,
+                                ink = ink,
+                                furBrush = furBrush,
+                                almondPath = eyeAlmondPath,
+                                lidPath = eyeLidPath,
+                                lashPath = eyeLashPath
+                            )
+                        }
+
+                        if (animEyeArc > 0.04f) {
+                            val arcW = 5.4f * fScale
+                            val arcLift = 5.2f * fScale
+                            eyeArcsPath.reset()
+                            eyeArcsPath.moveTo(eyeLX - arcW, eyeLY + 2.0f * fScale)
+                            eyeArcsPath.quadraticTo(eyeLX, eyeLY - arcLift, eyeLX + arcW, eyeLY + 2.0f * fScale)
+                            eyeArcsPath.moveTo(eyeRX - arcW, eyeRY + 2.0f * fScale)
+                            eyeArcsPath.quadraticTo(eyeRX, eyeRY - arcLift, eyeRX + arcW, eyeRY + 2.0f * fScale)
+                            drawPath(
+                                path = eyeArcsPath,
+                                color = ink.copy(alpha = animEyeArc.coerceIn(0f, 1f)),
+                                style = Stroke(width = 2.0f * sScale, cap = StrokeCap.Round)
+                            )
+                        }
+
+                        // Muzzle `:3` philtrum line connecting nose base to upper lip
+                        drawLine(
+                            color = ink.copy(alpha = 0.72f),
+                            start = Offset(100f, mascotY(-0.008)),
+                            end = Offset(100f, mascotY(0.022)),
+                            strokeWidth = 1.15f * sScale,
+                            cap = StrokeCap.Round
+                        )
+
+                        // Preston Blair 10-viseme mouth articulation + nuanced REST smirk/contour.
+                        val mouthShiftX = (PhiParametricGeometry.MOUTH_CENTRE.first - 100.0).toFloat()
+                        val mouthShiftY = (PhiParametricGeometry.MOUTH_CENTRE.second - 103.0).toFloat()
+                        withTransform({
+                            translate(left = mouthShiftX, top = mouthShiftY)
+                            scale(scaleX = fScale, scaleY = fScale, pivot = Offset(100f, 103f))
+                        }) {
+                            val w = animMouthHalfW
+                            val cy = 103f
+                            val top = animMouthTopY
+                            val bottom = animMouthBottomY
+                            val round = animMouthRound
+
+                            mouthCavityPath.reset()
+                            mouthCavityPath.moveTo(100f - w, cy)
+                            mouthCavityPath.cubicTo(100f - w, top, 100f - w * round, top, 100f, top)
+                            mouthCavityPath.cubicTo(100f + w * round, top, 100f + w, top, 100f + w, cy)
+                            mouthCavityPath.cubicTo(100f + w, bottom, 100f + w * round, bottom, 100f, bottom)
+                            mouthCavityPath.cubicTo(100f - w * round, bottom, 100f - w, bottom, 100f - w, cy)
+                            mouthCavityPath.close()
+
+                            if (abs(bottom - top) > 0.35f) {
+                                drawPath(path = mouthCavityPath, color = mouthCavityColor)
+                            }
+
+                            if (animTongueAlpha > 0.03f) {
+                                mouthTonguePath.reset()
+                                mouthTonguePath.moveTo(100f - animTongueWidth, animTongueY)
+                                mouthTonguePath.quadraticTo(100f, animTongueY - 2f, 100f + animTongueWidth, animTongueY)
+                                mouthTonguePath.quadraticTo(100f, bottom, 100f - animTongueWidth, animTongueY)
+                                mouthTonguePath.close()
+                                drawPath(
+                                    path = mouthTonguePath,
+                                    color = mouthTongueColor.copy(alpha = animTongueAlpha.coerceIn(0f, 1f))
+                                )
+                            }
+
+                            if (animTeethAlpha > 0.03f) {
+                                drawLine(
+                                    color = creamHighlight.copy(alpha = animTeethAlpha.coerceIn(0f, 1f)),
+                                    start = Offset(100f - w * 0.72f, top + 1f),
+                                    end = Offset(100f + w * 0.72f, top + 1f),
+                                    strokeWidth = 1.6f,
+                                    cap = StrokeCap.Round
+                                )
+                            }
+
+                            if (viseme == PhiViseme.REST && (abs(animSmile) > 0.02f || abs(animSmirkSkew) > 0.04f)) {
+                                val curve = animSmile * 6.5f
+                                val half = 8.8f
+                                val leftCornerY = cy - curve * 0.25f + animSmirkSkew * 2.2f
+                                val rightCornerY = cy - curve * 0.25f - animSmirkSkew * 2.8f
+                                val ctrlY = cy + curve * 0.85f + animSmirkSkew * 0.6f
+                                mouthLipPath.reset()
+                                mouthLipPath.moveTo(100f - half, leftCornerY)
+                                mouthLipPath.quadraticTo(100f, ctrlY, 100f + half, rightCornerY)
+                                drawPath(
+                                    path = mouthLipPath,
+                                    color = ink,
+                                    style = Stroke(width = 1.55f * (sScale / fScale), cap = StrokeCap.Round)
+                                )
+                            } else {
+                                drawPath(
+                                    path = mouthCavityPath,
+                                    color = ink,
+                                    style = Stroke(
+                                        width = 1.5f * (sScale / fScale),
+                                        cap = StrokeCap.Round,
+                                        join = StrokeJoin.Round
+                                    )
+                                )
+                            }
+                        }
+
+                        // 4. Mood-specific accessories (Hero LOD or critical non-cluttered compact badges, Cobalt/Emerald/Slate/Rose).
+                        if ((!thermalThrottled || spec.accessory != "sparkles") &&
+                            (lodSpec.showSubPixelDetails || spec.accessory in setOf("reticle", "shield", "sparkles"))
+                        ) {
+                            drawPhiAccessory(
+                                accessory = spec.accessory,
+                                cobalt = cobaltTone,
+                                emerald = emeraldTone,
+                                slate = slateTone,
+                                pulse = pulse,
+                                scratchPath = accessoryPath
+                            )
+                        }
                     }
                 }
             }
@@ -1441,6 +2085,15 @@ private fun populateInnerEarPath(path: Path, peakY: Double, mirrorX: Boolean) {
     path.moveTo(mascotX(s * 0.415), mascotY(peakY + 0.14))
     path.quadraticTo(mascotX(s * 0.65), mascotY(-0.84), mascotX(s * 0.57), mascotY(-0.69))
     path.quadraticTo(mascotX(s * 0.46), mascotY(-0.73), mascotX(s * 0.415), mascotY(-0.855))
+    path.close()
+}
+
+private fun populateInnerEarCavityPath(path: Path, peakY: Double, mirrorX: Boolean) {
+    val s = if (mirrorX) -1.0 else 1.0
+    path.reset()
+    path.moveTo(mascotX(s * 0.44), mascotY(peakY + 0.22))
+    path.quadraticTo(mascotX(s * 0.59), mascotY(-0.82), mascotX(s * 0.535), mascotY(-0.71))
+    path.quadraticTo(mascotX(s * 0.465), mascotY(-0.74), mascotX(s * 0.44), mascotY(-0.82))
     path.close()
 }
 
@@ -1482,39 +2135,153 @@ private fun buildToesPath(): Path = Path().apply {
     quadraticTo(mascotX(0.18), mascotY(0.991), mascotX(0.24), mascotY(1.014))
 }
 
+/**
+ * Lifelike almond eye with sclera shadow, layered copper iris, pupil, dual catchlights,
+ * and a curved upper-lash eyelid polygon (replacing the flat rectangular eyelid box).
+ */
 private fun DrawScope.drawPhiEye(
     cx: Float,
     cy: Float,
-    rx: Float,
-    ry: Float,
-    lidHeight: Float,
+    featureScale: Float,
+    strokeScale: Float,
+    pupilScale: Float,
+    gazeX: Float,
+    gazeY: Float,
+    lidCoverage: Float,
+    lidSlope: Float,
+    isDarkSurface: Boolean,
+    sclera: Color,
+    scleraShadow: Color,
+    irisOuter: Color,
+    irisInner: Color,
+    pupilColor: Color,
+    catchlightColor: Color,
     ink: Color,
-    cream: Color,
-    furBrush: Brush
+    furBrush: Brush,
+    almondPath: Path,
+    lidPath: Path,
+    lashPath: Path
 ) {
-    drawOval(
-        color = ink,
-        topLeft = Offset(cx - rx, cy - ry),
-        size = Size(rx * 2f, ry * 2f)
+    val rx = 4.7f * featureScale
+    val ry = 5.2f * featureScale
+
+    almondPath.reset()
+    almondPath.moveTo(cx - rx, cy + 0.3f * featureScale)
+    almondPath.cubicTo(
+        cx - rx * 0.55f,
+        cy - ry * 1.08f,
+        cx + rx * 0.55f,
+        cy - ry * 1.08f,
+        cx + rx,
+        cy + 0.1f * featureScale
     )
-    drawCircle(
-        color = cream.copy(alpha = 0.92f),
-        radius = 0.85f,
-        center = Offset(cx + 1.05f, cy - 1.7f)
+    almondPath.cubicTo(
+        cx + rx * 0.52f,
+        cy + ry * 0.96f,
+        cx - rx * 0.52f,
+        cy + ry * 0.96f,
+        cx - rx,
+        cy + 0.3f * featureScale
     )
-    if (lidHeight > 0.1f) {
-        drawRoundRect(
-            brush = furBrush,
-            topLeft = Offset(cx - 5.2f, cy - 6.4f),
-            size = Size(10.4f, lidHeight),
-            cornerRadius = CornerRadius(2.4f, 2.4f)
+    almondPath.close()
+
+    clipPath(almondPath) {
+        // 1. Sclera + subtle top ambient shadow
+        drawRect(
+            brush = Brush.verticalGradient(
+                colorStops = arrayOf(
+                    0.0f to scleraShadow,
+                    0.32f to sclera,
+                    1.0f to sclera
+                ),
+                startY = cy - ry,
+                endY = cy + ry
+            ),
+            topLeft = Offset(cx - rx - 1f, cy - ry - 1f),
+            size = Size((rx + 1f) * 2f, (ry + 1f) * 2f)
         )
+
+        // 2. Layered iris shifted by live gaze
+        val irisR = 3.2f * featureScale
+        val irisX = cx + gazeX * featureScale * 0.85f
+        val irisY = cy + gazeY * featureScale * 0.85f
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(irisInner, irisOuter),
+                center = Offset(irisX, irisY + irisR * 0.15f),
+                radius = irisR
+            ),
+            radius = irisR,
+            center = Offset(irisX, irisY)
+        )
+        drawCircle(
+            color = pupilColor.copy(alpha = 0.42f),
+            radius = irisR,
+            center = Offset(irisX, irisY),
+            style = Stroke(width = 0.7f * strokeScale)
+        )
+
+        // 3. Crisp pupil
+        val pupilR = (1.68f * featureScale * pupilScale).coerceIn(1.1f, irisR * 0.82f)
+        drawCircle(
+            color = pupilColor,
+            radius = pupilR,
+            center = Offset(irisX, irisY)
+        )
+
+        // 4. Dual catchlights
+        drawCircle(
+            color = catchlightColor.copy(alpha = 0.96f),
+            radius = 1.05f * featureScale,
+            center = Offset(irisX + irisR * 0.36f, irisY - irisR * 0.36f)
+        )
+        drawCircle(
+            color = catchlightColor.copy(alpha = 0.72f),
+            radius = 0.48f * featureScale,
+            center = Offset(irisX - irisR * 0.34f, irisY + irisR * 0.34f)
+        )
+
+        // 5. Curved upper eyelid polygon (zero drawRoundRect box)
+        val clampedLid = lidCoverage.coerceIn(0f, 1f)
+        if (clampedLid > 0.02f) {
+            val lidEdgeY = (cy - ry * 0.98f) + clampedLid * (ry * 1.98f)
+            val slopeOffset = lidSlope * rx * 0.75f
+            val leftLidY = lidEdgeY - slopeOffset
+            val rightLidY = lidEdgeY + slopeOffset
+            val midLidY = lidEdgeY - (1f - clampedLid) * 1.25f * featureScale
+            val topPad = cy - ry * 1.5f
+
+            lidPath.reset()
+            lidPath.moveTo(cx - rx - 1.5f, topPad)
+            lidPath.lineTo(cx + rx + 1.5f, topPad)
+            lidPath.lineTo(cx + rx + 1.5f, rightLidY)
+            lidPath.quadraticTo(cx, midLidY, cx - rx - 1.5f, leftLidY)
+            lidPath.close()
+            drawPath(path = lidPath, brush = furBrush)
+
+            // Curved upper-lash stroke along eyelid margin
+            lashPath.reset()
+            lashPath.moveTo(cx - rx - 0.5f, leftLidY)
+            lashPath.quadraticTo(cx, midLidY, cx + rx + 0.5f, rightLidY)
+            drawPath(
+                path = lashPath,
+                color = ink.copy(alpha = 0.90f),
+                style = Stroke(width = 1.35f * strokeScale, cap = StrokeCap.Round)
+            )
+        }
     }
+
+    // 6. Subtle upper-lash & lower-lid contour around almond eye
+    drawPath(
+        path = almondPath,
+        color = ink.copy(alpha = if (isDarkSurface) 0.55f else 0.72f),
+        style = Stroke(width = 0.95f * strokeScale, join = StrokeJoin.Round)
+    )
 }
 
 private fun DrawScope.drawEarEqualizerBars(
     cream: Color,
-    spark: Color,
+    activeAccent: Color,
     intensity: Float,
     pulse: Float
 ) {
@@ -1522,12 +2289,12 @@ private fun DrawScope.drawEarEqualizerBars(
     val leftBars = listOf(
         Triple(57.5f, 47f, cream),
         Triple(58.5f, 51f, cream),
-        Triple(59.5f, 55f, spark)
+        Triple(59.5f, 55f, activeAccent)
     )
     val rightBars = listOf(
         Triple(138.9f, 47f, cream),
         Triple(137.9f, 51f, cream),
-        Triple(136.9f, 55f, spark)
+        Triple(136.9f, 55f, activeAccent)
     )
     leftBars.forEachIndexed { idx, (x, y, color) ->
         val alpha = (intensity - idx * 0.12f + pulse * 0.15f).coerceIn(0.2f, 0.95f)
@@ -1551,82 +2318,84 @@ private fun DrawScope.drawEarEqualizerBars(
 
 private fun DrawScope.drawPhiAccessory(
     accessory: String?,
-    accent: Color,
+    cobalt: Color,
+    emerald: Color,
+    slate: Color,
     pulse: Float,
     scratchPath: Path
 ) {
     when (accessory) {
         "thoughts" -> {
             val bob = -1.5f * pulse
-            val c = Color(0xFFA78BFA).copy(alpha = 0.9f)
+            val c = cobalt.copy(alpha = 0.88f)
             drawCircle(c, radius = 2.4f, center = Offset(163f, 50f + bob * 0.4f))
             drawCircle(c, radius = 3.6f, center = Offset(172f, 39f + bob * 0.7f))
             drawCircle(c, radius = 5.2f, center = Offset(184f, 26f + bob))
         }
         "sprout" -> {
-            val green = Color(0xFF22C55E)
-            val lightGreen = Color(0xFF4ADE80)
+            val leaf = emerald
+            val leafBright = Color(PhiPalette.EMERALD_DARK_ARGB)
             withTransform({ translate(left = 170f, top = 38f) }) {
                 scratchPath.reset()
                 scratchPath.moveTo(0f, 14f)
                 scratchPath.quadraticTo(-2f, -1f, 8f, -13f)
-                drawPath(scratchPath, color = green, style = Stroke(width = 2f, cap = StrokeCap.Round))
+                drawPath(scratchPath, color = leaf, style = Stroke(width = 2f, cap = StrokeCap.Round))
 
                 scratchPath.reset()
                 scratchPath.moveTo(3f, -5f)
                 scratchPath.quadraticTo(-16f, -18f, -10f, -1f)
                 scratchPath.quadraticTo(-1f, 7f, 3f, -5f)
                 scratchPath.close()
-                drawPath(scratchPath, color = green)
+                drawPath(scratchPath, color = leaf)
 
                 scratchPath.reset()
                 scratchPath.moveTo(6f, -9f)
                 scratchPath.quadraticTo(7f, -27f, 20f, -20f)
                 scratchPath.quadraticTo(24f, -8f, 6f, -9f)
                 scratchPath.close()
-                drawPath(scratchPath, color = lightGreen)
+                drawPath(scratchPath, color = leafBright)
             }
         }
         "reticle" -> {
-            val cyan = Color(0xFF38BDF8).copy(alpha = 0.85f + 0.15f * pulse)
+            val reticleTone = cobalt.copy(alpha = 0.85f + 0.15f * pulse)
             withTransform({ translate(left = 170f, top = 40f) }) {
-                drawCircle(cyan, radius = 9.5f, center = Offset.Zero, style = Stroke(width = 1.4f))
-                drawLine(cyan, start = Offset(0f, -14f), end = Offset(0f, 14f), strokeWidth = 1.4f)
-                drawLine(cyan, start = Offset(-14f, 0f), end = Offset(14f, 0f), strokeWidth = 1.4f)
-                drawCircle(cyan, radius = 2.6f, center = Offset.Zero)
+                drawCircle(reticleTone, radius = 9.5f, center = Offset.Zero, style = Stroke(width = 1.5f))
+                drawLine(reticleTone, start = Offset(0f, -14f), end = Offset(0f, 14f), strokeWidth = 1.5f)
+                drawLine(reticleTone, start = Offset(-14f, 0f), end = Offset(14f, 0f), strokeWidth = 1.5f)
+                drawCircle(reticleTone, radius = 2.6f, center = Offset.Zero)
             }
         }
         "glyph" -> {
-            val gold = Color(0xFFFBBF24)
-            val sparkYellow = Color(0xFFFDE047)
+            val primary = cobalt
+            val sparkAccent = emerald
             withTransform({ translate(left = 170f, top = 38f - 1.5f * pulse) }) {
-                drawCircle(gold, radius = 7.5f, center = Offset.Zero, style = Stroke(width = 2.1f))
+                drawCircle(primary, radius = 7.5f, center = Offset.Zero, style = Stroke(width = 2.1f))
                 drawLine(
-                    color = gold,
+                    color = primary,
                     start = Offset(0f, -14f),
                     end = Offset(0f, 14f),
                     strokeWidth = 2.1f,
                     cap = StrokeCap.Round
                 )
                 drawCircle(
-                    color = sparkYellow.copy(alpha = 0.7f + 0.3f * pulse),
+                    color = sparkAccent.copy(alpha = 0.72f + 0.28f * pulse),
                     radius = 2.4f,
                     center = Offset(15f, -16f)
                 )
             }
         }
         "speedlines" -> {
-            val amber = Color(0xFFF59E0B).copy(alpha = 0.7f + 0.25f * pulse)
+            val lineColor = cobalt.copy(alpha = 0.7f + 0.25f * pulse)
             val strokeW = 1.8f
-            drawLine(amber, Offset(30f, 62f), Offset(8f, 62f), strokeW, cap = StrokeCap.Round)
-            drawLine(amber, Offset(26f, 73f), Offset(0f, 73f), strokeW, cap = StrokeCap.Round)
-            drawLine(amber, Offset(32f, 84f), Offset(12f, 84f), strokeW, cap = StrokeCap.Round)
-            drawLine(amber, Offset(170f, 62f), Offset(192f, 62f), strokeW, cap = StrokeCap.Round)
-            drawLine(amber, Offset(174f, 73f), Offset(200f, 73f), strokeW, cap = StrokeCap.Round)
-            drawLine(amber, Offset(168f, 84f), Offset(188f, 84f), strokeW, cap = StrokeCap.Round)
+            drawLine(lineColor, Offset(30f, 62f), Offset(8f, 62f), strokeW, cap = StrokeCap.Round)
+            drawLine(lineColor, Offset(26f, 73f), Offset(0f, 73f), strokeW, cap = StrokeCap.Round)
+            drawLine(lineColor, Offset(32f, 84f), Offset(12f, 84f), strokeW, cap = StrokeCap.Round)
+            drawLine(lineColor, Offset(170f, 62f), Offset(192f, 62f), strokeW, cap = StrokeCap.Round)
+            drawLine(lineColor, Offset(174f, 73f), Offset(200f, 73f), strokeW, cap = StrokeCap.Round)
+            drawLine(lineColor, Offset(168f, 84f), Offset(188f, 84f), strokeW, cap = StrokeCap.Round)
         }
         "shield" -> {
-            val shieldStroke = Color(0xFFF43F5E)
+            val shieldStroke = emerald
             withTransform({ translate(left = 171f, top = 42f) }) {
                 scratchPath.reset()
                 scratchPath.moveTo(0f, -13f)
@@ -1655,16 +2424,17 @@ private fun DrawScope.drawPhiAccessory(
             }
         }
         "sparkles" -> {
-            val starColor = Color(0xFFFDE047).copy(alpha = 0.75f + 0.25f * pulse)
-            drawFourPointStar(scratchPath, 172f, 46f, 12f, 3f, starColor)
-            drawFourPointStar(scratchPath, 28f, 58f, 8f, 2f, starColor)
-            drawFourPointStar(scratchPath, 190f, 77f, 5f, 1.3f, accent.copy(alpha = 0.9f))
+            val starPrimary = emerald.copy(alpha = 0.78f + 0.22f * pulse)
+            val starSecondary = cobalt.copy(alpha = 0.85f)
+            drawFourPointStar(scratchPath, 172f, 46f, 12f, 3f, starPrimary)
+            drawFourPointStar(scratchPath, 28f, 58f, 8f, 2f, starSecondary)
+            drawFourPointStar(scratchPath, 188f, 77f, 5f, 1.3f, starSecondary)
         }
         "zs" -> {
-            val slate = Color(0xFFCBD5E1).copy(alpha = 0.85f)
-            drawVectorZ(scratchPath, 158f, 44f, 6.5f, slate, 1.6f)
-            drawVectorZ(scratchPath, 170f, 30f, 8.5f, slate, 1.9f)
-            drawVectorZ(scratchPath, 183f, 15f, 10.5f, slate, 2.2f)
+            val zsColor = slate.copy(alpha = 0.85f)
+            drawVectorZ(scratchPath, 158f, 44f, 6.5f, zsColor, 1.6f)
+            drawVectorZ(scratchPath, 170f, 30f, 8.5f, zsColor, 1.9f)
+            drawVectorZ(scratchPath, 183f, 15f, 10.5f, zsColor, 2.2f)
         }
     }
 }

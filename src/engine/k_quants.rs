@@ -31,7 +31,8 @@ use anyhow::{bail, ensure, Result};
 
 use super::gguf_preflight::GgmlType;
 pub use super::quant_kernels::{
-    advise_weight_region_dontneed, detect_mobile_pcore_threads, parse_android_pcore_count,
+    advise_weight_region_dontneed, arm64_sme_svl_bytes, detect_mobile_pcore_threads,
+    host_has_arm64_sme2, parse_android_pcore_count,
 };
 use super::quant_kernels::{
     bf16_to_f32, dequantize_ptq1_0_block, dequantize_q2_0_block, dequantize_q4_0_block,
@@ -852,8 +853,10 @@ pub fn vec_dot_q8_0_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> Res
 
     #[cfg(target_arch = "aarch64")]
     {
-        if matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
-            && std::arch::is_aarch64_feature_detected!("neon")
+        if matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("dotprod")
         {
             // SAFETY: NEON + dotprod verified immediately above; lengths validated.
@@ -861,7 +864,10 @@ pub fn vec_dot_q8_0_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> Res
         }
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON verified immediately above; lengths validated.
@@ -1073,8 +1079,10 @@ pub fn vec_dot_q4_0_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> Res
 
     #[cfg(target_arch = "aarch64")]
     {
-        if matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
-            && std::arch::is_aarch64_feature_detected!("neon")
+        if matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("dotprod")
         {
             // SAFETY: NEON + dotprod verified immediately above; lengths validated.
@@ -1082,7 +1090,10 @@ pub fn vec_dot_q4_0_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> Res
         }
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON verified immediately above; lengths validated.
@@ -1322,7 +1333,10 @@ pub fn vec_dot_ptq1_0_f32_fast(w_raw: &[u8], x: &[f32], isa: CpuIsa) -> Result<f
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON verified immediately above; lengths validated.
@@ -1675,8 +1689,10 @@ pub fn vec_dot_q4_k_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> Res
 
     #[cfg(target_arch = "aarch64")]
     {
-        if matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
-            && std::arch::is_aarch64_feature_detected!("neon")
+        if matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("dotprod")
         {
             // SAFETY: NEON + dotprod verified immediately above; lengths validated.
@@ -1684,7 +1700,10 @@ pub fn vec_dot_q4_k_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> Res
         }
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON verified immediately above; lengths validated.
@@ -2049,8 +2068,10 @@ pub fn vec_dot_q5_k_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> Res
 
     #[cfg(target_arch = "aarch64")]
     {
-        if matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
-            && std::arch::is_aarch64_feature_detected!("neon")
+        if matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("dotprod")
         {
             // SAFETY: NEON + dotprod verified immediately above; lengths validated.
@@ -2058,7 +2079,10 @@ pub fn vec_dot_q5_k_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> Res
         }
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON verified immediately above; lengths validated.
@@ -2481,8 +2505,10 @@ pub fn vec_dot_q6_k_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> Res
 
     #[cfg(target_arch = "aarch64")]
     {
-        if matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
-            && std::arch::is_aarch64_feature_detected!("neon")
+        if matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("dotprod")
         {
             // SAFETY: NEON + dotprod verified immediately above; lengths validated.
@@ -2490,7 +2516,10 @@ pub fn vec_dot_q6_k_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> Res
         }
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON verified immediately above; lengths validated.
@@ -2997,8 +3026,10 @@ pub fn vec_dot_q3_k_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> Res
 
     #[cfg(target_arch = "aarch64")]
     {
-        if matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
-            && std::arch::is_aarch64_feature_detected!("neon")
+        if matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("dotprod")
         {
             // SAFETY: NEON + dotprod checked above; lengths validated above.
@@ -3006,7 +3037,10 @@ pub fn vec_dot_q3_k_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> Res
         }
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON checked above; lengths validated above.
@@ -3231,8 +3265,10 @@ pub fn vec_dot_q2_k_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> Res
 
     #[cfg(target_arch = "aarch64")]
     {
-        if matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
-            && std::arch::is_aarch64_feature_detected!("neon")
+        if matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("dotprod")
         {
             // SAFETY: NEON + dotprod checked above; lengths validated above.
@@ -3240,7 +3276,10 @@ pub fn vec_dot_q2_k_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> Res
         }
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON checked above; lengths validated above.
@@ -3435,8 +3474,10 @@ pub fn vec_dot_iq4_nl_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> R
 
     #[cfg(target_arch = "aarch64")]
     {
-        if matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
-            && std::arch::is_aarch64_feature_detected!("neon")
+        if matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("dotprod")
         {
             // SAFETY: NEON + dotprod verified immediately above; lengths validated.
@@ -3444,7 +3485,10 @@ pub fn vec_dot_iq4_nl_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> R
         }
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON verified immediately above; lengths validated.
@@ -3758,8 +3802,10 @@ pub fn vec_dot_iq4_xs_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> R
 
     #[cfg(target_arch = "aarch64")]
     {
-        if matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
-            && std::arch::is_aarch64_feature_detected!("neon")
+        if matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("dotprod")
         {
             // SAFETY: NEON + dotprod verified immediately above; lengths validated.
@@ -3767,7 +3813,10 @@ pub fn vec_dot_iq4_xs_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> R
         }
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON verified immediately above; lengths validated.
@@ -4294,8 +4343,10 @@ pub fn vec_dot_iq3_s_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> Re
     );
     #[cfg(target_arch = "aarch64")]
     {
-        if matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
-            && std::arch::is_aarch64_feature_detected!("neon")
+        if matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("dotprod")
         {
             // SAFETY: NEON + dotprod detected above; lengths validated above.
@@ -4303,7 +4354,10 @@ pub fn vec_dot_iq3_s_q8_0(w_raw: &[u8], act: &Q8_0Activation, isa: CpuIsa) -> Re
         }
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON detected above; lengths validated above.
@@ -8205,8 +8259,10 @@ fn vec_dot_4rows_q8_0_validated(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
-            && std::arch::is_aarch64_feature_detected!("neon")
+        if matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("dotprod")
         {
             // SAFETY: NEON + dotprod checked above; dimensions validated by caller.
@@ -8326,7 +8382,10 @@ fn vec_dot_4rows_q8_0_validated(
         }
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON checked above; dimensions validated by caller.
@@ -14701,8 +14760,10 @@ fn vec_dot_row_batch_fused(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
-            && std::arch::is_aarch64_feature_detected!("neon")
+        if matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("dotprod")
         {
             // SAFETY: NEON + dotprod checked above; dimensions validated by caller.
@@ -14807,7 +14868,10 @@ fn vec_dot_row_batch_fused(
         }
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON checked above; dimensions validated by caller.
@@ -14918,6 +14982,3298 @@ fn vec_dot_row_batch_fused(
     }
 }
 
+// ----------------------------------------------------------------------------
+// 5d-2. ARMv9 SME2 (`SMOPA`) Outer-Product Matrix Engine (Q8_0/Q4_0/K/IQ4)
+// ----------------------------------------------------------------------------
+
+/// Maximum Streaming Vector Length (`SVL`) in bytes handled by the SME2 microkernel
+/// (`64 B` = 512-bit SVL = `16 × 16` `i32` ZA tile, matching MediaTek Dimensity 9500
+/// `MT6993`, Snapdragon 8 Elite Gen 5 `SM8850`, and Apple M4/M5).
+#[cfg(any(target_arch = "aarch64", test))]
+const SME2_MAX_SVL_B: usize = 64;
+#[cfg(any(target_arch = "aarch64", test))]
+const SME2_MAX_SVL_S: usize = SME2_MAX_SVL_B / 4;
+/// Maximum `SVL_S`-row M-tiles fused into ONE `smstart`..`smstop` bracket per pass
+/// (`8 × 16 = 128` rows at `SVL=64 B` — covers every worker chunk `16..=128` in 1 call).
+#[cfg(any(target_arch = "aarch64", test))]
+const SME2_MAX_M_TILES_PER_PASS: usize = 8;
+/// Maximum 256-col super-blocks fused into ONE `smstart`..`smstop` bracket per pass
+/// (`8 × 256 = 2,048` cols = 64 sub-blocks — a full LFM3 layer row in 1 call, keeping
+/// `w_panels <= 256 KB` and `c_out <= 512 KB` (`1 MB` for `Q6_K`) inside L2 cache).
+#[cfg(any(target_arch = "aarch64", test))]
+const SME2_MAX_SUPERBLOCKS_PER_PASS: usize = 8;
+
+/// 64-byte cache-line-aligned storage block for SME2 `ld1b` panels (`SVL_B <= 64`).
+#[cfg(any(target_arch = "aarch64", test))]
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct Align64I8([i8; 64]);
+
+#[cfg(any(target_arch = "aarch64", test))]
+impl Align64I8 {
+    #[inline]
+    const fn zeroed() -> Self {
+        Self([0; 64])
+    }
+}
+
+/// 64-byte cache-line-aligned storage block for SME2 `st1w` int32 output tiles.
+#[cfg(any(target_arch = "aarch64", test))]
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct Align64I32([i32; 16]);
+
+#[cfg(any(target_arch = "aarch64", test))]
+impl Align64I32 {
+    #[inline]
+    const fn zeroed() -> Self {
+        Self([0; 16])
+    }
+}
+
+/// Reusable per-thread 64-byte-aligned scratch buffers for amortized ARMv9 SME2 `SMOPA`.
+/// Avoids heap allocations and bulk zero-fills in steady state across worker threads.
+#[cfg(any(target_arch = "aarch64", test))]
+#[derive(Default)]
+struct Sme2Scratch {
+    w_panels: Vec<Align64I8>,
+    c_out: Vec<Align64I32>,
+    w_scales: Vec<f32>,
+    w_mins: Vec<f32>,
+    q6k_d: Vec<f32>,
+    q6k_sc: Vec<i32>,
+    totals: Vec<f32>,
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+impl Sme2Scratch {
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn ensure_capacity(
+        &mut self,
+        w_bytes: usize,
+        c_elems: usize,
+        scale_elems: usize,
+        min_elems: usize,
+        q6k_d_elems: usize,
+        q6k_sc_elems: usize,
+        total_elems: usize,
+    ) {
+        let w_blocks = w_bytes.div_ceil(64);
+        if self.w_panels.len() < w_blocks {
+            self.w_panels.resize(w_blocks, Align64I8::zeroed());
+        }
+        let c_blocks = c_elems.div_ceil(16);
+        if self.c_out.len() < c_blocks {
+            self.c_out.resize(c_blocks, Align64I32::zeroed());
+        }
+        if self.w_scales.len() < scale_elems {
+            self.w_scales.resize(scale_elems, 0.0);
+        }
+        if self.w_mins.len() < min_elems {
+            self.w_mins.resize(min_elems, 0.0);
+        }
+        if self.q6k_d.len() < q6k_d_elems {
+            self.q6k_d.resize(q6k_d_elems, 0.0);
+        }
+        if self.q6k_sc.len() < q6k_sc_elems {
+            self.q6k_sc.resize(q6k_sc_elems, 0);
+        }
+        if self.totals.len() < total_elems {
+            self.totals.resize(total_elems, 0.0);
+        }
+    }
+
+    #[inline]
+    fn w_panels_ptr(&self) -> *const i8 {
+        self.w_panels.as_ptr() as *const i8
+    }
+
+    #[inline]
+    fn w_panels_mut_ptr(&mut self) -> *mut i8 {
+        self.w_panels.as_mut_ptr() as *mut i8
+    }
+
+    #[inline]
+    fn c_out_ptr(&self) -> *const i32 {
+        self.c_out.as_ptr() as *const i32
+    }
+
+    #[inline]
+    fn c_out_mut_ptr(&mut self) -> *mut i32 {
+        self.c_out.as_mut_ptr() as *mut i32
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+thread_local! {
+    static SME2_SCRATCH: std::cell::RefCell<Sme2Scratch> =
+        std::cell::RefCell::new(Sme2Scratch::default());
+}
+
+/// Formats accelerated by the ARMv9 SME2 `SMOPA` outer-product prefill engine.
+#[cfg(any(target_arch = "aarch64", test))]
+#[inline]
+fn has_sme2_batch_kernel(qtype: GgmlType) -> bool {
+    matches!(
+        qtype,
+        GgmlType::Q8_0
+            | GgmlType::Q4_0
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::Iq4Nl
+            | GgmlType::Iq4Xs
+    )
+}
+
+/// Pre-packed `B <= SVL_S` activation tile laid out in 64-byte-aligned memory for
+/// zero-shuffle streaming `ld1b {z4.b}` + `smopa za0..za3.s` outer products across `0..out_rows`.
+///
+/// Layout of `a_panels`: `[ab][g in 0..8][t * 4 + k]` (`n_q8_blocks * 8 * svl_b` bytes),
+/// where each 32-element `Q8_0Activation` block splits into `8` 4-byte `k`-groups
+/// (directly serving both 32-element sub-blocks with `k_groups = 8` and `Q6_K`
+/// 16-element sub-blocks with `k_groups = 4` without re-packing).
+#[cfg(any(target_arch = "aarch64", test))]
+#[derive(Default)]
+struct PackedSme2Tile {
+    svl_b: usize,
+    svl_s: usize,
+    b_len: usize,
+    n_q8_blocks: usize,
+    a_panels: Vec<Align64I8>,
+    scales: Vec<f32>,
+    bsums_f32: Vec<f32>,
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+impl PackedSme2Tile {
+    #[inline]
+    fn a_panels_ptr(&self) -> *const i8 {
+        self.a_panels.as_ptr() as *const i8
+    }
+
+    #[inline]
+    fn a_panels_mut_ptr(&mut self) -> *mut i8 {
+        self.a_panels.as_mut_ptr() as *mut i8
+    }
+}
+
+/// NEON 4×4 `u32` (4-row × 4-k-group) matrix transpose writing four contiguous 16-byte
+/// `int8x16_t` vectors spaced by `g_stride_bytes` (`dst_g0 + g * g_stride_bytes`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn store_4x4_i8_transposed(
+    v0: std::arch::aarch64::int8x16_t,
+    v1: std::arch::aarch64::int8x16_t,
+    v2: std::arch::aarch64::int8x16_t,
+    v3: std::arch::aarch64::int8x16_t,
+    dst_g0: *mut i8,
+    g_stride_bytes: usize,
+) {
+    use std::arch::aarch64::*;
+    let u0 = vreinterpretq_u32_s8(v0);
+    let u1 = vreinterpretq_u32_s8(v1);
+    let u2 = vreinterpretq_u32_s8(v2);
+    let u3 = vreinterpretq_u32_s8(v3);
+
+    let t0 = vtrn1q_u32(u0, u1);
+    let t1 = vtrn2q_u32(u0, u1);
+    let t2 = vtrn1q_u32(u2, u3);
+    let t3 = vtrn2q_u32(u2, u3);
+
+    let g0 = vreinterpretq_s8_u64(vtrn1q_u64(
+        vreinterpretq_u64_u32(t0),
+        vreinterpretq_u64_u32(t2),
+    ));
+    let g1 = vreinterpretq_s8_u64(vtrn1q_u64(
+        vreinterpretq_u64_u32(t1),
+        vreinterpretq_u64_u32(t3),
+    ));
+    let g2 = vreinterpretq_s8_u64(vtrn2q_u64(
+        vreinterpretq_u64_u32(t0),
+        vreinterpretq_u64_u32(t2),
+    ));
+    let g3 = vreinterpretq_s8_u64(vtrn2q_u64(
+        vreinterpretq_u64_u32(t1),
+        vreinterpretq_u64_u32(t3),
+    ));
+
+    vst1q_s8(dst_g0, g0);
+    vst1q_s8(dst_g0.add(g_stride_bytes), g1);
+    vst1q_s8(dst_g0.add(2 * g_stride_bytes), g2);
+    vst1q_s8(dst_g0.add(3 * g_stride_bytes), g3);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn zero_4rows_panel_neon(dst_g0: *mut i8, k_groups: usize, g_stride_bytes: usize) {
+    use std::arch::aarch64::*;
+    let z = vdupq_n_s8(0);
+    for g in 0..k_groups {
+        vst1q_s8(dst_g0.add(g * g_stride_bytes), z);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn pack_sme2_tile_neon(
+    dst: &mut PackedSme2Tile,
+    acts: &[Q8_0Activation],
+    svl_b: usize,
+    need_bsums: bool,
+) {
+    use std::arch::aarch64::*;
+    let svl_s = svl_b / 4;
+    let b_len = acts.len();
+    let n_blocks = acts[0].num_blocks();
+
+    let a_ptr = dst.a_panels_mut_ptr();
+    let s_ptr = dst.scales.as_mut_ptr();
+    let b_ptr = if need_bsums {
+        dst.bsums_f32.as_mut_ptr()
+    } else {
+        core::ptr::null_mut()
+    };
+
+    let mut q_ptrs = [core::ptr::null::<i8>(); SME2_MAX_SVL_S];
+    let mut s_ptrs = [core::ptr::null::<f32>(); SME2_MAX_SVL_S];
+    let mut b_ptrs = [core::ptr::null::<i32>(); SME2_MAX_SVL_S];
+    for (t, act) in acts.iter().enumerate() {
+        q_ptrs[t] = act.quants.as_ptr();
+        s_ptrs[t] = act.scales.as_ptr();
+        b_ptrs[t] = act.bsums.as_ptr();
+    }
+    let zero_v = vdupq_n_s8(0);
+
+    for ab in 0..n_blocks {
+        let q_src_off = ab * 32;
+        let s_dst = s_ptr.add(ab * svl_s);
+        for (t, &sp) in s_ptrs.iter().enumerate().take(b_len) {
+            *s_dst.add(t) = *sp.add(ab);
+        }
+        for t in b_len..svl_s {
+            *s_dst.add(t) = 0.0;
+        }
+        if need_bsums {
+            let b_dst = b_ptr.add(ab * svl_s);
+            for (t, &bp) in b_ptrs.iter().enumerate().take(b_len) {
+                *b_dst.add(t) = *bp.add(ab) as f32;
+            }
+            for t in b_len..svl_s {
+                *b_dst.add(t) = 0.0;
+            }
+        }
+
+        let ab_dst_base = a_ptr.add(ab * 8 * svl_b);
+        let mut t0 = 0usize;
+        while t0 < svl_s {
+            let dst_g0 = ab_dst_base.add(t0 * 4);
+            if t0 >= b_len {
+                zero_4rows_panel_neon(dst_g0, 8, svl_b);
+            } else if t0 + 4 <= b_len {
+                let p0 = q_ptrs[t0].add(q_src_off);
+                let p1 = q_ptrs[t0 + 1].add(q_src_off);
+                let p2 = q_ptrs[t0 + 2].add(q_src_off);
+                let p3 = q_ptrs[t0 + 3].add(q_src_off);
+                store_4x4_i8_transposed(
+                    vld1q_s8(p0),
+                    vld1q_s8(p1),
+                    vld1q_s8(p2),
+                    vld1q_s8(p3),
+                    dst_g0,
+                    svl_b,
+                );
+                store_4x4_i8_transposed(
+                    vld1q_s8(p0.add(16)),
+                    vld1q_s8(p1.add(16)),
+                    vld1q_s8(p2.add(16)),
+                    vld1q_s8(p3.add(16)),
+                    dst_g0.add(4 * svl_b),
+                    svl_b,
+                );
+            } else {
+                let mut lo = [zero_v; 4];
+                let mut hi = [zero_v; 4];
+                let rem = b_len - t0;
+                for k in 0..rem {
+                    let p = q_ptrs[t0 + k].add(q_src_off);
+                    lo[k] = vld1q_s8(p);
+                    hi[k] = vld1q_s8(p.add(16));
+                }
+                store_4x4_i8_transposed(lo[0], lo[1], lo[2], lo[3], dst_g0, svl_b);
+                store_4x4_i8_transposed(hi[0], hi[1], hi[2], hi[3], dst_g0.add(4 * svl_b), svl_b);
+            }
+            t0 += 4;
+        }
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+fn pack_sme2_tile(
+    dst: &mut PackedSme2Tile,
+    acts: &[Q8_0Activation],
+    svl_b: usize,
+    need_bsums: bool,
+) {
+    debug_assert!(matches!(svl_b, 16 | 32 | 64));
+    let svl_s = svl_b / 4;
+    let b_len = acts.len();
+    debug_assert!((1..=svl_s).contains(&b_len));
+    let n_blocks = acts[0].num_blocks();
+
+    dst.svl_b = svl_b;
+    dst.svl_s = svl_s;
+    dst.b_len = b_len;
+    dst.n_q8_blocks = n_blocks;
+    let a_blocks = (n_blocks * 8 * svl_b).div_ceil(64);
+    if dst.a_panels.len() < a_blocks {
+        dst.a_panels.resize(a_blocks, Align64I8::zeroed());
+    }
+    let s_len = n_blocks * svl_s;
+    if dst.scales.len() < s_len {
+        dst.scales.resize(s_len, 0.0);
+    }
+    if need_bsums && dst.bsums_f32.len() < s_len {
+        dst.bsums_f32.resize(s_len, 0.0);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on all AArch64 hosts; buffers are sized above.
+        unsafe {
+            pack_sme2_tile_neon(dst, acts, svl_b, need_bsums);
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let a_ptr = dst.a_panels_mut_ptr();
+        // SAFETY: `a_panels` is sized to at least `n_blocks * 8 * svl_b` bytes.
+        let a_slice = unsafe { core::slice::from_raw_parts_mut(a_ptr, n_blocks * 8 * svl_b) };
+        if b_len < svl_s {
+            a_slice.fill(0);
+            dst.scales[..s_len].fill(0.0);
+            if need_bsums {
+                dst.bsums_f32[..s_len].fill(0.0);
+            }
+        }
+        for ab in 0..n_blocks {
+            let q_src_off = ab * 32;
+            let s_dst_base = ab * svl_s;
+            for (t, act) in acts.iter().enumerate() {
+                dst.scales[s_dst_base + t] = act.scales[ab];
+                if need_bsums {
+                    dst.bsums_f32[s_dst_base + t] = act.bsums[ab] as f32;
+                }
+                let src_q = &act.quants[q_src_off..q_src_off + 32];
+                for g in 0..8 {
+                    let dst_off = (ab * 8 + g) * svl_b + t * 4;
+                    a_slice[dst_off..dst_off + 4].copy_from_slice(&src_q[g * 4..g * 4 + 4]);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+fn pack_sme2_tiles_into(
+    tiles: &mut Vec<PackedSme2Tile>,
+    qtype: GgmlType,
+    acts_q8: &[Q8_0Activation],
+    svl_b: usize,
+) {
+    let svl_s = svl_b / 4;
+    let n_tiles = acts_q8.len().div_ceil(svl_s);
+    if tiles.len() < n_tiles {
+        tiles.resize_with(n_tiles, PackedSme2Tile::default);
+    }
+    let need_bsums = matches!(qtype, GgmlType::Q4K | GgmlType::Q5K);
+    for (tile_idx, tile) in tiles.iter_mut().take(n_tiles).enumerate() {
+        let start = tile_idx * svl_s;
+        let end = (start + svl_s).min(acts_q8.len());
+        pack_sme2_tile(tile, &acts_q8[start..end], svl_b, need_bsums);
+    }
+}
+
+/// Portable exact scalar reference for the amortized 4-M-tile (`za0..za3`) + 1-M-tile tail
+/// ARMv9 SME2 `SMOPA` grid kernel.
+///
+/// Layout of `w_panels` for each group of `group_tiles ∈ {4, 1}` M-tiles:
+/// `[sb in 0..n_subblocks][g in 0..k_groups][t_m in 0..group_tiles][r * 4 + k in 0..svl_b]`.
+/// Layout of `c_out` for each group:
+/// `[sb in 0..n_subblocks][t_m in 0..group_tiles][r * svl_s + t]`.
+/// Used for cross-platform 0-ULP unit testing at `SVL_B = 16, 32, 64`.
+#[cfg(test)]
+unsafe fn sme2_smopa_grid_i8_ref(
+    w_panels: *const i8,
+    a_panels: *const i8,
+    c_out: *mut i32,
+    svl_b: usize,
+    k_groups: usize,
+    n_subblocks: usize,
+    n_m_tiles: usize,
+) {
+    debug_assert!(matches!(svl_b, 16 | 32 | 64));
+    let svl_s = svl_b / 4;
+    let tile_elems = svl_s * svl_s;
+    let mut wp = w_panels;
+    let mut cp = c_out;
+    let mut rem_m = n_m_tiles;
+
+    while rem_m > 0 {
+        let group_tiles = if rem_m >= 4 { 4 } else { 1 };
+        let mut ap = a_panels;
+        for _sb in 0..n_subblocks {
+            let mut acc = [[[0i32; SME2_MAX_SVL_S]; SME2_MAX_SVL_S]; 4];
+            for _g in 0..k_groups {
+                for (t_m, acc_tile) in acc.iter_mut().take(group_tiles).enumerate() {
+                    let wp_t = wp.add(t_m * svl_b);
+                    for (r, acc_row) in acc_tile.iter_mut().take(svl_s).enumerate() {
+                        let w4 = wp_t.add(r * 4);
+                        for (t, slot) in acc_row.iter_mut().take(svl_s).enumerate() {
+                            let a4 = ap.add(t * 4);
+                            *slot += i32::from(*w4) * i32::from(*a4)
+                                + i32::from(*w4.add(1)) * i32::from(*a4.add(1))
+                                + i32::from(*w4.add(2)) * i32::from(*a4.add(2))
+                                + i32::from(*w4.add(3)) * i32::from(*a4.add(3));
+                        }
+                    }
+                }
+                wp = wp.add(group_tiles * svl_b);
+                ap = ap.add(svl_b);
+            }
+            for acc_tile in acc.iter().take(group_tiles) {
+                for (r, acc_row) in acc_tile.iter().take(svl_s).enumerate() {
+                    for (t, &val) in acc_row.iter().take(svl_s).enumerate() {
+                        *cp.add(r * svl_s + t) = val;
+                    }
+                }
+                cp = cp.add(tile_elems);
+            }
+        }
+        rem_m -= group_tiles;
+    }
+}
+
+/// Hardware ARMv9 SME2 (`SMOPA`) 4-tile-blocked grid microkernel computing `n_m_tiles`
+/// row-tiles × `n_subblocks` sub-blocks inside **ONE SINGLE `smstart`..`smstop`** bracket.
+///
+/// Processes 4 M-tiles concurrently in `za0.s..za3.s` (4× `SMOPA` throughput with zero ZA
+/// RAW pipeline stalls, 4× activation reuse via shared `z4.b`, contiguous `ld1b [x0, #k, mul vl]`
+/// reads, and 4× unrolled scaled-offset `st1w` drains), followed by a 1-M-tile tail loop for
+/// `n_m_tiles % 4` inside the same streaming-mode bracket.
+///
+/// Every `.inst` word is MSRV-1.95 compatible (no nightly `+sme` target feature required) and
+/// round-trip verified with Android NDK 27 `llvm-objdump -d --mattr=+sme2`, with full
+/// `v0..v31` clobbers per AAPCS64 SME ABI.
+///
+/// # Safety
+/// Caller MUST verify `host_has_arm64_sme2()` and `svl_b == arm64_sme_svl_bytes()`, and pass
+/// valid buffers sized to at least `n_m_tiles * n_subblocks * k_groups * svl_b` (`w_panels`),
+/// `n_subblocks * k_groups * svl_b` (`a_panels`), and `n_m_tiles * n_subblocks * svl_s * svl_s`
+/// (`c_out`).
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+unsafe fn sme2_smopa_grid_i8_hw(
+    w_panels: *const i8,
+    a_panels: *const i8,
+    c_out: *mut i32,
+    svl_b: usize,
+    k_groups: usize,
+    n_subblocks: usize,
+    n_m_tiles: usize,
+) {
+    debug_assert!(matches!(svl_b, 16 | 32 | 64));
+    debug_assert!(k_groups > 0);
+    if n_subblocks == 0 || n_m_tiles == 0 {
+        return;
+    }
+    let svl_s = svl_b >> 2;
+    core::arch::asm!(
+        ".inst 0xd503477f", // smstart (SM + ZA)
+        ".inst 0x2518e3e0", // ptrue p0.b, all
+        ".inst 0x2598e3e1", // ptrue p1.s, all
+        "lsl x8, x7, #1",   // x8 = 2 * svl_s
+        "add x9, x7, x8",   // x9 = 3 * svl_s
+        "1:",
+        "cmp x6, #4",
+        "b.lo 5f",
+        "mov x10, x1",      // a_ptr = a_base
+        "mov x11, x5",      // sb_rem = n_subblocks
+        "2:",
+        ".inst 0xc00800ff", // zero {za}
+        "mov x13, x4",      // k_rem = k_groups
+        "3:",
+        ".inst 0xa400a144", // ld1b {z4.b}, p0/z, [x10]
+        ".inst 0xa400a000", // ld1b {z0.b}, p0/z, [x0]
+        ".inst 0xa401a001", // ld1b {z1.b}, p0/z, [x0, #1, mul vl]
+        ".inst 0xa402a002", // ld1b {z2.b}, p0/z, [x0, #2, mul vl]
+        ".inst 0xa403a003", // ld1b {z3.b}, p0/z, [x0, #3, mul vl]
+        "add x10, x10, x3",
+        "add x0, x0, x3, lsl #2",
+        ".inst 0xa0840000", // smopa za0.s, p0/m, p0/m, z0.b, z4.b
+        ".inst 0xa0840021", // smopa za1.s, p0/m, p0/m, z1.b, z4.b
+        ".inst 0xa0840042", // smopa za2.s, p0/m, p0/m, z2.b, z4.b
+        ".inst 0xa0840063", // smopa za3.s, p0/m, p0/m, z3.b, z4.b
+        "subs x13, x13, #1",
+        "b.ne 3b",
+        "mov x12, xzr",
+        "40:",
+        ".inst 0xe0bf0440", // st1w {za0h.s[w12, 0]}, p1, [x2]
+        ".inst 0xe0a70441", // st1w {za0h.s[w12, 1]}, p1, [x2, x7, lsl #2]
+        ".inst 0xe0a80442", // st1w {za0h.s[w12, 2]}, p1, [x2, x8, lsl #2]
+        ".inst 0xe0a90443", // st1w {za0h.s[w12, 3]}, p1, [x2, x9, lsl #2]
+        "add x2, x2, x3, lsl #2",
+        "add x12, x12, #4",
+        "cmp x12, x7",
+        "b.lo 40b",
+        "mov x12, xzr",
+        "41:",
+        ".inst 0xe0bf0444", // st1w {za1h.s[w12, 0]}, p1, [x2]
+        ".inst 0xe0a70445", // st1w {za1h.s[w12, 1]}, p1, [x2, x7, lsl #2]
+        ".inst 0xe0a80446", // st1w {za1h.s[w12, 2]}, p1, [x2, x8, lsl #2]
+        ".inst 0xe0a90447", // st1w {za1h.s[w12, 3]}, p1, [x2, x9, lsl #2]
+        "add x2, x2, x3, lsl #2",
+        "add x12, x12, #4",
+        "cmp x12, x7",
+        "b.lo 41b",
+        "mov x12, xzr",
+        "42:",
+        ".inst 0xe0bf0448", // st1w {za2h.s[w12, 0]}, p1, [x2]
+        ".inst 0xe0a70449", // st1w {za2h.s[w12, 1]}, p1, [x2, x7, lsl #2]
+        ".inst 0xe0a8044a", // st1w {za2h.s[w12, 2]}, p1, [x2, x8, lsl #2]
+        ".inst 0xe0a9044b", // st1w {za2h.s[w12, 3]}, p1, [x2, x9, lsl #2]
+        "add x2, x2, x3, lsl #2",
+        "add x12, x12, #4",
+        "cmp x12, x7",
+        "b.lo 42b",
+        "mov x12, xzr",
+        "43:",
+        ".inst 0xe0bf044c", // st1w {za3h.s[w12, 0]}, p1, [x2]
+        ".inst 0xe0a7044d", // st1w {za3h.s[w12, 1]}, p1, [x2, x7, lsl #2]
+        ".inst 0xe0a8044e", // st1w {za3h.s[w12, 2]}, p1, [x2, x8, lsl #2]
+        ".inst 0xe0a9044f", // st1w {za3h.s[w12, 3]}, p1, [x2, x9, lsl #2]
+        "add x2, x2, x3, lsl #2",
+        "add x12, x12, #4",
+        "cmp x12, x7",
+        "b.lo 43b",
+        "subs x11, x11, #1",
+        "b.ne 2b",
+        "sub x6, x6, #4",
+        "b 1b",
+        "5:",
+        "cbz x6, 9f",
+        "6:",
+        "mov x10, x1",      // a_ptr = a_base
+        "mov x11, x5",      // sb_rem = n_subblocks
+        "7:",
+        ".inst 0xc00800ff", // zero {za}
+        "mov x13, x4",      // k_rem = k_groups
+        "8:",
+        ".inst 0xa400a000", // ld1b {z0.b}, p0/z, [x0]
+        ".inst 0xa400a144", // ld1b {z4.b}, p0/z, [x10]
+        "add x0, x0, x3",
+        "add x10, x10, x3",
+        ".inst 0xa0840000", // smopa za0.s, p0/m, p0/m, z0.b, z4.b
+        "subs x13, x13, #1",
+        "b.ne 8b",
+        "mov x12, xzr",
+        "80:",
+        ".inst 0xe0bf0440", // st1w {za0h.s[w12, 0]}, p1, [x2]
+        ".inst 0xe0a70441", // st1w {za0h.s[w12, 1]}, p1, [x2, x7, lsl #2]
+        ".inst 0xe0a80442", // st1w {za0h.s[w12, 2]}, p1, [x2, x8, lsl #2]
+        ".inst 0xe0a90443", // st1w {za0h.s[w12, 3]}, p1, [x2, x9, lsl #2]
+        "add x2, x2, x3, lsl #2",
+        "add x12, x12, #4",
+        "cmp x12, x7",
+        "b.lo 80b",
+        "subs x11, x11, #1",
+        "b.ne 7b",
+        "subs x6, x6, #1",
+        "b.ne 6b",
+        "9:",
+        ".inst 0xd503467f", // smstop (SM + ZA)
+        inout("x0") w_panels => _,
+        in("x1") a_panels,
+        inout("x2") c_out => _,
+        in("x3") svl_b,
+        in("x4") k_groups,
+        in("x5") n_subblocks,
+        inout("x6") n_m_tiles => _,
+        in("x7") svl_s,
+        out("x8") _,
+        out("x9") _,
+        out("x10") _,
+        out("x11") _,
+        out("x12") _,
+        out("x13") _,
+        out("v0") _,
+        out("v1") _,
+        out("v2") _,
+        out("v3") _,
+        out("v4") _,
+        out("v5") _,
+        out("v6") _,
+        out("v7") _,
+        out("v8") _,
+        out("v9") _,
+        out("v10") _,
+        out("v11") _,
+        out("v12") _,
+        out("v13") _,
+        out("v14") _,
+        out("v15") _,
+        out("v16") _,
+        out("v17") _,
+        out("v18") _,
+        out("v19") _,
+        out("v20") _,
+        out("v21") _,
+        out("v22") _,
+        out("v23") _,
+        out("v24") _,
+        out("v25") _,
+        out("v26") _,
+        out("v27") _,
+        out("v28") _,
+        out("v29") _,
+        out("v30") _,
+        out("v31") _,
+        options(nostack),
+    );
+}
+
+/// NEON SIMD weight unpacker + 4×4 `u32` panel transposer for all 7 SME2-accelerated formats.
+/// Packs `n_m_tiles` row-tiles × `n_blks` blocks directly into `[m_group][sb][g][t_m][svl_b]`
+/// layout (zeroing any padding rows `>= m_rows` in place with zero pre-zero pass).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn unpack_sme2_strip_neon(
+    qtype: GgmlType,
+    w_m_chunk: &[u8],
+    row_bytes: usize,
+    m_rows: usize,
+    n_m_tiles: usize,
+    svl_b: usize,
+    b0: usize,
+    n_blks: usize,
+    scratch: &mut Sme2Scratch,
+) {
+    use std::arch::aarch64::*;
+    let svl_s = svl_b / 4;
+    let m_stride = n_m_tiles * svl_s;
+    let k_groups = if qtype == GgmlType::Q6K {
+        4usize
+    } else {
+        8usize
+    };
+    let n_sb = match qtype {
+        GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Iq4Nl => n_blks,
+        GgmlType::Iq4Xs | GgmlType::Q4K | GgmlType::Q5K => n_blks * 8,
+        GgmlType::Q6K => n_blks * 16,
+        _ => unreachable!(),
+    };
+
+    let w_base = w_m_chunk.as_ptr();
+    let wp_base = scratch.w_panels_mut_ptr();
+    let ws_ptr = scratch.w_scales.as_mut_ptr();
+    let wm_ptr = scratch.w_mins.as_mut_ptr();
+    let q6d_ptr = scratch.q6k_d.as_mut_ptr();
+    let q6sc_ptr = scratch.q6k_sc.as_mut_ptr();
+    let zero_v = vdupq_n_s8(0);
+
+    let mut m_start = 0usize;
+    while m_start < n_m_tiles {
+        let group_tiles = if n_m_tiles - m_start >= 4 { 4 } else { 1 };
+        let g_stride = group_tiles * svl_b;
+        let sb_stride = k_groups * g_stride;
+        let wp_group = wp_base.add(m_start * n_sb * k_groups * svl_b);
+
+        for t_m in 0..group_tiles {
+            let tile_row0 = (m_start + t_m) * svl_s;
+            let tile_rows = m_rows.saturating_sub(tile_row0).min(svl_s);
+            let wp_tile = wp_group.add(t_m * svl_b);
+
+            // Process 1 super-block (256 cols = 64 cache lines = 4 KB) across all `svl_s` rows
+            // of the tile before advancing `b_loc`, so all four 16-byte row-quadrants
+            // (`r0 = 0, 4, 8, 12`) complete every 64-byte `w_panels` cache line inside L1D
+            // with zero L1↔L2 RFO thrashing!
+            match qtype {
+                GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Iq4Nl => {
+                    let lut = vld1q_s8(KVALUES_IQ4NL.as_ptr());
+                    let mask = vdupq_n_u8(0x0f);
+                    let eight = vdupq_n_s8(8);
+                    let blk_bytes = match qtype {
+                        GgmlType::Q8_0 => BYTES_Q8_0,
+                        GgmlType::Q4_0 => BYTES_Q4_0,
+                        GgmlType::Iq4Nl => BYTES_IQ4_NL,
+                        _ => unreachable!(),
+                    };
+                    let mut b_chunk = 0usize;
+                    while b_chunk < n_blks {
+                        let b_end = (b_chunk + 8).min(n_blks);
+                        let mut r0 = 0usize;
+                        while r0 < svl_s {
+                            let wp_r0 = wp_tile.add(r0 * 4);
+                            if r0 >= tile_rows {
+                                for b_loc in b_chunk..b_end {
+                                    zero_4rows_panel_neon(
+                                        wp_r0.add(b_loc * sb_stride),
+                                        8,
+                                        g_stride,
+                                    );
+                                }
+                                r0 += 4;
+                                continue;
+                            }
+                            let r_cnt = (tile_rows - r0).min(4);
+                            let r_glob0 = tile_row0 + r0;
+                            let mut r_ptrs = [w_base; 4];
+                            for (k, slot) in r_ptrs.iter_mut().enumerate().take(r_cnt) {
+                                *slot = w_base.add((r_glob0 + k) * row_bytes);
+                            }
+                            for b_loc in b_chunk..b_end {
+                                let off = (b0 + b_loc) * blk_bytes;
+                                let ws_row = ws_ptr.add(b_loc * m_stride + r_glob0);
+                                let dst = wp_r0.add(b_loc * sb_stride);
+                                let mut lo = [zero_v; 4];
+                                let mut hi = [zero_v; 4];
+                                match qtype {
+                                    GgmlType::Q8_0 => {
+                                        for k in 0..r_cnt {
+                                            let rp = r_ptrs[k].add(off);
+                                            *ws_row.add(k) =
+                                                f16_to_f32(u16::from_le_bytes([*rp, *rp.add(1)]));
+                                            let qs = rp.add(2) as *const i8;
+                                            lo[k] = vld1q_s8(qs);
+                                            hi[k] = vld1q_s8(qs.add(16));
+                                        }
+                                    }
+                                    GgmlType::Q4_0 => {
+                                        for k in 0..r_cnt {
+                                            let rp = r_ptrs[k].add(off);
+                                            *ws_row.add(k) =
+                                                f16_to_f32(u16::from_le_bytes([*rp, *rp.add(1)]));
+                                            let raw = vld1q_u8(rp.add(2));
+                                            lo[k] = vsubq_s8(
+                                                vreinterpretq_s8_u8(vandq_u8(raw, mask)),
+                                                eight,
+                                            );
+                                            hi[k] = vsubq_s8(
+                                                vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw)),
+                                                eight,
+                                            );
+                                        }
+                                    }
+                                    GgmlType::Iq4Nl => {
+                                        for k in 0..r_cnt {
+                                            let rp = r_ptrs[k].add(off);
+                                            *ws_row.add(k) =
+                                                f16_to_f32(u16::from_le_bytes([*rp, *rp.add(1)]));
+                                            let raw = vld1q_u8(rp.add(2));
+                                            lo[k] = vqtbl1q_s8(lut, vandq_u8(raw, mask));
+                                            hi[k] = vqtbl1q_s8(lut, vshrq_n_u8::<4>(raw));
+                                        }
+                                    }
+                                    _ => unreachable!(),
+                                }
+                                store_4x4_i8_transposed(lo[0], lo[1], lo[2], lo[3], dst, g_stride);
+                                store_4x4_i8_transposed(
+                                    hi[0],
+                                    hi[1],
+                                    hi[2],
+                                    hi[3],
+                                    dst.add(4 * g_stride),
+                                    g_stride,
+                                );
+                            }
+                            r0 += 4;
+                        }
+                        b_chunk = b_end;
+                    }
+                }
+                GgmlType::Iq4Xs => {
+                    let lut = vld1q_s8(KVALUES_IQ4NL.as_ptr());
+                    let mask = vdupq_n_u8(0x0f);
+                    for b_loc in 0..n_blks {
+                        let blk_off = (b0 + b_loc) * BYTES_IQ4_XS;
+                        let mut r0 = 0usize;
+                        while r0 < svl_s {
+                            let wp_r0 = wp_tile.add(r0 * 4);
+                            if r0 >= tile_rows {
+                                for ib in 0..8 {
+                                    zero_4rows_panel_neon(
+                                        wp_r0.add((b_loc * 8 + ib) * sb_stride),
+                                        8,
+                                        g_stride,
+                                    );
+                                }
+                                r0 += 4;
+                                continue;
+                            }
+                            let r_cnt = (tile_rows - r0).min(4);
+                            let r_glob0 = tile_row0 + r0;
+                            let mut r_ptrs = [w_base; 4];
+                            let mut ds = [0.0f32; 4];
+                            let mut shs = [0u16; 4];
+                            let mut sls = [0u32; 4];
+                            for k in 0..r_cnt {
+                                let row_p = w_base.add((r_glob0 + k) * row_bytes);
+                                r_ptrs[k] = row_p;
+                                let rp = row_p.add(blk_off);
+                                ds[k] = f16_to_f32(u16::from_le_bytes([*rp, *rp.add(1)]));
+                                shs[k] = u16::from_le_bytes([*rp.add(2), *rp.add(3)]);
+                                sls[k] = u32::from_le_bytes([
+                                    *rp.add(4),
+                                    *rp.add(5),
+                                    *rp.add(6),
+                                    *rp.add(7),
+                                ]);
+                            }
+                            if r_cnt == 4 {
+                                let ds_v = vld1q_f32(ds.as_ptr());
+                                let qs0 = r_ptrs[0].add(blk_off + 8);
+                                let qs1 = r_ptrs[1].add(blk_off + 8);
+                                let qs2 = r_ptrs[2].add(blk_off + 8);
+                                let qs3 = r_ptrs[3].add(blk_off + 8);
+                                for ib in 0..8 {
+                                    let sb = b_loc * 8 + ib;
+                                    let ws_row = ws_ptr.add(sb * m_stride + r_glob0);
+                                    let sh_shift = 2 * ib;
+                                    let sl_shift = 4 * ib;
+                                    let ls0 = (((sls[0] >> sl_shift) & 0x0f)
+                                        | (u32::from((shs[0] >> sh_shift) & 3) << 4))
+                                        as i32
+                                        - 32;
+                                    let ls1 = (((sls[1] >> sl_shift) & 0x0f)
+                                        | (u32::from((shs[1] >> sh_shift) & 3) << 4))
+                                        as i32
+                                        - 32;
+                                    let ls2 = (((sls[2] >> sl_shift) & 0x0f)
+                                        | (u32::from((shs[2] >> sh_shift) & 3) << 4))
+                                        as i32
+                                        - 32;
+                                    let ls3 = (((sls[3] >> sl_shift) & 0x0f)
+                                        | (u32::from((shs[3] >> sh_shift) & 3) << 4))
+                                        as i32
+                                        - 32;
+                                    let ls_arr = [ls0, ls1, ls2, ls3];
+                                    vst1q_f32(
+                                        ws_row,
+                                        vmulq_f32(ds_v, vcvtq_f32_s32(vld1q_s32(ls_arr.as_ptr()))),
+                                    );
+                                    let ib_off = ib * 16;
+                                    let raw0 = vld1q_u8(qs0.add(ib_off));
+                                    let raw1 = vld1q_u8(qs1.add(ib_off));
+                                    let raw2 = vld1q_u8(qs2.add(ib_off));
+                                    let raw3 = vld1q_u8(qs3.add(ib_off));
+                                    let dst = wp_r0.add(sb * sb_stride);
+                                    store_4x4_i8_transposed(
+                                        vqtbl1q_s8(lut, vandq_u8(raw0, mask)),
+                                        vqtbl1q_s8(lut, vandq_u8(raw1, mask)),
+                                        vqtbl1q_s8(lut, vandq_u8(raw2, mask)),
+                                        vqtbl1q_s8(lut, vandq_u8(raw3, mask)),
+                                        dst,
+                                        g_stride,
+                                    );
+                                    store_4x4_i8_transposed(
+                                        vqtbl1q_s8(lut, vshrq_n_u8::<4>(raw0)),
+                                        vqtbl1q_s8(lut, vshrq_n_u8::<4>(raw1)),
+                                        vqtbl1q_s8(lut, vshrq_n_u8::<4>(raw2)),
+                                        vqtbl1q_s8(lut, vshrq_n_u8::<4>(raw3)),
+                                        dst.add(4 * g_stride),
+                                        g_stride,
+                                    );
+                                }
+                            } else {
+                                for ib in 0..8 {
+                                    let sb = b_loc * 8 + ib;
+                                    let ws_row = ws_ptr.add(sb * m_stride + r_glob0);
+                                    let sh_shift = 2 * ib;
+                                    let sl_shift = 4 * ib;
+                                    let qs_off = blk_off + 8 + ib * 16;
+                                    let mut lo = [zero_v; 4];
+                                    let mut hi = [zero_v; 4];
+                                    for k in 0..r_cnt {
+                                        let ls = ((sls[k] >> sl_shift) & 0x0f)
+                                            | (u32::from((shs[k] >> sh_shift) & 3) << 4);
+                                        *ws_row.add(k) = ds[k] * ((ls as i32) - 32) as f32;
+                                        let raw = vld1q_u8(r_ptrs[k].add(qs_off));
+                                        lo[k] = vqtbl1q_s8(lut, vandq_u8(raw, mask));
+                                        hi[k] = vqtbl1q_s8(lut, vshrq_n_u8::<4>(raw));
+                                    }
+                                    let dst = wp_r0.add(sb * sb_stride);
+                                    store_4x4_i8_transposed(
+                                        lo[0], lo[1], lo[2], lo[3], dst, g_stride,
+                                    );
+                                    store_4x4_i8_transposed(
+                                        hi[0],
+                                        hi[1],
+                                        hi[2],
+                                        hi[3],
+                                        dst.add(4 * g_stride),
+                                        g_stride,
+                                    );
+                                }
+                            }
+                            r0 += 4;
+                        }
+                    }
+                }
+                GgmlType::Q4K => {
+                    let mask = vdupq_n_u8(0x0f);
+                    for b_loc in 0..n_blks {
+                        let blk_off = (b0 + b_loc) * BYTES_Q4_K;
+                        let mut r0 = 0usize;
+                        while r0 < svl_s {
+                            let wp_r0 = wp_tile.add(r0 * 4);
+                            if r0 >= tile_rows {
+                                for j in 0..8 {
+                                    zero_4rows_panel_neon(
+                                        wp_r0.add((b_loc * 8 + j) * sb_stride),
+                                        8,
+                                        g_stride,
+                                    );
+                                }
+                                r0 += 4;
+                                continue;
+                            }
+                            let r_cnt = (tile_rows - r0).min(4);
+                            let r_glob0 = tile_row0 + r0;
+                            let mut r_ptrs = [w_base; 4];
+                            let mut ds = [0.0f32; 4];
+                            let mut dmins = [0.0f32; 4];
+                            let mut scs = [[0u8; 8]; 4];
+                            let mut mins = [[0u8; 8]; 4];
+                            for k in 0..r_cnt {
+                                let row_p = w_base.add((r_glob0 + k) * row_bytes);
+                                r_ptrs[k] = row_p;
+                                let rp = row_p.add(blk_off);
+                                ds[k] = f16_to_f32(u16::from_le_bytes([*rp, *rp.add(1)]));
+                                dmins[k] = f16_to_f32(u16::from_le_bytes([*rp.add(2), *rp.add(3)]));
+                                let (sc, mn) = unpack_k4_scales_mins(core::slice::from_raw_parts(
+                                    rp.add(4),
+                                    12,
+                                ));
+                                scs[k] = sc;
+                                mins[k] = mn;
+                            }
+                            for chunk in 0..4 {
+                                let j0 = chunk * 2;
+                                let j1 = j0 + 1;
+                                let sb0 = b_loc * 8 + j0;
+                                let sb1 = b_loc * 8 + j1;
+                                let qp_off = blk_off + 16 + chunk * 32;
+                                let mut lo0 = [zero_v; 4];
+                                let mut lo1 = [zero_v; 4];
+                                let mut hi0 = [zero_v; 4];
+                                let mut hi1 = [zero_v; 4];
+                                for k in 0..r_cnt {
+                                    *ws_ptr.add(sb0 * m_stride + r_glob0 + k) =
+                                        ds[k] * f32::from(scs[k][j0]);
+                                    *wm_ptr.add(sb0 * m_stride + r_glob0 + k) =
+                                        dmins[k] * f32::from(mins[k][j0]);
+                                    *ws_ptr.add(sb1 * m_stride + r_glob0 + k) =
+                                        ds[k] * f32::from(scs[k][j1]);
+                                    *wm_ptr.add(sb1 * m_stride + r_glob0 + k) =
+                                        dmins[k] * f32::from(mins[k][j1]);
+                                    let qp = r_ptrs[k].add(qp_off);
+                                    let raw0 = vld1q_u8(qp);
+                                    let raw1 = vld1q_u8(qp.add(16));
+                                    lo0[k] = vreinterpretq_s8_u8(vandq_u8(raw0, mask));
+                                    lo1[k] = vreinterpretq_s8_u8(vandq_u8(raw1, mask));
+                                    hi0[k] = vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw0));
+                                    hi1[k] = vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw1));
+                                }
+                                let dst0 = wp_r0.add(sb0 * sb_stride);
+                                store_4x4_i8_transposed(
+                                    lo0[0], lo0[1], lo0[2], lo0[3], dst0, g_stride,
+                                );
+                                store_4x4_i8_transposed(
+                                    lo1[0],
+                                    lo1[1],
+                                    lo1[2],
+                                    lo1[3],
+                                    dst0.add(4 * g_stride),
+                                    g_stride,
+                                );
+                                let dst1 = wp_r0.add(sb1 * sb_stride);
+                                store_4x4_i8_transposed(
+                                    hi0[0], hi0[1], hi0[2], hi0[3], dst1, g_stride,
+                                );
+                                store_4x4_i8_transposed(
+                                    hi1[0],
+                                    hi1[1],
+                                    hi1[2],
+                                    hi1[3],
+                                    dst1.add(4 * g_stride),
+                                    g_stride,
+                                );
+                            }
+                            r0 += 4;
+                        }
+                    }
+                }
+                GgmlType::Q5K => {
+                    let mask = vdupq_n_u8(0x0f);
+                    let bit16 = vdupq_n_u8(16);
+                    let zero_u8 = vdupq_n_u8(0);
+                    for b_loc in 0..n_blks {
+                        let blk_off = (b0 + b_loc) * BYTES_Q5_K;
+                        let mut r0 = 0usize;
+                        while r0 < svl_s {
+                            let wp_r0 = wp_tile.add(r0 * 4);
+                            if r0 >= tile_rows {
+                                for j in 0..8 {
+                                    zero_4rows_panel_neon(
+                                        wp_r0.add((b_loc * 8 + j) * sb_stride),
+                                        8,
+                                        g_stride,
+                                    );
+                                }
+                                r0 += 4;
+                                continue;
+                            }
+                            let r_cnt = (tile_rows - r0).min(4);
+                            let r_glob0 = tile_row0 + r0;
+                            let mut r_ptrs = [w_base; 4];
+                            let mut ds = [0.0f32; 4];
+                            let mut dmins = [0.0f32; 4];
+                            let mut scs = [[0u8; 8]; 4];
+                            let mut mins = [[0u8; 8]; 4];
+                            let mut qh0s = [zero_u8; 4];
+                            let mut qh1s = [zero_u8; 4];
+                            for k in 0..r_cnt {
+                                let row_p = w_base.add((r_glob0 + k) * row_bytes);
+                                r_ptrs[k] = row_p;
+                                let rp = row_p.add(blk_off);
+                                ds[k] = f16_to_f32(u16::from_le_bytes([*rp, *rp.add(1)]));
+                                dmins[k] = f16_to_f32(u16::from_le_bytes([*rp.add(2), *rp.add(3)]));
+                                let (sc, mn) = unpack_k4_scales_mins(core::slice::from_raw_parts(
+                                    rp.add(4),
+                                    12,
+                                ));
+                                scs[k] = sc;
+                                mins[k] = mn;
+                                qh0s[k] = vld1q_u8(rp.add(16));
+                                qh1s[k] = vld1q_u8(rp.add(32));
+                            }
+                            for chunk in 0..4 {
+                                let j0 = chunk * 2;
+                                let j1 = j0 + 1;
+                                let u1 = vdupq_n_u8(1u8 << j0);
+                                let u2 = vdupq_n_u8(1u8 << j1);
+                                let sb0 = b_loc * 8 + j0;
+                                let sb1 = b_loc * 8 + j1;
+                                let qp_off = blk_off + 48 + chunk * 32;
+                                let mut lo0 = [zero_v; 4];
+                                let mut lo1 = [zero_v; 4];
+                                let mut hi0 = [zero_v; 4];
+                                let mut hi1 = [zero_v; 4];
+                                for k in 0..r_cnt {
+                                    *ws_ptr.add(sb0 * m_stride + r_glob0 + k) =
+                                        ds[k] * f32::from(scs[k][j0]);
+                                    *wm_ptr.add(sb0 * m_stride + r_glob0 + k) =
+                                        dmins[k] * f32::from(mins[k][j0]);
+                                    *ws_ptr.add(sb1 * m_stride + r_glob0 + k) =
+                                        ds[k] * f32::from(scs[k][j1]);
+                                    *wm_ptr.add(sb1 * m_stride + r_glob0 + k) =
+                                        dmins[k] * f32::from(mins[k][j1]);
+                                    let qp = r_ptrs[k].add(qp_off);
+                                    let raw0 = vld1q_u8(qp);
+                                    let raw1 = vld1q_u8(qp.add(16));
+                                    lo0[k] = vreinterpretq_s8_u8(vorrq_u8(
+                                        vandq_u8(raw0, mask),
+                                        vandq_u8(vtstq_u8(qh0s[k], u1), bit16),
+                                    ));
+                                    lo1[k] = vreinterpretq_s8_u8(vorrq_u8(
+                                        vandq_u8(raw1, mask),
+                                        vandq_u8(vtstq_u8(qh1s[k], u1), bit16),
+                                    ));
+                                    hi0[k] = vreinterpretq_s8_u8(vorrq_u8(
+                                        vshrq_n_u8::<4>(raw0),
+                                        vandq_u8(vtstq_u8(qh0s[k], u2), bit16),
+                                    ));
+                                    hi1[k] = vreinterpretq_s8_u8(vorrq_u8(
+                                        vshrq_n_u8::<4>(raw1),
+                                        vandq_u8(vtstq_u8(qh1s[k], u2), bit16),
+                                    ));
+                                }
+                                let dst0 = wp_r0.add(sb0 * sb_stride);
+                                store_4x4_i8_transposed(
+                                    lo0[0], lo0[1], lo0[2], lo0[3], dst0, g_stride,
+                                );
+                                store_4x4_i8_transposed(
+                                    lo1[0],
+                                    lo1[1],
+                                    lo1[2],
+                                    lo1[3],
+                                    dst0.add(4 * g_stride),
+                                    g_stride,
+                                );
+                                let dst1 = wp_r0.add(sb1 * sb_stride);
+                                store_4x4_i8_transposed(
+                                    hi0[0], hi0[1], hi0[2], hi0[3], dst1, g_stride,
+                                );
+                                store_4x4_i8_transposed(
+                                    hi1[0],
+                                    hi1[1],
+                                    hi1[2],
+                                    hi1[3],
+                                    dst1.add(4 * g_stride),
+                                    g_stride,
+                                );
+                            }
+                            r0 += 4;
+                        }
+                    }
+                }
+                GgmlType::Q6K => {
+                    let mask0f = vdupq_n_u8(0x0f);
+                    let mask03 = vdupq_n_u8(0x03);
+                    let mask0c = vdupq_n_u8(0x0c);
+                    let mask30 = vdupq_n_u8(0x30);
+                    let c32 = vdupq_n_s8(32);
+                    let zero_u8 = vdupq_n_u8(0);
+                    for b_loc in 0..n_blks {
+                        let blk_off = (b0 + b_loc) * BYTES_Q6_K;
+                        let mut r0 = 0usize;
+                        while r0 < svl_s {
+                            let wp_r0 = wp_tile.add(r0 * 4);
+                            if r0 >= tile_rows {
+                                for s in 0..16 {
+                                    zero_4rows_panel_neon(
+                                        wp_r0.add((b_loc * 16 + s) * sb_stride),
+                                        4,
+                                        g_stride,
+                                    );
+                                }
+                                r0 += 4;
+                                continue;
+                            }
+                            let r_cnt = (tile_rows - r0).min(4);
+                            let r_glob0 = tile_row0 + r0;
+                            let mut r_ptrs = [w_base; 4];
+                            for (k, slot) in r_ptrs.iter_mut().enumerate().take(r_cnt) {
+                                let row_p = w_base.add((r_glob0 + k) * row_bytes);
+                                *slot = row_p;
+                                let rp = row_p.add(blk_off);
+                                *q6d_ptr.add(b_loc * m_stride + r_glob0 + k) =
+                                    f16_to_f32(u16::from_le_bytes([*rp.add(208), *rp.add(209)]));
+                                let scp = rp.add(192);
+                                for s in 0..16 {
+                                    *q6sc_ptr.add((b_loc * 16 + s) * m_stride + r_glob0 + k) =
+                                        i32::from(*scp.add(s) as i8);
+                                }
+                            }
+                            for half in 0..2 {
+                                let ql_off = blk_off + half * 64;
+                                let qh_off = blk_off + 128 + half * 32;
+                                let sb_base = b_loc * 16 + half * 8;
+                                let mut ql0 = [zero_u8; 4];
+                                let mut ql16 = [zero_u8; 4];
+                                let mut ql32 = [zero_u8; 4];
+                                let mut ql48 = [zero_u8; 4];
+                                let mut qh0 = [zero_u8; 4];
+                                let mut qh16 = [zero_u8; 4];
+                                for k in 0..r_cnt {
+                                    let qlp = r_ptrs[k].add(ql_off);
+                                    let qhp = r_ptrs[k].add(qh_off);
+                                    ql0[k] = vld1q_u8(qlp);
+                                    ql16[k] = vld1q_u8(qlp.add(16));
+                                    ql32[k] = vld1q_u8(qlp.add(32));
+                                    ql48[k] = vld1q_u8(qlp.add(48));
+                                    qh0[k] = vld1q_u8(qhp);
+                                    qh16[k] = vld1q_u8(qhp.add(16));
+                                }
+                                let mut w_sub = [[zero_v; 4]; 8];
+                                for k in 0..r_cnt {
+                                    w_sub[0][k] = vsubq_s8(
+                                        vreinterpretq_s8_u8(vorrq_u8(
+                                            vandq_u8(ql0[k], mask0f),
+                                            vshlq_n_u8::<4>(vandq_u8(qh0[k], mask03)),
+                                        )),
+                                        c32,
+                                    );
+                                    w_sub[1][k] = vsubq_s8(
+                                        vreinterpretq_s8_u8(vorrq_u8(
+                                            vandq_u8(ql16[k], mask0f),
+                                            vshlq_n_u8::<4>(vandq_u8(qh16[k], mask03)),
+                                        )),
+                                        c32,
+                                    );
+                                    w_sub[2][k] = vsubq_s8(
+                                        vreinterpretq_s8_u8(vorrq_u8(
+                                            vandq_u8(ql32[k], mask0f),
+                                            vshlq_n_u8::<2>(vandq_u8(qh0[k], mask0c)),
+                                        )),
+                                        c32,
+                                    );
+                                    w_sub[3][k] = vsubq_s8(
+                                        vreinterpretq_s8_u8(vorrq_u8(
+                                            vandq_u8(ql48[k], mask0f),
+                                            vshlq_n_u8::<2>(vandq_u8(qh16[k], mask0c)),
+                                        )),
+                                        c32,
+                                    );
+                                    w_sub[4][k] = vsubq_s8(
+                                        vreinterpretq_s8_u8(vorrq_u8(
+                                            vshrq_n_u8::<4>(ql0[k]),
+                                            vandq_u8(qh0[k], mask30),
+                                        )),
+                                        c32,
+                                    );
+                                    w_sub[5][k] = vsubq_s8(
+                                        vreinterpretq_s8_u8(vorrq_u8(
+                                            vshrq_n_u8::<4>(ql16[k]),
+                                            vandq_u8(qh16[k], mask30),
+                                        )),
+                                        c32,
+                                    );
+                                    w_sub[6][k] = vsubq_s8(
+                                        vreinterpretq_s8_u8(vorrq_u8(
+                                            vshrq_n_u8::<4>(ql32[k]),
+                                            vandq_u8(vshrq_n_u8::<2>(qh0[k]), mask30),
+                                        )),
+                                        c32,
+                                    );
+                                    w_sub[7][k] = vsubq_s8(
+                                        vreinterpretq_s8_u8(vorrq_u8(
+                                            vshrq_n_u8::<4>(ql48[k]),
+                                            vandq_u8(vshrq_n_u8::<2>(qh16[k]), mask30),
+                                        )),
+                                        c32,
+                                    );
+                                }
+                                for (local_sb, sub_v) in w_sub.iter().enumerate() {
+                                    store_4x4_i8_transposed(
+                                        sub_v[0],
+                                        sub_v[1],
+                                        sub_v[2],
+                                        sub_v[3],
+                                        wp_r0.add((sb_base + local_sb) * sb_stride),
+                                        g_stride,
+                                    );
+                                }
+                            }
+                            r0 += 4;
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        m_start += group_tiles;
+    }
+}
+
+/// Portable scalar weight unpacker producing the identical `[m_group][sb][g][t_m][svl_b]` layout
+/// on non-`aarch64` test targets (`x86_64`, `wasm32-wasip1`).
+#[cfg(all(test, not(target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
+fn unpack_sme2_strip_scalar(
+    qtype: GgmlType,
+    w_m_chunk: &[u8],
+    row_bytes: usize,
+    m_rows: usize,
+    n_m_tiles: usize,
+    svl_b: usize,
+    b0: usize,
+    n_blks: usize,
+    scratch: &mut Sme2Scratch,
+) {
+    let svl_s = svl_b / 4;
+    let m_stride = n_m_tiles * svl_s;
+    let k_groups = if qtype == GgmlType::Q6K {
+        4usize
+    } else {
+        8usize
+    };
+    let n_sb = match qtype {
+        GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Iq4Nl => n_blks,
+        GgmlType::Iq4Xs | GgmlType::Q4K | GgmlType::Q5K => n_blks * 8,
+        GgmlType::Q6K => n_blks * 16,
+        _ => unreachable!(),
+    };
+    let total_w_bytes = n_m_tiles * n_sb * k_groups * svl_b;
+    // SAFETY: `scratch.w_panels` is sized to at least `total_w_bytes`.
+    let w_panels =
+        unsafe { core::slice::from_raw_parts_mut(scratch.w_panels_mut_ptr(), total_w_bytes) };
+    if m_rows < m_stride {
+        w_panels.fill(0);
+    }
+
+    let mut m_start = 0usize;
+    while m_start < n_m_tiles {
+        let group_tiles = if n_m_tiles - m_start >= 4 { 4 } else { 1 };
+        let g_stride = group_tiles * svl_b;
+        let sb_stride = k_groups * g_stride;
+        let group_off = m_start * n_sb * k_groups * svl_b;
+
+        for t_m in 0..group_tiles {
+            let tile_row0 = (m_start + t_m) * svl_s;
+            let tile_rows = m_rows.saturating_sub(tile_row0).min(svl_s);
+            for r in 0..tile_rows {
+                let r_glob = tile_row0 + r;
+                let row_slice = &w_m_chunk[r_glob * row_bytes..(r_glob + 1) * row_bytes];
+                let tile_r_off = group_off + t_m * svl_b + r * 4;
+                match qtype {
+                    GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Iq4Nl => {
+                        let blk_bytes = match qtype {
+                            GgmlType::Q8_0 => BYTES_Q8_0,
+                            GgmlType::Q4_0 => BYTES_Q4_0,
+                            GgmlType::Iq4Nl => BYTES_IQ4_NL,
+                            _ => unreachable!(),
+                        };
+                        for b_loc in 0..n_blks {
+                            let blk =
+                                &row_slice[(b0 + b_loc) * blk_bytes..(b0 + b_loc + 1) * blk_bytes];
+                            scratch.w_scales[b_loc * m_stride + r_glob] =
+                                f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                            let mut q32 = [0i8; 32];
+                            match qtype {
+                                GgmlType::Q8_0 => {
+                                    for (k, slot) in q32.iter_mut().enumerate() {
+                                        *slot = blk[2 + k] as i8;
+                                    }
+                                }
+                                GgmlType::Q4_0 => {
+                                    for j in 0..16 {
+                                        let byte = blk[2 + j];
+                                        q32[j] = ((byte & 0x0f) as i8) - 8;
+                                        q32[16 + j] = ((byte >> 4) as i8) - 8;
+                                    }
+                                }
+                                GgmlType::Iq4Nl => {
+                                    for j in 0..16 {
+                                        let byte = blk[2 + j];
+                                        q32[j] = KVALUES_IQ4NL[usize::from(byte & 0x0f)];
+                                        q32[16 + j] = KVALUES_IQ4NL[usize::from(byte >> 4)];
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
+                            let sb_base = tile_r_off + b_loc * sb_stride;
+                            for g in 0..8 {
+                                let dst = sb_base + g * g_stride;
+                                w_panels[dst..dst + 4].copy_from_slice(&q32[g * 4..g * 4 + 4]);
+                            }
+                        }
+                    }
+                    GgmlType::Iq4Xs => {
+                        for b_loc in 0..n_blks {
+                            let blk = &row_slice
+                                [(b0 + b_loc) * BYTES_IQ4_XS..(b0 + b_loc + 1) * BYTES_IQ4_XS];
+                            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                            let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+                            let scales_l = &blk[4..8];
+                            let qs = &blk[8..136];
+                            for ib in 0..8 {
+                                let sb = b_loc * 8 + ib;
+                                let ls = u16::from((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f)
+                                    | (((scales_h >> (2 * ib)) & 3) << 4);
+                                scratch.w_scales[sb * m_stride + r_glob] =
+                                    d * (i32::from(ls) - 32) as f32;
+                                let qs_ib = &qs[ib * 16..(ib + 1) * 16];
+                                let mut q32 = [0i8; 32];
+                                for j in 0..16 {
+                                    let byte = qs_ib[j];
+                                    q32[j] = KVALUES_IQ4NL[usize::from(byte & 0x0f)];
+                                    q32[16 + j] = KVALUES_IQ4NL[usize::from(byte >> 4)];
+                                }
+                                let sb_base = tile_r_off + sb * sb_stride;
+                                for g in 0..8 {
+                                    let dst = sb_base + g * g_stride;
+                                    w_panels[dst..dst + 4].copy_from_slice(&q32[g * 4..g * 4 + 4]);
+                                }
+                            }
+                        }
+                    }
+                    GgmlType::Q4K | GgmlType::Q5K => {
+                        let blk_bytes = if qtype == GgmlType::Q4K {
+                            BYTES_Q4_K
+                        } else {
+                            BYTES_Q5_K
+                        };
+                        for b_loc in 0..n_blks {
+                            let blk =
+                                &row_slice[(b0 + b_loc) * blk_bytes..(b0 + b_loc + 1) * blk_bytes];
+                            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                            let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                            let scales = &blk[4..16];
+                            for j in 0..8 {
+                                let sb = b_loc * 8 + j;
+                                let (sc, m) = get_scale_min_k4(j, scales);
+                                scratch.w_scales[sb * m_stride + r_glob] = d * f32::from(sc);
+                                scratch.w_mins[sb * m_stride + r_glob] = dmin * f32::from(m);
+                                let chunk = j / 2;
+                                let nib_shift = (j & 1) * 4;
+                                let mut q32 = [0i8; 32];
+                                if qtype == GgmlType::Q4K {
+                                    let qs = &blk[16 + chunk * 32..16 + (chunk + 1) * 32];
+                                    for l in 0..32 {
+                                        q32[l] = ((qs[l] >> nib_shift) & 0x0f) as i8;
+                                    }
+                                } else {
+                                    let qh = &blk[16..48];
+                                    let qs = &blk[48 + chunk * 32..48 + (chunk + 1) * 32];
+                                    let hbit = 1u8 << j;
+                                    for l in 0..32 {
+                                        let lo = (qs[l] >> nib_shift) & 0x0f;
+                                        let hi = if (qh[l] & hbit) != 0 { 16 } else { 0 };
+                                        q32[l] = (lo | hi) as i8;
+                                    }
+                                }
+                                let sb_base = tile_r_off + sb * sb_stride;
+                                for g in 0..8 {
+                                    let dst = sb_base + g * g_stride;
+                                    w_panels[dst..dst + 4].copy_from_slice(&q32[g * 4..g * 4 + 4]);
+                                }
+                            }
+                        }
+                    }
+                    GgmlType::Q6K => {
+                        for b_loc in 0..n_blks {
+                            let blk = &row_slice
+                                [(b0 + b_loc) * BYTES_Q6_K..(b0 + b_loc + 1) * BYTES_Q6_K];
+                            let ql = &blk[0..128];
+                            let qh = &blk[128..192];
+                            let scales = &blk[192..208];
+                            scratch.q6k_d[b_loc * m_stride + r_glob] =
+                                f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+                            for (s, &sc_byte) in scales.iter().enumerate() {
+                                scratch.q6k_sc[(b_loc * 16 + s) * m_stride + r_glob] =
+                                    i32::from(sc_byte as i8);
+                            }
+                            for half in 0..2 {
+                                let ql_h = &ql[half * 64..(half + 1) * 64];
+                                let qh_h = &qh[half * 32..(half + 1) * 32];
+                                let mut q_chunk = [[0i8; 16]; 8];
+                                for l in 0..32 {
+                                    let h = qh_h[l];
+                                    let q1 = (((ql_h[l] & 0x0f) | ((h & 0x03) << 4)) as i8) - 32;
+                                    let q2 = (((ql_h[l + 32] & 0x0f) | (((h >> 2) & 0x03) << 4))
+                                        as i8)
+                                        - 32;
+                                    let q3 =
+                                        (((ql_h[l] >> 4) | (((h >> 4) & 0x03) << 4)) as i8) - 32;
+                                    let q4 = (((ql_h[l + 32] >> 4) | (((h >> 6) & 0x03) << 4))
+                                        as i8)
+                                        - 32;
+                                    let sub16 = l / 16;
+                                    let pos = l % 16;
+                                    q_chunk[sub16][pos] = q1;
+                                    q_chunk[2 + sub16][pos] = q2;
+                                    q_chunk[4 + sub16][pos] = q3;
+                                    q_chunk[6 + sub16][pos] = q4;
+                                }
+                                let sb_base = b_loc * 16 + half * 8;
+                                for (local_sb, q_sub) in q_chunk.iter().enumerate() {
+                                    let base = tile_r_off + (sb_base + local_sb) * sb_stride;
+                                    for g in 0..4 {
+                                        let dst = base + g * g_stride;
+                                        w_panels[dst..dst + 4]
+                                            .copy_from_slice(&q_sub[g * 4..g * 4 + 4]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        m_start += group_tiles;
+    }
+}
+
+/// NEON 4×4 `f32` transpose writing four contiguous `float32x4_t` row-quads directly into
+/// `outs_4[0..4][row_off..row_off + 4]`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn store_4x4_f32_to_outs_neon(
+    r0: std::arch::aarch64::float32x4_t,
+    r1: std::arch::aarch64::float32x4_t,
+    r2: std::arch::aarch64::float32x4_t,
+    r3: std::arch::aarch64::float32x4_t,
+    outs_4: &mut [&mut [f32]],
+    row_off: usize,
+) {
+    use std::arch::aarch64::*;
+    let t0 = vtrn1q_f32(r0, r1);
+    let t1 = vtrn2q_f32(r0, r1);
+    let t2 = vtrn1q_f32(r2, r3);
+    let t3 = vtrn2q_f32(r2, r3);
+    let c0 = vreinterpretq_f32_f64(vtrn1q_f64(
+        vreinterpretq_f64_f32(t0),
+        vreinterpretq_f64_f32(t2),
+    ));
+    let c1 = vreinterpretq_f32_f64(vtrn1q_f64(
+        vreinterpretq_f64_f32(t1),
+        vreinterpretq_f64_f32(t3),
+    ));
+    let c2 = vreinterpretq_f32_f64(vtrn2q_f64(
+        vreinterpretq_f64_f32(t0),
+        vreinterpretq_f64_f32(t2),
+    ));
+    let c3 = vreinterpretq_f32_f64(vtrn2q_f64(
+        vreinterpretq_f64_f32(t1),
+        vreinterpretq_f64_f32(t3),
+    ));
+    vst1q_f32(outs_4[0].as_mut_ptr().add(row_off), c0);
+    vst1q_f32(outs_4[1].as_mut_ptr().add(row_off), c1);
+    vst1q_f32(outs_4[2].as_mut_ptr().add(row_off), c2);
+    vst1q_f32(outs_4[3].as_mut_ptr().add(row_off), c3);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn scatter_totals_to_outs_neon(
+    totals: &[f32],
+    m_rows: usize,
+    svl_s: usize,
+    b_len: usize,
+    m_row0: usize,
+    outs_tile: &mut [&mut [f32]],
+) {
+    use std::arch::aarch64::*;
+    let tot_ptr = totals.as_ptr();
+    let mut r = 0usize;
+    while r + 4 <= m_rows {
+        let mut t = 0usize;
+        while t + 4 <= b_len {
+            let p = tot_ptr.add(r * svl_s + t);
+            store_4x4_f32_to_outs_neon(
+                vld1q_f32(p),
+                vld1q_f32(p.add(svl_s)),
+                vld1q_f32(p.add(2 * svl_s)),
+                vld1q_f32(p.add(3 * svl_s)),
+                &mut outs_tile[t..t + 4],
+                m_row0 + r,
+            );
+            t += 4;
+        }
+        while t < b_len {
+            let dst = &mut outs_tile[t][m_row0 + r..m_row0 + r + 4];
+            dst[0] = *tot_ptr.add(r * svl_s + t);
+            dst[1] = *tot_ptr.add((r + 1) * svl_s + t);
+            dst[2] = *tot_ptr.add((r + 2) * svl_s + t);
+            dst[3] = *tot_ptr.add((r + 3) * svl_s + t);
+            t += 1;
+        }
+        r += 4;
+    }
+    while r < m_rows {
+        for (t, out_slice) in outs_tile.iter_mut().enumerate().take(b_len) {
+            out_slice[m_row0 + r] = *tot_ptr.add(r * svl_s + t);
+        }
+        r += 1;
+    }
+}
+
+/// Vectorized 4-row register-blocked NEON `f32x4` epilogue (`SB_CHUNK = 8` sub-blocks = 32 KB
+/// L1D working set) converting `c_out` int32 tiles into 0-ULP bit-exact `f32` accumulators in
+/// `scratch.totals` for all 7 formats.
+///
+/// Keeping 16 `float32x4_t` accumulators live in NEON registers across 8 sub-blocks eliminates
+/// 87.5% of `totals` memory load/store traffic, avoids 4 KB L1D/DTLB set thrashing on mobile
+/// 64 KB L1D caches, and shares activation scale loads 4× via `vmulq_laneq_f32`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn accum_sme2_strip_neon(
+    qtype: GgmlType,
+    m_rows: usize,
+    n_m_tiles: usize,
+    svl_s: usize,
+    ab0: usize,
+    n_blks: usize,
+    zero_init: bool,
+    tile: &PackedSme2Tile,
+    scratch: &mut Sme2Scratch,
+) {
+    use std::arch::aarch64::*;
+    const SB_CHUNK: usize = 8;
+
+    let m_stride = n_m_tiles * svl_s;
+    let tile_elems = svl_s * svl_s;
+    let n_sb = match qtype {
+        GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Iq4Nl => n_blks,
+        GgmlType::Iq4Xs | GgmlType::Q4K | GgmlType::Q5K => n_blks * 8,
+        GgmlType::Q6K => n_blks * 16,
+        _ => unreachable!(),
+    };
+
+    let c_base = scratch.c_out_ptr();
+    let ws_ptr = scratch.w_scales.as_ptr();
+    let wm_ptr = scratch.w_mins.as_ptr();
+    let q6d_ptr = scratch.q6k_d.as_ptr();
+    let q6sc_ptr = scratch.q6k_sc.as_ptr();
+    let a_sc_base = tile.scales.as_ptr();
+    let a_bs_base = tile.bsums_f32.as_ptr();
+    let tot_base = scratch.totals.as_mut_ptr();
+    let zero = vdupq_n_f32(0.0);
+
+    let mut m_start = 0usize;
+    while m_start < n_m_tiles {
+        let group_tiles = if n_m_tiles - m_start >= 4 { 4 } else { 1 };
+        let c_group = c_base.add(m_start * n_sb * tile_elems);
+        let sb_c_stride = group_tiles * tile_elems;
+
+        match qtype {
+            GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Iq4Nl => {
+                if svl_s == 16 {
+                    let mut sb0 = 0usize;
+                    while sb0 < n_sb {
+                        let sb_cnt = (n_sb - sb0).min(SB_CHUNK);
+                        let load_zero = sb0 == 0 && zero_init;
+                        for t_m in 0..group_tiles {
+                            let row0 = (m_start + t_m) * 16;
+                            let tile_rows = m_rows.saturating_sub(row0).min(16);
+                            let mut r = 0usize;
+                            while r + 4 <= tile_rows {
+                                let rg = row0 + r;
+                                let tr = tot_base.add(rg * 16);
+                                let (
+                                    mut t00,
+                                    mut t01,
+                                    mut t02,
+                                    mut t03,
+                                    mut t10,
+                                    mut t11,
+                                    mut t12,
+                                    mut t13,
+                                    mut t20,
+                                    mut t21,
+                                    mut t22,
+                                    mut t23,
+                                    mut t30,
+                                    mut t31,
+                                    mut t32,
+                                    mut t33,
+                                ) = if load_zero {
+                                    (
+                                        zero, zero, zero, zero, zero, zero, zero, zero, zero, zero,
+                                        zero, zero, zero, zero, zero, zero,
+                                    )
+                                } else {
+                                    (
+                                        vld1q_f32(tr),
+                                        vld1q_f32(tr.add(4)),
+                                        vld1q_f32(tr.add(8)),
+                                        vld1q_f32(tr.add(12)),
+                                        vld1q_f32(tr.add(16)),
+                                        vld1q_f32(tr.add(20)),
+                                        vld1q_f32(tr.add(24)),
+                                        vld1q_f32(tr.add(28)),
+                                        vld1q_f32(tr.add(32)),
+                                        vld1q_f32(tr.add(36)),
+                                        vld1q_f32(tr.add(40)),
+                                        vld1q_f32(tr.add(44)),
+                                        vld1q_f32(tr.add(48)),
+                                        vld1q_f32(tr.add(52)),
+                                        vld1q_f32(tr.add(56)),
+                                        vld1q_f32(tr.add(60)),
+                                    )
+                                };
+                                let mut cr = c_group.add(sb0 * sb_c_stride + t_m * 256 + r * 16);
+                                let mut ws = ws_ptr.add(sb0 * m_stride + rg);
+                                let mut a_sc = a_sc_base.add((ab0 + sb0) * 16);
+                                for _ in 0..sb_cnt {
+                                    let dw = vld1q_f32(ws);
+                                    let as0 = vld1q_f32(a_sc);
+                                    let as1 = vld1q_f32(a_sc.add(4));
+                                    let as2 = vld1q_f32(a_sc.add(8));
+                                    let as3 = vld1q_f32(a_sc.add(12));
+
+                                    t00 = vaddq_f32(
+                                        t00,
+                                        vmulq_f32(
+                                            vmulq_laneq_f32::<0>(as0, dw),
+                                            vcvtq_f32_s32(vld1q_s32(cr)),
+                                        ),
+                                    );
+                                    t01 = vaddq_f32(
+                                        t01,
+                                        vmulq_f32(
+                                            vmulq_laneq_f32::<0>(as1, dw),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(4))),
+                                        ),
+                                    );
+                                    t02 = vaddq_f32(
+                                        t02,
+                                        vmulq_f32(
+                                            vmulq_laneq_f32::<0>(as2, dw),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(8))),
+                                        ),
+                                    );
+                                    t03 = vaddq_f32(
+                                        t03,
+                                        vmulq_f32(
+                                            vmulq_laneq_f32::<0>(as3, dw),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(12))),
+                                        ),
+                                    );
+
+                                    t10 = vaddq_f32(
+                                        t10,
+                                        vmulq_f32(
+                                            vmulq_laneq_f32::<1>(as0, dw),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(16))),
+                                        ),
+                                    );
+                                    t11 = vaddq_f32(
+                                        t11,
+                                        vmulq_f32(
+                                            vmulq_laneq_f32::<1>(as1, dw),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(20))),
+                                        ),
+                                    );
+                                    t12 = vaddq_f32(
+                                        t12,
+                                        vmulq_f32(
+                                            vmulq_laneq_f32::<1>(as2, dw),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(24))),
+                                        ),
+                                    );
+                                    t13 = vaddq_f32(
+                                        t13,
+                                        vmulq_f32(
+                                            vmulq_laneq_f32::<1>(as3, dw),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(28))),
+                                        ),
+                                    );
+
+                                    t20 = vaddq_f32(
+                                        t20,
+                                        vmulq_f32(
+                                            vmulq_laneq_f32::<2>(as0, dw),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(32))),
+                                        ),
+                                    );
+                                    t21 = vaddq_f32(
+                                        t21,
+                                        vmulq_f32(
+                                            vmulq_laneq_f32::<2>(as1, dw),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(36))),
+                                        ),
+                                    );
+                                    t22 = vaddq_f32(
+                                        t22,
+                                        vmulq_f32(
+                                            vmulq_laneq_f32::<2>(as2, dw),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(40))),
+                                        ),
+                                    );
+                                    t23 = vaddq_f32(
+                                        t23,
+                                        vmulq_f32(
+                                            vmulq_laneq_f32::<2>(as3, dw),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(44))),
+                                        ),
+                                    );
+
+                                    t30 = vaddq_f32(
+                                        t30,
+                                        vmulq_f32(
+                                            vmulq_laneq_f32::<3>(as0, dw),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(48))),
+                                        ),
+                                    );
+                                    t31 = vaddq_f32(
+                                        t31,
+                                        vmulq_f32(
+                                            vmulq_laneq_f32::<3>(as1, dw),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(52))),
+                                        ),
+                                    );
+                                    t32 = vaddq_f32(
+                                        t32,
+                                        vmulq_f32(
+                                            vmulq_laneq_f32::<3>(as2, dw),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(56))),
+                                        ),
+                                    );
+                                    t33 = vaddq_f32(
+                                        t33,
+                                        vmulq_f32(
+                                            vmulq_laneq_f32::<3>(as3, dw),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(60))),
+                                        ),
+                                    );
+
+                                    cr = cr.add(sb_c_stride);
+                                    ws = ws.add(m_stride);
+                                    a_sc = a_sc.add(16);
+                                }
+                                vst1q_f32(tr, t00);
+                                vst1q_f32(tr.add(4), t01);
+                                vst1q_f32(tr.add(8), t02);
+                                vst1q_f32(tr.add(12), t03);
+                                vst1q_f32(tr.add(16), t10);
+                                vst1q_f32(tr.add(20), t11);
+                                vst1q_f32(tr.add(24), t12);
+                                vst1q_f32(tr.add(28), t13);
+                                vst1q_f32(tr.add(32), t20);
+                                vst1q_f32(tr.add(36), t21);
+                                vst1q_f32(tr.add(40), t22);
+                                vst1q_f32(tr.add(44), t23);
+                                vst1q_f32(tr.add(48), t30);
+                                vst1q_f32(tr.add(52), t31);
+                                vst1q_f32(tr.add(56), t32);
+                                vst1q_f32(tr.add(60), t33);
+                                r += 4;
+                            }
+                            while r < tile_rows {
+                                let rg = row0 + r;
+                                let tr = tot_base.add(rg * 16);
+                                let (mut t0, mut t1, mut t2, mut t3) = if load_zero {
+                                    (zero, zero, zero, zero)
+                                } else {
+                                    (
+                                        vld1q_f32(tr),
+                                        vld1q_f32(tr.add(4)),
+                                        vld1q_f32(tr.add(8)),
+                                        vld1q_f32(tr.add(12)),
+                                    )
+                                };
+                                let mut cr = c_group.add(sb0 * sb_c_stride + t_m * 256 + r * 16);
+                                let mut ws = ws_ptr.add(sb0 * m_stride + rg);
+                                let mut a_sc = a_sc_base.add((ab0 + sb0) * 16);
+                                for _ in 0..sb_cnt {
+                                    let dw = vdupq_n_f32(*ws);
+                                    t0 = vaddq_f32(
+                                        t0,
+                                        vmulq_f32(
+                                            vmulq_f32(dw, vld1q_f32(a_sc)),
+                                            vcvtq_f32_s32(vld1q_s32(cr)),
+                                        ),
+                                    );
+                                    t1 = vaddq_f32(
+                                        t1,
+                                        vmulq_f32(
+                                            vmulq_f32(dw, vld1q_f32(a_sc.add(4))),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(4))),
+                                        ),
+                                    );
+                                    t2 = vaddq_f32(
+                                        t2,
+                                        vmulq_f32(
+                                            vmulq_f32(dw, vld1q_f32(a_sc.add(8))),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(8))),
+                                        ),
+                                    );
+                                    t3 = vaddq_f32(
+                                        t3,
+                                        vmulq_f32(
+                                            vmulq_f32(dw, vld1q_f32(a_sc.add(12))),
+                                            vcvtq_f32_s32(vld1q_s32(cr.add(12))),
+                                        ),
+                                    );
+                                    cr = cr.add(sb_c_stride);
+                                    ws = ws.add(m_stride);
+                                    a_sc = a_sc.add(16);
+                                }
+                                vst1q_f32(tr, t0);
+                                vst1q_f32(tr.add(4), t1);
+                                vst1q_f32(tr.add(8), t2);
+                                vst1q_f32(tr.add(12), t3);
+                                r += 1;
+                            }
+                        }
+                        sb0 += sb_cnt;
+                    }
+                } else {
+                    for sb in 0..n_sb {
+                        let a_sc = a_sc_base.add((ab0 + sb) * svl_s);
+                        let c_sb = c_group.add(sb * sb_c_stride);
+                        let ws_sb = ws_ptr.add(sb * m_stride);
+                        for t_m in 0..group_tiles {
+                            let row0 = (m_start + t_m) * svl_s;
+                            let tile_rows = m_rows.saturating_sub(row0).min(svl_s);
+                            let c_tile = c_sb.add(t_m * tile_elems);
+                            for r in 0..tile_rows {
+                                let dw = vdupq_n_f32(*ws_sb.add(row0 + r));
+                                let cr = c_tile.add(r * svl_s);
+                                let tr = tot_base.add((row0 + r) * svl_s);
+                                let mut t = 0usize;
+                                while t < svl_s {
+                                    let p = vmulq_f32(
+                                        vmulq_f32(dw, vld1q_f32(a_sc.add(t))),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(t))),
+                                    );
+                                    vst1q_f32(tr.add(t), vaddq_f32(vld1q_f32(tr.add(t)), p));
+                                    t += 4;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            GgmlType::Iq4Xs => {
+                if svl_s == 16 {
+                    let mut sb0 = 0usize;
+                    while sb0 < n_sb {
+                        let sb_cnt = (n_sb - sb0).min(SB_CHUNK);
+                        let load_zero = sb0 == 0 && zero_init;
+                        for t_m in 0..group_tiles {
+                            let row0 = (m_start + t_m) * 16;
+                            let tile_rows = m_rows.saturating_sub(row0).min(16);
+                            let mut r = 0usize;
+                            while r + 4 <= tile_rows {
+                                let rg = row0 + r;
+                                let tr = tot_base.add(rg * 16);
+                                let (
+                                    mut t00,
+                                    mut t01,
+                                    mut t02,
+                                    mut t03,
+                                    mut t10,
+                                    mut t11,
+                                    mut t12,
+                                    mut t13,
+                                    mut t20,
+                                    mut t21,
+                                    mut t22,
+                                    mut t23,
+                                    mut t30,
+                                    mut t31,
+                                    mut t32,
+                                    mut t33,
+                                ) = if load_zero {
+                                    (
+                                        zero, zero, zero, zero, zero, zero, zero, zero, zero, zero,
+                                        zero, zero, zero, zero, zero, zero,
+                                    )
+                                } else {
+                                    (
+                                        vld1q_f32(tr),
+                                        vld1q_f32(tr.add(4)),
+                                        vld1q_f32(tr.add(8)),
+                                        vld1q_f32(tr.add(12)),
+                                        vld1q_f32(tr.add(16)),
+                                        vld1q_f32(tr.add(20)),
+                                        vld1q_f32(tr.add(24)),
+                                        vld1q_f32(tr.add(28)),
+                                        vld1q_f32(tr.add(32)),
+                                        vld1q_f32(tr.add(36)),
+                                        vld1q_f32(tr.add(40)),
+                                        vld1q_f32(tr.add(44)),
+                                        vld1q_f32(tr.add(48)),
+                                        vld1q_f32(tr.add(52)),
+                                        vld1q_f32(tr.add(56)),
+                                        vld1q_f32(tr.add(60)),
+                                    )
+                                };
+                                let mut cr = c_group.add(sb0 * sb_c_stride + t_m * 256 + r * 16);
+                                let mut ws = ws_ptr.add(sb0 * m_stride + rg);
+                                let mut a_sc = a_sc_base.add((ab0 + sb0) * 16);
+                                for _ in 0..sb_cnt {
+                                    let dl = vld1q_f32(ws);
+                                    let as0 = vld1q_f32(a_sc);
+                                    let as1 = vld1q_f32(a_sc.add(4));
+                                    let as2 = vld1q_f32(a_sc.add(8));
+                                    let as3 = vld1q_f32(a_sc.add(12));
+
+                                    t00 = vfmaq_f32(
+                                        t00,
+                                        vmulq_laneq_f32::<0>(as0, dl),
+                                        vcvtq_f32_s32(vld1q_s32(cr)),
+                                    );
+                                    t01 = vfmaq_f32(
+                                        t01,
+                                        vmulq_laneq_f32::<0>(as1, dl),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(4))),
+                                    );
+                                    t02 = vfmaq_f32(
+                                        t02,
+                                        vmulq_laneq_f32::<0>(as2, dl),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(8))),
+                                    );
+                                    t03 = vfmaq_f32(
+                                        t03,
+                                        vmulq_laneq_f32::<0>(as3, dl),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(12))),
+                                    );
+
+                                    t10 = vfmaq_f32(
+                                        t10,
+                                        vmulq_laneq_f32::<1>(as0, dl),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(16))),
+                                    );
+                                    t11 = vfmaq_f32(
+                                        t11,
+                                        vmulq_laneq_f32::<1>(as1, dl),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(20))),
+                                    );
+                                    t12 = vfmaq_f32(
+                                        t12,
+                                        vmulq_laneq_f32::<1>(as2, dl),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(24))),
+                                    );
+                                    t13 = vfmaq_f32(
+                                        t13,
+                                        vmulq_laneq_f32::<1>(as3, dl),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(28))),
+                                    );
+
+                                    t20 = vfmaq_f32(
+                                        t20,
+                                        vmulq_laneq_f32::<2>(as0, dl),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(32))),
+                                    );
+                                    t21 = vfmaq_f32(
+                                        t21,
+                                        vmulq_laneq_f32::<2>(as1, dl),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(36))),
+                                    );
+                                    t22 = vfmaq_f32(
+                                        t22,
+                                        vmulq_laneq_f32::<2>(as2, dl),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(40))),
+                                    );
+                                    t23 = vfmaq_f32(
+                                        t23,
+                                        vmulq_laneq_f32::<2>(as3, dl),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(44))),
+                                    );
+
+                                    t30 = vfmaq_f32(
+                                        t30,
+                                        vmulq_laneq_f32::<3>(as0, dl),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(48))),
+                                    );
+                                    t31 = vfmaq_f32(
+                                        t31,
+                                        vmulq_laneq_f32::<3>(as1, dl),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(52))),
+                                    );
+                                    t32 = vfmaq_f32(
+                                        t32,
+                                        vmulq_laneq_f32::<3>(as2, dl),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(56))),
+                                    );
+                                    t33 = vfmaq_f32(
+                                        t33,
+                                        vmulq_laneq_f32::<3>(as3, dl),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(60))),
+                                    );
+
+                                    cr = cr.add(sb_c_stride);
+                                    ws = ws.add(m_stride);
+                                    a_sc = a_sc.add(16);
+                                }
+                                vst1q_f32(tr, t00);
+                                vst1q_f32(tr.add(4), t01);
+                                vst1q_f32(tr.add(8), t02);
+                                vst1q_f32(tr.add(12), t03);
+                                vst1q_f32(tr.add(16), t10);
+                                vst1q_f32(tr.add(20), t11);
+                                vst1q_f32(tr.add(24), t12);
+                                vst1q_f32(tr.add(28), t13);
+                                vst1q_f32(tr.add(32), t20);
+                                vst1q_f32(tr.add(36), t21);
+                                vst1q_f32(tr.add(40), t22);
+                                vst1q_f32(tr.add(44), t23);
+                                vst1q_f32(tr.add(48), t30);
+                                vst1q_f32(tr.add(52), t31);
+                                vst1q_f32(tr.add(56), t32);
+                                vst1q_f32(tr.add(60), t33);
+                                r += 4;
+                            }
+                            while r < tile_rows {
+                                let rg = row0 + r;
+                                let tr = tot_base.add(rg * 16);
+                                let (mut t0, mut t1, mut t2, mut t3) = if load_zero {
+                                    (zero, zero, zero, zero)
+                                } else {
+                                    (
+                                        vld1q_f32(tr),
+                                        vld1q_f32(tr.add(4)),
+                                        vld1q_f32(tr.add(8)),
+                                        vld1q_f32(tr.add(12)),
+                                    )
+                                };
+                                let mut cr = c_group.add(sb0 * sb_c_stride + t_m * 256 + r * 16);
+                                let mut ws = ws_ptr.add(sb0 * m_stride + rg);
+                                let mut a_sc = a_sc_base.add((ab0 + sb0) * 16);
+                                for _ in 0..sb_cnt {
+                                    let dl = vdupq_n_f32(*ws);
+                                    t0 = vfmaq_f32(
+                                        t0,
+                                        vmulq_f32(dl, vld1q_f32(a_sc)),
+                                        vcvtq_f32_s32(vld1q_s32(cr)),
+                                    );
+                                    t1 = vfmaq_f32(
+                                        t1,
+                                        vmulq_f32(dl, vld1q_f32(a_sc.add(4))),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(4))),
+                                    );
+                                    t2 = vfmaq_f32(
+                                        t2,
+                                        vmulq_f32(dl, vld1q_f32(a_sc.add(8))),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(8))),
+                                    );
+                                    t3 = vfmaq_f32(
+                                        t3,
+                                        vmulq_f32(dl, vld1q_f32(a_sc.add(12))),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(12))),
+                                    );
+                                    cr = cr.add(sb_c_stride);
+                                    ws = ws.add(m_stride);
+                                    a_sc = a_sc.add(16);
+                                }
+                                vst1q_f32(tr, t0);
+                                vst1q_f32(tr.add(4), t1);
+                                vst1q_f32(tr.add(8), t2);
+                                vst1q_f32(tr.add(12), t3);
+                                r += 1;
+                            }
+                        }
+                        sb0 += sb_cnt;
+                    }
+                } else {
+                    for sb in 0..n_sb {
+                        let a_sc = a_sc_base.add((ab0 + sb) * svl_s);
+                        let c_sb = c_group.add(sb * sb_c_stride);
+                        let ws_sb = ws_ptr.add(sb * m_stride);
+                        for t_m in 0..group_tiles {
+                            let row0 = (m_start + t_m) * svl_s;
+                            let tile_rows = m_rows.saturating_sub(row0).min(svl_s);
+                            let c_tile = c_sb.add(t_m * tile_elems);
+                            for r in 0..tile_rows {
+                                let dl = vdupq_n_f32(*ws_sb.add(row0 + r));
+                                let cr = c_tile.add(r * svl_s);
+                                let tr = tot_base.add((row0 + r) * svl_s);
+                                let mut t = 0usize;
+                                while t < svl_s {
+                                    let acc = vfmaq_f32(
+                                        vld1q_f32(tr.add(t)),
+                                        vmulq_f32(dl, vld1q_f32(a_sc.add(t))),
+                                        vcvtq_f32_s32(vld1q_s32(cr.add(t))),
+                                    );
+                                    vst1q_f32(tr.add(t), acc);
+                                    t += 4;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            GgmlType::Q4K | GgmlType::Q5K => {
+                if svl_s == 16 {
+                    let mut sb0 = 0usize;
+                    while sb0 < n_sb {
+                        let sb_cnt = (n_sb - sb0).min(SB_CHUNK);
+                        let load_zero = sb0 == 0 && zero_init;
+                        for t_m in 0..group_tiles {
+                            let row0 = (m_start + t_m) * 16;
+                            let tile_rows = m_rows.saturating_sub(row0).min(16);
+                            let mut r = 0usize;
+                            while r + 4 <= tile_rows {
+                                let rg = row0 + r;
+                                let tr = tot_base.add(rg * 16);
+                                let (
+                                    mut t00,
+                                    mut t01,
+                                    mut t02,
+                                    mut t03,
+                                    mut t10,
+                                    mut t11,
+                                    mut t12,
+                                    mut t13,
+                                    mut t20,
+                                    mut t21,
+                                    mut t22,
+                                    mut t23,
+                                    mut t30,
+                                    mut t31,
+                                    mut t32,
+                                    mut t33,
+                                ) = if load_zero {
+                                    (
+                                        zero, zero, zero, zero, zero, zero, zero, zero, zero, zero,
+                                        zero, zero, zero, zero, zero, zero,
+                                    )
+                                } else {
+                                    (
+                                        vld1q_f32(tr),
+                                        vld1q_f32(tr.add(4)),
+                                        vld1q_f32(tr.add(8)),
+                                        vld1q_f32(tr.add(12)),
+                                        vld1q_f32(tr.add(16)),
+                                        vld1q_f32(tr.add(20)),
+                                        vld1q_f32(tr.add(24)),
+                                        vld1q_f32(tr.add(28)),
+                                        vld1q_f32(tr.add(32)),
+                                        vld1q_f32(tr.add(36)),
+                                        vld1q_f32(tr.add(40)),
+                                        vld1q_f32(tr.add(44)),
+                                        vld1q_f32(tr.add(48)),
+                                        vld1q_f32(tr.add(52)),
+                                        vld1q_f32(tr.add(56)),
+                                        vld1q_f32(tr.add(60)),
+                                    )
+                                };
+                                let mut cr = c_group.add(sb0 * sb_c_stride + t_m * 256 + r * 16);
+                                let mut ws = ws_ptr.add(sb0 * m_stride + rg);
+                                let mut wm = wm_ptr.add(sb0 * m_stride + rg);
+                                let mut a_sc = a_sc_base.add((ab0 + sb0) * 16);
+                                let mut a_bs = a_bs_base.add((ab0 + sb0) * 16);
+                                for _ in 0..sb_cnt {
+                                    let dsc = vld1q_f32(ws);
+                                    let dm = vld1q_f32(wm);
+                                    let as0 = vld1q_f32(a_sc);
+                                    let as1 = vld1q_f32(a_sc.add(4));
+                                    let as2 = vld1q_f32(a_sc.add(8));
+                                    let as3 = vld1q_f32(a_sc.add(12));
+                                    let bs0 = vld1q_f32(a_bs);
+                                    let bs1 = vld1q_f32(a_bs.add(4));
+                                    let bs2 = vld1q_f32(a_bs.add(8));
+                                    let bs3 = vld1q_f32(a_bs.add(12));
+
+                                    t00 = vfmaq_f32(
+                                        t00,
+                                        as0,
+                                        vsubq_f32(
+                                            vmulq_laneq_f32::<0>(vcvtq_f32_s32(vld1q_s32(cr)), dsc),
+                                            vmulq_laneq_f32::<0>(bs0, dm),
+                                        ),
+                                    );
+                                    t01 = vfmaq_f32(
+                                        t01,
+                                        as1,
+                                        vsubq_f32(
+                                            vmulq_laneq_f32::<0>(
+                                                vcvtq_f32_s32(vld1q_s32(cr.add(4))),
+                                                dsc,
+                                            ),
+                                            vmulq_laneq_f32::<0>(bs1, dm),
+                                        ),
+                                    );
+                                    t02 = vfmaq_f32(
+                                        t02,
+                                        as2,
+                                        vsubq_f32(
+                                            vmulq_laneq_f32::<0>(
+                                                vcvtq_f32_s32(vld1q_s32(cr.add(8))),
+                                                dsc,
+                                            ),
+                                            vmulq_laneq_f32::<0>(bs2, dm),
+                                        ),
+                                    );
+                                    t03 = vfmaq_f32(
+                                        t03,
+                                        as3,
+                                        vsubq_f32(
+                                            vmulq_laneq_f32::<0>(
+                                                vcvtq_f32_s32(vld1q_s32(cr.add(12))),
+                                                dsc,
+                                            ),
+                                            vmulq_laneq_f32::<0>(bs3, dm),
+                                        ),
+                                    );
+
+                                    t10 = vfmaq_f32(
+                                        t10,
+                                        as0,
+                                        vsubq_f32(
+                                            vmulq_laneq_f32::<1>(
+                                                vcvtq_f32_s32(vld1q_s32(cr.add(16))),
+                                                dsc,
+                                            ),
+                                            vmulq_laneq_f32::<1>(bs0, dm),
+                                        ),
+                                    );
+                                    t11 = vfmaq_f32(
+                                        t11,
+                                        as1,
+                                        vsubq_f32(
+                                            vmulq_laneq_f32::<1>(
+                                                vcvtq_f32_s32(vld1q_s32(cr.add(20))),
+                                                dsc,
+                                            ),
+                                            vmulq_laneq_f32::<1>(bs1, dm),
+                                        ),
+                                    );
+                                    t12 = vfmaq_f32(
+                                        t12,
+                                        as2,
+                                        vsubq_f32(
+                                            vmulq_laneq_f32::<1>(
+                                                vcvtq_f32_s32(vld1q_s32(cr.add(24))),
+                                                dsc,
+                                            ),
+                                            vmulq_laneq_f32::<1>(bs2, dm),
+                                        ),
+                                    );
+                                    t13 = vfmaq_f32(
+                                        t13,
+                                        as3,
+                                        vsubq_f32(
+                                            vmulq_laneq_f32::<1>(
+                                                vcvtq_f32_s32(vld1q_s32(cr.add(28))),
+                                                dsc,
+                                            ),
+                                            vmulq_laneq_f32::<1>(bs3, dm),
+                                        ),
+                                    );
+
+                                    t20 = vfmaq_f32(
+                                        t20,
+                                        as0,
+                                        vsubq_f32(
+                                            vmulq_laneq_f32::<2>(
+                                                vcvtq_f32_s32(vld1q_s32(cr.add(32))),
+                                                dsc,
+                                            ),
+                                            vmulq_laneq_f32::<2>(bs0, dm),
+                                        ),
+                                    );
+                                    t21 = vfmaq_f32(
+                                        t21,
+                                        as1,
+                                        vsubq_f32(
+                                            vmulq_laneq_f32::<2>(
+                                                vcvtq_f32_s32(vld1q_s32(cr.add(36))),
+                                                dsc,
+                                            ),
+                                            vmulq_laneq_f32::<2>(bs1, dm),
+                                        ),
+                                    );
+                                    t22 = vfmaq_f32(
+                                        t22,
+                                        as2,
+                                        vsubq_f32(
+                                            vmulq_laneq_f32::<2>(
+                                                vcvtq_f32_s32(vld1q_s32(cr.add(40))),
+                                                dsc,
+                                            ),
+                                            vmulq_laneq_f32::<2>(bs2, dm),
+                                        ),
+                                    );
+                                    t23 = vfmaq_f32(
+                                        t23,
+                                        as3,
+                                        vsubq_f32(
+                                            vmulq_laneq_f32::<2>(
+                                                vcvtq_f32_s32(vld1q_s32(cr.add(44))),
+                                                dsc,
+                                            ),
+                                            vmulq_laneq_f32::<2>(bs3, dm),
+                                        ),
+                                    );
+
+                                    t30 = vfmaq_f32(
+                                        t30,
+                                        as0,
+                                        vsubq_f32(
+                                            vmulq_laneq_f32::<3>(
+                                                vcvtq_f32_s32(vld1q_s32(cr.add(48))),
+                                                dsc,
+                                            ),
+                                            vmulq_laneq_f32::<3>(bs0, dm),
+                                        ),
+                                    );
+                                    t31 = vfmaq_f32(
+                                        t31,
+                                        as1,
+                                        vsubq_f32(
+                                            vmulq_laneq_f32::<3>(
+                                                vcvtq_f32_s32(vld1q_s32(cr.add(52))),
+                                                dsc,
+                                            ),
+                                            vmulq_laneq_f32::<3>(bs1, dm),
+                                        ),
+                                    );
+                                    t32 = vfmaq_f32(
+                                        t32,
+                                        as2,
+                                        vsubq_f32(
+                                            vmulq_laneq_f32::<3>(
+                                                vcvtq_f32_s32(vld1q_s32(cr.add(56))),
+                                                dsc,
+                                            ),
+                                            vmulq_laneq_f32::<3>(bs2, dm),
+                                        ),
+                                    );
+                                    t33 = vfmaq_f32(
+                                        t33,
+                                        as3,
+                                        vsubq_f32(
+                                            vmulq_laneq_f32::<3>(
+                                                vcvtq_f32_s32(vld1q_s32(cr.add(60))),
+                                                dsc,
+                                            ),
+                                            vmulq_laneq_f32::<3>(bs3, dm),
+                                        ),
+                                    );
+
+                                    cr = cr.add(sb_c_stride);
+                                    ws = ws.add(m_stride);
+                                    wm = wm.add(m_stride);
+                                    a_sc = a_sc.add(16);
+                                    a_bs = a_bs.add(16);
+                                }
+                                vst1q_f32(tr, t00);
+                                vst1q_f32(tr.add(4), t01);
+                                vst1q_f32(tr.add(8), t02);
+                                vst1q_f32(tr.add(12), t03);
+                                vst1q_f32(tr.add(16), t10);
+                                vst1q_f32(tr.add(20), t11);
+                                vst1q_f32(tr.add(24), t12);
+                                vst1q_f32(tr.add(28), t13);
+                                vst1q_f32(tr.add(32), t20);
+                                vst1q_f32(tr.add(36), t21);
+                                vst1q_f32(tr.add(40), t22);
+                                vst1q_f32(tr.add(44), t23);
+                                vst1q_f32(tr.add(48), t30);
+                                vst1q_f32(tr.add(52), t31);
+                                vst1q_f32(tr.add(56), t32);
+                                vst1q_f32(tr.add(60), t33);
+                                r += 4;
+                            }
+                            while r < tile_rows {
+                                let rg = row0 + r;
+                                let tr = tot_base.add(rg * 16);
+                                let (mut t0, mut t1, mut t2, mut t3) = if load_zero {
+                                    (zero, zero, zero, zero)
+                                } else {
+                                    (
+                                        vld1q_f32(tr),
+                                        vld1q_f32(tr.add(4)),
+                                        vld1q_f32(tr.add(8)),
+                                        vld1q_f32(tr.add(12)),
+                                    )
+                                };
+                                let mut cr = c_group.add(sb0 * sb_c_stride + t_m * 256 + r * 16);
+                                let mut ws = ws_ptr.add(sb0 * m_stride + rg);
+                                let mut wm = wm_ptr.add(sb0 * m_stride + rg);
+                                let mut a_sc = a_sc_base.add((ab0 + sb0) * 16);
+                                let mut a_bs = a_bs_base.add((ab0 + sb0) * 16);
+                                for _ in 0..sb_cnt {
+                                    let dsc = vdupq_n_f32(*ws);
+                                    let dm = vdupq_n_f32(*wm);
+                                    let v0 = vsubq_f32(
+                                        vmulq_f32(dsc, vcvtq_f32_s32(vld1q_s32(cr))),
+                                        vmulq_f32(dm, vld1q_f32(a_bs)),
+                                    );
+                                    t0 = vfmaq_f32(t0, vld1q_f32(a_sc), v0);
+                                    let v1 = vsubq_f32(
+                                        vmulq_f32(dsc, vcvtq_f32_s32(vld1q_s32(cr.add(4)))),
+                                        vmulq_f32(dm, vld1q_f32(a_bs.add(4))),
+                                    );
+                                    t1 = vfmaq_f32(t1, vld1q_f32(a_sc.add(4)), v1);
+                                    let v2 = vsubq_f32(
+                                        vmulq_f32(dsc, vcvtq_f32_s32(vld1q_s32(cr.add(8)))),
+                                        vmulq_f32(dm, vld1q_f32(a_bs.add(8))),
+                                    );
+                                    t2 = vfmaq_f32(t2, vld1q_f32(a_sc.add(8)), v2);
+                                    let v3 = vsubq_f32(
+                                        vmulq_f32(dsc, vcvtq_f32_s32(vld1q_s32(cr.add(12)))),
+                                        vmulq_f32(dm, vld1q_f32(a_bs.add(12))),
+                                    );
+                                    t3 = vfmaq_f32(t3, vld1q_f32(a_sc.add(12)), v3);
+                                    cr = cr.add(sb_c_stride);
+                                    ws = ws.add(m_stride);
+                                    wm = wm.add(m_stride);
+                                    a_sc = a_sc.add(16);
+                                    a_bs = a_bs.add(16);
+                                }
+                                vst1q_f32(tr, t0);
+                                vst1q_f32(tr.add(4), t1);
+                                vst1q_f32(tr.add(8), t2);
+                                vst1q_f32(tr.add(12), t3);
+                                r += 1;
+                            }
+                        }
+                        sb0 += sb_cnt;
+                    }
+                } else {
+                    for sb in 0..n_sb {
+                        let a_sc = a_sc_base.add((ab0 + sb) * svl_s);
+                        let a_bs = a_bs_base.add((ab0 + sb) * svl_s);
+                        let c_sb = c_group.add(sb * sb_c_stride);
+                        let ws_sb = ws_ptr.add(sb * m_stride);
+                        let wm_sb = wm_ptr.add(sb * m_stride);
+                        for t_m in 0..group_tiles {
+                            let row0 = (m_start + t_m) * svl_s;
+                            let tile_rows = m_rows.saturating_sub(row0).min(svl_s);
+                            let c_tile = c_sb.add(t_m * tile_elems);
+                            for r in 0..tile_rows {
+                                let dsc = vdupq_n_f32(*ws_sb.add(row0 + r));
+                                let dm = vdupq_n_f32(*wm_sb.add(row0 + r));
+                                let cr = c_tile.add(r * svl_s);
+                                let tr = tot_base.add((row0 + r) * svl_s);
+                                let mut t = 0usize;
+                                while t < svl_s {
+                                    let val = vsubq_f32(
+                                        vmulq_f32(dsc, vcvtq_f32_s32(vld1q_s32(cr.add(t)))),
+                                        vmulq_f32(dm, vld1q_f32(a_bs.add(t))),
+                                    );
+                                    let acc = vfmaq_f32(
+                                        vld1q_f32(tr.add(t)),
+                                        vld1q_f32(a_sc.add(t)),
+                                        val,
+                                    );
+                                    vst1q_f32(tr.add(t), acc);
+                                    t += 4;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            GgmlType::Q6K => {
+                if svl_s == 16 {
+                    // 1 super-block = 8 Q8 groups (16 16-elem sub-blocks), keeping 16
+                    // accumulators in NEON registers per 4-row quad across all 8 groups.
+                    for b_loc in 0..n_blks {
+                        let load_zero = b_loc == 0 && zero_init;
+                        let q6d_b = q6d_ptr.add(b_loc * m_stride);
+                        let c_blk = c_group.add(b_loc * 16 * sb_c_stride);
+                        let sc_blk = q6sc_ptr.add(b_loc * 16 * m_stride);
+                        let a_blk = a_sc_base.add((ab0 + b_loc * 8) * 16);
+                        for t_m in 0..group_tiles {
+                            let row0 = (m_start + t_m) * 16;
+                            let tile_rows = m_rows.saturating_sub(row0).min(16);
+                            for r in 0..tile_rows {
+                                let rg = row0 + r;
+                                let tr = tot_base.add(rg * 16);
+                                let (mut t0, mut t1, mut t2, mut t3) = if load_zero {
+                                    (zero, zero, zero, zero)
+                                } else {
+                                    (
+                                        vld1q_f32(tr),
+                                        vld1q_f32(tr.add(4)),
+                                        vld1q_f32(tr.add(8)),
+                                        vld1q_f32(tr.add(12)),
+                                    )
+                                };
+                                let d = vdupq_n_f32(*q6d_b.add(rg));
+                                let mut c0r = c_blk.add(t_m * 256 + r * 16);
+                                let mut sc_p = sc_blk.add(rg);
+                                let mut a_sc = a_blk;
+                                for _g in 0..8 {
+                                    let sc0 = vdupq_n_s32(*sc_p);
+                                    let sc1 = vdupq_n_s32(*sc_p.add(m_stride));
+                                    let c1r = c0r.add(sb_c_stride);
+
+                                    let gs0 = vaddq_s32(
+                                        vmulq_s32(sc0, vld1q_s32(c0r)),
+                                        vmulq_s32(sc1, vld1q_s32(c1r)),
+                                    );
+                                    t0 = vfmaq_f32(
+                                        t0,
+                                        vmulq_f32(d, vld1q_f32(a_sc)),
+                                        vcvtq_f32_s32(gs0),
+                                    );
+                                    let gs1 = vaddq_s32(
+                                        vmulq_s32(sc0, vld1q_s32(c0r.add(4))),
+                                        vmulq_s32(sc1, vld1q_s32(c1r.add(4))),
+                                    );
+                                    t1 = vfmaq_f32(
+                                        t1,
+                                        vmulq_f32(d, vld1q_f32(a_sc.add(4))),
+                                        vcvtq_f32_s32(gs1),
+                                    );
+                                    let gs2 = vaddq_s32(
+                                        vmulq_s32(sc0, vld1q_s32(c0r.add(8))),
+                                        vmulq_s32(sc1, vld1q_s32(c1r.add(8))),
+                                    );
+                                    t2 = vfmaq_f32(
+                                        t2,
+                                        vmulq_f32(d, vld1q_f32(a_sc.add(8))),
+                                        vcvtq_f32_s32(gs2),
+                                    );
+                                    let gs3 = vaddq_s32(
+                                        vmulq_s32(sc0, vld1q_s32(c0r.add(12))),
+                                        vmulq_s32(sc1, vld1q_s32(c1r.add(12))),
+                                    );
+                                    t3 = vfmaq_f32(
+                                        t3,
+                                        vmulq_f32(d, vld1q_f32(a_sc.add(12))),
+                                        vcvtq_f32_s32(gs3),
+                                    );
+
+                                    c0r = c0r.add(2 * sb_c_stride);
+                                    sc_p = sc_p.add(2 * m_stride);
+                                    a_sc = a_sc.add(16);
+                                }
+                                vst1q_f32(tr, t0);
+                                vst1q_f32(tr.add(4), t1);
+                                vst1q_f32(tr.add(8), t2);
+                                vst1q_f32(tr.add(12), t3);
+                            }
+                        }
+                    }
+                } else {
+                    for b_loc in 0..n_blks {
+                        let q6d_b = q6d_ptr.add(b_loc * m_stride);
+                        for g in 0..8 {
+                            let ab = ab0 + b_loc * 8 + g;
+                            let sb_lo = b_loc * 16 + 2 * g;
+                            let sb_hi = sb_lo + 1;
+                            let a_sc = a_sc_base.add(ab * svl_s);
+                            let c_lo_sb = c_group.add(sb_lo * sb_c_stride);
+                            let c_hi_sb = c_group.add(sb_hi * sb_c_stride);
+                            let sc0_sb = q6sc_ptr.add(sb_lo * m_stride);
+                            let sc1_sb = q6sc_ptr.add(sb_hi * m_stride);
+                            for t_m in 0..group_tiles {
+                                let row0 = (m_start + t_m) * svl_s;
+                                let tile_rows = m_rows.saturating_sub(row0).min(svl_s);
+                                let c0_tile = c_lo_sb.add(t_m * tile_elems);
+                                let c1_tile = c_hi_sb.add(t_m * tile_elems);
+                                for r in 0..tile_rows {
+                                    let rg = row0 + r;
+                                    let d = vdupq_n_f32(*q6d_b.add(rg));
+                                    let sc0 = vdupq_n_s32(*sc0_sb.add(rg));
+                                    let sc1 = vdupq_n_s32(*sc1_sb.add(rg));
+                                    let c0r = c0_tile.add(r * svl_s);
+                                    let c1r = c1_tile.add(r * svl_s);
+                                    let tr = tot_base.add(rg * svl_s);
+                                    let mut t = 0usize;
+                                    while t < svl_s {
+                                        let gs = vaddq_s32(
+                                            vmulq_s32(sc0, vld1q_s32(c0r.add(t))),
+                                            vmulq_s32(sc1, vld1q_s32(c1r.add(t))),
+                                        );
+                                        let acc = vfmaq_f32(
+                                            vld1q_f32(tr.add(t)),
+                                            vmulq_f32(d, vld1q_f32(a_sc.add(t))),
+                                            vcvtq_f32_s32(gs),
+                                        );
+                                        vst1q_f32(tr.add(t), acc);
+                                        t += 4;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        m_start += group_tiles;
+    }
+}
+
+/// Portable scalar epilogue for non-`aarch64` test targets (`x86_64`, `wasm32-wasip1`).
+#[cfg(all(test, not(target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
+fn accum_sme2_strip_scalar(
+    qtype: GgmlType,
+    m_rows: usize,
+    n_m_tiles: usize,
+    svl_s: usize,
+    ab0: usize,
+    n_blks: usize,
+    tile: &PackedSme2Tile,
+    scratch: &mut Sme2Scratch,
+) {
+    let b_len = tile.b_len;
+    let m_stride = n_m_tiles * svl_s;
+    let tile_elems = svl_s * svl_s;
+    let n_sb = match qtype {
+        GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Iq4Nl => n_blks,
+        GgmlType::Iq4Xs | GgmlType::Q4K | GgmlType::Q5K => n_blks * 8,
+        GgmlType::Q6K => n_blks * 16,
+        _ => unreachable!(),
+    };
+    let c_len = n_m_tiles * n_sb * tile_elems;
+    // SAFETY: `scratch.c_out` is sized to at least `c_len` `i32`s.
+    let c_out = unsafe { core::slice::from_raw_parts(scratch.c_out_ptr(), c_len) };
+
+    let mut m_start = 0usize;
+    while m_start < n_m_tiles {
+        let group_tiles = if n_m_tiles - m_start >= 4 { 4 } else { 1 };
+        let c_group = m_start * n_sb * tile_elems;
+        match qtype {
+            GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Iq4Nl => {
+                for sb in 0..n_sb {
+                    let a_sc = &tile.scales[(ab0 + sb) * svl_s..(ab0 + sb) * svl_s + b_len];
+                    for t_m in 0..group_tiles {
+                        let row0 = (m_start + t_m) * svl_s;
+                        let tile_rows = m_rows.saturating_sub(row0).min(svl_s);
+                        let c_tile = c_group + (sb * group_tiles + t_m) * tile_elems;
+                        for r in 0..tile_rows {
+                            let rg = row0 + r;
+                            let dw = scratch.w_scales[sb * m_stride + rg];
+                            let c_row = &c_out[c_tile + r * svl_s..c_tile + r * svl_s + b_len];
+                            let tot = &mut scratch.totals[rg * svl_s..rg * svl_s + b_len];
+                            for t in 0..b_len {
+                                tot[t] += (dw * a_sc[t]) * (c_row[t] as f32);
+                            }
+                        }
+                    }
+                }
+            }
+            GgmlType::Iq4Xs => {
+                for sb in 0..n_sb {
+                    let a_sc = &tile.scales[(ab0 + sb) * svl_s..(ab0 + sb) * svl_s + b_len];
+                    for t_m in 0..group_tiles {
+                        let row0 = (m_start + t_m) * svl_s;
+                        let tile_rows = m_rows.saturating_sub(row0).min(svl_s);
+                        let c_tile = c_group + (sb * group_tiles + t_m) * tile_elems;
+                        for r in 0..tile_rows {
+                            let rg = row0 + r;
+                            let dl = scratch.w_scales[sb * m_stride + rg];
+                            let c_row = &c_out[c_tile + r * svl_s..c_tile + r * svl_s + b_len];
+                            let tot = &mut scratch.totals[rg * svl_s..rg * svl_s + b_len];
+                            for t in 0..b_len {
+                                tot[t] = (dl * a_sc[t]).mul_add(c_row[t] as f32, tot[t]);
+                            }
+                        }
+                    }
+                }
+            }
+            GgmlType::Q4K | GgmlType::Q5K => {
+                for sb in 0..n_sb {
+                    let a_sc = &tile.scales[(ab0 + sb) * svl_s..(ab0 + sb) * svl_s + b_len];
+                    let a_bs = &tile.bsums_f32[(ab0 + sb) * svl_s..(ab0 + sb) * svl_s + b_len];
+                    for t_m in 0..group_tiles {
+                        let row0 = (m_start + t_m) * svl_s;
+                        let tile_rows = m_rows.saturating_sub(row0).min(svl_s);
+                        let c_tile = c_group + (sb * group_tiles + t_m) * tile_elems;
+                        for r in 0..tile_rows {
+                            let rg = row0 + r;
+                            let d_sc = scratch.w_scales[sb * m_stride + rg];
+                            let d_m = scratch.w_mins[sb * m_stride + rg];
+                            let c_row = &c_out[c_tile + r * svl_s..c_tile + r * svl_s + b_len];
+                            let tot = &mut scratch.totals[rg * svl_s..rg * svl_s + b_len];
+                            for t in 0..b_len {
+                                let val = d_sc * (c_row[t] as f32) - d_m * a_bs[t];
+                                tot[t] = a_sc[t].mul_add(val, tot[t]);
+                            }
+                        }
+                    }
+                }
+            }
+            GgmlType::Q6K => {
+                for b_loc in 0..n_blks {
+                    for g in 0..8 {
+                        let ab = ab0 + b_loc * 8 + g;
+                        let sb_lo = b_loc * 16 + 2 * g;
+                        let sb_hi = sb_lo + 1;
+                        let a_sc = &tile.scales[ab * svl_s..ab * svl_s + b_len];
+                        for t_m in 0..group_tiles {
+                            let row0 = (m_start + t_m) * svl_s;
+                            let tile_rows = m_rows.saturating_sub(row0).min(svl_s);
+                            let c0_tile = c_group + (sb_lo * group_tiles + t_m) * tile_elems;
+                            let c1_tile = c_group + (sb_hi * group_tiles + t_m) * tile_elems;
+                            for r in 0..tile_rows {
+                                let rg = row0 + r;
+                                let d = scratch.q6k_d[b_loc * m_stride + rg];
+                                let sc0 = scratch.q6k_sc[sb_lo * m_stride + rg];
+                                let sc1 = scratch.q6k_sc[sb_hi * m_stride + rg];
+                                let c0_row =
+                                    &c_out[c0_tile + r * svl_s..c0_tile + r * svl_s + b_len];
+                                let c1_row =
+                                    &c_out[c1_tile + r * svl_s..c1_tile + r * svl_s + b_len];
+                                let tot = &mut scratch.totals[rg * svl_s..rg * svl_s + b_len];
+                                for t in 0..b_len {
+                                    let gs = sc0 * c0_row[t] + sc1 * c1_row[t];
+                                    tot[t] = (d * a_sc[t]).mul_add(gs as f32, tot[t]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        m_start += group_tiles;
+    }
+}
+
+/// Execute an entire contiguous row chunk `0..n_rows` against all pre-packed
+/// [`PackedSme2Tile`]s using the provided amortized 4-tile grid `smopa_kernel`
+/// (either hardware `sme2_smopa_grid_i8_hw` or portable reference `sme2_smopa_grid_i8_ref`).
+///
+/// Unpacks each `(M-chunk <= 8*SVL_S rows, K-strip <= 2048 cols)` weight strip ONCE via
+/// NEON SIMD 4×4 transpose, reuses it across all activation tiles, and executes ONE single
+/// `smstart`..`smstop` bracket per `(M-chunk, K-strip, activation-tile)` — up to 4.19M MACs
+/// per `smstart`/`smstop` on `SVL=64 B`.
+#[cfg(any(target_arch = "aarch64", test))]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_chunk_sme2_with_kernel(
+    qtype: GgmlType,
+    w_chunk: &[u8],
+    row_bytes: usize,
+    n_rows: usize,
+    tiles: &[PackedSme2Tile],
+    outs_chunk: &mut [&mut [f32]],
+    smopa_kernel: unsafe fn(*const i8, *const i8, *mut i32, usize, usize, usize, usize),
+) {
+    if n_rows == 0 || tiles.is_empty() {
+        return;
+    }
+    let svl_b = tiles[0].svl_b;
+    let svl_s = tiles[0].svl_s;
+    debug_assert!(matches!(svl_b, 16 | 32 | 64) && svl_s <= SME2_MAX_SVL_S);
+
+    let (blk_bytes, max_blks_per_strip, subs_per_blk, q8_per_blk, k_groups) = match qtype {
+        GgmlType::Q8_0 => (
+            BYTES_Q8_0,
+            SME2_MAX_SUPERBLOCKS_PER_PASS * 8,
+            1usize,
+            1usize,
+            8usize,
+        ),
+        GgmlType::Q4_0 => (BYTES_Q4_0, SME2_MAX_SUPERBLOCKS_PER_PASS * 8, 1, 1, 8),
+        GgmlType::Iq4Nl => (BYTES_IQ4_NL, SME2_MAX_SUPERBLOCKS_PER_PASS * 8, 1, 1, 8),
+        GgmlType::Iq4Xs => (BYTES_IQ4_XS, SME2_MAX_SUPERBLOCKS_PER_PASS, 8, 8, 8),
+        GgmlType::Q4K => (BYTES_Q4_K, SME2_MAX_SUPERBLOCKS_PER_PASS, 8, 8, 8),
+        GgmlType::Q5K => (BYTES_Q5_K, SME2_MAX_SUPERBLOCKS_PER_PASS, 8, 8, 8),
+        GgmlType::Q6K => (BYTES_Q6_K, SME2_MAX_SUPERBLOCKS_PER_PASS, 16, 8, 4),
+        _ => unreachable!("dispatch_chunk_sme2_with_kernel called only for SME2-supported formats"),
+    };
+    let n_total_blks = row_bytes / blk_bytes;
+    let max_m_rows = SME2_MAX_M_TILES_PER_PASS * svl_s;
+    let tile_elems = svl_s * svl_s;
+
+    SME2_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+
+        let mut m_row0 = 0usize;
+        while m_row0 < n_rows {
+            let m_rows = (n_rows - m_row0).min(max_m_rows);
+            let n_m_tiles = m_rows.div_ceil(svl_s);
+            let m_stride = n_m_tiles * svl_s;
+            let w_m_chunk = &w_chunk[m_row0 * row_bytes..(m_row0 + m_rows) * row_bytes];
+
+            let mut b0 = 0usize;
+            while b0 < n_total_blks {
+                let n_blks = (n_total_blks - b0).min(max_blks_per_strip);
+                let n_sb = n_blks * subs_per_blk;
+                let ab0 = b0 * q8_per_blk;
+
+                let w_bytes = n_m_tiles * n_sb * k_groups * svl_b;
+                let c_elems = n_m_tiles * n_sb * tile_elems;
+                let scale_elems = if qtype == GgmlType::Q6K {
+                    0
+                } else {
+                    n_sb * m_stride
+                };
+                let min_elems = if matches!(qtype, GgmlType::Q4K | GgmlType::Q5K) {
+                    n_sb * m_stride
+                } else {
+                    0
+                };
+                let q6k_d_elems = if qtype == GgmlType::Q6K {
+                    n_blks * m_stride
+                } else {
+                    0
+                };
+                let q6k_sc_elems = if qtype == GgmlType::Q6K {
+                    n_sb * m_stride
+                } else {
+                    0
+                };
+                let total_elems = m_rows * svl_s;
+
+                scratch.ensure_capacity(
+                    w_bytes,
+                    c_elems,
+                    scale_elems,
+                    min_elems,
+                    q6k_d_elems,
+                    q6k_sc_elems,
+                    total_elems,
+                );
+
+                // Unpack weights ONCE for this `(m_chunk, k_strip)` and reuse across all `tiles`.
+                #[cfg(target_arch = "aarch64")]
+                // SAFETY: NEON is mandatory on AArch64 and scratch buffers are sized above.
+                unsafe {
+                    unpack_sme2_strip_neon(
+                        qtype,
+                        w_m_chunk,
+                        row_bytes,
+                        m_rows,
+                        n_m_tiles,
+                        svl_b,
+                        b0,
+                        n_blks,
+                        &mut scratch,
+                    );
+                }
+                #[cfg(all(test, not(target_arch = "aarch64")))]
+                unpack_sme2_strip_scalar(
+                    qtype,
+                    w_m_chunk,
+                    row_bytes,
+                    m_rows,
+                    n_m_tiles,
+                    svl_b,
+                    b0,
+                    n_blks,
+                    &mut scratch,
+                );
+
+                let a_byte_off = ab0 * 8 * svl_b;
+                let mut tok_start = 0usize;
+                for tile in tiles {
+                    let b_len = tile.b_len;
+                    let tok_end = tok_start + b_len;
+                    let outs_tile = &mut outs_chunk[tok_start..tok_end];
+
+                    if b0 == 0 {
+                        // On `aarch64` with `svl_s == 16`, `accum_sme2_strip_neon` zero-initializes
+                        // accumulators directly in NEON registers on `sb0 == 0` (zero `totals` fill).
+                        #[cfg(target_arch = "aarch64")]
+                        if svl_s != 16 {
+                            scratch.totals[..total_elems].fill(0.0);
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            scratch.totals[..total_elems].fill(0.0);
+                        }
+                    } else {
+                        for r in 0..m_rows {
+                            let tot_row = &mut scratch.totals[r * svl_s..(r + 1) * svl_s];
+                            for (t, out_slice) in outs_tile.iter().enumerate() {
+                                tot_row[t] = out_slice[m_row0 + r];
+                            }
+                            for slot in &mut tot_row[b_len..] {
+                                *slot = 0.0;
+                            }
+                        }
+                    }
+
+                    // SAFETY: `w_panels`, `a_panels[a_byte_off..]`, and `c_out` are sized for
+                    // `n_m_tiles` M-tiles × `n_sb` sub-blocks × `k_groups` k-steps.
+                    unsafe {
+                        smopa_kernel(
+                            scratch.w_panels_ptr(),
+                            tile.a_panels_ptr().add(a_byte_off),
+                            scratch.c_out_mut_ptr(),
+                            svl_b,
+                            k_groups,
+                            n_sb,
+                            n_m_tiles,
+                        );
+                    }
+
+                    #[cfg(target_arch = "aarch64")]
+                    // SAFETY: NEON is mandatory on AArch64 and scratch/tile buffers are sized.
+                    unsafe {
+                        accum_sme2_strip_neon(
+                            qtype,
+                            m_rows,
+                            n_m_tiles,
+                            svl_s,
+                            ab0,
+                            n_blks,
+                            b0 == 0,
+                            tile,
+                            &mut scratch,
+                        );
+                        scatter_totals_to_outs_neon(
+                            &scratch.totals,
+                            m_rows,
+                            svl_s,
+                            b_len,
+                            m_row0,
+                            outs_tile,
+                        );
+                    }
+                    #[cfg(all(test, not(target_arch = "aarch64")))]
+                    {
+                        accum_sme2_strip_scalar(
+                            qtype,
+                            m_rows,
+                            n_m_tiles,
+                            svl_s,
+                            ab0,
+                            n_blks,
+                            tile,
+                            &mut scratch,
+                        );
+                        for (t, out_slice) in outs_tile.iter_mut().enumerate() {
+                            let dst = &mut out_slice[m_row0..m_row0 + m_rows];
+                            for (r, slot) in dst.iter_mut().enumerate() {
+                                *slot = scratch.totals[r * svl_s + t];
+                            }
+                        }
+                    }
+
+                    tok_start = tok_end;
+                }
+
+                b0 += n_blks;
+            }
+
+            m_row0 += m_rows;
+        }
+    });
+}
+
+/// Summary returned by [`verify_sme2_hardware_parity`] on ARMv9 SME2 hosts
+/// (e.g. MediaTek Dimensity 9500 `MT6993`, Snapdragon 8 Elite Gen 5 `SM8850`, Apple M4/M5).
+#[derive(Debug, Clone)]
+pub struct Sme2HardwareSelftest {
+    pub svl_bytes: usize,
+    pub formats_verified: usize,
+    pub max_abs_diff: f32,
+    pub iq4_xs_sme2_us: f64,
+    pub iq4_xs_neon_us: f64,
+    pub iq4_xs_speedup: f64,
+}
+
+/// Run a fast (< 10 ms) hardware parity + micro-GEMM selftest for ARMv9 SME2 `SMOPA`
+/// across all 7 quantized formats (`Q8_0`, `Q4_0`, `IQ4_NL`, `IQ4_XS`, `Q4_K`, `Q5_K`, `Q6_K`),
+/// verifying `<= 1e-4` max absolute difference against `CpuIsa::Scalar` (covering both the
+/// 4-M-tile `za0..za3` loop and the 1-M-tile partial tail loop) and measuring live amortized
+/// `SMOPA` vs NEON (`i8mm`/`dotprod`) throughput on an `IQ4_XS` `128 × 2048 × SVL_S` LFM3 tile.
+pub fn verify_sme2_hardware_parity() -> Result<Sme2HardwareSelftest> {
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        bail!("ARMv9 SME2 is only available on aarch64 hosts");
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let svl_b = arm64_sme_svl_bytes();
+        ensure!(
+            host_has_arm64_sme2() && matches!(svl_b, 16 | 32 | 64),
+            "ARMv9 SME2 unavailable or unsupported SVL={svl_b}"
+        );
+        let svl_s = svl_b / 4;
+        let parity_cols = 512usize;
+        // Exercises 4 full M-tiles in `za0..za3` PLUS a 3-row partial tail M-tile in `za0`.
+        let out_rows = 4 * svl_s + 3;
+        let batch_len = svl_s;
+
+        // Deterministic PRNG (no external crate)
+        let mut seed = 0x5EED_53E2_u64;
+        let next_u32 = |s: &mut u64| -> u32 {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (*s >> 32) as u32
+        };
+        let next_f32 = |s: &mut u64, lo: f32, hi: f32| -> f32 {
+            let u = (next_u32(s) >> 8) as f32 / ((1u32 << 24) as f32);
+            lo + (hi - lo) * u
+        };
+
+        let mut xs_store = vec![vec![0.0f32; parity_cols]; batch_len];
+        let mut acts = Vec::with_capacity(batch_len);
+        for x in &mut xs_store {
+            for v in x.iter_mut() {
+                *v = next_f32(&mut seed, -1.2, 1.2);
+            }
+            acts.push(Q8_0Activation::from_f32(x)?);
+        }
+        let xs_refs: Vec<&[f32]> = xs_store.iter().map(Vec::as_slice).collect();
+
+        let formats: [(GgmlType, usize, &[usize]); 7] = [
+            (GgmlType::Q8_0, BYTES_Q8_0, &[0]),
+            (GgmlType::Q4_0, BYTES_Q4_0, &[0]),
+            (GgmlType::Iq4Nl, BYTES_IQ4_NL, &[0]),
+            (GgmlType::Iq4Xs, BYTES_IQ4_XS, &[0]),
+            (GgmlType::Q4K, BYTES_Q4_K, &[0, 2]),
+            (GgmlType::Q5K, BYTES_Q5_K, &[0, 2]),
+            (GgmlType::Q6K, BYTES_Q6_K, &[208]),
+        ];
+
+        let mut max_abs_diff = 0.0f32;
+        for &(qtype, blk_bytes, f16_offs) in &formats {
+            let row_bytes = row_byte_size(qtype, parity_cols)?;
+            let n_blocks = (out_rows * row_bytes) / blk_bytes;
+            let mut weights = vec![0u8; n_blocks * blk_bytes];
+            for b in 0..n_blocks {
+                let blk = &mut weights[b * blk_bytes..(b + 1) * blk_bytes];
+                for byte in blk.iter_mut() {
+                    *byte = (next_u32(&mut seed) & 0xff) as u8;
+                }
+                for &off in f16_offs {
+                    let s = next_f32(&mut seed, -0.4, 0.4);
+                    let bits = super::quant_kernels::f32_to_f16(s).to_le_bytes();
+                    blk[off] = bits[0];
+                    blk[off + 1] = bits[1];
+                }
+            }
+
+            let mut out_sme2 = vec![vec![0.0f32; out_rows]; batch_len];
+            let mut out_ref = vec![vec![0.0f32; out_rows]; batch_len];
+            {
+                let mut outs_s: Vec<&mut [f32]> =
+                    out_sme2.iter_mut().map(Vec::as_mut_slice).collect();
+                let mut outs_r: Vec<&mut [f32]> =
+                    out_ref.iter_mut().map(Vec::as_mut_slice).collect();
+                matvec_batch_q8_0_with_acts(
+                    qtype,
+                    &weights,
+                    out_rows,
+                    parity_cols,
+                    &xs_refs,
+                    &acts,
+                    &mut outs_s,
+                    CpuIsa::Arm64Sme2,
+                    1,
+                )?;
+                matvec_batch_q8_0_with_acts(
+                    qtype,
+                    &weights,
+                    out_rows,
+                    parity_cols,
+                    &xs_refs,
+                    &acts,
+                    &mut outs_r,
+                    CpuIsa::Scalar,
+                    1,
+                )?;
+            }
+            for t in 0..batch_len {
+                for r in 0..out_rows {
+                    let diff = (out_sme2[t][r] - out_ref[t][r]).abs();
+                    if diff > max_abs_diff {
+                        max_abs_diff = diff;
+                    }
+                    ensure!(
+                        diff.is_finite() && diff <= 1e-4,
+                        "SME2 {} mismatch at (tok={t}, row={r}): got={} ref={} diff={diff}",
+                        qtype.name(),
+                        out_sme2[t][r],
+                        out_ref[t][r]
+                    );
+                }
+            }
+        }
+
+        // Realistic LFM3-width 128 × 2048 × SVL_S IQ4_XS micro-GEMM benchmark
+        // (8 super-blocks = 64 sub-blocks × 8 M-tiles amortized in 1 smstart..smstop).
+        let bench_rows = 128usize;
+        let bench_cols = 2048usize;
+        let mut xs_bench = vec![vec![0.0f32; bench_cols]; batch_len];
+        let mut acts_bench = Vec::with_capacity(batch_len);
+        for x in &mut xs_bench {
+            for v in x.iter_mut() {
+                *v = next_f32(&mut seed, -1.2, 1.2);
+            }
+            acts_bench.push(Q8_0Activation::from_f32(x)?);
+        }
+        let xs_bench_refs: Vec<&[f32]> = xs_bench.iter().map(Vec::as_slice).collect();
+
+        let row_bytes = row_byte_size(GgmlType::Iq4Xs, bench_cols)?;
+        let n_blocks = (bench_rows * row_bytes) / BYTES_IQ4_XS;
+        let mut weights = vec![0u8; n_blocks * BYTES_IQ4_XS];
+        for b in 0..n_blocks {
+            let blk = &mut weights[b * BYTES_IQ4_XS..(b + 1) * BYTES_IQ4_XS];
+            for byte in blk.iter_mut() {
+                *byte = (next_u32(&mut seed) & 0xff) as u8;
+            }
+            let bits = super::quant_kernels::f32_to_f16(0.125).to_le_bytes();
+            blk[0] = bits[0];
+            blk[1] = bits[1];
+        }
+        let mut out_sme2_bench = vec![vec![0.0f32; bench_rows]; batch_len];
+        let mut out_neon_bench = vec![vec![0.0f32; bench_rows]; batch_len];
+        let baseline_isa = if std::arch::is_aarch64_feature_detected!("i8mm") {
+            CpuIsa::Arm64NeonI8mm
+        } else {
+            CpuIsa::Arm64NeonDotProd
+        };
+        // Warmup BOTH SME2 and NEON, and verify full 128 × 2048 × SVL_S parity.
+        {
+            let mut outs_s: Vec<&mut [f32]> =
+                out_sme2_bench.iter_mut().map(Vec::as_mut_slice).collect();
+            let mut outs_n: Vec<&mut [f32]> =
+                out_neon_bench.iter_mut().map(Vec::as_mut_slice).collect();
+            matvec_batch_q8_0_with_acts(
+                GgmlType::Iq4Xs,
+                &weights,
+                bench_rows,
+                bench_cols,
+                &xs_bench_refs,
+                &acts_bench,
+                &mut outs_s,
+                CpuIsa::Arm64Sme2,
+                1,
+            )?;
+            matvec_batch_q8_0_with_acts(
+                GgmlType::Iq4Xs,
+                &weights,
+                bench_rows,
+                bench_cols,
+                &xs_bench_refs,
+                &acts_bench,
+                &mut outs_n,
+                baseline_isa,
+                1,
+            )?;
+        }
+        for t in 0..batch_len {
+            for r in 0..bench_rows {
+                let diff = (out_sme2_bench[t][r] - out_neon_bench[t][r]).abs();
+                if diff > max_abs_diff {
+                    max_abs_diff = diff;
+                }
+                ensure!(
+                    diff.is_finite() && diff <= 1e-4,
+                    "SME2 IQ4_XS 128x2048 mismatch at (tok={t}, row={r}): got={} neon={} diff={diff}",
+                    out_sme2_bench[t][r],
+                    out_neon_bench[t][r]
+                );
+            }
+        }
+
+        let mut outs_mut: Vec<&mut [f32]> =
+            out_sme2_bench.iter_mut().map(Vec::as_mut_slice).collect();
+        let t0 = std::time::Instant::now();
+        for _ in 0..4 {
+            matvec_batch_q8_0_with_acts(
+                GgmlType::Iq4Xs,
+                &weights,
+                bench_rows,
+                bench_cols,
+                &xs_bench_refs,
+                &acts_bench,
+                &mut outs_mut,
+                CpuIsa::Arm64Sme2,
+                1,
+            )?;
+        }
+        let iq4_xs_sme2_us = t0.elapsed().as_secs_f64() * 1e6 / 4.0;
+        let t1 = std::time::Instant::now();
+        for _ in 0..4 {
+            matvec_batch_q8_0_with_acts(
+                GgmlType::Iq4Xs,
+                &weights,
+                bench_rows,
+                bench_cols,
+                &xs_bench_refs,
+                &acts_bench,
+                &mut outs_mut,
+                baseline_isa,
+                1,
+            )?;
+        }
+        let iq4_xs_neon_us = t1.elapsed().as_secs_f64() * 1e6 / 4.0;
+        let iq4_xs_speedup = if iq4_xs_sme2_us > 0.0 {
+            iq4_xs_neon_us / iq4_xs_sme2_us
+        } else {
+            1.0
+        };
+
+        Ok(Sme2HardwareSelftest {
+            svl_bytes: svl_b,
+            formats_verified: formats.len(),
+            max_abs_diff,
+            iq4_xs_sme2_us,
+            iq4_xs_neon_us,
+            iq4_xs_speedup,
+        })
+    }
+}
+
 /// Process a contiguous row chunk `0..n_rows` against all `B = xs_f32.len()`
 /// prompt tokens while keeping each weight tile hot in L1 cache.
 #[allow(clippy::too_many_arguments)]
@@ -14929,14 +18285,33 @@ fn matvec_rows_batch_chunk(
     xs_f32: &[&[f32]],
     acts_q8: &[Q8_0Activation],
     #[cfg(target_arch = "aarch64")] packed_tiles: Option<&[PackedI8mmTile]>,
+    #[cfg(target_arch = "aarch64")] sme2_tiles: Option<&[PackedSme2Tile]>,
     outs_chunk: &mut [&mut [f32]],
     isa: CpuIsa,
 ) -> Result<()> {
     let batch_len = xs_f32.len();
 
     #[cfg(target_arch = "aarch64")]
+    if isa == CpuIsa::Arm64Sme2 && has_sme2_batch_kernel(qtype) && host_has_arm64_sme2() {
+        if let Some(tiles) = sme2_tiles {
+            if !tiles.is_empty() {
+                dispatch_chunk_sme2_with_kernel(
+                    qtype,
+                    w_chunk,
+                    row_bytes,
+                    n_rows,
+                    tiles,
+                    outs_chunk,
+                    sme2_smopa_grid_i8_hw,
+                );
+                return Ok(());
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
     if has_fused_q8_batch_kernel(qtype) && n_rows >= 4 {
-        if isa == CpuIsa::Arm64NeonI8mm
+        if matches!(isa, CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2)
             && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("i8mm")
         {
@@ -14989,8 +18364,10 @@ fn matvec_rows_batch_chunk(
                 return Ok(());
             }
         }
-        if matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
-            && std::arch::is_aarch64_feature_detected!("neon")
+        if matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("dotprod")
         {
             let mut r = 0usize;
@@ -15127,6 +18504,10 @@ enum BatchPoolJob {
         packed_ptr: usize,
         #[cfg(target_arch = "aarch64")]
         packed_len: usize,
+        #[cfg(target_arch = "aarch64")]
+        sme2_ptr: usize,
+        #[cfg(target_arch = "aarch64")]
+        sme2_len: usize,
         row_bytes: usize,
         qtype: GgmlType,
         isa: CpuIsa,
@@ -15187,6 +18568,8 @@ struct BatchPoolDispatch {
     workers: Vec<JoinHandle<()>>,
     #[cfg(target_arch = "aarch64")]
     packed_tiles: Vec<PackedI8mmTile>,
+    #[cfg(target_arch = "aarch64")]
+    sme2_tiles: Vec<PackedSme2Tile>,
 }
 
 struct BatchMatvecPool {
@@ -15329,6 +18712,10 @@ unsafe fn execute_batch_pool_job_dynamic(job: BatchPoolJob, next_row: &AtomicUsi
             packed_ptr,
             #[cfg(target_arch = "aarch64")]
             packed_len,
+            #[cfg(target_arch = "aarch64")]
+            sme2_ptr,
+            #[cfg(target_arch = "aarch64")]
+            sme2_len,
             row_bytes,
             qtype,
             isa,
@@ -15350,6 +18737,15 @@ unsafe fn execute_batch_pool_job_dynamic(job: BatchPoolJob, next_row: &AtomicUsi
                 Some(core::slice::from_raw_parts(
                     packed_ptr as *const PackedI8mmTile,
                     packed_len,
+                ))
+            };
+            #[cfg(target_arch = "aarch64")]
+            let sme2_opt: Option<&[PackedSme2Tile]> = if sme2_len == 0 {
+                None
+            } else {
+                Some(core::slice::from_raw_parts(
+                    sme2_ptr as *const PackedSme2Tile,
+                    sme2_len,
                 ))
             };
 
@@ -15377,6 +18773,8 @@ unsafe fn execute_batch_pool_job_dynamic(job: BatchPoolJob, next_row: &AtomicUsi
                         acts_q8,
                         #[cfg(target_arch = "aarch64")]
                         packed_opt,
+                        #[cfg(target_arch = "aarch64")]
+                        sme2_opt,
                         &mut tile_outs_stack[..batch_len],
                         isa,
                     )
@@ -15409,6 +18807,8 @@ unsafe fn execute_batch_pool_job_dynamic(job: BatchPoolJob, next_row: &AtomicUsi
                         acts_q8,
                         #[cfg(target_arch = "aarch64")]
                         packed_opt,
+                        #[cfg(target_arch = "aarch64")]
+                        sme2_opt,
                         &mut tile_outs_vec,
                         isa,
                     )
@@ -15430,6 +18830,8 @@ impl BatchMatvecPool {
                 workers: Vec::new(),
                 #[cfg(target_arch = "aarch64")]
                 packed_tiles: Vec::new(),
+                #[cfg(target_arch = "aarch64")]
+                sme2_tiles: Vec::new(),
             }),
             shared: Arc::new(BatchPoolShared {
                 gen_and_limit: BatchCachePadded(AtomicU64::new(0)),
@@ -15622,8 +19024,34 @@ fn compute_dynamic_tile_rows(out_rows: usize, threads: usize) -> usize {
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
+fn should_pack_sme2_batch(
+    qtype: GgmlType,
+    out_rows: usize,
+    batch_len: usize,
+    isa: CpuIsa,
+) -> Option<usize> {
+    if isa != CpuIsa::Arm64Sme2 || !has_sme2_batch_kernel(qtype) || !host_has_arm64_sme2() {
+        return None;
+    }
+    let svl_b = arm64_sme_svl_bytes();
+    if !matches!(svl_b, 16 | 32 | 64) {
+        return None;
+    }
+    let svl_s = svl_b / 4;
+    // Amortize `smstart`/`smstop` matrix-unit arbitration (critical on shared-SME2 SoCs
+    // like MT6993 and Tensor G6) by routing only tile-filling prefill shapes to SME2;
+    // smaller batches/rows cleanly fall back to NEON i8mm/dotprod.
+    if out_rows < 2 * svl_s || batch_len < (svl_s / 2).max(4) {
+        return None;
+    }
+    Some(svl_b)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
 fn should_pack_i8mm_batch(qtype: GgmlType, out_rows: usize, batch_len: usize, isa: CpuIsa) -> bool {
-    isa == CpuIsa::Arm64NeonI8mm
+    matches!(isa, CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2)
+        && should_pack_sme2_batch(qtype, out_rows, batch_len, isa).is_none()
         && out_rows >= 4
         && batch_len >= 2
         && has_fused_q8_batch_kernel(qtype)
@@ -15796,13 +19224,23 @@ pub fn matvec_batch_q8_0_with_acts(
 
     if effective_threads <= 1 {
         #[cfg(target_arch = "aarch64")]
-        let local_packed = if should_pack_i8mm_batch(qtype, out_rows, batch_len, isa) {
-            let mut tiles = Vec::new();
-            pack_i8mm_tiles_into(&mut tiles, qtype, acts_slice);
-            Some(tiles)
-        } else {
-            None
-        };
+        let local_sme2 =
+            if let Some(svl_b) = should_pack_sme2_batch(qtype, out_rows, batch_len, isa) {
+                let mut tiles = Vec::new();
+                pack_sme2_tiles_into(&mut tiles, qtype, acts_slice, svl_b);
+                Some(tiles)
+            } else {
+                None
+            };
+        #[cfg(target_arch = "aarch64")]
+        let local_packed =
+            if local_sme2.is_none() && should_pack_i8mm_batch(qtype, out_rows, batch_len, isa) {
+                let mut tiles = Vec::new();
+                pack_i8mm_tiles_into(&mut tiles, qtype, acts_slice);
+                Some(tiles)
+            } else {
+                None
+            };
         return matvec_rows_batch_chunk(
             qtype,
             weights,
@@ -15812,6 +19250,8 @@ pub fn matvec_batch_q8_0_with_acts(
             acts_slice,
             #[cfg(target_arch = "aarch64")]
             local_packed.as_deref(),
+            #[cfg(target_arch = "aarch64")]
+            local_sme2.as_deref(),
             outs,
             isa,
         );
@@ -15824,7 +19264,18 @@ pub fn matvec_batch_q8_0_with_acts(
         Err(TryLockError::WouldBlock) => {
             // Concurrent caller (e.g., parallel unit tests): execute inline safely.
             #[cfg(target_arch = "aarch64")]
-            let local_packed = if should_pack_i8mm_batch(qtype, out_rows, batch_len, isa) {
+            let local_sme2 =
+                if let Some(svl_b) = should_pack_sme2_batch(qtype, out_rows, batch_len, isa) {
+                    let mut tiles = Vec::new();
+                    pack_sme2_tiles_into(&mut tiles, qtype, acts_slice, svl_b);
+                    Some(tiles)
+                } else {
+                    None
+                };
+            #[cfg(target_arch = "aarch64")]
+            let local_packed = if local_sme2.is_none()
+                && should_pack_i8mm_batch(qtype, out_rows, batch_len, isa)
+            {
                 let mut tiles = Vec::new();
                 pack_i8mm_tiles_into(&mut tiles, qtype, acts_slice);
                 Some(tiles)
@@ -15840,6 +19291,8 @@ pub fn matvec_batch_q8_0_with_acts(
                 acts_slice,
                 #[cfg(target_arch = "aarch64")]
                 local_packed.as_deref(),
+                #[cfg(target_arch = "aarch64")]
+                local_sme2.as_deref(),
                 outs,
                 isa,
             );
@@ -15847,13 +19300,24 @@ pub fn matvec_batch_q8_0_with_acts(
     };
 
     #[cfg(target_arch = "aarch64")]
-    let (packed_ptr, packed_len) = if should_pack_i8mm_batch(qtype, out_rows, batch_len, isa) {
-        pack_i8mm_tiles_into(&mut dispatch.packed_tiles, qtype, acts_slice);
-        let n_tiles = batch_len.div_ceil(MAX_BATCH_TILE);
-        (dispatch.packed_tiles.as_ptr() as usize, n_tiles)
-    } else {
-        (0usize, 0usize)
-    };
+    let (sme2_ptr, sme2_len) =
+        if let Some(svl_b) = should_pack_sme2_batch(qtype, out_rows, batch_len, isa) {
+            pack_sme2_tiles_into(&mut dispatch.sme2_tiles, qtype, acts_slice, svl_b);
+            let n_tiles = batch_len.div_ceil(svl_b / 4);
+            (dispatch.sme2_tiles.as_ptr() as usize, n_tiles)
+        } else {
+            (0usize, 0usize)
+        };
+
+    #[cfg(target_arch = "aarch64")]
+    let (packed_ptr, packed_len) =
+        if sme2_len == 0 && should_pack_i8mm_batch(qtype, out_rows, batch_len, isa) {
+            pack_i8mm_tiles_into(&mut dispatch.packed_tiles, qtype, acts_slice);
+            let n_tiles = batch_len.div_ceil(MAX_BATCH_TILE);
+            (dispatch.packed_tiles.as_ptr() as usize, n_tiles)
+        } else {
+            (0usize, 0usize)
+        };
 
     let mut out_ptrs_stack = [core::ptr::null_mut::<f32>(); MAX_BATCH_TILE];
     let mut out_ptrs_vec = Vec::new();
@@ -15883,6 +19347,10 @@ pub fn matvec_batch_q8_0_with_acts(
         packed_ptr,
         #[cfg(target_arch = "aarch64")]
         packed_len,
+        #[cfg(target_arch = "aarch64")]
+        sme2_ptr,
+        #[cfg(target_arch = "aarch64")]
+        sme2_len,
         row_bytes,
         qtype,
         isa,
@@ -16038,6 +19506,9 @@ mod tests {
             }
             if std::arch::is_aarch64_feature_detected!("i8mm") {
                 isas.push(CpuIsa::Arm64NeonI8mm);
+            }
+            if host_has_arm64_sme2() {
+                isas.push(CpuIsa::Arm64Sme2);
             }
         }
         #[cfg(target_arch = "x86_64")]
@@ -17446,6 +20917,179 @@ mod tests {
 
         for h in handles {
             h.join().expect("concurrent stress worker panicked");
+        }
+    }
+
+    #[test]
+    fn sme2_smopa_tiled_batch_bit_exact_across_all_svl_and_formats() {
+        let mut rng = Rng(0x53E2_53E2_u64);
+        let in_cols = 512usize;
+        let formats: [(GgmlType, usize, &[usize]); 7] = [
+            (GgmlType::Q8_0, BYTES_Q8_0, &[0]),
+            (GgmlType::Q4_0, BYTES_Q4_0, &[0]),
+            (GgmlType::Iq4Nl, BYTES_IQ4_NL, &[0]),
+            (GgmlType::Iq4Xs, BYTES_IQ4_XS, &[0]),
+            (GgmlType::Q4K, BYTES_Q4_K, &[0, 2]),
+            (GgmlType::Q5K, BYTES_Q5_K, &[0, 2]),
+            (GgmlType::Q6K, BYTES_Q6_K, &[208]),
+        ];
+
+        for &svl_b in &[16usize, 32, 64] {
+            let svl_s = svl_b / 4;
+            // Exercise exact multiples, non-multiple row/batch tails, 4-M-tile `za0..za3`
+            // groups + 1-M-tile partial tails (`4 * svl_s + 3`), and multi-M-chunk wrap.
+            for &(out_rows, batch_len) in &[
+                (svl_s, svl_s),
+                (svl_s + 5, svl_s + 3),
+                (7, 5),
+                (4 * svl_s + 3, svl_s + 2),
+                (SME2_MAX_M_TILES_PER_PASS * svl_s + 5, svl_s),
+            ] {
+                let xs: Vec<Vec<f32>> = (0..batch_len)
+                    .map(|_| make_random_activations(&mut rng, in_cols))
+                    .collect();
+                let acts: Vec<Q8_0Activation> = xs
+                    .iter()
+                    .map(|x| Q8_0Activation::from_f32(x).unwrap())
+                    .collect();
+                let xs_refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+
+                for &(qtype, blk_bytes, f16_offs) in &formats {
+                    let row_bytes = row_byte_size(qtype, in_cols).unwrap();
+                    let n_blocks = (out_rows * row_bytes) / blk_bytes;
+                    let weights = make_random_blocks(&mut rng, n_blocks, blk_bytes, f16_offs);
+
+                    let mut ref_outs = vec![vec![0.0f32; out_rows]; batch_len];
+                    {
+                        let mut ref_slices: Vec<&mut [f32]> =
+                            ref_outs.iter_mut().map(Vec::as_mut_slice).collect();
+                        matvec_batch_q8_0_with_acts(
+                            qtype,
+                            &weights,
+                            out_rows,
+                            in_cols,
+                            &xs_refs,
+                            &acts,
+                            &mut ref_slices,
+                            CpuIsa::Scalar,
+                            1,
+                        )
+                        .unwrap();
+                    }
+
+                    let mut tiles = Vec::new();
+                    pack_sme2_tiles_into(&mut tiles, qtype, &acts, svl_b);
+                    let n_tiles = batch_len.div_ceil(svl_s);
+                    let mut sme2_outs = vec![vec![0.0f32; out_rows]; batch_len];
+                    {
+                        let mut out_slices: Vec<&mut [f32]> =
+                            sme2_outs.iter_mut().map(Vec::as_mut_slice).collect();
+                        dispatch_chunk_sme2_with_kernel(
+                            qtype,
+                            &weights,
+                            row_bytes,
+                            out_rows,
+                            &tiles[..n_tiles],
+                            &mut out_slices,
+                            sme2_smopa_grid_i8_ref,
+                        );
+                    }
+
+                    for t in 0..batch_len {
+                        for r in 0..out_rows {
+                            assert_eq!(
+                                sme2_outs[t][r].to_bits(),
+                                ref_outs[t][r].to_bits(),
+                                "SME2 ref 0-ULP mismatch svl_b={svl_b} {} ({out_rows}x{batch_len}) tok={t} row={r}: got={} ref={}",
+                                qtype.name(),
+                                sme2_outs[t][r],
+                                ref_outs[t][r]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also exercise multi-K-strip accumulation (`in_cols = 2560 > 2048`) across all 7
+        // formats at `SVL=64 B` with both 4-M-tile groups, partial row tail, and multi-tile B.
+        {
+            let svl_b = 64usize;
+            let svl_s = 16usize;
+            let wide_cols = 2560usize;
+            let out_rows = 4 * svl_s + 5; // 69 rows -> 4-tile group + 5-row partial tail
+            let batch_len = svl_s + 3; // 19 tokens -> 2 activation tiles
+            let xs: Vec<Vec<f32>> = (0..batch_len)
+                .map(|_| make_random_activations(&mut rng, wide_cols))
+                .collect();
+            let acts: Vec<Q8_0Activation> = xs
+                .iter()
+                .map(|x| Q8_0Activation::from_f32(x).unwrap())
+                .collect();
+            let xs_refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+
+            for &(qtype, blk_bytes, f16_offs) in &formats {
+                let row_bytes = row_byte_size(qtype, wide_cols).unwrap();
+                let n_blocks = (out_rows * row_bytes) / blk_bytes;
+                let weights = make_random_blocks(&mut rng, n_blocks, blk_bytes, f16_offs);
+
+                let mut ref_outs = vec![vec![0.0f32; out_rows]; batch_len];
+                {
+                    let mut ref_slices: Vec<&mut [f32]> =
+                        ref_outs.iter_mut().map(Vec::as_mut_slice).collect();
+                    matvec_batch_q8_0_with_acts(
+                        qtype,
+                        &weights,
+                        out_rows,
+                        wide_cols,
+                        &xs_refs,
+                        &acts,
+                        &mut ref_slices,
+                        CpuIsa::Scalar,
+                        1,
+                    )
+                    .unwrap();
+                }
+
+                let mut tiles = Vec::new();
+                pack_sme2_tiles_into(&mut tiles, qtype, &acts, svl_b);
+                let n_tiles = batch_len.div_ceil(svl_s);
+                let mut sme2_outs = vec![vec![0.0f32; out_rows]; batch_len];
+                {
+                    let mut out_slices: Vec<&mut [f32]> =
+                        sme2_outs.iter_mut().map(Vec::as_mut_slice).collect();
+                    dispatch_chunk_sme2_with_kernel(
+                        qtype,
+                        &weights,
+                        row_bytes,
+                        out_rows,
+                        &tiles[..n_tiles],
+                        &mut out_slices,
+                        sme2_smopa_grid_i8_ref,
+                    );
+                }
+
+                for t in 0..batch_len {
+                    for r in 0..out_rows {
+                        assert_eq!(
+                            sme2_outs[t][r].to_bits(),
+                            ref_outs[t][r].to_bits(),
+                            "SME2 wide K-strip 0-ULP mismatch {} ({out_rows}x{wide_cols}x{batch_len}) tok={t} row={r}: got={} ref={}",
+                            qtype.name(),
+                            sme2_outs[t][r],
+                            ref_outs[t][r]
+                        );
+                    }
+                }
+            }
+        }
+
+        // On real ARMv9 SME2 silicon (Dimensity 9500 MT6993, SM8850, Tensor G6, Apple M4/M5),
+        // also verify the live hardware `.inst` SMOPA kernel end-to-end!
+        if host_has_arm64_sme2() {
+            let report = verify_sme2_hardware_parity().expect("live hardware SME2 SMOPA parity");
+            assert_eq!(report.formats_verified, 7);
+            assert!(report.max_abs_diff <= 1e-4);
         }
     }
 }

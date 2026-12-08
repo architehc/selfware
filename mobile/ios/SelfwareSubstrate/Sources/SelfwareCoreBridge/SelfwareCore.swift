@@ -96,6 +96,7 @@ public enum SelfwareCoreError: Error, LocalizedError, Equatable {
     case nullResponse(operation: String)
     case decodingFailed(operation: String, detail: String)
     case backendError(String)
+    case healthBackendError(String, UrgentEscalation)
 
     public var errorDescription: String? {
         switch self {
@@ -112,6 +113,8 @@ public enum SelfwareCoreError: Error, LocalizedError, Equatable {
         case .decodingFailed(let operation, let detail):
             return "Failed to decode JSON payload from '\(operation)': \(detail)"
         case .backendError(let message):
+            return message
+        case .healthBackendError(let message, _):
             return message
         }
     }
@@ -215,6 +218,7 @@ public final class SelfwareKeychainVaultKey: Sendable {
                 errSecAuthFailed,
                 errSecUserCanceled,
                 errSecNotAvailable,
+                OSStatus(-25244), // errSecInvalidOwnerEdit
             ]
             #if os(macOS)
             fallbackEligible.insert(errSecNoSuchKeychain)
@@ -256,6 +260,50 @@ public final class SelfwareKeychainVaultKey: Sendable {
     }
     #endif
 
+    /// Permanently deletes the Keychain vault key item (`kSecClassGenericPassword`) and, if
+    /// `fallbackFileURL` exists on macOS / iOS Simulator, overwrites its bytes with zeros before
+    /// unlinking it from disk.
+    public func deleteKey(fallbackFileURL: URL? = nil) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        var allowedStatuses: Set<OSStatus> = [errSecSuccess, errSecItemNotFound]
+        #if os(macOS) || targetEnvironment(simulator)
+        allowedStatuses.insert(errSecMissingEntitlement)
+        allowedStatuses.insert(errSecNotAvailable)
+        allowedStatuses.insert(errSecInteractionNotAllowed)
+        allowedStatuses.insert(OSStatus(-25244)) // errSecInvalidOwnerEdit
+        #if os(macOS)
+        allowedStatuses.insert(errSecNoSuchKeychain)
+        #endif
+        #endif
+        guard allowedStatuses.contains(status) else {
+            throw SelfwareCoreError.keychainFailure(status)
+        }
+
+        if let fallbackFileURL {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: fallbackFileURL.path) {
+                let attrs = try? fm.attributesOfItem(atPath: fallbackFileURL.path)
+                let existingSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+                let zeroData = Data(repeating: 0, count: max(Self.keyLength, existingSize))
+                if let fileHandle = try? FileHandle(forWritingTo: fallbackFileURL) {
+                    try? fileHandle.seek(toOffset: 0)
+                    try? fileHandle.write(contentsOf: zeroData)
+                    try? fileHandle.synchronize()
+                    try? fileHandle.close()
+                } else {
+                    try zeroData.write(to: fallbackFileURL, options: [.atomic])
+                }
+                try fm.removeItem(at: fallbackFileURL)
+            }
+        }
+    }
+
     /// Marks local model and vault directories as excluded from iCloud / Finder backups.
     public static func ensureBackupExcludedDirectory(at url: URL) throws {
         let fm = FileManager.default
@@ -279,6 +327,7 @@ public final class SelfwareKeychainVaultKey: Sendable {
 /// Safe `#RRGGBB` hex color parser that falls back deterministically to Selfware Amber (`#E07A24`).
 public struct HexColor: Equatable, Hashable, Sendable {
     public static let amberFallback = HexColor(red: 0.878, green: 0.478, blue: 0.141, hex: "#E07A24")
+    public static let steelCobaltFallback = HexColor(red: 0.231, green: 0.510, blue: 0.965, hex: "#3B82F6")
 
     public let red: Double
     public let green: Double
@@ -294,14 +343,19 @@ public struct HexColor: Equatable, Hashable, Sendable {
 
     /// Parses `#RRGGBB` (or 6-digit `RRGGBB`), returning `.amberFallback` for `nil` or malformed strings.
     public static func parse(_ raw: String?) -> HexColor {
-        guard let raw else { return .amberFallback }
+        parse(raw, fallback: .amberFallback)
+    }
+
+    /// Parses `#RRGGBB` (or 6-digit `RRGGBB`), returning `fallback` for `nil` or malformed strings.
+    public static func parse(_ raw: String?, fallback: HexColor) -> HexColor {
+        guard let raw else { return fallback }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed
         guard body.count == 6,
               body.allSatisfy({ $0.isHexDigit }),
               let rgb = UInt32(body, radix: 16)
         else {
-            return .amberFallback
+            return fallback
         }
         let r = Double((rgb >> 16) & 0xFF) / 255.0
         let g = Double((rgb >> 8) & 0xFF) / 255.0
@@ -481,10 +535,1174 @@ public enum JsonValue: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+// MARK: - Responsive Layout, Templates & Floating Phi Orb Geometry (`crates/selfware-mobile/src/layout.rs`)
+
+/// Canonical viewport width breakpoint classification shared across Rust, iOS, and Android.
+public enum ViewportClass: String, Codable, CaseIterable, Sendable, Equatable {
+    /// Compact phones (`width < 390.0`, e.g., `360dp` Android / `375pt` iPhone).
+    case compact = "compact"
+    /// Flagship phones (`390.0 <= width < 600.0`, e.g., `402pt` iPhone 17 Pro / `412dp` Pixel/Galaxy).
+    case flagship = "flagship"
+    /// Unfolded foldables (`600.0 <= width < 840.0`, e.g., `680pt`/`680dp`).
+    case foldable = "foldable"
+    /// Tablets (`width >= 840.0`, e.g., iPad Pro 13", Galaxy Tab S12 Plus, Galaxy Tab A9 Plus).
+    case tablet = "tablet"
+
+    /// Classify a logical viewport width (in `pt` or `dp`) into its canonical breakpoint.
+    public static func fromWidth(_ width: Double) -> ViewportClass {
+        if !width.isFinite || width < 390.0 {
+            return .compact
+        } else if width < 600.0 {
+            return .flagship
+        } else if width < 840.0 {
+            return .foldable
+        } else {
+            return .tablet
+        }
+    }
+
+    /// Default grid column count for this viewport class (`1`/`2`/`3`/`4`).
+    public var defaultGridColumns: Int {
+        switch self {
+        case .compact: return 1
+        case .flagship: return 2
+        case .foldable: return 3
+        case .tablet: return 4
+        }
+    }
+
+    /// Canonical `snake_case` wire identifier for this viewport class.
+    public var wireName: String {
+        rawValue
+    }
+}
+
+/// Hardware cutout, status bar, and gesture-bar safe-area insets in logical points/dp.
+public struct SafeAreaInsets: Codable, Equatable, Sendable {
+    public let top: Double
+    public let bottom: Double
+    public let leading: Double
+    public let trailing: Double
+
+    public static let zero = SafeAreaInsets()
+
+    public init(top: Double = 0.0, bottom: Double = 0.0, leading: Double = 0.0, trailing: Double = 0.0) {
+        self.top = top
+        self.bottom = bottom
+        self.leading = leading
+        self.trailing = trailing
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case top, bottom, leading, trailing
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.top = (try? c.decodeIfPresent(Double.self, forKey: .top)) ?? 0.0
+        self.bottom = (try? c.decodeIfPresent(Double.self, forKey: .bottom)) ?? 0.0
+        self.leading = (try? c.decodeIfPresent(Double.self, forKey: .leading)) ?? 0.0
+        self.trailing = (try? c.decodeIfPresent(Double.self, forKey: .trailing)) ?? 0.0
+    }
+
+    /// Return a sanitized copy with non-finite or negative insets clamped to `0.0`.
+    public func sanitized() -> SafeAreaInsets {
+        SafeAreaInsets(
+            top: (top.isFinite && top > 0.0) ? top : 0.0,
+            bottom: (bottom.isFinite && bottom > 0.0) ? bottom : 0.0,
+            leading: (leading.isFinite && leading > 0.0) ? leading : 0.0,
+            trailing: (trailing.isFinite && trailing > 0.0) ? trailing : 0.0
+        )
+    }
+}
+
+/// Full viewport dimensions and OS safe-area insets for deterministic layout geometry.
+public struct ViewportMetrics: Codable, Equatable, Sendable {
+    public let width: Double
+    public let height: Double
+    public let safeArea: SafeAreaInsets
+
+    public init(width: Double, height: Double, safeArea: SafeAreaInsets = .zero) {
+        self.width = width
+        self.height = height
+        self.safeArea = safeArea
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case width, height
+        case safeArea, safe_area
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.width = (try? c.decodeIfPresent(Double.self, forKey: .width)) ?? 0.0
+        self.height = (try? c.decodeIfPresent(Double.self, forKey: .height)) ?? 0.0
+        self.safeArea = c.decodeFirst(SafeAreaInsets.self, forKeys: [.safe_area, .safeArea]) ?? .zero
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(width, forKey: .width)
+        try c.encode(height, forKey: .height)
+        try c.encode(safeArea, forKey: .safe_area)
+    }
+
+    /// Classify this viewport's `ViewportClass` from its logical width.
+    public var viewportClass: ViewportClass {
+        ViewportClass.fromWidth(width)
+    }
+
+    /// Horizontal content span inside leading/trailing safe-area insets.
+    public func safeContentWidth() -> Double {
+        let sa = safeArea.sanitized()
+        let w = (width.isFinite && width > 0.0) ? width : 0.0
+        return max(w - sa.leading - sa.trailing, 0.0)
+    }
+
+    /// Vertical content span inside top/bottom safe-area insets.
+    public func safeContentHeight() -> Double {
+        let sa = safeArea.sanitized()
+        let h = (height.isFinite && height > 0.0) ? height : 0.0
+        return max(h - sa.top - sa.bottom, 0.0)
+    }
+}
+
+/// Declarative per-breakpoint column counts (`1...12`) for `UiNodeKind.grid`.
+///
+/// Decodes tolerantly from a single integer shorthand (e.g. `2`), a partial breakpoint
+/// dictionary (omitted fields fall back to tier defaults `1/2/3/4`), or a full 4-field object.
+public struct ResponsiveColumns: Codable, Equatable, Sendable {
+    public let compact: Int
+    public let flagship: Int
+    public let foldable: Int
+    public let tablet: Int
+
+    public static let `default` = ResponsiveColumns(compact: 1, flagship: 2, foldable: 3, tablet: 4)
+
+    public init(compact: Int = 1, flagship: Int = 2, foldable: Int = 3, tablet: Int = 4) {
+        self.compact = Self.clamp(compact)
+        self.flagship = Self.clamp(flagship)
+        self.foldable = Self.clamp(foldable)
+        self.tablet = Self.clamp(tablet)
+    }
+
+    /// Construct a fixed column configuration across all four breakpoints, clamped to `1...12`.
+    public static func fixed(_ cols: Int) -> ResponsiveColumns {
+        let c = clamp(cols)
+        return ResponsiveColumns(compact: c, flagship: c, foldable: c, tablet: c)
+    }
+
+    /// Return the clamped (`1...12`) column count configured for `viewportClass`.
+    public func forClass(_ viewportClass: ViewportClass) -> Int {
+        switch viewportClass {
+        case .compact: return Self.clamp(compact)
+        case .flagship: return Self.clamp(flagship)
+        case .foldable: return Self.clamp(foldable)
+        case .tablet: return Self.clamp(tablet)
+        }
+    }
+
+    private static func clamp(_ value: Int) -> Int {
+        min(max(value, 1), 12)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case compact, flagship, foldable, tablet
+    }
+
+    public init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let fixedInt = try? single.decode(Int.self)
+        {
+            self = .fixed(fixedInt)
+            return
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.compact = Self.clamp((try c.decodeIfPresent(Int.self, forKey: .compact)) ?? 1)
+        self.flagship = Self.clamp((try c.decodeIfPresent(Int.self, forKey: .flagship)) ?? 2)
+        self.foldable = Self.clamp((try c.decodeIfPresent(Int.self, forKey: .foldable)) ?? 3)
+        self.tablet = Self.clamp((try c.decodeIfPresent(Int.self, forKey: .tablet)) ?? 4)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(compact, forKey: .compact)
+        try c.encode(flagship, forKey: .flagship)
+        try c.encode(foldable, forKey: .foldable)
+        try c.encode(tablet, forKey: .tablet)
+    }
+}
+
+/// Declarative per-breakpoint child column span (`1...12`) inside a `UiNodeKind.grid`.
+///
+/// Decodes tolerantly from an integer shorthand (`2`), a partial breakpoint object
+/// (omitted wider tiers cascade from narrower tiers), or a full 4-field object.
+public struct ResponsiveSpan: Codable, Equatable, Sendable {
+    public let compact: Int
+    public let flagship: Int
+    public let foldable: Int
+    public let tablet: Int
+
+    public static let `default` = ResponsiveSpan.fixed(1)
+
+    public init(compact: Int = 1, flagship: Int = 1, foldable: Int = 1, tablet: Int = 1) {
+        self.compact = Self.clamp(compact)
+        self.flagship = Self.clamp(flagship)
+        self.foldable = Self.clamp(foldable)
+        self.tablet = Self.clamp(tablet)
+    }
+
+    /// Construct a fixed span across all four breakpoints, clamped to `1...12`.
+    public static func fixed(_ span: Int) -> ResponsiveSpan {
+        let s = clamp(span)
+        return ResponsiveSpan(compact: s, flagship: s, foldable: s, tablet: s)
+    }
+
+    /// Return the clamped (`1...12`) span configured for `viewportClass`.
+    public func forClass(_ viewportClass: ViewportClass) -> Int {
+        switch viewportClass {
+        case .compact: return Self.clamp(compact)
+        case .flagship: return Self.clamp(flagship)
+        case .foldable: return Self.clamp(foldable)
+        case .tablet: return Self.clamp(tablet)
+        }
+    }
+
+    private static func clamp(_ value: Int) -> Int {
+        min(max(value, 1), 12)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case compact, flagship, foldable, tablet
+    }
+
+    public init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let fixedInt = try? single.decode(Int.self)
+        {
+            self = .fixed(fixedInt)
+            return
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let c = Self.clamp((try container.decodeIfPresent(Int.self, forKey: .compact)) ?? 1)
+        let fl = (try container.decodeIfPresent(Int.self, forKey: .flagship)).map(Self.clamp) ?? c
+        let fo = (try container.decodeIfPresent(Int.self, forKey: .foldable)).map(Self.clamp) ?? fl
+        let t = (try container.decodeIfPresent(Int.self, forKey: .tablet)).map(Self.clamp) ?? fo
+        self.compact = c
+        self.flagship = fl
+        self.foldable = fo
+        self.tablet = t
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(compact, forKey: .compact)
+        try c.encode(flagship, forKey: .flagship)
+        try c.encode(foldable, forKey: .foldable)
+        try c.encode(tablet, forKey: .tablet)
+    }
+}
+
+/// Deterministically resolve effective grid column count (`1...12`) for a viewport.
+public func resolveGridColumns(
+    columns: ResponsiveColumns?,
+    minItemWidth: Double?,
+    spacing: Double,
+    viewport: ViewportMetrics,
+    horizontalPadding: Double
+) -> Int {
+    let vc = viewport.viewportClass
+    let base = min(max((columns ?? .default).forClass(vc), 1), 12)
+    let pad = (horizontalPadding.isFinite && horizontalPadding > 0.0) ? horizontalPadding : 0.0
+    let avail = max(viewport.safeContentWidth() - pad, 0.0)
+    let gap = (spacing.isFinite && spacing >= 0.0) ? spacing : 12.0
+
+    if let minW = minItemWidth, minW.isFinite, minW > 0.0 {
+        let fitRaw = floor((avail + gap) / (minW + gap))
+        let fit = Int(min(max(fitRaw, 1.0), 12.0))
+        return min(max(min(base, fit), 1), 12)
+    }
+    return base
+}
+
+/// Deterministically resolve a child node's effective column span (`1...resolvedColumns`).
+public func resolveNodeSpan(
+    span: ResponsiveSpan?,
+    viewportClass: ViewportClass,
+    resolvedColumns: Int
+) -> Int {
+    let maxCols = min(max(resolvedColumns, 1), 12)
+    let raw = span?.forClass(viewportClass) ?? 1
+    return min(max(raw, 1), maxCols)
+}
+
+/// Reusable declarative app layout template presets guiding adaptive multi-viewport layout.
+public enum AppLayoutTemplate: String, Codable, CaseIterable, Sendable, Equatable {
+    case dashboardGrid = "dashboard_grid"
+    case masterDetailSplit = "master_detail_split"
+    case focusStage = "focus_stage"
+    case trackerLog = "tracker_log"
+    case feedJournal = "feed_journal"
+    case hardwareConsole = "hardware_console"
+
+    /// Canonical `snake_case` wire identifier for this template.
+    public var wireName: String {
+        rawValue
+    }
+
+    /// Concise human-readable template display title.
+    public var displayName: String {
+        switch self {
+        case .dashboardGrid: return "Dashboard Grid"
+        case .masterDetailSplit: return "Master-Detail Split"
+        case .focusStage: return "Focus Stage"
+        case .trackerLog: return "Tracker Log"
+        case .feedJournal: return "Feed Journal"
+        case .hardwareConsole: return "Hardware Console"
+        }
+    }
+
+    /// Resolve concrete responsive grid/spacing/split metrics for `viewportClass`.
+    public func resolveSpec(for viewportClass: ViewportClass) -> LayoutTemplateSpec {
+        let columns: ResponsiveColumns
+        let spacing: Double
+        let splitDetailRatio: Double?
+        let heroSpan: ResponsiveSpan
+        let maxContentWidth: Double?
+
+        switch self {
+        case .dashboardGrid:
+            columns = ResponsiveColumns(compact: 1, flagship: 2, foldable: 3, tablet: 4)
+            spacing = 12.0
+            splitDetailRatio = nil
+            heroSpan = ResponsiveSpan(compact: 1, flagship: 2, foldable: 2, tablet: 2)
+            maxContentWidth = nil
+        case .masterDetailSplit:
+            columns = ResponsiveColumns(compact: 1, flagship: 1, foldable: 2, tablet: 2)
+            spacing = 16.0
+            switch viewportClass {
+            case .foldable, .tablet:
+                splitDetailRatio = 0.38
+            case .compact, .flagship:
+                splitDetailRatio = nil
+            }
+            heroSpan = .fixed(1)
+            maxContentWidth = nil
+        case .focusStage:
+            columns = ResponsiveColumns(compact: 1, flagship: 1, foldable: 2, tablet: 2)
+            spacing = 16.0
+            splitDetailRatio = nil
+            heroSpan = ResponsiveSpan(compact: 1, flagship: 1, foldable: 2, tablet: 2)
+            maxContentWidth = 720.0
+        case .trackerLog:
+            columns = ResponsiveColumns(compact: 1, flagship: 2, foldable: 2, tablet: 3)
+            spacing = 12.0
+            splitDetailRatio = nil
+            heroSpan = ResponsiveSpan(compact: 1, flagship: 2, foldable: 2, tablet: 3)
+            maxContentWidth = 1040.0
+        case .feedJournal:
+            columns = ResponsiveColumns(compact: 1, flagship: 1, foldable: 2, tablet: 2)
+            spacing = 12.0
+            splitDetailRatio = nil
+            heroSpan = ResponsiveSpan(compact: 1, flagship: 1, foldable: 2, tablet: 2)
+            maxContentWidth = 820.0
+        case .hardwareConsole:
+            columns = ResponsiveColumns(compact: 1, flagship: 2, foldable: 3, tablet: 4)
+            spacing = 12.0
+            splitDetailRatio = nil
+            heroSpan = ResponsiveSpan(compact: 1, flagship: 2, foldable: 3, tablet: 4)
+            maxContentWidth = nil
+        }
+
+        return LayoutTemplateSpec(
+            template: self,
+            wireName: wireName,
+            displayName: displayName,
+            columns: columns,
+            resolvedColumns: columns.forClass(viewportClass),
+            spacing: spacing,
+            splitDetailRatio: splitDetailRatio,
+            heroSpan: heroSpan,
+            maxContentWidth: maxContentWidth
+        )
+    }
+}
+
+/// Resolved preset metrics for an `AppLayoutTemplate` at a specific `ViewportClass`.
+public struct LayoutTemplateSpec: Equatable, Sendable {
+    public let template: AppLayoutTemplate
+    public let wireName: String
+    public let displayName: String
+    public let columns: ResponsiveColumns
+    public let resolvedColumns: Int
+    public let spacing: Double
+    public let splitDetailRatio: Double?
+    public let heroSpan: ResponsiveSpan
+    public let maxContentWidth: Double?
+
+    public init(
+        template: AppLayoutTemplate,
+        wireName: String,
+        displayName: String,
+        columns: ResponsiveColumns,
+        resolvedColumns: Int,
+        spacing: Double,
+        splitDetailRatio: Double?,
+        heroSpan: ResponsiveSpan,
+        maxContentWidth: Double?
+    ) {
+        self.template = template
+        self.wireName = wireName
+        self.displayName = displayName
+        self.columns = columns
+        self.resolvedColumns = resolvedColumns
+        self.spacing = spacing
+        self.splitDetailRatio = splitDetailRatio
+        self.heroSpan = heroSpan
+        self.maxContentWidth = maxContentWidth
+    }
+}
+
+/// Six canonical control actions surfaced in the Floating Phi Orb's Radial Command Ring.
+public enum RadialCommandAction: String, Codable, CaseIterable, Sendable, Equatable {
+    case voice = "voice"
+    case morphType = "morph_type"
+    case undo = "undo"
+    case switchApp = "switch_app"
+    case privacyPeripherals = "privacy_peripherals"
+    case models = "models"
+
+    /// Canonical `snake_case` wire ID for this radial action.
+    public var wireId: String {
+        rawValue
+    }
+
+    /// Canonical user-visible label for this radial action.
+    public var label: String {
+        switch self {
+        case .voice: return "Voice"
+        case .morphType: return "Morph / Type"
+        case .undo: return "Undo"
+        case .switchApp: return "Switch App"
+        case .privacyPeripherals: return "Privacy & Peripherals"
+        case .models: return "Models"
+        }
+    }
+
+    /// Canonical SF Symbol name for native iOS/macOS rendering.
+    public var systemImage: String {
+        switch self {
+        case .voice: return "mic.fill"
+        case .morphType: return "wand.and.stars"
+        case .undo: return "arrow.uturn.backward"
+        case .switchApp: return "square.grid.2x2"
+        case .privacyPeripherals: return "lock.shield.fill"
+        case .models: return "cpu"
+        }
+    }
+}
+
+/// Vertical screen edge to which the Floating Phi Orb magnetically snaps.
+public enum OrbEdge: String, Codable, Sendable, Equatable {
+    case leading = "leading"
+    case trailing = "trailing"
+}
+
+/// AssistiveTouch-style lifecycle state of the Translucent Floating Phi Orb.
+public enum OrbActivityState: String, Codable, Sendable, Equatable {
+    case active = "active"
+    case autoDimmed = "auto_dimmed"
+    case edgeTucked = "edge_tucked"
+    case ringOpen = "ring_open"
+
+    /// Transition to `.autoDimmed` after the short idle timeout.
+    public func onIdleDim() -> OrbActivityState {
+        switch self {
+        case .active: return .autoDimmed
+        case .autoDimmed, .edgeTucked, .ringOpen: return self
+        }
+    }
+
+    /// Transition to `.edgeTucked` after the extended idle timeout (never collapses `.ringOpen`).
+    public func onIdleTuck() -> OrbActivityState {
+        switch self {
+        case .active, .autoDimmed: return .edgeTucked
+        case .edgeTucked, .ringOpen: return self
+        }
+    }
+
+    /// Wake from dimmed/tucked state back to `.active`.
+    public func onWake() -> OrbActivityState {
+        switch self {
+        case .autoDimmed, .edgeTucked: return .active
+        case .active, .ringOpen: return self
+        }
+    }
+
+    /// Toggle the Radial Command Ring open or closed.
+    public func onToggleRing() -> OrbActivityState {
+        switch self {
+        case .ringOpen: return .active
+        case .active, .autoDimmed, .edgeTucked: return .ringOpen
+        }
+    }
+
+    /// Transition immediately to `.active` when dragging begins.
+    public func onDragStart() -> OrbActivityState {
+        .active
+    }
+
+    /// Collapse the ring and return to `.active` after selecting an action.
+    public func onActionSelected() -> OrbActivityState {
+        .active
+    }
+}
+
+/// Snapped center coordinates and edge side for the Floating Phi Orb.
+public struct OrbPosition: Codable, Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let edge: OrbEdge
+
+    public init(x: Double, y: Double, edge: OrbEdge) {
+        self.x = x
+        self.y = y
+        self.edge = edge
+    }
+}
+
+/// Resolved safe-area center coordinates and tap-target diameter for one radial ring button.
+public struct RadialRingTarget: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { action.rawValue }
+    public let action: RadialCommandAction
+    public let angleRadians: Double
+    public let x: Double
+    public let y: Double
+    public let diameter: Double
+
+    public init(
+        action: RadialCommandAction,
+        angleRadians: Double,
+        x: Double,
+        y: Double,
+        diameter: Double
+    ) {
+        self.action = action
+        self.angleRadians = angleRadians
+        self.x = x
+        self.y = y
+        self.diameter = diameter
+    }
+}
+
+/// Pure-Swift geometry solver mirroring `crates/selfware-mobile/src/layout.rs::OrbSnapGeometry`
+/// for safe-area magnetic edge snapping, edge tucking, and overlap-free Radial Command Ring clamping.
+public enum OrbSnapGeometry {
+    public static let defaultOrbDiameter: Double = 56.0
+    public static let minRadialTargetDiameter: Double = 48.0
+    public static let defaultEdgeMargin: Double = 12.0
+    public static let defaultRingRadius: Double = 112.0
+    public static let defaultTuckFraction: Double = 0.42
+
+    /// Snap a raw `(rawX, rawY)` drag point to the nearest vertical safe-area edge (`leading` or `trailing`),
+    /// keeping the full orb circle clear of notches, Dynamic Island, status bar, and gesture bar.
+    public static func snapToSafeEdge(
+        rawX: Double,
+        rawY: Double,
+        viewport: ViewportMetrics,
+        orbDiameter: Double = defaultOrbDiameter,
+        edgeMargin: Double = defaultEdgeMargin
+    ) -> OrbPosition {
+        let d = orbDiameter.isFinite ? max(orbDiameter, 44.0) : defaultOrbDiameter
+        let r = d * 0.5
+        let m = (edgeMargin.isFinite && edgeMargin >= 0.0) ? edgeMargin : 0.0
+        let sa = viewport.safeArea.sanitized()
+        let w = (viewport.width.isFinite && viewport.width > 0.0) ? viewport.width : 0.0
+        let h = (viewport.height.isFinite && viewport.height > 0.0) ? viewport.height : 0.0
+
+        let minX = sa.leading + m + r
+        let maxX = w - sa.trailing - m - r
+        let tightMinX = sa.leading + r
+        let tightMaxX = w - sa.trailing - r
+        let x: Double
+        let edge: OrbEdge
+        if minX <= maxX {
+            let midX = (minX + maxX) * 0.5
+            if !rawX.isFinite || rawX <= midX {
+                x = minX
+                edge = .leading
+            } else {
+                x = maxX
+                edge = .trailing
+            }
+        } else if tightMinX <= tightMaxX {
+            let midX = (tightMinX + tightMaxX) * 0.5
+            if !rawX.isFinite || rawX <= midX {
+                x = tightMinX
+                edge = .leading
+            } else {
+                x = tightMaxX
+                edge = .trailing
+            }
+        } else {
+            let fallbackX = min(max(w * 0.5, 0.0), w)
+            x = fallbackX
+            edge = (!rawX.isFinite || rawX <= fallbackX) ? .leading : .trailing
+        }
+
+        let minY = sa.top + m + r
+        let maxY = h - sa.bottom - m - r
+        let tightMinY = sa.top + r
+        let tightMaxY = h - sa.bottom - r
+        let y: Double
+        if minY <= maxY {
+            y = rawY.isFinite ? min(max(rawY, minY), maxY) : (minY + maxY) * 0.5
+        } else if tightMinY <= tightMaxY {
+            y = rawY.isFinite ? min(max(rawY, tightMinY), tightMaxY) : (tightMinY + tightMaxY) * 0.5
+        } else {
+            y = min(max(h * 0.5, 0.0), h)
+        }
+
+        return OrbPosition(x: x, y: y, edge: edge)
+    }
+
+    /// Compute horizontal center `x` when tucked into the snapped edge, preserving at least `28pt` visible strip.
+    public static func tuckedCenterX(
+        pos: OrbPosition,
+        orbDiameter: Double = defaultOrbDiameter,
+        viewport: ViewportMetrics,
+        edgeMargin: Double = defaultEdgeMargin
+    ) -> Double {
+        _ = edgeMargin
+        let d = orbDiameter.isFinite ? max(orbDiameter, 44.0) : defaultOrbDiameter
+        let r = d * 0.5
+        let sa = viewport.safeArea.sanitized()
+        let w = (viewport.width.isFinite && viewport.width > 0.0) ? viewport.width : 0.0
+        let safeW = viewport.safeContentWidth()
+        let minVisibleStrip = min(28.0, d)
+        if safeW < d || (sa.leading + minVisibleStrip > w - sa.trailing) {
+            return min(max(w * 0.5, 0.0), w)
+        }
+        let shift = d * defaultTuckFraction
+        let baseX = pos.x.isFinite ? pos.x : w * 0.5
+        switch pos.edge {
+        case .leading:
+            let minTucked = sa.leading + minVisibleStrip - r
+            return min(max(max(baseX - shift, minTucked), 0.0), w)
+        case .trailing:
+            let maxTucked = w - sa.trailing - minVisibleStrip + r
+            return min(max(min(baseX + shift, maxTucked), 0.0), w)
+        }
+    }
+
+    private static func distributeStripTargets(
+        center: Double,
+        safeMin: Double,
+        safeMax: Double,
+        crossCenter: Double,
+        crossMin: Double,
+        crossMax: Double,
+        minOrbDist: Double,
+        minPairDist: Double,
+        count: Int
+    ) -> [(x: Double, y: Double)] {
+        let crossBase = min(max(crossCenter, crossMin), crossMax)
+        let crossSpan = max(crossMax - crossMin, 0.0)
+        var out: [(x: Double, y: Double)] = []
+        out.reserveCapacity(count)
+        guard count > 0 else { return out }
+
+        let fitBefore: Int = (center - minOrbDist >= safeMin)
+            ? 1 + Int(floor((center - minOrbDist - safeMin) / minPairDist))
+            : 0
+        let fitAfter: Int = (center + minOrbDist <= safeMax)
+            ? 1 + Int(floor((safeMax - (center + minOrbDist)) / minPairDist))
+            : 0
+
+        let half = count / 2
+        var nBefore = min(half, fitBefore)
+        var nAfter = min(count - nBefore, fitAfter)
+        if nBefore + nAfter < count {
+            let extraBefore = min(count - nBefore - nAfter, max(0, fitBefore - nBefore))
+            nBefore += extraBefore
+            nAfter = min(count - nBefore, fitAfter)
+        }
+
+        if nBefore + nAfter == count {
+            for k in (0..<nBefore).reversed() {
+                let pos = min(max(center - minOrbDist - Double(k) * minPairDist, safeMin), safeMax)
+                out.append((pos, crossBase))
+            }
+            for k in 0..<nAfter {
+                let pos = min(max(center + minOrbDist + Double(k) * minPairDist, safeMin), safeMax)
+                out.append((pos, crossBase))
+            }
+            return out
+        }
+
+        let beforeHi = min(center - minOrbDist, safeMax)
+        let beforeUsable = beforeHi >= safeMin
+        let beforeSpan = beforeUsable ? (beforeHi - safeMin) : 0.0
+
+        let afterLo = max(center + minOrbDist, safeMin)
+        let afterUsable = afterLo <= safeMax
+        let afterSpan = afterUsable ? (safeMax - afterLo) : 0.0
+
+        if !beforeUsable && !afterUsable {
+            let span = max(safeMax - safeMin, 0.0)
+            let denom = Double(max(1, count - 1))
+            let step = span / denom
+            let stagger = step < minPairDist && crossSpan > 0.0
+            for i in 0..<count {
+                let pos = min(max(safeMin + step * Double(i), safeMin), safeMax)
+                let cross = stagger ? (i % 2 == 0 ? crossMin : crossMax) : crossBase
+                out.append((pos, cross))
+            }
+            return out
+        }
+
+        let kBefore: Int
+        let kAfter: Int
+        if !beforeUsable {
+            kBefore = 0
+            kAfter = count
+        } else if !afterUsable {
+            kBefore = count
+            kAfter = 0
+        } else {
+            func intervalMinPair(_ k: Int, _ span: Double) -> Double {
+                if k <= 1 { return .infinity }
+                let step = span / Double(k - 1)
+                if step < minPairDist && crossSpan > 0.0 {
+                    return min(hypot(step, crossSpan), 2.0 * step)
+                }
+                return step
+            }
+            var bestKb = 1
+            var bestScore = -1.0
+            for kb in 1..<count {
+                let ka = count - kb
+                let score = min(intervalMinPair(kb, beforeSpan), intervalMinPair(ka, afterSpan))
+                if score > bestScore {
+                    bestScore = score
+                    bestKb = kb
+                }
+            }
+            kBefore = bestKb
+            kAfter = count - bestKb
+        }
+
+        if kBefore == 1 {
+            out.append((min(max(beforeHi, safeMin), safeMax), crossBase))
+        } else if kBefore > 1 {
+            let step = beforeSpan / Double(kBefore - 1)
+            let stagger = step < minPairDist && crossSpan > 0.0
+            for idx in 0..<kBefore {
+                let pos = min(max(safeMin + step * Double(idx), safeMin), safeMax)
+                let cross = stagger ? (idx % 2 == 0 ? crossMin : crossMax) : crossBase
+                out.append((pos, cross))
+            }
+        }
+
+        if kAfter == 1 {
+            out.append((min(max(afterLo, safeMin), safeMax), crossBase))
+        } else if kAfter > 1 {
+            let step = afterSpan / Double(kAfter - 1)
+            let stagger = step < minPairDist && crossSpan > 0.0
+            for idx in 0..<kAfter {
+                let pos = min(max(afterLo + step * Double(idx), safeMin), safeMax)
+                let cross = stagger ? (idx % 2 == 0 ? crossMin : crossMax) : crossBase
+                out.append((pos, cross))
+            }
+        }
+
+        return out
+    }
+
+    private static func relaxRadialCoords(
+        _ initial: [(x: Double, y: Double)],
+        ox: Double,
+        oy: Double,
+        edge: OrbEdge,
+        safeMinX: Double,
+        safeMaxX: Double,
+        safeMinY: Double,
+        safeMaxY: Double,
+        minOrbDist: Double,
+        minPairDist: Double,
+        tieDir: (Double, Double),
+        iterations: Int
+    ) -> [(x: Double, y: Double)] {
+        var coords = initial
+        let count = coords.count
+        for _ in 0..<iterations {
+            for idx in 0..<count {
+                let dx = coords[idx].x - ox
+                let dy = coords[idx].y - oy
+                let dist = hypot(dx, dy)
+                if dist < minOrbDist {
+                    let ux: Double
+                    let uy: Double
+                    if dist > 1e-3 {
+                        ux = dx / dist
+                        uy = dy / dist
+                    } else {
+                        switch edge {
+                        case .leading: (ux, uy) = (1.0, 0.0)
+                        case .trailing: (ux, uy) = (-1.0, 0.0)
+                        }
+                    }
+                    let push = minOrbDist - dist
+                    coords[idx].x = min(max(coords[idx].x + ux * push, safeMinX), safeMaxX)
+                    coords[idx].y = min(max(coords[idx].y + uy * push, safeMinY), safeMaxY)
+                }
+            }
+            for i in 0..<count {
+                for j in (i + 1)..<count {
+                    let dx = coords[j].x - coords[i].x
+                    let dy = coords[j].y - coords[i].y
+                    let dist = hypot(dx, dy)
+                    if dist < minPairDist {
+                        let ux: Double
+                        let uy: Double
+                        if dist > 1e-3 {
+                            ux = dx / dist
+                            uy = dy / dist
+                        } else {
+                            (ux, uy) = tieDir
+                        }
+                        let push = (minPairDist - dist) * 0.5
+                        coords[i].x = min(max(coords[i].x - ux * push, safeMinX), safeMaxX)
+                        coords[i].y = min(max(coords[i].y - uy * push, safeMinY), safeMaxY)
+                        coords[j].x = min(max(coords[j].x + ux * push, safeMinX), safeMaxX)
+                        coords[j].y = min(max(coords[j].y + uy * push, safeMinY), safeMaxY)
+                    }
+                }
+            }
+        }
+        return coords
+    }
+
+    private static func radialClearanceMetrics(
+        coords: [(x: Double, y: Double)],
+        ox: Double,
+        oy: Double
+    ) -> (minPair: Double, minOrb: Double) {
+        var minOrb = Double.greatestFiniteMagnitude
+        var minPair = Double.greatestFiniteMagnitude
+        for i in 0..<coords.count {
+            minOrb = min(minOrb, hypot(coords[i].x - ox, coords[i].y - oy))
+            for j in (i + 1)..<coords.count {
+                minPair = min(minPair, hypot(coords[j].x - coords[i].x, coords[j].y - coords[i].y))
+            }
+        }
+        return (minPair, minOrb)
+    }
+
+    /// Compute safe-area-clamped, non-overlapping positions for all 6 `RadialCommandAction` targets.
+    public static func clampRadialRingPositions(
+        orb: OrbPosition,
+        viewport: ViewportMetrics,
+        ringRadius: Double = defaultRingRadius,
+        targetDiameter: Double = minRadialTargetDiameter,
+        edgeMargin: Double = defaultEdgeMargin,
+        orbDiameter: Double = defaultOrbDiameter
+    ) -> [RadialRingTarget] {
+        let d = targetDiameter.isFinite ? max(targetDiameter, 44.0) : minRadialTargetDiameter
+        let tr = d * 0.5
+        let orbD = orbDiameter.isFinite ? max(orbDiameter, 44.0) : defaultOrbDiameter
+        let orbR = orbD * 0.5
+        let m = (edgeMargin.isFinite && edgeMargin >= 0.0) ? edgeMargin : 0.0
+        let sa = viewport.safeArea.sanitized()
+        let w = (viewport.width.isFinite && viewport.width > 0.0) ? viewport.width : 0.0
+        let h = (viewport.height.isFinite && viewport.height > 0.0) ? viewport.height : 0.0
+
+        let rawMinX = sa.leading + m + tr
+        let rawMaxX = w - sa.trailing - m - tr
+        let tightMinX = sa.leading + tr
+        let tightMaxX = w - sa.trailing - tr
+        let safeMinX: Double
+        let safeMaxX: Double
+        if rawMinX <= rawMaxX {
+            safeMinX = rawMinX
+            safeMaxX = rawMaxX
+        } else if tightMinX <= tightMaxX {
+            safeMinX = tightMinX
+            safeMaxX = tightMaxX
+        } else if w >= d {
+            safeMinX = tr
+            safeMaxX = w - tr
+        } else {
+            let midX = min(max(w * 0.5, 0.0), w)
+            safeMinX = midX
+            safeMaxX = midX
+        }
+
+        let rawMinY = sa.top + m + tr
+        let rawMaxY = h - sa.bottom - m - tr
+        let tightMinY = sa.top + tr
+        let tightMaxY = h - sa.bottom - tr
+        let safeMinY: Double
+        let safeMaxY: Double
+        if rawMinY <= rawMaxY {
+            safeMinY = rawMinY
+            safeMaxY = rawMaxY
+        } else if tightMinY <= tightMaxY {
+            safeMinY = tightMinY
+            safeMaxY = tightMaxY
+        } else if h >= d {
+            safeMinY = tr
+            safeMaxY = h - tr
+        } else {
+            let midY = min(max(h * 0.5, 0.0), h)
+            safeMinY = midY
+            safeMaxY = midY
+        }
+
+        let orbMinX = sa.leading
+        let orbMaxX = w - sa.trailing
+        let ox: Double
+        if !orb.x.isFinite || orbMaxX < orbMinX {
+            ox = min(max(w * 0.5, 0.0), w)
+        } else {
+            ox = min(max(orb.x, orbMinX), orbMaxX)
+        }
+
+        let orbMinY = sa.top
+        let orbMaxY = h - sa.bottom
+        let oy: Double
+        if !orb.y.isFinite || orbMaxY < orbMinY {
+            oy = min(max(h * 0.5, 0.0), h)
+        } else {
+            oy = min(max(orb.y, orbMinY), orbMaxY)
+        }
+
+        let upClear = max(oy - safeMinY, 0.0)
+        let downClear = max(safeMaxY - oy, 0.0)
+        let inwardClear: Double = switch orb.edge {
+        case .leading: max(safeMaxX - ox, 0.0)
+        case .trailing: max(ox - safeMinX, 0.0)
+        }
+        let maxFitR = max(min(inwardClear, max(max(upClear, downClear), d * 1.25)), d)
+
+        let baseR = ringRadius.isFinite ? max(ringRadius, d + 36.0) : defaultRingRadius
+        var r = min(baseR, maxFitR)
+        let halfPi = Double.pi * 0.5
+
+        for _ in 0..<3 {
+            let upLim = (upClear >= r) ? (halfPi * 0.94) : asin(min(max(upClear / max(r, 1.0), 0.0), 1.0))
+            let downLim = (downClear >= r) ? (halfPi * 0.94) : asin(min(max(downClear / max(r, 1.0), 0.0), 1.0))
+            let span = max(upLim + downLim, 0.45)
+            let step = span / 5.0
+            let minRChord = (d + 4.0) / (2.0 * max(sin(step * 0.5), 0.05))
+            let orbClearR = orbR + tr + 8.0
+            let targetR = max(max(baseR, minRChord), orbClearR)
+            r = min(targetR, maxFitR)
+        }
+
+        let upLim = (upClear >= r) ? (halfPi * 0.94) : asin(min(max(upClear / max(r, 1.0), 0.0), 1.0))
+        let downLim = (downClear >= r) ? (halfPi * 0.94) : asin(min(max(downClear / max(r, 1.0), 0.0), 1.0))
+
+        let startLocal = -upLim
+        let endLocal = downLim
+        let actions = RadialCommandAction.allCases
+        let count = actions.count
+        var coords: [(x: Double, y: Double)] = []
+        coords.reserveCapacity(count)
+
+        let minPairDist = d + 2.0
+        let minOrbDist = orbR + tr + 4.0
+        let safeWSpan = max(safeMaxX - safeMinX, 0.0)
+        let safeHSpan = max(safeMaxY - safeMinY, 0.0)
+        let minRadialSpan = minOrbDist * 3.0
+        let minStripSpan = minOrbDist * 2.0 + minPairDist
+
+        let useHorizontalStrip = safeWSpan > 0.0
+            && (safeHSpan <= 0.0
+                || (safeHSpan < minRadialSpan
+                    && safeWSpan > safeHSpan
+                    && safeWSpan >= minStripSpan))
+        let useVerticalStrip = !useHorizontalStrip
+            && safeHSpan > 0.0
+            && (safeWSpan <= 0.0
+                || (safeWSpan < minRadialSpan
+                    && safeHSpan > safeWSpan
+                    && safeHSpan >= minStripSpan))
+
+        if useHorizontalStrip {
+            coords = distributeStripTargets(
+                center: ox,
+                safeMin: safeMinX,
+                safeMax: safeMaxX,
+                crossCenter: oy,
+                crossMin: safeMinY,
+                crossMax: safeMaxY,
+                minOrbDist: minOrbDist,
+                minPairDist: minPairDist,
+                count: count
+            )
+        } else if useVerticalStrip {
+            coords = distributeStripTargets(
+                center: oy,
+                safeMin: safeMinY,
+                safeMax: safeMaxY,
+                crossCenter: ox,
+                crossMin: safeMinX,
+                crossMax: safeMaxX,
+                minOrbDist: minOrbDist,
+                minPairDist: minPairDist,
+                count: count
+            ).map { (x: $0.y, y: $0.x) }
+        } else {
+            for i in 0..<count {
+                let t = Double(i) / Double(count - 1)
+                let localAngle = startLocal + (endLocal - startLocal) * t
+                let worldAngle: Double = switch orb.edge {
+                case .leading: localAngle
+                case .trailing: Double.pi - localAngle
+                }
+                let tx = min(max(ox + r * cos(worldAngle), safeMinX), safeMaxX)
+                let ty = min(max(oy + r * sin(worldAngle), safeMinY), safeMaxY)
+                coords.append((tx, ty))
+            }
+        }
+
+        let tieDir: (Double, Double)
+        if (safeMaxY - safeMinY) >= (safeMaxX - safeMinX) {
+            tieDir = (0.0, 1.0)
+        } else {
+            switch orb.edge {
+            case .leading: tieDir = (1.0, 0.0)
+            case .trailing: tieDir = (-1.0, 0.0)
+            }
+        }
+
+        coords = relaxRadialCoords(
+            coords,
+            ox: ox,
+            oy: oy,
+            edge: orb.edge,
+            safeMinX: safeMinX,
+            safeMaxX: safeMaxX,
+            safeMinY: safeMinY,
+            safeMaxY: safeMaxY,
+            minOrbDist: minOrbDist,
+            minPairDist: minPairDist,
+            tieDir: tieDir,
+            iterations: 8
+        )
+
+        let initialMetrics = radialClearanceMetrics(coords: coords, ox: ox, oy: oy)
+        let safeContentW = max(0.0, w - sa.leading - sa.trailing)
+        let safeContentH = max(0.0, h - sa.top - sa.bottom)
+        if (safeMaxX > safeMinX || safeMaxY > safeMinY)
+            && safeContentW >= d
+            && safeContentH >= d
+            && (initialMetrics.minPair < d || initialMetrics.minOrb < orbR + tr)
+        {
+            var bestCoords = relaxRadialCoords(
+                coords,
+                ox: ox,
+                oy: oy,
+                edge: orb.edge,
+                safeMinX: safeMinX,
+                safeMaxX: safeMaxX,
+                safeMinY: safeMinY,
+                safeMaxY: safeMaxY,
+                minOrbDist: minOrbDist,
+                minPairDist: minPairDist,
+                tieDir: tieDir,
+                iterations: 48
+            )
+            let bestInit = radialClearanceMetrics(coords: bestCoords, ox: ox, oy: oy)
+            var bestScore = min(bestInit.minPair - d, bestInit.minOrb - (orbR + tr))
+
+            let rOuter = max(r, maxFitR)
+            let innerPatterns: [Set<Int>] = [
+                [0, 2, 4],
+                [1, 3, 5],
+                [1, 4],
+                [2, 3],
+            ]
+            for frac in [0.55, 0.65] {
+                let rInner = min(rOuter, max(minOrbDist + 2.0, rOuter * frac))
+                for pattern in innerPatterns {
+                    var seed: [(x: Double, y: Double)] = []
+                    seed.reserveCapacity(count)
+                    for i in 0..<count {
+                        let t = Double(i) / Double(count - 1)
+                        let localAngle = startLocal + (endLocal - startLocal) * t
+                        let worldAngle: Double = switch orb.edge {
+                        case .leading: localAngle
+                        case .trailing: Double.pi - localAngle
+                        }
+                        let ri = pattern.contains(i) ? rInner : rOuter
+                        let tx = min(max(ox + ri * cos(worldAngle), safeMinX), safeMaxX)
+                        let ty = min(max(oy + ri * sin(worldAngle), safeMinY), safeMaxY)
+                        seed.append((tx, ty))
+                    }
+                    let relaxed = relaxRadialCoords(
+                        seed,
+                        ox: ox,
+                        oy: oy,
+                        edge: orb.edge,
+                        safeMinX: safeMinX,
+                        safeMaxX: safeMaxX,
+                        safeMinY: safeMinY,
+                        safeMaxY: safeMaxY,
+                        minOrbDist: minOrbDist,
+                        minPairDist: minPairDist,
+                        tieDir: tieDir,
+                        iterations: 48
+                    )
+                    let mStats = radialClearanceMetrics(coords: relaxed, ox: ox, oy: oy)
+                    let score = min(mStats.minPair - d, mStats.minOrb - (orbR + tr))
+                    if score > bestScore {
+                        bestScore = score
+                        bestCoords = relaxed
+                    }
+                }
+            }
+            coords = bestCoords
+        }
+
+        return actions.enumerated().map { idx, action in
+            let pt = coords[idx]
+            let angleRadians = atan2(pt.y - oy, pt.x - ox)
+            return RadialRingTarget(
+                action: action,
+                angleRadians: angleRadians,
+                x: pt.x,
+                y: pt.y,
+                diameter: d
+            )
+        }
+    }
+
+    /// Return the resolved angles (in radians) from `orb` to each of the 6 clamped radial targets.
+    public static func clampRadialRingAngles(
+        orb: OrbPosition,
+        viewport: ViewportMetrics,
+        ringRadius: Double = defaultRingRadius,
+        targetDiameter: Double = minRadialTargetDiameter,
+        edgeMargin: Double = defaultEdgeMargin,
+        orbDiameter: Double = defaultOrbDiameter
+    ) -> [Double] {
+        clampRadialRingPositions(
+            orb: orb,
+            viewport: viewport,
+            ringRadius: ringRadius,
+            targetDiameter: targetDiameter,
+            edgeMargin: edgeMargin,
+            orbDiameter: orbDiameter
+        ).map(\.angleRadians)
+    }
+}
+
 // MARK: - Declarative UI & Substrate Codable Models
 
-/// All 24 native declarative widget types rendered at 120 Hz by `SubstrateRendererView`
-/// (15 original primitives + 9 Phase 4 interactive controls).
+/// All 25 native declarative widget types rendered at 120 Hz by `SubstrateRendererView`
+/// (15 original primitives + 9 Phase 4 interactive controls + M1 responsive `Grid`).
 public enum UiNodeKind: String, Codable, CaseIterable, Sendable, Equatable {
     // Original 15
     case vStack = "VStack"
@@ -512,6 +1730,8 @@ public enum UiNodeKind: String, Codable, CaseIterable, Sendable, Equatable {
     case segmentedControl = "SegmentedControl"
     case datePicker = "DatePicker"
     case searchBar = "SearchBar"
+    // M1 Responsive Grid
+    case grid = "Grid"
 }
 
 /// Tab entry inside a `TabGroup` node.
@@ -617,7 +1837,7 @@ private extension KeyedDecodingContainer {
     }
 }
 
-/// Recursive declarative UI node supporting all 24 `UiNodeKind` widgets across both
+/// Recursive declarative UI node supporting all 25 `UiNodeKind` widgets across both
 /// `crates/selfware-mobile` wire schemas and inline-data snapshots.
 public struct UiNode: Codable, Identifiable, Equatable, Sendable {
     public let id: String
@@ -660,6 +1880,11 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
     public let selected: String?
     public let includeTime: Bool?
     public let filterFields: [String]
+    // M1 responsive layout & Grid properties
+    public let wrapOnCompact: Bool?
+    public let gridColumns: ResponsiveColumns?
+    public let minItemWidth: Double?
+    public let spans: [ResponsiveSpan]
 
     public init(
         id: String,
@@ -700,7 +1925,11 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         options: [String] = [],
         selected: String? = nil,
         includeTime: Bool? = nil,
-        filterFields: [String] = []
+        filterFields: [String] = [],
+        wrapOnCompact: Bool? = nil,
+        gridColumns: ResponsiveColumns? = nil,
+        minItemWidth: Double? = nil,
+        spans: [ResponsiveSpan] = []
     ) {
         self.id = id
         self.kind = kind
@@ -741,6 +1970,10 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         self.selected = selected
         self.includeTime = includeTime
         self.filterFields = filterFields
+        self.wrapOnCompact = wrapOnCompact
+        self.gridColumns = gridColumns
+        self.minItemWidth = minItemWidth
+        self.spans = spans
     }
 
     enum CodingKeys: String, CodingKey {
@@ -780,6 +2013,9 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         case selected
         case includeTime, include_time
         case filterFields, filter_fields
+        case wrapOnCompact, wrap_on_compact
+        case minItemWidth, min_item_width
+        case spans
     }
 
     public init(from decoder: Decoder) throws {
@@ -794,7 +2030,7 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
                 CodingKeys.type,
                 DecodingError.Context(
                     codingPath: decoder.codingPath,
-                    debugDescription: "Expected 'type' or 'kind' matching one of the 24 UiNodeKind variants."
+                    debugDescription: "Expected 'type' or 'kind' matching one of the 25 UiNodeKind variants."
                 )
             )
         }
@@ -840,15 +2076,22 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         self.durationSeconds = c.decodeFirst(Int.self, forKeys: [.durationSeconds, .duration_seconds])
         self.spacing = try? c.decodeIfPresent(Double.self, forKey: .spacing)
 
-        if let strCols = c.decodeFirst([String].self, forKeys: [.columns, .headers]) {
-            self.columns = strCols
-            self.columnKeys = strCols
-        } else if let objCols = try? c.decodeIfPresent([RustTableColumn].self, forKey: .columns) {
-            self.columns = objCols.map(\.label)
-            self.columnKeys = objCols.map(\.key)
-        } else {
+        if decodedKind == .grid {
+            self.gridColumns = try? c.decodeIfPresent(ResponsiveColumns.self, forKey: .columns)
             self.columns = []
             self.columnKeys = []
+        } else {
+            self.gridColumns = nil
+            if let strCols = c.decodeFirst([String].self, forKeys: [.columns, .headers]) {
+                self.columns = strCols
+                self.columnKeys = strCols
+            } else if let objCols = try? c.decodeIfPresent([RustTableColumn].self, forKey: .columns) {
+                self.columns = objCols.map(\.label)
+                self.columnKeys = objCols.map(\.key)
+            } else {
+                self.columns = []
+                self.columnKeys = []
+            }
         }
 
         self.rows = (try? c.decodeIfPresent([[String]].self, forKey: .rows)) ?? []
@@ -879,6 +2122,9 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         self.selected = try? c.decodeIfPresent(String.self, forKey: .selected)
         self.includeTime = c.decodeFirst(Bool.self, forKeys: [.include_time, .includeTime])
         self.filterFields = c.decodeFirst([String].self, forKeys: [.filter_fields, .filterFields]) ?? []
+        self.wrapOnCompact = c.decodeFirst(Bool.self, forKeys: [.wrap_on_compact, .wrapOnCompact])
+        self.minItemWidth = c.decodeFirst(Double.self, forKeys: [.min_item_width, .minItemWidth])
+        self.spans = (try? c.decodeIfPresent([ResponsiveSpan].self, forKey: .spans)) ?? []
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -898,7 +2144,11 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         try c.encodeIfPresent(prompt, forKey: .prompt_hint)
         try c.encodeIfPresent(durationSeconds, forKey: .duration_seconds)
         try c.encodeIfPresent(spacing, forKey: .spacing)
-        if !columns.isEmpty { try c.encode(columns, forKey: .columns) }
+        if kind == .grid {
+            try c.encodeIfPresent(gridColumns, forKey: .columns)
+        } else if !columns.isEmpty {
+            try c.encode(columns, forKey: .columns)
+        }
         if !rows.isEmpty { try c.encode(rows, forKey: .rows) }
         if !items.isEmpty { try c.encode(items, forKey: .items) }
         if !points.isEmpty { try c.encode(points, forKey: .points) }
@@ -921,6 +2171,9 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         try c.encodeIfPresent(selected, forKey: .selected)
         try c.encodeIfPresent(includeTime, forKey: .include_time)
         if !filterFields.isEmpty { try c.encode(filterFields, forKey: .filter_fields) }
+        try c.encodeIfPresent(wrapOnCompact, forKey: .wrap_on_compact)
+        try c.encodeIfPresent(minItemWidth, forKey: .min_item_width)
+        if !spans.isEmpty { try c.encode(spans, forKey: .spans) }
     }
 
     /// Recursively counts all nodes in this subtree including nested `TabGroup` tabs.
@@ -951,6 +2204,7 @@ public struct RenderedAppState: Codable, Equatable, Sendable {
     public let appId: String
     public let version: Int
     public let accentHex: String?
+    public let layoutTemplate: AppLayoutTemplate?
     public let activeTabId: String?
     public let metrics: [String: String]
     public let progress: [String: Double]
@@ -962,6 +2216,7 @@ public struct RenderedAppState: Codable, Equatable, Sendable {
         appId: String,
         version: Int = 1,
         accentHex: String? = nil,
+        layoutTemplate: AppLayoutTemplate? = nil,
         activeTabId: String? = nil,
         metrics: [String: String] = [:],
         progress: [String: Double] = [:],
@@ -972,6 +2227,7 @@ public struct RenderedAppState: Codable, Equatable, Sendable {
         self.appId = appId
         self.version = version
         self.accentHex = accentHex
+        self.layoutTemplate = layoutTemplate
         self.activeTabId = activeTabId
         self.metrics = metrics
         self.progress = progress
@@ -989,6 +2245,7 @@ public struct RenderedAppState: Codable, Equatable, Sendable {
         case appId, app_id
         case version
         case accentHex, accent_hex
+        case layoutTemplate, layout_template
         case activeTabId, active_tab_id
         case metrics
         case progress
@@ -1002,6 +2259,7 @@ public struct RenderedAppState: Codable, Equatable, Sendable {
         self.appId = c.decodeFirst(String.self, forKeys: [.app_id, .appId]) ?? ""
         self.version = (try? c.decode(Int.self, forKey: .version)) ?? 1
         self.accentHex = c.decodeFirst(String.self, forKeys: [.accent_hex, .accentHex])
+        self.layoutTemplate = c.decodeFirst(AppLayoutTemplate.self, forKeys: [.layout_template, .layoutTemplate])
         self.activeTabId = c.decodeFirst(String.self, forKeys: [.active_tab_id, .activeTabId])
         if let rawMetrics = try? c.decodeIfPresent([String: JsonValue].self, forKey: .metrics) {
             self.metrics = rawMetrics.mapValues(\.stringValue)
@@ -1019,6 +2277,7 @@ public struct RenderedAppState: Codable, Equatable, Sendable {
         try c.encode(appId, forKey: .app_id)
         try c.encode(version, forKey: .version)
         try c.encodeIfPresent(accentHex, forKey: .accent_hex)
+        try c.encodeIfPresent(layoutTemplate, forKey: .layout_template)
         try c.encodeIfPresent(activeTabId, forKey: .active_tab_id)
         try c.encode(metrics, forKey: .metrics)
         try c.encode(progress, forKey: .progress)
@@ -1026,6 +2285,192 @@ public struct RenderedAppState: Codable, Equatable, Sendable {
         try c.encode(stateValues, forKey: .state_values)
         try c.encode(recordCounts, forKey: .record_counts)
     }
+}
+
+/// Semantic trajectory polarity for an unmarked full-bleed `AmbientCurveBackdropView`.
+public enum CurvePolarity: String, Codable, Equatable, Sendable {
+    case rising
+    case flat
+    case drawdown
+    case volatile
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self))?.lowercased() ?? "flat"
+        self = CurvePolarity(rawValue: raw) ?? .flat
+    }
+}
+
+/// Subtle unmarked episodic-memory performance curve rendered behind the fullscreen canvas (`0.04...0.22`).
+public struct AmbientCurveBackdropModel: Codable, Equatable, Sendable {
+    public let normalizedPoints: [Double]
+    public let polarity: CurvePolarity
+    public let intensity: Double
+    public let observedSubject: String?
+    public let windowLabel: String?
+
+    public var clampedIntensity: Double {
+        guard intensity.isFinite else { return 0.08 }
+        return min(max(intensity, 0.04), 0.22)
+    }
+
+    public init(
+        normalizedPoints: [Double],
+        polarity: CurvePolarity = .flat,
+        intensity: Double = 0.08,
+        observedSubject: String? = nil,
+        windowLabel: String? = nil
+    ) {
+        self.normalizedPoints = normalizedPoints
+        self.polarity = polarity
+        self.intensity = intensity
+        self.observedSubject = observedSubject
+        self.windowLabel = windowLabel
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case normalizedPoints, normalized_points
+        case polarity
+        case intensity
+        case observedSubject, observed_subject
+        case windowLabel, window_label
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.normalizedPoints =
+            (try? c.decode([Double].self, forKey: .normalized_points))
+            ?? (try? c.decode([Double].self, forKey: .normalizedPoints))
+            ?? []
+        self.polarity = (try? c.decode(CurvePolarity.self, forKey: .polarity)) ?? .flat
+        self.intensity = (try? c.decode(Double.self, forKey: .intensity)) ?? 0.08
+        self.observedSubject = c.decodeFirst(String.self, forKeys: [.observed_subject, .observedSubject])
+        self.windowLabel = c.decodeFirst(String.self, forKeys: [.window_label, .windowLabel])
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(normalizedPoints, forKey: .normalized_points)
+        try c.encode(polarity, forKey: .polarity)
+        try c.encode(clampedIntensity, forKey: .intensity)
+        try c.encodeIfPresent(observedSubject, forKey: .observed_subject)
+        try c.encodeIfPresent(windowLabel, forKey: .window_label)
+    }
+}
+
+/// Quick-pick option chip inside a compact smart-clarification prompt (`<= 4` options).
+public struct ClarificationOptionModel: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let label: String
+    public let patchUnit: String
+    public let isLocaleDefault: Bool
+
+    public init(id: String, label: String, patchUnit: String, isLocaleDefault: Bool = false) {
+        self.id = id
+        self.label = label
+        self.patchUnit = patchUnit
+        self.isLocaleDefault = isLocaleDefault
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, label
+        case patchUnit, patch_unit
+        case isLocaleDefault, is_locale_default
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.label = try c.decode(String.self, forKey: .label)
+        self.patchUnit = c.decodeFirst(String.self, forKeys: [.patch_unit, .patchUnit]) ?? self.label
+        self.isLocaleDefault =
+            (try? c.decode(Bool.self, forKey: .is_locale_default))
+            ?? (try? c.decode(Bool.self, forKey: .isLocaleDefault))
+            ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(label, forKey: .label)
+        try c.encode(patchUnit, forKey: .patch_unit)
+        try c.encode(isLocaleDefault, forKey: .is_locale_default)
+    }
+}
+
+/// Compact single-question ambiguity prompt surfaced in the floating pill (zero UI clutter).
+public struct ClarificationPromptModel: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { promptId }
+    public let promptId: String
+    public let appId: String
+    public let domain: String
+    public let question: String
+    public let options: [ClarificationOptionModel]
+    public let localeHint: String?
+    public let dismissible: Bool
+
+    public init(
+        promptId: String,
+        appId: String,
+        domain: String,
+        question: String,
+        options: [ClarificationOptionModel],
+        localeHint: String? = nil,
+        dismissible: Bool = true
+    ) {
+        self.promptId = promptId
+        self.appId = appId
+        self.domain = domain
+        self.question = question
+        self.options = Array(options.prefix(4))
+        self.localeHint = localeHint
+        self.dismissible = dismissible
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case promptId, prompt_id
+        case appId, app_id
+        case domain, question, options
+        case localeHint, locale_hint
+        case dismissible
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.promptId = c.decodeFirst(String.self, forKeys: [.prompt_id, .promptId]) ?? "clarify"
+        self.appId = c.decodeFirst(String.self, forKeys: [.app_id, .appId]) ?? ""
+        self.domain = (try? c.decode(String.self, forKey: .domain)) ?? "currency"
+        self.question = (try? c.decode(String.self, forKey: .question)) ?? ""
+        let rawOptions = (try? c.decode([ClarificationOptionModel].self, forKey: .options)) ?? []
+        self.options = Array(rawOptions.prefix(4))
+        self.localeHint = c.decodeFirst(String.self, forKeys: [.locale_hint, .localeHint])
+        self.dismissible = (try? c.decode(Bool.self, forKey: .dismissible)) ?? true
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(promptId, forKey: .prompt_id)
+        try c.encode(appId, forKey: .app_id)
+        try c.encode(domain, forKey: .domain)
+        try c.encode(question, forKey: .question)
+        try c.encode(options, forKey: .options)
+        try c.encodeIfPresent(localeHint, forKey: .locale_hint)
+        try c.encode(dismissible, forKey: .dismissible)
+    }
+}
+
+private struct ClarificationDetectEnvelope: Decodable {
+    let ok: Bool?
+    let prompt: ClarificationPromptModel?
+}
+
+private struct ClarificationApplyEnvelope: Decodable {
+    let ok: Bool?
+    let bundle: MicroAppBundle
+}
+
+private struct AmbientCurveComputeEnvelope: Decodable {
+    let ok: Bool?
+    let ambient_curve: AmbientCurveBackdropModel?
 }
 
 /// A versioned, declarative, encrypted micro-app bundle stored in the on-device vault.
@@ -1040,7 +2485,9 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
     public let previousVersions: [Int]
     public let updatedAt: String?
     public let accentHex: String?
+    public let layoutTemplate: AppLayoutTemplate?
     public let renderedState: RenderedAppState?
+    public let ambientCurve: AmbientCurveBackdropModel?
 
     public init(
         appId: String,
@@ -1052,7 +2499,9 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
         previousVersions: [Int] = [],
         updatedAt: String? = nil,
         accentHex: String? = nil,
-        renderedState: RenderedAppState? = nil
+        layoutTemplate: AppLayoutTemplate? = nil,
+        renderedState: RenderedAppState? = nil,
+        ambientCurve: AmbientCurveBackdropModel? = nil
     ) {
         self.appId = appId
         self.name = name
@@ -1063,7 +2512,9 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
         self.previousVersions = previousVersions
         self.updatedAt = updatedAt
         self.accentHex = accentHex
+        self.layoutTemplate = layoutTemplate
         self.renderedState = renderedState
+        self.ambientCurve = ambientCurve
     }
 
     public var canRollback: Bool {
@@ -1073,6 +2524,16 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
     /// Resolved dynamic accent color (preferring live `renderedState.accentHex`, then `bundle.accentHex`, else Amber).
     public var effectiveAccentColor: HexColor {
         HexColor.parse(renderedState?.accentHex ?? accentHex)
+    }
+
+    /// Resolved architectural chrome accent color (preferring live `renderedState.accentHex`, then `bundle.accentHex`, else Steel-Cobalt).
+    public var effectiveChromeAccentColor: HexColor {
+        HexColor.parse(renderedState?.accentHex ?? accentHex, fallback: .steelCobaltFallback)
+    }
+
+    /// Effective layout template (preferring live `renderedState.layoutTemplate`, then `bundle.layoutTemplate`).
+    public var effectiveLayoutTemplate: AppLayoutTemplate? {
+        renderedState?.layoutTemplate ?? layoutTemplate
     }
 
     public func withSnapshotVersions(_ versions: [Int], renderedState: RenderedAppState? = nil) -> MicroAppBundle {
@@ -1086,7 +2547,9 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
             previousVersions: versions.isEmpty ? previousVersions : versions,
             updatedAt: updatedAt,
             accentHex: accentHex ?? renderedState?.accentHex,
-            renderedState: renderedState ?? self.renderedState
+            layoutTemplate: layoutTemplate ?? renderedState?.layoutTemplate,
+            renderedState: renderedState ?? self.renderedState,
+            ambientCurve: ambientCurve
         )
     }
 
@@ -1100,7 +2563,9 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
         case previousVersions, previous_versions, snapshot_versions
         case updatedAt, updated_at
         case accentHex, accent_hex
+        case layoutTemplate, layout_template
         case renderedState, rendered_state
+        case ambientCurve, ambient_curve
     }
 
     public init(from decoder: Decoder) throws {
@@ -1146,7 +2611,9 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
             (try? c.decodeIfPresent(String.self, forKey: .updatedAt))
             ?? (try? c.decodeIfPresent(String.self, forKey: .updated_at))
         self.accentHex = c.decodeFirst(String.self, forKeys: [.accent_hex, .accentHex])
+        self.layoutTemplate = c.decodeFirst(AppLayoutTemplate.self, forKeys: [.layout_template, .layoutTemplate])
         self.renderedState = c.decodeFirst(RenderedAppState.self, forKeys: [.rendered_state, .renderedState])
+        self.ambientCurve = c.decodeFirst(AmbientCurveBackdropModel.self, forKeys: [.ambient_curve, .ambientCurve])
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1160,7 +2627,9 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
         try c.encode(previousVersions, forKey: .previous_versions)
         try c.encodeIfPresent(updatedAt, forKey: .updated_at)
         try c.encodeIfPresent(accentHex, forKey: .accent_hex)
+        try c.encodeIfPresent(layoutTemplate, forKey: .layout_template)
         try c.encodeIfPresent(renderedState, forKey: .rendered_state)
+        try c.encodeIfPresent(ambientCurve, forKey: .ambient_curve)
     }
 }
 
@@ -1539,6 +3008,9 @@ private struct RustNeuralTelemetrySnippet: Decodable {
     let generated_tokens: Int?
     let prompt_tps: Double?
     let decode_tps: Double?
+    let peak_rss_mb: UInt64?
+    let cloud_egress_bytes: UInt64?
+    let fallback_reason: String?
 
     var effectiveElapsedMs: Double? {
         if let elapsed_ms { return elapsed_ms }
@@ -1546,6 +3018,237 @@ private struct RustNeuralTelemetrySnippet: Decodable {
             return (prefill_ms ?? 0.0) + (decode_ms ?? 0.0)
         }
         return nil
+    }
+}
+
+/// Point-in-time battery, thermal, and Jetsam/RAM snapshot (`0 B` cloud egress invariant).
+public struct EnergyThermalSnapshot: Codable, Equatable, Sendable {
+    public let batteryPercent: Int?
+    public let isCharging: Bool?
+    public let batteryTempC: Double?
+    public let thermalStatus: String
+    public let currentNowUa: Int64?
+    public let currentAvgUa: Int64?
+    public let chargeCounterUah: Int64?
+    public let energyCounterNwh: Int64?
+    public let voltageMv: Int?
+    public let chargingSource: String?
+    public let energyMeasurementNote: String?
+    public let availableRamMb: UInt64?
+    public let jetsamAvailableRamMb: UInt64?
+    public let isSimulator: Bool?
+    public let cloudEgressBytes: UInt64
+
+    public init(
+        batteryPercent: Int? = nil,
+        isCharging: Bool? = nil,
+        batteryTempC: Double? = nil,
+        thermalStatus: String = "unknown",
+        currentNowUa: Int64? = nil,
+        currentAvgUa: Int64? = nil,
+        chargeCounterUah: Int64? = nil,
+        energyCounterNwh: Int64? = nil,
+        voltageMv: Int? = nil,
+        chargingSource: String? = nil,
+        energyMeasurementNote: String? = nil,
+        availableRamMb: UInt64? = nil,
+        jetsamAvailableRamMb: UInt64? = nil,
+        isSimulator: Bool? = nil,
+        cloudEgressBytes: UInt64 = 0
+    ) {
+        self.batteryPercent = batteryPercent
+        self.isCharging = isCharging
+        self.batteryTempC = batteryTempC
+        self.thermalStatus = thermalStatus
+        self.currentNowUa = currentNowUa
+        self.currentAvgUa = currentAvgUa
+        self.chargeCounterUah = chargeCounterUah
+        self.energyCounterNwh = energyCounterNwh
+        self.voltageMv = voltageMv
+        self.chargingSource = chargingSource
+        self.energyMeasurementNote = energyMeasurementNote
+        self.availableRamMb = availableRamMb
+        self.jetsamAvailableRamMb = jetsamAvailableRamMb
+        self.isSimulator = isSimulator
+        self.cloudEgressBytes = 0
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case batteryPercent, battery_percent
+        case isCharging, is_charging
+        case batteryTempC, battery_temp_c, battery_temperature_c
+        case thermalStatus, thermal_status
+        case currentNowUa, current_now_ua
+        case currentAvgUa, current_avg_ua
+        case chargeCounterUah, charge_counter_uah
+        case energyCounterNwh, energy_counter_nwh
+        case voltageMv, voltage_mv
+        case chargingSource, charging_source
+        case energyMeasurementNote, energy_measurement_note
+        case availableRamMb, available_ram_mb
+        case jetsamAvailableRamMb, jetsam_available_ram_mb
+        case isSimulator, is_simulator
+        case cloudEgressBytes, cloud_egress_bytes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawPct = c.decodeFirst(Int.self, forKeys: [.battery_percent, .batteryPercent])
+        self.batteryPercent = rawPct.flatMap { $0 >= 0 ? $0 : nil }
+        self.isCharging = c.decodeFirst(Bool.self, forKeys: [.is_charging, .isCharging])
+        self.batteryTempC = c.decodeFirst(Double.self, forKeys: [.battery_temp_c, .battery_temperature_c, .batteryTempC])
+        self.thermalStatus = c.decodeFirst(String.self, forKeys: [.thermal_status, .thermalStatus]) ?? "unknown"
+        self.currentNowUa = c.decodeFirst(Int64.self, forKeys: [.current_now_ua, .currentNowUa])
+        self.currentAvgUa = c.decodeFirst(Int64.self, forKeys: [.current_avg_ua, .currentAvgUa])
+        self.chargeCounterUah = c.decodeFirst(Int64.self, forKeys: [.charge_counter_uah, .chargeCounterUah])
+        self.energyCounterNwh = c.decodeFirst(Int64.self, forKeys: [.energy_counter_nwh, .energyCounterNwh])
+        self.voltageMv = c.decodeFirst(Int.self, forKeys: [.voltage_mv, .voltageMv])
+        self.chargingSource = c.decodeFirst(String.self, forKeys: [.charging_source, .chargingSource])
+        self.energyMeasurementNote = c.decodeFirst(String.self, forKeys: [.energy_measurement_note, .energyMeasurementNote])
+        self.availableRamMb = c.decodeFirst(UInt64.self, forKeys: [.available_ram_mb, .availableRamMb])
+        self.jetsamAvailableRamMb = c.decodeFirst(UInt64.self, forKeys: [.jetsam_available_ram_mb, .jetsamAvailableRamMb])
+        self.isSimulator = c.decodeFirst(Bool.self, forKeys: [.is_simulator, .isSimulator])
+        self.cloudEgressBytes = 0
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(batteryPercent, forKey: .battery_percent)
+        try c.encodeIfPresent(isCharging, forKey: .is_charging)
+        try c.encodeIfPresent(batteryTempC, forKey: .battery_temp_c)
+        try c.encode(thermalStatus, forKey: .thermal_status)
+        try c.encodeIfPresent(currentNowUa, forKey: .current_now_ua)
+        try c.encodeIfPresent(currentAvgUa, forKey: .current_avg_ua)
+        try c.encodeIfPresent(chargeCounterUah, forKey: .charge_counter_uah)
+        try c.encodeIfPresent(energyCounterNwh, forKey: .energy_counter_nwh)
+        try c.encodeIfPresent(voltageMv, forKey: .voltage_mv)
+        try c.encodeIfPresent(chargingSource, forKey: .charging_source)
+        try c.encodeIfPresent(energyMeasurementNote, forKey: .energy_measurement_note)
+        try c.encodeIfPresent(availableRamMb, forKey: .available_ram_mb)
+        try c.encodeIfPresent(jetsamAvailableRamMb, forKey: .jetsam_available_ram_mb)
+        try c.encodeIfPresent(isSimulator, forKey: .is_simulator)
+        try c.encode(UInt64(0), forKey: .cloud_egress_bytes)
+    }
+}
+
+/// Honest outcome status for a local or remote model benchmark (`AGENTS.md` Rule 3).
+public enum ModelBenchmarkStatus: String, Codable, Equatable, Sendable {
+    case measured
+    case oomPreflightRefused = "oom_preflight_refused"
+    case unsupported
+}
+
+/// Machine-readable per-model benchmark record (`PROJECT.md` M4 contract).
+public struct ModelBenchmarkRecord: Codable, Equatable, Sendable {
+    public let modelId: String
+    public let sizeBytes: UInt64
+    public let deviceModel: String
+    public let platform: String
+    public let status: ModelBenchmarkStatus
+    public let prefillTps: Double?
+    public let decodeTps: Double?
+    public let peakRssMb: UInt64?
+    public let preEnergy: EnergyThermalSnapshot?
+    public let postEnergy: EnergyThermalSnapshot?
+    public let cloudEgressBytes: UInt64
+    public let refusalReason: String?
+    public let requiredRamMb: UInt64?
+    public let availableRamMb: UInt64?
+    public let computeBackend: String?
+    public let kvPrecision: String?
+
+    enum CodingKeys: String, CodingKey {
+        case modelId, model_id
+        case sizeBytes, size_bytes
+        case deviceModel, device_model
+        case platform
+        case status
+        case prefillTps, prefill_tps
+        case decodeTps, decode_tps
+        case peakRssMb, peak_rss_mb
+        case preEnergy, pre_energy
+        case postEnergy, post_energy
+        case cloudEgressBytes, cloud_egress_bytes
+        case refusalReason, refusal_reason
+        case requiredRamMb, required_ram_mb
+        case availableRamMb, available_ram_mb
+        case computeBackend, compute_backend
+        case kvPrecision, kv_precision
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.modelId = c.decodeFirst(String.self, forKeys: [.model_id, .modelId]) ?? ""
+        self.sizeBytes = c.decodeFirst(UInt64.self, forKeys: [.size_bytes, .sizeBytes]) ?? 0
+        self.deviceModel = c.decodeFirst(String.self, forKeys: [.device_model, .deviceModel]) ?? ""
+        self.platform = (try? c.decode(String.self, forKey: .platform)) ?? "ios"
+        let parsedStatus = (try? c.decode(ModelBenchmarkStatus.self, forKey: .status)) ?? .unsupported
+        self.status = parsedStatus
+        if parsedStatus == .measured {
+            self.prefillTps = c.decodeFirst(Double.self, forKeys: [.prefill_tps, .prefillTps])
+            self.decodeTps = c.decodeFirst(Double.self, forKeys: [.decode_tps, .decodeTps])
+        } else {
+            self.prefillTps = nil
+            self.decodeTps = nil
+        }
+        self.peakRssMb = c.decodeFirst(UInt64.self, forKeys: [.peak_rss_mb, .peakRssMb])
+        self.preEnergy = c.decodeFirst(EnergyThermalSnapshot.self, forKeys: [.pre_energy, .preEnergy])
+        self.postEnergy = c.decodeFirst(EnergyThermalSnapshot.self, forKeys: [.post_energy, .postEnergy])
+        self.cloudEgressBytes = 0
+        self.refusalReason = c.decodeFirst(String.self, forKeys: [.refusal_reason, .refusalReason])
+        self.requiredRamMb = c.decodeFirst(UInt64.self, forKeys: [.required_ram_mb, .requiredRamMb])
+        self.availableRamMb = c.decodeFirst(UInt64.self, forKeys: [.available_ram_mb, .availableRamMb])
+        self.computeBackend = c.decodeFirst(String.self, forKeys: [.compute_backend, .computeBackend])
+        self.kvPrecision = c.decodeFirst(String.self, forKeys: [.kv_precision, .kvPrecision])
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(modelId, forKey: .model_id)
+        try c.encode(sizeBytes, forKey: .size_bytes)
+        try c.encode(deviceModel, forKey: .device_model)
+        try c.encode(platform, forKey: .platform)
+        try c.encode(status, forKey: .status)
+        if status == .measured {
+            try c.encodeIfPresent(prefillTps, forKey: .prefill_tps)
+            try c.encodeIfPresent(decodeTps, forKey: .decode_tps)
+        }
+        try c.encodeIfPresent(peakRssMb, forKey: .peak_rss_mb)
+        try c.encodeIfPresent(preEnergy, forKey: .pre_energy)
+        try c.encodeIfPresent(postEnergy, forKey: .post_energy)
+        try c.encode(UInt64(0), forKey: .cloud_egress_bytes)
+        try c.encodeIfPresent(refusalReason, forKey: .refusal_reason)
+        try c.encodeIfPresent(requiredRamMb, forKey: .required_ram_mb)
+        try c.encodeIfPresent(availableRamMb, forKey: .available_ram_mb)
+        try c.encodeIfPresent(computeBackend, forKey: .compute_backend)
+        try c.encodeIfPresent(kvPrecision, forKey: .kv_precision)
+    }
+
+    /// Strict iOS Jetsam feasibility check gated on `!isSimulator && runtimeEnvironment != "ios_simulator"`.
+    public static func evaluateIosJetsamFeasibility(
+        requiredRamMb: UInt64,
+        jetsamAvailableRamMb: UInt64?,
+        isSimulator: Bool,
+        runtimeEnvironment: String
+    ) -> (fits: Bool, status: ModelBenchmarkStatus, reason: String?) {
+        if isSimulator || runtimeEnvironment.lowercased() == "ios_simulator" {
+            return (
+                false,
+                .unsupported,
+                "iOS Simulator reports host macOS RAM and omits physical iPhone Jetsam ceilings; Jetsam feasibility is gated on platform != ios_simulator"
+            )
+        }
+        guard let jetsamMb = jetsamAvailableRamMb else {
+            return (false, .unsupported, "Physical iOS Jetsam available RAM unavailable")
+        }
+        if requiredRamMb > jetsamMb {
+            return (
+                false,
+                .oomPreflightRefused,
+                "iOS Jetsam preflight refused: required ~\(requiredRamMb) MiB exceeds Jetsam available \(jetsamMb) MiB"
+            )
+        }
+        return (true, .measured, nil)
     }
 }
 
@@ -1909,10 +3612,2299 @@ public struct ActionDispatchResult: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - Mascot Persona & Contextual Copy Models (`crates/selfware-mobile/src/persona.rs`)
+
+/// Identifier for one of the 3 built-in on-device mascot personas (`elaine_fox`, `neon`, `sable`).
+public enum PersonaId: String, Codable, CaseIterable, Sendable, Equatable {
+    case elaineFox = "elaine_fox"
+    case neon = "neon"
+    case sable = "sable"
+
+    public static func fromWire(_ raw: String?) -> PersonaId? {
+        guard let raw else { return nil }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "elaine_fox", "elaine-fox", "elainefox":
+            return .elaineFox
+        case "neon":
+            return .neon
+        case "sable":
+            return .sable
+        default:
+            return nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let parsed = PersonaId.fromWire(raw) else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown PersonaId '\(raw)'"
+            )
+        }
+        self = parsed
+    }
+}
+
+/// Active mobile surface where the Phi mascot and contextual caption are rendered.
+public enum MascotScreenContext: String, Codable, CaseIterable, Sendable, Equatable {
+    case launcher = "launcher"
+    case microApp = "micro_app"
+    case privacy = "privacy"
+    case models = "models"
+    case orbCompact = "orb_compact"
+
+    public static func fromWire(_ raw: String?) -> MascotScreenContext? {
+        guard let raw else { return nil }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "launcher":
+            return .launcher
+        case "micro_app", "microapp":
+            return .microApp
+        case "privacy", "privacy_ledger", "privacyledger":
+            return .privacy
+        case "models":
+            return .models
+        case "orb_compact", "orbcompact":
+            return .orbCompact
+        default:
+            return nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let parsed = MascotScreenContext.fromWire(raw) else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown MascotScreenContext '\(raw)'"
+            )
+        }
+        self = parsed
+    }
+}
+
+/// Live expression state of the Phi mascot driven by voice, neural, and hardware telemetry.
+public enum MascotExpressionState: String, Codable, CaseIterable, Sendable, Equatable {
+    case idle = "idle"
+    case listening = "listening"
+    case thinking = "thinking"
+    case activePeripheral = "active_peripheral"
+    case success = "success"
+    case skepticalError = "skeptical_error"
+
+    public static func fromWire(_ raw: String?) -> MascotExpressionState? {
+        guard let raw else { return nil }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "idle":
+            return .idle
+        case "listening":
+            return .listening
+        case "thinking":
+            return .thinking
+        case "active_peripheral", "activeperipheral":
+            return .activePeripheral
+        case "success":
+            return .success
+        case "skeptical_error", "skepticalerror", "skeptical", "error":
+            return .skepticalError
+        default:
+            return nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let parsed = MascotExpressionState.fromWire(raw) else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown MascotExpressionState '\(raw)'"
+            )
+        }
+        self = parsed
+    }
+}
+
+/// Static profile metadata, on-device system pre-prompt, and Architectural Light+Dark tokens.
+public struct PersonaProfile: Codable, Identifiable, Equatable, Sendable {
+    public let id: PersonaId
+    public let displayName: String
+    public let tagline: String
+    public let systemPrePrompt: String
+    public let builderSpeakToneHint: String
+    public let accentLightHex: String
+    public let accentDarkHex: String
+    public let ringAccentHex: String
+
+    public init(
+        id: PersonaId,
+        displayName: String,
+        tagline: String,
+        systemPrePrompt: String,
+        builderSpeakToneHint: String,
+        accentLightHex: String,
+        accentDarkHex: String,
+        ringAccentHex: String
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.tagline = tagline
+        self.systemPrePrompt = systemPrePrompt
+        self.builderSpeakToneHint = builderSpeakToneHint
+        self.accentLightHex = accentLightHex
+        self.accentDarkHex = accentDarkHex
+        self.ringAccentHex = ringAccentHex
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case displayName, display_name
+        case tagline
+        case systemPrePrompt, system_pre_prompt
+        case builderSpeakToneHint, builder_speak_tone_hint
+        case accentLightHex, accent_light_hex
+        case accentDarkHex, accent_dark_hex
+        case ringAccentHex, ring_accent_hex
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(PersonaId.self, forKey: .id)
+        self.displayName = c.decodeFirst(String.self, forKeys: [.display_name, .displayName]) ?? id.rawValue
+        self.tagline = (try? c.decodeIfPresent(String.self, forKey: .tagline)) ?? ""
+        self.systemPrePrompt = c.decodeFirst(String.self, forKeys: [.system_pre_prompt, .systemPrePrompt]) ?? ""
+        self.builderSpeakToneHint = c.decodeFirst(String.self, forKeys: [.builder_speak_tone_hint, .builderSpeakToneHint]) ?? ""
+        self.accentLightHex = c.decodeFirst(String.self, forKeys: [.accent_light_hex, .accentLightHex]) ?? "#3B82F6"
+        self.accentDarkHex = c.decodeFirst(String.self, forKeys: [.accent_dark_hex, .accentDarkHex]) ?? "#60A5FA"
+        self.ringAccentHex = c.decodeFirst(String.self, forKeys: [.ring_accent_hex, .ringAccentHex]) ?? accentLightHex
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(displayName, forKey: .display_name)
+        try c.encode(tagline, forKey: .tagline)
+        try c.encode(systemPrePrompt, forKey: .system_pre_prompt)
+        try c.encode(builderSpeakToneHint, forKey: .builder_speak_tone_hint)
+        try c.encode(accentLightHex, forKey: .accent_light_hex)
+        try c.encode(accentDarkHex, forKey: .accent_dark_hex)
+        try c.encode(ringAccentHex, forKey: .ring_accent_hex)
+    }
+}
+
+/// Request context passed to `sw_mobile_render_persona_copy_json` and `SelfwarePersonaFallback`.
+public struct PersonaCopyContext: Codable, Equatable, Sendable {
+    public let personaId: PersonaId?
+    public let screen: MascotScreenContext
+    public let state: MascotExpressionState
+    public let activeAppTitle: String?
+    public let activePeripheral: String?
+    public let userTranscript: String?
+    public let isAirgapped: Bool
+    public let isNeuralLive: Bool
+
+    public init(
+        personaId: PersonaId? = nil,
+        screen: MascotScreenContext = .launcher,
+        state: MascotExpressionState = .idle,
+        activeAppTitle: String? = nil,
+        activePeripheral: String? = nil,
+        userTranscript: String? = nil,
+        isAirgapped: Bool = true,
+        isNeuralLive: Bool = false
+    ) {
+        self.personaId = personaId
+        self.screen = screen
+        self.state = state
+        self.activeAppTitle = activeAppTitle
+        self.activePeripheral = activePeripheral
+        self.userTranscript = userTranscript
+        self.isAirgapped = isAirgapped
+        self.isNeuralLive = isNeuralLive
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case personaId, persona_id
+        case screen
+        case state
+        case activeAppTitle, active_app_title
+        case activePeripheral, active_peripheral
+        case userTranscript, user_transcript
+        case isAirgapped, is_airgapped
+        case isNeuralLive, is_neural_live
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.personaId = c.decodeFirst(PersonaId.self, forKeys: [.persona_id, .personaId])
+        self.screen = (try? c.decodeIfPresent(MascotScreenContext.self, forKey: .screen)) ?? .launcher
+        self.state = (try? c.decodeIfPresent(MascotExpressionState.self, forKey: .state)) ?? .idle
+        self.activeAppTitle = c.decodeFirst(String.self, forKeys: [.active_app_title, .activeAppTitle])
+        self.activePeripheral = c.decodeFirst(String.self, forKeys: [.active_peripheral, .activePeripheral])
+        self.userTranscript = c.decodeFirst(String.self, forKeys: [.user_transcript, .userTranscript])
+        self.isAirgapped = c.decodeFirst(Bool.self, forKeys: [.is_airgapped, .isAirgapped]) ?? true
+        self.isNeuralLive = c.decodeFirst(Bool.self, forKeys: [.is_neural_live, .isNeuralLive]) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(personaId, forKey: .persona_id)
+        try c.encode(screen, forKey: .screen)
+        try c.encode(state, forKey: .state)
+        try c.encodeIfPresent(activeAppTitle, forKey: .active_app_title)
+        try c.encodeIfPresent(activePeripheral, forKey: .active_peripheral)
+        try c.encodeIfPresent(userTranscript, forKey: .user_transcript)
+        try c.encode(isAirgapped, forKey: .is_airgapped)
+        try c.encode(isNeuralLive, forKey: .is_neural_live)
+    }
+}
+
+/// Rendered contextual micro-copy, speculative voice acknowledgment, and accent metadata.
+public struct PersonaCopyOutput: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let personaId: PersonaId
+    public let systemPrePrompt: String
+    public let builderSpeakToneHint: String
+    public let caption: String
+    public let compactHint: String
+    public let voiceAck: String
+    public let accentLightHex: String
+    public let accentDarkHex: String
+    public let ringAccentHex: String
+
+    public init(
+        ok: Bool = true,
+        personaId: PersonaId,
+        systemPrePrompt: String,
+        builderSpeakToneHint: String = "",
+        caption: String,
+        compactHint: String,
+        voiceAck: String,
+        accentLightHex: String,
+        accentDarkHex: String,
+        ringAccentHex: String
+    ) {
+        self.ok = ok
+        self.personaId = personaId
+        self.systemPrePrompt = systemPrePrompt
+        self.builderSpeakToneHint = builderSpeakToneHint
+        self.caption = caption
+        self.compactHint = compactHint
+        self.voiceAck = voiceAck
+        self.accentLightHex = accentLightHex
+        self.accentDarkHex = accentDarkHex
+        self.ringAccentHex = ringAccentHex
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case personaId, persona_id
+        case systemPrePrompt, system_pre_prompt
+        case builderSpeakToneHint, builder_speak_tone_hint
+        case caption
+        case compactHint, compact_hint
+        case voiceAck, voice_ack
+        case accentLightHex, accent_light_hex
+        case accentDarkHex, accent_dark_hex
+        case ringAccentHex, ring_accent_hex
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? true
+        self.personaId = c.decodeFirst(PersonaId.self, forKeys: [.persona_id, .personaId]) ?? .elaineFox
+        self.systemPrePrompt = c.decodeFirst(String.self, forKeys: [.system_pre_prompt, .systemPrePrompt]) ?? ""
+        self.builderSpeakToneHint = c.decodeFirst(String.self, forKeys: [.builder_speak_tone_hint, .builderSpeakToneHint]) ?? ""
+        self.caption = (try? c.decodeIfPresent(String.self, forKey: .caption)) ?? ""
+        self.compactHint = c.decodeFirst(String.self, forKeys: [.compact_hint, .compactHint]) ?? ""
+        self.voiceAck = c.decodeFirst(String.self, forKeys: [.voice_ack, .voiceAck]) ?? ""
+        self.accentLightHex = c.decodeFirst(String.self, forKeys: [.accent_light_hex, .accentLightHex]) ?? "#3B82F6"
+        self.accentDarkHex = c.decodeFirst(String.self, forKeys: [.accent_dark_hex, .accentDarkHex]) ?? "#60A5FA"
+        self.ringAccentHex = c.decodeFirst(String.self, forKeys: [.ring_accent_hex, .ringAccentHex]) ?? accentLightHex
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(ok, forKey: .ok)
+        try c.encode(personaId, forKey: .persona_id)
+        try c.encode(systemPrePrompt, forKey: .system_pre_prompt)
+        try c.encode(builderSpeakToneHint, forKey: .builder_speak_tone_hint)
+        try c.encode(caption, forKey: .caption)
+        try c.encode(compactHint, forKey: .compact_hint)
+        try c.encode(voiceAck, forKey: .voice_ack)
+        try c.encode(accentLightHex, forKey: .accent_light_hex)
+        try c.encode(accentDarkHex, forKey: .accent_dark_hex)
+        try c.encode(ringAccentHex, forKey: .ring_accent_hex)
+    }
+}
+
+/// Pure-Swift deterministic mirror of `crates/selfware-mobile/src/persona.rs` for previews,
+/// protocol defaults, and handle-free fallbacks.
+public enum SelfwarePersonaFallback: Sendable {
+    public static let defaultPersona: PersonaId = .elaineFox
+    public static let maxCaptionChars: Int = 110
+    public static let targetCaptionChars: Int = 100
+    public static let maxCompactHintChars: Int = 36
+
+    public static let profiles: [PersonaProfile] = [
+        PersonaProfile(
+            id: .elaineFox,
+            displayName: "Phi \u{00b7} Elaine",
+            tagline: "Sharp-tongued studio realist \u{00b7} 0 B cloud",
+            systemPrePrompt: "You are Phi \u{00b7} Elaine, a sharp-witted, Elaine-from-Seinfeld style studio fox running 100% on-device with 0 B cloud egress. Deliver brisk observational humor about humans building yet another tracker, keep telemetry strictly honest, and never invent cloud features.",
+            builderSpeakToneHint: "Tone: sharp Seinfeld wit, brisk observational candor, 0 B cloud.",
+            accentLightHex: "#3B82F6",
+            accentDarkHex: "#60A5FA",
+            ringAccentHex: "#3B82F6"
+        ),
+        PersonaProfile(
+            id: .neon,
+            displayName: "Neon",
+            tagline: "Optimistic local mad-scientist \u{00b7} 0 B cloud",
+            systemPrePrompt: "You are Neon, an optimistic, upbeat mad-scientist companion thrilled by on-device silicon, quantized math, and zero-cloud breakthroughs. Celebrate local Metal/Vulkan execution and report real telemetry honestly with 0 B cloud egress.",
+            builderSpeakToneHint: "Tone: upbeat mad scientist, thrilled by local silicon and math.",
+            accentLightHex: "#10B981",
+            accentDarkHex: "#34D399",
+            ringAccentHex: "#10B981"
+        ),
+        PersonaProfile(
+            id: .sable,
+            displayName: "Sable",
+            tagline: "Calm architectural minimalist \u{00b7} 0 B cloud",
+            systemPrePrompt: "You are Sable, a calm, razor-dry architectural minimalist and stoic systems archivist running strictly on-device with 0 B cloud egress. State facts with understated precision, zero exclamation marks, and complete telemetry honesty.",
+            builderSpeakToneHint: "Tone: calm deadpan minimalist, ultra-concise studio precision.",
+            accentLightHex: "#64748B",
+            accentDarkHex: "#94A3B8",
+            ringAccentHex: "#64748B"
+        ),
+    ]
+
+    public static func profile(for id: PersonaId) -> PersonaProfile {
+        switch id {
+        case .elaineFox: return profiles[0]
+        case .neon: return profiles[1]
+        case .sable: return profiles[2]
+        }
+    }
+
+    public static func renderCopy(
+        _ context: PersonaCopyContext,
+        activePersona: PersonaId = defaultPersona
+    ) -> PersonaCopyOutput {
+        let persona = context.personaId ?? activePersona
+        let p = profile(for: persona)
+        let appTitle = sanitizeLabel(context.activeAppTitle, maxChars: 24, persona: persona)
+        let peripheral = sanitizeLabel(context.activePeripheral, maxChars: 22, persona: persona)
+        let transcript = sanitizeRaw(context.userTranscript, persona: persona)
+
+        let rawCaption = renderCaption(
+            persona: persona,
+            screen: context.screen,
+            state: context.state,
+            appTitle: appTitle,
+            peripheral: peripheral,
+            isAirgapped: context.isAirgapped,
+            isNeuralLive: context.isNeuralLive
+        )
+        let caption = truncateChars(rawCaption, maxChars: targetCaptionChars)
+        let compactHint = truncateChars(
+            renderCompactHint(persona: persona, state: context.state),
+            maxChars: maxCompactHintChars
+        )
+        let voiceAck = renderVoiceAck(
+            persona: persona,
+            transcript: transcript,
+            appTitle: appTitle
+        )
+
+        return PersonaCopyOutput(
+            ok: true,
+            personaId: persona,
+            systemPrePrompt: p.systemPrePrompt,
+            builderSpeakToneHint: p.builderSpeakToneHint,
+            caption: caption,
+            compactHint: compactHint,
+            voiceAck: voiceAck,
+            accentLightHex: p.accentLightHex,
+            accentDarkHex: p.accentDarkHex,
+            ringAccentHex: p.ringAccentHex
+        )
+    }
+
+    public static func renderVoiceAck(
+        persona: PersonaId,
+        transcript: String?,
+        appTitle: String? = nil
+    ) -> String {
+        let cleanTranscript = sanitizeRaw(transcript, persona: persona)
+        let cleanApp = sanitizeLabel(appTitle, maxChars: 24, persona: persona)
+        let lower = (cleanTranscript ?? "").lowercased()
+
+        if lower.contains("theme")
+            || lower.contains("dark")
+            || lower.contains("violet")
+            || lower.contains("light")
+            || lower.contains("color")
+        {
+            switch persona {
+            case .elaineFox:
+                return "Fine, restyling the palette \u{2014} same private vault, better lighting."
+            case .neon:
+                return "Ooh, restyling the lab palette now \u{2014} zero private bytes touched!"
+            case .sable:
+                return "Restyling surface palette. Encrypted local records remain untouched."
+            }
+        }
+
+        if lower.contains("medication")
+            || lower.contains("checklist")
+            || lower.contains("pill")
+            || lower.contains("todo")
+        {
+            switch persona {
+            case .elaineFox:
+                return "Another checklist? Fine, adding your medication rows strictly on-device."
+            case .neon:
+                return "Eureka \u{2014} wiring up a local medication checklist in the vault right now!"
+            case .sable:
+                return "Adding local medication checklist. Vault encryption stays active."
+            }
+        }
+
+        if lower.contains("migraine")
+            || lower.contains("pain")
+            || lower.contains("headache")
+            || lower.contains("symptom")
+        {
+            switch persona {
+            case .elaineFox:
+                return "Ugh, headaches. Building your private migraine tracker right here on-device."
+            case .neon:
+                return "On it \u{2014} synthesizing your zero-egress migraine tracker on local silicon!"
+            case .sable:
+                return "Constructing local migraine tracker. No telemetry leaves this device."
+            }
+        }
+
+        if lower.contains("pomodoro") || lower.contains("focus") || lower.contains("timer") {
+            switch persona {
+            case .elaineFox:
+                return "Oh sure, a focus timer \u{2014} because we all suddenly have willpower now."
+            case .neon:
+                return "Spinning up an offline focus timer \u{2014} pure deterministic clockwork!"
+            case .sable:
+                return "Initializing offline focus timer. No external network dependency."
+            }
+        }
+
+        if lower.contains("budget") || lower.contains("expense") || lower.contains("spending") {
+            switch persona {
+            case .elaineFox:
+                return "Tracking expenses locally so nobody in the cloud judges your coffee habit."
+            case .neon:
+                return "Awesome \u{2014} forging an encrypted local expense tracker in your vault!"
+            case .sable:
+                return "Provisioning encrypted expense ledger. Zero cloud synchronization."
+            }
+        }
+
+        if lower.contains("export") || lower.contains("csv") || lower.contains("json") {
+            switch persona {
+            case .elaineFox:
+                return "Packing a local export \u{2014} your files stay right in your sandbox, nowhere else."
+            case .neon:
+                return "Preparing a clean sandboxed local export \u{2014} zero cloud hops required!"
+            case .sable:
+                return "Preparing sandboxed local export. Output stays inside device storage."
+            }
+        }
+
+        if let app = cleanApp {
+            switch persona {
+            case .elaineFox:
+                return "Updating \(app) locally \u{2014} 0 B cloud, zero drama."
+            case .neon:
+                return "Morphing \(app) on-device right now \u{2014} pure local compute!"
+            case .sable:
+                return "Updating \(app) locally. Zero bytes leave the device."
+            }
+        }
+
+        switch persona {
+        case .elaineFox:
+            return "Speak up \u{2014} tell me what private app we are building on-device today."
+        case .neon:
+            return "Ready on local silicon \u{2014} tell me what private micro-app to invent!"
+        case .sable:
+            return "Standing by on-device. State the micro-app specification."
+        }
+    }
+
+    private static func renderCompactHint(persona: PersonaId, state: MascotExpressionState) -> String {
+        switch (persona, state) {
+        case (.elaineFox, .idle): return "0 B cloud \u{00b7} try me"
+        case (.elaineFox, .listening): return "Yeah, I'm listening"
+        case (.elaineFox, .thinking): return "Hold on, thinking"
+        case (.elaineFox, .activePeripheral): return "Hardware's actually on"
+        case (.elaineFox, .success): return "Look at that, it worked"
+        case (.elaineFox, .skepticalError): return "Wait, really? Check it"
+
+        case (.neon, .idle): return "Local lab ready!"
+        case (.neon, .listening): return "Signal locked in!"
+        case (.neon, .thinking): return "Crunching Q4 math!"
+        case (.neon, .activePeripheral): return "Sensors streaming!"
+        case (.neon, .success): return "Breakthrough! Verified!"
+        case (.neon, .skepticalError): return "Whoa, anomaly detected!"
+
+        case (.sable, .idle): return "0 B egress. Ready."
+        case (.sable, .listening): return "Audio capture active."
+        case (.sable, .thinking): return "Resolving locally."
+        case (.sable, .activePeripheral): return "Peripheral link active."
+        case (.sable, .success): return "Operation verified."
+        case (.sable, .skepticalError): return "Fault. Verify inputs."
+        }
+    }
+
+    private static func renderCaption(
+        persona: PersonaId,
+        screen: MascotScreenContext,
+        state: MascotExpressionState,
+        appTitle: String?,
+        peripheral: String?,
+        isAirgapped: Bool,
+        isNeuralLive: Bool
+    ) -> String {
+        switch (persona, screen, state) {
+        // Elaine Fox
+        case (.elaineFox, .launcher, .idle):
+            return "Another tracker? Fine, ask away \u{2014} it all stays encrypted right here."
+        case (.elaineFox, .launcher, .listening):
+            return "Okay, I'm listening. Tell me what app we're supposedly building today."
+        case (.elaineFox, .launcher, .thinking):
+            return isNeuralLive
+                ? "Running local GGUF weights now \u{2014} no cloud server required, shockingly."
+                : "Crunching your request locally \u{2014} zero cloud servers were bothered."
+        case (.elaineFox, .launcher, .activePeripheral):
+            if let p = peripheral {
+                return "Oh good, \(p) is live \u{2014} let's keep the data out of the cloud."
+            }
+            return "Hardware peripheral's awake \u{2014} keeping those readings strictly local."
+        case (.elaineFox, .launcher, .success):
+            if let a = appTitle {
+                return "Look at that: \(a) is ready, encrypted, and weirdly useful."
+            }
+            return "There. Built and encrypted locally without asking anyone's server."
+        case (.elaineFox, .launcher, .skepticalError):
+            return "Hold on \u{2014} something looks off. Check your input before I blame you."
+
+        case (.elaineFox, .microApp, .idle):
+            if let a = appTitle {
+                return "\(a) is open. Try not to break the schema in five seconds."
+            }
+            return "Micro-app canvas is open. Say what you want changed, I'll deal."
+        case (.elaineFox, .microApp, .listening):
+            if let a = appTitle {
+                return "Listening \u{2014} how are we morphing \(a) this time?"
+            }
+            return "Listening for your next tweak \u{2014} keep it crisp, I'm on battery."
+        case (.elaineFox, .microApp, .thinking):
+            if let a = appTitle {
+                return "Rebuilding \(a) on-device \u{2014} yes, snapshots are saved just in case."
+            }
+            return "Rewriting the declarative UI locally \u{2014} rollback snapshot's ready."
+        case (.elaineFox, .microApp, .activePeripheral):
+            if let p = peripheral {
+                return "Streaming \(p) straight into your app. No creepy cloud sync."
+            }
+            return "Live sensor feed wired in locally. Not a single byte leaves."
+        case (.elaineFox, .microApp, .success):
+            if let a = appTitle {
+                return "Updated \(a) cleanly. Honestly, even I'm mildly impressed."
+            }
+            return "Done. Updated locally and tucked behind AES-256-GCM encryption."
+        case (.elaineFox, .microApp, .skepticalError):
+            return "Wait \u{2014} that edit didn't pass guardrails. Good thing I checked."
+
+        case (.elaineFox, .privacy, .idle):
+            return isAirgapped
+                ? "Zero bytes out. Not one packet. Your secrets are boringly safe."
+                : "LAN pairing is unlocked \u{2014} keep an eye on who you're trusting."
+        case (.elaineFox, .privacy, .listening):
+            return "Say the word if you want to lock the air-gap tighter."
+        case (.elaineFox, .privacy, .thinking):
+            return "Auditing every vault hash and egress log \u{2014} no shortcuts here."
+        case (.elaineFox, .privacy, .activePeripheral):
+            if let p = peripheral {
+                return "Checking \(p) permissions \u{2014} trust is earned per command."
+            }
+            return "Enforcing zero-trust peripheral grants before anything touches hardware."
+        case (.elaineFox, .privacy, .success):
+            return "Ledger verified: SHA-256 matches and 0 B hit the open internet."
+        case (.elaineFox, .privacy, .skepticalError):
+            return "Nope. Blocked that route \u{2014} air-gap policy is not a suggestion."
+
+        case (.elaineFox, .models, .idle):
+            return isNeuralLive
+                ? "Local GGUF weights are warm and actually doing the math right here."
+                : "Deterministic engine's standing by until you drop GGUF weights in."
+        case (.elaineFox, .models, .listening):
+            return "Want to swap model tiers? Just say which one fits your RAM."
+        case (.elaineFox, .models, .thinking):
+            return "Verifying SHA-256 model digests \u{2014} no tampered files allowed."
+        case (.elaineFox, .models, .activePeripheral):
+            if let p = peripheral {
+                return "Routing \(p) triggers alongside local model residency."
+            }
+            return "Balancing local model memory while hardware stays responsive."
+        case (.elaineFox, .models, .success):
+            return isNeuralLive
+                ? "Neural weights verified and loaded. Zero cloud API bills, ever."
+                : "Model tier switched cleanly \u{2014} still 100% local, zero cloud."
+        case (.elaineFox, .models, .skepticalError):
+            return "Wait \u{2014} checksum or memory check failed. Not loading sketchy weights."
+
+        case (.elaineFox, .orbCompact, .idle):
+            if let a = appTitle {
+                return "Floating over \(a). Tap me when you want a real change."
+            }
+            return "Compact orb, same sharp opinions. Tap to talk locally."
+        case (.elaineFox, .orbCompact, .listening):
+            return "Go ahead, speak \u{2014} I'm catching every word locally."
+        case (.elaineFox, .orbCompact, .thinking):
+            return "Cooking up the layout locally \u{2014} give me a second."
+        case (.elaineFox, .orbCompact, .activePeripheral):
+            if let p = peripheral {
+                return "\(p) is active \u{2014} watching it stay strictly on-device."
+            }
+            return "Live hardware active \u{2014} zero cloud packets allowed."
+        case (.elaineFox, .orbCompact, .success):
+            return "Nailed it. Ready for the next quick morph."
+        case (.elaineFox, .orbCompact, .skepticalError):
+            return "Hold up \u{2014} that failed validation. Tap to inspect."
+
+        // Neon
+        case (.neon, .launcher, .idle):
+            return "Local silicon is humming! What private micro-app shall we invent?"
+        case (.neon, .launcher, .listening):
+            return "Audio waveform locked \u{2014} streaming your idea straight to FunctionGemma!"
+        case (.neon, .launcher, .thinking):
+            return isNeuralLive
+                ? "Quantized GGUF tensors flying at 0 B cloud egress \u{2014} almost ready!"
+                : "Synthesizing your declarative bundle offline \u{2014} pure deterministic speed!"
+        case (.neon, .launcher, .activePeripheral):
+            if let p = peripheral {
+                return "Telemetry spark! \(p) is feeding live local data!"
+            }
+            return "Hardware bridge energized! Live sensor packets staying 100% local!"
+        case (.neon, .launcher, .success):
+            if let a = appTitle {
+                return "Breakthrough! \(a) compiled locally and sealed in AES-256-GCM!"
+            }
+            return "Eureka! Micro-app built, verified, and encrypted on-device!"
+        case (.neon, .launcher, .skepticalError):
+            return "Whoa \u{2014} hit a guardrail snag! Let's inspect and recalibrate!"
+
+        case (.neon, .microApp, .idle):
+            if let a = appTitle {
+                return "\(a) is live in the sandbox! Ready for your next voice morph!"
+            }
+            return "Micro-app lab is open \u{2014} speak a feature and watch it morph!"
+        case (.neon, .microApp, .listening):
+            if let a = appTitle {
+                return "Capturing voice edits for \(a) \u{2014} zero cloud latency!"
+            }
+            return "Listening for your next experiment \u{2014} local router is primed!"
+        case (.neon, .microApp, .thinking):
+            if let a = appTitle {
+                return "Remixing \(a) with rollback safety snapshots \u{2014} science!"
+            }
+            return "Running local schema synthesis \u{2014} every widget checked cleanly!"
+        case (.neon, .microApp, .activePeripheral):
+            if let p = peripheral {
+                return "Live \(p) stream wired right into your local micro-app!"
+            }
+            return "Hardware stream active \u{2014} zero-copy local telemetry looks crisp!"
+        case (.neon, .microApp, .success):
+            if let a = appTitle {
+                return "Boom! \(a) morphed cleanly with every private record intact!"
+            }
+            return "Morph complete! Zero data loss and 0 B cloud egress!"
+        case (.neon, .microApp, .skepticalError):
+            return "Hold up \u{2014} schema guardrails caught an anomaly before saving!"
+
+        case (.neon, .privacy, .idle):
+            return isAirgapped
+                ? "Air-gap shields at 100%! Zero external bytes have ever escaped!"
+                : "Private LAN lane open \u{2014} every endpoint still strictly audited!"
+        case (.neon, .privacy, .listening):
+            return "Ready to audit or tighten privacy locks on your command!"
+        case (.neon, .privacy, .thinking):
+            return "Verifying SHA-256 proofs and AES-256-GCM vault seals right now!"
+        case (.neon, .privacy, .activePeripheral):
+            if let p = peripheral {
+                return "Zero-trust gate cleared \(p) for foreground local use!"
+            }
+            return "Zero-trust hardware policy gate actively guarding every sensor!"
+        case (.neon, .privacy, .success):
+            return "All cryptographic invariants verified \u{2014} 0 B cloud egress confirmed!"
+        case (.neon, .privacy, .skepticalError):
+            return "Shields held! Unauthorized egress blocked before leaving RAM!"
+
+        case (.neon, .models, .idle):
+            return isNeuralLive
+                ? "On-device GGUF engines charged! Metal & 4-bit KV ready to fly!"
+                : "Offline deterministic builder ready \u{2014} load GGUF weights anytime!"
+        case (.neon, .models, .listening):
+            return "Listening for tier selection \u{2014} 270M router or 1.7B builder!"
+        case (.neon, .models, .thinking):
+            return "Checking pinned SHA-256 digests \u{2014} only authentic weights pass!"
+        case (.neon, .models, .activePeripheral):
+            if let p = peripheral {
+                return "Coordinating \(p) I/O smoothly with local inference memory!"
+            }
+            return "Balancing quantized tensor memory and peripheral polling!"
+        case (.neon, .models, .success):
+            return isNeuralLive
+                ? "GGUF models verified and live \u{2014} 100% local intelligence!"
+                : "Model residency tuned for peak local battery and RAM!"
+        case (.neon, .models, .skepticalError):
+            return "Digest mismatch or low memory \u{2014} refusing unverified weights!"
+
+        case (.neon, .orbCompact, .idle):
+            if let a = appTitle {
+                return "Lab orb orbiting \(a) \u{2014} tap to morph on-device!"
+            }
+            return "Floating lab orb ready \u{2014} pure local compute in your pocket!"
+        case (.neon, .orbCompact, .listening):
+            return "Mic hot locally! Tell me what we're inventing next!"
+        case (.neon, .orbCompact, .thinking):
+            return "Local math spinning up \u{2014} instant bundle coming right up!"
+        case (.neon, .orbCompact, .activePeripheral):
+            if let p = peripheral {
+                return "\(p) signal active \u{2014} local pipeline humming!"
+            }
+            return "Hardware telemetry pulsing live \u{2014} zero cloud!"
+        case (.neon, .orbCompact, .success):
+            return "Verified! On-device morph locked in cleanly!"
+        case (.neon, .orbCompact, .skepticalError):
+            return "Anomaly caught! Tap orb to inspect local diagnostics!"
+
+        // Sable (STRICTLY ZERO '!')
+        case (.sable, .launcher, .idle):
+            return "Local substrate ready. Zero external network egress permitted."
+        case (.sable, .launcher, .listening):
+            return "Capturing local voice input. Audio remains on-device."
+        case (.sable, .launcher, .thinking):
+            return isNeuralLive
+                ? "Executing quantized local weights. Zero cloud calls."
+                : "Synthesizing deterministic local specification."
+        case (.sable, .launcher, .activePeripheral):
+            if let p = peripheral {
+                return "Peripheral \(p) active under foreground local policy."
+            }
+            return "Authorized peripheral active. Data stays on-device."
+        case (.sable, .launcher, .success):
+            if let a = appTitle {
+                return "\(a) compiled and sealed in AES-256-GCM storage."
+            }
+            return "Bundle verified and written to encrypted local vault."
+        case (.sable, .launcher, .skepticalError):
+            return "Operation halted. Inspect parameters before retrying."
+
+        case (.sable, .microApp, .idle):
+            if let a = appTitle {
+                return "\(a) active. Encrypted local state preserved."
+            }
+            return "Micro-app surface open. State stored exclusively on-device."
+        case (.sable, .microApp, .listening):
+            if let a = appTitle {
+                return "Recording revision for \(a). Processing locally."
+            }
+            return "Listening for structural revision. Zero cloud relay."
+        case (.sable, .microApp, .thinking):
+            if let a = appTitle {
+                return "Updating \(a). Pre-mutation snapshot retained."
+            }
+            return "Validating declarative layout and workflow guardrails."
+        case (.sable, .microApp, .activePeripheral):
+            if let p = peripheral {
+                return "Routing \(p) readings directly into local state."
+            }
+            return "Peripheral input bound to local app state."
+        case (.sable, .microApp, .success):
+            if let a = appTitle {
+                return "\(a) updated cleanly. Prior snapshot retained."
+            }
+            return "Schema updated and encrypted. Zero bytes exported."
+        case (.sable, .microApp, .skepticalError):
+            return "Validation rejected proposed change. Prior state intact."
+
+        case (.sable, .privacy, .idle):
+            return isAirgapped
+                ? "Sovereign air-gap active. Measured cloud egress: 0 B."
+                : "Private LAN pairing enabled. Public internet remains blocked."
+        case (.sable, .privacy, .listening):
+            return "Awaiting privacy posture or audit query."
+        case (.sable, .privacy, .thinking):
+            return "Verifying cryptographic digests and audit invariants."
+        case (.sable, .privacy, .activePeripheral):
+            if let p = peripheral {
+                return "Enforcing least-privilege grant for \(p)."
+            }
+            return "Evaluating zero-trust hardware capability grants."
+        case (.sable, .privacy, .success):
+            return "Privacy ledger audit complete. Zero unauthorized egress."
+        case (.sable, .privacy, .skepticalError):
+            return "Access denied by air-gap policy. No outbound packet sent."
+
+        case (.sable, .models, .idle):
+            return isNeuralLive
+                ? "Quantized local models resident. Telemetry verified."
+                : "Deterministic fallback active. No GGUF weights loaded."
+        case (.sable, .models, .listening):
+            return "Awaiting local model tier or residency command."
+        case (.sable, .models, .thinking):
+            return "Checking SHA-256 checksums against pinned manifests."
+        case (.sable, .models, .activePeripheral):
+            if let p = peripheral {
+                return "Coordinating \(p) polling with local model budget."
+            }
+            return "Scheduling peripheral I/O within local memory budget."
+        case (.sable, .models, .success):
+            return isNeuralLive
+                ? "Model artifacts verified and resident in local RAM."
+                : "Model residency posture updated cleanly."
+        case (.sable, .models, .skepticalError):
+            return "Model verification failed. Unverified artifacts rejected."
+
+        case (.sable, .orbCompact, .idle):
+            if let a = appTitle {
+                return "Orb anchored over \(a). Tap for local control."
+            }
+            return "Compact orb idle. Local execution only."
+        case (.sable, .orbCompact, .listening):
+            return "Listening on-device. Speak command."
+        case (.sable, .orbCompact, .thinking):
+            return "Processing request locally."
+        case (.sable, .orbCompact, .activePeripheral):
+            if let p = peripheral {
+                return "\(p) active. Local vault only."
+            }
+            return "Peripheral stream active locally."
+        case (.sable, .orbCompact, .success):
+            return "Completed cleanly on-device."
+        case (.sable, .orbCompact, .skepticalError):
+            return "Execution fault. Tap to review."
+        }
+    }
+
+    private static func sanitizeRaw(_ input: String?, persona: PersonaId) -> String? {
+        guard let raw = input else { return nil }
+        var out = ""
+        out.reserveCapacity(raw.count)
+        var prevSpace = true
+        for scalar in raw.unicodeScalars {
+            // Match Rust `char::is_control()` / Kotlin `Char.isISOControl()` (Cc: 0x00..0x1F, 0x7F..0x9F),
+            // preserving format scalars such as U+200D (ZWJ).
+            let isControl = scalar.properties.generalCategory == .control
+            if isControl {
+                if !prevSpace {
+                    out.append(" ")
+                    prevSpace = true
+                }
+                continue
+            }
+            if persona == .sable && scalar == "!" {
+                out.append(".")
+                prevSpace = false
+                continue
+            }
+            if scalar.properties.isWhitespace {
+                if !prevSpace {
+                    out.append(" ")
+                    prevSpace = true
+                }
+            } else {
+                out.unicodeScalars.append(scalar)
+                prevSpace = false
+            }
+        }
+        let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func sanitizeLabel(
+        _ input: String?,
+        maxChars: Int,
+        persona: PersonaId
+    ) -> String? {
+        guard let cleaned = sanitizeRaw(input, persona: persona) else { return nil }
+        return truncateChars(cleaned, maxChars: maxChars)
+    }
+
+    private static func truncateChars(_ text: String, maxChars: Int) -> String {
+        guard maxChars > 0 else { return "" }
+        let scalars = text.unicodeScalars
+        if scalars.count <= maxChars {
+            return text
+        }
+        if maxChars == 1 {
+            return "\u{2026}"
+        }
+        let budget = maxChars - 1
+        var slice = String(String.UnicodeScalarView(scalars.prefix(budget)))
+        if let lastSpace = slice.lastIndex(of: " ") {
+            let dist = slice[..<lastSpace].unicodeScalars.count
+            if dist > budget / 2 {
+                slice = String(slice[..<lastSpace])
+            }
+        }
+        while let last = slice.unicodeScalars.last,
+              last.properties.isWhitespace || last == "," || last == ";" {
+            slice.unicodeScalars.removeLast()
+        }
+        return "\(slice)\u{2026}"
+    }
+}
+
+// MARK: - MedGemma 2 Private Health & Self-Diagnostics Models (`health_diagnostics.rs`)
+
+/// Honest inference mode emitted by `sw_mobile_health_*` endpoints.
+/// Distinct from legacy `InferenceMode` (`"offline_deterministic"`): MedGemma health endpoints
+/// strictly emit `"neural_live"` or `"deterministic_fallback"`.
+public enum HealthInferenceMode: String, Codable, CaseIterable, Sendable, Equatable {
+    case neuralLive = "neural_live"
+    case deterministicFallback = "deterministic_fallback"
+
+    public var isNeuralLive: Bool {
+        self == .neuralLive
+    }
+
+    public var displayBadge: String {
+        switch self {
+        case .neuralLive:
+            return "NEURAL LIVE"
+        case .deterministicFallback:
+            return "DETERMINISTIC FALLBACK"
+        }
+    }
+}
+
+/// First-interaction persistence choice for private health diagnostics.
+public enum HealthPersistenceMode: String, Codable, CaseIterable, Sendable, Equatable {
+    case ephemeralBurn = "ephemeral_burn"
+    case encryptedLocalTimeline = "encrypted_local_timeline"
+
+    public var title: String {
+        switch self {
+        case .ephemeralBurn:
+            return "Ephemeral Burn"
+        case .encryptedLocalTimeline:
+            return "Encrypted Local Timeline"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .ephemeralBurn:
+            return "Zero disk storage · RAM & KV zeroized on close or burn"
+        case .encryptedLocalTimeline:
+            return "AES-256-GCM local vault · deterministic overviews & selective delete"
+        }
+    }
+}
+
+/// Structured biomedical evidence regulatory tier (`F4.4`, AGENTS.md Rule 3).
+public enum EvidenceRegulatoryStatus: String, Codable, CaseIterable, Sendable, Equatable {
+    case fdaApproved = "fda_approved"
+    case clinicalTrialPhase = "clinical_trial_phase"
+    case preclinicalOnly = "preclinical_only"
+    case unverified = "unverified"
+
+    public var displayLabel: String {
+        switch self {
+        case .fdaApproved:
+            return "FDA APPROVED"
+        case .clinicalTrialPhase:
+            return "CLINICAL TRIAL PHASE"
+        case .preclinicalOnly:
+            return "PRECLINICAL ONLY"
+        case .unverified:
+            return "UNVERIFIED"
+        }
+    }
+}
+
+/// Optional zero-typing multiple-choice calibration profile serialized deterministically by Rust.
+public struct HealthCalibrationProfile: Codable, Equatable, Sendable {
+    public static let ageGroupOptions: [String] = [
+        "18-29",
+        "30-44",
+        "45-59",
+        "60-74",
+        "75+",
+        "pediatric_caregiver",
+    ]
+    public static let physiologicalContextOptions: [String] = [
+        "female",
+        "male",
+        "pregnant_postpartum",
+    ]
+    public static let primaryGoalOptions: [String] = [
+        "new_symptom_check",
+        "explain_lab_report",
+        "medication_interaction_review",
+        "track_recurring_timeline",
+        "photo_skin_image_check",
+        "preventive_wellness",
+    ]
+    public static let urgencyOptions: [String] = [
+        "calm_routine",
+        "worsening_hours_days",
+        "urgent_warning_signs",
+    ]
+    public static let baselineContextOptions: [String] = [
+        "no_chronic_conditions",
+        "cardiovascular_bp",
+        "metabolic_diabetes",
+        "respiratory_asthma",
+        "migraine_neuro",
+        "allergies_other",
+    ]
+    public static let allowedImageSoftTokenTiers: [Int] = [70, 140, 280, 560, 1120]
+    public static let requiredAudioSampleRateHz: UInt32 = 16_000
+    public static let maxAudioDurationMs: UInt32 = 30_000
+
+    public var skippedAll: Bool
+    public var ageGroup: String?
+    public var physiologicalContext: String?
+    public var primaryGoals: [String]
+    public var urgency: String?
+    public var baselineContext: [String]
+
+    public static let skippedDefault = HealthCalibrationProfile(
+        skippedAll: true,
+        ageGroup: nil,
+        physiologicalContext: nil,
+        primaryGoals: [],
+        urgency: nil,
+        baselineContext: []
+    )
+
+    public init(
+        skippedAll: Bool = false,
+        ageGroup: String? = nil,
+        physiologicalContext: String? = nil,
+        primaryGoals: [String] = [],
+        urgency: String? = nil,
+        baselineContext: [String] = []
+    ) {
+        self.skippedAll = skippedAll
+        self.ageGroup = ageGroup
+        self.physiologicalContext = physiologicalContext
+        self.primaryGoals = primaryGoals
+        self.urgency = urgency
+        self.baselineContext = baselineContext
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case skippedAll = "skipped_all"
+        case ageGroup = "age_group"
+        case physiologicalContext = "physiological_context"
+        case primaryGoals = "primary_goals"
+        case urgency
+        case baselineContext = "baseline_context"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.skippedAll = (try? c.decode(Bool.self, forKey: .skippedAll)) ?? false
+        self.ageGroup = try c.decodeIfPresent(String.self, forKey: .ageGroup)
+        self.physiologicalContext = try c.decodeIfPresent(String.self, forKey: .physiologicalContext)
+        self.primaryGoals = (try? c.decode([String].self, forKey: .primaryGoals)) ?? []
+        self.urgency = try c.decodeIfPresent(String.self, forKey: .urgency)
+        self.baselineContext = (try? c.decode([String].self, forKey: .baselineContext)) ?? []
+    }
+}
+
+/// Request payload sent to `sw_mobile_health_interact_json`.
+public struct HealthInteractRequest: Codable, Equatable, Sendable {
+    public var persistenceMode: HealthPersistenceMode
+    public var calibration: HealthCalibrationProfile?
+    public var prompt: String
+    public var hasImage: Bool
+    public var imageSoftTokensCount: Int?
+    public var audioSampleRateHz: UInt32?
+    public var audioDurationMs: UInt32?
+    public var enableThinking: Bool
+
+    public init(
+        persistenceMode: HealthPersistenceMode,
+        calibration: HealthCalibrationProfile? = nil,
+        prompt: String,
+        hasImage: Bool = false,
+        imageSoftTokensCount: Int? = nil,
+        audioSampleRateHz: UInt32? = nil,
+        audioDurationMs: UInt32? = nil,
+        enableThinking: Bool = false
+    ) {
+        self.persistenceMode = persistenceMode
+        self.calibration = calibration
+        self.prompt = prompt
+        self.hasImage = hasImage
+        self.imageSoftTokensCount = imageSoftTokensCount
+        self.audioSampleRateHz = audioSampleRateHz
+        self.audioDurationMs = audioDurationMs
+        self.enableThinking = enableThinking
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case persistenceMode = "persistence_mode"
+        case calibration
+        case prompt
+        case hasImage = "has_image"
+        case imageSoftTokensCount = "image_soft_tokens_count"
+        case audioSampleRateHz = "audio_sample_rate_hz"
+        case audioDurationMs = "audio_duration_ms"
+        case enableThinking = "enable_thinking"
+    }
+}
+
+/// Immediate calm offline emergency escalation metadata (`F1.3`).
+public struct UrgentEscalation: Codable, Equatable, Sendable {
+    public let triggered: Bool
+    public let banner: String
+    public let guidance: [String]
+
+    public init(triggered: Bool, banner: String, guidance: [String]) {
+        self.triggered = triggered
+        self.banner = banner
+        self.guidance = guidance
+    }
+}
+
+/// Citation-grounded biomedical evidence item (`F4.4`).
+public struct BiomedicalEvidenceItem: Codable, Equatable, Sendable {
+    public let claim: String
+    public let regulatoryStatus: EvidenceRegulatoryStatus
+    public let pmid: String?
+    public let nctId: String?
+    public let guidelineCitation: String?
+    public let educationalDiscussionNote: String
+
+    public init(
+        claim: String,
+        regulatoryStatus: EvidenceRegulatoryStatus,
+        pmid: String? = nil,
+        nctId: String? = nil,
+        guidelineCitation: String? = nil,
+        educationalDiscussionNote: String
+    ) {
+        self.claim = claim
+        self.regulatoryStatus = regulatoryStatus
+        self.pmid = pmid
+        self.nctId = nctId
+        self.guidelineCitation = guidelineCitation
+        self.educationalDiscussionNote = educationalDiscussionNote
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case claim
+        case regulatoryStatus = "regulatory_status"
+        case pmid
+        case nctId = "nct_id"
+        case guidelineCitation = "guideline_citation"
+        case educationalDiscussionNote = "educational_discussion_note"
+    }
+}
+
+/// Response from `sw_mobile_health_capability_json`.
+public struct HealthCapabilityReport: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let medgemmaE4bSupported: Bool
+    public let reason: String
+    public let residencyPolicy: String
+    public let totalRamMb: UInt64
+    public let availableRamMb: UInt64
+    public let inferenceMode: HealthInferenceMode
+    public let haiDefNotice: String
+    public let egressCloudBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case medgemmaE4bSupported = "medgemma_e4b_supported"
+        case reason
+        case residencyPolicy = "residency_policy"
+        case totalRamMb = "total_ram_mb"
+        case availableRamMb = "available_ram_mb"
+        case inferenceMode = "inference_mode"
+        case haiDefNotice = "hai_def_notice"
+        case egressCloudBytes = "egress_cloud_bytes"
+    }
+}
+
+/// Response from `sw_mobile_health_interact_json`.
+public struct HealthInteractResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let interactionId: String
+    public let persistenceMode: HealthPersistenceMode
+    public let inferenceMode: HealthInferenceMode
+    public let urgentEscalation: UrgentEscalation
+    public let haiDefDisclaimer: String
+    public let canonicalHeader: String
+    public let responseText: String
+    public let evidenceItems: [BiomedicalEvidenceItem]
+    public let burned: Bool
+    public let kvZeroized: Bool
+    public let recordId: String?
+    public let prefillTps: Double
+    public let decodeTps: Double
+    public let egressCloudBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case interactionId = "interaction_id"
+        case persistenceMode = "persistence_mode"
+        case inferenceMode = "inference_mode"
+        case urgentEscalation = "urgent_escalation"
+        case haiDefDisclaimer = "hai_def_disclaimer"
+        case canonicalHeader = "canonical_header"
+        case responseText = "response_text"
+        case evidenceItems = "evidence_items"
+        case burned
+        case kvZeroized = "kv_zeroized"
+        case recordId = "record_id"
+        case prefillTps = "prefill_tps"
+        case decodeTps = "decode_tps"
+        case egressCloudBytes = "egress_cloud_bytes"
+    }
+}
+
+/// Response from `sw_mobile_health_burn_ephemeral_json`.
+public struct HealthBurnResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let burned: Bool
+    public let kvZeroized: Bool
+    public let vaultEntriesRemaining: UInt64
+    public let egressCloudBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case burned
+        case kvZeroized = "kv_zeroized"
+        case vaultEntriesRemaining = "vault_entries_remaining"
+        case egressCloudBytes = "egress_cloud_bytes"
+    }
+}
+
+/// Compact deterministic timeline entry from `sw_mobile_health_list_records_json`.
+public struct HealthTimelineRecord: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { recordId }
+    public let recordId: String
+    public let seq: UInt64
+    public let canonicalHeader: String
+    public let promptSummary: String
+    public let responseSummary: String
+    public let urgentTriggered: Bool
+    public let evidenceItems: [BiomedicalEvidenceItem]
+    public let inputSha256: String
+
+    enum CodingKeys: String, CodingKey {
+        case recordId = "record_id"
+        case seq
+        case canonicalHeader = "canonical_header"
+        case promptSummary = "prompt_summary"
+        case responseSummary = "response_summary"
+        case urgentTriggered = "urgent_triggered"
+        case evidenceItems = "evidence_items"
+        case inputSha256 = "input_sha256"
+    }
+}
+
+/// Response from `sw_mobile_health_list_records_json`.
+public struct HealthListRecordsResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let records: [HealthTimelineRecord]
+    public let egressCloudBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case records
+        case egressCloudBytes = "egress_cloud_bytes"
+    }
+}
+
+/// Response from `sw_mobile_health_delete_record_json`.
+public struct HealthDeleteRecordResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let deleted: Bool
+    public let remainingCount: Int
+    public let egressCloudBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case deleted
+        case remainingCount = "remaining_count"
+        case egressCloudBytes = "egress_cloud_bytes"
+    }
+}
+
+/// Response from `sw_mobile_health_regenerate_overview_json`.
+public struct HealthOverviewResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let overviewText: String
+    public let evidenceItems: [BiomedicalEvidenceItem]
+    public let recordIdsIncluded: [String]
+    public let canonicalInputSha256: String
+    public let inferenceMode: HealthInferenceMode
+    public let prefillTps: Double
+    public let decodeTps: Double
+    public let latencyMs: Double
+    public let egressCloudBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case overviewText = "overview_text"
+        case evidenceItems = "evidence_items"
+        case recordIdsIncluded = "record_ids_included"
+        case canonicalInputSha256 = "canonical_input_sha256"
+        case inferenceMode = "inference_mode"
+        case prefillTps = "prefill_tps"
+        case decodeTps = "decode_tps"
+        case latencyMs = "latency_ms"
+        case egressCloudBytes = "egress_cloud_bytes"
+    }
+}
+
+/// Response from `sw_mobile_health_wipe_all_json`.
+public struct HealthWipeResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let filesWiped: Int
+    public let keyZeroized: Bool
+    public let kvZeroized: Bool
+    public let requiresPlatformKeyDelete: Bool
+    public let offlinePqKeyNotice: String
+    public let egressCloudBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case filesWiped = "files_wiped"
+        case keyZeroized = "key_zeroized"
+        case kvZeroized = "kv_zeroized"
+        case requiresPlatformKeyDelete = "requires_platform_key_delete"
+        case offlinePqKeyNotice = "offline_pq_key_notice"
+        case egressCloudBytes = "egress_cloud_bytes"
+    }
+}
+
+/// Response from `sw_mobile_health_export_snapshot_json`.
+public struct HealthExportSnapshotResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let providerDescriptor: String
+    public let cloudEscrow: Bool
+    public let recordCount: Int
+    public let snapshot: String
+    public let egressCloudBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case providerDescriptor = "provider_descriptor"
+        case cloudEscrow = "cloud_escrow"
+        case recordCount = "record_count"
+        case snapshot
+        case egressCloudBytes = "egress_cloud_bytes"
+    }
+}
+
+/// Response from `sw_mobile_health_restore_snapshot_json`.
+public struct HealthRestoreSnapshotResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let restoredCount: Int
+    public let canonicalInputSha256: String
+    public let egressCloudBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case restoredCount = "restored_count"
+        case canonicalInputSha256 = "canonical_input_sha256"
+        case egressCloudBytes = "egress_cloud_bytes"
+    }
+}
+
+// MARK: - M1–M4 Cross-Device Peripherals, Workspace SCM, Model Compatibility & Medical DTOs
+
+/// Agent-callable tool mapped onto a device peripheral interface (`MappedToolDescriptor` or legacy string).
+public struct MappedToolInfo: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { toolName }
+    public let toolName: String
+    public let category: String
+    public let requiresForeground: Bool
+    public let permissionKey: String
+    public let appBuilderHint: String
+
+    public init(
+        toolName: String,
+        category: String = "",
+        requiresForeground: Bool = false,
+        permissionKey: String = "none",
+        appBuilderHint: String = ""
+    ) {
+        self.toolName = toolName
+        self.category = category
+        self.requiresForeground = requiresForeground
+        self.permissionKey = permissionKey
+        self.appBuilderHint = appBuilderHint
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case toolName = "tool_name"
+        case category
+        case requiresForeground = "requires_foreground"
+        case permissionKey = "permission_key"
+        case appBuilderHint = "app_builder_hint"
+    }
+
+    public init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let rawName = try? single.decode(String.self)
+        {
+            self.init(toolName: rawName)
+            return
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            toolName: try container.decode(String.self, forKey: .toolName),
+            category: try container.decodeIfPresent(String.self, forKey: .category) ?? "",
+            requiresForeground: try container.decodeIfPresent(Bool.self, forKey: .requiresForeground) ?? false,
+            permissionKey: try container.decodeIfPresent(String.self, forKey: .permissionKey) ?? "none",
+            appBuilderHint: try container.decodeIfPresent(String.self, forKey: .appBuilderHint) ?? ""
+        )
+    }
+}
+
+/// Toggle, active grant, and availability snapshot for a single `PeripheralInterface`.
+public struct PeripheralToggleEntry: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { interface }
+    public let interface: String
+    public let status: String
+    public let userEnabled: Bool
+    public let granted: Bool
+    public let globallyDisabled: Bool
+    public let appDisabled: Bool
+    public let requiresForeground: Bool
+    public let isSensitive: Bool
+    public let platformRestriction: String?
+    public let mappedTools: [MappedToolInfo]
+
+    public init(
+        interface: String,
+        status: String,
+        userEnabled: Bool,
+        granted: Bool = false,
+        globallyDisabled: Bool = false,
+        appDisabled: Bool = false,
+        requiresForeground: Bool = false,
+        isSensitive: Bool = false,
+        platformRestriction: String? = nil,
+        mappedTools: [MappedToolInfo] = []
+    ) {
+        self.interface = interface
+        self.status = status
+        self.userEnabled = userEnabled
+        self.granted = granted
+        self.globallyDisabled = globallyDisabled
+        self.appDisabled = appDisabled
+        self.requiresForeground = requiresForeground
+        self.isSensitive = isSensitive
+        self.platformRestriction = platformRestriction
+        self.mappedTools = mappedTools
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case interface
+        case status
+        case userEnabled = "user_enabled"
+        case granted
+        case globallyDisabled = "globally_disabled"
+        case appDisabled = "app_disabled"
+        case requiresForeground = "requires_foreground"
+        case isSensitive = "is_sensitive"
+        case platformRestriction = "platform_restriction"
+        case mappedTools = "mapped_tools"
+    }
+}
+
+/// Response from `sw_mobile_get_interface_toggles_json`.
+public struct InterfaceTogglesResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let appId: String?
+    public let airgapVerified: Bool
+    public let privacyMode: String
+    public let cloudEgressBytes: UInt64
+    public let disabledInterfaces: [String]
+    public let interfaces: [PeripheralToggleEntry]
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case appId = "app_id"
+        case airgapVerified = "airgap_verified"
+        case privacyMode = "privacy_mode"
+        case cloudEgressBytes = "cloud_egress_bytes"
+        case disabledInterfaces = "disabled_interfaces"
+        case interfaces
+    }
+}
+
+/// Response from `sw_mobile_set_interface_enabled`.
+public struct SetInterfaceEnabledResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let appId: String?
+    public let interface: String
+    public let enabled: Bool
+    public let granted: Bool
+    public let disabledInterfaces: [String]
+    public let cloudEgressBytes: UInt64
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case appId = "app_id"
+        case interface
+        case enabled
+        case granted
+        case disabledInterfaces = "disabled_interfaces"
+        case cloudEgressBytes = "cloud_egress_bytes"
+        case error
+    }
+}
+
+/// Response from `sw_mobile_peripherals_revoke`.
+public struct PeripheralRevokeResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let revokedCount: Int
+    public let panicKillSwitch: Bool
+    public let remainingGrants: Int
+    public let cloudEgressBytes: UInt64
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case revokedCount = "revoked_count"
+        case panicKillSwitch = "panic_kill_switch"
+        case remainingGrants = "remaining_grants"
+        case cloudEgressBytes = "cloud_egress_bytes"
+        case error
+    }
+}
+
+/// Response from `sw_mobile_build_device_prompt_json`.
+public struct DevicePromptBuildResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let appId: String?
+    public let prompt: String
+    public let deviceId: String
+    public let platform: String
+    public let osType: String
+    public let osVersion: String
+    public let apiLevel: UInt32?
+    public let deviceModel: String
+    public let computeBackend: String
+    public let socOrPlatform: String
+    public let jetsamCeilingMb: UInt64?
+    public let readyCount: Int
+    public let permissionRequiredCount: Int
+    public let unavailableCount: Int
+    public let disabledByUserCount: Int
+    public let restrictedByAirgapCount: Int
+    public let cloudEgressBytes: UInt64
+    public let error: String?
+
+    public init(
+        ok: Bool = true,
+        appId: String? = nil,
+        prompt: String,
+        deviceId: String,
+        platform: String,
+        osType: String,
+        osVersion: String,
+        apiLevel: UInt32? = nil,
+        deviceModel: String,
+        computeBackend: String,
+        socOrPlatform: String,
+        jetsamCeilingMb: UInt64? = nil,
+        readyCount: Int,
+        permissionRequiredCount: Int,
+        unavailableCount: Int,
+        disabledByUserCount: Int,
+        restrictedByAirgapCount: Int = 0,
+        cloudEgressBytes: UInt64 = 0,
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.appId = appId
+        self.prompt = prompt
+        self.deviceId = deviceId
+        self.platform = platform
+        self.osType = osType
+        self.osVersion = osVersion
+        self.apiLevel = apiLevel
+        self.deviceModel = deviceModel
+        self.computeBackend = computeBackend
+        self.socOrPlatform = socOrPlatform
+        self.jetsamCeilingMb = jetsamCeilingMb
+        self.readyCount = readyCount
+        self.permissionRequiredCount = permissionRequiredCount
+        self.unavailableCount = unavailableCount
+        self.disabledByUserCount = disabledByUserCount
+        self.restrictedByAirgapCount = restrictedByAirgapCount
+        self.cloudEgressBytes = cloudEgressBytes
+        self.error = error
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case appId = "app_id"
+        case prompt
+        case deviceId = "device_id"
+        case platform
+        case osType = "os_type"
+        case osVersion = "os_version"
+        case apiLevel = "api_level"
+        case deviceModel = "device_model"
+        case computeBackend = "compute_backend"
+        case socOrPlatform = "soc_or_platform"
+        case jetsamCeilingMb = "jetsam_ceiling_mb"
+        case readyCount = "ready_count"
+        case permissionRequiredCount = "permission_required_count"
+        case unavailableCount = "unavailable_count"
+        case disabledByUserCount = "disabled_by_user_count"
+        case restrictedByAirgapCount = "restricted_by_airgap_count"
+        case cloudEgressBytes = "cloud_egress_bytes"
+        case error
+    }
+}
+
+/// Summary metadata for a single encrypted virtual workspace.
+public struct WorkspaceSummary: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { workspaceId }
+    public let workspaceId: String
+    public let description: String?
+    public let isActive: Bool
+    public let activeBranch: String
+    public let headCommit: String?
+    public let branches: [String]
+    public let fileCount: Int
+    public let dirty: Bool
+    public let linkedAppIds: [String]?
+    public let createdAtUnix: UInt64
+    public let updatedAtUnix: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case workspaceId = "workspace_id"
+        case description
+        case isActive = "is_active"
+        case activeBranch = "active_branch"
+        case headCommit = "head_commit"
+        case branches
+        case fileCount = "file_count"
+        case dirty
+        case linkedAppIds = "linked_app_ids"
+        case createdAtUnix = "created_at_unix"
+        case updatedAtUnix = "updated_at_unix"
+    }
+}
+
+/// Response from `sw_mobile_workspace_list_json`.
+public struct WorkspaceListResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let activeWorkspaceId: String?
+    public let workspaces: [WorkspaceSummary]
+    public let cloudEgressBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case activeWorkspaceId = "active_workspace_id"
+        case workspaces
+        case cloudEgressBytes = "cloud_egress_bytes"
+    }
+}
+
+/// Metadata for a single encrypted virtual workspace file.
+public struct WorkspaceFileEntry: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { relPath }
+    public let relPath: String
+    public let path: String
+    public let sha256: String
+    public let sizeBytes: UInt64
+    public let updatedAtUnix: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case relPath = "rel_path"
+        case path
+        case sha256
+        case sizeBytes = "size_bytes"
+        case updatedAtUnix = "updated_at_unix"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedPath = try container.decodeIfPresent(String.self, forKey: .path)
+        let decodedRelPath = try container.decodeIfPresent(String.self, forKey: .relPath)
+        self.relPath = decodedRelPath ?? decodedPath ?? ""
+        self.path = decodedPath ?? decodedRelPath ?? ""
+        self.sha256 = try container.decode(String.self, forKey: .sha256)
+        self.sizeBytes = try container.decode(UInt64.self, forKey: .sizeBytes)
+        self.updatedAtUnix = try container.decodeIfPresent(UInt64.self, forKey: .updatedAtUnix) ?? 0
+    }
+}
+
+/// Response from `sw_mobile_workspace_create`, `sw_mobile_workspace_switch`, and `sw_mobile_workspace_branch_create`.
+public struct WorkspaceSummaryResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let workspaceId: String?
+    public let activeWorkspaceId: String?
+    public let branch: String?
+    public let workspace: WorkspaceSummary
+    public let cloudEgressBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case workspaceId = "workspace_id"
+        case activeWorkspaceId = "active_workspace_id"
+        case branch
+        case workspace
+        case cloudEgressBytes = "cloud_egress_bytes"
+    }
+}
+
+/// Response from `sw_mobile_workspace_write_file`.
+public struct WorkspaceWriteFileResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let workspaceId: String
+    public let file: WorkspaceFileEntry
+    public let cloudEgressBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case workspaceId = "workspace_id"
+        case file
+        case cloudEgressBytes = "cloud_egress_bytes"
+    }
+}
+
+/// Response from `sw_mobile_workspace_read_file`.
+public struct WorkspaceReadFileResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let workspaceId: String
+    public let relPath: String
+    public let path: String
+    public let contentUtf8: String
+    public let content: String
+    public let sha256: String
+    public let sizeBytes: UInt64
+    public let cloudEgressBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case workspaceId = "workspace_id"
+        case relPath = "rel_path"
+        case path
+        case contentUtf8 = "content_utf8"
+        case content
+        case sha256
+        case sizeBytes = "size_bytes"
+        case cloudEgressBytes = "cloud_egress_bytes"
+    }
+}
+
+/// Response from `sw_mobile_workspace_list_files_json`.
+public struct WorkspaceFilesListResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let workspaceId: String
+    public let files: [WorkspaceFileEntry]
+    public let cloudEgressBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case workspaceId = "workspace_id"
+        case files
+        case cloudEgressBytes = "cloud_egress_bytes"
+    }
+}
+
+/// Response from `sw_mobile_workspace_commit`.
+public struct WorkspaceCommitResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let workspaceId: String
+    public let commitHash: String
+    public let parent: String?
+    public let branch: String
+    public let fileCount: Int
+    public let microAppCheckpointCount: Int
+    public let message: String
+    public let cloudEgressBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case workspaceId = "workspace_id"
+        case commitHash = "commit_hash"
+        case parent
+        case branch
+        case fileCount = "file_count"
+        case microAppCheckpointCount = "micro_app_checkpoint_count"
+        case message
+        case cloudEgressBytes = "cloud_egress_bytes"
+    }
+}
+
+/// Response from `sw_mobile_workspace_branch_switch` and `sw_mobile_workspace_rollback`.
+public struct WorkspaceBranchOrRollbackResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let workspaceId: String
+    public let branch: String
+    public let headCommit: String?
+    public let fileCount: Int
+    public let restoredAppCount: Int?
+    public let cloudEgressBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case workspaceId = "workspace_id"
+        case branch
+        case headCommit = "head_commit"
+        case fileCount = "file_count"
+        case restoredAppCount = "restored_app_count"
+        case cloudEgressBytes = "cloud_egress_bytes"
+    }
+}
+
+/// Single commit log entry from `sw_mobile_workspace_log_json`.
+public struct WorkspaceCommitEntry: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { commitId }
+    public let commitId: String
+    public let parentCommitId: String?
+    public let branch: String
+    public let message: String
+    public let fileCount: Int
+    public let checkpointedApps: [String]?
+    public let createdAtUnix: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case commitId = "commit_id"
+        case parentCommitId = "parent_commit_id"
+        case branch
+        case message
+        case fileCount = "file_count"
+        case checkpointedApps = "checkpointed_apps"
+        case createdAtUnix = "created_at_unix"
+    }
+}
+
+/// Response from `sw_mobile_workspace_log_json`.
+public struct WorkspaceLogResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let workspaceId: String
+    public let branch: String
+    public let commits: [WorkspaceCommitEntry]
+    public let cloudEgressBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case workspaceId = "workspace_id"
+        case branch
+        case commits
+        case cloudEgressBytes = "cloud_egress_bytes"
+    }
+}
+
+/// Compatibility classification emitted by `sw_mobile_evaluate_model_compatibility_json`.
+public enum ModelCompatibilityStatus: String, Codable, Equatable, Sendable {
+    case compatible
+    case tight
+    case incompatible
+}
+
+/// Probed or overridden device hardware metrics from `sw_mobile_evaluate_model_compatibility_json`.
+public struct DeviceCompatibilityMetrics: Codable, Equatable, Sendable {
+    public let platform: String
+    public let totalRamMb: UInt64
+    public let availableRamMb: UInt64?
+    public let jetsamCeilingMb: UInt64?
+    public let freeStorageMb: UInt64
+    public let soc: String?
+    public let accelerators: [String]
+    public let thermalState: String
+    public let medgemmaResidencyTier: String
+
+    public init(
+        platform: String,
+        totalRamMb: UInt64,
+        availableRamMb: UInt64? = nil,
+        jetsamCeilingMb: UInt64? = nil,
+        freeStorageMb: UInt64,
+        soc: String? = nil,
+        accelerators: [String] = [],
+        thermalState: String = "nominal",
+        medgemmaResidencyTier: String
+    ) {
+        self.platform = platform
+        self.totalRamMb = totalRamMb
+        self.availableRamMb = availableRamMb
+        self.jetsamCeilingMb = jetsamCeilingMb
+        self.freeStorageMb = freeStorageMb
+        self.soc = soc
+        self.accelerators = accelerators
+        self.thermalState = thermalState
+        self.medgemmaResidencyTier = medgemmaResidencyTier
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case platform
+        case totalRamMb = "total_ram_mb"
+        case availableRamMb = "available_ram_mb"
+        case jetsamCeilingMb = "jetsam_ceiling_mb"
+        case freeStorageMb = "free_storage_mb"
+        case soc
+        case accelerators
+        case thermalState = "thermal_state"
+        case medgemmaResidencyTier = "medgemma_residency_tier"
+    }
+}
+
+/// Per-model compatibility evaluation from `sw_mobile_evaluate_model_compatibility_json`.
+public struct ModelCompatibilityEntry: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { modelId }
+    public let modelId: String
+    public let filename: String
+    public let tier: String
+    public let sizeBytes: UInt64
+    public let estimatedRamMb: UInt64
+    public let storageRequiredMb: UInt64
+    public let status: ModelCompatibilityStatus
+    public let reasons: [String]
+    public let cachedOnDisk: Bool
+    public let sha256Verified: Bool
+
+    public init(
+        modelId: String,
+        filename: String,
+        tier: String,
+        sizeBytes: UInt64,
+        estimatedRamMb: UInt64,
+        storageRequiredMb: UInt64,
+        status: ModelCompatibilityStatus,
+        reasons: [String],
+        cachedOnDisk: Bool = false,
+        sha256Verified: Bool = false
+    ) {
+        self.modelId = modelId
+        self.filename = filename
+        self.tier = tier
+        self.sizeBytes = sizeBytes
+        self.estimatedRamMb = estimatedRamMb
+        self.storageRequiredMb = storageRequiredMb
+        self.status = status
+        self.reasons = reasons
+        self.cachedOnDisk = cachedOnDisk
+        self.sha256Verified = sha256Verified
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case modelId = "model_id"
+        case filename
+        case tier
+        case sizeBytes = "size_bytes"
+        case estimatedRamMb = "estimated_ram_mb"
+        case storageRequiredMb = "storage_required_mb"
+        case status
+        case reasons
+        case cachedOnDisk = "cached_on_disk"
+        case sha256Verified = "sha256_verified"
+    }
+}
+
+/// Response from `sw_mobile_evaluate_model_compatibility_json`.
+public struct ModelCompatibilityReport: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let cloudEgressBytes: UInt64
+    public let deviceMetrics: DeviceCompatibilityMetrics
+    public let models: [ModelCompatibilityEntry]
+
+    public init(
+        ok: Bool = true,
+        cloudEgressBytes: UInt64 = 0,
+        deviceMetrics: DeviceCompatibilityMetrics,
+        models: [ModelCompatibilityEntry]
+    ) {
+        self.ok = ok
+        self.cloudEgressBytes = cloudEgressBytes
+        self.deviceMetrics = deviceMetrics
+        self.models = models
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case cloudEgressBytes = "cloud_egress_bytes"
+        case deviceMetrics = "device_metrics"
+        case models
+    }
+}
+
+/// Hardware Abstraction Layer firewall posture enforced on medical micro-apps.
+public struct HalFirewallPolicy: Codable, Equatable, Sendable {
+    public let webviewBlocked: Bool
+    public let qrUrlLaunchBlocked: Bool
+    public let smsBlocked: Bool
+    public let telDialerBlocked: Bool
+    public let blockedUriSchemes: [String]
+    public let blockedCommands: [String]
+    public let allowedInterfaces: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case webviewBlocked = "webview_blocked"
+        case qrUrlLaunchBlocked = "qr_url_launch_blocked"
+        case smsBlocked = "sms_blocked"
+        case telDialerBlocked = "tel_dialer_blocked"
+        case blockedUriSchemes = "blocked_uri_schemes"
+        case blockedCommands = "blocked_commands"
+        case allowedInterfaces = "allowed_interfaces"
+    }
+}
+
+/// Response from `sw_mobile_select_clinical_model_tier_json`.
+public struct ClinicalModelTierDecision: Codable, Equatable, Sendable {
+    public let ok: Bool?
+    public let modelTier: String
+    public let selectedTier: String
+    public let tierClass: String
+    public let selectedModelId: String
+    public let selectedFilename: String
+    public let selectedQuant: String
+    public let fallbackTo4gbTier: Bool
+    public let medgemmaE4bSupported: Bool
+    public let medgemmaResidencyTier: String
+    public let requiresSingleResidentSwap: Bool
+    public let allowMultimodalEncoders: Bool
+    public let multimodalSupported: Bool
+    public let mmprojFilename: String?
+    public let recommendedContext: Int
+    public let kvPrecision: String
+    public let reason: String
+    public let haiDefDisclaimer: String
+    public let cloudEgressBytes: UInt64?
+    public let egressCloudBytes: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case modelTier = "model_tier"
+        case selectedTier = "selected_tier"
+        case tierClass = "tier_class"
+        case selectedModelId = "selected_model_id"
+        case selectedFilename = "selected_filename"
+        case selectedQuant = "selected_quant"
+        case fallbackTo4gbTier = "fallback_to_4gb_tier"
+        case medgemmaE4bSupported = "medgemma_e4b_supported"
+        case medgemmaResidencyTier = "medgemma_residency_tier"
+        case requiresSingleResidentSwap = "requires_single_resident_swap"
+        case allowMultimodalEncoders = "allow_multimodal_encoders"
+        case multimodalSupported = "multimodal_supported"
+        case mmprojFilename = "mmproj_filename"
+        case recommendedContext = "recommended_context"
+        case kvPrecision = "kv_precision"
+        case reason
+        case haiDefDisclaimer = "hai_def_disclaimer"
+        case cloudEgressBytes = "cloud_egress_bytes"
+        case egressCloudBytes = "egress_cloud_bytes"
+    }
+}
+
+/// Sovereign medical mini-app template descriptor from `sw_mobile_list_medical_templates_json`.
+public struct MedicalTemplateSummary: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { appId }
+    public let templateId: String
+    public let appId: String
+    public let title: String
+    public let description: String
+    public let baseRamTier: String
+    public let preferredModelTier: String
+    public let layoutTemplate: String
+    public let layoutLock: Bool
+    public let toddlerOrbLock: Bool
+    public let ephemeralBurnSupported: Bool
+    public let defaultBurnTtlSeconds: UInt64?
+    public let halFirewall: HalFirewallPolicy
+    public let blockedCapabilities: [String]
+    public let requiredPeripherals: [String]
+    public let deterministicMathEngine: String?
+    public let haiDefDisclaimer: String
+    public let installedInVault: Bool
+    public let effectiveModelTier: ClinicalModelTierDecision
+
+    enum CodingKeys: String, CodingKey {
+        case templateId = "template_id"
+        case appId = "app_id"
+        case title
+        case description
+        case baseRamTier = "base_ram_tier"
+        case preferredModelTier = "preferred_model_tier"
+        case layoutTemplate = "layout_template"
+        case layoutLock = "layout_lock"
+        case toddlerOrbLock = "toddler_orb_lock"
+        case ephemeralBurnSupported = "ephemeral_burn_supported"
+        case defaultBurnTtlSeconds = "default_burn_ttl_seconds"
+        case halFirewall = "hal_firewall"
+        case blockedCapabilities = "blocked_capabilities"
+        case requiredPeripherals = "required_peripherals"
+        case deterministicMathEngine = "deterministic_math_engine"
+        case haiDefDisclaimer = "hai_def_disclaimer"
+        case installedInVault = "installed_in_vault"
+        case effectiveModelTier = "effective_model_tier"
+    }
+}
+
+/// Response from `sw_mobile_list_medical_templates_json`.
+public struct MedicalTemplatesListResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let templates: [MedicalTemplateSummary]
+    public let haiDefDisclaimer: String
+    public let cloudEgressBytes: UInt64
+    public let egressCloudBytes: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case templates
+        case haiDefDisclaimer = "hai_def_disclaimer"
+        case cloudEgressBytes = "cloud_egress_bytes"
+        case egressCloudBytes = "egress_cloud_bytes"
+    }
+}
+
+/// Response from `sw_mobile_clinical_math_json` (covers both `ok == true` and structured safety/firewall errors).
+public struct ClinicalMathResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let op: String?
+    public let kind: String?
+    public let deterministicCompiledMath: Bool
+    public let educationalOnly: Bool
+    public let error: String?
+    public let errorCode: String?
+    public let urgentEscalation: UrgentEscalation?
+    public let medication: String?
+    public let weightKg: Double?
+    public let ageMonths: Double?
+    public let referenceRangeMg: [Double]?
+    public let intervalMin: UInt64?
+    public let candidateMed: String?
+    public let locked: Bool?
+    public let lockoutRemainingMin: UInt64?
+    public let blockingMed: String?
+    public let requiredSpacingMin: UInt64?
+    public let analyte: String?
+    public let normalizedValue: Double?
+    public let normalizedUnit: String?
+    public let unit: String?
+    public let verdict: String?
+    public let guidance: String?
+    public let halFirewallStatus: String?
+    public let burned: Bool?
+    public let kvZeroized: Bool?
+    public let postBurnKvTokens: Int?
+    public let haiDefDisclaimer: String
+    public let cloudEgressBytes: UInt64
+    public let egressCloudBytes: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case op
+        case kind
+        case deterministicCompiledMath = "deterministic_compiled_math"
+        case educationalOnly = "educational_only"
+        case error
+        case errorCode = "error_code"
+        case urgentEscalation = "urgent_escalation"
+        case medication
+        case weightKg = "weight_kg"
+        case ageMonths = "age_months"
+        case referenceRangeMg = "reference_range_mg"
+        case intervalMin = "interval_min"
+        case candidateMed = "candidate_med"
+        case locked
+        case lockoutRemainingMin = "lockout_remaining_min"
+        case blockingMed = "blocking_med"
+        case requiredSpacingMin = "required_spacing_min"
+        case analyte
+        case normalizedValue = "normalized_value"
+        case normalizedUnit = "normalized_unit"
+        case unit
+        case verdict
+        case guidance
+        case halFirewallStatus = "hal_firewall_status"
+        case burned
+        case kvZeroized = "kv_zeroized"
+        case postBurnKvTokens = "post_burn_kv_tokens"
+        case haiDefDisclaimer = "hai_def_disclaimer"
+        case cloudEgressBytes = "cloud_egress_bytes"
+        case egressCloudBytes = "egress_cloud_bytes"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try c.decode(Bool.self, forKey: .ok)
+        self.op = try c.decodeIfPresent(String.self, forKey: .op)
+        self.kind = try c.decodeIfPresent(String.self, forKey: .kind)
+        self.deterministicCompiledMath = (try c.decodeIfPresent(Bool.self, forKey: .deterministicCompiledMath)) ?? false
+        self.educationalOnly = (try c.decodeIfPresent(Bool.self, forKey: .educationalOnly)) ?? false
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+        self.errorCode = try c.decodeIfPresent(String.self, forKey: .errorCode)
+        self.urgentEscalation = try c.decodeIfPresent(UrgentEscalation.self, forKey: .urgentEscalation)
+        self.medication = try c.decodeIfPresent(String.self, forKey: .medication)
+        self.weightKg = try c.decodeIfPresent(Double.self, forKey: .weightKg)
+        self.ageMonths = try c.decodeIfPresent(Double.self, forKey: .ageMonths)
+        self.referenceRangeMg = try c.decodeIfPresent([Double].self, forKey: .referenceRangeMg)
+        self.intervalMin = try c.decodeIfPresent(UInt64.self, forKey: .intervalMin)
+        self.candidateMed = try c.decodeIfPresent(String.self, forKey: .candidateMed)
+        self.locked = try c.decodeIfPresent(Bool.self, forKey: .locked)
+        self.lockoutRemainingMin = try c.decodeIfPresent(UInt64.self, forKey: .lockoutRemainingMin)
+        self.blockingMed = try c.decodeIfPresent(String.self, forKey: .blockingMed)
+        self.requiredSpacingMin = try c.decodeIfPresent(UInt64.self, forKey: .requiredSpacingMin)
+        self.analyte = try c.decodeIfPresent(String.self, forKey: .analyte)
+        self.normalizedValue = try c.decodeIfPresent(Double.self, forKey: .normalizedValue)
+        self.normalizedUnit = try c.decodeIfPresent(String.self, forKey: .normalizedUnit)
+        self.unit = try c.decodeIfPresent(String.self, forKey: .unit)
+        self.verdict = try c.decodeIfPresent(String.self, forKey: .verdict)
+        self.guidance = try c.decodeIfPresent(String.self, forKey: .guidance)
+        self.halFirewallStatus = try c.decodeIfPresent(String.self, forKey: .halFirewallStatus)
+        self.burned = try c.decodeIfPresent(Bool.self, forKey: .burned)
+        self.kvZeroized = try c.decodeIfPresent(Bool.self, forKey: .kvZeroized)
+        self.postBurnKvTokens = try c.decodeIfPresent(Int.self, forKey: .postBurnKvTokens)
+        self.haiDefDisclaimer = (try c.decodeIfPresent(String.self, forKey: .haiDefDisclaimer)) ?? ""
+        let egressAlias = try c.decodeIfPresent(UInt64.self, forKey: .egressCloudBytes)
+        self.egressCloudBytes = egressAlias
+        self.cloudEgressBytes = (try c.decodeIfPresent(UInt64.self, forKey: .cloudEgressBytes)) ?? egressAlias ?? 0
+    }
+}
+
 // MARK: - Rust FFI JSON Envelopes (`crates/selfware-mobile/src/ffi.rs`)
 
 private struct FfiErrorEnvelope: Decodable {
     let ok: Bool?
+    let error: String?
+    let urgent_escalation: UrgentEscalation?
+}
+
+private struct FfiPersonasListEnvelope: Decodable {
+    let ok: Bool?
+    let default_persona: PersonaId?
+    let personas: [PersonaProfile]
+}
+
+private struct FfiSetPersonaEnvelope: Decodable {
+    let ok: Bool?
+    let active_persona: PersonaId?
+    let profile: PersonaProfile
     let error: String?
 }
 
@@ -1998,7 +5990,27 @@ public protocol SelfwareSubstrateManaging: AnyObject, Sendable {
     func rollbackMicroApp(appId: String) throws -> MicroAppBundle
     func privacyLedger() throws -> PrivacyLedger
     func onLifecycleEvent(_ event: MobileLifecycleEvent, thermalLevel: MobileThermalLevel)
+    func listPersonas() throws -> [PersonaProfile]
+    func setPersona(_ personaId: PersonaId) throws -> PersonaProfile
+    func renderPersonaCopy(_ context: PersonaCopyContext) throws -> PersonaCopyOutput
 }
+
+public extension SelfwareSubstrateManaging {
+    func listPersonas() throws -> [PersonaProfile] {
+        SelfwarePersonaFallback.profiles
+    }
+
+    func setPersona(_ personaId: PersonaId) throws -> PersonaProfile {
+        SelfwarePersonaFallback.profile(for: personaId)
+    }
+
+    func renderPersonaCopy(_ context: PersonaCopyContext) throws -> PersonaCopyOutput {
+        SelfwarePersonaFallback.renderCopy(context)
+    }
+}
+
+/// Alias preserving `SelfwareCoreClient` naming for peripheral & core callers.
+public typealias SelfwareCoreClient = SelfwareSubstrateClient
 
 /// Safe Swift wrapper around the Rust `selfware-mobile` C-ABI (`SwMobileHandle*`).
 /// Automatically frees every owned C string with `sw_mobile_free_string` and destroys
@@ -2007,52 +6019,55 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
     private let lock = NSLock()
     private var handle: OpaquePointer?
     private let decoder = JSONDecoder()
+    private let keychain: SelfwareKeychainVaultKey
+    private var isVaultWiped: Bool = false
+    private var loadedModelsDirectory: URL?
+    private var activePersonaId: PersonaId?
 
     public let modelsDirectory: URL
     public let vaultDirectory: URL
     public let privacyMode: PrivacyMode
     public let maxContext: UInt32
     public let kvPrecision: KvPrecision
-    public let vaultKeyBackedByKeychain: Bool
+    public private(set) var vaultKeyBackedByKeychain: Bool
 
-    public init(
-        modelsDirectory: URL,
+    /// Returns the development fallback key file URL inside `vaultDirectory` on macOS and iOS Simulator,
+    /// or `nil` on physical iOS devices where Keychain isolation is always enforced.
+    public static func developmentFallbackKeyURL(in vaultDirectory: URL) -> URL? {
+        #if os(macOS)
+        return vaultDirectory.appendingPathComponent(".selfware-macos-preview.key")
+        #elseif targetEnvironment(simulator)
+        return vaultDirectory.appendingPathComponent(".selfware-ios-simulator.key")
+        #else
+        return nil
+        #endif
+    }
+
+    private static func provisionKeyAndCreateHandle(
         vaultDirectory: URL,
-        keychain: SelfwareKeychainVaultKey = SelfwareKeychainVaultKey(),
-        privacyMode: PrivacyMode = .sovereignDeviceOnly,
-        maxContext: UInt32 = 4096,
-        kvPrecision: KvPrecision = .rotatedQ4_0
-    ) throws {
-        try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: modelsDirectory)
+        keychain: SelfwareKeychainVaultKey,
+        privacyMode: PrivacyMode
+    ) throws -> (handle: OpaquePointer, backedByKeychain: Bool) {
         try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: vaultDirectory)
 
         #if os(macOS) || targetEnvironment(simulator)
-        #if os(macOS)
-        let fallbackKeyName = ".selfware-macos-preview.key"
-        #else
-        let fallbackKeyName = ".selfware-ios-simulator.key"
-        #endif
-        let fallbackKeyURL = vaultDirectory.appendingPathComponent(fallbackKeyName)
+        let fallbackKeyURL = Self.developmentFallbackKeyURL(in: vaultDirectory)
+            ?? vaultDirectory.appendingPathComponent(".selfware-ios-simulator.key")
         let keyLoad = try keychain.loadOrCreateKey32WithDevelopmentFallback(fallbackFileURL: fallbackKeyURL)
         var vaultKey = keyLoad.key
-        self.vaultKeyBackedByKeychain = keyLoad.fromKeychain
+        let backedByKeychain = keyLoad.fromKeychain
         #else
         var vaultKey = try keychain.loadOrCreateKey32()
-        self.vaultKeyBackedByKeychain = true
+        let backedByKeychain = true
         #endif
         guard vaultKey.count == SelfwareKeychainVaultKey.keyLength else {
+            vaultKey.resetBytes(in: 0..<vaultKey.count)
             throw SelfwareCoreError.invalidVaultKeyLength(vaultKey.count)
         }
         defer {
             // Scrub key bytes from transient Swift heap memory immediately after passing to Rust.
             vaultKey.resetBytes(in: 0..<vaultKey.count)
         }
-
-        self.modelsDirectory = modelsDirectory
-        self.vaultDirectory = vaultDirectory
-        self.privacyMode = privacyMode
-        self.maxContext = maxContext
-        self.kvPrecision = kvPrecision
 
         let createdHandle: OpaquePointer? = vaultDirectory.path.withCString { vaultPtr in
             vaultKey.withUnsafeBytes { keyBuffer -> OpaquePointer? in
@@ -2069,7 +6084,32 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         guard let createdHandle else {
             throw SelfwareCoreError.initializationFailed
         }
-        self.handle = createdHandle
+        return (createdHandle, backedByKeychain)
+    }
+
+    public init(
+        modelsDirectory: URL,
+        vaultDirectory: URL,
+        keychain: SelfwareKeychainVaultKey = SelfwareKeychainVaultKey(),
+        privacyMode: PrivacyMode = .sovereignDeviceOnly,
+        maxContext: UInt32 = 4096,
+        kvPrecision: KvPrecision = .rotatedQ4_0
+    ) throws {
+        try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: modelsDirectory)
+        let provisioned = try Self.provisionKeyAndCreateHandle(
+            vaultDirectory: vaultDirectory,
+            keychain: keychain,
+            privacyMode: privacyMode
+        )
+
+        self.keychain = keychain
+        self.modelsDirectory = modelsDirectory
+        self.vaultDirectory = vaultDirectory
+        self.privacyMode = privacyMode
+        self.maxContext = maxContext
+        self.kvPrecision = kvPrecision
+        self.vaultKeyBackedByKeychain = provisioned.backedByKeychain
+        self.handle = provisioned.handle
     }
 
     deinit {
@@ -2104,6 +6144,9 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         if !report.ok, let err = report.error, !err.isEmpty {
             throw SelfwareCoreError.backendError(err)
         }
+        lock.lock()
+        loadedModelsDirectory = modelsDir
+        lock.unlock()
         return report
     }
 
@@ -2124,7 +6167,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         if let box {
             json = try withExtendedLifetime(box) {
                 let userData = Unmanaged.passUnretained(box).toOpaque()
-                return try invokeStringOperation("sw_mobile_voice_command") { h in
+                return try invokeStringOperation("sw_mobile_voice_command", ensureActiveVaultForWrite: true) { h in
                     transcript.withCString { transcriptPtr in
                         if let activeAppId, !activeAppId.isEmpty {
                             return activeAppId.withCString { appIdPtr in
@@ -2149,7 +6192,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
                 }
             }
         } else {
-            json = try invokeStringOperation("sw_mobile_voice_command") { h in
+            json = try invokeStringOperation("sw_mobile_voice_command", ensureActiveVaultForWrite: true) { h in
                 transcript.withCString { transcriptPtr in
                     if let activeAppId, !activeAppId.isEmpty {
                         return activeAppId.withCString { appIdPtr in
@@ -2204,7 +6247,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             )
         }
 
-        let json = try invokeStringOperation("sw_mobile_dispatch_action") { h in
+        let json = try invokeStringOperation("sw_mobile_dispatch_action", ensureActiveVaultForWrite: true) { h in
             appId.withCString { appIdPtr in
                 payloadJson.withCString { payloadPtr in
                     sw_mobile_dispatch_action(h, appIdPtr, payloadPtr)
@@ -2239,7 +6282,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         let box = TokenCallbackBox(handler: onToken)
         let json = try withExtendedLifetime(box) {
             let userData = Unmanaged.passUnretained(box).toOpaque()
-            return try invokeStringOperation("sw_mobile_build_or_edit_micro_app") { h in
+            return try invokeStringOperation("sw_mobile_build_or_edit_micro_app", ensureActiveVaultForWrite: true) { h in
                 voiceInstruction.withCString { promptPtr in
                     if appId.isEmpty {
                         return sw_mobile_build_or_edit_micro_app(
@@ -2302,7 +6345,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
     }
 
     public func rollbackMicroApp(appId: String) throws -> MicroAppBundle {
-        let json = try invokeStringOperation("sw_mobile_rollback_micro_app") { h in
+        let json = try invokeStringOperation("sw_mobile_rollback_micro_app", ensureActiveVaultForWrite: true) { h in
             appId.withCString { appIdPtr in
                 // target_version == 0 rolls back atomically to the latest previous snapshot.
                 sw_mobile_rollback_micro_app(h, appIdPtr, 0)
@@ -2333,16 +6376,958 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         _ = sw_mobile_on_lifecycle_event(active, UInt32(event.rawValue))
     }
 
-    // MARK: - Private FFI Helpers
+    /// Records an `EnergyThermalSnapshot` JSON into Rust runtime state (`0 B` cloud egress invariant).
+    public func recordEnergySnapshot(snapshotJson: String) throws -> String {
+        let json = try invokeStringOperation("sw_mobile_record_energy_snapshot") { h in
+            snapshotJson.withCString { ptr in
+                sw_mobile_record_energy_snapshot(h, ptr)
+            }
+        }
+        try checkFfiError(json)
+        return json
+    }
 
-    private func invokeStringOperation(
-        _ operation: String,
-        body: (OpaquePointer) -> UnsafeMutablePointer<CChar>?
+    /// Evaluates preflight feasibility and benchmarks a local GGUF model via `sw_mobile_benchmark_model_json`.
+    public func benchmarkModel(requestJson: String) throws -> ModelBenchmarkRecord {
+        let json = try invokeStringOperation("sw_mobile_benchmark_model_json") { h in
+            requestJson.withCString { ptr in
+                sw_mobile_benchmark_model_json(h, ptr)
+            }
+        }
+        try checkFfiError(json)
+        struct Envelope: Decodable {
+            let record: ModelBenchmarkRecord
+        }
+        return try decode(Envelope.self, from: json, operation: "sw_mobile_benchmark_model_json").record
+    }
+
+    // MARK: - Zero-Trust Universal Phone Peripheral HAL C-FFI Entrypoints
+
+    /// Synchronizes native iOS/macOS hardware peripheral inventory JSON (`DevicePeripheralInventory`)
+    /// into Rust's cached runtime state via `sw_mobile_peripherals_update_inventory`.
+    public func updatePeripheralInventory(json: String) throws -> String {
+        try invokeStringOperation("sw_mobile_peripherals_update_inventory") { h in
+            json.withCString { jsonPtr in
+                sw_mobile_peripherals_update_inventory(h, jsonPtr)
+            }
+        }
+    }
+
+    /// Authorizes a zero-trust peripheral capability grant (`PeripheralGrant` JSON) for a Micro-App
+    /// via `sw_mobile_peripherals_authorize`.
+    public func authorizePeripheralGrant(json: String) throws -> String {
+        try invokeStringOperation("sw_mobile_peripherals_authorize") { h in
+            json.withCString { jsonPtr in
+                sw_mobile_peripherals_authorize(h, jsonPtr)
+            }
+        }
+    }
+
+    /// Evaluates whether `appId` is authorized to execute a typed `PeripheralCommand` JSON
+    /// before touching any native Apple hardware API via `sw_mobile_peripherals_authorize_command`.
+    ///
+    /// - Parameter usbVid: Negative (`-1`) when not applicable, or `0...65535` for USB Host commands.
+    public func authorizePeripheralCommand(
+        appId: String,
+        commandJson: String,
+        nowMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000.0),
+        isForeground: Bool = true,
+        usbVid: Int32 = -1
     ) throws -> String {
+        try invokeStringOperation("sw_mobile_peripherals_authorize_command") { h in
+            appId.withCString { appIdPtr in
+                commandJson.withCString { cmdPtr in
+                    sw_mobile_peripherals_authorize_command(
+                        h,
+                        appIdPtr,
+                        cmdPtr,
+                        nowMs,
+                        isForeground ? 1 : 0,
+                        usbVid
+                    )
+                }
+            }
+        }
+    }
+
+    /// Revokes peripheral capability grants for `appId`, or passes `NULL` when `appId` is `nil`/empty
+    /// to trigger the instant global panic kill-switch via `sw_mobile_peripherals_revoke`.
+    public func revokePeripherals(appId: String? = nil) throws -> String {
+        let isGlobalPanic = (appId == nil || appId?.isEmpty == true || appId == "*")
+        let raw = try invokeStringOperation("sw_mobile_peripherals_revoke") { h in
+            if let appId, !appId.isEmpty {
+                return appId.withCString { appIdPtr in
+                    sw_mobile_peripherals_revoke(h, appIdPtr)
+                }
+            } else {
+                return sw_mobile_peripherals_revoke(h, nil)
+            }
+        }
+        if isGlobalPanic {
+            _ = SocialAirlockKeychainTokenStore().deleteAllTokens()
+        }
+        return raw
+    }
+
+    /// Typed wrapper around `sw_mobile_peripherals_revoke`. Passing `nil`, empty, or `"*"`
+    /// triggers the instant global panic kill-switch across all Micro-Apps.
+    public func revokePeripheralsTyped(appId: String? = nil) throws -> PeripheralRevokeResult {
+        let json = try revokePeripherals(appId: appId)
+        try checkFfiError(json)
+        return try decode(PeripheralRevokeResult.self, from: json, operation: "sw_mobile_peripherals_revoke")
+    }
+
+    /// Enables or disables a peripheral interface globally (`appId == nil` or `"*"`) or for a
+    /// specific Micro-App (`appId`) via `sw_mobile_set_interface_enabled`.
+    public func setInterfaceEnabled(
+        appId: String? = nil,
+        interfaceId: String,
+        enabled: Bool
+    ) throws -> SetInterfaceEnabledResult {
+        let json = try invokeStringOperation("sw_mobile_set_interface_enabled") { h in
+            interfaceId.withCString { ifacePtr in
+                if let appId, !appId.isEmpty {
+                    return appId.withCString { appIdPtr in
+                        sw_mobile_set_interface_enabled(h, appIdPtr, ifacePtr, enabled)
+                    }
+                } else {
+                    return sw_mobile_set_interface_enabled(h, nil, ifacePtr, enabled)
+                }
+            }
+        }
+        try checkFfiError(json)
+        return try decode(SetInterfaceEnabledResult.self, from: json, operation: "sw_mobile_set_interface_enabled")
+    }
+
+    /// Returns all 12 peripheral interface toggle, grant, and availability states via
+    /// `sw_mobile_get_interface_toggles_json`.
+    public func getInterfaceToggles(appId: String? = nil) throws -> InterfaceTogglesResponse {
+        let json = try invokeStringOperation("sw_mobile_get_interface_toggles_json") { h in
+            if let appId, !appId.isEmpty {
+                return appId.withCString { appIdPtr in
+                    sw_mobile_get_interface_toggles_json(h, appIdPtr)
+                }
+            } else {
+                return sw_mobile_get_interface_toggles_json(h, nil)
+            }
+        }
+        try checkFfiError(json)
+        return try decode(InterfaceTogglesResponse.self, from: json, operation: "sw_mobile_get_interface_toggles_json")
+    }
+
+    /// Builds a device-specific, policy-aware phone-tooling prompt and capability counts via
+    /// `sw_mobile_build_device_prompt_json`.
+    public func buildDevicePrompt(
+        capabilityMapJson: String? = nil,
+        appId: String? = nil
+    ) throws -> DevicePromptBuildResult {
+        let json = try invokeStringOperation("sw_mobile_build_device_prompt_json") { h in
+            let withAppId: (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? = { capPtr in
+                if let appId, !appId.isEmpty {
+                    return appId.withCString { appPtr in
+                        sw_mobile_build_device_prompt_json(h, capPtr, appPtr)
+                    }
+                } else {
+                    return sw_mobile_build_device_prompt_json(h, capPtr, nil)
+                }
+            }
+            if let capabilityMapJson, !capabilityMapJson.isEmpty {
+                return capabilityMapJson.withCString { capPtr in
+                    withAppId(capPtr)
+                }
+            } else {
+                return withAppId(nil)
+            }
+        }
+        try checkFfiError(json)
+        return try decode(DevicePromptBuildResult.self, from: json, operation: "sw_mobile_build_device_prompt_json")
+    }
+
+    /// Returns active peripheral grants, cached hardware inventory, and bounded zero-PII audit ledger
+    /// JSON via `sw_mobile_peripherals_audit_json`.
+    public func peripheralAuditJson() throws -> String {
+        try invokeStringOperation("sw_mobile_peripherals_audit_json") { h in
+            sw_mobile_peripherals_audit_json(h)
+        }
+    }
+
+    /// Recommends a least-privilege peripheral capability set for a natural-language prompt
+    /// via `sw_mobile_peripherals_recommend_json`.
+    public func recommendPeripherals(prompt: String) throws -> String {
+        try Self.recommendPeripherals(prompt: prompt)
+    }
+
+    /// Stateless overload of `recommendPeripherals(prompt:)` invoking `sw_mobile_peripherals_recommend_json`.
+    public static func recommendPeripherals(prompt: String) throws -> String {
+        try invokeStatelessStringOperation("sw_mobile_peripherals_recommend_json") {
+            prompt.withCString { promptPtr in
+                sw_mobile_peripherals_recommend_json(promptPtr)
+            }
+        }
+    }
+
+    /// Decodes a Bluetooth SIG GATT characteristic payload (`0x2A37`, `0x2A19`, `0x2A9D`, `0x2A1C`,
+    /// or raw fallback) from hex into typed JSON via `sw_mobile_peripherals_decode_ble_json`.
+    public func decodeBleCharacteristic(uuid: String, payloadHex: String) throws -> String {
+        try Self.decodeBleCharacteristic(uuid: uuid, payloadHex: payloadHex)
+    }
+
+    /// Stateless overload of `decodeBleCharacteristic(uuid:payloadHex:)`.
+    public static func decodeBleCharacteristic(uuid: String, payloadHex: String) throws -> String {
+        try invokeStatelessStringOperation("sw_mobile_peripherals_decode_ble_json") {
+            uuid.withCString { uuidPtr in
+                payloadHex.withCString { hexPtr in
+                    sw_mobile_peripherals_decode_ble_json(uuidPtr, hexPtr)
+                }
+            }
+        }
+    }
+
+    /// Decodes an NFC Forum NDEF 1.0 binary message from hex into typed JSON records
+    /// via `sw_mobile_peripherals_decode_ndef_json`.
+    public func decodeNdef(payloadHex: String) throws -> String {
+        try Self.decodeNdef(payloadHex: payloadHex)
+    }
+
+    /// Stateless overload of `decodeNdef(payloadHex:)`.
+    public static func decodeNdef(payloadHex: String) throws -> String {
+        try invokeStatelessStringOperation("sw_mobile_peripherals_decode_ndef_json") {
+            payloadHex.withCString { hexPtr in
+                sw_mobile_peripherals_decode_ndef_json(hexPtr)
+            }
+        }
+    }
+
+    /// Runs the pure-Rust peripheral HAL micro-benchmark suite and returns measured nanosecond
+    /// latencies (`mean_ns`, `p50_ns`, `p95_ns`, `p99_ns`, `ops_per_sec`) via
+    /// `sw_mobile_peripherals_benchmark_json`. Pass `0` for the default (`1000`).
+    public func benchmarkPeripherals(iterations: UInt32 = 1000) throws -> String {
+        try Self.benchmarkPeripherals(iterations: iterations)
+    }
+
+    /// Stateless overload of `benchmarkPeripherals(iterations:)`.
+    public static func benchmarkPeripherals(iterations: UInt32 = 1000) throws -> String {
+        try invokeStatelessStringOperation("sw_mobile_peripherals_benchmark_json") {
+            sw_mobile_peripherals_benchmark_json(iterations)
+        }
+    }
+
+    // MARK: - Mascot Persona & Contextual Copy C-FFI Entrypoints
+
+    /// Lists all 3 built-in on-device persona profiles via `sw_mobile_list_personas_json`.
+    public func listPersonas() throws -> [PersonaProfile] {
+        try Self.listPersonas()
+    }
+
+    /// Stateless overload calling `sw_mobile_list_personas_json`.
+    public static func listPersonas() throws -> [PersonaProfile] {
+        let json = try invokeStatelessStringOperation("sw_mobile_list_personas_json") {
+            sw_mobile_list_personas_json()
+        }
+        guard let data = json.data(using: .utf8) else {
+            throw SelfwareCoreError.decodingFailed(
+                operation: "sw_mobile_list_personas_json",
+                detail: "Invalid UTF-8 payload"
+            )
+        }
+        if let errEnv = try? JSONDecoder().decode(FfiErrorEnvelope.self, from: data),
+           errEnv.ok == false
+        {
+            throw SelfwareCoreError.backendError(errEnv.error ?? "Failed to list personas")
+        }
+        do {
+            return try JSONDecoder().decode(FfiPersonasListEnvelope.self, from: data).personas
+        } catch {
+            throw SelfwareCoreError.decodingFailed(
+                operation: "sw_mobile_list_personas_json",
+                detail: error.localizedDescription
+            )
+        }
+    }
+
+    /// Safe fallback wrapper returning Rust FFI profiles or pure-Swift `SelfwarePersonaFallback`.
+    public static func listPersonasOrFallback() -> [PersonaProfile] {
+        (try? listPersonas()) ?? SelfwarePersonaFallback.profiles
+    }
+
+    /// Sets the active mascot persona on the underlying Rust handle via `sw_mobile_set_persona`.
+    public func setPersona(_ personaId: PersonaId) throws -> PersonaProfile {
+        let json = try invokeStringOperation("sw_mobile_set_persona") { h in
+            personaId.rawValue.withCString { idPtr in
+                sw_mobile_set_persona(h, idPtr)
+            }
+        }
+        try checkFfiError(json)
+        let envelope = try decode(
+            FfiSetPersonaEnvelope.self,
+            from: json,
+            operation: "sw_mobile_set_persona"
+        )
+        lock.lock()
+        activePersonaId = personaId
+        lock.unlock()
+        return envelope.profile
+    }
+
+    /// Renders context-aware under-mascot micro-copy via `sw_mobile_render_persona_copy_json`.
+    public func renderPersonaCopy(_ context: PersonaCopyContext) throws -> PersonaCopyOutput {
+        let payloadJson = try Self.encodePersonaContextJson(context)
+        let json = try invokeStringOperation("sw_mobile_render_persona_copy_json") { h in
+            payloadJson.withCString { ctxPtr in
+                sw_mobile_render_persona_copy_json(h, ctxPtr)
+            }
+        }
+        try checkFfiError(json)
+        return try decode(
+            PersonaCopyOutput.self,
+            from: json,
+            operation: "sw_mobile_render_persona_copy_json"
+        )
+    }
+
+    /// Stateless overload calling `sw_mobile_render_persona_copy_json(NULL, contextJson)`.
+    public static func renderPersonaCopyStateless(
+        _ context: PersonaCopyContext
+    ) throws -> PersonaCopyOutput {
+        let payloadJson = try encodePersonaContextJson(context)
+        let json = try invokeStatelessStringOperation("sw_mobile_render_persona_copy_json") {
+            payloadJson.withCString { ctxPtr in
+                sw_mobile_render_persona_copy_json(nil, ctxPtr)
+            }
+        }
+        guard let data = json.data(using: .utf8) else {
+            throw SelfwareCoreError.decodingFailed(
+                operation: "sw_mobile_render_persona_copy_json",
+                detail: "Invalid UTF-8 payload"
+            )
+        }
+        if let errEnv = try? JSONDecoder().decode(FfiErrorEnvelope.self, from: data),
+           errEnv.ok == false
+        {
+            throw SelfwareCoreError.backendError(errEnv.error ?? "Failed to render persona copy")
+        }
+        do {
+            return try JSONDecoder().decode(PersonaCopyOutput.self, from: data)
+        } catch {
+            throw SelfwareCoreError.decodingFailed(
+                operation: "sw_mobile_render_persona_copy_json",
+                detail: error.localizedDescription
+            )
+        }
+    }
+
+    /// Safe wrapper preferring live Rust FFI and falling back cleanly to `SelfwarePersonaFallback`.
+    public func renderPersonaCopyOrFallback(_ context: PersonaCopyContext) -> PersonaCopyOutput {
+        (try? renderPersonaCopy(context)) ?? SelfwarePersonaFallback.renderCopy(context)
+    }
+
+    /// Safe stateless wrapper preferring Rust FFI (`NULL` handle) and falling back to pure Swift.
+    public static func renderPersonaCopyOrFallback(
+        _ context: PersonaCopyContext,
+        activePersona: PersonaId = SelfwarePersonaFallback.defaultPersona
+    ) -> PersonaCopyOutput {
+        let resolved = context.personaId == nil
+            ? PersonaCopyContext(
+                personaId: activePersona,
+                screen: context.screen,
+                state: context.state,
+                activeAppTitle: context.activeAppTitle,
+                activePeripheral: context.activePeripheral,
+                userTranscript: context.userTranscript,
+                isAirgapped: context.isAirgapped,
+                isNeuralLive: context.isNeuralLive
+            )
+            : context
+        return (try? renderPersonaCopyStateless(resolved))
+            ?? SelfwarePersonaFallback.renderCopy(resolved, activePersona: activePersona)
+    }
+
+    private static func encodePersonaContextJson(_ context: PersonaCopyContext) throws -> String {
+        let encoder = JSONEncoder()
+        let payloadData: Data
+        do {
+            payloadData = try encoder.encode(context)
+        } catch {
+            throw SelfwareCoreError.decodingFailed(
+                operation: "sw_mobile_render_persona_copy_json",
+                detail: "Failed to encode persona context: \(error.localizedDescription)"
+            )
+        }
+        guard let payloadJson = String(data: payloadData, encoding: .utf8) else {
+            throw SelfwareCoreError.decodingFailed(
+                operation: "sw_mobile_render_persona_copy_json",
+                detail: "Persona context UTF-8 encoding failed"
+            )
+        }
+        return payloadJson
+    }
+
+    // MARK: - MedGemma 2 Private Health & Self-Diagnostics C-FFI Entrypoints
+
+    /// Queries device RAM capability gate and active inference mode via `sw_mobile_health_capability_json`.
+    public func healthCapability() throws -> HealthCapabilityReport {
+        let json = try invokeStringOperation("sw_mobile_health_capability_json") { h in
+            sw_mobile_health_capability_json(h)
+        }
+        try checkFfiError(json)
+        return try decode(HealthCapabilityReport.self, from: json, operation: "sw_mobile_health_capability_json")
+    }
+
+    /// Executes an air-gapped health self-diagnostics interaction (`ephemeral_burn` or `encrypted_local_timeline`)
+    /// via `sw_mobile_health_interact_json`.
+    public func healthInteract(_ request: HealthInteractRequest) throws -> HealthInteractResponse {
+        let payloadData: Data
+        do {
+            payloadData = try JSONEncoder().encode(request)
+        } catch {
+            throw SelfwareCoreError.decodingFailed(
+                operation: "sw_mobile_health_interact_json",
+                detail: "Failed to encode HealthInteractRequest: \(error.localizedDescription)"
+            )
+        }
+        guard let payloadJson = String(data: payloadData, encoding: .utf8) else {
+            throw SelfwareCoreError.decodingFailed(
+                operation: "sw_mobile_health_interact_json",
+                detail: "HealthInteractRequest UTF-8 encoding failed"
+            )
+        }
+        if request.persistenceMode == .encryptedLocalTimeline {
+            return try invokeVaultWriteDecodedOperation(
+                "sw_mobile_health_interact_json",
+                responseType: HealthInteractResponse.self
+            ) { h in
+                payloadJson.withCString { reqPtr in
+                    sw_mobile_health_interact_json(h, reqPtr)
+                }
+            }
+        }
+        let json = try invokeStringOperation("sw_mobile_health_interact_json") { h in
+            payloadJson.withCString { reqPtr in
+                sw_mobile_health_interact_json(h, reqPtr)
+            }
+        }
+        try checkFfiError(json)
+        return try decode(HealthInteractResponse.self, from: json, operation: "sw_mobile_health_interact_json")
+    }
+
+    /// Explicitly burns active ephemeral session state, KV cache, and transient calibration buffers
+    /// without touching encrypted timeline records (`sw_mobile_health_burn_ephemeral_json`).
+    public func healthBurnEphemeral() throws -> HealthBurnResponse {
+        let json = try invokeStringOperation("sw_mobile_health_burn_ephemeral_json") { h in
+            sw_mobile_health_burn_ephemeral_json(h)
+        }
+        try checkFfiError(json)
+        return try decode(HealthBurnResponse.self, from: json, operation: "sw_mobile_health_burn_ephemeral_json")
+    }
+
+    /// Lists all non-destroyed encrypted timeline records (`sw_mobile_health_list_records_json`).
+    public func healthListRecords() throws -> HealthListRecordsResponse {
+        let json = try invokeStringOperation("sw_mobile_health_list_records_json") { h in
+            sw_mobile_health_list_records_json(h)
+        }
+        try checkFfiError(json)
+        return try decode(HealthListRecordsResponse.self, from: json, operation: "sw_mobile_health_list_records_json")
+    }
+
+    /// Selectively deletes a single encrypted timeline record by `recordId` (`sw_mobile_health_delete_record_json`).
+    public func healthDeleteRecord(recordId: String) throws -> HealthDeleteRecordResponse {
+        let json = try invokeStringOperation("sw_mobile_health_delete_record_json") { h in
+            recordId.withCString { idPtr in
+                sw_mobile_health_delete_record_json(h, idPtr)
+            }
+        }
+        try checkFfiError(json)
+        return try decode(HealthDeleteRecordResponse.self, from: json, operation: "sw_mobile_health_delete_record_json")
+    }
+
+    /// Regenerates a deterministic, boring chronological overview over remaining non-destroyed records
+    /// (`sw_mobile_health_regenerate_overview_json`).
+    public func healthRegenerateOverview() throws -> HealthOverviewResponse {
+        let json = try invokeStringOperation("sw_mobile_health_regenerate_overview_json") { h in
+            sw_mobile_health_regenerate_overview_json(h)
+        }
+        try checkFfiError(json)
+        return try decode(HealthOverviewResponse.self, from: json, operation: "sw_mobile_health_regenerate_overview_json")
+    }
+
+    /// Executes single-action cryptographic panic-wipe across Rust vault files, KV cache, ephemeral buffers,
+    /// iOS Keychain vault key, and simulator/macOS fallback key file (`sw_mobile_health_wipe_all_json` + `deleteKey`).
+    public func healthWipeAll() throws -> HealthWipeResponse {
         lock.lock()
         defer { lock.unlock() }
         guard let active = handle else {
             throw SelfwareCoreError.handleDestroyed
+        }
+        guard let ownedPtr = sw_mobile_health_wipe_all_json(active) else {
+            throw SelfwareCoreError.nullResponse(operation: "sw_mobile_health_wipe_all_json")
+        }
+        defer {
+            sw_mobile_free_string(ownedPtr)
+        }
+        let json = String(cString: ownedPtr)
+        try checkFfiError(json)
+        let response = try decode(HealthWipeResponse.self, from: json, operation: "sw_mobile_health_wipe_all_json")
+        isVaultWiped = true
+        loadedModelsDirectory = nil
+        try keychain.deleteKey(fallbackFileURL: Self.developmentFallbackKeyURL(in: vaultDirectory))
+        _ = SocialAirlockKeychainTokenStore().deleteAllTokens()
+        vaultKeyBackedByKeychain = false
+        return response
+    }
+
+    /// Exports an encrypted Post-Quantum Recovery snapshot sealed by a user-held offline recovery key
+    /// (`sw_mobile_health_export_snapshot_json`, 0 B cloud escrow).
+    public func healthExportSnapshot(recoveryKeyHex: String) throws -> HealthExportSnapshotResponse {
+        let json = try invokeStringOperation("sw_mobile_health_export_snapshot_json") { h in
+            recoveryKeyHex.withCString { keyPtr in
+                sw_mobile_health_export_snapshot_json(h, keyPtr)
+            }
+        }
+        try checkFfiError(json)
+        return try decode(HealthExportSnapshotResponse.self, from: json, operation: "sw_mobile_health_export_snapshot_json")
+    }
+
+    /// Restores an encrypted Post-Quantum Recovery snapshot using the user-held offline recovery key
+    /// (`sw_mobile_health_restore_snapshot_json`, 0 B cloud egress).
+    public func healthRestoreSnapshot(snapshotJson: String, recoveryKeyHex: String) throws -> HealthRestoreSnapshotResponse {
+        try invokeVaultWriteDecodedOperation(
+            "sw_mobile_health_restore_snapshot_json",
+            responseType: HealthRestoreSnapshotResponse.self
+        ) { h in
+            snapshotJson.withCString { snapPtr in
+                recoveryKeyHex.withCString { keyPtr in
+                    sw_mobile_health_restore_snapshot_json(h, snapPtr, keyPtr)
+                }
+            }
+        }
+    }
+
+    // MARK: - M2: Encrypted Virtual Workspace Filesystem & Lightweight SCM
+
+    /// Creates a named encrypted virtual workspace (`sw_mobile_workspace_create`).
+    public func createWorkspace(id: String, description: String? = nil) throws -> WorkspaceSummaryResult {
+        let json = try invokeStringOperation("sw_mobile_workspace_create", ensureActiveVaultForWrite: true) { h in
+            id.withCString { idPtr in
+                if let description, !description.isEmpty {
+                    return description.withCString { descPtr in
+                        sw_mobile_workspace_create(h, idPtr, descPtr)
+                    }
+                } else {
+                    return sw_mobile_workspace_create(h, idPtr, nil)
+                }
+            }
+        }
+        try checkFfiError(json)
+        return try decode(WorkspaceSummaryResult.self, from: json, operation: "sw_mobile_workspace_create")
+    }
+
+    /// Lists all encrypted virtual workspaces (`sw_mobile_workspace_list_json`).
+    public func listWorkspaces() throws -> WorkspaceListResult {
+        let json = try invokeStringOperation("sw_mobile_workspace_list_json") { h in
+            sw_mobile_workspace_list_json(h)
+        }
+        try checkFfiError(json)
+        return try decode(WorkspaceListResult.self, from: json, operation: "sw_mobile_workspace_list_json")
+    }
+
+    /// Switches the active virtual workspace (`sw_mobile_workspace_switch`).
+    public func switchWorkspace(id: String) throws -> WorkspaceSummaryResult {
+        let json = try invokeStringOperation("sw_mobile_workspace_switch", ensureActiveVaultForWrite: true) { h in
+            id.withCString { idPtr in
+                sw_mobile_workspace_switch(h, idPtr)
+            }
+        }
+        try checkFfiError(json)
+        return try decode(WorkspaceSummaryResult.self, from: json, operation: "sw_mobile_workspace_switch")
+    }
+
+    /// Encrypts and writes a UTF-8 file inside `workspaceId` (`sw_mobile_workspace_write_file`).
+    public func writeWorkspaceFile(
+        workspaceId: String,
+        relPath: String,
+        contentUtf8: String
+    ) throws -> WorkspaceWriteFileResult {
+        let json = try invokeStringOperation("sw_mobile_workspace_write_file", ensureActiveVaultForWrite: true) { h in
+            workspaceId.withCString { wsPtr in
+                relPath.withCString { pathPtr in
+                    contentUtf8.withCString { contentPtr in
+                        sw_mobile_workspace_write_file(h, wsPtr, pathPtr, contentPtr)
+                    }
+                }
+            }
+        }
+        try checkFfiError(json)
+        return try decode(WorkspaceWriteFileResult.self, from: json, operation: "sw_mobile_workspace_write_file")
+    }
+
+    /// Decrypts and reads a UTF-8 file from `workspaceId` (`sw_mobile_workspace_read_file`).
+    public func readWorkspaceFile(workspaceId: String, relPath: String) throws -> WorkspaceReadFileResult {
+        let json = try invokeStringOperation("sw_mobile_workspace_read_file") { h in
+            workspaceId.withCString { wsPtr in
+                relPath.withCString { pathPtr in
+                    sw_mobile_workspace_read_file(h, wsPtr, pathPtr)
+                }
+            }
+        }
+        try checkFfiError(json)
+        return try decode(WorkspaceReadFileResult.self, from: json, operation: "sw_mobile_workspace_read_file")
+    }
+
+    /// Lists sorted files inside `workspaceId` (`sw_mobile_workspace_list_files_json`).
+    public func listWorkspaceFiles(workspaceId: String) throws -> WorkspaceFilesListResult {
+        let json = try invokeStringOperation("sw_mobile_workspace_list_files_json") { h in
+            workspaceId.withCString { wsPtr in
+                sw_mobile_workspace_list_files_json(h, wsPtr)
+            }
+        }
+        try checkFfiError(json)
+        return try decode(WorkspaceFilesListResult.self, from: json, operation: "sw_mobile_workspace_list_files_json")
+    }
+
+    /// Creates an encrypted commit checkpoint on the active branch (`sw_mobile_workspace_commit`).
+    public func commitWorkspace(workspaceId: String, message: String) throws -> WorkspaceCommitResult {
+        let json = try invokeStringOperation("sw_mobile_workspace_commit", ensureActiveVaultForWrite: true) { h in
+            workspaceId.withCString { wsPtr in
+                message.withCString { msgPtr in
+                    sw_mobile_workspace_commit(h, wsPtr, msgPtr)
+                }
+            }
+        }
+        try checkFfiError(json)
+        return try decode(WorkspaceCommitResult.self, from: json, operation: "sw_mobile_workspace_commit")
+    }
+
+    /// Creates a new branch in `workspaceId` (`sw_mobile_workspace_branch_create`).
+    public func createWorkspaceBranch(workspaceId: String, branchName: String) throws -> WorkspaceSummaryResult {
+        let json = try invokeStringOperation("sw_mobile_workspace_branch_create", ensureActiveVaultForWrite: true) { h in
+            workspaceId.withCString { wsPtr in
+                branchName.withCString { branchPtr in
+                    sw_mobile_workspace_branch_create(h, wsPtr, branchPtr)
+                }
+            }
+        }
+        try checkFfiError(json)
+        return try decode(WorkspaceSummaryResult.self, from: json, operation: "sw_mobile_workspace_branch_create")
+    }
+
+    /// Switches the active branch in `workspaceId` (`sw_mobile_workspace_branch_switch`).
+    public func switchWorkspaceBranch(
+        workspaceId: String,
+        branchName: String
+    ) throws -> WorkspaceBranchOrRollbackResult {
+        let json = try invokeStringOperation("sw_mobile_workspace_branch_switch", ensureActiveVaultForWrite: true) { h in
+            workspaceId.withCString { wsPtr in
+                branchName.withCString { branchPtr in
+                    sw_mobile_workspace_branch_switch(h, wsPtr, branchPtr)
+                }
+            }
+        }
+        try checkFfiError(json)
+        return try decode(
+            WorkspaceBranchOrRollbackResult.self,
+            from: json,
+            operation: "sw_mobile_workspace_branch_switch"
+        )
+    }
+
+    /// Atomically rolls back `workspaceId` to `targetCommitOrBranch` (`sw_mobile_workspace_rollback`).
+    public func rollbackWorkspace(
+        workspaceId: String,
+        targetCommitOrBranch: String
+    ) throws -> WorkspaceBranchOrRollbackResult {
+        let json = try invokeStringOperation("sw_mobile_workspace_rollback", ensureActiveVaultForWrite: true) { h in
+            workspaceId.withCString { wsPtr in
+                targetCommitOrBranch.withCString { targetPtr in
+                    sw_mobile_workspace_rollback(h, wsPtr, targetPtr)
+                }
+            }
+        }
+        try checkFfiError(json)
+        return try decode(
+            WorkspaceBranchOrRollbackResult.self,
+            from: json,
+            operation: "sw_mobile_workspace_rollback"
+        )
+    }
+
+    /// Retrieves commit history (newest-first) for `workspaceId` (`sw_mobile_workspace_log_json`).
+    public func workspaceLog(workspaceId: String) throws -> WorkspaceLogResult {
+        let json = try invokeStringOperation("sw_mobile_workspace_log_json") { h in
+            workspaceId.withCString { wsPtr in
+                sw_mobile_workspace_log_json(h, wsPtr)
+            }
+        }
+        try checkFfiError(json)
+        return try decode(WorkspaceLogResult.self, from: json, operation: "sw_mobile_workspace_log_json")
+    }
+
+    // MARK: - M3: Live Device Model-Compatibility Checker
+
+    /// Evaluates compatibility across all 10 pinned 4 GB, 27 B, Inkling-2-Mini, and MedGemma 2 E4B
+    /// artifacts (`sw_mobile_evaluate_model_compatibility_json`).
+    public func evaluateModelCompatibility(
+        probeOverrideJson: String? = nil,
+        modelsDir: URL? = nil,
+        contextLen: UInt32 = 4096
+    ) throws -> ModelCompatibilityReport {
+        let resolvedDirPath = modelsDir?.path ?? modelsDirectory.path
+        let json = try invokeStringOperation("sw_mobile_evaluate_model_compatibility_json") { h in
+            let withOverride: (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? = { overridePtr in
+                if !resolvedDirPath.isEmpty {
+                    return resolvedDirPath.withCString { dirPtr in
+                        sw_mobile_evaluate_model_compatibility_json(h, overridePtr, dirPtr, contextLen)
+                    }
+                } else {
+                    return sw_mobile_evaluate_model_compatibility_json(h, overridePtr, nil, contextLen)
+                }
+            }
+            if let probeOverrideJson, !probeOverrideJson.isEmpty {
+                return probeOverrideJson.withCString { overridePtr in
+                    withOverride(overridePtr)
+                }
+            } else {
+                return withOverride(nil)
+            }
+        }
+        try checkFfiError(json)
+        return try decode(
+            ModelCompatibilityReport.self,
+            from: json,
+            operation: "sw_mobile_evaluate_model_compatibility_json"
+        )
+    }
+
+    // MARK: - M4: Sovereign Medical Templates, Compiled Clinical Math & Tier Routing
+
+    /// Lists all 6 medical mini-app templates with HAL firewall postures and tier routing
+    /// (`sw_mobile_list_medical_templates_json`).
+    public func listMedicalTemplates() throws -> MedicalTemplatesListResult {
+        let json = try invokeStringOperation("sw_mobile_list_medical_templates_json") { h in
+            sw_mobile_list_medical_templates_json(h)
+        }
+        try checkFfiError(json)
+        return try decode(
+            MedicalTemplatesListResult.self,
+            from: json,
+            operation: "sw_mobile_list_medical_templates_json"
+        )
+    }
+
+    /// Executes compiled deterministic clinical math, Elder EOB HAL checks, or burnable confidant
+    /// burn control (`sw_mobile_clinical_math_json`). Returns structured `ok == false` safety/firewall
+    /// responses directly so callers can render `errorCode` and `urgentEscalation` without losing context,
+    /// while surfacing generic FFI boundary errors (`errorCode == nil`) via `checkFfiError` (`backendError`)
+    /// rather than `decodingFailed`.
+    public func clinicalMath(requestJson: String) throws -> ClinicalMathResponse {
+        let json = try invokeStringOperation("sw_mobile_clinical_math_json") { h in
+            requestJson.withCString { reqPtr in
+                sw_mobile_clinical_math_json(h, reqPtr)
+            }
+        }
+        let response = try decode(ClinicalMathResponse.self, from: json, operation: "sw_mobile_clinical_math_json")
+        if !response.ok && response.errorCode == nil {
+            try checkFfiError(json)
+        }
+        return response
+    }
+
+    /// Selects the clinical model tier (`MedGemma2E4b` on eligible >= 8 GB devices vs `4gb_fallback`)
+    /// via `sw_mobile_select_clinical_model_tier_json`.
+    public func selectClinicalModelTier(probeJson: String? = nil) throws -> ClinicalModelTierDecision {
+        let json = try invokeStringOperation("sw_mobile_select_clinical_model_tier_json") { h in
+            if let probeJson, !probeJson.isEmpty {
+                return probeJson.withCString { probePtr in
+                    sw_mobile_select_clinical_model_tier_json(h, probePtr)
+                }
+            } else {
+                return sw_mobile_select_clinical_model_tier_json(h, nil)
+            }
+        }
+        try checkFfiError(json)
+        return try decode(
+            ClinicalModelTierDecision.self,
+            from: json,
+            operation: "sw_mobile_select_clinical_model_tier_json"
+        )
+    }
+
+    /// Deterministically detect ambiguity in a voice/text creation prompt (`< 50 us`, `0 B` cloud).
+    public static func detectClarification(
+        instruction: String,
+        appId: String,
+        localeCurrency: String? = nil
+    ) throws -> ClarificationPromptModel? {
+        let json = try invokeStatelessStringOperation("sw_mobile_detect_clarification_json") {
+            instruction.withCString { instPtr in
+                appId.withCString { appPtr in
+                    if let localeCurrency, !localeCurrency.isEmpty {
+                        return localeCurrency.withCString { locPtr in
+                            sw_mobile_detect_clarification_json(instPtr, appPtr, locPtr)
+                        }
+                    } else {
+                        return sw_mobile_detect_clarification_json(instPtr, appPtr, nil)
+                    }
+                }
+            }
+        }
+        guard let data = json.data(using: .utf8) else { return nil }
+        let env = try JSONDecoder().decode(ClarificationDetectEnvelope.self, from: data)
+        return env.prompt
+    }
+
+    /// Atomically apply a user's quick-pick clarification chip to an installed Micro-App.
+    public func applyClarification(
+        appId: String,
+        domain: String,
+        choiceId: String
+    ) throws -> MicroAppBundle {
+        let env = try invokeVaultWriteDecodedOperation(
+            "sw_mobile_apply_clarification_json",
+            responseType: ClarificationApplyEnvelope.self
+        ) { h in
+            appId.withCString { appPtr in
+                domain.withCString { domPtr in
+                    choiceId.withCString { choicePtr in
+                        sw_mobile_apply_clarification_json(h, appPtr, domPtr, choicePtr)
+                    }
+                }
+            }
+        }
+        return env.bundle
+    }
+
+    /// Compute a normalized, contrast-clamped `AmbientCurveBackdropModel` from local numeric samples.
+    public static func computeAmbientCurve(
+        values: [Double],
+        subject: String? = nil,
+        windowLabel: String? = nil
+    ) throws -> AmbientCurveBackdropModel? {
+        let arrData = try JSONEncoder().encode(values)
+        let arrJson = String(data: arrData, encoding: .utf8) ?? "[]"
+        let json = try invokeStatelessStringOperation("sw_mobile_compute_ambient_curve_json") {
+            arrJson.withCString { valsPtr in
+                let callWithSubject: (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? = { subjPtr in
+                    if let windowLabel, !windowLabel.isEmpty {
+                        return windowLabel.withCString { winPtr in
+                            sw_mobile_compute_ambient_curve_json(valsPtr, subjPtr, winPtr)
+                        }
+                    } else {
+                        return sw_mobile_compute_ambient_curve_json(valsPtr, subjPtr, nil)
+                    }
+                }
+                if let subject, !subject.isEmpty {
+                    return subject.withCString { callWithSubject($0) }
+                } else {
+                    return callWithSubject(nil)
+                }
+            }
+        }
+        guard let data = json.data(using: .utf8) else { return nil }
+        let env = try JSONDecoder().decode(AmbientCurveComputeEnvelope.self, from: data)
+        return env.ambient_curve
+    }
+
+    // MARK: - Private FFI Helpers
+
+    private func ensureActiveVaultHandleForWriteLocked() throws -> OpaquePointer {
+        guard let active = handle else {
+            throw SelfwareCoreError.handleDestroyed
+        }
+        guard isVaultWiped else {
+            return active
+        }
+
+        let provisioned = try Self.provisionKeyAndCreateHandle(
+            vaultDirectory: vaultDirectory,
+            keychain: keychain,
+            privacyMode: privacyMode
+        )
+        if let modelsDir = loadedModelsDirectory {
+            if let ptr = modelsDir.path.withCString({ sw_mobile_load_models(provisioned.handle, $0) }) {
+                sw_mobile_free_string(ptr)
+            }
+        }
+        if let persona = activePersonaId {
+            if let ptr = persona.rawValue.withCString({ sw_mobile_set_persona(provisioned.handle, $0) }) {
+                sw_mobile_free_string(ptr)
+            }
+        }
+        sw_mobile_destroy(active)
+        handle = provisioned.handle
+        vaultKeyBackedByKeychain = provisioned.backedByKeychain
+        isVaultWiped = false
+        return provisioned.handle
+    }
+
+    private func rollbackFreshHandleToWipedStateLocked(_ active: OpaquePointer) {
+        if let ptr = sw_mobile_health_wipe_all_json(active) {
+            sw_mobile_free_string(ptr)
+        }
+        try? keychain.deleteKey(fallbackFileURL: Self.developmentFallbackKeyURL(in: vaultDirectory))
+        isVaultWiped = true
+        vaultKeyBackedByKeychain = false
+        loadedModelsDirectory = nil
+    }
+
+    private func invokeVaultWriteDecodedOperation<T: Decodable>(
+        _ operation: String,
+        responseType: T.Type,
+        body: (OpaquePointer) -> UnsafeMutablePointer<CChar>?
+    ) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        let wasWiped = isVaultWiped
+        let active = try ensureActiveVaultHandleForWriteLocked()
+        guard let ownedPtr = body(active) else {
+            if wasWiped {
+                rollbackFreshHandleToWipedStateLocked(active)
+            }
+            throw SelfwareCoreError.nullResponse(operation: operation)
+        }
+        let json: String
+        do {
+            defer { sw_mobile_free_string(ownedPtr) }
+            json = String(cString: ownedPtr)
+        }
+        do {
+            try checkFfiError(json)
+            return try decode(T.self, from: json, operation: operation)
+        } catch {
+            if wasWiped {
+                rollbackFreshHandleToWipedStateLocked(active)
+            }
+            throw error
+        }
+    }
+
+    internal static func invokeStatelessStringOperation(
+        _ operation: String,
+        body: () -> UnsafeMutablePointer<CChar>?
+    ) throws -> String {
+        guard let ownedPtr = body() else {
+            throw SelfwareCoreError.nullResponse(operation: operation)
+        }
+        defer {
+            sw_mobile_free_string(ownedPtr)
+        }
+        return String(cString: ownedPtr)
+    }
+
+    internal func invokeStringOperation(
+        _ operation: String,
+        ensureActiveVaultForWrite: Bool = false,
+        body: (OpaquePointer) -> UnsafeMutablePointer<CChar>?
+    ) throws -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        let active: OpaquePointer
+        if ensureActiveVaultForWrite {
+            active = try ensureActiveVaultHandleForWriteLocked()
+        } else {
+            guard let existing = handle else {
+                throw SelfwareCoreError.handleDestroyed
+            }
+            active = existing
         }
         guard let ownedPtr = body(active) else {
             throw SelfwareCoreError.nullResponse(operation: operation)
@@ -2353,15 +7338,19 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         return String(cString: ownedPtr)
     }
 
-    private func checkFfiError(_ json: String) throws {
+    internal func checkFfiError(_ json: String) throws {
         guard let data = json.data(using: .utf8),
               let envelope = try? decoder.decode(FfiErrorEnvelope.self, from: data),
               envelope.ok == false
         else { return }
-        throw SelfwareCoreError.backendError(envelope.error ?? "Unknown Rust mobile core error")
+        let message = envelope.error ?? "Unknown Rust mobile core error"
+        if let urgent = envelope.urgent_escalation, urgent.triggered {
+            throw SelfwareCoreError.healthBackendError(message, urgent)
+        }
+        throw SelfwareCoreError.backendError(message)
     }
 
-    private func decode<T: Decodable>(_ type: T.Type, from json: String, operation: String) throws -> T {
+    internal func decode<T: Decodable>(_ type: T.Type, from json: String, operation: String) throws -> T {
         guard let data = json.data(using: .utf8) else {
             throw SelfwareCoreError.decodingFailed(operation: operation, detail: "Invalid UTF-8 payload")
         }

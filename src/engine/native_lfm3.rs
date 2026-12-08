@@ -1302,6 +1302,11 @@ const CPU_PREFILL_BATCH_SIZE: usize = 16;
 /// (`encode_matvec_multi_token`).
 const METAL_PREFILL_BATCH_SIZE: usize = 16;
 
+/// Micro-batch chunk width for multi-token Vulkan 1.1+ prompt prefill
+/// (`VulkanComputeBackend::matvec_quant_multi_token*` / `fused_swiglu_ffn`),
+/// amortizing Vulkan queue submission & fence latency across 64 tokens per submit.
+const VULKAN_PREFILL_BATCH_SIZE: usize = 64;
+
 /// Bounded capacity of lossless multi-turn KV/ShortConv prefix checkpoints retained
 /// by [`NativeLfm3Engine`].
 const MAX_PREFIX_CHECKPOINTS: usize = 4;
@@ -1982,7 +1987,9 @@ fn matrix_resolvable_on_gpu(gpu: &GpuComputeExecutor, mat: &MatrixRef) -> bool {
                 chunk_cap,
             )
         }
-        GpuComputeExecutor::Cuda { .. } | GpuComputeExecutor::AmdMlir { .. } => {
+        GpuComputeExecutor::Cuda { .. }
+        | GpuComputeExecutor::AmdMlir { .. }
+        | GpuComputeExecutor::Vulkan { .. } => {
             gpu.can_resolve_slice(mat.qtype, mat.range.start, mat.range.len())
         }
     }
@@ -2302,6 +2309,32 @@ fn gpu_fused_swiglu_ffn(
         return ms.fused_swiglu_ffn(backend, weights, x, layer, rms_eps, proj);
     }
     rms_norm_into(x, &layer.ffn_norm, rms_eps, normed_scratch);
+    if let Some((vk, vk_weights)) = gpu.as_vulkan() {
+        return vk.fused_swiglu_ffn(
+            vk_weights,
+            1,
+            normed_scratch,
+            (
+                layer.ffn_gate.qtype,
+                layer.ffn_gate.range.start,
+                layer.ffn_gate.out_rows,
+                layer.ffn_gate.in_cols,
+            ),
+            (
+                layer.ffn_up.qtype,
+                layer.ffn_up.range.start,
+                layer.ffn_up.out_rows,
+                layer.ffn_up.in_cols,
+            ),
+            (
+                layer.ffn_down.qtype,
+                layer.ffn_down.range.start,
+                layer.ffn_down.out_rows,
+                layer.ffn_down.in_cols,
+            ),
+            proj,
+        );
+    }
     {
         let mut jobs = [
             GpuMatvecJob {
@@ -2374,31 +2407,15 @@ fn gpu_matvec_multi_token_generic(
     x_batch: &[f32],
     out_batch: &mut [f32],
 ) -> Result<()> {
-    if let Some((backend, weights)) = gpu.as_metal() {
-        return backend.matvec_quant_multi_token(
-            mat.qtype,
-            weights,
-            mat.range.start,
-            mat.out_rows,
-            mat.in_cols,
-            batch_size,
-            x_batch,
-            out_batch,
-        );
-    }
-    for t in 0..batch_size {
-        let x_t = &x_batch[t * mat.in_cols..(t + 1) * mat.in_cols];
-        let out_t = &mut out_batch[t * mat.out_rows..(t + 1) * mat.out_rows];
-        gpu.matvec_quant(
-            mat.qtype,
-            mat.range.start,
-            mat.out_rows,
-            mat.in_cols,
-            x_t,
-            out_t,
-        )?;
-    }
-    Ok(())
+    gpu.matvec_quant_multi_token(
+        mat.qtype,
+        mat.range.start,
+        mat.out_rows,
+        mat.in_cols,
+        batch_size,
+        x_batch,
+        out_batch,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2449,6 +2466,39 @@ fn gpu_matvec_attn_qkv_gate_batch(
             backend, weights, batch_size, normed, attn, q_out, k_out, v_out, gate_out,
         );
     }
+    if let Some((vk, vk_weights)) = gpu.as_vulkan() {
+        let mut jobs = [
+            super::gpu_vulkan::VulkanMultiTokenJob {
+                qtype: attn.attn_q.qtype,
+                byte_offset: attn.attn_q.range.start,
+                out_rows: attn.attn_q.out_rows,
+                in_cols: attn.attn_q.in_cols,
+                out_batch: q_out,
+            },
+            super::gpu_vulkan::VulkanMultiTokenJob {
+                qtype: attn.attn_k.qtype,
+                byte_offset: attn.attn_k.range.start,
+                out_rows: attn.attn_k.out_rows,
+                in_cols: attn.attn_k.in_cols,
+                out_batch: k_out,
+            },
+            super::gpu_vulkan::VulkanMultiTokenJob {
+                qtype: attn.attn_v.qtype,
+                byte_offset: attn.attn_v.range.start,
+                out_rows: attn.attn_v.out_rows,
+                in_cols: attn.attn_v.in_cols,
+                out_batch: v_out,
+            },
+            super::gpu_vulkan::VulkanMultiTokenJob {
+                qtype: attn.attn_gate.qtype,
+                byte_offset: attn.attn_gate.range.start,
+                out_rows: attn.attn_gate.out_rows,
+                in_cols: attn.attn_gate.in_cols,
+                out_batch: gate_out,
+            },
+        ];
+        return vk.matvec_quant_multi_token_batch(vk_weights, batch_size, normed, &mut jobs);
+    }
     gpu_matvec_multi_token_generic(gpu, &attn.attn_q, batch_size, normed, q_out)?;
     gpu_matvec_multi_token_generic(gpu, &attn.attn_k, batch_size, normed, k_out)?;
     gpu_matvec_multi_token_generic(gpu, &attn.attn_v, batch_size, normed, v_out)?;
@@ -2468,6 +2518,32 @@ fn gpu_fused_swiglu_ffn_batch(
 ) -> Result<()> {
     if let (Some((backend, weights)), Some(ms)) = (gpu.as_metal(), metal_scratch) {
         return ms.fused_swiglu_ffn_batch(backend, weights, batch_size, normed, layer, proj);
+    }
+    if let Some((vk, vk_weights)) = gpu.as_vulkan() {
+        return vk.fused_swiglu_ffn(
+            vk_weights,
+            batch_size,
+            normed,
+            (
+                layer.ffn_gate.qtype,
+                layer.ffn_gate.range.start,
+                layer.ffn_gate.out_rows,
+                layer.ffn_gate.in_cols,
+            ),
+            (
+                layer.ffn_up.qtype,
+                layer.ffn_up.range.start,
+                layer.ffn_up.out_rows,
+                layer.ffn_up.in_cols,
+            ),
+            (
+                layer.ffn_down.qtype,
+                layer.ffn_down.range.start,
+                layer.ffn_down.out_rows,
+                layer.ffn_down.in_cols,
+            ),
+            proj,
+        );
     }
     gpu_matvec_multi_token_generic(gpu, &layer.ffn_gate, batch_size, normed, ffn_gate)?;
     gpu_matvec_multi_token_generic(gpu, &layer.ffn_up, batch_size, normed, ffn_up)?;
@@ -4501,6 +4577,13 @@ impl NativeLfm3Engine {
         }
         let chunk_size = if self.uses_metal_single_cb() || self.uses_metal_gpu() {
             METAL_PREFILL_BATCH_SIZE
+        } else if self.gpu_dispatches_any
+            && self
+                .gpu
+                .as_ref()
+                .is_some_and(|exec| exec.as_vulkan().is_some())
+        {
+            VULKAN_PREFILL_BATCH_SIZE
         } else {
             CPU_PREFILL_BATCH_SIZE
         };

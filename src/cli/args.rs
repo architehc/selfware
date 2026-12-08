@@ -860,6 +860,10 @@ pub(crate) enum EngineDeviceMode {
     AmdMlir,
     /// Force a specific AMD ROCm/HIP GPU device ordinal (`amd-mlir:<N>`)
     AmdMlirOrdinal(usize),
+    /// Force pure-Rust Vulkan 1.1+ SPIR-V 1.3 GPU compute
+    Vulkan,
+    /// Force a specific Vulkan GPU device ordinal (`vulkan:<N>`)
+    VulkanOrdinal(usize),
 }
 
 impl EngineDeviceMode {
@@ -874,6 +878,8 @@ impl EngineDeviceMode {
             Self::AmdMlirOrdinal(ord) => {
                 crate::engine::ComputeDevicePreference::AmdMlirOrdinal(ord)
             }
+            Self::Vulkan => crate::engine::ComputeDevicePreference::Vulkan,
+            Self::VulkanOrdinal(ord) => crate::engine::ComputeDevicePreference::VulkanOrdinal(ord),
         }
     }
 
@@ -888,6 +894,8 @@ impl EngineDeviceMode {
             crate::engine::ComputeDevicePreference::AmdMlirOrdinal(ord) => {
                 Self::AmdMlirOrdinal(ord)
             }
+            crate::engine::ComputeDevicePreference::Vulkan => Self::Vulkan,
+            crate::engine::ComputeDevicePreference::VulkanOrdinal(ord) => Self::VulkanOrdinal(ord),
         }
     }
 }
@@ -906,7 +914,7 @@ impl std::str::FromStr for EngineDeviceMode {
             .map(Self::from_preference)
             .ok_or_else(|| {
                 format!(
-                    "invalid compute device `{s}` (expected: auto, cpu, metal, cuda, cuda:<N>, amd-mlir, rocm, or amd-mlir:<N>)"
+                    "invalid compute device `{s}` (expected: auto, cpu, metal, cuda, cuda:<N>, amd-mlir, rocm, amd-mlir:<N>, vulkan, or vulkan:<N>)"
                 )
             })
     }

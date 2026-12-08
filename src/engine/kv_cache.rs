@@ -30,6 +30,7 @@ use std::ops::Range;
 
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::engine::quant_kernels::{
     axpby_f32_slice, axpy_f32_slice, axpy_q4_0_f32, axpy_q8_0_f32, dequantize_q4_0_block,
@@ -590,6 +591,14 @@ impl ShortConvState {
         self.cursor = 0;
     }
 
+    /// Cryptographically zeroize all buffered history vectors with volatile
+    /// writes (`zeroize::Zeroize`) and reset the ring cursor to `0`, while
+    /// preserving the ring buffer capacity/length for safe reuse.
+    pub fn zeroize_and_clear(&mut self) {
+        self.buf.as_mut_slice().zeroize();
+        self.cursor.zeroize();
+    }
+
     /// Push the latest feature vector (`len == channels`) into the ring buffer,
     /// evicting the oldest retained step in `O(channels)` time with zero
     /// shifting or heap allocation.
@@ -746,6 +755,14 @@ impl GatedDeltaNetState {
     pub fn reset(&mut self) {
         self.recurrent.fill(0.0);
         self.conv.reset();
+    }
+
+    /// Cryptographically zeroize both the recurrent matrix state and the
+    /// causal conv1d ring buffer using volatile writes (`zeroize::Zeroize`),
+    /// preserving buffer dimensions for safe reuse.
+    pub fn zeroize_and_clear(&mut self) {
+        self.recurrent.as_mut_slice().zeroize();
+        self.conv.zeroize_and_clear();
     }
 }
 
@@ -904,6 +921,48 @@ impl KvPage {
             }
             _ => false,
         }
+    }
+
+    /// Cryptographically zeroize all K/V backing buffers in this page using
+    /// volatile writes (`zeroize::Zeroize`), clear and shrink vectors to free
+    /// heap storage, and zeroize page geometry metadata.
+    pub fn zeroize_and_clear(&mut self) {
+        match &mut self.data {
+            KvPageData::F32 { k, v } => {
+                k.as_mut_slice().zeroize();
+                v.as_mut_slice().zeroize();
+                k.clear();
+                v.clear();
+                k.shrink_to_fit();
+                v.shrink_to_fit();
+            }
+            KvPageData::F16 { k, v } => {
+                k.as_mut_slice().zeroize();
+                v.as_mut_slice().zeroize();
+                k.clear();
+                v.clear();
+                k.shrink_to_fit();
+                v.shrink_to_fit();
+            }
+            KvPageData::Bytes { k, v } => {
+                k.as_mut_slice().zeroize();
+                v.as_mut_slice().zeroize();
+                k.clear();
+                v.clear();
+                k.shrink_to_fit();
+                v.shrink_to_fit();
+            }
+        }
+        self.token_capacity.zeroize();
+        self.n_kv_heads.zeroize();
+        self.k_head_stride.zeroize();
+        self.v_head_stride.zeroize();
+    }
+}
+
+impl Drop for KvPage {
+    fn drop(&mut self) {
+        self.zeroize_and_clear();
     }
 }
 
@@ -2112,8 +2171,10 @@ impl PagedKvLayer {
         let end = valid_range.end;
 
         #[cfg(target_arch = "aarch64")]
-        let use_neon_sdot = matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
-            && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
+        let use_neon_sdot = matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
             && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("dotprod");
 
@@ -2367,8 +2428,10 @@ impl PagedKvLayer {
         let end = valid_range.end;
 
         #[cfg(target_arch = "aarch64")]
-        let use_neon_sdot = matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
-            && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
+        let use_neon_sdot = matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
             && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("dotprod");
 
@@ -2626,8 +2689,10 @@ impl PagedKvLayer {
         let end = valid_range.end;
 
         #[cfg(target_arch = "aarch64")]
-        let use_neon_sdot = matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
-            && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
+        let use_neon_sdot = matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
             && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("dotprod");
 
@@ -2821,6 +2886,21 @@ impl PagedKvLayer {
     pub fn clear(&mut self) {
         self.tokens_written = 0;
         self.evicted_before = 0;
+    }
+
+    /// Cryptographically zeroize all resident KV pages, release their backing
+    /// heap allocations, zeroize sequence counters, and zeroize
+    /// `large_encode_scratch` in-place (preserving `large_encode_scratch.len()`
+    /// so rotated KV encoding remains valid if this layer is reused).
+    pub fn zeroize_and_clear(&mut self) {
+        for page in &mut self.pages {
+            page.zeroize_and_clear();
+        }
+        self.pages.clear();
+        self.pages.shrink_to_fit();
+        self.tokens_written.zeroize();
+        self.evicted_before.zeroize();
+        self.large_encode_scratch.as_mut_slice().zeroize();
     }
 
     /// Release all pages beyond the currently active token slots back to the
@@ -3119,7 +3199,10 @@ pub fn fwht_normalized_inplace_simd(
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && block_size >= 16
             && std::arch::is_aarch64_feature_detected!("neon")
         {
@@ -3442,7 +3525,10 @@ pub fn vec_dot_q2_0_lloyd_f32(q2_bytes: &[u8], x: &[f32], isa: CpuIsa) -> Result
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON checked above and slice lengths verified for `n_blocks`.
@@ -3507,7 +3593,10 @@ pub fn axpy_q2_0_lloyd_f32(
         #[cfg(target_arch = "aarch64")]
         let used_neon = if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON checked above and `full_blocks` bounds verified.
@@ -4794,6 +4883,20 @@ impl KvCache {
         }
     }
 
+    /// Cryptographically zeroize all KV pages, scratch buffers, and recurrent
+    /// states across every layer, freeing KV page heap allocations and
+    /// resetting `seq_len` to `0` while keeping the cache valid for reuse.
+    pub fn zeroize_and_clear(&mut self) {
+        self.seq_len.zeroize();
+        for layer in &mut self.layers {
+            match layer {
+                LayerStorage::Attention(attn) => attn.zeroize_and_clear(),
+                LayerStorage::ShortConv(sc) => sc.zeroize_and_clear(),
+                LayerStorage::GatedDeltaNet(gdn) => gdn.zeroize_and_clear(),
+            }
+        }
+    }
+
     /// Release all unused KV pages across every attention layer back to the
     /// allocator.
     pub fn shrink_to_fit(&mut self) {
@@ -5337,6 +5440,44 @@ impl KvPrefixCheckpoint {
             };
             acc.saturating_add(bytes)
         })
+    }
+
+    /// Cryptographically zeroize all SWA ring pages and recurrent state
+    /// snapshots retained in this checkpoint and reset its counters to zero.
+    pub fn zeroize_and_clear(&mut self) {
+        self.seq_len.zeroize();
+        self.token_hash.zeroize();
+        for layer in &mut self.layers {
+            match layer {
+                LayerCheckpoint::FullAttention { tokens_written } => {
+                    tokens_written.zeroize();
+                }
+                LayerCheckpoint::SlidingWindow {
+                    tokens_written,
+                    evicted_before,
+                    pages,
+                    ..
+                } => {
+                    for page in pages.iter_mut() {
+                        page.zeroize_and_clear();
+                    }
+                    pages.clear();
+                    pages.shrink_to_fit();
+                    tokens_written.zeroize();
+                    evicted_before.zeroize();
+                }
+                LayerCheckpoint::ShortConv(sc) => sc.zeroize_and_clear(),
+                LayerCheckpoint::GatedDeltaNet(gdn) => gdn.zeroize_and_clear(),
+            }
+        }
+        self.layers.clear();
+        self.layers.shrink_to_fit();
+    }
+}
+
+impl Drop for KvPrefixCheckpoint {
+    fn drop(&mut self) {
+        self.zeroize_and_clear();
     }
 }
 
@@ -7421,6 +7562,182 @@ mod tests {
                     us_per_head,
                 );
             }
+        }
+    }
+
+    #[test]
+    fn kv_cache_zeroize_and_clear_wipes_all_precisions_and_remains_reusable() {
+        let isa = detect_cpu_isa();
+        for prec in [
+            KvPrecision::F32,
+            KvPrecision::F16,
+            KvPrecision::Q8_0,
+            KvPrecision::RotatedQ4_0,
+        ] {
+            // Include a head_dim > STACK_HEAD_SCRATCH_CAP (512) layer so `large_encode_scratch`
+            // is allocated and exercised on RotatedQ4_0.
+            let specs = vec![
+                KvLayerSpec::sliding_window(0, 2, 64, 4),
+                KvLayerSpec::full_attention(1, 2, 768),
+                KvLayerSpec::short_conv(2, 16, 4),
+                KvLayerSpec::gated_delta_net(3, 16, 4, 2, 8, 8),
+            ];
+            let mut cache = KvCache::new(specs, 32, prec).unwrap();
+
+            for pos in 0..6 {
+                let k0 = synthetic_vec(2 * 64, pos + 1);
+                let v0 = synthetic_vec(2 * 64, pos + 11);
+                cache.append_kv(0, pos, &k0, &v0).unwrap();
+
+                let k1 = synthetic_vec(2 * 768, pos + 21);
+                let v1 = synthetic_vec(2 * 768, pos + 31);
+                cache.append_kv(1, pos, &k1, &v1).unwrap();
+            }
+            cache
+                .shortconv_state_mut(2)
+                .unwrap()
+                .push(&synthetic_vec(16, 77))
+                .unwrap();
+            let gdn = cache.gdn_state_mut(3).unwrap();
+            gdn.state_slice_mut().fill(3.25);
+            gdn.conv_mut().push(&synthetic_vec(16, 88)).unwrap();
+
+            // Corrupt/populate large_encode_scratch explicitly to verify volatile zeroize
+            // without changing its length.
+            let expected_large_scratch_len =
+                cache.attention_layer(1).unwrap().large_encode_scratch.len();
+            if expected_large_scratch_len > 0 {
+                cache
+                    .attention_layer_mut(1)
+                    .unwrap()
+                    .large_encode_scratch
+                    .fill(9.5);
+            }
+
+            let mut ckpt = cache.capture_prefix_checkpoint_with_hash(0xdead_beef_cafe_1234);
+            assert_eq!(ckpt.seq_len(), 6);
+            assert!(ckpt.measured_bytes() > 0);
+            assert!(cache.stats().allocated_bytes > 0);
+            assert_eq!(cache.seq_len(), 6);
+
+            // Capture raw page bytes check on an individual KvPage clone before zeroizing.
+            let mut standalone_page = cache.attention_layer(0).unwrap().pages[0].clone();
+            standalone_page.zeroize_and_clear();
+            match &standalone_page.data {
+                KvPageData::F32 { k, v } => {
+                    assert!(k.is_empty() && v.is_empty());
+                }
+                KvPageData::F16 { k, v } => {
+                    assert!(k.is_empty() && v.is_empty());
+                }
+                KvPageData::Bytes { k, v } => {
+                    assert!(k.is_empty() && v.is_empty());
+                }
+            }
+            assert_eq!(standalone_page.token_capacity(), 0);
+
+            // Zeroize checkpoint and verify all fields/buffers cleared.
+            ckpt.zeroize_and_clear();
+            assert_eq!(ckpt.seq_len(), 0);
+            assert_eq!(ckpt.token_hash(), 0);
+            assert_eq!(ckpt.measured_bytes(), 0);
+
+            // Zeroize whole KvCache and verify attention pages are freed while fixed
+            // recurrent buffers and `large_encode_scratch` remain allocated and zeroized.
+            cache.zeroize_and_clear();
+            assert_eq!(cache.seq_len(), 0);
+            let st = cache.stats();
+            assert_eq!(st.pages_allocated, 0);
+            assert_eq!(
+                st.allocated_bytes,
+                st.recurrent_state_bytes + expected_large_scratch_len * std::mem::size_of::<f32>()
+            );
+            assert_eq!(cache.attention_layer(0).unwrap().pages.len(), 0);
+            assert_eq!(cache.attention_layer(1).unwrap().pages.len(), 0);
+            assert_eq!(
+                cache.attention_layer(1).unwrap().large_encode_scratch.len(),
+                expected_large_scratch_len
+            );
+            assert!(cache
+                .attention_layer(1)
+                .unwrap()
+                .large_encode_scratch
+                .iter()
+                .all(|&v| v == 0.0));
+            let sc = cache.shortconv_state(2).unwrap();
+            assert_eq!(sc.cursor(), 0);
+            assert!(sc.as_slice().iter().all(|&v| v == 0.0));
+            let gdn_after = cache.gdn_state(3).unwrap();
+            assert_eq!(gdn_after.conv().cursor(), 0);
+            assert!(gdn_after.state_slice().iter().all(|&v| v == 0.0));
+            assert!(gdn_after.conv().as_slice().iter().all(|&v| v == 0.0));
+
+            // Verify KvCache remains cleanly reusable after zeroize_and_clear().
+            let k0_new = synthetic_vec(2 * 64, 501);
+            let v0_new = synthetic_vec(2 * 64, 502);
+            cache.append_kv(0, 0, &k0_new, &v0_new).unwrap();
+            let k1_new = synthetic_vec(2 * 768, 503);
+            let v1_new = synthetic_vec(2 * 768, 504);
+            cache.append_kv(1, 0, &k1_new, &v1_new).unwrap();
+            assert_eq!(cache.seq_len(), 1);
+
+            let q_head = synthetic_vec(768, 600);
+            let mut out = vec![0.0f32; 768];
+            let mut scratch = vec![0.0f32; cache.required_scratch_len()];
+            cache
+                .attention_layer(1)
+                .unwrap()
+                .flash_attention_head(0..1, 0, &q_head, 1.0, None, &mut out, &mut scratch, isa)
+                .unwrap();
+            assert!(out.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn kv_cache_zeroize_and_clear_empty_is_idempotent() {
+        for prec in [
+            KvPrecision::F32,
+            KvPrecision::F16,
+            KvPrecision::Q8_0,
+            KvPrecision::RotatedQ4_0,
+        ] {
+            let specs = vec![
+                KvLayerSpec::sliding_window(0, 2, 64, 4),
+                KvLayerSpec::full_attention(1, 2, 64),
+                KvLayerSpec::short_conv(2, 16, 4),
+                KvLayerSpec::gated_delta_net(3, 16, 4, 2, 8, 8),
+            ];
+            let mut cache = KvCache::new(specs, 16, prec).unwrap();
+            let baseline_bytes = cache.stats().allocated_bytes;
+
+            cache.zeroize_and_clear();
+            cache.zeroize_and_clear();
+            assert_eq!(cache.seq_len(), 0);
+            assert_eq!(cache.stats().pages_allocated, 0);
+            assert_eq!(cache.stats().allocated_bytes, baseline_bytes);
+
+            let mut empty_ckpt = cache.capture_prefix_checkpoint_with_hash(0);
+            empty_ckpt.zeroize_and_clear();
+            empty_ckpt.zeroize_and_clear();
+            assert_eq!(empty_ckpt.seq_len(), 0);
+            assert_eq!(empty_ckpt.token_hash(), 0);
+            assert_eq!(empty_ckpt.measured_bytes(), 0);
+            drop(empty_ckpt);
+
+            let mut empty_page = KvPage::new(4, 2, 64, prec).unwrap();
+            empty_page.zeroize_and_clear();
+            empty_page.zeroize_and_clear();
+            assert_eq!(empty_page.token_capacity(), 0);
+            assert_eq!(empty_page.allocated_bytes(), 0);
+            drop(empty_page);
+
+            // Cache remains usable after idempotent empty zeroize_and_clear calls.
+            let k = synthetic_vec(2 * 64, 13);
+            let v = synthetic_vec(2 * 64, 29);
+            cache.append_kv(0, 0, &k, &v).unwrap();
+            cache.append_kv(1, 0, &k, &v).unwrap();
+            assert_eq!(cache.seq_len(), 1);
+            assert!(cache.stats().pages_allocated > 0);
         }
     }
 }

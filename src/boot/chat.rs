@@ -229,7 +229,8 @@ pub fn onboarding_advisory_timeout(
         crate::engine::ComputeBackendKind::CpuSimd => std::time::Duration::from_secs(20),
         crate::engine::ComputeBackendKind::AppleMetal
         | crate::engine::ComputeBackendKind::NvidiaCuda
-        | crate::engine::ComputeBackendKind::AmdMlirHip => std::time::Duration::from_secs(8),
+        | crate::engine::ComputeBackendKind::AmdMlirHip
+        | crate::engine::ComputeBackendKind::Vulkan => std::time::Duration::from_secs(8),
     }
 }
 

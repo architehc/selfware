@@ -10,6 +10,7 @@
 #ifndef SELFWARE_MOBILE_H
 #define SELFWARE_MOBILE_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -217,6 +218,191 @@ char *sw_mobile_jepa_suggest_next_steps(
 );
 
 /**
+ * Update the runtime's cached native hardware peripheral inventory reported by iOS or Android.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_peripherals_update_inventory(
+    SwMobileHandle *handle,
+    const char *inventory_json_utf8
+);
+
+/**
+ * Authorize a zero-trust peripheral capability grant (`PeripheralGrant` JSON) for a Micro-App.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_peripherals_authorize(
+    SwMobileHandle *handle,
+    const char *grant_json_utf8
+);
+
+/**
+ * Evaluate whether a Micro-App is authorized to execute a typed `PeripheralCommand` JSON
+ * before calling native iOS/Android hardware APIs.
+ *
+ * @param usb_vid_i32 Negative when not applicable, or `0..=65535` for USB Host commands.
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_peripherals_authorize_command(
+    SwMobileHandle *handle,
+    const char *app_id_utf8,
+    const char *command_json_utf8,
+    uint64_t now_ms,
+    uint8_t is_foreground,
+    int32_t usb_vid_i32
+);
+
+/**
+ * Revoke peripheral capability grants for a single Micro-App, or pass `NULL`/empty
+ * `app_id_utf8` to trigger the instant panic kill-switch across all Micro-Apps.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_peripherals_revoke(
+    SwMobileHandle *handle,
+    const char *app_id_utf8
+);
+
+/**
+ * Return active peripheral grants, cached inventory, and bounded zero-PII audit ledger as JSON.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_peripherals_audit_json(SwMobileHandle *handle);
+
+/**
+ * Enable or disable a hardware peripheral interface globally (`app_id_utf8` is NULL, empty,
+ * or `"*"`) or for a specific Micro-App, or pass `"*"` for `interface_id_utf8` to toggle all
+ * 12 interfaces at once.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_set_interface_enabled(
+    SwMobileHandle *handle,
+    const char *app_id_utf8,
+    const char *interface_id_utf8,
+    bool enabled
+);
+
+/**
+ * Inspect all 12 peripheral interface user toggles, active grants, availability statuses,
+ * and mapped agent tools (globally or scoped to `app_id_utf8`) as JSON (`0 B` egress).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_get_interface_toggles_json(
+    SwMobileHandle *handle,
+    const char *app_id_utf8
+);
+
+/**
+ * Build a device-specific, policy-aware phone-tooling system prompt and structured capability
+ * counts from `capability_map_json_or_null` (or the cached inventory/profile when NULL) merged
+ * with live user toggles and grants for `app_id_or_null`.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_build_device_prompt_json(
+    SwMobileHandle *handle,
+    const char *capability_map_json_or_null,
+    const char *app_id_or_null
+);
+
+/**
+ * Recommend a least-privilege peripheral capability set for a natural-language prompt.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_peripherals_recommend_json(const char *prompt_utf8);
+
+/**
+ * Decode a Bluetooth SIG GATT characteristic payload (`0x2A37`, `0x2A19`, `0x2A9D`, `0x2A1C`)
+ * from hex into typed JSON.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_peripherals_decode_ble_json(
+    const char *char_uuid_utf8,
+    const char *payload_hex_utf8
+);
+
+/**
+ * Decode an NFC Forum NDEF 1.0 binary message from hex into typed JSON records.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_peripherals_decode_ndef_json(const char *payload_hex_utf8);
+
+/**
+ * Run the pure-Rust peripheral HAL micro-benchmark suite (policy checks, panic kill-switch,
+ * BLE GATT binary decoders, NFC NDEF codec, USB validation, prompt recommender) and return
+ * measured nanosecond latencies (`mean_ns`, `p50_ns`, `p95_ns`, `p99_ns`, `ops_per_sec`) as JSON.
+ *
+ * Pass `0` for the default iteration count (`1000`).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_peripherals_benchmark_json(uint32_t iterations);
+
+/**
+ * List all 3 built-in persona profiles (`elaine_fox`, `neon`, `sable`) with
+ * on-device voice/model system pre-prompts, compact builder tone hints, and
+ * Architectural Light + Dark accent hex tokens as JSON.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_list_personas_json(void);
+
+/**
+ * Set the active persona (`"elaine_fox"`, `"neon"`, or `"sable"`) on `handle`
+ * and return `{ "ok": true, "active_persona": ..., "profile": { ... } }` JSON.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_set_persona(
+    SwMobileHandle *handle,
+    const char *persona_id_utf8
+);
+
+/**
+ * Render context-aware under-mascot micro-copy (`caption`, `compact_hint`, `voice_ack`,
+ * `system_pre_prompt`, `builder_speak_tone_hint`, and accent hex tokens) from a
+ * `PersonaCopyRequest` JSON payload.
+ *
+ * If `handle` is non-null and `"persona_id"` is omitted in `context_json_utf8`, uses
+ * the handle's `active_persona`. If `handle` is `NULL`, falls back to `"elaine_fox"`
+ * unless `"persona_id"` is specified in `context_json_utf8`.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_render_persona_copy_json(
+    SwMobileHandle *handle,
+    const char *context_json_utf8
+);
+
+/**
+ * Record the latest native OS battery/current/thermal/RAM snapshot inside the runtime handle.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_record_energy_snapshot(
+    SwMobileHandle *handle,
+    const char *snapshot_json_utf8
+);
+
+/**
+ * Evaluate feasibility and (when feasible and GGUF weights exist on disk) benchmark a local
+ * model (`functiongemma-270m-it`, `lfm3-1.7b-gsq-1gb`, `lfm3-1.7b-gsq-slq`,
+ * `ternary-bonsai-2.5-27b-ptq1`, or `inkling-2-mini-gsq-rco-q2k-xl`).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_benchmark_model_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
  * Free a UTF-8 C string returned by any `sw_mobile_*` function. Safe on `NULL`.
  */
 void sw_mobile_free_string(char *ptr);
@@ -225,6 +411,456 @@ void sw_mobile_free_string(char *ptr);
  * Destroy a `SwMobileHandle` and zeroize its in-memory encryption key. Safe on `NULL`.
  */
 void sw_mobile_destroy(SwMobileHandle *handle);
+
+/**
+ * Probe MedGemma 2 4B (E4B) hardware RAM/thermal capability, residency policy,
+ * inference mode (`neural_live` or `deterministic_fallback`), and HAI-DEF notice
+ * (`0 B` cloud egress).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_health_capability_json(const SwMobileHandle *handle);
+
+/**
+ * Execute an on-device MedGemma 2 4B (E4B) private health and self-diagnostics
+ * interaction (`ephemeral_burn` or `encrypted_local_timeline`) with `0 B` cloud egress.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_health_interact_json(
+    SwMobileHandle *handle,
+    const char *request_json
+);
+
+/**
+ * Explicitly burn and zeroize any active ephemeral health session, calibration
+ * profile, and engine KV/scratch buffers while preserving encrypted timeline records.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_health_burn_ephemeral_json(SwMobileHandle *handle);
+
+/**
+ * List non-destroyed encrypted local health timeline records sorted canonically.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_health_list_records_json(const SwMobileHandle *handle);
+
+/**
+ * Selectively delete one record by `record_id` from the encrypted health timeline,
+ * atomically re-encrypting with a fresh nonce and zeroizing plaintext buffers.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_health_delete_record_json(
+    SwMobileHandle *handle,
+    const char *record_id
+);
+
+/**
+ * Deterministically regenerate a boring historical health overview (`temperature=0.0`,
+ * `seed=42`, `<|think|>` omitted) over remaining non-destroyed encrypted timeline records.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_health_regenerate_overview_json(SwMobileHandle *handle);
+
+/**
+ * Execute a single decisive cryptographic wipe of all encrypted health records,
+ * snapshots, active ephemeral/KV buffers, and the Rust-held 32-byte vault key.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_health_wipe_all_json(SwMobileHandle *handle);
+
+/**
+ * Export an authenticated, encrypted local health timeline snapshot sealed under an
+ * offline user-held Post-Quantum recovery key (`0 B` cloud egress, zero cloud escrow).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_health_export_snapshot_json(
+    const SwMobileHandle *handle,
+    const char *recovery_key_hex
+);
+
+/**
+ * Verify and restore an exported Post-Quantum encrypted timeline snapshot onto the
+ * current vault handle (`0 B` cloud egress).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_health_restore_snapshot_json(
+    SwMobileHandle *handle,
+    const char *snapshot_json,
+    const char *recovery_key_hex
+);
+
+/**
+ * Create a new encrypted virtual workspace initialized on branch `"main"`.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_workspace_create(
+    SwMobileHandle *handle,
+    const char *workspace_id,
+    const char *description_or_null
+);
+
+/**
+ * List all encrypted virtual workspaces, their active branch, head commit, and dirty state.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_workspace_list_json(SwMobileHandle *handle);
+
+/**
+ * Switch the active virtual workspace in the encrypted registry.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_workspace_switch(
+    SwMobileHandle *handle,
+    const char *workspace_id
+);
+
+/**
+ * Write UTF-8 content to `rel_path` inside `workspace_id`, encrypting as a content-addressed blob.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_workspace_write_file(
+    SwMobileHandle *handle,
+    const char *workspace_id,
+    const char *rel_path,
+    const char *content_utf8
+);
+
+/**
+ * Decrypt and read a UTF-8 file from `rel_path` inside `workspace_id`.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_workspace_read_file(
+    SwMobileHandle *handle,
+    const char *workspace_id,
+    const char *rel_path
+);
+
+/**
+ * List sorted files currently in the working tree of `workspace_id`.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_workspace_list_files_json(
+    SwMobileHandle *handle,
+    const char *workspace_id
+);
+
+/**
+ * Create an encrypted commit checkpoint on the active branch of `workspace_id`.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_workspace_commit(
+    SwMobileHandle *handle,
+    const char *workspace_id,
+    const char *message
+);
+
+/**
+ * Create a new branch in `workspace_id` pointing at the active branch's head commit.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_workspace_branch_create(
+    SwMobileHandle *handle,
+    const char *workspace_id,
+    const char *branch_name
+);
+
+/**
+ * Switch the active branch in `workspace_id` (requires a clean working tree).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_workspace_branch_switch(
+    SwMobileHandle *handle,
+    const char *workspace_id,
+    const char *branch_name
+);
+
+/**
+ * Atomically roll back `workspace_id` to `target_commit_or_branch`.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_workspace_rollback(
+    SwMobileHandle *handle,
+    const char *workspace_id,
+    const char *target_commit_or_branch
+);
+
+/**
+ * Retrieve the active branch's commit log (newest-first) for `workspace_id`.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_workspace_log_json(
+    SwMobileHandle *handle,
+    const char *workspace_id
+);
+
+/**
+ * Probe live device metrics (RAM or physical iOS Jetsam, free storage via statvfs,
+ * SoC/accelerators, thermal state) and evaluate compatibility across all 10 pinned
+ * 4 GB, 27 B, Inkling-2-Mini, and MedGemma 2 E4B artifacts (UD-Q4_K_XL, UD-Q3_K_XL,
+ * UD-Q2_K_XL, UD-IQ2_M, and mmproj-F16.gguf).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_evaluate_model_compatibility_json(
+    SwMobileHandle *handle,
+    const char *probe_override_json_or_null,
+    const char *models_dir_or_null,
+    uint32_t context_len
+);
+
+/**
+ * List all 6 sovereign medical mini-app templates with HAL firewall postures,
+ * layout-lock / burn capabilities, deterministic math metadata, and device-specific
+ * model tier routing (`MedGemma2E4b` >= 8 GB vs `4 GB` fallback).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_list_medical_templates_json(const SwMobileHandle *handle);
+
+/**
+ * Execute compiled deterministic clinical math (`pediatric_fever_guidance`,
+ * `polypharmacy_lockout`, `cardiometabolic_unit_normalize`), Elder EOB HAL
+ * firewall/scam inspection (`elder_shield_assess`), or burnable confidant
+ * cryptographic wipe (`burn_confidant_session`) with `0 B` cloud egress.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_clinical_math_json(
+    SwMobileHandle *handle,
+    const char *request_json
+);
+
+/**
+ * Select the optimal clinical inference tier (`MedGemma2E4b` on eligible >= 8 GB
+ * devices vs `4 GB` small-model fallback below 8 GB / Jetsam / Critical thermal)
+ * and report `mmproj-F16.gguf` multimodal co-residency feasibility.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_select_clinical_model_tier_json(
+    const SwMobileHandle *handle,
+    const char *probe_json_or_null
+);
+
+/**
+ * Deterministically detect whether a voice/text creation prompt omitted an important
+ * currency, measurement unit, or time window (`< 50 us`, `0 B` cloud egress).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_detect_clarification_json(
+    const char *instruction_utf8,
+    const char *app_id_utf8,
+    const char *locale_currency_or_null
+);
+
+/**
+ * Atomically apply a user's quick-pick clarification chip to an installed Micro-App
+ * in the encrypted vault (with automatic rollback snapshot and `layout_lock` enforcement).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_apply_clarification_json(
+    SwMobileHandle *handle,
+    const char *app_id_utf8,
+    const char *domain_utf8,
+    const char *choice_id_utf8
+);
+
+/**
+ * Compute a normalized, contrast-clamped `AmbientCurveBackdrop` JSON object from a
+ * local JSON array of finite numbers (`0 B` cloud egress).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_compute_ambient_curve_json(
+    const char *values_json_utf8,
+    const char *subject_or_null,
+    const char *window_label_or_null
+);
+
+/**
+ * Free a byte buffer allocated by `sw_mobile_social_strip_image_metadata`.
+ * Safe to call with `NULL` or `len == 0`.
+ */
+void sw_mobile_free_bytes(uint8_t *ptr, size_t len);
+
+/**
+ * Scrub outbound text and optional JPEG/PNG image attachment for air-gapped OS Share Sheet
+ * handoff (`0 B` egress), hard-blocking BIP-39 seeds, private keys, Bearer/API tokens,
+ * offline PQ recovery keys, and MedGemma clinical transcripts/PHI.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_social_prepare_share_json(
+    const SwMobileHandle *handle,
+    const char *payload_json_utf8
+);
+
+/**
+ * Strip JPEG EXIF/GPS/XMP/IPTC/COM and PNG `eXIf`/`tEXt`/`zTXt`/`iTXt`/`tIME` metadata
+ * chunks in pure Rust (`0 B` egress).
+ *
+ * Returns stripped chunk count (`>= 0`) on success, or `< 0` on error.
+ * Caller must free `*out_bytes` with `sw_mobile_free_bytes(*out_bytes, *out_len)`.
+ */
+int32_t sw_mobile_social_strip_image_metadata(
+    const uint8_t *bytes,
+    size_t len,
+    uint8_t **out_bytes,
+    size_t *out_len
+);
+
+/**
+ * Register a bounded, user-confirmed read-only `SocialReadOnlyGrant` (and optional
+ * `Zeroizing` RAM-only BYO Bearer token) in the Sacred-Space Social Airlock.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_social_grant_readonly_json(
+    SwMobileHandle *handle,
+    const char *grant_json_utf8
+);
+
+/**
+ * Validate a strict `GET`-only Social Airlock fetch request against grant expiry,
+ * daily anti-addiction pull cap, channel endpoint allowlist, and SSRF hardening.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_social_authorize_fetch_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
+ * Parse raw untrusted feed bytes (X API v2 JSON, RSS/Atom XML, Bluesky JSON, Nostr JSON),
+ * strip prompt-injection/BiDi/ZWSP/Tag/tracking artifacts into RAM quarantine, and return
+ * a strictly `tools = []` calm-digest prompt envelope.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_social_ingest_and_build_digest_prompt_json(
+    SwMobileHandle *handle,
+    const char *channel_utf8,
+    const char *raw_body_utf8
+);
+
+/**
+ * Instant Panic Kill-Switch & Shred for the Social Airlock: zeroes all in-RAM `Zeroizing`
+ * BYO tokens, revokes all social grants, and wipes `SocialQuarantineStore` (`0 B` egress).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_social_panic_wipe(SwMobileHandle *handle);
+
+/**
+ * Load or provision the device's persistent NIST FIPS 203 (`ML-KEM-768`) + FIPS 204
+ * (`ML-DSA-65`) Post-Quantum identity sealed inside the encrypted vault (`0 B` cloud egress).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_pq_identity_get_or_create_json(SwMobileHandle *handle);
+
+/**
+ * Export the offline user-held BIP-350 Bech32m Post-Quantum recovery key (`swpq1...`)
+ * for this device's persistent identity (`0 B` cloud egress, zero cloud escrow).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_pq_export_recovery_key_json(SwMobileHandle *handle);
+
+/**
+ * Validate an offline `swpq1...` Bech32m recovery key checksum and return its non-secret
+ * fingerprint and derived public-key SHA-256 digests (`0 B` cloud egress).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_pq_verify_recovery_key_json(const char *swpq_key_utf8);
+
+/**
+ * Deterministically recover a FIPS 203/204 Post-Quantum device identity from an offline
+ * `swpq1...` Bech32m key and seal it into the current device's vault (`0 B` cloud egress).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_pq_recover_identity_json(
+    SwMobileHandle *handle,
+    const char *swpq_key_utf8
+);
+
+/**
+ * Sign a UTF-8 challenge with the device's NIST FIPS 204 `ML-DSA-65` key (`3,309 B`).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_pq_sign_challenge_json(
+    SwMobileHandle *handle,
+    const char *message_utf8,
+    const char *context_or_null
+);
+
+/**
+ * Verify a NIST FIPS 204 `ML-DSA-65` signature (`0 B` cloud egress).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_pq_verify_signature_json(
+    const char *verifying_key_hex_utf8,
+    const char *message_utf8,
+    const char *context_or_null,
+    const char *signature_hex_utf8
+);
+
+/**
+ * Seal a UTF-8 payload into a portable `SWMV` v2 envelope (`ML-KEM-768` + `AES-256-GCM` +
+ * `ML-DSA-65`, `0 B` cloud egress).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_pq_seal_backup_json(
+    SwMobileHandle *handle,
+    const char *plaintext_utf8,
+    const char *aad_label_or_null
+);
+
+/**
+ * Verify and decrypt a portable `SWMV` v2 (`ML-KEM-768` + `AES-256-GCM` + `ML-DSA-65`)
+ * backup envelope using the active or recovered Post-Quantum identity (`0 B` cloud egress).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_pq_open_backup_json(
+    SwMobileHandle *handle,
+    const char *envelope_json_utf8
+);
+
+/**
+ * 1-tap cryptographic key shred for the device's Post-Quantum identity root and Social
+ * Airlock (`0 B` cloud egress). Caller should also delete platform Keychain/Keystore keys.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_pq_shred_identity_json(SwMobileHandle *handle);
 
 #ifdef __cplusplus
 }

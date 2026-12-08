@@ -3,9 +3,9 @@
 //! Executes declared local [`SwlAction`] transitions against AES-256-GCM
 //! encrypted `data.enc` stores while enforcing [`crate::micro_app::SwlMobileWorkflow`] guardrails
 //! BEFORE every mutation, and computes [`RenderedAppState`] deterministically
-//! for all 24 declarative 120 Hz native widgets (`Metric`, `ProgressBar`,
+//! for all 25 declarative 120 Hz native widgets (`Metric`, `ProgressBar`,
 //! `LineChart`, `BarChart`, `List`, `Checklist`, `Table`, `TabGroup`,
-//! `SearchBar`, etc.).
+//! `Grid`, `SearchBar`, etc.).
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -18,11 +18,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+use crate::layout::AppLayoutTemplate;
 use crate::micro_app::{
-    compute_local_summary, evaluate_guardrails, validate_app_id, ExportFormat, MicroAppBundle,
-    MicroAppError, SwlAction, UiNode,
+    check_identifier_field_for_runtime, check_safe_text_for_runtime, compute_local_summary,
+    evaluate_guardrails, validate_app_id, ExportFormat, MicroAppBundle, MicroAppError, SwlAction,
+    UiNode,
 };
+use crate::peripherals::{
+    PeripheralCommand, PeripheralInterface, PeripheralPolicyEngine, PeripheralPolicyError,
+};
+use crate::privacy::PrivacyMode;
 use crate::vault::{EncryptedVault, MicroAppDataStore, VaultError};
+use crate::voice_router::resolve_peripheral_tool_alias;
 
 static RECORD_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -69,6 +76,21 @@ pub enum RuntimeError {
         /// Underlying error reason.
         reason: String,
     },
+    /// Hardware peripheral policy engine rejected access (e.g. disabled by user or ungranted).
+    #[error("peripheral policy denied: {0}")]
+    PeripheralPolicy(#[from] PeripheralPolicyError),
+    /// Hardware Abstraction Layer (HAL) firewall blocked an unsafe capability or URI.
+    #[error("HAL firewall blocked ({reason_code}): {message}")]
+    FirewallBlocked {
+        /// Machine-readable reason code (e.g., `"hal_firewall_blocked"`).
+        reason_code: String,
+        /// Blocked target name or URI scheme.
+        target: String,
+        /// Detailed firewall rejection explanation.
+        message: String,
+        /// Underlying reason text.
+        reason: String,
+    },
 }
 
 /// Action dispatch request sent from SwiftUI / Jetpack Compose / voice router.
@@ -97,6 +119,9 @@ pub struct RenderedAppState {
     /// Optional validated hex accent color (`#RRGGBB`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accent_hex: Option<String>,
+    /// Optional declarative app layout template preset propagated from [`MicroAppBundle`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_template: Option<AppLayoutTemplate>,
     /// Currently selected tab identifier (when the bundle contains a [`UiNode::TabGroup`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_tab_id: Option<String>,
@@ -131,6 +156,14 @@ pub struct ActionDispatchResult {
     pub export_path: Option<String>,
 }
 
+/// Returns the current Unix timestamp in milliseconds (saturating at `0`).
+pub fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
 /// Execute a declared [`SwlAction`] against the encrypted vault, enforce SWL
 /// guardrails before mutation, persist `data.enc` atomically, and return fresh
 /// [`RenderedAppState`].
@@ -139,7 +172,52 @@ pub fn execute_action(
     bundle: &MicroAppBundle,
     req: &ActionDispatchRequest,
 ) -> Result<ActionDispatchResult, RuntimeError> {
+    execute_action_with_peripherals(
+        vault,
+        bundle,
+        req,
+        None,
+        current_unix_ms(),
+        true,
+        PrivacyMode::SovereignDeviceOnly,
+    )
+}
+
+/// Execute a declared [`SwlAction`] against the encrypted vault with live
+/// [`PeripheralPolicyEngine`] enforcement for [`SwlAction::InvokePeripheral`].
+pub fn execute_action_with_peripherals(
+    vault: &EncryptedVault,
+    bundle: &MicroAppBundle,
+    req: &ActionDispatchRequest,
+    peripherals: Option<&mut PeripheralPolicyEngine>,
+    now_ms: u64,
+    is_foreground: bool,
+    privacy_mode: PrivacyMode,
+) -> Result<ActionDispatchResult, RuntimeError> {
     validate_app_id(&bundle.id)?;
+    if bundle.id == crate::medical_templates::MedicalTemplateId::ElderEobScamShield.as_str() {
+        if let Err(crate::medical_templates::MedicalTemplateError::HalFirewallBlocked {
+            target,
+            reason,
+        }) = crate::medical_templates::validate_elder_shield_action(
+            Some(&req.action_id),
+            &req.action_id,
+        )
+        .and_then(|_| {
+            crate::medical_templates::validate_elder_shield_json_value(&Value::String(
+                req.action_id.clone(),
+            ))
+        })
+        .and_then(|_| crate::medical_templates::validate_elder_shield_inputs(&req.inputs))
+        {
+            return Err(RuntimeError::FirewallBlocked {
+                reason_code: "hal_firewall_blocked".to_string(),
+                message: format!("{target}: {reason}"),
+                target,
+                reason,
+            });
+        }
+    }
     let action = bundle
         .swl_workflow
         .actions
@@ -149,6 +227,21 @@ pub fn execute_action(
             app_id: bundle.id.clone(),
             action_id: req.action_id.clone(),
         })?;
+
+    if bundle.id == crate::medical_templates::MedicalTemplateId::ElderEobScamShield.as_str() {
+        if let Err(crate::medical_templates::MedicalTemplateError::HalFirewallBlocked {
+            target,
+            reason,
+        }) = crate::medical_templates::validate_elder_shield_dispatch(action, &req.inputs)
+        {
+            return Err(RuntimeError::FirewallBlocked {
+                reason_code: "hal_firewall_blocked".to_string(),
+                message: format!("{target}: {reason}"),
+                target,
+                reason,
+            });
+        }
+    }
 
     let mut store = vault.load_data(&bundle.id)?;
     let mut mutated = false;
@@ -428,6 +521,121 @@ pub fn execute_action(
                 export_collection_sandboxed(vault, &bundle.id, collection, *format, records)?;
             export_path = Some(exported.display().to_string());
         }
+        SwlAction::InvokePeripheral {
+            interface,
+            command,
+            payload_json,
+            target_state_key,
+            ..
+        } => {
+            let iface = PeripheralInterface::from_wire(interface).ok_or_else(|| {
+                RuntimeError::InvalidInput {
+                    field: "interface".to_string(),
+                    reason: format!("unknown peripheral interface '{interface}'"),
+                }
+            })?;
+            check_identifier_field_for_runtime("command", command)?;
+            if let Some((_, tool_iface)) = resolve_peripheral_tool_alias(command) {
+                if tool_iface != iface {
+                    return Err(RuntimeError::InvalidInput {
+                        field: "command".to_string(),
+                        reason: format!(
+                            "peripheral tool '{command}' targets '{tool_iface}', not '{iface}'"
+                        ),
+                    });
+                }
+            }
+            check_safe_text_for_runtime("payload_json", payload_json, privacy_mode)?;
+            if let Some(state_key) = target_state_key {
+                check_identifier_field_for_runtime("target_state_key", state_key)?;
+            }
+            let payload_val: Value = if payload_json.trim().is_empty() {
+                Value::Object(Map::new())
+            } else {
+                serde_json::from_str(payload_json).map_err(|err| RuntimeError::InvalidInput {
+                    field: "payload_json".to_string(),
+                    reason: format!("invalid peripheral JSON payload: {err}"),
+                })?
+            };
+
+            let ble_service_opt = payload_val
+                .get("service_uuid")
+                .and_then(Value::as_str)
+                .or_else(|| req.inputs.get("service_uuid").and_then(Value::as_str));
+            let usb_vid_opt = payload_val
+                .get("usb_vid")
+                .and_then(Value::as_u64)
+                .or_else(|| req.inputs.get("usb_vid").and_then(Value::as_u64))
+                .and_then(|v| u16::try_from(v).ok());
+
+            let Some(engine) = peripherals else {
+                return Err(RuntimeError::PeripheralPolicy(
+                    PeripheralPolicyError::NoActiveGrant { interface: iface },
+                ));
+            };
+
+            if let Some(obj) = payload_val.as_object() {
+                let mut cmd_obj = obj.clone();
+                cmd_obj
+                    .entry("cmd".to_string())
+                    .or_insert_with(|| Value::String(command.clone()));
+                if let Ok(typed_cmd) =
+                    serde_json::from_value::<PeripheralCommand>(Value::Object(cmd_obj))
+                {
+                    if typed_cmd.target_interface() != iface {
+                        return Err(RuntimeError::InvalidInput {
+                            field: "command".to_string(),
+                            reason: format!(
+                                "peripheral command '{command}' targets '{}', not '{iface}'",
+                                typed_cmd.target_interface()
+                            ),
+                        });
+                    }
+                    engine.authorize_command(
+                        &bundle.id,
+                        &typed_cmd,
+                        now_ms,
+                        is_foreground,
+                        usb_vid_opt,
+                    )?;
+                } else {
+                    engine.check_access(
+                        &bundle.id,
+                        iface,
+                        now_ms,
+                        is_foreground,
+                        ble_service_opt,
+                        usb_vid_opt,
+                    )?;
+                }
+            } else {
+                engine.check_access(
+                    &bundle.id,
+                    iface,
+                    now_ms,
+                    is_foreground,
+                    ble_service_opt,
+                    usb_vid_opt,
+                )?;
+            }
+
+            if let Some(state_key) = target_state_key {
+                store.kv.insert(
+                    state_key.clone(),
+                    serde_json::json!({
+                        "ok": true,
+                        "interface": iface.as_str(),
+                        "command": command,
+                        "payload": payload_val,
+                        "authorized": true,
+                        "airgap_verified": engine.is_airgap_verified(),
+                        "cloud_egress_bytes": 0
+                    }),
+                );
+                store.revision = store.revision.saturating_add(1);
+                mutated = true;
+            }
+        }
     }
 
     if mutated {
@@ -577,6 +785,7 @@ pub fn render_app_state(
         app_id: bundle.id.clone(),
         version: bundle.version,
         accent_hex: bundle.accent_hex.clone(),
+        layout_template: bundle.layout_template,
         active_tab_id: resolved_tab,
         metrics,
         progress,
@@ -648,6 +857,7 @@ fn find_chart_y_field<'a>(node: &'a UiNode, target_collection: &str) -> Option<&
         } if collection == target_collection => Some(y_field.as_str()),
         UiNode::VStack { children, .. }
         | UiNode::HStack { children, .. }
+        | UiNode::Grid { children, .. }
         | UiNode::Card { children, .. }
         | UiNode::Form { children, .. } => children
             .iter()
@@ -679,6 +889,7 @@ fn collect_ui_bindings(
     match node {
         UiNode::VStack { children, .. }
         | UiNode::HStack { children, .. }
+        | UiNode::Grid { children, .. }
         | UiNode::Card { children, .. }
         | UiNode::Form { children, .. } => {
             for child in children {
@@ -938,9 +1149,22 @@ fn render_records_csv(records: &[Value]) -> String {
     out
 }
 
+fn is_plain_negative_number(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix('-') else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest == rest.trim()
+        && !rest.starts_with(['+', '-'])
+        && rest.parse::<f64>().is_ok_and(|n| n.is_finite())
+}
+
 fn escape_csv_cell(raw: &str) -> String {
-    // Neutralize spreadsheet formula prefixes (`=`, `+`, `-`, `@`) on export.
-    let safe = if raw.starts_with(['=', '+', '@']) {
+    // Neutralize spreadsheet formula prefixes (=, +, -, @, \t, \r) on export
+    // while keeping plain finite negative numbers (e.g. -12.5) unprefixed.
+    let needs_prefix = raw.starts_with(['=', '+', '@', '\t', '\r'])
+        || (raw.starts_with('-') && !is_plain_negative_number(raw));
+    let safe = if needs_prefix {
         format!("'{raw}")
     } else {
         raw.to_string()
@@ -1009,4 +1233,373 @@ fn format_utc_date(unix_secs: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     format!("{year:04}-{m:02}-{d:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn escape_csv_cell_neutralizes_formula_prefixes_and_preserves_negative_numbers() {
+        // Formula prefixes (=, +, @, \t, \r, and formulaic -) MUST be prefixed with '.
+        assert_eq!(escape_csv_cell("=SUM(A1:A2)"), "'=SUM(A1:A2)");
+        assert_eq!(escape_csv_cell("+1+1"), "'+1+1");
+        assert_eq!(escape_csv_cell("@SUM(1,2)"), "\"'@SUM(1,2)\"");
+        assert_eq!(
+            escape_csv_cell("\t=CMD|'/C calc'!A0"),
+            "'\t=CMD|'/C calc'!A0"
+        );
+        assert_eq!(escape_csv_cell("\r=1+1"), "\"'\r=1+1\"");
+        assert_eq!(
+            escape_csv_cell("-1+cmd|'/C calc'!A0"),
+            "'-1+cmd|'/C calc'!A0"
+        );
+        assert_eq!(escape_csv_cell("--2+3"), "'--2+3");
+        assert_eq!(
+            escape_csv_cell("-HYPERLINK(\"http://evil\",\"click\")"),
+            "\"'-HYPERLINK(\"\"http://evil\"\",\"\"click\"\")\""
+        );
+        assert_eq!(escape_csv_cell("-"), "'-");
+        assert_eq!(escape_csv_cell("-+5"), "'-+5");
+        assert_eq!(escape_csv_cell("-NaN"), "'-NaN");
+        assert_eq!(escape_csv_cell("-inf"), "'-inf");
+        assert_eq!(escape_csv_cell("- 5"), "'- 5");
+
+        // Plain finite negative numbers MUST stay unprefixed.
+        assert_eq!(escape_csv_cell("-12.5"), "-12.5");
+        assert_eq!(escape_csv_cell("-42"), "-42");
+        assert_eq!(escape_csv_cell("-0.25"), "-0.25");
+
+        // Regular strings & RFC-4180 quoting remain intact.
+        assert_eq!(escape_csv_cell("Morning Walk"), "Morning Walk");
+        assert_eq!(escape_csv_cell("a,b"), "\"a,b\"");
+    }
+
+    #[test]
+    fn render_records_csv_escapes_headers_and_cells() {
+        let records = vec![json!({
+            "=bad_col": "-1+cmd|x",
+            "temp_c": -12.5,
+            "note": "\t=1+1"
+        })];
+        let csv = render_records_csv(&records);
+        let mut lines = csv.lines();
+        assert_eq!(lines.next(), Some("'=bad_col,note,temp_c"));
+        assert_eq!(lines.next(), Some("'-1+cmd|x,'\t=1+1,-12.5"));
+    }
+
+    #[test]
+    fn invoke_peripheral_invalid_target_state_key_does_not_consume_single_shot_grant() {
+        use crate::micro_app::{GuardrailCheck, GuardrailRule, SwlMobileWorkflow, SwlTrigger};
+        use crate::peripherals::{GrantScope, PeripheralGrant};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "selfware_runtime_ss_test_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let vault = EncryptedVault::open(&dir, [0x5Au8; 32]).unwrap();
+        let make_bundle = |action_id: &str, state_key: Option<&str>| MicroAppBundle {
+            id: "single_shot_app".to_string(),
+            title: "SingleShot Test".to_string(),
+            version: 1,
+            description: "SingleShot pre-validation check".to_string(),
+            accent_hex: None,
+            layout_template: None,
+            ui_tree: UiNode::Button {
+                id: "b1".to_string(),
+                label: "Scan".to_string(),
+                action_id: action_id.to_string(),
+                style: None,
+            },
+            ambient_curve: None,
+            swl_workflow: SwlMobileWorkflow {
+                name: "ss_wf".to_string(),
+                triggers: vec![SwlTrigger::ButtonTap {
+                    button_id: "b1".to_string(),
+                    action_id: action_id.to_string(),
+                }],
+                actions: vec![SwlAction::InvokePeripheral {
+                    id: action_id.to_string(),
+                    interface: "ble_gatt".to_string(),
+                    command: "ble_gatt_scan_decode".to_string(),
+                    payload_json: json!({"service_uuid": "180D"}).to_string(),
+                    target_state_key: state_key.map(str::to_string),
+                }],
+                guardrails: vec![
+                    GuardrailRule {
+                        id: "g1".to_string(),
+                        description: "Zero egress".to_string(),
+                        check: GuardrailCheck::ForbidNetworkEgress,
+                    },
+                    GuardrailRule {
+                        id: "g2".to_string(),
+                        description: "Local storage".to_string(),
+                        check: GuardrailCheck::RequireLocalStorageOnly,
+                    },
+                ],
+            },
+            created_by_model: "test".to_string(),
+            kv_precision: "q4_0".to_string(),
+        };
+
+        let valid_bundle = make_bundle("scan_ok", Some("last_scan"));
+        vault
+            .save_bundle(&valid_bundle, PrivacyMode::SovereignDeviceOnly)
+            .unwrap();
+
+        let mut engine = PeripheralPolicyEngine::new();
+        engine
+            .authorize(PeripheralGrant {
+                app_id: "single_shot_app".to_string(),
+                interface: PeripheralInterface::BleGatt,
+                scope: GrantScope::SingleShot,
+                granted_at_ms: 1_000,
+                expires_at_ms: None,
+                allowed_ble_services: vec!["180D".to_string()],
+                allowed_usb_vids: Vec::new(),
+                user_confirmed: true,
+            })
+            .unwrap();
+
+        // Dispatch with an invalid target_state_key BEFORE authorize/check_access.
+        let invalid_bundle = make_bundle("scan_bad_key", Some("../evil_key"));
+        let bad_req = ActionDispatchRequest {
+            action_id: "scan_bad_key".to_string(),
+            inputs: BTreeMap::new(),
+            search_query: None,
+            active_tab: None,
+        };
+        let err = execute_action_with_peripherals(
+            &vault,
+            &invalid_bundle,
+            &bad_req,
+            Some(&mut engine),
+            1_500,
+            true,
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect_err("invalid target_state_key must be rejected");
+        assert!(matches!(
+            err,
+            RuntimeError::MicroApp(crate::micro_app::MicroAppError::SecurityViolation {
+                ref field,
+                ..
+            }) if field == "target_state_key"
+        ));
+        assert!(
+            engine.has_active_grant("single_shot_app", PeripheralInterface::BleGatt, 1_500),
+            "SingleShot grant must NOT be consumed when target_state_key validation fails"
+        );
+
+        // Now dispatch with a valid target_state_key: SingleShot grant succeeds and is consumed.
+        let ok_req = ActionDispatchRequest {
+            action_id: "scan_ok".to_string(),
+            inputs: BTreeMap::new(),
+            search_query: None,
+            active_tab: None,
+        };
+        let ok_res = execute_action_with_peripherals(
+            &vault,
+            &valid_bundle,
+            &ok_req,
+            Some(&mut engine),
+            1_600,
+            true,
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect("SingleShot grant must remain available and succeed");
+        assert_eq!(
+            ok_res.rendered_state.state_values["last_scan"]["authorized"],
+            true
+        );
+        assert!(
+            !engine.has_active_grant("single_shot_app", PeripheralInterface::BleGatt, 1_700),
+            "SingleShot grant must be consumed after valid execution"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invoke_peripheral() {
+        use crate::micro_app::{GuardrailCheck, GuardrailRule, SwlMobileWorkflow, SwlTrigger};
+        use crate::peripherals::{GrantScope, PeripheralGrant};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "selfware_runtime_invoke_peripheral_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let vault = EncryptedVault::open(&dir, [0x42u8; 32]).unwrap();
+        let bundle = MicroAppBundle {
+            id: "peripheral_test_app".to_string(),
+            title: "Peripheral Test".to_string(),
+            version: 1,
+            description: "Tests SwlAction::InvokePeripheral grant, toggle, and revoke".to_string(),
+            accent_hex: None,
+            layout_template: None,
+            ui_tree: UiNode::Button {
+                id: "btn_ble".to_string(),
+                label: "Scan BLE".to_string(),
+                action_id: "scan_ble".to_string(),
+                style: None,
+            },
+            ambient_curve: None,
+            swl_workflow: SwlMobileWorkflow {
+                name: "periph_wf".to_string(),
+                triggers: vec![SwlTrigger::ButtonTap {
+                    button_id: "btn_ble".to_string(),
+                    action_id: "scan_ble".to_string(),
+                }],
+                actions: vec![SwlAction::InvokePeripheral {
+                    id: "scan_ble".to_string(),
+                    interface: "ble_gatt".to_string(),
+                    command: "ble_gatt_scan_decode".to_string(),
+                    payload_json: serde_json::json!({"service_uuid": "0x180D"}).to_string(),
+                    target_state_key: Some("ble_status".to_string()),
+                }],
+                guardrails: vec![
+                    GuardrailRule {
+                        id: "g_air".to_string(),
+                        description: "Zero egress".to_string(),
+                        check: GuardrailCheck::ForbidNetworkEgress,
+                    },
+                    GuardrailRule {
+                        id: "g_local".to_string(),
+                        description: "Local only".to_string(),
+                        check: GuardrailCheck::RequireLocalStorageOnly,
+                    },
+                ],
+            },
+            created_by_model: "test".to_string(),
+            kv_precision: "q4_0".to_string(),
+        };
+        vault
+            .save_bundle(&bundle, PrivacyMode::SovereignDeviceOnly)
+            .unwrap();
+
+        let req = ActionDispatchRequest {
+            action_id: "scan_ble".to_string(),
+            inputs: BTreeMap::new(),
+            search_query: None,
+            active_tab: None,
+        };
+        let mut engine = PeripheralPolicyEngine::new();
+
+        // 1. Fails before grant.
+        let err_no_grant = execute_action_with_peripherals(
+            &vault,
+            &bundle,
+            &req,
+            Some(&mut engine),
+            1_000,
+            true,
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect_err("must reject without grant");
+        assert!(matches!(
+            err_no_grant,
+            RuntimeError::PeripheralPolicy(PeripheralPolicyError::NoActiveGrant { .. })
+        ));
+
+        // 2. Grant ForegroundSession -> succeeds.
+        engine
+            .authorize(PeripheralGrant {
+                app_id: "peripheral_test_app".to_string(),
+                interface: PeripheralInterface::BleGatt,
+                scope: GrantScope::ForegroundSession,
+                granted_at_ms: 1_000,
+                expires_at_ms: None,
+                allowed_ble_services: vec!["0x180D".to_string()],
+                allowed_usb_vids: Vec::new(),
+                user_confirmed: true,
+            })
+            .unwrap();
+        let res = execute_action_with_peripherals(
+            &vault,
+            &bundle,
+            &req,
+            Some(&mut engine),
+            1_100,
+            true,
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect("authorized invoke_peripheral must succeed");
+        assert_eq!(
+            res.rendered_state.state_values["ble_status"]["authorized"],
+            true
+        );
+        assert_eq!(
+            res.rendered_state.state_values["ble_status"]["airgap_verified"],
+            true
+        );
+        assert_eq!(
+            res.rendered_state.state_values["ble_status"]["cloud_egress_bytes"],
+            0
+        );
+
+        // 3. Disable interface via user toggle -> blocked with InterfaceDisabledByUser.
+        engine
+            .set_app_interface_disabled("peripheral_test_app", PeripheralInterface::BleGatt, true)
+            .unwrap();
+        let err_disabled = execute_action_with_peripherals(
+            &vault,
+            &bundle,
+            &req,
+            Some(&mut engine),
+            1_200,
+            true,
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect_err("disabled interface must fail");
+        assert!(matches!(
+            err_disabled,
+            RuntimeError::PeripheralPolicy(PeripheralPolicyError::InterfaceDisabledByUser { .. })
+        ));
+
+        // 4. Re-enable -> succeeds again, then revoke -> NoActiveGrant.
+        engine
+            .set_app_interface_disabled("peripheral_test_app", PeripheralInterface::BleGatt, false)
+            .unwrap();
+        execute_action_with_peripherals(
+            &vault,
+            &bundle,
+            &req,
+            Some(&mut engine),
+            1_300,
+            true,
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect("re-enabled invoke_peripheral must succeed");
+
+        engine.revoke_interface("peripheral_test_app", PeripheralInterface::BleGatt);
+        let err_revoked = execute_action_with_peripherals(
+            &vault,
+            &bundle,
+            &req,
+            Some(&mut engine),
+            1_400,
+            true,
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect_err("revoked grant must fail");
+        assert!(matches!(
+            err_revoked,
+            RuntimeError::PeripheralPolicy(PeripheralPolicyError::NoActiveGrant { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

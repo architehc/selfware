@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Selfware Substrate iOS Privacy Manifest (Apple ITMS-91053 / Required Reason APIs).
+
+  Bundled at `SelfwareSubstrate.app/PrivacyInfo.xcprivacy`.
+  Audit Notes (verified against mobile/ios + statically linked libselfware_mobile.a):
+  - NSPrivacyAccessedAPICategoryFileTimestamp (C617.1):
+      Rust `std::fs::symlink_metadata` / `File::metadata` and Swift `FileManager`
+      call Darwin `lstat`/`fstat`/`stat` strictly inside the app sandbox container
+      for GGUF symlink checks and atomic vault snapshots.
+  - NSPrivacyAccessedAPICategorySystemBootTime (35F9.1):
+      Rust `std::time::Instant::now()` and Swift `DispatchTime.now().uptimeNanoseconds`
+      query monotonic uptime solely to measure elapsed in-app operation latency.
+  - NSPrivacyAccessedAPICategoryDiskSpace (E174.1, 85F4.1):
+      `ApplePeripheralBridge.readSystemTelemetryJson()` and
+      `ApplePeripheralBridge.probeLocalStorageCapacityMb()` query
+      `volumeAvailableCapacityForImportantUsageKey` / `volumeAvailableCapacityKey` /
+      `volumeTotalCapacityKey` to display local free storage to the user (E174.1) and
+      verify sufficient free space before writing local encrypted vault snapshots or
+      on-device GGUF weights (85F4.1).
+-->
+<plist version="1.0">
+<dict>
+	<key>NSPrivacyTracking</key>
+	<false/>
+	<key>NSPrivacyTrackingDomains</key>
+	<array/>
+	<key>NSPrivacyCollectedDataTypes</key>
+	<array/>
+	<key>NSPrivacyAccessedAPITypes</key>
+	<array>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryFileTimestamp</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>C617.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategorySystemBootTime</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>35F9.1</string>
+			</array>
+		</dict>
+		<dict>
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryDiskSpace</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>E174.1</string>
+				<string>85F4.1</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

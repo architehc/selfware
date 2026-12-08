@@ -14,6 +14,7 @@ const ENGINE_MODS_WITH_TEST_TEMPFILE: &[&str] = &[
     "gpu_metal",
     "compute_backend",
     "native_gemma3",
+    "native_gemma4",
     "native_lfm3",
 ];
 

@@ -33,6 +33,9 @@ use super::gpu_cuda::{
     CudaDeviceBuffer, CudaProbeStatus,
 };
 use super::gpu_metal::{MetalComputeBackend, MetalDeviceInfo, MetalMatvecJob, MetalWeightRegion};
+use super::gpu_vulkan::{
+    VulkanComputeBackend, VulkanMatvecJob, VulkanProbeStatus, VulkanWeightRegion,
+};
 use super::quant_kernels::{detect_cpu_isa, resolve_cpu_isa, CpuIsa};
 
 /// User- or auto-selected pure-Rust compute execution target.
@@ -40,8 +43,8 @@ use super::quant_kernels::{detect_cpu_isa, resolve_cpu_isa, CpuIsa};
 #[serde(rename_all = "kebab-case")]
 pub enum ComputeDevicePreference {
     /// Automatically pick the fastest verified local accelerator (Metal on
-    /// Apple Silicon, CUDA on NVIDIA, AMD MLIR/HIP on ROCm, else highest CPU
-    /// SIMD tier such as AVX-512VNNI / AVX2 / NEON).
+    /// Apple Silicon, CUDA on NVIDIA, AMD MLIR/HIP on ROCm, Vulkan 1.1+ SPIR-V
+    /// on Android/Linux GPUs, else highest CPU SIMD tier).
     #[default]
     Auto,
     /// Force pure-Rust CPU SIMD execution (respecting `SELFWARE_FORCE_ISA`).
@@ -57,12 +60,16 @@ pub enum ComputeDevicePreference {
     AmdMlir,
     /// Force a specific AMD ROCm/HIP GPU device ordinal (`amd-mlir:<N>`).
     AmdMlirOrdinal(usize),
+    /// Force Vulkan 1.1+ SPIR-V 1.3 GPU compute (`gpu_vulkan`).
+    Vulkan,
+    /// Force a specific Vulkan GPU device ordinal (`vulkan:<N>`).
+    VulkanOrdinal(usize),
 }
 
 impl ComputeDevicePreference {
     /// Canonical lowercase backend family identifier (`"cuda"` for both `Cuda`
     /// and `CudaOrdinal(_)`; use `Display` / `.to_string()` when preserving an
-    /// explicit ordinal suffix such as `"cuda:1"`).
+    /// explicit ordinal suffix such as `"cuda:1"` or `"vulkan:0"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
@@ -70,12 +77,13 @@ impl ComputeDevicePreference {
             Self::Metal => "metal",
             Self::Cuda | Self::CudaOrdinal(_) => "cuda",
             Self::AmdMlir | Self::AmdMlirOrdinal(_) => "amd-mlir",
+            Self::Vulkan | Self::VulkanOrdinal(_) => "vulkan",
         }
     }
 
     /// Parse a CLI or environment value (`SELFWARE_ENGINE_DEVICE`) into a
     /// [`ComputeDevicePreference`], supporting optional `:<ordinal>` suffixes
-    /// (e.g. `"cuda:0"`, `"cuda:1"`, `"nvidia:1"`, `"amd-mlir:0"`, `"rocm:1"`).
+    /// (e.g. `"cuda:0"`, `"cuda:1"`, `"nvidia:1"`, `"amd-mlir:0"`, `"rocm:1"`, `"vulkan:0"`).
     pub fn from_cli_str(raw: &str) -> Option<Self> {
         let lowered = raw.trim().to_ascii_lowercase();
         if let Some((prefix, suffix)) = lowered.split_once(':') {
@@ -89,6 +97,7 @@ impl ComputeDevicePreference {
                 "amd" | "rocm" | "hip" | "mlir" | "amd-mlir" | "amdgpu" => {
                     Some(Self::AmdMlirOrdinal(ord))
                 }
+                "vulkan" | "vk" => Some(Self::VulkanOrdinal(ord)),
                 _ => None,
             };
         }
@@ -98,6 +107,7 @@ impl ComputeDevicePreference {
             "metal" | "mps" | "apple" => Some(Self::Metal),
             "cuda" | "nvidia" | "ptx" => Some(Self::Cuda),
             "amd" | "rocm" | "hip" | "mlir" | "amd-mlir" | "amdgpu" => Some(Self::AmdMlir),
+            "vulkan" | "vk" => Some(Self::Vulkan),
             _ => None,
         }
     }
@@ -120,6 +130,7 @@ impl fmt::Display for ComputeDevicePreference {
         match *self {
             Self::CudaOrdinal(ord) => write!(f, "cuda:{ord}"),
             Self::AmdMlirOrdinal(ord) => write!(f, "amd-mlir:{ord}"),
+            Self::VulkanOrdinal(ord) => write!(f, "vulkan:{ord}"),
             other => f.write_str(other.as_str()),
         }
     }
@@ -129,7 +140,7 @@ impl fmt::Display for ComputeDevicePreference {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ComputeBackendKind {
-    /// Pure-Rust CPU SIMD (`Scalar`, `NEON`, `AVX2+FMA`, `AVX-512VNNI`).
+    /// Pure-Rust CPU SIMD (`Scalar`, `NEON`, `SME2`, `AVX2+FMA`, `AVX-512VNNI`).
     CpuSimd,
     /// Pure-Rust Apple Metal GPU (`Metal.framework` + runtime MSL JIT).
     AppleMetal,
@@ -137,6 +148,8 @@ pub enum ComputeBackendKind {
     NvidiaCuda,
     /// Pure-Rust AMD MLIR / AMDGCN / ROCm HIP GPU (`libamdhip64` + MLIR/HIPRTC).
     AmdMlirHip,
+    /// Pure-Rust Vulkan 1.1+ SPIR-V 1.3 GPU (`libvulkan` + zero-dependency SPIR-V emitter).
+    Vulkan,
 }
 
 impl ComputeBackendKind {
@@ -147,6 +160,7 @@ impl ComputeBackendKind {
             Self::AppleMetal => "apple-metal",
             Self::NvidiaCuda => "nvidia-cuda",
             Self::AmdMlirHip => "amd-mlir-hip",
+            Self::Vulkan => "vulkan-gpu",
         }
     }
 
@@ -308,6 +322,7 @@ pub fn probe_cpu_simd_backend() -> ComputeBackendReport {
     let (compiler_pipeline, simd_width) = match isa {
         CpuIsa::X86Avx512Vnni => ("x86_64-avx512f-bw-vl-vnni+x4", 16),
         CpuIsa::X86Avx2Fma => ("x86_64-avx2-fma+x4", 8),
+        CpuIsa::Arm64Sme2 => ("aarch64-sme2-smopa+i8mm+x4", 16),
         CpuIsa::Arm64NeonI8mm => ("aarch64-neon-sdot-i8mm+x4", 4),
         CpuIsa::Arm64NeonDotProd => ("aarch64-neon-sdot+x4", 4),
         CpuIsa::Arm64Neon => ("aarch64-neon+x4", 4),
@@ -572,7 +587,78 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
         }
     }
 
-    // 4. CPU SIMD (always available).
+    // 4. Vulkan 1.1+ SPIR-V 1.3 Compute GPU (Android Adreno/Immortalis/Xclipse/PowerVR + Linux).
+    let vk_allow_cpu = std::env::var("SELFWARE_VULKAN_ALLOW_CPU")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    match VulkanComputeBackend::probe() {
+        VulkanProbeStatus::Available(devs) => {
+            let usable: Vec<_> = devs
+                .iter()
+                .filter(|d| d.supports_selfware_compute(vk_allow_cpu))
+                .collect();
+            if usable.is_empty() {
+                reports.push(ComputeBackendReport {
+                    kind: ComputeBackendKind::Vulkan,
+                    available: false,
+                    device_name: "unavailable".into(),
+                    compiler_pipeline: "spirv-1.3-emitter".into(),
+                    unified_memory: false,
+                    memory_bytes: 0,
+                    simd_width: 0,
+                    detail: "Vulkan loader present but no hardware Vulkan 1.1+ compute GPU found"
+                        .into(),
+                });
+            } else {
+                let multi = usable.len() > 1;
+                for d in usable {
+                    let device_name = if multi {
+                        format!("vulkan:{} — {}", d.ordinal, d.name)
+                    } else {
+                        d.name.clone()
+                    };
+                    reports.push(ComputeBackendReport {
+                        kind: ComputeBackendKind::Vulkan,
+                        available: true,
+                        device_name,
+                        compiler_pipeline: format!(
+                            "spirv-1.3-emitter (vk {}.{}.{}, {})",
+                            d.api_version.0, d.api_version.1, d.api_version.2, d.vendor_family
+                        ),
+                        unified_memory: d.unified_memory,
+                        memory_bytes: d.device_local_memory_bytes,
+                        simd_width: d.subgroup_size.max(32),
+                        detail: format!(
+                            "vulkan:{} {} ({}, vk {}.{}.{}, uma={}, max_ssbo={} MiB, sub={})",
+                            d.ordinal,
+                            d.name,
+                            d.vendor_family,
+                            d.api_version.0,
+                            d.api_version.1,
+                            d.api_version.2,
+                            d.unified_memory,
+                            d.max_storage_buffer_range / (1024 * 1024),
+                            d.subgroup_size,
+                        ),
+                    });
+                }
+            }
+        }
+        VulkanProbeStatus::Unavailable(reason) => {
+            reports.push(ComputeBackendReport {
+                kind: ComputeBackendKind::Vulkan,
+                available: false,
+                device_name: "unavailable".into(),
+                compiler_pipeline: "spirv-1.3-emitter".into(),
+                unified_memory: false,
+                memory_bytes: 0,
+                simd_width: 0,
+                detail: reason,
+            });
+        }
+    }
+
+    // 5. CPU SIMD (always available).
     reports.push(probe_cpu_simd_backend());
     reports
 }
@@ -638,11 +724,31 @@ pub fn select_best_backend(
             }
             Ok(ComputeBackendKind::AmdMlirHip)
         }
+        ComputeDevicePreference::Vulkan => {
+            if is_avail(ComputeBackendKind::Vulkan) {
+                Ok(ComputeBackendKind::Vulkan)
+            } else {
+                bail!("--device vulkan requested, but Vulkan 1.1+ compute GPU is unavailable on this host")
+            }
+        }
+        ComputeDevicePreference::VulkanOrdinal(ord) => {
+            let avail_vk = count_avail(ComputeBackendKind::Vulkan);
+            if avail_vk == 0 {
+                bail!("--device vulkan:{ord} requested, but Vulkan 1.1+ compute GPU is unavailable on this host")
+            }
+            if ord >= avail_vk {
+                bail!(
+                    "--device vulkan:{ord} requested, but only {avail_vk} Vulkan GPU(s) are available on this host"
+                )
+            }
+            Ok(ComputeBackendKind::Vulkan)
+        }
         ComputeDevicePreference::Auto => {
             for candidate in [
                 ComputeBackendKind::AppleMetal,
                 ComputeBackendKind::NvidiaCuda,
                 ComputeBackendKind::AmdMlirHip,
+                ComputeBackendKind::Vulkan,
                 ComputeBackendKind::CpuSimd,
             ] {
                 if is_avail(candidate) {
@@ -746,6 +852,13 @@ pub enum GpuComputeExecutor {
         weights: AmdWeightBacking,
         /// Live HIP stream and HSACO module (dropped last).
         backend: Box<AmdMlirComputeBackend>,
+    },
+    /// Vulkan 1.1+ SPIR-V 1.3 Compute GPU (`libvulkan` + pure-Rust SPIR-V 1.3).
+    Vulkan {
+        /// Persistent chunked UMA/host-visible weight buffers (dropped before `VkDevice`).
+        weights: VulkanWeightRegion,
+        /// Live Vulkan logical device, compute queue, and compiled SPIR-V pipelines (dropped last).
+        backend: Box<VulkanComputeBackend>,
     },
 }
 
@@ -857,6 +970,180 @@ impl GpuComputeExecutor {
         })
     }
 
+    fn open_vulkan(
+        raw_bytes: &[u8],
+        is_mmap: bool,
+        explicit_ordinal: Option<usize>,
+        is_auto: bool,
+    ) -> Result<Self> {
+        let allow_cpu = std::env::var("SELFWARE_VULKAN_ALLOW_CPU")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let devs = match VulkanComputeBackend::probe() {
+            VulkanProbeStatus::Available(d) if !d.is_empty() => d,
+            VulkanProbeStatus::Available(_) => {
+                bail!("Vulkan loader initialized, but reported 0 usable compute GPUs")
+            }
+            VulkanProbeStatus::Unavailable(reason) => {
+                bail!("Vulkan 1.1+ GPU unavailable: {reason}")
+            }
+        };
+
+        let chosen = if let Some(ord) = explicit_ordinal {
+            devs.iter().find(|d| d.ordinal == ord).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Vulkan device ordinal {ord} not found (available: {})",
+                    devs.len()
+                )
+            })?
+        } else {
+            devs.iter()
+                .find(|d| d.supports_selfware_compute(allow_cpu))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Vulkan driver present, but no hardware Vulkan 1.1+ compute GPU available"
+                    )
+                })?
+        };
+
+        if is_auto {
+            // Require sufficient Vulkan heap headroom so weights + scratch + KV fit cleanly.
+            let needed = (raw_bytes.len() as u64).saturating_add(256 * 1024 * 1024);
+            if chosen.device_local_memory_bytes > 0 && chosen.device_local_memory_bytes < needed {
+                bail!(
+                    "Vulkan auto-skip: {} device-local heap ({} MiB) < required {} MiB",
+                    chosen.name,
+                    chosen.device_local_memory_bytes / (1024 * 1024),
+                    needed / (1024 * 1024),
+                );
+            }
+            // On <= 4.5 GiB Android devices (e.g. 3.4 GB Tab A9+), stay on CPU mmap
+            // `single_resident_swap` in Auto mode to prevent LMK memory pressure.
+            #[cfg(target_os = "android")]
+            if let Some(total_kb) = read_android_mem_total_kb() {
+                if total_kb < 5_000_000 {
+                    bail!(
+                        "Vulkan auto-skip: Android host RAM ({} MiB) < 4883 MiB safety threshold (use --device vulkan to force)",
+                        total_kb / 1024
+                    );
+                }
+            }
+        }
+
+        let backend = VulkanComputeBackend::new_on_device(chosen.ordinal)?;
+
+        // Hard-gate Vulkan activation on live CPU numeric parity (cached per device ordinal).
+        // Prevents broken GPU shader compilers or driver quirks (e.g. Q8_0 / Q6_K miscompiles)
+        // from emitting silent garbage tokens in Auto mode; bypassable only via explicit env var.
+        #[cfg(unix)]
+        {
+            let skip_parity = std::env::var("SELFWARE_VULKAN_SKIP_PARITY")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if !skip_parity {
+                static VULKAN_ORDINAL_PARITY: std::sync::OnceLock<
+                    std::sync::Mutex<
+                        std::collections::HashMap<usize, std::result::Result<(), String>>,
+                    >,
+                > = std::sync::OnceLock::new();
+                let cache =
+                    VULKAN_ORDINAL_PARITY.get_or_init(|| std::sync::Mutex::new(Default::default()));
+                let cached = cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&chosen.ordinal)
+                    .cloned();
+                let verdict = match cached {
+                    Some(v) => v,
+                    None => {
+                        let res = super::gpu_vulkan::verify_vulkan_backend_cpu_parity(&backend)
+                            .map_err(|err| err.to_string());
+                        cache
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(chosen.ordinal, res.clone());
+                        res
+                    }
+                };
+                if let Err(err) = verdict {
+                    bail!(
+                        "Vulkan parity safety gate failed on {} (ordinal {}): {}",
+                        chosen.name,
+                        chosen.ordinal,
+                        err
+                    );
+                }
+            }
+
+            // Measured, not estimated (AGENTS.md Rule 4): in Auto mode, time a real
+            // 1024x1024 IQ4_XS single-token matvec on Vulkan vs CPU-SIMD (cached once
+            // per device ordinal). Per-layer mobile Vulkan submit overhead can trail
+            // multi-core ARMv9 NEON/SME2; Auto only activates Vulkan when it actually
+            // wins on this silicon (explicit `--device vulkan` always bypasses this).
+            let skip_bench = std::env::var("SELFWARE_VULKAN_SKIP_BENCH")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if is_auto && !skip_bench {
+                static VULKAN_ORDINAL_PERF: std::sync::OnceLock<
+                    std::sync::Mutex<
+                        std::collections::HashMap<usize, std::result::Result<(), String>>,
+                    >,
+                > = std::sync::OnceLock::new();
+                let cache =
+                    VULKAN_ORDINAL_PERF.get_or_init(|| std::sync::Mutex::new(Default::default()));
+                let cached = cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&chosen.ordinal)
+                    .cloned();
+                let perf_verdict = match cached {
+                    Some(v) => v,
+                    None => {
+                        let res = verify_vulkan_beats_cpu_decode(&backend, &chosen.name)
+                            .map_err(|err| err.to_string());
+                        cache
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(chosen.ordinal, res.clone());
+                        res
+                    }
+                };
+                if let Err(err) = perf_verdict {
+                    bail!("{err}");
+                }
+            }
+        }
+
+        let weights = backend.upload_weight_region(raw_bytes)?;
+
+        // Release clean file-backed mmap pages on Unix after uploading to Vulkan so
+        // 1 GB mobile GGUF weights don't stay double-resident in CPU page cache + VkDeviceMemory.
+        #[cfg(unix)]
+        if is_mmap && raw_bytes.len() >= 65_536 {
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+            let start_addr = raw_bytes.as_ptr() as usize;
+            let end_addr = start_addr.saturating_add(raw_bytes.len());
+            let aligned_start = (start_addr.saturating_add(page_size - 1)) & !(page_size - 1);
+            let aligned_end = end_addr & !(page_size - 1);
+            if aligned_end > aligned_start {
+                unsafe {
+                    let _ = libc::madvise(
+                        aligned_start as *mut libc::c_void,
+                        aligned_end - aligned_start,
+                        libc::MADV_DONTNEED,
+                    );
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = is_mmap;
+
+        Ok(Self::Vulkan {
+            weights,
+            backend: Box::new(backend),
+        })
+    }
+
     /// Open a GPU compute executor for `raw_bytes` according to `pref`.
     ///
     /// - [`ComputeDevicePreference::Cpu`]: returns `Ok(None)`.
@@ -898,6 +1185,15 @@ impl GpuComputeExecutor {
             ComputeDevicePreference::AmdMlirOrdinal(ord) => {
                 Ok(Some(Self::open_amd_mlir(raw_bytes, is_mmap, ord)?))
             }
+            ComputeDevicePreference::Vulkan => {
+                Ok(Some(Self::open_vulkan(raw_bytes, is_mmap, None, false)?))
+            }
+            ComputeDevicePreference::VulkanOrdinal(ord) => Ok(Some(Self::open_vulkan(
+                raw_bytes,
+                is_mmap,
+                Some(ord),
+                false,
+            )?)),
             ComputeDevicePreference::Auto => {
                 match Self::open_metal(raw_bytes, is_mmap) {
                     Ok(exec) => return Ok(Some(exec)),
@@ -911,6 +1207,10 @@ impl GpuComputeExecutor {
                     Ok(exec) => return Ok(Some(exec)),
                     Err(err) => debug!(error = %err, "auto GPU probe: AMD MLIR/HIP unavailable"),
                 }
+                match Self::open_vulkan(raw_bytes, is_mmap, None, true) {
+                    Ok(exec) => return Ok(Some(exec)),
+                    Err(err) => debug!(error = %err, "auto GPU probe: Vulkan unavailable"),
+                }
                 Ok(None)
             }
         }
@@ -923,6 +1223,7 @@ impl GpuComputeExecutor {
             Self::Metal { .. } => ComputeBackendKind::AppleMetal,
             Self::Cuda { .. } => ComputeBackendKind::NvidiaCuda,
             Self::AmdMlir { .. } => ComputeBackendKind::AmdMlirHip,
+            Self::Vulkan { .. } => ComputeBackendKind::Vulkan,
         }
     }
 
@@ -933,6 +1234,7 @@ impl GpuComputeExecutor {
             Self::Metal { backend, .. } => &backend.device_info().name,
             Self::Cuda { backend, .. } => &backend.device_info().name,
             Self::AmdMlir { backend, .. } => &backend.device_info().name,
+            Self::Vulkan { backend, .. } => &backend.device_info().name,
         }
     }
 
@@ -942,7 +1244,7 @@ impl GpuComputeExecutor {
     pub fn is_zero_copy(&self) -> bool {
         match self {
             Self::Metal { weights, .. } => weights.is_zero_copy(),
-            Self::Cuda { .. } => false,
+            Self::Cuda { .. } | Self::Vulkan { .. } => false,
             Self::AmdMlir { weights, .. } => weights.is_zero_copy(),
         }
     }
@@ -954,6 +1256,7 @@ impl GpuComputeExecutor {
             Self::Metal { weights, .. } => weights.byte_len(),
             Self::Cuda { weights, .. } => weights.byte_len(),
             Self::AmdMlir { weights, .. } => weights.byte_len(),
+            Self::Vulkan { weights, .. } => weights.byte_len(),
         }
     }
 
@@ -963,6 +1266,7 @@ impl GpuComputeExecutor {
         match self {
             Self::Metal { .. } => MetalComputeBackend::supports_qtype(qtype),
             Self::Cuda { backend, .. } => backend.supports_qtype(qtype),
+            Self::Vulkan { .. } => VulkanComputeBackend::supports_qtype(qtype),
             Self::AmdMlir { backend, .. } => match backend.compile_path() {
                 AmdCompilePath::HiprtcRuntimeJit => matches!(
                     qtype,
@@ -1053,6 +1357,7 @@ impl GpuComputeExecutor {
                         .checked_add(byte_offset)
                         .is_some_and(|addr| addr.is_multiple_of(req_align))
             }
+            Self::Vulkan { weights, .. } => weights.can_resolve_slice(qtype, byte_offset, byte_len),
         }
     }
 
@@ -1115,15 +1420,69 @@ impl GpuComputeExecutor {
                 out.copy_from_slice(&result);
                 Ok(())
             }
+            Self::Vulkan { weights, backend } => backend.matvec_quant_at_offset(
+                qtype,
+                weights,
+                byte_offset,
+                out_rows,
+                in_cols,
+                x,
+                out,
+            ),
+        }
+    }
+
+    /// Execute a multi-token (`batch_size >= 1`) quantized matrix product against
+    /// the weight tensor at `byte_offset`. On Metal and Vulkan, executes all `batch_size`
+    /// tokens in ONE single GPU command buffer submit (`groups_y = batch_size`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_quant_multi_token(
+        &self,
+        qtype: GgmlType,
+        byte_offset: usize,
+        out_rows: usize,
+        in_cols: usize,
+        batch_size: usize,
+        x_batch: &[f32],
+        out_batch: &mut [f32],
+    ) -> Result<()> {
+        match self {
+            Self::Metal { weights, backend } => backend.matvec_quant_multi_token(
+                qtype,
+                weights,
+                byte_offset,
+                out_rows,
+                in_cols,
+                batch_size,
+                x_batch,
+                out_batch,
+            ),
+            Self::Vulkan { weights, backend } => backend.matvec_quant_multi_token(
+                qtype,
+                weights,
+                byte_offset,
+                out_rows,
+                in_cols,
+                batch_size,
+                x_batch,
+                out_batch,
+            ),
+            Self::Cuda { .. } | Self::AmdMlir { .. } => {
+                for t in 0..batch_size {
+                    let x_t = &x_batch[t * in_cols..(t + 1) * in_cols];
+                    let out_t = &mut out_batch[t * out_rows..(t + 1) * out_rows];
+                    self.matvec_quant(qtype, byte_offset, out_rows, in_cols, x_t, out_t)?;
+                }
+                Ok(())
+            }
         }
     }
 
     /// Execute a batch of independent quantized matrix-vector jobs (`Q/K/V`,
     /// `gate/up`, MoE experts).
     ///
-    /// On Apple Metal, encodes all jobs into a single concurrent command buffer
-    /// via [`MetalComputeBackend::matvec_quant_batch`] (deduplicating shared
-    /// input vectors). On CUDA and AMD HIP, dispatches each job in order.
+    /// On Apple Metal and Vulkan, encodes all jobs into a single command buffer
+    /// (deduplicating shared input vectors). On CUDA and AMD HIP, dispatches each job in order.
     pub fn matvec_quant_batch(&self, jobs: &mut [GpuMatvecJob<'_>]) -> Result<()> {
         if jobs.is_empty() {
             return Ok(());
@@ -1143,6 +1502,20 @@ impl GpuComputeExecutor {
                     })
                     .collect();
                 backend.matvec_quant_batch(&mut metal_jobs)
+            }
+            Self::Vulkan { weights, backend } => {
+                let mut vk_jobs: Vec<VulkanMatvecJob<'_>> = jobs
+                    .iter_mut()
+                    .map(|job| VulkanMatvecJob {
+                        qtype: job.qtype,
+                        byte_offset: job.byte_offset,
+                        out_rows: job.out_rows,
+                        in_cols: job.in_cols,
+                        x: job.x,
+                        out: job.out,
+                    })
+                    .collect();
+                backend.matvec_quant_batch(weights, &mut vk_jobs)
             }
             Self::Cuda { .. } | Self::AmdMlir { .. } => {
                 for job in jobs.iter_mut() {
@@ -1167,9 +1540,127 @@ impl GpuComputeExecutor {
     pub fn as_metal(&self) -> Option<(&MetalComputeBackend, &MetalWeightRegion)> {
         match self {
             Self::Metal { weights, backend } => Some((backend.as_ref(), weights)),
-            Self::Cuda { .. } | Self::AmdMlir { .. } => None,
+            Self::Cuda { .. } | Self::AmdMlir { .. } | Self::Vulkan { .. } => None,
         }
     }
+
+    /// Borrow the underlying Vulkan 1.1+ backend and persistent weight region
+    /// when this executor is [`Self::Vulkan`] (e.g. for fused SwiGLU FFN and
+    /// batched multi-token QKV prefill in ONE Vulkan command buffer submit).
+    #[inline]
+    pub fn as_vulkan(&self) -> Option<(&VulkanComputeBackend, &VulkanWeightRegion)> {
+        match self {
+            Self::Vulkan { weights, backend } => Some((backend.as_ref(), weights)),
+            Self::Metal { .. } | Self::Cuda { .. } | Self::AmdMlir { .. } => None,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn verify_vulkan_beats_cpu_decode(vk: &VulkanComputeBackend, device_name: &str) -> Result<()> {
+    use super::k_quants::{vec_dot_row_f32, BYTES_IQ4_XS};
+    use super::quant_kernels::f32_to_f16;
+
+    const ROWS: usize = 1024;
+    const COLS: usize = 1024;
+    const BLOCKS_PER_ROW: usize = COLS / 256;
+    const ROW_BYTES: usize = BLOCKS_PER_ROW * BYTES_IQ4_XS;
+
+    let mut w_bytes = vec![0u8; ROWS * ROW_BYTES];
+    let scale = f32_to_f16(0.015).to_le_bytes();
+    for r in 0..ROWS {
+        for b in 0..BLOCKS_PER_ROW {
+            let off = r * ROW_BYTES + b * BYTES_IQ4_XS;
+            w_bytes[off..off + 2].copy_from_slice(&scale);
+            for (i, slot) in w_bytes[off + 2..off + BYTES_IQ4_XS].iter_mut().enumerate() {
+                *slot =
+                    ((r.wrapping_mul(29) ^ b.wrapping_mul(17) ^ i.wrapping_mul(11)) & 0xFF) as u8;
+            }
+        }
+    }
+    let x: Vec<f32> = (0..COLS)
+        .map(|i| (((i * 17 + 3) % 31) as f32 - 15.0) * 0.05)
+        .collect();
+    let region = vk.upload_weight_region(&w_bytes)?;
+
+    let mut vk_out = vec![0.0f32; ROWS];
+    for _ in 0..2 {
+        vk.matvec_quant_multi_token(GgmlType::Iq4Xs, &region, 0, ROWS, COLS, 1, &x, &mut vk_out)?;
+    }
+    let t_vk = std::time::Instant::now();
+    for _ in 0..4 {
+        vk.matvec_quant_multi_token(GgmlType::Iq4Xs, &region, 0, ROWS, COLS, 1, &x, &mut vk_out)?;
+    }
+    let vk_us = t_vk.elapsed().as_secs_f64() * 1_000_000.0 / 4.0;
+
+    let isa = detect_cpu_isa();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 6);
+    let mut cpu_out = vec![0.0f32; ROWS];
+    let run_cpu = |dst: &mut [f32]| -> Result<()> {
+        let chunk = ROWS.div_ceil(threads);
+        std::thread::scope(|s| -> Result<()> {
+            let mut handles = Vec::with_capacity(threads);
+            for (tid, out_slice) in dst.chunks_mut(chunk).enumerate() {
+                let row_start = tid * chunk;
+                let w_ref = &w_bytes;
+                let x_ref = &x;
+                handles.push(s.spawn(move || -> Result<()> {
+                    for (local_r, slot) in out_slice.iter_mut().enumerate() {
+                        let r = row_start + local_r;
+                        let w_row = &w_ref[r * ROW_BYTES..(r + 1) * ROW_BYTES];
+                        *slot = vec_dot_row_f32(GgmlType::Iq4Xs, w_row, x_ref, isa)?;
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("CPU benchmark worker panicked"))??;
+            }
+            Ok(())
+        })
+    };
+
+    for _ in 0..2 {
+        run_cpu(&mut cpu_out)?;
+    }
+    let t_cpu = std::time::Instant::now();
+    for _ in 0..4 {
+        run_cpu(&mut cpu_out)?;
+    }
+    let cpu_us = t_cpu.elapsed().as_secs_f64() * 1_000_000.0 / 4.0;
+
+    debug!(
+        device = device_name,
+        vk_us,
+        cpu_us,
+        cpu_isa = ?isa,
+        threads,
+        "Measured 1024x1024 IQ4_XS T=1 decode: Vulkan vs CPU-SIMD"
+    );
+    if vk_us > cpu_us {
+        bail!(
+            "Vulkan auto-skip on {device_name}: measured 1024x1024 IQ4_XS T=1 decode {:.0}us vs CPU-SIMD ({threads}T) {:.0}us ({:.2}x slower — use --device vulkan to force)",
+            vk_us,
+            cpu_us,
+            vk_us / cpu_us.max(1.0),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+fn read_android_mem_total_kb() -> Option<u64> {
+    let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1225,6 +1716,22 @@ mod tests {
         assert_eq!(
             ComputeDevicePreference::from_cli_str("hip:0"),
             Some(ComputeDevicePreference::AmdMlirOrdinal(0))
+        );
+        assert_eq!(
+            ComputeDevicePreference::from_cli_str("vulkan"),
+            Some(ComputeDevicePreference::Vulkan)
+        );
+        assert_eq!(
+            ComputeDevicePreference::from_cli_str("vk"),
+            Some(ComputeDevicePreference::Vulkan)
+        );
+        assert_eq!(
+            ComputeDevicePreference::from_cli_str("vulkan:0"),
+            Some(ComputeDevicePreference::VulkanOrdinal(0))
+        );
+        assert_eq!(
+            ComputeDevicePreference::VulkanOrdinal(1).to_string(),
+            "vulkan:1"
         );
         assert_eq!(
             ComputeDevicePreference::CudaOrdinal(1).to_string(),
@@ -1511,7 +2018,8 @@ mod tests {
         .expect("Auto preference must never fail with non-empty weights");
         let any_gpu = MetalComputeBackend::is_available()
             || CudaComputeBackend::probe().is_available()
-            || AmdMlirComputeBackend::probe().is_gpu_available();
+            || AmdMlirComputeBackend::probe().is_gpu_available()
+            || VulkanComputeBackend::probe().is_available();
         if any_gpu {
             let exec = auto_res.expect("Auto should open an available GPU");
             assert!(exec.kind().is_gpu());

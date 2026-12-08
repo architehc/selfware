@@ -361,6 +361,12 @@ pub struct MeasuredMemoryBudget {
     pub gpu_vram_bytes: u64,
     #[serde(default)]
     pub defaults_used: bool,
+    #[serde(default)]
+    pub ple_weights_bytes: u64,
+    #[serde(default)]
+    pub vision_encoder_bytes: u64,
+    #[serde(default)]
+    pub audio_encoder_bytes: u64,
 }
 
 impl MeasuredMemoryBudget {
@@ -441,6 +447,26 @@ pub struct GgufPreflight {
     pub token_embd_bytes: u64,
     pub non_embd_bytes: u64,
     pub quant_histogram: BTreeMap<u32, QuantHistogramEntry>,
+    #[serde(default)]
+    pub key_length_swa: Option<u32>,
+    #[serde(default)]
+    pub value_length_swa: Option<u32>,
+    #[serde(default)]
+    pub sliding_window_pattern: Option<u32>,
+    #[serde(default)]
+    pub swa_pattern_bools: Vec<bool>,
+    #[serde(default)]
+    pub shared_kv_layers: Option<u32>,
+    #[serde(default)]
+    pub attention_k_eq_v: bool,
+    #[serde(default)]
+    pub embedding_length_per_layer_input: Option<u32>,
+    #[serde(default)]
+    pub ple_tensor_bytes: u64,
+    #[serde(default)]
+    pub vision_encoder_bytes: u64,
+    #[serde(default)]
+    pub audio_encoder_bytes: u64,
 }
 
 impl GgufPreflight {
@@ -468,6 +494,11 @@ impl GgufPreflight {
         self.architecture.eq_ignore_ascii_case("lfm3")
     }
 
+    /// Whether the file uses the Google Gemma 4 architecture (e.g. MedGemma 2 E4B).
+    pub fn is_gemma4(&self) -> bool {
+        self.architecture.eq_ignore_ascii_case("gemma4")
+    }
+
     /// Logical cache layer count (expands looped core layers for `inkling2_loop`:
     /// `24 physical + (3 - 1) * 12 = 48 logical`).
     pub fn logical_layer_count(&self) -> u32 {
@@ -489,6 +520,25 @@ impl GgufPreflight {
         n_parallel: u32,
         swa_full: bool,
         ubatch: usize,
+    ) -> MeasuredMemoryBudget {
+        self.estimate_memory_budget_with_encoders(
+            ctx_len, kv_dtype, n_parallel, swa_full, ubatch, false, false,
+        )
+    }
+
+    /// Compute the formula-measured memory budget with optional fallback
+    /// accounting for Gemma 4 / MedGemma 2 vision (`~150M`) and audio
+    /// (`~300M`) encoders when not already embedded in the GGUF tensor table.
+    #[allow(clippy::too_many_arguments)]
+    pub fn estimate_memory_budget_with_encoders(
+        &self,
+        ctx_len: usize,
+        kv_dtype: KvCacheDtype,
+        n_parallel: u32,
+        swa_full: bool,
+        ubatch: usize,
+        include_vision_fallback: bool,
+        include_audio_fallback: bool,
     ) -> MeasuredMemoryBudget {
         let mut defaults_used = false;
         let slots = u64::from(n_parallel.max(1));
@@ -517,7 +567,15 @@ impl GgufPreflight {
         let kv_elems_per_layer_tok = n_kv.saturating_mul(head_dim_k.saturating_add(head_dim_v));
 
         let arch = self.architecture.to_ascii_lowercase();
-        let (full_layers, swa_layers, recurrent_per_slot_bytes) = match arch.as_str() {
+        let (
+            full_layers,
+            swa_layers,
+            recurrent_per_slot_bytes,
+            global_kv_elems_per_tok,
+            swa_kv_elems_per_tok,
+            default_swa_window,
+            extra_ple_scratch_bytes,
+        ) = match arch.as_str() {
             "qwen35" | "qwen35moe" => {
                 // Hybrid GDN (linear attention) + periodic full attention (e.g. 48 GDN + 16 Full).
                 if self.full_attention_interval.is_none()
@@ -545,7 +603,15 @@ impl GgufPreflight {
                 let gdn_bytes = u64::from(gdn)
                     .saturating_mul(conv_floats.saturating_add(state_floats))
                     .saturating_mul(4);
-                (u64::from(full), 0u64, gdn_bytes)
+                (
+                    u64::from(full),
+                    0u64,
+                    gdn_bytes,
+                    kv_elems_per_layer_tok,
+                    kv_elems_per_layer_tok,
+                    1024u64,
+                    0u64,
+                )
             }
             "inkling2_loop" | "inkling2" => {
                 // 24 physical -> 48 logical slots: 40 SWA (w=1024) + 8 Global, plus ShortConv on all slots.
@@ -561,7 +627,15 @@ impl GgufPreflight {
                     .saturating_mul(l_cache.saturating_sub(1))
                     .saturating_mul(channels)
                     .saturating_mul(4);
-                (full, swa, sconv_bytes)
+                (
+                    full,
+                    swa,
+                    sconv_bytes,
+                    kv_elems_per_layer_tok,
+                    kv_elems_per_layer_tok,
+                    1024u64,
+                    0u64,
+                )
             }
             "lfm3" => {
                 // 24-layer LFM3: 6 Full GQA + 5 SWA (w=256) + 13 ShortConv.
@@ -594,22 +668,115 @@ impl GgufPreflight {
                     .saturating_mul(l_cache.saturating_sub(1))
                     .saturating_mul(u64::from(self.embedding_length))
                     .saturating_mul(4);
-                (full, swa, sconv_bytes)
+                (
+                    full,
+                    swa,
+                    sconv_bytes,
+                    kv_elems_per_layer_tok,
+                    kv_elems_per_layer_tok,
+                    1024u64,
+                    0u64,
+                )
             }
             "gemma3" => {
                 // 5:1 SWA (e.g. 15 SWA + 3 Full for 18-layer FunctionGemma 270M).
                 let total = u64::from(self.block_count);
                 let full = (total / 6).max(1).min(total);
                 let swa = total.saturating_sub(full);
-                (full, swa, 0)
+                (
+                    full,
+                    swa,
+                    0,
+                    kv_elems_per_layer_tok,
+                    kv_elems_per_layer_tok,
+                    1024u64,
+                    0u64,
+                )
             }
-            _ => (u64::from(self.block_count), 0u64, 0u64),
+            "gemma4" => {
+                // Gemma 4 E4B: 42 layers, 5:1 SWA (512 window), heterogeneous head_dim
+                // (256 local / 512 global), shared_kv_layers (18 -> 24 KV producers),
+                // attention_k_eq_v on global layers, and Per-Layer Embeddings (PLE).
+                let total = u64::from(self.block_count);
+                let shared = u64::from(self.shared_kv_layers.unwrap_or(0)).min(total);
+                let producers = total.saturating_sub(shared);
+
+                let (full_producers, swa_producers) = if !self.swa_pattern_bools.is_empty()
+                    && self.swa_pattern_bools.len() >= producers as usize
+                {
+                    let swa_p = self.swa_pattern_bools[..producers as usize]
+                        .iter()
+                        .filter(|&&is_swa| is_swa)
+                        .count() as u64;
+                    let full_p = producers.saturating_sub(swa_p);
+                    (full_p, swa_p)
+                } else {
+                    if self.sliding_window_pattern.is_none()
+                        && self.full_attention_interval.is_none()
+                    {
+                        defaults_used = true;
+                    }
+                    let pattern = u64::from(
+                        self.sliding_window_pattern
+                            .or(self.full_attention_interval)
+                            .unwrap_or(6)
+                            .max(1),
+                    );
+                    let full_p = producers / pattern;
+                    let swa_p = producers.saturating_sub(full_p);
+                    (full_p, swa_p)
+                };
+
+                let hd_k_global = head_dim_k;
+                let hd_v_global = head_dim_v;
+                let hd_k_swa = if let Some(k_swa) = self.key_length_swa.filter(|&v| v > 0) {
+                    u64::from(k_swa)
+                } else {
+                    defaults_used = true;
+                    head_dim_k.min(256)
+                };
+                let hd_v_swa = self
+                    .value_length_swa
+                    .filter(|&v| v > 0)
+                    .map(u64::from)
+                    .unwrap_or(hd_k_swa);
+
+                let global_elems = n_kv.saturating_mul(hd_k_global.saturating_add(hd_v_global));
+                let swa_elems = n_kv.saturating_mul(hd_k_swa.saturating_add(hd_v_swa));
+
+                let ub = ubatch.max(64) as u64;
+                let ple_dim = u64::from(self.embedding_length_per_layer_input.unwrap_or(0));
+                let ple_scratch = ub
+                    .saturating_mul(total)
+                    .saturating_mul(ple_dim)
+                    .saturating_mul(4)
+                    .saturating_mul(2);
+
+                (
+                    full_producers,
+                    swa_producers,
+                    0u64,
+                    global_elems,
+                    swa_elems,
+                    512u64,
+                    ple_scratch,
+                )
+            }
+            _ => (
+                u64::from(self.block_count),
+                0u64,
+                0u64,
+                kv_elems_per_layer_tok,
+                kv_elems_per_layer_tok,
+                1024u64,
+                0u64,
+            ),
         };
 
         if swa_layers > 0 && !swa_full && self.sliding_window.is_none() {
             defaults_used = true;
         }
-        let swa_window = u64::from(self.sliding_window.unwrap_or(1024));
+        let swa_window = u64::from(self.sliding_window.unwrap_or(default_swa_window as u32));
         let swa_cells = if swa_full {
             ctx
         } else {
@@ -620,11 +787,11 @@ impl GgufPreflight {
 
         let full_kv_elems = full_layers
             .saturating_mul(ctx)
-            .saturating_mul(kv_elems_per_layer_tok)
+            .saturating_mul(global_kv_elems_per_tok)
             .saturating_mul(slots);
         let swa_kv_elems = swa_layers
             .saturating_mul(swa_cells)
-            .saturating_mul(kv_elems_per_layer_tok)
+            .saturating_mul(swa_kv_elems_per_tok)
             .saturating_mul(slots);
         let kv_cache_bytes =
             kv_dtype.bytes_for_elements(full_kv_elems.saturating_add(swa_kv_elems));
@@ -633,29 +800,64 @@ impl GgufPreflight {
         // Compute graph scratchpad: derived from measured `(embedding_length, feed_forward_length, ubatch)`
         // when present, falling back to a conservative parameter-tier heuristic (marking `defaults_used`).
         let ub = ubatch.max(64) as u64;
-        let compute_scratch_bytes = if self.embedding_length > 0 && self.feed_forward_length > 0 {
-            let emb = u64::from(self.embedding_length);
-            let ffn = u64::from(self.feed_forward_length);
-            ub.saturating_mul(emb.saturating_mul(4).saturating_add(ffn.saturating_mul(6)))
-                .saturating_mul(4)
-                .saturating_add(64 * 1024 * 1024)
-        } else {
-            defaults_used = true;
-            let hidden = u64::from(self.embedding_length.max(512));
-            if self.total_params >= 10_000_000_000 {
-                let scaled = hidden.saturating_mul(ub).saturating_mul(96);
-                scaled.clamp(384 * 1024 * 1024, 900 * 1024 * 1024)
-            } else if self.total_params >= 1_000_000_000 {
-                160 * 1024 * 1024
+        let base_compute_scratch_bytes =
+            if self.embedding_length > 0 && self.feed_forward_length > 0 {
+                let emb = u64::from(self.embedding_length);
+                let ffn = u64::from(self.feed_forward_length);
+                ub.saturating_mul(emb.saturating_mul(4).saturating_add(ffn.saturating_mul(6)))
+                    .saturating_mul(4)
+                    .saturating_add(64 * 1024 * 1024)
             } else {
-                96 * 1024 * 1024
-            }
-        };
+                defaults_used = true;
+                let hidden = u64::from(self.embedding_length.max(512));
+                if self.total_params >= 10_000_000_000 {
+                    let scaled = hidden.saturating_mul(ub).saturating_mul(96);
+                    scaled.clamp(384 * 1024 * 1024, 900 * 1024 * 1024)
+                } else if self.total_params >= 1_000_000_000 {
+                    160 * 1024 * 1024
+                } else {
+                    96 * 1024 * 1024
+                }
+            };
 
-        let weights_bytes = self.total_tensor_bytes;
+        let (vision_encoder_bytes, vision_extra_weights, vision_scratch) =
+            if self.vision_encoder_bytes > 0 {
+                (self.vision_encoder_bytes, 0u64, 32 * 1024 * 1024)
+            } else if arch == "gemma4" && include_vision_fallback {
+                defaults_used = true;
+                let fallback = 160 * 1024 * 1024;
+                (fallback, fallback, 32 * 1024 * 1024)
+            } else {
+                (0u64, 0u64, 0u64)
+            };
+
+        let (audio_encoder_bytes, audio_extra_weights, audio_scratch) =
+            if self.audio_encoder_bytes > 0 {
+                (self.audio_encoder_bytes, 0u64, 32 * 1024 * 1024)
+            } else if arch == "gemma4" && include_audio_fallback {
+                defaults_used = true;
+                let fallback = 320 * 1024 * 1024;
+                (fallback, fallback, 32 * 1024 * 1024)
+            } else {
+                (0u64, 0u64, 0u64)
+            };
+
+        let compute_scratch_bytes = base_compute_scratch_bytes
+            .saturating_add(extra_ple_scratch_bytes)
+            .saturating_add(vision_scratch)
+            .saturating_add(audio_scratch);
+
+        let weights_bytes = self
+            .total_tensor_bytes
+            .saturating_add(vision_extra_weights)
+            .saturating_add(audio_extra_weights);
         let cpu_embd_bytes = self.token_embd_bytes;
         // Full GPU offload (`-ngl 99`) uploads all tensors including `token_embd.weight`.
-        let gpu_weights_bytes = self.non_embd_bytes.saturating_add(self.token_embd_bytes);
+        let gpu_weights_bytes = self
+            .non_embd_bytes
+            .saturating_add(self.token_embd_bytes)
+            .saturating_add(vision_extra_weights)
+            .saturating_add(audio_extra_weights);
         let total_bytes = weights_bytes
             .saturating_add(recurrent_state_bytes)
             .saturating_add(kv_cache_bytes)
@@ -679,6 +881,9 @@ impl GgufPreflight {
             total_bytes,
             gpu_vram_bytes,
             defaults_used,
+            ple_weights_bytes: self.ple_tensor_bytes,
+            vision_encoder_bytes,
+            audio_encoder_bytes,
         }
     }
 }
@@ -747,6 +952,8 @@ pub fn inspect_gguf_reader<R: Read>(r: &mut R) -> Result<GgufPreflight> {
     let mut hadamard_inverse_names: Vec<String> = Vec::new();
     let mut hadamard_gdn_v_grouped = false;
     let mut has_chat_template = false;
+    let mut attention_k_eq_v = false;
+    let mut swa_pattern_bools: Vec<bool> = Vec::new();
 
     for _ in 0..kv_count {
         let key = read_gguf_string(r, &mut budget)?;
@@ -770,6 +977,9 @@ pub fn inspect_gguf_reader<R: Read>(r: &mut R) -> Result<GgufPreflight> {
             }
             ("prism.hadamard.gdn_v_grouped", 7) => {
                 hadamard_gdn_v_grouped = read_u8(r)? != 0;
+            }
+            (_, 7) if key.ends_with(".attention.k_eq_v") => {
+                attention_k_eq_v = read_u8(r)? != 0;
             }
             ("prism.hadamard.sign_widths", 9) => {
                 let elem_type = read_u32(r)?;
@@ -797,6 +1007,20 @@ pub fn inspect_gguf_reader<R: Read>(r: &mut R) -> Result<GgufPreflight> {
                 let v = read_int_as_u64(r, t)?;
                 if is_tracked_scalar_key(&key) {
                     scalars.insert(key, v);
+                }
+            }
+            (_, 9) if key.ends_with(".attention.sliding_window_pattern") => {
+                let elem_type = read_u32(r)?;
+                let len = read_bounded_len(r, MAX_HEADER_ARRAY_LEN, "array")?;
+                for _ in 0..len {
+                    if elem_type == 7 {
+                        swa_pattern_bools.push(read_u8(r)? != 0);
+                    } else if is_int_type(elem_type) {
+                        let v = read_int_as_u64(r, elem_type)?;
+                        swa_pattern_bools.push(v != 0);
+                    } else {
+                        skip_gguf_value(r, elem_type, 1, &mut budget)?;
+                    }
                 }
             }
             (_, 9) if key.ends_with(".attention.head_count_kv") => {
@@ -846,6 +1070,9 @@ pub fn inspect_gguf_reader<R: Read>(r: &mut R) -> Result<GgufPreflight> {
     let mut total_params = 0u64;
     let mut total_tensor_bytes = 0u64;
     let mut token_embd_bytes = 0u64;
+    let mut ple_tensor_bytes = 0u64;
+    let mut vision_encoder_bytes = 0u64;
+    let mut audio_encoder_bytes = 0u64;
 
     for _ in 0..tensor_count {
         let tname = read_gguf_string(r, &mut budget)?;
@@ -876,6 +1103,24 @@ pub fn inspect_gguf_reader<R: Read>(r: &mut R) -> Result<GgufPreflight> {
         total_tensor_bytes = total_tensor_bytes.saturating_add(bytes);
         if tname == "token_embd.weight" {
             token_embd_bytes = token_embd_bytes.saturating_add(bytes);
+        }
+        if matches!(
+            tname.as_str(),
+            "token_embd_per_layer.weight"
+                | "per_layer_token_embd.weight"
+                | "per_layer_model_proj.weight"
+                | "per_layer_proj_norm.weight"
+        ) || tname.ends_with(".inp_gate.weight")
+            || tname.ends_with(".proj.weight")
+            || tname.ends_with(".post_norm.weight")
+        {
+            ple_tensor_bytes = ple_tensor_bytes.saturating_add(bytes);
+        }
+        if tname.starts_with("v.") || tname.starts_with("vision.") || tname.starts_with("mm.") {
+            vision_encoder_bytes = vision_encoder_bytes.saturating_add(bytes);
+        }
+        if tname.starts_with("a.") || tname.starts_with("audio.") {
+            audio_encoder_bytes = audio_encoder_bytes.saturating_add(bytes);
         }
 
         let entry = quant_histogram
@@ -938,6 +1183,16 @@ pub fn inspect_gguf_reader<R: Read>(r: &mut R) -> Result<GgufPreflight> {
         token_embd_bytes,
         non_embd_bytes,
         quant_histogram,
+        key_length_swa: get_arch_u32("attention.key_length_swa"),
+        value_length_swa: get_arch_u32("attention.value_length_swa"),
+        sliding_window_pattern: get_arch_u32("attention.sliding_window_pattern"),
+        swa_pattern_bools,
+        shared_kv_layers: get_arch_u32("attention.shared_kv_layers"),
+        attention_k_eq_v,
+        embedding_length_per_layer_input: get_arch_u32("embedding_length_per_layer_input"),
+        ple_tensor_bytes,
+        vision_encoder_bytes,
+        audio_encoder_bytes,
     })
 }
 
@@ -949,13 +1204,18 @@ fn is_tracked_scalar_key(key: &str) -> bool {
     const SUFFIXES: &[&str] = &[
         ".block_count",
         ".embedding_length",
+        ".embedding_length_per_layer_input",
         ".feed_forward_length",
         ".attention.head_count",
         ".attention.head_count_kv",
         ".attention.key_length",
+        ".attention.key_length_swa",
         ".attention.value_length",
-        ".context_length",
+        ".attention.value_length_swa",
         ".attention.sliding_window",
+        ".attention.sliding_window_pattern",
+        ".attention.shared_kv_layers",
+        ".context_length",
         ".full_attention_interval",
         ".ssm.conv_kernel",
         ".ssm.state_size",
@@ -1161,4 +1421,231 @@ fn write_kv_str(out: &mut Vec<u8>, k: &str, v: &str) {
     write_gguf_str(out, k);
     out.extend_from_slice(&8u32.to_le_bytes()); // STRING
     write_gguf_str(out, v);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn build_synthetic_gemma4_e4b_bytes(
+        use_bool_pattern: bool,
+        include_embedded_encoders: bool,
+    ) -> Vec<u8> {
+        let mut tensors = vec![
+            (
+                "token_embd.weight".to_string(),
+                vec![2560, 262_144],
+                GgmlType::Q8_0,
+            ),
+            (
+                "token_embd_per_layer.weight".to_string(),
+                vec![42 * 256, 262_144],
+                GgmlType::Q8_0,
+            ),
+            (
+                "per_layer_model_proj.weight".to_string(),
+                vec![2560, 42 * 256],
+                GgmlType::Q8_0,
+            ),
+            (
+                "per_layer_proj_norm.weight".to_string(),
+                vec![256],
+                GgmlType::F32,
+            ),
+            (
+                "blk.0.inp_gate.weight".to_string(),
+                vec![2560, 256],
+                GgmlType::Q8_0,
+            ),
+            (
+                "blk.0.proj.weight".to_string(),
+                vec![256, 2560],
+                GgmlType::Q8_0,
+            ),
+            (
+                "blk.0.post_norm.weight".to_string(),
+                vec![2560],
+                GgmlType::F32,
+            ),
+            (
+                "blk.0.attn_q.weight".to_string(),
+                vec![2560, 8 * 256],
+                GgmlType::Q4_0,
+            ),
+        ];
+        if include_embedded_encoders {
+            tensors.push((
+                "v.patch_embd.weight".to_string(),
+                vec![1024, 1024],
+                GgmlType::F16,
+            ));
+            tensors.push((
+                "a.conv1.weight".to_string(),
+                vec![2048, 1024],
+                GgmlType::F16,
+            ));
+        }
+
+        let mut u32_kvs = vec![
+            ("gemma4.block_count".to_string(), 42),
+            ("gemma4.context_length".to_string(), 131_072),
+            ("gemma4.embedding_length".to_string(), 2560),
+            ("gemma4.embedding_length_per_layer_input".to_string(), 256),
+            ("gemma4.feed_forward_length".to_string(), 10_240),
+            ("gemma4.attention.head_count".to_string(), 8),
+            ("gemma4.attention.head_count_kv".to_string(), 2),
+            ("gemma4.attention.key_length".to_string(), 512),
+            ("gemma4.attention.value_length".to_string(), 512),
+            ("gemma4.attention.key_length_swa".to_string(), 256),
+            ("gemma4.attention.value_length_swa".to_string(), 256),
+            ("gemma4.attention.sliding_window".to_string(), 512),
+            ("gemma4.attention.shared_kv_layers".to_string(), 18),
+        ];
+        if !use_bool_pattern {
+            u32_kvs.push(("gemma4.attention.sliding_window_pattern".to_string(), 6));
+        }
+
+        let spec = SyntheticGgufSpec {
+            architecture: "gemma4".to_string(),
+            name: "medgemma-2-E4B-it".to_string(),
+            u32_kvs,
+            bool_kvs: vec![("gemma4.attention.k_eq_v".to_string(), true)],
+            u32_array_kvs: Vec::new(),
+            string_array_kvs: Vec::new(),
+            tensors,
+        };
+
+        let mut bytes = encode_synthetic_gguf_v3(&spec);
+        if use_bool_pattern {
+            // Re-encode with a bool-array `gemma4.attention.sliding_window_pattern`
+            // by building the GGUF header directly with 5:1 local(true)/global(false).
+            bytes = encode_gemma4_with_bool_pattern(&spec, 42);
+        }
+        bytes
+    }
+
+    fn encode_gemma4_with_bool_pattern(spec: &SyntheticGgufSpec, n_layers: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4096);
+        out.extend_from_slice(&GGUF_MAGIC);
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(spec.tensors.len() as u64).to_le_bytes());
+        let kv_count = 3 + spec.u32_kvs.len() + spec.bool_kvs.len();
+        out.extend_from_slice(&(kv_count as u64).to_le_bytes());
+
+        write_kv_str(&mut out, "general.architecture", &spec.architecture);
+        write_kv_str(&mut out, "general.name", &spec.name);
+        for (k, v) in &spec.u32_kvs {
+            write_gguf_str(&mut out, k);
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for (k, v) in &spec.bool_kvs {
+            write_gguf_str(&mut out, k);
+            out.extend_from_slice(&7u32.to_le_bytes());
+            out.push(u8::from(*v));
+        }
+        write_gguf_str(&mut out, "gemma4.attention.sliding_window_pattern");
+        out.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        out.extend_from_slice(&7u32.to_le_bytes()); // BOOL
+        out.extend_from_slice(&(n_layers as u64).to_le_bytes());
+        for l in 0..n_layers {
+            let is_swa = !(l + 1).is_multiple_of(6);
+            out.push(u8::from(is_swa));
+        }
+
+        let mut offset = 0u64;
+        for (tname, dims, gtype) in &spec.tensors {
+            write_gguf_str(&mut out, tname);
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            let mut elems = 1u64;
+            for &d in dims {
+                out.extend_from_slice(&d.to_le_bytes());
+                elems = elems.saturating_mul(d);
+            }
+            out.extend_from_slice(&gtype.id().to_le_bytes());
+            out.extend_from_slice(&offset.to_le_bytes());
+            let bytes = gtype.tensor_bytes(elems).unwrap_or(0);
+            offset = offset.saturating_add(bytes.div_ceil(32).saturating_mul(32));
+        }
+        out
+    }
+
+    #[test]
+    fn gemma4_e4b_preflight_accounts_ple_heterogeneous_hd_shared_kv_and_encoders() {
+        for use_bool_pattern in [false, true] {
+            let bytes = build_synthetic_gemma4_e4b_bytes(use_bool_pattern, false);
+            let mut cursor = Cursor::new(bytes.as_slice());
+            let preflight = inspect_gguf_reader(&mut cursor).expect("inspect gemma4 preflight");
+
+            assert!(preflight.is_gemma4());
+            assert_eq!(preflight.block_count, 42);
+            assert_eq!(preflight.key_length, 512);
+            assert_eq!(preflight.key_length_swa, Some(256));
+            assert_eq!(preflight.shared_kv_layers, Some(18));
+            assert!(preflight.attention_k_eq_v);
+            assert_eq!(preflight.embedding_length_per_layer_input, Some(256));
+            assert!(preflight.ple_tensor_bytes > 0);
+            assert_eq!(preflight.vision_encoder_bytes, 0);
+            assert_eq!(preflight.audio_encoder_bytes, 0);
+            if use_bool_pattern {
+                assert_eq!(preflight.swa_pattern_bools.len(), 42);
+            } else {
+                assert_eq!(preflight.sliding_window_pattern, Some(6));
+            }
+
+            // Expected KV cache at ctx=8192, Q4_0, n_parallel=1, ubatch=128:
+            // Producers = 42 - 18 = 24 => 4 global (hd=512), 20 local SWA (hd=256).
+            // swa_cells = pad(512 + 128, 256) = 768.
+            // full_elems = 4 * 8192 * 2 * (512 + 512) = 67_108_864
+            // swa_elems  = 20 * 768 * 2 * (256 + 256) = 15_728_640
+            // Q4_0 = 18 bytes / 32 elems => (67_108_864 + 15_728_640) * 18 / 32 = 46_596_096 bytes.
+            let budget = preflight.estimate_memory_budget(8192, KvCacheDtype::Q4_0, 1, false, 128);
+            assert!(!budget.defaults_used);
+            assert_eq!(budget.kv_cache_bytes, 46_596_096);
+            assert_eq!(budget.ple_weights_bytes, preflight.ple_tensor_bytes);
+            assert_eq!(budget.vision_encoder_bytes, 0);
+            assert_eq!(budget.audio_encoder_bytes, 0);
+
+            // Optional vision (~150M) + audio (~300M) fallback accounting.
+            let mm_budget = preflight.estimate_memory_budget_with_encoders(
+                8192,
+                KvCacheDtype::Q4_0,
+                1,
+                false,
+                128,
+                true,
+                true,
+            );
+            assert!(mm_budget.defaults_used);
+            assert_eq!(mm_budget.vision_encoder_bytes, 160 * 1024 * 1024);
+            assert_eq!(mm_budget.audio_encoder_bytes, 320 * 1024 * 1024);
+            assert_eq!(
+                mm_budget.weights_bytes,
+                budget.weights_bytes + 480 * 1024 * 1024
+            );
+            assert_eq!(
+                mm_budget.compute_scratch_bytes,
+                budget.compute_scratch_bytes + 64 * 1024 * 1024
+            );
+        }
+
+        // Embedded encoder tensors are tracked directly without double-counting fallback.
+        let embedded_bytes = build_synthetic_gemma4_e4b_bytes(false, true);
+        let mut cursor = Cursor::new(embedded_bytes.as_slice());
+        let preflight = inspect_gguf_reader(&mut cursor).expect("inspect gemma4 embedded");
+        assert_eq!(preflight.vision_encoder_bytes, 1024 * 1024 * 2);
+        assert_eq!(preflight.audio_encoder_bytes, 2048 * 1024 * 2);
+        let budget = preflight.estimate_memory_budget_with_encoders(
+            8192,
+            KvCacheDtype::Q4_0,
+            1,
+            false,
+            128,
+            true,
+            true,
+        );
+        assert_eq!(budget.vision_encoder_bytes, preflight.vision_encoder_bytes);
+        assert_eq!(budget.audio_encoder_bytes, preflight.audio_encoder_bytes);
+    }
 }

@@ -31,6 +31,49 @@ public enum PhiPalette {
     public static let mouthTongue = HexColor.parse(mouthTongueHex).swiftUIColor
 }
 
+// MARK: - Lifelike Architectural Fox Illustration Palette (Strict Mascot Scope)
+
+/// Shaded architectural copper, warm cream, deep recessed ear, and iris/sclera tokens used strictly
+/// inside `PhiMascotView` artwork while keeping UI chrome restrained in Steel-Cobalt / Slate / Emerald.
+public enum PhiIllustrationPalette {
+    public static let copperHighlightHex = "#D99B66"
+    public static let copperMidHex = "#C8834B"
+    public static let copperShadowHex = "#9E5B2D"
+    public static let umberOutlineHex = "#743F1D"
+    public static let creamLightHex = "#FAF0E4"
+    public static let creamShadowHex = "#E7D5BE"
+    public static let innerEarDeepHex = "#522B18"
+    public static let innerEarMidHex = "#8C522E"
+    public static let scleraHex = "#FCF8F2"
+    public static let irisWarmHex = "#B87038"
+    public static let irisSlateHex = "#52647A"
+    public static let irisRimHex = "#241B16"
+    public static let pupilInkHex = "#1A1412"
+    public static let cheekBlushHex = "#D9826C"
+    public static let darkRimHex = "#FFF6EA"
+
+    public static let copperHighlight = HexColor.parse(copperHighlightHex).swiftUIColor
+    public static let copperMid = HexColor.parse(copperMidHex).swiftUIColor
+    public static let copperShadow = HexColor.parse(copperShadowHex).swiftUIColor
+    public static let umberOutline = HexColor.parse(umberOutlineHex).swiftUIColor
+    public static let creamLight = HexColor.parse(creamLightHex).swiftUIColor
+    public static let creamShadow = HexColor.parse(creamShadowHex).swiftUIColor
+    public static let innerEarDeep = HexColor.parse(innerEarDeepHex).swiftUIColor
+    public static let innerEarMid = HexColor.parse(innerEarMidHex).swiftUIColor
+    public static let sclera = HexColor.parse(scleraHex).swiftUIColor
+    public static let irisWarm = HexColor.parse(irisWarmHex).swiftUIColor
+    public static let irisSlate = HexColor.parse(irisSlateHex).swiftUIColor
+    public static let irisRim = HexColor.parse(irisRimHex).swiftUIColor
+    public static let pupilInk = HexColor.parse(pupilInkHex).swiftUIColor
+    public static let cheekBlush = HexColor.parse(cheekBlushHex).swiftUIColor
+    public static let darkRim = HexColor.parse(darkRimHex).swiftUIColor
+
+    /// Surface-aware contour rim separating warm cream & copper fur cleanly on both Studio Carbon and Crisp Paper.
+    public static func rimStroke(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? darkRim.opacity(0.24) : umberOutline.opacity(0.42)
+    }
+}
+
 // MARK: - Canonical 12 Moods & Expression Vocabulary (`src/evolve/web/phi/phi_expression.js`)
 
 /// Head-space visual accessories drawn around Phi for specific moods.
@@ -111,7 +154,7 @@ public enum PhiMood: String, CaseIterable, Codable, Sendable, Equatable {
     case spark
     case sleep
 
-    /// Exact expression specification matching `EXPRESSIONS` in `src/evolve/web/phi/phi_expression.js`.
+    /// Architectural Light + Dark expression specifications preserving all 12 canonical moods & bounds.
     public var spec: PhiExpressionSpec {
         switch self {
         case .greeting:
@@ -119,30 +162,30 @@ public enum PhiMood: String, CaseIterable, Codable, Sendable, Equatable {
                 label: "Hello",
                 statusText: "Phi · Listening",
                 accentHex: "#10B981",
-                browAngle: 0,
-                browLift: 2,
+                browAngle: -2,
+                browLift: 3,
                 browAsymmetry: 0,
                 eyeOpen: 1.0,
                 eyeArc: 0.0,
-                pupilScale: 1.0,
-                earTilt: 0,
-                smile: 0.5,
-                tailEnergy: 0.85,
+                pupilScale: 1.12,
+                earTilt: 8,
+                smile: 0.45,
+                tailEnergy: 0.90,
                 accessory: nil
             )
         case .thinking:
             return PhiExpressionSpec(
                 label: "Thinking",
                 statusText: "Phi · Thinking",
-                accentHex: "#A78BFA",
+                accentHex: "#60A5FA",
                 browAngle: 4,
                 browLift: 1,
-                browAsymmetry: 3,
-                eyeOpen: 0.74,
+                browAsymmetry: 4.5,
+                eyeOpen: 0.76,
                 eyeArc: 0.0,
-                pupilScale: 0.9,
+                pupilScale: 0.90,
                 earTilt: -8,
-                smile: 0.0,
+                smile: -0.05,
                 tailEnergy: 0.55,
                 accessory: .thoughts
             )
@@ -150,15 +193,15 @@ public enum PhiMood: String, CaseIterable, Codable, Sendable, Equatable {
             return PhiExpressionSpec(
                 label: "Working",
                 statusText: "Phi · Reading it",
-                accentHex: "#FBBF24",
+                accentHex: "#3B82F6",
                 browAngle: -6,
                 browLift: -1,
-                browAsymmetry: 0,
-                eyeOpen: 0.6,
+                browAsymmetry: 1.5,
+                eyeOpen: 0.64,
                 eyeArc: 0.0,
-                pupilScale: 0.85,
+                pupilScale: 0.88,
                 earTilt: -4,
-                smile: 0.1,
+                smile: 0.12,
                 tailEnergy: 1.0,
                 accessory: nil
             )
@@ -166,7 +209,7 @@ public enum PhiMood: String, CaseIterable, Codable, Sendable, Equatable {
             return PhiExpressionSpec(
                 label: "Bloom",
                 statusText: "Phi · Green for now",
-                accentHex: "#22C55E",
+                accentHex: "#10B981",
                 browAngle: 0,
                 browLift: 3,
                 browAsymmetry: 0,
@@ -182,13 +225,13 @@ public enum PhiMood: String, CaseIterable, Codable, Sendable, Equatable {
             return PhiExpressionSpec(
                 label: "Concerned",
                 statusText: "Phi · Concerned",
-                accentHex: "#F43F5E",
+                accentHex: "#E11D48",
                 browAngle: 14,
                 browLift: -2,
-                browAsymmetry: 0,
-                eyeOpen: 0.88,
+                browAsymmetry: 5.5,
+                eyeOpen: 0.86,
                 eyeArc: 0.0,
-                pupilScale: 1.1,
+                pupilScale: 1.08,
                 earTilt: -16,
                 smile: -0.8,
                 tailEnergy: 0.4,
@@ -200,13 +243,13 @@ public enum PhiMood: String, CaseIterable, Codable, Sendable, Equatable {
                 statusText: "Phi · Waiting",
                 accentHex: "#64748B",
                 browAngle: 0,
-                browLift: 0,
-                browAsymmetry: 0,
-                eyeOpen: 0.3,
+                browLift: 1,
+                browAsymmetry: 1.5,
+                eyeOpen: 0.68,
                 eyeArc: 0.0,
-                pupilScale: 0.9,
-                earTilt: -6,
-                smile: 0.15,
+                pupilScale: 0.95,
+                earTilt: -2,
+                smile: 0.25,
                 tailEnergy: 0.45,
                 accessory: nil
             )
@@ -214,15 +257,15 @@ public enum PhiMood: String, CaseIterable, Codable, Sendable, Equatable {
             return PhiExpressionSpec(
                 label: "Inspect",
                 statusText: "Phi · Inspecting",
-                accentHex: "#38BDF8",
+                accentHex: "#3B82F6",
                 browAngle: 2,
                 browLift: 4,
-                browAsymmetry: 5,
+                browAsymmetry: 5.5,
                 eyeOpen: 1.0,
                 eyeArc: 0.0,
                 pupilScale: 1.25,
-                earTilt: 10,
-                smile: 0.2,
+                earTilt: 11,
+                smile: 0.18,
                 tailEnergy: 0.95,
                 accessory: .reticle
             )
@@ -230,7 +273,7 @@ public enum PhiMood: String, CaseIterable, Codable, Sendable, Equatable {
             return PhiExpressionSpec(
                 label: "Evolve",
                 statusText: "Phi · Reworking",
-                accentHex: "#FBBF24",
+                accentHex: "#60A5FA",
                 browAngle: 0,
                 browLift: 3,
                 browAsymmetry: 0,
@@ -246,13 +289,13 @@ public enum PhiMood: String, CaseIterable, Codable, Sendable, Equatable {
             return PhiExpressionSpec(
                 label: "Flow",
                 statusText: "Phi · In flow",
-                accentHex: "#F59E0B",
+                accentHex: "#3B82F6",
                 browAngle: -4,
                 browLift: -2,
                 browAsymmetry: 0,
-                eyeOpen: 0.38,
+                eyeOpen: 0.46,
                 eyeArc: 0.0,
-                pupilScale: 0.8,
+                pupilScale: 0.85,
                 earTilt: -12,
                 smile: 0.25,
                 tailEnergy: 1.5,
@@ -262,11 +305,11 @@ public enum PhiMood: String, CaseIterable, Codable, Sendable, Equatable {
             return PhiExpressionSpec(
                 label: "Guarded",
                 statusText: "Phi · Guarding",
-                accentHex: "#F43F5E",
+                accentHex: "#10B981",
                 browAngle: -10,
                 browLift: -3,
                 browAsymmetry: 0,
-                eyeOpen: 0.72,
+                eyeOpen: 0.76,
                 eyeArc: 0.0,
                 pupilScale: 0.95,
                 earTilt: 2,
@@ -278,7 +321,7 @@ public enum PhiMood: String, CaseIterable, Codable, Sendable, Equatable {
             return PhiExpressionSpec(
                 label: "Eureka",
                 statusText: "Phi · That one held",
-                accentHex: "#FDE047",
+                accentHex: "#34D399",
                 browAngle: 0,
                 browLift: 5,
                 browAsymmetry: 0,
@@ -294,7 +337,7 @@ public enum PhiMood: String, CaseIterable, Codable, Sendable, Equatable {
             return PhiExpressionSpec(
                 label: "Dormant",
                 statusText: "Phi · Resting",
-                accentHex: "#475569",
+                accentHex: "#64748B",
                 browAngle: 0,
                 browLift: 0,
                 browAsymmetry: 0,
@@ -306,6 +349,42 @@ public enum PhiMood: String, CaseIterable, Codable, Sendable, Equatable {
                 tailEnergy: 0.2,
                 accessory: .zs
             )
+        }
+    }
+
+    /// Maps the Rust-shared 6-state `MascotExpressionState` to its canonical `PhiMood`.
+    public static func from(expressionState: MascotExpressionState) -> PhiMood {
+        switch expressionState {
+        case .idle:
+            return .idle
+        case .listening:
+            return .greeting
+        case .thinking:
+            return .thinking
+        case .activePeripheral:
+            return .curious
+        case .success:
+            return .success
+        case .skepticalError:
+            return .error
+        }
+    }
+
+    /// Projects this 12-mood value onto the canonical 6-state `MascotExpressionState`.
+    public var expressionState: MascotExpressionState {
+        switch self {
+        case .idle, .sleep, .guard:
+            return .idle
+        case .greeting:
+            return .listening
+        case .thinking, .evolve, .flow:
+            return .thinking
+        case .curious, .working:
+            return .activePeripheral
+        case .success, .spark:
+            return .success
+        case .error:
+            return .skepticalError
         }
     }
 }
@@ -1262,6 +1341,212 @@ private final class PhiAnimationRig {
     }
 }
 
+// MARK: - Dual-Scale LOD & Curved Almond Eye Geometry
+
+/// Resolves Hero (`>= 96pt`) vs Compact Orb (`< 96pt`, `~46–52pt`) framing, stroke boost, and eye scale.
+public struct PhiMascotLayout: Equatable, Sendable {
+    public enum ScaleTier: String, Equatable, Sendable {
+        case hero
+        case compact
+    }
+
+    public let tier: ScaleTier
+    public let padFactor: CGFloat
+    public let zoom: CGFloat
+    public let focalPoint: CGPoint
+    public let strokeScale: CGFloat
+    public let eyeScale: Double
+
+    /// Radius of the circular compact orb clip boundary in canonical `200x200` viewBox units.
+    public var clipRadius: CGFloat {
+        100.0 / padFactor
+    }
+
+    /// Projects a head-space point (`200x200` coordinates) through the neck tilt rotation,
+    /// vertical breath/bob offset, and compact/hero camera transform used by `drawPhi`.
+    public func transformHeadPoint(
+        _ point: CGPoint,
+        headAngleDegrees: Double = 0.0,
+        verticalOffset: Double = 0.0
+    ) -> CGPoint {
+        let neck = PhiParametricGeometry.NECK
+        let radians = headAngleDegrees * .pi / 180.0
+        let cosA = cos(radians)
+        let sinA = sin(radians)
+        let dx = Double(point.x - neck.x)
+        let dy = Double(point.y - neck.y)
+        let rx = Double(neck.x) + dx * cosA - dy * sinA
+        let ry = Double(neck.y) + dx * sinA + dy * cosA + verticalOffset
+        guard tier == .compact else {
+            return CGPoint(x: rx, y: ry)
+        }
+        return CGPoint(
+            x: 100.0 + (CGFloat(rx) - focalPoint.x) * zoom,
+            y: 100.0 + (CGFloat(ry) - focalPoint.y) * zoom
+        )
+    }
+
+    public static func resolve(size: CGSize, style: PhiMascotStyle) -> PhiMascotLayout {
+        let minDim = min(size.width, size.height)
+        let isCompact = (style == .compact || minDim < 96.0)
+        if isCompact {
+            return PhiMascotLayout(
+                tier: .compact,
+                padFactor: 0.84,
+                zoom: 1.42,
+                focalPoint: CGPoint(x: 100.0, y: 54.0),
+                strokeScale: 1.55,
+                eyeScale: 1.20
+            )
+        }
+        return PhiMascotLayout(
+            tier: .hero,
+            padFactor: 0.96,
+            zoom: 1.0,
+            focalPoint: CGPoint(x: 100.0, y: 100.0),
+            strokeScale: 1.0,
+            eyeScale: 1.0
+        )
+    }
+}
+
+/// Parametric curved almond eye anatomy replacing flat slit + rectangular eyelid boxes.
+public struct PhiMascotEyeGeometry: Equatable, Sendable {
+    public let center: CGPoint
+    public let isLeft: Bool
+    public let eyeOpen: Double
+    public let pupilScale: Double
+    public let gazeOffset: CGPoint
+    public let scaleFactor: Double
+
+    public init(
+        center: CGPoint,
+        isLeft: Bool,
+        eyeOpen: Double,
+        pupilScale: Double = 1.0,
+        gazeOffset: CGPoint = .zero,
+        scaleFactor: Double = 1.0
+    ) {
+        self.center = center
+        self.isLeft = isLeft
+        self.eyeOpen = eyeOpen
+        self.pupilScale = pupilScale
+        self.gazeOffset = gazeOffset
+        self.scaleFactor = max(0.5, scaleFactor)
+    }
+
+    public var clampedOpen: Double {
+        max(0.0, min(1.0, eyeOpen))
+    }
+
+    public var apertureWidth: Double {
+        16.4 * scaleFactor
+    }
+
+    public var apertureHeight: Double {
+        max(0.8 * scaleFactor, 12.2 * scaleFactor * clampedOpen)
+    }
+
+    public var isClosedOrBlink: Bool {
+        clampedOpen <= 0.12
+    }
+
+    private var outerSign: Double {
+        isLeft ? -1.0 : 1.0
+    }
+
+    private var innerCorner: CGPoint {
+        CGPoint(
+            x: center.x - outerSign * (apertureWidth * 0.5),
+            y: center.y + 0.45 * scaleFactor
+        )
+    }
+
+    private var outerCorner: CGPoint {
+        CGPoint(
+            x: center.x + outerSign * (apertureWidth * 0.5),
+            y: center.y - 0.95 * scaleFactor
+        )
+    }
+
+    private var upperControl: CGPoint {
+        let halfH = apertureHeight * 0.5
+        return CGPoint(
+            x: center.x + outerSign * (0.55 * scaleFactor),
+            y: center.y - halfH * 1.26
+        )
+    }
+
+    private var lowerControl: CGPoint {
+        let halfH = apertureHeight * 0.5
+        return CGPoint(
+            x: center.x - outerSign * (0.35 * scaleFactor),
+            y: center.y + halfH * 1.04
+        )
+    }
+
+    /// Closed almond eye aperture for clipping sclera, iris, pupil, and catchlights.
+    public func almondAperturePath() -> Path {
+        var path = Path()
+        path.move(to: innerCorner)
+        path.addQuadCurve(to: outerCorner, control: upperControl)
+        path.addQuadCurve(to: innerCorner, control: lowerControl)
+        path.closeSubpath()
+        return path
+    }
+
+    /// Tapered curved upper-lash contour with subtle outer fox-wing flick.
+    public func upperLashPath() -> Path {
+        var path = Path()
+        path.move(to: innerCorner)
+        path.addQuadCurve(to: outerCorner, control: upperControl)
+        path.addLine(
+            to: CGPoint(
+                x: outerCorner.x + outerSign * (1.75 * scaleFactor),
+                y: outerCorner.y - 1.15 * scaleFactor
+            )
+        )
+        return path
+    }
+
+    /// Subtle lower-lid crease along the bottom edge of the almond aperture.
+    public func lowerLidPath() -> Path {
+        var path = Path()
+        path.move(to: innerCorner)
+        path.addQuadCurve(to: outerCorner, control: lowerControl)
+        return path
+    }
+
+    /// Gentle downward resting lash arc for `.sleep` and blink troughs (zero rectangular box).
+    public func restingClosedPath() -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: center.x - apertureWidth * 0.42, y: center.y + 0.4 * scaleFactor))
+        path.addQuadCurve(
+            to: CGPoint(x: center.x + apertureWidth * 0.42, y: center.y + 0.4 * scaleFactor),
+            control: CGPoint(x: center.x, y: center.y + 3.1 * scaleFactor)
+        )
+        return path
+    }
+
+    /// Upturned crescent arc for `.success` and `.spark` joy states.
+    public func happyCrescentPath() -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: center.x - apertureWidth * 0.40, y: center.y + 1.8 * scaleFactor))
+        path.addQuadCurve(
+            to: CGPoint(x: center.x + apertureWidth * 0.40, y: center.y + 1.8 * scaleFactor),
+            control: CGPoint(x: center.x, y: center.y - 4.8 * scaleFactor)
+        )
+        return path
+    }
+
+    public func irisCenter() -> CGPoint {
+        CGPoint(
+            x: center.x + gazeOffset.x * scaleFactor,
+            y: center.y + gazeOffset.y * scaleFactor
+        )
+    }
+}
+
 // MARK: - SwiftUI 120 Hz Interactive Phi Mascot View
 
 /// Presentation presets for `PhiMascotView`.
@@ -1297,6 +1582,7 @@ public struct PhiMascotView: View {
     public let onTap: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var envReduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @State private var rig: PhiAnimationRig
     @State private var isPressed: Bool = false
 
@@ -1343,7 +1629,7 @@ public struct PhiMascotView: View {
 
     private var accentColor: Color {
         if isListening {
-            return HexColor.parse("#10B981").swiftUIColor
+            return SelfwarePalette.emeraldAccent
         }
         return mood.spec.accentColor
     }
@@ -1388,14 +1674,15 @@ public struct PhiMascotView: View {
     }
 
     private var mascotVisual: some View {
-        let baseHaloOpacity: Double = style == .hero
-            ? (isListening ? 0.34 : 0.22)
-            : (isListening ? 0.38 : 0.20)
-        let activeHaloOpacity = min(0.62, baseHaloOpacity + decodeGlowBoost * 0.24)
+        let isCompactLayout = (style == .compact || dimension < 96.0)
+        let baseHaloOpacity: Double = !isCompactLayout
+            ? (isListening ? 0.28 : 0.16)
+            : (isListening ? 0.34 : 0.16)
+        let activeHaloOpacity = min(0.55, baseHaloOpacity + decodeGlowBoost * 0.22)
         let haloScale: CGFloat = calmMode ? 1.12 : CGFloat(1.12 + decodeGlowBoost * 0.08)
 
         return ZStack {
-            // Subtle ambient mood halo synced to streaming decode pulse
+            // Subtle architectural Steel-Cobalt / Emerald / Slate ambient halo
             Circle()
                 .fill(
                     RadialGradient(
@@ -1410,14 +1697,14 @@ public struct PhiMascotView: View {
                 )
                 .frame(width: dimension * haloScale, height: dimension * haloScale)
 
-            if style == .compact {
+            if isCompactLayout {
                 Circle()
                     .fill(SelfwarePalette.panelAlt.opacity(0.92))
                     .frame(width: dimension, height: dimension)
                     .overlay(
                         Circle()
                             .strokeBorder(
-                                accentColor.opacity(isListening || isSpeaking ? 0.85 : 0.45),
+                                accentColor.opacity(isListening || isSpeaking ? 0.85 : 0.48),
                                 lineWidth: isListening ? 2.0 : 1.25
                             )
                     )
@@ -1440,66 +1727,112 @@ public struct PhiMascotView: View {
                     drawPhi(in: &context, size: canvasSize)
                 }
                 .frame(width: dimension, height: dimension)
+                .clipShape(isCompactLayout ? AnyShape(Circle()) : AnyShape(Rectangle()))
             }
         }
         .scaleEffect(isPressed ? 0.94 : 1.0)
         .shadow(
-            color: PhiPalette.tail.opacity(style == .hero ? 0.34 : 0.24),
-            radius: style == .hero ? 16 : 6,
+            color: Color.black.opacity(colorScheme == .dark ? (isCompactLayout ? 0.28 : 0.38) : (isCompactLayout ? 0.10 : 0.14)),
+            radius: isCompactLayout ? 5 : 14,
             x: 0,
-            y: style == .hero ? 6 : 2
+            y: isCompactLayout ? 2 : 5
         )
     }
 
     // MARK: - 200x200 Vector Rendering Pipeline (`phi_fox.js` + `phi_rig.js`)
 
     private func drawPhi(in context: inout GraphicsContext, size: CGSize) {
+        let layout = PhiMascotLayout.resolve(size: size, style: style)
         let side = min(size.width, size.height)
-        let padFactor: CGFloat = (style == .compact) ? 0.90 : 0.96
-        let viewScale = (side * padFactor) / 200.0
+        let viewScale = (side * layout.padFactor) / 200.0
         let offsetX = (size.width - 200.0 * viewScale) * 0.5
         let offsetY = (size.height - 200.0 * viewScale) * 0.5
 
         context.translateBy(x: offsetX, y: offsetY)
         context.scaleBy(x: viewScale, y: viewScale)
 
+        // 0a. 16-band audio-reactive organic radial soundwave halo while listening (kept in unzoomed orb space)
+        if isListening || rig.listeningHaloOpacity > 0.02 {
+            drawListeningSoundwaveHalo(
+                in: &context,
+                opacity: max(isListening ? 1.0 : 0.0, rig.listeningHaloOpacity),
+                layout: layout
+            )
+        }
+
+        // 0b. Optional Thinking / Evolve / Flow rotating Steel-Cobalt routing spark ring
+        if rig.auraOpacity > 0.02 {
+            drawMorphAura(in: &context, opacity: rig.auraOpacity, layout: layout)
+        }
+
+        // Apply Dual-Scale LOD camera framing (Hero full fox vs Compact bust/head portrait)
+        var foxCtx = context
+        if layout.tier == .compact {
+            foxCtx.translateBy(x: 100.0, y: 100.0)
+            foxCtx.scaleBy(x: layout.zoom, y: layout.zoom)
+            foxCtx.translateBy(x: -layout.focalPoint.x, y: -layout.focalPoint.y)
+        }
+
         let furGradient = GraphicsContext.Shading.linearGradient(
             Gradient(stops: [
-                .init(color: PhiPalette.furHighlight, location: 0.0),
-                .init(color: PhiPalette.fur, location: 0.55),
-                .init(color: PhiPalette.shade, location: 1.0),
+                .init(color: PhiIllustrationPalette.copperHighlight, location: 0.0),
+                .init(color: PhiIllustrationPalette.copperMid, location: 0.52),
+                .init(color: PhiIllustrationPalette.copperShadow, location: 0.90),
+                .init(color: PhiIllustrationPalette.umberOutline, location: 1.0),
             ]),
-            startPoint: CGPoint(x: 34, y: 20),
-            endPoint: CGPoint(x: 166, y: 186)
+            startPoint: CGPoint(x: 52, y: 18),
+            endPoint: CGPoint(x: 158, y: 188)
+        )
+        let headGradient = GraphicsContext.Shading.radialGradient(
+            Gradient(stops: [
+                .init(color: PhiIllustrationPalette.copperHighlight, location: 0.0),
+                .init(color: PhiIllustrationPalette.copperMid, location: 0.62),
+                .init(color: PhiIllustrationPalette.copperShadow, location: 1.0),
+            ]),
+            center: CGPoint(x: 96, y: 62),
+            startRadius: 6,
+            endRadius: 68
         )
         let tailGradient = GraphicsContext.Shading.linearGradient(
-            Gradient(colors: [PhiPalette.tailHighlight, PhiPalette.tail]),
-            startPoint: CGPoint(x: 90, y: 60),
-            endPoint: CGPoint(x: 195, y: 175)
+            Gradient(stops: [
+                .init(color: PhiIllustrationPalette.copperHighlight, location: 0.0),
+                .init(color: PhiIllustrationPalette.copperMid, location: 0.45),
+                .init(color: PhiIllustrationPalette.copperShadow, location: 1.0),
+            ]),
+            startPoint: CGPoint(x: 95, y: 64),
+            endPoint: CGPoint(x: 192, y: 175)
         )
-
-        // 0a. 16-band audio-reactive organic radial soundwave halo while listening
-        if isListening || rig.listeningHaloOpacity > 0.02 {
-            drawListeningSoundwaveHalo(in: &context, opacity: max(isListening ? 1.0 : 0.0, rig.listeningHaloOpacity))
-        }
-
-        // 0b. Optional Thinking / Evolve / Flow rotating golden/accent routing spark ring
-        if rig.auraOpacity > 0.02 {
-            drawMorphAura(in: &context, opacity: rig.auraOpacity)
-        }
+        let creamGradient = GraphicsContext.Shading.linearGradient(
+            Gradient(stops: [
+                .init(color: PhiIllustrationPalette.creamLight, location: 0.0),
+                .init(color: PhiIllustrationPalette.creamShadow, location: 1.0),
+            ]),
+            startPoint: CGPoint(x: 100, y: 80),
+            endPoint: CGPoint(x: 100, y: 178)
+        )
+        let innerEarGradient = GraphicsContext.Shading.linearGradient(
+            Gradient(stops: [
+                .init(color: PhiIllustrationPalette.innerEarDeep, location: 0.0),
+                .init(color: PhiIllustrationPalette.innerEarMid, location: 1.0),
+            ]),
+            startPoint: CGPoint(x: 100, y: 14),
+            endPoint: CGPoint(x: 100, y: 54)
+        )
+        let rimColor = PhiIllustrationPalette.rimStroke(for: colorScheme)
+        let rimWidth: CGFloat = (colorScheme == .dark ? 0.95 : 1.15) * layout.strokeScale
 
         // 1. Thoracic breathing transform on body group (exact `phi_rig.js` math)
         let breathY = calmMode ? 0.0 : 1.6 * sin(rig.breathPhase)
         let breathScaleX = calmMode ? 1.0 : (1.0 + 0.010 * cos(rig.breathPhase))
         let breathScaleY = calmMode ? 1.0 : (1.0 - 0.007 * cos(rig.breathPhase))
 
-        var bodyCtx = context
+        var bodyCtx = foxCtx
         bodyCtx.translateBy(x: 0, y: breathY)
         bodyCtx.translateBy(x: 100, y: 152)
         bodyCtx.scaleBy(x: breathScaleX, y: breathScaleY)
         bodyCtx.translateBy(x: -100, y: -152)
 
-        // 1a. Golden-spiral tail swaying about TAIL_PIVOT
+        // 1a. Golden-spiral tail swaying about TAIL_PIVOT with shaded underside & feathered tip
         let tailSwayDegrees = calmMode
             ? 0.0
             : (4.4 * sin(rig.tailPhase * 1.6 - 0.4) * rig.tailEnergy)
@@ -1509,20 +1842,54 @@ public struct PhiMascotView: View {
         tailCtx.rotate(by: .degrees(tailSwayDegrees))
         tailCtx.translateBy(x: -pivot.x, y: -pivot.y)
         tailCtx.fill(rig.cachedTailPath, with: tailGradient)
-        tailCtx.fill(rig.cachedTailTipPath, with: .color(PhiPalette.cream))
+        tailCtx.stroke(
+            rig.cachedTailPath,
+            with: .color(rimColor),
+            style: StrokeStyle(lineWidth: rimWidth * 0.9, lineJoin: .round)
+        )
+        tailCtx.fill(rig.cachedTailTipPath, with: creamGradient)
+        tailCtx.stroke(
+            rig.cachedTailTipPath,
+            with: .color(rimColor.opacity(colorScheme == .light ? 0.85 : 0.45)),
+            style: StrokeStyle(lineWidth: rimWidth * 0.75, lineJoin: .round)
+        )
 
-        // 1b. Superellipse seated body + cream chest + haunch & toe lines
+        // 1b. Superellipse seated body + shaded cream chest + neck cast shadow + haunch & toe lines
         bodyCtx.fill(rig.cachedBodyPath, with: furGradient)
-        bodyCtx.fill(PhiParametricGeometry.chestPath, with: .color(PhiPalette.cream))
+        bodyCtx.stroke(
+            rig.cachedBodyPath,
+            with: .color(rimColor),
+            style: StrokeStyle(lineWidth: rimWidth, lineJoin: .round)
+        )
+        bodyCtx.fill(PhiParametricGeometry.chestPath, with: creamGradient)
+        bodyCtx.stroke(
+            PhiParametricGeometry.chestPath,
+            with: .color(PhiIllustrationPalette.umberOutline.opacity(colorScheme == .light ? 0.25 : 0.18)),
+            style: StrokeStyle(lineWidth: 0.75 * layout.strokeScale)
+        )
+        // Soft neck/chin cast shadow onto upper chest ruff
+        let neckShadowRect = CGRect(x: 78, y: 112, width: 44, height: 15)
+        bodyCtx.fill(
+            Path(ellipseIn: neckShadowRect),
+            with: .radialGradient(
+                Gradient(colors: [
+                    PhiIllustrationPalette.umberOutline.opacity(0.28),
+                    PhiIllustrationPalette.umberOutline.opacity(0.0),
+                ]),
+                center: CGPoint(x: 100, y: 116),
+                startRadius: 2,
+                endRadius: 24
+            )
+        )
         bodyCtx.stroke(
             PhiParametricGeometry.haunchPath,
-            with: .color(PhiPalette.tail.opacity(0.70)),
-            style: StrokeStyle(lineWidth: 0.92, lineCap: .round)
+            with: .color(PhiIllustrationPalette.copperShadow.opacity(0.75)),
+            style: StrokeStyle(lineWidth: 0.95 * layout.strokeScale, lineCap: .round)
         )
         bodyCtx.stroke(
             PhiParametricGeometry.toesPath,
-            with: .color(PhiPalette.tail),
-            style: StrokeStyle(lineWidth: 0.92, lineCap: .round)
+            with: .color(PhiIllustrationPalette.umberOutline.opacity(0.85)),
+            style: StrokeStyle(lineWidth: 0.95 * layout.strokeScale, lineCap: .round)
         )
 
         // 2. Head group countering the breath a beat late, pivoting around NECK
@@ -1536,35 +1903,107 @@ public struct PhiMascotView: View {
         headCtx.rotate(by: .degrees(headAngle))
         headCtx.translateBy(x: -neck.x, y: -neck.y)
 
-        // 2a. Tapered oval head with mirrored Gaussian ear peaks + inner ears + muzzle + nose
-        headCtx.fill(rig.cachedHeadPath, with: furGradient)
-        headCtx.fill(rig.cachedInnerEarLeft, with: .color(PhiPalette.tail))
-        headCtx.fill(rig.cachedInnerEarRight, with: .color(PhiPalette.tail))
-        headCtx.fill(PhiParametricGeometry.muzzlePath, with: .color(PhiPalette.cream))
-        headCtx.fill(PhiParametricGeometry.nosePath, with: .color(PhiPalette.ink))
+        // 2a. Tapered oval head with mirrored Gaussian ear peaks + recessed inner ears + ear tufts + muzzle + nose
+        headCtx.fill(rig.cachedHeadPath, with: headGradient)
+        headCtx.stroke(
+            rig.cachedHeadPath,
+            with: .color(rimColor),
+            style: StrokeStyle(lineWidth: rimWidth, lineJoin: .round)
+        )
+
+        // Recessed inner-ear cavities with rim shadow and subtle cream ear tufts
+        headCtx.fill(rig.cachedInnerEarLeft, with: innerEarGradient)
+        headCtx.fill(rig.cachedInnerEarRight, with: innerEarGradient)
+        headCtx.stroke(
+            rig.cachedInnerEarLeft,
+            with: .color(PhiIllustrationPalette.umberOutline.opacity(0.55)),
+            style: StrokeStyle(lineWidth: 0.7 * layout.strokeScale)
+        )
+        headCtx.stroke(
+            rig.cachedInnerEarRight,
+            with: .color(PhiIllustrationPalette.umberOutline.opacity(0.55)),
+            style: StrokeStyle(lineWidth: 0.7 * layout.strokeScale)
+        )
+        drawEarTufts(in: &headCtx, layout: layout)
+
+        // Shaded muzzle + cheek-ruff contour
+        headCtx.fill(PhiParametricGeometry.muzzlePath, with: creamGradient)
+        headCtx.stroke(
+            PhiParametricGeometry.muzzlePath,
+            with: .color(
+                colorScheme == .light
+                    ? PhiIllustrationPalette.umberOutline.opacity(0.32)
+                    : PhiIllustrationPalette.copperShadow.opacity(0.28)
+            ),
+            style: StrokeStyle(lineWidth: 0.8 * layout.strokeScale, lineJoin: .round)
+        )
+        drawNose(in: &headCtx, layout: layout)
 
         // 2b. Audio level equalizer bars inside both ears (`phi_fox.js` lines 177-186)
         drawEarEqualizer(in: &headCtx, level: rig.smoothedAudioLevel)
 
         // 2c. Expressive brows
-        drawBrows(in: &headCtx)
+        drawBrows(in: &headCtx, layout: layout)
 
-        // 2d. Dark almond eyes + cream catchlights + fur eyelids + happy eye arcs
-        drawEyes(in: &headCtx, furGradient: furGradient)
+        // 2d. Lifelike curved almond eyes (sclera, amber-slate iris, gaze-shifted pupil, dual catchlights)
+        drawEyes(in: &headCtx, layout: layout)
 
-        // 2e. Preston Blair viseme mouth (or expressive smile at rest)
-        drawMouth(in: &headCtx)
+        // 2e. Philtrum + Preston Blair viseme mouth (or asymmetric Elaine smirk / crooked frown at rest)
+        drawMouth(in: &headCtx, layout: layout)
 
-        // 2f. Head-space mood accessory (sparkles, thoughts, sprout, shield, glyph, reticle, speedlines, zs)
+        // 2f. Head-space mood accessory (Cobalt/Emerald/Slate — zero orange chrome)
         if let accessory = mood.spec.accessory {
-            drawAccessory(accessory, in: &headCtx)
+            drawAccessory(accessory, in: &headCtx, layout: layout)
         }
     }
 
-    private func drawListeningSoundwaveHalo(in context: inout GraphicsContext, opacity: Double) {
+    private func drawEarTufts(in context: inout GraphicsContext, layout: PhiMascotLayout) {
+        var tufts = Path()
+        tufts.move(to: CGPoint(x: 68.0, y: 49.0))
+        tufts.addQuadCurve(to: CGPoint(x: 61.5, y: 41.5), control: CGPoint(x: 64.0, y: 47.0))
+        tufts.move(to: CGPoint(x: 71.0, y: 46.0))
+        tufts.addQuadCurve(to: CGPoint(x: 66.0, y: 39.0), control: CGPoint(x: 68.0, y: 43.0))
+
+        tufts.move(to: CGPoint(x: 132.0, y: 49.0))
+        tufts.addQuadCurve(to: CGPoint(x: 138.5, y: 41.5), control: CGPoint(x: 136.0, y: 47.0))
+        tufts.move(to: CGPoint(x: 129.0, y: 46.0))
+        tufts.addQuadCurve(to: CGPoint(x: 134.0, y: 39.0), control: CGPoint(x: 132.0, y: 43.0))
+
+        context.stroke(
+            tufts,
+            with: .color(PhiIllustrationPalette.creamShadow.opacity(0.68)),
+            style: StrokeStyle(lineWidth: 1.0 * layout.strokeScale, lineCap: .round)
+        )
+    }
+
+    private func drawNose(in context: inout GraphicsContext, layout: PhiMascotLayout) {
+        context.fill(PhiParametricGeometry.nosePath, with: .color(PhiPalette.ink))
+
+        // Crisp nose bridge specular pill
+        let highlight = Path(roundedRect: CGRect(x: 97.6, y: 106.4, width: 3.4, height: 1.15), cornerRadius: 0.6)
+        context.fill(highlight, with: .color(PhiIllustrationPalette.creamLight.opacity(0.42)))
+
+        // Subtle nostril crescents
+        var nostrils = Path()
+        nostrils.move(to: CGPoint(x: 98.2, y: 108.1))
+        nostrils.addQuadCurve(to: CGPoint(x: 99.1, y: 108.5), control: CGPoint(x: 98.5, y: 108.6))
+        nostrils.move(to: CGPoint(x: 101.8, y: 108.1))
+        nostrils.addQuadCurve(to: CGPoint(x: 100.9, y: 108.5), control: CGPoint(x: 101.5, y: 108.6))
+        context.stroke(
+            nostrils,
+            with: .color(PhiIllustrationPalette.umberOutline.opacity(0.65)),
+            style: StrokeStyle(lineWidth: 0.55 * layout.strokeScale, lineCap: .round)
+        )
+    }
+
+    private func drawListeningSoundwaveHalo(
+        in context: inout GraphicsContext,
+        opacity: Double,
+        layout: PhiMascotLayout
+    ) {
         let center = CGPoint(x: 100.0, y: 104.0)
         let emerald = HexColor.parse("#10B981").swiftUIColor
-        let mint = HexColor.parse("#34D399").swiftUIColor
+        let cobalt = HexColor.parse("#60A5FA").swiftUIColor
 
         // Calm static ring when Reduce Motion or thermal throttling is active.
         if calmMode {
@@ -1572,7 +2011,7 @@ public struct PhiMascotView: View {
             context.stroke(
                 staticRing,
                 with: .color(emerald.opacity(0.55 * opacity)),
-                style: StrokeStyle(lineWidth: style == .hero ? 2.0 : 3.0)
+                style: StrokeStyle(lineWidth: layout.tier == .hero ? 2.0 : 3.0)
             )
             return
         }
@@ -1588,8 +2027,8 @@ public struct PhiMascotView: View {
         // 16 organic radial soundwave capsules spring-driven from `rig.smoothedBands`
         let count = LiquidSubstrateMotion.haloBandCount
         let baseRadius: Double = 80.5
-        let maxExtension: Double = (style == .hero) ? 16.5 : 13.0
-        let barWidth: CGFloat = (style == .hero) ? 3.2 : 4.2
+        let maxExtension: Double = (layout.tier == .hero) ? 16.5 : 13.0
+        let barWidth: CGFloat = (layout.tier == .hero) ? 3.2 : 4.2
 
         for idx in 0..<count {
             let angle = (Double(idx) / Double(count)) * (Double.pi * 2.0) - Double.pi * 0.5
@@ -1606,7 +2045,7 @@ public struct PhiMascotView: View {
             barPath.move(to: startPt)
             barPath.addLine(to: endPt)
 
-            let barColor: Color = energy > 0.62 ? PhiPalette.spark : (idx.isMultiple(of: 2) ? emerald : mint)
+            let barColor: Color = energy > 0.62 ? cobalt : (idx.isMultiple(of: 2) ? emerald : cobalt.opacity(0.85))
             context.stroke(
                 barPath,
                 with: .color(barColor.opacity((0.42 + 0.54 * energy) * opacity)),
@@ -1615,16 +2054,22 @@ public struct PhiMascotView: View {
         }
     }
 
-    private func drawMorphAura(in context: inout GraphicsContext, opacity: Double) {
-        let ringColor = (mood == .thinking) ? mood.spec.accentColor : PhiPalette.spark
+    private func drawMorphAura(
+        in context: inout GraphicsContext,
+        opacity: Double,
+        layout: PhiMascotLayout
+    ) {
+        let cobalt = SelfwarePalette.chromeAccent
+        let slate = HexColor.parse("#94A3B8").swiftUIColor
+        let ringColor = (mood == .thinking || mood == .evolve || mood == .flow) ? cobalt : mood.spec.accentColor
 
-        // Calm static ring when Reduce Motion or thermal throttling is active (zero rotating particles).
+        // Calm static dashed ring when Reduce Motion or thermal throttling is active (zero rotating particles).
         if calmMode {
             let calmRing = Path(ellipseIn: CGRect(x: 16, y: 20, width: 168, height: 168))
             context.stroke(
                 calmRing,
-                with: .color(ringColor.opacity(0.45 * opacity)),
-                style: StrokeStyle(lineWidth: 1.5)
+                with: .color(ringColor.opacity(0.65 * opacity)),
+                style: StrokeStyle(lineWidth: 1.6 * layout.strokeScale, lineCap: .round, dash: [8, 5, 20, 5])
             )
             return
         }
@@ -1647,11 +2092,11 @@ public struct PhiMascotView: View {
         let outerRing = Path(ellipseIn: CGRect(x: 7, y: 11, width: 186, height: 186))
         auraCtx.stroke(
             outerRing,
-            with: .color(PhiPalette.sage.opacity(0.75)),
+            with: .color(slate.opacity(0.55)),
             style: StrokeStyle(lineWidth: 1.1, dash: [20, 8, 4, 8])
         )
 
-        // 3 luminous orbital routing sparks
+        // 3 luminous orbital Steel-Cobalt routing sparks
         for sparkIdx in 0..<3 {
             let sparkAngle = (Double(sparkIdx) / 3.0) * Double.pi * 2.0
             let sx = 100.0 + cos(sparkAngle) * 84.0
@@ -1664,15 +2109,17 @@ public struct PhiMascotView: View {
 
     private func drawEarEqualizer(in context: inout GraphicsContext, level: Double) {
         let activeBars = Int(ceil(max(0.0, min(1.0, level)) * 3.0))
+        let emerald = HexColor.parse("#34D399").swiftUIColor
+        let cobalt = HexColor.parse("#60A5FA").swiftUIColor
         let leftBars: [(CGFloat, CGFloat, Color)] = [
-            (57.5, 47, PhiPalette.cream),
-            (58.5, 51, PhiPalette.cream),
-            (59.5, 55, PhiPalette.spark),
+            (57.5, 47, PhiIllustrationPalette.creamLight),
+            (58.5, 51, emerald),
+            (59.5, 55, cobalt),
         ]
         let rightBars: [(CGFloat, CGFloat, Color)] = [
-            (138.9, 47, PhiPalette.cream),
-            (137.9, 51, PhiPalette.cream),
-            (136.9, 55, PhiPalette.spark),
+            (138.9, 47, PhiIllustrationPalette.creamLight),
+            (137.9, 51, emerald),
+            (136.9, 55, cobalt),
         ]
 
         for (idx, bar) in leftBars.enumerated() {
@@ -1687,93 +2134,214 @@ public struct PhiMascotView: View {
         }
     }
 
-    private func drawBrows(in context: inout GraphicsContext) {
+    private func drawBrows(in context: inout GraphicsContext, layout: PhiMascotLayout) {
         let leftEye = PhiParametricGeometry.EYE_LEFT
         let rightEye = PhiParametricGeometry.EYE_RIGHT
-        let strokeStyle = StrokeStyle(lineWidth: 2.0, lineCap: .round)
+        let browLiftScale = layout.tier == .compact ? 1.15 : 1.0
+        let strokeStyle = StrokeStyle(lineWidth: 2.0 * layout.strokeScale, lineCap: .round)
 
         // Left brow
         var leftCtx = context
-        leftCtx.translateBy(x: 0, y: -rig.browLift)
-        leftCtx.translateBy(x: leftEye.x, y: leftEye.y - 8.0)
+        leftCtx.translateBy(x: 0, y: -rig.browLift * browLiftScale)
+        leftCtx.translateBy(x: leftEye.x, y: leftEye.y - 10.2)
         leftCtx.rotate(by: .degrees(-rig.browAngle))
-        leftCtx.translateBy(x: -leftEye.x, y: -(leftEye.y - 8.0))
+        leftCtx.translateBy(x: -leftEye.x, y: -(leftEye.y - 10.2))
         var leftBrow = Path()
-        leftBrow.move(to: CGPoint(x: leftEye.x - 7.0, y: leftEye.y - 7.5))
+        leftBrow.move(to: CGPoint(x: leftEye.x - 8.2, y: leftEye.y - 9.6))
         leftBrow.addQuadCurve(
-            to: CGPoint(x: leftEye.x + 7.0, y: leftEye.y - 7.5),
-            control: CGPoint(x: leftEye.x, y: leftEye.y - 11.0)
+            to: CGPoint(x: leftEye.x + 8.2, y: leftEye.y - 9.6),
+            control: CGPoint(x: leftEye.x, y: leftEye.y - 13.6)
         )
         leftCtx.stroke(leftBrow, with: .color(PhiPalette.ink), style: strokeStyle)
 
-        // Right brow (includes asymmetry offset)
+        // Right brow (includes expressive Elaine-style asymmetry lift)
         var rightCtx = context
-        rightCtx.translateBy(x: 0, y: -rig.browLift - rig.browAsymmetry)
-        rightCtx.translateBy(x: rightEye.x, y: rightEye.y - 8.0)
+        rightCtx.translateBy(x: 0, y: (-rig.browLift - rig.browAsymmetry) * browLiftScale)
+        rightCtx.translateBy(x: rightEye.x, y: rightEye.y - 10.2)
         rightCtx.rotate(by: .degrees(rig.browAngle))
-        rightCtx.translateBy(x: -rightEye.x, y: -(rightEye.y - 8.0))
+        rightCtx.translateBy(x: -rightEye.x, y: -(rightEye.y - 10.2))
         var rightBrow = Path()
-        rightBrow.move(to: CGPoint(x: rightEye.x - 7.0, y: rightEye.y - 7.5))
+        rightBrow.move(to: CGPoint(x: rightEye.x - 8.2, y: rightEye.y - 9.6))
         rightBrow.addQuadCurve(
-            to: CGPoint(x: rightEye.x + 7.0, y: rightEye.y - 7.5),
-            control: CGPoint(x: rightEye.x, y: rightEye.y - 11.0)
+            to: CGPoint(x: rightEye.x + 8.2, y: rightEye.y - 9.6),
+            control: CGPoint(x: rightEye.x, y: rightEye.y - 13.6)
         )
         rightCtx.stroke(rightBrow, with: .color(PhiPalette.ink), style: strokeStyle)
     }
 
-    private func drawEyes(in context: inout GraphicsContext, furGradient: GraphicsContext.Shading) {
-        let leftEye = PhiParametricGeometry.EYE_LEFT
-        let rightEye = PhiParametricGeometry.EYE_RIGHT
-        let pupilFactor = max(0.4, min(1.8, rig.pupilScale))
-        let rx = 2.6 * pupilFactor
-        let ry = 4.2 * (1.0 + (pupilFactor - 1.0) * 0.25)
+    private func drawEyes(in context: inout GraphicsContext, layout: PhiMascotLayout) {
+        let leftCenter = PhiParametricGeometry.EYE_LEFT
+        let rightCenter = PhiParametricGeometry.EYE_RIGHT
+        let blinkFactor = 1.0 - max(0.0, min(1.0, rig.blinkProgress))
+        let effectiveOpen = max(0.0, min(1.0, rig.eyeOpen * blinkFactor))
+        let gazeOffset = resolvedGazeOffset()
 
-        // Lid height merges expression openness, natural blink, and happy arc (`phi_rig.js`)
-        let lidCoverage = max(
-            1.0 - max(0.0, min(1.0, rig.eyeOpen)),
-            max(0.0, min(1.0, rig.blinkProgress)),
-            max(0.0, min(1.0, rig.eyeArc))
+        let leftGeo = PhiMascotEyeGeometry(
+            center: leftCenter,
+            isLeft: true,
+            eyeOpen: effectiveOpen,
+            pupilScale: rig.pupilScale,
+            gazeOffset: gazeOffset,
+            scaleFactor: layout.eyeScale
         )
-        let lidHeight = lidCoverage * 13.0
+        let rightGeo = PhiMascotEyeGeometry(
+            center: rightCenter,
+            isLeft: false,
+            eyeOpen: effectiveOpen,
+            pupilScale: rig.pupilScale,
+            gazeOffset: gazeOffset,
+            scaleFactor: layout.eyeScale
+        )
 
-        for eye in [leftEye, rightEye] {
-            let pupilRect = CGRect(x: eye.x - rx, y: eye.y - ry, width: rx * 2.0, height: ry * 2.0)
-            context.fill(Path(ellipseIn: pupilRect), with: .color(PhiPalette.ink))
-
-            let catchlightRect = CGRect(x: eye.x + 1.05 - 0.85, y: eye.y - 1.7 - 0.85, width: 1.7, height: 1.7)
-            context.fill(Path(ellipseIn: catchlightRect), with: .color(PhiPalette.cream.opacity(0.92)))
-
-            if lidHeight > 0.05 {
-                let lidRect = CGRect(x: eye.x - 5.2, y: eye.y - 6.4, width: 10.4, height: lidHeight)
-                context.fill(Path(roundedRect: lidRect, cornerRadius: 2.4), with: furGradient)
-            }
-        }
-
-        // Happy eye arcs for .success and .spark
-        if rig.eyeArc > 0.02 {
+        // Happy crescent eyes + rosy-copper cheek blush for .success and .spark
+        if rig.eyeArc > 0.35 {
+            let arcAlpha = max(0.0, min(1.0, rig.eyeArc))
             var arcPath = Path()
-            arcPath.move(to: CGPoint(x: leftEye.x - 4.6, y: leftEye.y + 2.0))
-            arcPath.addQuadCurve(
-                to: CGPoint(x: leftEye.x + 4.6, y: leftEye.y + 2.0),
-                control: CGPoint(x: leftEye.x, y: leftEye.y - 4.6)
-            )
-            arcPath.move(to: CGPoint(x: rightEye.x - 4.6, y: rightEye.y + 2.0))
-            arcPath.addQuadCurve(
-                to: CGPoint(x: rightEye.x + 4.6, y: rightEye.y + 2.0),
-                control: CGPoint(x: rightEye.x, y: rightEye.y - 4.6)
-            )
+            arcPath.addPath(leftGeo.happyCrescentPath())
+            arcPath.addPath(rightGeo.happyCrescentPath())
             context.stroke(
                 arcPath,
-                with: .color(PhiPalette.ink.opacity(max(0.0, min(1.0, rig.eyeArc)))),
-                style: StrokeStyle(lineWidth: 1.9, lineCap: .round)
+                with: .color(PhiPalette.ink.opacity(arcAlpha)),
+                style: StrokeStyle(lineWidth: 2.2 * layout.strokeScale, lineCap: .round)
+            )
+            // Subtle warm cheek blush
+            let blushOpacity = 0.28 * arcAlpha
+            let leftBlush = Path(ellipseIn: CGRect(x: leftCenter.x - 10.5, y: leftCenter.y + 6.5, width: 10.0, height: 5.5))
+            let rightBlush = Path(ellipseIn: CGRect(x: rightCenter.x + 0.5, y: rightCenter.y + 6.5, width: 10.0, height: 5.5))
+            context.fill(leftBlush, with: .color(PhiIllustrationPalette.cheekBlush.opacity(blushOpacity)))
+            context.fill(rightBlush, with: .color(PhiIllustrationPalette.cheekBlush.opacity(blushOpacity)))
+            return
+        }
+
+        // Clean downward curved lashes when asleep or mid-blink (zero rectangular lid box)
+        if leftGeo.isClosedOrBlink {
+            var closedPath = Path()
+            closedPath.addPath(leftGeo.restingClosedPath())
+            closedPath.addPath(rightGeo.restingClosedPath())
+            context.stroke(
+                closedPath,
+                with: .color(PhiPalette.ink),
+                style: StrokeStyle(lineWidth: 2.0 * layout.strokeScale, lineCap: .round)
+            )
+            return
+        }
+
+        let pupilFactor = max(0.4, min(1.8, rig.pupilScale))
+        for geo in [leftGeo, rightGeo] {
+            let almond = geo.almondAperturePath()
+
+            // 1. Warm ivory sclera fill
+            context.fill(almond, with: .color(PhiIllustrationPalette.sclera))
+
+            // 2. Clipped iris, limbal ring, pupil, upper-lid shadow, and dual catchlights
+            context.drawLayer { layer in
+                layer.clip(to: almond)
+
+                let irisCenter = geo.irisCenter()
+                let irisRadius = 4.35 * geo.scaleFactor
+                let irisRect = CGRect(
+                    x: irisCenter.x - irisRadius,
+                    y: irisCenter.y - irisRadius,
+                    width: irisRadius * 2.0,
+                    height: irisRadius * 2.0
+                )
+                layer.fill(
+                    Path(ellipseIn: irisRect),
+                    with: .radialGradient(
+                        Gradient(stops: [
+                            .init(color: PhiIllustrationPalette.irisWarm, location: 0.0),
+                            .init(color: PhiIllustrationPalette.irisSlate, location: 0.72),
+                            .init(color: PhiIllustrationPalette.irisRim, location: 1.0),
+                        ]),
+                        center: irisCenter,
+                        startRadius: 0.5 * geo.scaleFactor,
+                        endRadius: irisRadius
+                    )
+                )
+
+                // Dark pupil
+                let pupilRadius = 2.35 * pupilFactor * geo.scaleFactor
+                let pupilRect = CGRect(
+                    x: irisCenter.x - pupilRadius,
+                    y: irisCenter.y - pupilRadius,
+                    width: pupilRadius * 2.0,
+                    height: pupilRadius * 2.0
+                )
+                layer.fill(Path(ellipseIn: pupilRect), with: .color(PhiIllustrationPalette.pupilInk))
+
+                // Subtle upper orbital shadow inside sclera
+                let shadowBand = CGRect(
+                    x: geo.center.x - geo.apertureWidth * 0.6,
+                    y: geo.center.y - geo.apertureHeight * 0.68,
+                    width: geo.apertureWidth * 1.2,
+                    height: 2.6 * geo.scaleFactor
+                )
+                layer.fill(
+                    Path(shadowBand),
+                    with: .color(PhiIllustrationPalette.umberOutline.opacity(0.18))
+                )
+
+                // Dual catchlights (primary crisp upper-inner + secondary soft lower-outer)
+                let c1R = 0.95 * geo.scaleFactor
+                let c1Rect = CGRect(
+                    x: irisCenter.x - 1.35 * geo.scaleFactor - c1R,
+                    y: irisCenter.y - 1.45 * geo.scaleFactor - c1R,
+                    width: c1R * 2.0,
+                    height: c1R * 2.0
+                )
+                layer.fill(Path(ellipseIn: c1Rect), with: .color(Color.white.opacity(0.95)))
+
+                let c2R = 0.48 * geo.scaleFactor
+                let c2Rect = CGRect(
+                    x: irisCenter.x + 1.35 * geo.scaleFactor - c2R,
+                    y: irisCenter.y + 1.35 * geo.scaleFactor - c2R,
+                    width: c2R * 2.0,
+                    height: c2R * 2.0
+                )
+                layer.fill(Path(ellipseIn: c2Rect), with: .color(PhiIllustrationPalette.creamLight.opacity(0.82)))
+            }
+
+            // 3. Tapered curved upper-lash arc + subtle lower-lid contour
+            context.stroke(
+                geo.upperLashPath(),
+                with: .color(PhiPalette.ink),
+                style: StrokeStyle(lineWidth: 2.05 * layout.strokeScale, lineCap: .round, lineJoin: .round)
+            )
+            context.stroke(
+                geo.lowerLidPath(),
+                with: .color(PhiIllustrationPalette.umberOutline.opacity(0.38)),
+                style: StrokeStyle(lineWidth: 0.85 * layout.strokeScale, lineCap: .round)
             )
         }
     }
 
-    private func drawMouth(in context: inout GraphicsContext) {
+    private func resolvedGazeOffset() -> CGPoint {
+        switch mood {
+        case .thinking:
+            return CGPoint(x: 1.35, y: -0.95)
+        case .curious, .working:
+            return CGPoint(x: 1.05, y: -0.25)
+        case .error:
+            return CGPoint(x: -0.65, y: 0.35)
+        default:
+            return .zero
+        }
+    }
+
+    private func drawMouth(in context: inout GraphicsContext, layout: PhiMascotLayout) {
         let mouthCenter = PhiParametricGeometry.MOUTH_CENTRE
         var mouthCtx = context
         mouthCtx.translateBy(x: mouthCenter.x - 100.0, y: mouthCenter.y - 103.0)
+
+        // Subtle philtrum line connecting nose base to upper lip
+        var philtrum = Path()
+        philtrum.move(to: CGPoint(x: 100.0, y: 100.2))
+        philtrum.addLine(to: CGPoint(x: 100.0, y: 102.4))
+        mouthCtx.stroke(
+            philtrum,
+            with: .color(PhiIllustrationPalette.umberOutline.opacity(0.45)),
+            style: StrokeStyle(lineWidth: 0.75 * layout.strokeScale, lineCap: .round)
+        )
 
         let p = rig.mouthPose
         let w = p.halfWidth
@@ -1832,46 +2400,96 @@ public struct PhiMascotView: View {
                 mouthCtx.stroke(
                     teethPath,
                     with: .color(PhiPalette.cream.opacity(max(0.0, min(1.0, p.teeth)))),
-                    style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
+                    style: StrokeStyle(lineWidth: 1.6 * layout.strokeScale, lineCap: .round)
                 )
             }
         }
 
-        // At rest, closed mouth carries the mood smile; while speaking, render exact viseme outline.
-        if rig.activeViseme == .rest && mouthOpeningHeight < 0.45 && abs(rig.smile) > 0.02 {
-            let curve = rig.smile * 7.0
-            let half = 8.5
-            var smilePath = Path()
-            smilePath.move(to: CGPoint(x: 100.0 - half, y: cy - curve * 0.3))
-            smilePath.addQuadCurve(
-                to: CGPoint(x: 100.0 + half, y: cy - curve * 0.3),
-                control: CGPoint(x: 100.0, y: cy + curve)
-            )
-            mouthCtx.stroke(
-                smilePath,
-                with: .color(PhiPalette.ink),
-                style: StrokeStyle(lineWidth: 1.5, lineCap: .round)
-            )
+        let mouthStroke = StrokeStyle(lineWidth: 1.55 * layout.strokeScale, lineCap: .round, lineJoin: .round)
+
+        // At rest, closed mouth carries nuanced character contour: joyful fox grin, Elaine smirk, or skeptical crook.
+        if rig.activeViseme == .rest && mouthOpeningHeight < 0.45 {
+            if rig.smile >= 0.65 {
+                let half = 9.5
+                var joyful = Path()
+                joyful.move(to: CGPoint(x: 100.0 - half, y: cy - 1.5))
+                joyful.addQuadCurve(
+                    to: CGPoint(x: 100.0 + half, y: cy - 1.5),
+                    control: CGPoint(x: 100.0, y: cy + 8.5 * rig.smile)
+                )
+                joyful.addQuadCurve(
+                    to: CGPoint(x: 100.0 - half, y: cy - 1.5),
+                    control: CGPoint(x: 100.0, y: cy + 0.5)
+                )
+                joyful.closeSubpath()
+                mouthCtx.fill(joyful, with: .color(PhiPalette.mouthCavity.opacity(0.88)))
+                mouthCtx.stroke(joyful, with: .color(PhiPalette.ink), style: mouthStroke)
+            } else if rig.smile > 0.02 {
+                // Asymmetric witty Elaine-style smirk (right corner lifted slightly with crisp corner tick)
+                let half = 8.6
+                let lift = 1.75 * rig.smile
+                let dip = rig.smile * 4.4
+                var smirk = Path()
+                smirk.move(to: CGPoint(x: 100.0 - half, y: cy + 0.4))
+                smirk.addQuadCurve(
+                    to: CGPoint(x: 100.0 + half, y: cy - lift),
+                    control: CGPoint(x: 100.0 + 1.5, y: cy + dip)
+                )
+                smirk.addLine(to: CGPoint(x: 100.0 + half + 1.2, y: cy - lift - 0.8))
+                mouthCtx.stroke(smirk, with: .color(PhiPalette.ink), style: mouthStroke)
+            } else if rig.smile < -0.02 {
+                // Asymmetric skeptical/error crook
+                let half = 8.4
+                let drop = abs(rig.smile) * 4.2
+                var frown = Path()
+                frown.move(to: CGPoint(x: 100.0 - half, y: cy + drop * 0.45))
+                frown.addQuadCurve(
+                    to: CGPoint(x: 100.0 + half, y: cy + drop * 0.15),
+                    control: CGPoint(x: 100.0 - 1.0, y: cy - drop * 0.65)
+                )
+                mouthCtx.stroke(frown, with: .color(PhiPalette.ink), style: mouthStroke)
+            } else {
+                // Neutral poised line (.thinking / .guard)
+                var poised = Path()
+                poised.move(to: CGPoint(x: 93.0, y: cy + 0.3))
+                poised.addQuadCurve(to: CGPoint(x: 107.0, y: cy - 0.3), control: CGPoint(x: 100.0, y: cy + 0.5))
+                mouthCtx.stroke(poised, with: .color(PhiPalette.ink), style: mouthStroke)
+            }
         } else {
             mouthCtx.stroke(
                 cavityPath,
                 with: .color(PhiPalette.ink),
-                style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
+                style: mouthStroke
             )
         }
     }
 
-    private func drawAccessory(_ accessory: PhiAccessory, in context: inout GraphicsContext) {
+    private func drawAccessory(_ accessory: PhiAccessory, in context: inout GraphicsContext, layout: PhiMascotLayout) {
         let bob = calmMode ? 0.0 : sin(rig.elapsed * 2.6) * 1.8
+        let cobalt = HexColor.parse("#3B82F6").swiftUIColor
+        let cobaltBright = HexColor.parse("#60A5FA").swiftUIColor
+        let emerald = HexColor.parse("#10B981").swiftUIColor
+        let emeraldBright = HexColor.parse("#34D399").swiftUIColor
+        let slate = HexColor.parse("#94A3B8").swiftUIColor
+
+        let anchorX: CGFloat = (layout.tier == .compact) ? 148 : 170
+        let anchorY: CGFloat = (layout.tier == .compact) ? 38 : 38
+        let compactAccScale: CGFloat = (layout.tier == .compact) ? 0.72 : 1.0
 
         switch accessory {
         case .thoughts:
-            let color = HexColor.parse("#A78BFA").swiftUIColor.opacity(0.92)
-            let bubbles: [(CGFloat, CGFloat, CGFloat)] = [
-                (163, 50 + bob * 0.4, 2.4),
-                (172, 39 + bob * 0.7, 3.6),
-                (184, 26 + bob, 5.2),
-            ]
+            let color = cobaltBright.opacity(0.92)
+            let bubbles: [(CGFloat, CGFloat, CGFloat)] = layout.tier == .compact
+                ? [
+                    (144, 46 + bob * 0.3, 1.9),
+                    (151, 37 + bob * 0.5, 2.7),
+                    (159, 27 + bob * 0.7, 3.8),
+                ]
+                : [
+                    (163, 50 + bob * 0.4, 2.4),
+                    (172, 39 + bob * 0.7, 3.6),
+                    (184, 26 + bob, 5.2),
+                ]
             for b in bubbles {
                 context.fill(
                     Path(ellipseIn: CGRect(x: b.0 - b.2, y: b.1 - b.2, width: b.2 * 2, height: b.2 * 2)),
@@ -1881,13 +2499,14 @@ public struct PhiMascotView: View {
 
         case .sprout:
             var ctx = context
-            ctx.translateBy(x: 170, y: 38 + bob * 0.5)
+            ctx.translateBy(x: anchorX, y: anchorY + bob * 0.5)
+            ctx.scaleBy(x: compactAccScale, y: compactAccScale)
             var stem = Path()
             stem.move(to: CGPoint(x: 0, y: 14))
             stem.addQuadCurve(to: CGPoint(x: 8, y: -13), control: CGPoint(x: -2, y: -1))
             ctx.stroke(
                 stem,
-                with: .color(HexColor.parse("#22C55E").swiftUIColor),
+                with: .color(emerald),
                 style: StrokeStyle(lineWidth: 2.0, lineCap: .round)
             )
             var leftLeaf = Path()
@@ -1895,73 +2514,71 @@ public struct PhiMascotView: View {
             leftLeaf.addQuadCurve(to: CGPoint(x: -10, y: -1), control: CGPoint(x: -16, y: -18))
             leftLeaf.addQuadCurve(to: CGPoint(x: 3, y: -5), control: CGPoint(x: -1, y: 7))
             leftLeaf.closeSubpath()
-            ctx.fill(leftLeaf, with: .color(HexColor.parse("#22C55E").swiftUIColor))
+            ctx.fill(leftLeaf, with: .color(emerald))
 
             var rightLeaf = Path()
             rightLeaf.move(to: CGPoint(x: 6, y: -9))
             rightLeaf.addQuadCurve(to: CGPoint(x: 20, y: -20), control: CGPoint(x: 7, y: -27))
             rightLeaf.addQuadCurve(to: CGPoint(x: 6, y: -9), control: CGPoint(x: 24, y: -8))
             rightLeaf.closeSubpath()
-            ctx.fill(rightLeaf, with: .color(HexColor.parse("#4ADE80").swiftUIColor))
+            ctx.fill(rightLeaf, with: .color(emeraldBright))
 
         case .reticle:
-            let cyan = HexColor.parse("#38BDF8").swiftUIColor
             var ctx = context
-            ctx.translateBy(x: 170, y: 40)
+            ctx.translateBy(x: anchorX, y: anchorY + 2)
+            ctx.scaleBy(x: compactAccScale, y: compactAccScale)
             if !calmMode {
                 ctx.rotate(by: .degrees(rig.elapsed * 22.0))
             }
             ctx.stroke(
                 Path(ellipseIn: CGRect(x: -9.5, y: -9.5, width: 19, height: 19)),
-                with: .color(cyan.opacity(0.95)),
-                style: StrokeStyle(lineWidth: 1.4)
+                with: .color(cobaltBright.opacity(0.95)),
+                style: StrokeStyle(lineWidth: 1.5)
             )
             var cross = Path()
             cross.move(to: CGPoint(x: 0, y: -14))
             cross.addLine(to: CGPoint(x: 0, y: 14))
             cross.move(to: CGPoint(x: -14, y: 0))
             cross.addLine(to: CGPoint(x: 14, y: 0))
-            ctx.stroke(cross, with: .color(cyan.opacity(0.95)), style: StrokeStyle(lineWidth: 1.4))
-            ctx.fill(Path(ellipseIn: CGRect(x: -2.6, y: -2.6, width: 5.2, height: 5.2)), with: .color(cyan))
+            ctx.stroke(cross, with: .color(cobaltBright.opacity(0.95)), style: StrokeStyle(lineWidth: 1.5))
+            ctx.fill(Path(ellipseIn: CGRect(x: -2.6, y: -2.6, width: 5.2, height: 5.2)), with: .color(cobalt))
 
         case .glyph:
-            let gold = HexColor.parse("#FBBF24").swiftUIColor
-            let spark = HexColor.parse("#FDE047").swiftUIColor
             var ctx = context
-            ctx.translateBy(x: 170, y: 38 + bob * 0.6)
+            ctx.translateBy(x: anchorX, y: anchorY + bob * 0.6)
+            ctx.scaleBy(x: compactAccScale, y: compactAccScale)
             ctx.stroke(
                 Path(ellipseIn: CGRect(x: -7.5, y: -7.5, width: 15, height: 15)),
-                with: .color(gold),
+                with: .color(cobalt),
                 style: StrokeStyle(lineWidth: 2.0)
             )
             var bar = Path()
             bar.move(to: CGPoint(x: 0, y: -14))
             bar.addLine(to: CGPoint(x: 0, y: 14))
-            ctx.stroke(bar, with: .color(gold), style: StrokeStyle(lineWidth: 2.0, lineCap: .round))
-            ctx.fill(Path(ellipseIn: CGRect(x: 12.6, y: -18.4, width: 4.8, height: 4.8)), with: .color(spark.opacity(0.92)))
+            ctx.stroke(bar, with: .color(cobalt), style: StrokeStyle(lineWidth: 2.0, lineCap: .round))
+            ctx.fill(Path(ellipseIn: CGRect(x: 12.6, y: -18.4, width: 4.8, height: 4.8)), with: .color(cobaltBright.opacity(0.92)))
 
         case .speedlines:
-            let amber = HexColor.parse("#F59E0B").swiftUIColor
             let shift = calmMode ? 0.0 : sin(rig.elapsed * 12.0) * 3.0
             var lines = Path()
-            lines.move(to: CGPoint(x: 30 + shift, y: 62))
-            lines.addLine(to: CGPoint(x: 8 + shift, y: 62))
-            lines.move(to: CGPoint(x: 26 - shift, y: 73))
-            lines.addLine(to: CGPoint(x: 0 - shift, y: 73))
-            lines.move(to: CGPoint(x: 32 + shift, y: 84))
-            lines.addLine(to: CGPoint(x: 12 + shift, y: 84))
-            lines.move(to: CGPoint(x: 170 - shift, y: 62))
-            lines.addLine(to: CGPoint(x: 192 - shift, y: 62))
-            lines.move(to: CGPoint(x: 174 + shift, y: 73))
-            lines.addLine(to: CGPoint(x: 200 + shift, y: 73))
-            lines.move(to: CGPoint(x: 168 - shift, y: 84))
-            lines.addLine(to: CGPoint(x: 188 - shift, y: 84))
-            context.stroke(lines, with: .color(amber.opacity(0.85)), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+            lines.move(to: CGPoint(x: 34 + shift, y: 62))
+            lines.addLine(to: CGPoint(x: 14 + shift, y: 62))
+            lines.move(to: CGPoint(x: 30 - shift, y: 73))
+            lines.addLine(to: CGPoint(x: 8 - shift, y: 73))
+            lines.move(to: CGPoint(x: 36 + shift, y: 84))
+            lines.addLine(to: CGPoint(x: 18 + shift, y: 84))
+            lines.move(to: CGPoint(x: 166 - shift, y: 62))
+            lines.addLine(to: CGPoint(x: 186 - shift, y: 62))
+            lines.move(to: CGPoint(x: 170 + shift, y: 73))
+            lines.addLine(to: CGPoint(x: 192 + shift, y: 73))
+            lines.move(to: CGPoint(x: 164 - shift, y: 84))
+            lines.addLine(to: CGPoint(x: 182 - shift, y: 84))
+            context.stroke(lines, with: .color(cobaltBright.opacity(0.85)), style: StrokeStyle(lineWidth: 1.8 * layout.strokeScale, lineCap: .round))
 
         case .shield:
-            let rose = HexColor.parse("#F43F5E").swiftUIColor
             var ctx = context
-            ctx.translateBy(x: 171, y: 42 + bob * 0.4)
+            ctx.translateBy(x: anchorX + 1, y: anchorY + 4 + bob * 0.4)
+            ctx.scaleBy(x: compactAccScale, y: compactAccScale)
             var shield = Path()
             shield.move(to: CGPoint(x: 0, y: -13))
             shield.addLine(to: CGPoint(x: 11, y: -8))
@@ -1970,36 +2587,41 @@ public struct PhiMascotView: View {
             shield.addQuadCurve(to: CGPoint(x: -11, y: 2), control: CGPoint(x: -11, y: 12))
             shield.addLine(to: CGPoint(x: -11, y: -8))
             shield.closeSubpath()
-            ctx.fill(shield, with: .color(rose.opacity(0.22)))
-            ctx.stroke(shield, with: .color(rose), style: StrokeStyle(lineWidth: 1.8, lineJoin: .round))
+            ctx.fill(shield, with: .color(emerald.opacity(0.22)))
+            ctx.stroke(shield, with: .color(emerald), style: StrokeStyle(lineWidth: 1.8, lineJoin: .round))
 
             var check = Path()
             check.move(to: CGPoint(x: -4.5, y: 1.0))
             check.addLine(to: CGPoint(x: -1.0, y: 5.5))
             check.addLine(to: CGPoint(x: 5.5, y: -4.5))
-            ctx.stroke(check, with: .color(rose), style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
+            ctx.stroke(check, with: .color(emeraldBright), style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
 
         case .sparkles:
             guard !thermalThrottled else { return }
-            let gold = HexColor.parse("#FDE047").swiftUIColor
             let pulse = calmMode ? 1.0 : (0.85 + 0.15 * sin(rig.elapsed * 6.0))
-            drawFourPointStar(in: &context, center: CGPoint(x: 172, y: 46), outer: 12 * pulse, inner: 3 * pulse, color: gold)
-            drawFourPointStar(in: &context, center: CGPoint(x: 28, y: 58), outer: 8 * pulse, inner: 2 * pulse, color: gold)
-            drawFourPointStar(in: &context, center: CGPoint(x: 190, y: 77), outer: 5 * pulse, inner: 1.2 * pulse, color: gold)
+            if layout.tier == .compact {
+                drawFourPointStar(in: &context, center: CGPoint(x: 152, y: 40), outer: 8 * pulse, inner: 2.2 * pulse, color: emeraldBright)
+                drawFourPointStar(in: &context, center: CGPoint(x: 48, y: 46), outer: 6 * pulse, inner: 1.8 * pulse, color: cobaltBright)
+            } else {
+                drawFourPointStar(in: &context, center: CGPoint(x: 172, y: 46), outer: 12 * pulse, inner: 3 * pulse, color: emeraldBright)
+                drawFourPointStar(in: &context, center: CGPoint(x: 28, y: 58), outer: 8 * pulse, inner: 2 * pulse, color: cobaltBright)
+                drawFourPointStar(in: &context, center: CGPoint(x: 190, y: 77), outer: 5 * pulse, inner: 1.2 * pulse, color: emeraldBright)
+            }
 
         case .zs:
-            let slate = HexColor.parse("#CBD5E1").swiftUIColor.opacity(0.90)
+            let zColor = slate.opacity(0.92)
+            let baseX: CGFloat = layout.tier == .compact ? 142 : 162
             context.draw(
-                Text("z").font(.system(size: 12, weight: .bold)).foregroundColor(slate),
-                at: CGPoint(x: 162, y: 48 + bob * 0.5)
+                Text("z").font(.system(size: 12 * compactAccScale, weight: .bold)).foregroundColor(zColor),
+                at: CGPoint(x: baseX, y: 48 + bob * 0.5)
             )
             context.draw(
-                Text("z").font(.system(size: 16, weight: .bold)).foregroundColor(slate),
-                at: CGPoint(x: 174, y: 34 + bob * 0.8)
+                Text("z").font(.system(size: 16 * compactAccScale, weight: .bold)).foregroundColor(zColor),
+                at: CGPoint(x: baseX + 11 * compactAccScale, y: 34 + bob * 0.8)
             )
             context.draw(
-                Text("z").font(.system(size: 21, weight: .bold)).foregroundColor(slate),
-                at: CGPoint(x: 188, y: 18 + bob)
+                Text("z").font(.system(size: 21 * compactAccScale, weight: .bold)).foregroundColor(zColor),
+                at: CGPoint(x: baseX + 24 * compactAccScale, y: 18 + bob)
             )
         }
     }

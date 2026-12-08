@@ -17,9 +17,13 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
+	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Selfware Substrate uses Face ID locally via Secure Enclave to gate sensitive encrypted micro-apps and zero-trust hardware peripheral grants.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Selfware Substrate optionally discovers and pairs with your own local RFC-1918 Selfware desktop node over private mTLS when Private LAN Pairing is explicitly enabled.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Selfware Substrate captures your voice strictly on-device so Phi can morph micro-apps locally with zero cloud egress.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
@@ -32,7 +36,7 @@
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>
-		<string></string>
+		<string>ObsidianLaunch</string>
 	</dict>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>

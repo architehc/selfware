@@ -26,12 +26,17 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: Sources
+      - path: Resources/Assets.xcassets
+      - path: Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
     info:
       path: Info.plist
       properties:
         CFBundleDisplayName: Selfware Substrate
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen:
-          UIColorName: ""
+          UIColorName: ObsidianLaunch
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
@@ -45,6 +50,8 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         NSMicrophoneUsageDescription: "Selfware Substrate captures your voice strictly on-device so Phi can morph micro-apps locally with zero cloud egress."
         NSSpeechRecognitionUsageDescription: "Selfware Substrate runs Apple on-device speech recognition locally without sending audio to cloud servers."
+        NSLocalNetworkUsageDescription: "Selfware Substrate optionally discovers and pairs with your own local RFC-1918 Selfware desktop node over private mTLS when Private LAN Pairing is explicitly enabled."
+        NSFaceIDUsageDescription: "Selfware Substrate uses Face ID locally via Secure Enclave to gate sensitive encrypted micro-apps and zero-trust hardware peripheral grants."
     settings:
       base:
         PRODUCT_NAME: SelfwareSubstrate
@@ -52,6 +59,7 @@ targets:
         SWIFT_VERSION: "5.9"
         INFOPLIST_FILE: Info.plist
         GENERATE_INFOPLIST_FILE: false
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SUPPORTS_MACCATALYST: false
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic

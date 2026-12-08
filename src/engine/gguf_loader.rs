@@ -1464,6 +1464,7 @@ impl GgufTokenizer {
                 tok.as_str(),
                 "<eos>"
                     | "<end_of_turn>"
+                    | "<turn|>"
                     | "<|im_end|>"
                     | "<|endoftext|>"
                     | "<|eot_id|>"
@@ -1478,12 +1479,14 @@ impl GgufTokenizer {
             }
         }
 
-        let mut bpe_merges = if is_gpt2 {
+        let is_gemma4_bpe = model_kind.eq_ignore_ascii_case("gemma4");
+        let use_bpe_merges = (is_gpt2 || is_gemma4_bpe) && !merges.is_empty();
+        let mut bpe_merges = if use_bpe_merges {
             HashMap::with_capacity(merges.len())
         } else {
             HashMap::new()
         };
-        if is_gpt2 && !merges.is_empty() {
+        if use_bpe_merges {
             let mut merged_buf = String::with_capacity(64);
             for (rank, entry) in merges.iter().enumerate() {
                 let Some((left, right)) = entry.split_once(' ') else {
@@ -1612,6 +1615,8 @@ impl GgufTokenizer {
         }
 
         let is_gpt2 = self.is_gpt2();
+        let is_gemma4_bpe =
+            self.model_kind.eq_ignore_ascii_case("gemma4") && !self.bpe_merges.is_empty();
         let mut is_first_text = true;
         for seg in segments {
             match seg {
@@ -1624,6 +1629,8 @@ impl GgufTokenizer {
                 Segment::Text(fragment) => {
                     if is_gpt2 {
                         self.encode_gpt2_text(fragment, &mut out);
+                    } else if is_gemma4_bpe {
+                        self.encode_gemma4_bpe_text(fragment, is_first_text, &mut out);
                     } else {
                         self.encode_spm_text(fragment, is_first_text, &mut out);
                     }
@@ -1731,6 +1738,178 @@ impl GgufTokenizer {
         };
 
         for idx in 0..n - 1 {
+            try_push(idx, idx + 1, &symbols, &mut heap);
+        }
+
+        while let Some(cand) = heap.pop() {
+            let lsym = symbols[cand.left];
+            let rsym = symbols[cand.right];
+            if !lsym.alive
+                || !rsym.alive
+                || lsym.next != cand.right as isize
+                || lsym.version != cand.left_ver
+                || rsym.version != cand.right_ver
+            {
+                continue;
+            }
+
+            symbols[cand.left].id = cand.merged_id;
+            symbols[cand.left].version = symbols[cand.left].version.wrapping_add(1);
+            symbols[cand.right].alive = false;
+            let after_right = rsym.next;
+            symbols[cand.left].next = after_right;
+            if after_right >= 0 {
+                symbols[after_right as usize].prev = cand.left as isize;
+            }
+
+            let before_left = symbols[cand.left].prev;
+            if before_left >= 0 {
+                try_push(before_left as usize, cand.left, &symbols, &mut heap);
+            }
+            if after_right >= 0 {
+                try_push(cand.left, after_right as usize, &symbols, &mut heap);
+            }
+        }
+
+        let mut cur = 0isize;
+        while cur >= 0 {
+            let sym = symbols[cur as usize];
+            if sym.alive {
+                out.push(sym.id);
+            }
+            cur = sym.next;
+        }
+    }
+
+    fn encode_gemma4_bpe_text(&self, fragment: &str, is_first_text: bool, out: &mut Vec<u32>) {
+        if fragment.is_empty() {
+            return;
+        }
+        let mut escaped = String::with_capacity(fragment.len() + 8);
+        if self.add_space_prefix && is_first_text && !fragment.starts_with(SPIECE_UNDERLINE) {
+            escaped.push(SPIECE_UNDERLINE);
+        }
+        for ch in fragment.chars() {
+            if ch == ' ' {
+                escaped.push(SPIECE_UNDERLINE);
+            } else {
+                escaped.push(ch);
+            }
+        }
+        // Gemma 4 SPM-style BPE pre-tokenizer splits only on newline runs (`[^\n]+|[\n]+`).
+        let bytes = escaped.as_bytes();
+        let mut start = 0usize;
+        while start < bytes.len() {
+            let is_nl = bytes[start] == b'\n';
+            let mut end = start + 1;
+            while end < bytes.len() && (bytes[end] == b'\n') == is_nl {
+                end += 1;
+            }
+            self.encode_gemma4_bpe_chunk(&escaped[start..end], out);
+            start = end;
+        }
+    }
+
+    fn encode_gemma4_bpe_chunk(&self, chunk: &str, out: &mut Vec<u32>) {
+        if chunk.is_empty() {
+            return;
+        }
+
+        #[derive(Clone, Copy)]
+        struct BpeSymbol {
+            prev: isize,
+            next: isize,
+            id: u32,
+            alive: bool,
+            version: u32,
+        }
+
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        struct BpeCandidate {
+            rank: u32,
+            left: usize,
+            right: usize,
+            left_ver: u32,
+            right_ver: u32,
+            merged_id: u32,
+        }
+
+        impl PartialOrd for BpeCandidate {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for BpeCandidate {
+            fn cmp(&self, other: &Self) -> Ordering {
+                other
+                    .rank
+                    .cmp(&self.rank)
+                    .then_with(|| other.left.cmp(&self.left))
+            }
+        }
+
+        let mut symbols: Vec<BpeSymbol> = Vec::with_capacity(chunk.len());
+        let mut char_buf = [0u8; 4];
+        for ch in chunk.chars() {
+            let s = ch.encode_utf8(&mut char_buf);
+            if let Some(&id) = self.token_to_id.get(s) {
+                let idx = symbols.len() as isize;
+                symbols.push(BpeSymbol {
+                    prev: idx - 1,
+                    next: idx + 1,
+                    id,
+                    alive: true,
+                    version: 0,
+                });
+            } else {
+                for &b in s.as_bytes() {
+                    let id = self.byte_tokens[b as usize].unwrap_or(self.unk_id);
+                    let idx = symbols.len() as isize;
+                    symbols.push(BpeSymbol {
+                        prev: idx - 1,
+                        next: idx + 1,
+                        id,
+                        alive: true,
+                        version: 0,
+                    });
+                }
+            }
+        }
+        if symbols.is_empty() {
+            return;
+        }
+        if let Some(last) = symbols.last_mut() {
+            last.next = -1;
+        }
+        if symbols.len() == 1 {
+            out.push(symbols[0].id);
+            return;
+        }
+
+        let mut heap: BinaryHeap<BpeCandidate> = BinaryHeap::new();
+        let try_push = |left: usize,
+                        right: usize,
+                        symbols: &[BpeSymbol],
+                        heap: &mut BinaryHeap<BpeCandidate>| {
+            let lsym = symbols[left];
+            let rsym = symbols[right];
+            if !lsym.alive || !rsym.alive {
+                return;
+            }
+            if let Some(&(rank, merged_id)) = self.bpe_merges.get(&(lsym.id, rsym.id)) {
+                heap.push(BpeCandidate {
+                    rank,
+                    left,
+                    right,
+                    left_ver: lsym.version,
+                    right_ver: rsym.version,
+                    merged_id,
+                });
+            }
+        };
+
+        for idx in 0..symbols.len() - 1 {
             try_push(idx, idx + 1, &symbols, &mut heap);
         }
 

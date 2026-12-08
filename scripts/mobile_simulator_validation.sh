@@ -735,8 +735,9 @@ EOF
 
         set +e
         (
+            set -euo pipefail
             cd "${REPO_ROOT}"
-            CARGO_TARGET_DIR="${cargo_target_dir}" cargo build --release -p selfware-mobile --target "${rust_target}"
+            CARGO_TARGET_DIR="${cargo_target_dir}" cargo rustc --release -p selfware-mobile --target "${rust_target}" --lib --crate-type staticlib
             rm -rf "${xcfw_src}"
             xcodebuild -create-xcframework \
                 -library "${cargo_target_dir}/${rust_target}/release/libselfware_mobile.a" \
@@ -776,6 +777,7 @@ EOF
 
     set +e
     (
+        set -euo pipefail
         mkdir -p "${frameworks_dir}"
         rm -rf "${staged_xcfw}"
         cp -R "${xcfw_src}" "${staged_xcfw}"

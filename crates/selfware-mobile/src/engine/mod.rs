@@ -8,7 +8,10 @@
 //! - Apple Metal Single-CB GPU backend + `MetalLifecycleGuard` (`gpu_metal`)
 //! - Unified GPU/CPU compute executor (`compute_backend`)
 //! - FunctionGemma 270M IT engine (`native_gemma3`)
+//! - Gemma 4 E4B / MedGemma 2 engine (`native_gemma4`)
 //! - LFM3-1.7B GSQ-RCO `IQ4_XS_RCO` engine (`native_lfm3`)
+//! - Ternary-Bonsai-2.5-27B `PTQ1_0` engine (`native_bonsai`)
+//! - Inkling-2-Mini GSQ-RCO `Q2_K_XL` looped MoE engine (`native_inkling2`, `moe_residency`)
 //!
 //! Paired with lean mobile-native companion modules (`hardware_probe`,
 //! `native_server`, and mobile no-op `gpu_cuda` / `gpu_amd_mlir` shims) with
@@ -37,8 +40,21 @@ pub mod kv_cache;
 #[path = "../../../../src/engine/gpu_vulkan.rs"]
 pub mod gpu_vulkan;
 
+#[allow(missing_docs, dead_code, unused_imports, rustdoc::all, clippy::all)]
+#[path = "../../../../src/engine/moe_residency.rs"]
+pub mod moe_residency;
+
+#[allow(missing_docs, dead_code, unused_imports, rustdoc::all, clippy::all)]
+#[path = "../../../../src/engine/native_bonsai.rs"]
+pub mod native_bonsai;
+
+#[allow(missing_docs, dead_code, unused_imports, rustdoc::all, clippy::all)]
+#[path = "../../../../src/engine/native_inkling2.rs"]
+pub mod native_inkling2;
+
 // Includes `gguf_loader`, `quant_kernels`, `gpu_metal`, `compute_backend`,
-// `native_gemma3`, and `native_lfm3` directly from unmodified root `src/engine/`.
+// `native_gemma3`, `native_gemma4`, and `native_lfm3` directly from unmodified
+// root `src/engine/`.
 include!(concat!(env!("OUT_DIR"), "/engine_mods.rs"));
 
 pub mod gpu_amd_mlir;
@@ -56,20 +72,39 @@ pub use gpu_metal::{
     is_gpu_backgrounded, pause_gpu_for_background, resume_gpu_from_background, MetalComputeBackend,
     MetalLifecycleGuard,
 };
+#[cfg(unix)]
+pub use gpu_vulkan::verify_vulkan_backend_cpu_parity;
 pub use gpu_vulkan::{
-    VulkanComputeBackend, VulkanDeviceInfo, VulkanKernelKind, VulkanProbeStatus, VulkanVendorFamily,
+    VulkanComputeBackend, VulkanDeviceInfo, VulkanKernelKind, VulkanMatvecJob, VulkanMultiTokenJob,
+    VulkanProbeStatus, VulkanVendorFamily, VulkanWeightRegion,
 };
 pub use hardware_probe::{
-    ios_available_memory_mb, mobile_recommended_context_and_kv, probe_hardware, HardwareProfile,
-    MobileThermalLevel,
+    assess_medgemma_e4b_capability, ios_available_memory_mb, medgemma_e4b_fits_budget,
+    mobile_recommended_context_and_kv, probe_hardware, probe_medgemma_e4b_capability,
+    HardwareProfile, MedGemmaE4bCapability, MedGemmaE4bResidencyTier, MobileThermalLevel,
+    MEDGEMMA_E4B_FULL_MIN_AVAILABLE_RAM_MB, MEDGEMMA_E4B_FULL_MIN_TOTAL_RAM_MB,
+    MEDGEMMA_E4B_MIN_AVAILABLE_RAM_MB, MEDGEMMA_E4B_MIN_TOTAL_RAM_MB,
+    MEDGEMMA_E4B_REJECT_TOTAL_RAM_CEILING_MB, MEDGEMMA_E4B_SAFETY_RESERVE_BYTES,
 };
+pub use k_quants::{verify_sme2_hardware_parity, Sme2HardwareSelftest};
 pub use kv_cache::{KvCacheStats, KvPrecision};
+pub use moe_residency::{ExpertKey, MoeResidencyPlanner, ResidencyTelemetry};
+pub use native_bonsai::{BonsaiConfig, NativeBonsaiEngine};
 pub use native_gemma3::{Gemma3Config, NativeGemma3Engine, NativeGenOptions, NativeGenResult};
+pub use native_gemma4::{
+    Gemma4AudioInput, Gemma4Config, Gemma4Error, Gemma4GenerationOutput, Gemma4ImageInput,
+    Gemma4MultimodalInput, NativeGemma4Engine, GEMMA4_AUDIO_MAX_DURATION_MS,
+    GEMMA4_AUDIO_SAMPLE_RATE_HZ, GEMMA4_VALID_IMAGE_SOFT_TOKENS,
+};
+pub use native_inkling2::{Inkling2Config, NativeInkling2Engine};
 pub use native_lfm3::{Lfm3Config, NativeLfm3Engine};
 pub use native_server::{
-    format_chat_prompt_for_arch, NativeCausalModel, NativeChatMessage, NativeStreamResult,
+    format_chat_prompt_for_arch, format_gemma4_chat_prompt, format_gemma4_chat_prompt_with_tools,
+    NativeCausalModel, NativeChatMessage, NativeStreamResult,
 };
-pub use quant_kernels::{detect_cpu_isa, f16_to_f32, CpuIsa};
+pub use quant_kernels::{
+    arm64_sme_svl_bytes, detect_cpu_isa, f16_to_f32, host_has_arm64_sme2, CpuIsa,
+};
 
 /// Honest classification of the active local inference engine (`AGENTS.md` Rule 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

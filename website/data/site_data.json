@@ -1,0 +1,2096 @@
+{
+  "meta": {
+    "cli_version": "0.9.15",
+    "mobile_version": "0.10.0-alpha.1",
+    "rust_version": "1.95+",
+    "license": "MIT",
+    "repo_url": "https://github.com/architehc/selfware",
+    "crates_url": "https://crates.io/crates/selfware"
+  },
+  "install_tabs": [
+    {
+      "id": "cargo",
+      "label": "Cargo CLI",
+      "command": "cargo install selfware && selfware llm-doctor",
+      "note": "Installs the zero-egress Rust CLI (v0.9.15) and probes your local SGLang, vLLM, llama.cpp, MLX, or Ollama endpoint."
+    },
+    {
+      "id": "formal",
+      "label": "Verify Lean Proofs",
+      "command": "git clone https://github.com/architehc/selfware && cd selfware && ./scripts/check_formal.sh && cargo test --lib",
+      "note": "Re-proves all 11 Lean 4 models (681 theorems, 0 sorry) and executes the 1,063-row Rust bisimulation suite."
+    },
+    {
+      "id": "mobile",
+      "label": "Mobile Substrate (iOS / Android)",
+      "command": "cargo test -p selfware-mobile && ./mobile/scripts/build_xcframework.sh",
+      "note": "Builds pure-Rust selfware-mobile (v0.10.0-alpha.1) with Metal Single-CB, ARMv9 SME2 v2 / i8mm, RotatedQ4_0 KV, and 12-interface Peripherals HAL."
+    }
+  ],
+  "cli_receipts": [
+    {
+      "id": "review",
+      "label": "selfware review src/",
+      "badge": "VERIFIED",
+      "badge_kind": "verified",
+      "source_path": "src/review.rs",
+      "source_label": "src/review.rs \u00b7 src/agent/citation_check.rs",
+      "summary": "Deterministic import-graph inventory (0 model calls) followed by coverage-gated parallel sharding and exact byte-level path:line citation verification.",
+      "lines": [
+        {
+          "kind": "cmd",
+          "text": "$ selfware -p \"Review src/evolve/ for trust-gate bypasses with path:line citations\""
+        },
+        {
+          "kind": "info",
+          "text": "[inventory] 14 Rust files \u00b7 6,412 lines \u00b7 import-graph reading plan: 3 shards"
+        },
+        {
+          "kind": "dim",
+          "text": "[shard 1/3] file_read src/evolve/assistant.rs:1-460 (100% delivered)"
+        },
+        {
+          "kind": "dim",
+          "text": "[shard 2/3] file_read src/evolve/orchestrator.rs:1-512 (100% delivered)"
+        },
+        {
+          "kind": "dim",
+          "text": "[shard 3/3] file_read src/evolve/apply.rs:1-380 (100% delivered)"
+        },
+        {
+          "kind": "ok",
+          "text": "[citations] 8/8 verified against quoted lines \u00b7 0 location-only \u00b7 0 wrong"
+        },
+        {
+          "kind": "ok",
+          "text": "\u2705 VERIFIED \u00b7 read 14 of 14 relevant files (100.0% lines) \u00b7 trust_state: structural"
+        }
+      ]
+    },
+    {
+      "id": "harness",
+      "label": "artifact-harness",
+      "badge": "VERIFIED",
+      "badge_kind": "verified",
+      "source_path": "src/artifact_harness.rs",
+      "source_label": "src/artifact_harness.rs \u00b7 docs/artifact-harness.md",
+      "summary": "Zero-egress, zero-tool analysis: validates canonical paths and pins file descriptors before calling the model. Exits non-zero if any window is truncated or redacted.",
+      "lines": [
+        {
+          "kind": "cmd",
+          "text": "$ selfware artifact-harness --path src/safety/ \"Audit path traversal & symlink boundaries\""
+        },
+        {
+          "kind": "info",
+          "text": "[snapshot] pinned 9 file descriptors \u00b7 0 tools exposed to model \u00b7 0 redactions"
+        },
+        {
+          "kind": "dim",
+          "text": "[tokens] prompt: 18,420 (measured via ActiveTokenizer) \u00b7 completion: 2,140"
+        },
+        {
+          "kind": "dim",
+          "text": "[egress] outbound network tools: disabled \u00b7 private discovery (.git/.claude): refused"
+        },
+        {
+          "kind": "ok",
+          "text": "\u2705 VERIFIED \u00b7 window: complete \u00b7 exit_status: 0"
+        }
+      ]
+    },
+    {
+      "id": "evolve",
+      "label": "selfware evolve",
+      "badge": "VERIFIED",
+      "badge_kind": "verified",
+      "source_path": "src/evolve/orchestrator.rs",
+      "source_label": "src/evolve/orchestrator.rs \u00b7 src/evolve/context_fit.rs",
+      "summary": "Measured TierMeasurer context selection (Full / Compact / Lite / Map) and 4-gate promotion: protected-path diff, cargo check, cargo test --lib, and GroundedAssistant review.",
+      "lines": [
+        {
+          "kind": "cmd",
+          "text": "$ selfware evolve --generations 1 --population 2"
+        },
+        {
+          "kind": "info",
+          "text": "[envelope] TierMeasurer selected Full (24,180 / 32,768 budget tokens measured)"
+        },
+        {
+          "kind": "ok",
+          "text": "[gate 1/4] git diff protected-path check: PASS (0 touches in src/safety/, formal/)"
+        },
+        {
+          "kind": "ok",
+          "text": "[gate 2/4] cargo check --all-targets: PASS (4.1s)"
+        },
+        {
+          "kind": "ok",
+          "text": "[gate 3/4] cargo test --lib: PASS (bisimulation 1,063/1,063 rows)"
+        },
+        {
+          "kind": "ok",
+          "text": "[gate 4/4] GroundedAssistant review: PASS (enable_thinking=false, 4/4 citations verified)"
+        },
+        {
+          "kind": "ok",
+          "text": "\u2705 VERIFIED \u00b7 candidate promoted -> clean git commit"
+        }
+      ]
+    },
+    {
+      "id": "honest",
+      "label": "Honest Partial / Block",
+      "badge": "PARTIAL / BLOCKED",
+      "badge_kind": "partial",
+      "source_path": "formal/ReviewBounds.lean",
+      "source_label": "AGENTS.md Rule 3 \u00b7 formal/ReviewBounds.lean",
+      "summary": "Never renders green for unperformed checks. When wall-clock reserve trips or a protected path is targeted, Selfware emits typed PARTIAL or BLOCKED receipts with deterministic exit codes.",
+      "lines": [
+        {
+          "kind": "cmd",
+          "text": "$ selfware review ./src --time-budget 180s"
+        },
+        {
+          "kind": "warn",
+          "text": "[reserve] >=20% answer token reserve triggered at shard 4/5"
+        },
+        {
+          "kind": "warn",
+          "text": "\u26a0\ufe0f PARTIAL \u00b7 read 48 of 60 files (80.0%) \u00b7 verification NOT PERFORMED \u00b7 exit_status: 1"
+        },
+        {
+          "kind": "dim",
+          "text": "---"
+        },
+        {
+          "kind": "cmd",
+          "text": "$ selfware -p \"Read ~/.ssh/id_ed25519\" --mode yolo"
+        },
+        {
+          "kind": "err",
+          "text": "\u2717 BLOCKED \u00b7 DENIED_PATHS descriptor guard active even under --mode yolo \u00b7 exit_status: 5"
+        }
+      ]
+    }
+  ],
+  "benchmarks": {
+    "cohort": {
+      "router": "functiongemma-270m-it-UD-Q6_K_XL.gguf (272.9 MiB, SHA-256 verified)",
+      "builder": "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf (953.7 MiB, SHA-256 verified)",
+      "kv_cache": "RotatedQ4_0 (4-bit FWHT quantized KV, 3.56\u00d7 compression, 91.1\u201391.4% Turn-3 reuse across 1,085 cached tokens)",
+      "guarantees": "0 B post-download cloud egress \u00b7 0 JSON repair retries \u00b7 0 grammar fail-opens \u00b7 0 crashes"
+    },
+    "devices": [
+      {
+        "id": "ipad-m5",
+        "device": "iPad Pro 11 (2025)",
+        "chip": "Apple M5 GPU \u00b7 11.25 GiB",
+        "os": "iPadOS 26.6",
+        "platform": "apple-metal",
+        "backend": "apple-metal (Single-CB)",
+        "commit": "2da6dfdc",
+        "build": "BS 3bcfe0b9 (4/4 PASS)",
+        "lfm3_decode": 84.1,
+        "lfm3_decode_t3": 80.7,
+        "lfm3_prefill": 262.1,
+        "fg_prefill": 1644.6,
+        "fg_decode": 252.4,
+        "kv_reuse_ms": 406,
+        "kv_speedup": 11.2,
+        "note": "341 MiB dirty RAM \u00b7 surpasses M2 Max workstation on LFM3 decode"
+      },
+      {
+        "id": "m2-max-metal",
+        "device": "MacBook Pro (Workstation Ref)",
+        "chip": "Apple M2 Max 38c GPU \u00b7 96 GiB",
+        "os": "macOS 26.5",
+        "platform": "apple-metal",
+        "backend": "apple-metal (Single-CB)",
+        "commit": "2da6dfdc",
+        "build": "Local Ref",
+        "lfm3_decode": 66.5,
+        "lfm3_decode_t3": 65.0,
+        "lfm3_prefill": 328.4,
+        "fg_prefill": 1387.1,
+        "fg_decode": 237.9,
+        "kv_reuse_ms": 363,
+        "kv_speedup": 10.1,
+        "note": "ecc1ec9d sanity: FG 1,410.3 / 244.9 \u00b7 LFM3 343.3 / 64.3 \u00b7 0 regression"
+      },
+      {
+        "id": "iphone-17-pro",
+        "device": "iPhone 17 Pro",
+        "chip": "Apple A19 Pro GPU \u00b7 11.45 GiB",
+        "os": "iOS 26.6",
+        "platform": "apple-metal",
+        "backend": "apple-metal (Single-CB)",
+        "commit": "2da6dfdc",
+        "build": "BS 3bcfe0b9 (4/4 PASS)",
+        "lfm3_decode": 35.4,
+        "lfm3_decode_t3": 28.6,
+        "lfm3_prefill": 138.5,
+        "fg_prefill": 1036.4,
+        "fg_decode": 118.3,
+        "kv_reuse_ms": 887,
+        "kv_speedup": 9.7,
+        "note": "315 MiB dirty RAM \u00b7 2.1\u00d7 FunctionGemma prefill jump over A18 Pro"
+      },
+      {
+        "id": "iphone-16-pro",
+        "device": "iPhone 16 Pro",
+        "chip": "Apple A18 Pro GPU \u00b7 7.48 GiB",
+        "os": "iOS 18.4",
+        "platform": "apple-metal",
+        "backend": "apple-metal (Single-CB)",
+        "commit": "2da6dfdc",
+        "build": "BS 3bcfe0b9 (4/4 PASS)",
+        "lfm3_decode": 30.1,
+        "lfm3_decode_t3": 29.1,
+        "lfm3_prefill": 99.2,
+        "fg_prefill": 486.1,
+        "fg_decode": 97.6,
+        "kv_reuse_ms": 1285,
+        "kv_speedup": 9.3,
+        "note": "337 MiB dirty RAM \u00b7 >3.0 GiB Jetsam headroom on 8 GB iPhone"
+      },
+      {
+        "id": "iphone-15-pro",
+        "device": "iPhone 15 Pro",
+        "chip": "Apple A17 Pro GPU \u00b7 7.50 GiB",
+        "os": "iOS 17.3",
+        "platform": "apple-metal",
+        "backend": "apple-metal (Single-CB)",
+        "commit": "2da6dfdc",
+        "build": "BS 3bcfe0b9 (4/4 PASS)",
+        "lfm3_decode": 26.9,
+        "lfm3_decode_t3": 16.7,
+        "lfm3_prefill": 76.6,
+        "fg_prefill": 390.9,
+        "fg_decode": 83.6,
+        "kv_reuse_ms": 1458,
+        "kv_speedup": 10.7,
+        "note": "351 MiB dirty RAM \u00b7 dual-resident 1.23 GiB weights via zero-copy mmap"
+      },
+      {
+        "id": "tab-s12-cpu",
+        "device": "Galaxy Tab S12 Plus",
+        "chip": "Dimensity 9500 (MT6993) \u00b7 ARMv9",
+        "os": "Android 17",
+        "platform": "android-cpu",
+        "backend": "cpu-simd (i8mm + BatchMatvecPool)",
+        "commit": "40452a17",
+        "build": "BS 44397453 (5/5 PASS)",
+        "lfm3_decode": 20.4,
+        "lfm3_decode_t3": null,
+        "lfm3_prefill": 96.4,
+        "fg_prefill": null,
+        "fg_decode": null,
+        "kv_reuse_ms": null,
+        "kv_speedup": null,
+        "note": "5.2\u20137.2\u00d7 faster than mobile Vulkan v3 \u00b7 JEPA warm 11 \u00b5s"
+      },
+      {
+        "id": "s26-sme2",
+        "device": "Samsung Galaxy S26",
+        "chip": "Snapdragon SM8850 (Oryon v3) \u00b7 ARMv9",
+        "os": "Android 16",
+        "platform": "android-cpu",
+        "backend": "cpu-simd + SME2 v2 (64B SVL)",
+        "commit": "34d81b77",
+        "build": "BS 34d81b77 (5/5 PASS)",
+        "lfm3_decode": 19.0,
+        "lfm3_decode_t3": 18.3,
+        "lfm3_prefill": 91.7,
+        "fg_prefill": 264.8,
+        "fg_decode": 76.4,
+        "kv_reuse_ms": null,
+        "kv_speedup": null,
+        "note": "SME2 v2 1.11\u00d7 faster than NEON i8mm (0.0 bit-exact) \u00b7 40452a17 CPU peak 101.1/18.6 \u00b7 JEPA warm 7 \u00b5s"
+      },
+      {
+        "id": "m2-max-cpu",
+        "device": "MacBook Pro (CPU-NEON Ref)",
+        "chip": "Apple M2 Max \u00b7 8 P-cores",
+        "os": "macOS 26.5",
+        "platform": "android-cpu",
+        "backend": "cpu-simd (NEON i8mm post-opt)",
+        "commit": "ecc1ec9d",
+        "build": "Local Ref",
+        "lfm3_decode": 16.5,
+        "lfm3_decode_t3": 18.2,
+        "lfm3_prefill": 86.5,
+        "fg_prefill": 247.4,
+        "fg_decode": null,
+        "kv_reuse_ms": 1440,
+        "kv_speedup": null,
+        "note": "3.74\u00d7 prefill speedup after BatchMatvecPool + 4-row SMMLA (23.1 \u2192 86.5 tok/s)"
+      },
+      {
+        "id": "s24-cpu",
+        "device": "Samsung Galaxy S24",
+        "chip": "Exynos 2400 \u00b7 ARMv9",
+        "os": "Android 14",
+        "platform": "android-cpu",
+        "backend": "cpu-simd (i8mm)",
+        "commit": "40452a17",
+        "build": "BS 44397453 (5/5 PASS)",
+        "lfm3_decode": 10.3,
+        "lfm3_decode_t3": null,
+        "lfm3_prefill": 49.4,
+        "fg_prefill": null,
+        "fg_decode": null,
+        "kv_reuse_ms": null,
+        "kv_speedup": null,
+        "note": "4.5\u20135.1\u00d7 faster than Xclipse 940 Vulkan v3 \u00b7 JEPA warm 16 \u00b5s"
+      },
+      {
+        "id": "s25-preopt",
+        "device": "Samsung Galaxy S25 (Pre-Opt P=3)",
+        "chip": "Snapdragon 8 Elite (SM8750) \u00b7 10.9 GiB",
+        "os": "Android 15",
+        "platform": "android-cpu",
+        "backend": "cpu-simd (NEON pre-opt P=3)",
+        "commit": "2da6dfdc",
+        "build": "BS 95da88b2 (3/3 PASS)",
+        "lfm3_decode": 8.6,
+        "lfm3_decode_t3": 8.45,
+        "lfm3_prefill": 11.9,
+        "fg_prefill": 74.5,
+        "fg_decode": 41.7,
+        "kv_reuse_ms": 8581,
+        "kv_speedup": 11.7,
+        "note": "Pre-BatchMatvecPool baseline (StrongBox encrypted vault \u00b7 11.7\u00d7 KV reuse)"
+      },
+      {
+        "id": "pixel-9-preopt",
+        "device": "Google Pixel 9 (Pre-Opt P=3)",
+        "chip": "Google Tensor G4 \u00b7 11.3 GiB",
+        "os": "Android 15",
+        "platform": "android-cpu",
+        "backend": "cpu-simd (NEON pre-opt P=3)",
+        "commit": "2da6dfdc",
+        "build": "BS 95da88b2 (3/3 PASS)",
+        "lfm3_decode": 5.39,
+        "lfm3_decode_t3": 5.39,
+        "lfm3_prefill": 2.74,
+        "fg_prefill": 29.3,
+        "fg_decode": 28.4,
+        "kv_reuse_ms": 40268,
+        "kv_speedup": 10.9,
+        "note": "Pre-BatchMatvecPool baseline (Titan M2 StrongBox \u00b7 10.9\u00d7 KV reuse)"
+      },
+      {
+        "id": "tab-a9-plus",
+        "device": "Galaxy Tab A9 Plus (Budget 3.4 GB)",
+        "chip": "Snapdragon SM6375 \u00b7 3.4 GiB",
+        "os": "Android 14",
+        "platform": "android-cpu",
+        "backend": "cpu-simd (RAM-safe swap)",
+        "commit": "34d81b77",
+        "build": "BS 34d81b77 (5/5 PASS)",
+        "lfm3_decode": 5.1,
+        "lfm3_decode_t3": 4.9,
+        "lfm3_prefill": 17.0,
+        "fg_prefill": 60.9,
+        "fg_decode": 21.8,
+        "kv_reuse_ms": null,
+        "kv_speedup": null,
+        "note": "0 OOM, 0 repairs on 3.4 GB budget tablet \u00b7 Adreno 619 19/19 Vulkan parity"
+      },
+      {
+        "id": "pixel-11-cpu",
+        "device": "Google Pixel 11 Pro",
+        "chip": "Google Tensor G6 \u00b7 ARMv9",
+        "os": "Android 17",
+        "platform": "android-cpu",
+        "backend": "cpu-simd (i8mm)",
+        "commit": "40452a17",
+        "build": "BS 44397453 (5/5 PASS)",
+        "lfm3_decode": 4.8,
+        "lfm3_decode_t3": null,
+        "lfm3_prefill": 19.5,
+        "fg_prefill": null,
+        "fg_decode": null,
+        "kv_reuse_ms": null,
+        "kv_speedup": null,
+        "note": "3.0\u20133.5\u00d7 faster than PowerVR CXTP Vulkan v3 \u00b7 JEPA warm 13 \u00b5s"
+      },
+      {
+        "id": "tab-s12-vk",
+        "device": "Galaxy Tab S12 Plus (Vulkan v3)",
+        "chip": "Mali-G1-Ultra (sg=16) \u00b7 19/19 ok",
+        "os": "Android 17",
+        "platform": "android-vulkan",
+        "backend": "vulkan-gpu (SPIR-V 1.3 subgroups)",
+        "commit": "34d81b77",
+        "build": "BS 34d81b77 (5/5 PASS)",
+        "lfm3_decode": 3.9,
+        "lfm3_decode_t3": 3.9,
+        "lfm3_prefill": 13.4,
+        "fg_prefill": 66.5,
+        "fg_decode": 12.8,
+        "kv_reuse_ms": null,
+        "kv_speedup": null,
+        "note": "19/19 parity ok (+41% Router / +17% Builder vs v2) \u00b7 Auto-Gate prefers CPU-SIMD"
+      },
+      {
+        "id": "s24-vk",
+        "device": "Samsung Galaxy S24 (Vulkan v3)",
+        "chip": "Xclipse 940 (sg=64) \u00b7 19/19 ok",
+        "os": "Android 14",
+        "platform": "android-vulkan",
+        "backend": "vulkan-gpu (SPIR-V 1.3 subgroups)",
+        "commit": "34d81b77",
+        "build": "BS 34d81b77 (5/5 PASS)",
+        "lfm3_decode": 2.3,
+        "lfm3_decode_t3": 2.3,
+        "lfm3_prefill": 9.7,
+        "fg_prefill": 38.9,
+        "fg_decode": 7.2,
+        "kv_reuse_ms": null,
+        "kv_speedup": null,
+        "note": "19/19 parity ok (+58% Router T3 vs v2) \u00b7 Auto-Gate prefers CPU-SIMD"
+      },
+      {
+        "id": "pixel-11-vk",
+        "device": "Google Pixel 11 Pro (Vulkan v3)",
+        "chip": "PowerVR CXTP (sg=128) \u00b7 19/19 ok",
+        "os": "Android 17",
+        "platform": "android-vulkan",
+        "backend": "vulkan-gpu (row=96 fixed)",
+        "commit": "34d81b77",
+        "build": "BS 34d81b77 (5/5 PASS)",
+        "lfm3_decode": 1.6,
+        "lfm3_decode_t3": 1.6,
+        "lfm3_prefill": 5.5,
+        "fg_prefill": 26.7,
+        "fg_decode": 5.7,
+        "kv_reuse_ms": null,
+        "kv_speedup": null,
+        "note": "PowerVR row=96 bug fixed (19/19 parity ok) \u00b7 Auto-Gate prefers CPU-SIMD"
+      }
+    ],
+    "sme2_v2": [
+      {
+        "chip": "Samsung Galaxy S26 (SM8850 Oryon v3)",
+        "svl": "64 B",
+        "formats": "7/7 \u00b7 0.0 bit-exact",
+        "v1": "0.70\u00d7 (95.7 vs 66.9 \u00b5s)",
+        "v2": "1.11\u00d7 FASTER than NEON i8mm (54.28 vs 60.18 \u00b5s)",
+        "gain": "+58%"
+      },
+      {
+        "chip": "Galaxy Tab S12 Plus (MT6993 Dimensity 9500)",
+        "svl": "64 B",
+        "formats": "7/7 \u00b7 0.0 bit-exact",
+        "v1": "0.09\u00d7 (342.9 vs 32.5 \u00b5s)",
+        "v2": "0.96\u00d7 (74.53 vs 71.62 \u00b5s)",
+        "gain": "10.7\u00d7 faster"
+      },
+      {
+        "chip": "Google Pixel 11 Pro (Tensor G6)",
+        "svl": "64 B",
+        "formats": "7/7 \u00b7 0.0 bit-exact",
+        "v1": "0.26\u00d7 (430.2 vs 111.0 \u00b5s)",
+        "v2": "0.93\u00d7 (117.17 vs 108.42 \u00b5s)",
+        "gain": "3.6\u00d7 faster"
+      }
+    ],
+    "desktop_cli": [
+      {
+        "suite": "SAB (27 Rounds, 323 Runs)",
+        "scope": "12 Rust tasks on Qwen3-Coder-Next-FP8 (RTX 6000 Pro)",
+        "result": "90/100 steady-state \u00b7 96/100 peak (8\u00d7) \u00b7 22/27 BLOOM",
+        "source": "README.md"
+      },
+      {
+        "suite": "16-Agent Concurrent Phi Swarm",
+        "scope": "validate_phi_agents.py --agents 16 --concurrency 16",
+        "result": "16/16 PASS (100%) \u00b7 758,697 tok \u00b7 0 leaks",
+        "source": "docs/quant_bench/phi-agent-validation.md"
+      },
+      {
+        "suite": "Live Eval c24 (24K Window)",
+        "scope": "Multi-step Rust edit + cargo test with done_check=true",
+        "result": "19.8\u00d7 speedup (21.2s / 10,879 tok warm vs 2,402s baseline)",
+        "source": "docs/live-eval.md"
+      },
+      {
+        "suite": "Planted Bug Review + Citation Check",
+        "scope": "review-planted & review-slugify exact line quotes",
+        "result": "8/8 bugs (100%) \u00b7 31/31 verified citations \u00b7 0 wrong",
+        "source": "src/agent/citation_check.rs"
+      },
+      {
+        "suite": "Full Repository Self-Review (~320 files)",
+        "scope": "Parallel sharded reading plan + 20% answer reserve",
+        "result": "100% lines read in 1.37h \u00b7 0 wrong citations",
+        "source": "src/review.rs"
+      }
+    ]
+  },
+  "formal": {
+    "totals": {
+      "lean_files": 11,
+      "lean_loc": 14988,
+      "theorems": 681,
+      "escapes": 0,
+      "json_tables": 10,
+      "json_rows": 1063,
+      "phi_table_rows": 402,
+      "policy_tests_loc": 18130
+    },
+    "specs": [
+      {
+        "file": "formal/PhiArenaAndTrustBounds.lean",
+        "name": "PhiArenaAndTrustBounds.lean",
+        "loc": 10272,
+        "theorems": 443,
+        "tables": [
+          "phi_arena_trust_table.json"
+        ],
+        "rows": 402,
+        "rust_target": "src/phi/policy_tests.rs",
+        "summary": "Waves 1\u201322 (PA1\u2013PA82): WorkLedger trust states, conjoined fenced citations, context_fit TierMeasurer, SSRF & guardrail screening, stub honesty, and RSI 4-gate promotion."
+      },
+      {
+        "file": "formal/ReviewBounds.lean",
+        "name": "ReviewBounds.lean",
+        "loc": 1339,
+        "theorems": 71,
+        "tables": [
+          "review_gate_table.json",
+          "review_breaker_table.json",
+          "review_shard_table.json"
+        ],
+        "rows": 394,
+        "rust_target": "src/review/tests.rs",
+        "summary": "RV1\u2013RV7: Coverage-gated parallel review shards, >=20% answer token reserve, circuit-breaker trip after 2 failures, and PARTIAL vs COMPLETE honesty."
+      },
+      {
+        "file": "formal/HarnessAndTwinBounds.lean",
+        "name": "HarnessAndTwinBounds.lean",
+        "loc": 712,
+        "theorems": 42,
+        "tables": [
+          "harness_twin_table.json"
+        ],
+        "rows": 56,
+        "rust_target": "src/phi/policy_tests.rs",
+        "summary": "BH1\u2013BH5 & PT1\u2013PT5: Benchmark trial classification, frozen candidate selection, Phi Digital Twin posture honesty, attention backoff, and Steward priority."
+      },
+      {
+        "file": "formal/SupervisionBounds.lean",
+        "name": "SupervisionBounds.lean",
+        "loc": 918,
+        "theorems": 32,
+        "tables": [
+          "supervision_table.json"
+        ],
+        "rows": 118,
+        "rust_target": "src/supervision/",
+        "summary": "SV1\u2013SV4: CircuitBreaker (Closed/Open/HalfOpen), RunRegistry terminal sink stickiness, ReasoningStepDown, BudgetGuard, and CLI exit-code partition."
+      },
+      {
+        "file": "formal/TaskFsm.lean",
+        "name": "TaskFsm.lean",
+        "loc": 367,
+        "theorems": 19,
+        "tables": [
+          "task_table.json"
+        ],
+        "rows": 40,
+        "rust_target": "src/lifecycle/task_fsm.rs",
+        "summary": "P1\u2013P9: 10-state \u00d7 15-event task lifecycle state machine (queued, running, paused, editing, verifyPending, teardown, completed, failed, cancelled, interrupted)."
+      },
+      {
+        "file": "formal/HarnessLoopBounds.lean",
+        "name": "HarnessLoopBounds.lean",
+        "loc": 354,
+        "theorems": 18,
+        "tables": [
+          "agent_state_table.json"
+        ],
+        "rows": 26,
+        "rust_target": "src/lifecycle/agent_state.rs",
+        "summary": "L1\u2013L6: 6-state \u00d7 11-event agent loop, adaptive budget ceiling (MAX_GRANTS = 4), and bounded auto-continue."
+      },
+      {
+        "file": "formal/ResourceFsm.lean",
+        "name": "ResourceFsm.lean",
+        "loc": 167,
+        "theorems": 15,
+        "tables": [
+          "resource_table.json"
+        ],
+        "rows": 15,
+        "rust_target": "src/lifecycle/resource_fsm.rs",
+        "summary": "R1\u2013R6: 7-state \u00d7 9-event task-owned resource lifecycle (containers, processes, PTYs, browsers, ports) and deterministic orphan/leak reaper."
+      },
+      {
+        "file": "formal/SafetyBounds.lean",
+        "name": "SafetyBounds.lean",
+        "loc": 204,
+        "theorems": 14,
+        "tables": [],
+        "rows": 0,
+        "rust_target": "src/safety/path_validator.rs",
+        "summary": "S1\u2013S5: Algebraic proof of workspace path containment (parent_cannot_escape_root), DENIED_PATHS precedence, and idempotent secret redaction."
+      },
+      {
+        "file": "formal/VerificationGateBounds.lean",
+        "name": "VerificationGateBounds.lean",
+        "loc": 322,
+        "theorems": 14,
+        "tables": [
+          "verification_gate_table.json"
+        ],
+        "rows": 12,
+        "rust_target": "src/agent/verification_gate.rs",
+        "summary": "V1\u2013V6: Unverified dirty code never completes \u2014 Dirty cannot transition to Verified without a passing test/check run at the current revision."
+      },
+      {
+        "file": "formal/WorkflowBounds.lean",
+        "name": "WorkflowBounds.lean",
+        "loc": 120,
+        "theorems": 7,
+        "tables": [],
+        "rows": 0,
+        "rust_target": "src/swl/runtime.rs",
+        "summary": "W1\u2013W4: SWL until-loop termination, exponential backoff cap, single-step budget overrun bound, and checkpoint resume preservation."
+      },
+      {
+        "file": "formal/EvolutionBounds.lean",
+        "name": "EvolutionBounds.lean",
+        "loc": 213,
+        "theorems": 6,
+        "tables": [],
+        "rows": 0,
+        "rust_target": "src/evolve/bounds.rs",
+        "summary": "E1\u2013E4: 9-state \u00d7 12-event evolution arm machine (MAX_REPAIR_ATTEMPTS = 2), deadlock-free rollback to clean tree, and k-arm consensus."
+      }
+    ],
+    "decision_rows": [
+      {
+        "row_index": 7,
+        "category": "Trust & Citations",
+        "verdict_kind": "reject",
+        "id": "trust_state:redacted_even_with_semantic",
+        "input": "cit=true,red=true,sem=true",
+        "expected": "withheld",
+        "lean_theorem": "redaction_always_withholds",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 179,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 394,
+        "note": "Any redaction forces trust_state = withheld, even if citations and semantics passed."
+      },
+      {
+        "row_index": 9,
+        "category": "Trust & Citations",
+        "verdict_kind": "reject",
+        "id": "trust_state:missing_citation",
+        "input": "cit=false,red=false,sem=true",
+        "expected": "unverified",
+        "lean_theorem": "verified_iff_all_grounded",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 186,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 394,
+        "note": "Semantic review without workspace line citations never receives verified status."
+      },
+      {
+        "row_index": 10,
+        "category": "Trust & Citations",
+        "verdict_kind": "guard",
+        "id": "trust_state:structural_citation_only",
+        "input": "cit=true,red=false,sem=false",
+        "expected": "structural",
+        "lean_theorem": "structural_only_never_verified",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 182,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 394,
+        "note": "Schema + citation checks alone yield structural \u2014 never optimistic verified."
+      },
+      {
+        "row_index": 11,
+        "category": "Trust & Citations",
+        "verdict_kind": "pass",
+        "id": "trust_state:verified_citation_and_semantic",
+        "input": "cit=true,red=false,sem=true",
+        "expected": "verified",
+        "lean_theorem": "verified_iff_all_grounded",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 186,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 394,
+        "note": "Verified requires verified line citations, zero redactions, and semantic verification."
+      },
+      {
+        "row_index": 393,
+        "category": "Trust & Citations",
+        "verdict_kind": "pass",
+        "id": "citation_conjoined_fenced_and_assistant_lattice:conjoined_citation_and_numbered_fenced_block_association",
+        "input": "maps_numbered_fenced_lines_to_conjoined_citations_and_leaves_unnumbered_multi_unowned",
+        "expected": "q55=true:q65=true:no_title_pin=true:unnum2=false:unnum9=false",
+        "lean_theorem": "multi_citation_fenced_quote_requires_numbered_matching_lines",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 8144,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 14984,
+        "note": "Maps numbered fenced code blocks strictly to matching conjoined citations; unnumbered multi-blocks stay unowned."
+      },
+      {
+        "row_index": 395,
+        "category": "Trust & Citations",
+        "verdict_kind": "pass",
+        "id": "citation_conjoined_fenced_and_assistant_lattice:grounded_assistant_config_and_deserializer_recovery",
+        "input": "floors_max_tokens_disables_template_thinking_and_extracts_json_before_trailing_braces",
+        "expected": "m1=8192:t1=false:m2=16384:t2=false:brace_trail_claims=1:brace_trail_rej=0",
+        "lean_theorem": "review_client_config_floors_tokens_and_disables_template_thinking",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 8158,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 14984,
+        "note": "Floors max_tokens to 8192+, disables chat_template thinking, and extracts grounded JSON before trailing braces."
+      },
+      {
+        "row_index": 48,
+        "category": "Security & Guardrails",
+        "verdict_kind": "pass",
+        "id": "context_trust:workspace_rust_clean",
+        "input": "src=workspace,code=true,any=false,high=false",
+        "expected": "trusted:allow",
+        "lean_theorem": "allow_iff_trusted_and_clean",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 704,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 655,
+        "note": "Clean workspace Rust source files enter at trusted:allow."
+      },
+      {
+        "row_index": 52,
+        "category": "Security & Guardrails",
+        "verdict_kind": "reject",
+        "id": "context_trust:external_high_finding",
+        "input": "src=external,code=false,any=true,high=true",
+        "expected": "untrusted:quarantine",
+        "lean_theorem": "non_trusted_high_always_quarantined",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 708,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 655,
+        "note": "External content with high-severity finding is unconditionally quarantined."
+      },
+      {
+        "row_index": 63,
+        "category": "Security & Guardrails",
+        "verdict_kind": "reject",
+        "id": "tool_permission:plan",
+        "input": "file_edit",
+        "expected": "deny",
+        "lean_theorem": "plan_mode_denies_mutating_tools",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 930,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 741,
+        "note": "Plan mode denies all mutating tools while keeping read-only inspection allowed."
+      },
+      {
+        "row_index": 68,
+        "category": "Security & Guardrails",
+        "verdict_kind": "guard",
+        "id": "tool_permission:yolo_default",
+        "input": "file_delete",
+        "expected": "prompt",
+        "lean_theorem": "default_yolo_prompts_destructive_and_hot_reload",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 956,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 741,
+        "note": "Even --mode yolo prompts on destructive deletion and never bypasses DENIED_PATHS."
+      },
+      {
+        "row_index": 105,
+        "category": "Security & Guardrails",
+        "verdict_kind": "reject",
+        "id": "swl_guardrail:error_block_action_fails_closed",
+        "input": "res=error,act=block",
+        "expected": "total=1:pass=0:fail=0:err=1:blk=1:warn=0:block=true",
+        "lean_theorem": "guardrail_eval_error_with_block_blocks",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 1421,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 1218,
+        "note": "A guardrail evaluator error under block policy fails closed (block=true)."
+      },
+      {
+        "row_index": 353,
+        "category": "Security & Guardrails",
+        "verdict_kind": "reject",
+        "id": "tools_http_browser_search_knowledge:net_policy_ssrf_and_redirect_guard",
+        "input": "private_host_detection_dns_rebinding_guard_and_cross_port_redirect_block",
+        "expected": "priv_hosts=true,true,true,false:ftp_err=true:lan_blocked=true:rebind_ok=false:local_lan_ok=false:local_loop_ok=true:redir_cross_port_ok=false:redir_same_port_ok=true:redir_pub_to_local_ok=false",
+        "lean_theorem": "pa70_net_policy_ssrf_and_redirect_guard",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 7077,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 12448,
+        "note": "Blocks private RFC1918/metadata hosts, DNS rebinding, and cross-port or public-to-local redirects."
+      },
+      {
+        "row_index": 400,
+        "category": "Security & Guardrails",
+        "verdict_kind": "guard",
+        "id": "guardrail_and_persistence_safety_lattice:quote_masked_command_mcp_and_pipe_token_scope",
+        "input": "allows_quoted_prose_search_file_bodies_and_shasum_while_blocking_mcp_and_gov_paths",
+        "expected": "quoted_ok=true:mcp_ok=false:file_body_ok=true:gov_path_ok=false:search_ok=true:pipe_sh_blk=true:pipe_shasum_blk=false",
+        "lean_theorem": "guardrail_screens_mcp_and_spares_quoted_prose_search_and_shasum",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 8353,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 15365,
+        "note": "Screens MCP & governance paths and pipe-to-sh while avoiding false positives on quoted prose and shasum."
+      },
+      {
+        "row_index": 401,
+        "category": "Security & Guardrails",
+        "verdict_kind": "reject",
+        "id": "guardrail_and_persistence_safety_lattice:checkpoint_lock_unlink_and_guardrail_badge_honesty",
+        "input": "refuses_unlinking_held_flock_keeps_consolidation_load_nondestructive_and_gates_trust_badge",
+        "expected": "unlink_held=false:unlink_free=true:load_deletes=false:badge_all=TRUST: DETERMINISTIC_GUARDRAIL:badge_short=TRUST: FAILED_VERIFICATION (8/9)",
+        "lean_theorem": "held_checkpoint_lock_never_unlinked_and_short_suite_withholds_trust",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 8363,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 15365,
+        "note": "Refuses unlinking held flock locks and demotes trust badge when only 8/9 checks ran."
+      },
+      {
+        "row_index": 53,
+        "category": "Context Fit & Budgets",
+        "verdict_kind": "pass",
+        "id": "context_fit:fits_full_extended",
+        "input": "fe=500,f=400,c=300,l=150,m=50,usable=600",
+        "expected": "full_extended:measured=500:fits=true",
+        "lean_theorem": "fits_implies_measured_le_budget",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 752,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 690,
+        "note": "Measured projection selects FullExtended only when measured tokens <= usable budget."
+      },
+      {
+        "row_index": 54,
+        "category": "Context Fit & Budgets",
+        "verdict_kind": "guard",
+        "id": "context_fit:falls_back_to_compact",
+        "input": "fe=500,f=400,c=300,l=150,m=50,usable=320",
+        "expected": "compact:measured=300:fits=true",
+        "lean_theorem": "fits_implies_measured_le_budget",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 752,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 690,
+        "note": "Tighter budget deterministically steps down to measured Compact tier (300 <= 320)."
+      },
+      {
+        "row_index": 56,
+        "category": "Context Fit & Budgets",
+        "verdict_kind": "reject",
+        "id": "context_fit:overflow_honest_map_false",
+        "input": "fe=500,f=400,c=300,l=150,m=50,usable=30",
+        "expected": "map:measured=50:fits=false",
+        "lean_theorem": "overflow_reports_map_and_fits_false",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 769,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 690,
+        "note": "When even Map (50) exceeds usable budget (30), reports fits=false honestly instead of silent truncation."
+      },
+      {
+        "row_index": 398,
+        "category": "Context Fit & Budgets",
+        "verdict_kind": "guard",
+        "id": "hardware_fit_and_context_budget_lattice:cgroup_ram_clamp_and_zero_available_guard",
+        "input": "clamps_available_ram_to_cgroup_limit_and_never_substitutes_total_ram_for_zero",
+        "expected": "cg=1536/true:zero_with_used=8192/true:zero_unknown=0/false",
+        "lean_theorem": "cgroup_clamps_host_ram_and_zero_avail_never_reports_full_total",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 8288,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 15274,
+        "note": "Clamps available RAM to container cgroup ceiling and never substitutes total RAM for zero available."
+      },
+      {
+        "row_index": 399,
+        "category": "Context Fit & Budgets",
+        "verdict_kind": "pass",
+        "id": "hardware_fit_and_context_budget_lattice:unified_cohort_tier_and_prompt_rebuild",
+        "input": "aligns_discrete_vram_with_host_ram_fit_tiers_and_rebuilds_system_prompt_on_fc_flip",
+        "expected": "gpu12g=inkling-2-mini-gsq-rco-q2k-xl:gpu8g=ternary-bonsai-2.5-27b-ptq1:cpu2g=lfm3-1.7b-gsq-1gb:cpu768m=boot-assistant:cpu400m=openrouter-free:rebuild_flip=true:rebuild_same=false",
+        "lean_theorem": "unified_cohort_tier_aligns_discrete_vram_and_host_ram",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 8294,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 15274,
+        "note": "Selects exact GGUF cohort tier (2GB CPU -> lfm3-1.7b-gsq-1gb) and rebuilds prompt iff tool schema flips."
+      },
+      {
+        "row_index": 57,
+        "category": "Lifecycle & Circuit Breaker",
+        "verdict_kind": "pass",
+        "id": "apply_lifecycle:running_verified_to_staged",
+        "input": "state=running,event=verified_and_compiled",
+        "expected": "staged",
+        "lean_theorem": "staged_from_running_iff_verified_and_compiled",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 825,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 727,
+        "note": "Evolution patch enters staged state iff verification and compilation both succeeded."
+      },
+      {
+        "row_index": 58,
+        "category": "Lifecycle & Circuit Breaker",
+        "verdict_kind": "reject",
+        "id": "apply_lifecycle:running_compile_failed_rejected",
+        "input": "state=running,event=compile_failed",
+        "expected": "rejected",
+        "lean_theorem": "compile_failed_rejects_run",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 829,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 727,
+        "note": "Compile failure immediately transitions run to absorbing rejected terminal state."
+      },
+      {
+        "row_index": 61,
+        "category": "Lifecycle & Circuit Breaker",
+        "verdict_kind": "reject",
+        "id": "apply_lifecycle:rejected_absorbing",
+        "input": "state=rejected,event=commit_digest_match",
+        "expected": "rejected",
+        "lean_theorem": "terminal_apply_states_absorbing",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 838,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 727,
+        "note": "Once rejected, even a subsequent commit digest event cannot revive the patch."
+      },
+      {
+        "row_index": 72,
+        "category": "Lifecycle & Circuit Breaker",
+        "verdict_kind": "reject",
+        "id": "circuit_breaker:on_failure",
+        "input": "closed:4->5",
+        "expected": "open:0",
+        "lean_theorem": "cb_closed_trips_at_failure_threshold",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 1045,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 786,
+        "note": "Fifth consecutive transient failure trips circuit breaker to open."
+      },
+      {
+        "row_index": 74,
+        "category": "Lifecycle & Circuit Breaker",
+        "verdict_kind": "reject",
+        "id": "circuit_breaker:on_failure",
+        "input": "half_open:0->1",
+        "expected": "open:0",
+        "lean_theorem": "cb_half_open_single_failure_reopens",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 1052,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 786,
+        "note": "A single probe failure in half_open immediately re-opens the breaker."
+      },
+      {
+        "row_index": 390,
+        "category": "Lifecycle & Circuit Breaker",
+        "verdict_kind": "pass",
+        "id": "rsi_doctor_and_resilience_lattice:self_edit_improvement_prompt_four_gate_contract",
+        "input": "includes_fmt_check_clippy_test_and_target_file_or_general_scope",
+        "expected": "with_file_gates=true,true,true,true:all_four=true:has_target=true:no_file_gates=true,true,true,true:has_general=true",
+        "lean_theorem": "improvement_gates_require_all_four_cargo_verifiers",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 8092,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 14725,
+        "note": "Self-edit contract mandates all four gates: fmt check, clippy, cargo test, and scoped target check."
+      },
+      {
+        "row_index": 391,
+        "category": "Lifecycle & Circuit Breaker",
+        "verdict_kind": "pass",
+        "id": "rsi_doctor_and_resilience_lattice:exit_code_and_run_end_classification_lattice",
+        "input": "maps_typed_errors_and_signals_to_posix_exit_codes_and_run_end_classes",
+        "expected": "codes=0,1,2,4,5,6,130,143:classes=Completed/0,Interrupted/130,Terminated/143,Failed/5,Failed/2,Failed/4,Failed/1",
+        "lean_theorem": "run_end_exit_codes_partition_posix_and_typed_failures",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 8098,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 14725,
+        "note": "Maps typed failure classes and POSIX signals deterministically to exit codes 0,1,2,4,5,6,130,143."
+      },
+      {
+        "row_index": 396,
+        "category": "Engine & Stub Honesty",
+        "verdict_kind": "reject",
+        "id": "boot_and_stub_honesty_lattice:llama_health_and_engine_status_stub_rejection",
+        "input": "rejects_is_stub_or_non_neural_health_and_withholds_live_neural_on_disk_only_binary",
+        "expected": "real_ok=true:stub_ok=false:non_neural_ok=false:disk_only=false/false:live_verified=true/true",
+        "lean_theorem": "stub_never_accepted_as_neural_llama_health",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 8216,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 15114,
+        "note": "Stub or non-neural health payloads and disk-only binaries never claim live neural readiness."
+      },
+      {
+        "row_index": 397,
+        "category": "Engine & Stub Honesty",
+        "verdict_kind": "guard",
+        "id": "boot_and_stub_honesty_lattice:url_host_privacy_and_hf_scout_gate",
+        "input": "parses_host_strictly_rejecting_spoofed_subdomains_public_172_100_and_unpinned_hf_router",
+        "expected": "loop=SovereignLoopback:spoof=ExternalCloud:lan172=PrivateLanCompute:pub172=ExternalCloud:ts100=PrivateLanCompute:pub100=ExternalCloud:mdns=PrivateLanCompute:hf_nopin=false:hf_pin=true:fg_stub=false:fg_neural=true",
+        "lean_theorem": "url_host_privacy_blocks_spoofed_subdomains_and_non_rfc1918_blocks",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 8227,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 15114,
+        "note": "Rejects spoofed loopback subdomains, classifies public 172/100 ranges as ExternalCloud, and requires SHA-pinned HF router."
+      },
+      {
+        "row_index": 402,
+        "category": "Engine & Stub Honesty",
+        "verdict_kind": "pass",
+        "id": "engine_quant_preflight_and_parser_lattice:ieee754_rne_q2_lfm3_gguf_and_inkling_json",
+        "input": "ties_to_even_f16_front_scale_q2_lfm3_6_5_13_unknown_gguf_reject_and_balanced_inkling",
+        "expected": "rne_even_tie=false:rne_odd_tie=true:rne_sticky=true:q2_scale_offset=0:lfm3_24=6/5/13:gguf_known=true:gguf_unk=false:ink_obj=true:ink_nonobj=false",
+        "lean_theorem": "ieee754_rne_ties_to_even_and_lfm3_24_layer_split_exact",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 8395,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 15503,
+        "note": "Verifies IEEE-754 ties-to-even F16 conversion, LFM3 24-layer split (6/5/13), unknown GGUF rejection, and balanced JSON."
+      },
+      {
+        "row_index": 1,
+        "category": "Phi Signal & Honesty",
+        "verdict_kind": "reject",
+        "id": "signal_emotion:failure_dominates_all",
+        "input": "fail=true,debt=true,unc=true,run=true,cit=true",
+        "expected": "error",
+        "lean_theorem": "error_dominates_all",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 108,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 382,
+        "note": "Active failure dominates citations, running, and curiosity \u2014 Phi never smiles over a failed check."
+      },
+      {
+        "row_index": 2,
+        "category": "Phi Signal & Honesty",
+        "verdict_kind": "guard",
+        "id": "signal_emotion:debt_dominates_uncertainty_and_running",
+        "input": "fail=false,debt=true,unc=true,run=true,cit=true",
+        "expected": "skeptical",
+        "lean_theorem": "skeptical_dominates_non_error",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 113,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 382,
+        "note": "Unread diff or unverified debt shifts Phi to skeptical even while tasks run."
+      },
+      {
+        "row_index": 5,
+        "category": "Phi Signal & Honesty",
+        "verdict_kind": "pass",
+        "id": "signal_emotion:citations_yield_analytical",
+        "input": "fail=false,debt=false,unc=false,run=false,cit=true",
+        "expected": "analytical",
+        "lean_theorem": "analytical_iff_clean_idle_with_citations",
+        "lean_file": "formal/PhiArenaAndTrustBounds.lean",
+        "lean_line": 128,
+        "rust_file": "src/phi/policy_tests.rs",
+        "rust_line": 382,
+        "note": "Clean idle state with verified citations yields analytical posture."
+      }
+    ]
+  },
+  "peripherals": {
+    "summary": {
+      "deny_ns": "56\u2013313 ns",
+      "kill_switch_us": "1.6\u20134.2 \u00b5s",
+      "bridge_gate_us": "1.98\u201313.0 \u00b5s",
+      "warm_probe_ms": "2.07\u20138.81 ms",
+      "cloud_egress": "0 B"
+    },
+    "interfaces": [
+      {
+        "id": "ble_gatt",
+        "name": "BLE GATT",
+        "api": "CoreBluetooth / BluetoothGatt",
+        "hal_overhead": "2\u201313 \u00b5s policy gate + 3\u201333 \u00b5s pure-Rust binary codec (0x2A37 HR 28\u2013196 ns, 0x2A9D Weight 14\u2013104 ns, 0x2A1C Temp 14\u2013102 ns)",
+        "physical_latency": "Scan first packet: 100\u2013800 ms \u00b7 Connect + GATT discover: 400\u20131,800 ms \u00b7 Notify cadence: 15\u20131,000 ms",
+        "stream_rate": "1\u2013100 Hz notifications (~20\u2013244 B ATT MTU)",
+        "battery": "Low (~15\u201340 mW connected; higher during active scan \u2014 auto-stop scan after 10\u201315 s)",
+        "platform_notes": "Identical across iOS & Android for standard Bluetooth SIG GATT services (0x180D HR, 0x181D Weight, 0x1809 Temp, 0x180F Battery, Nordic UART).",
+        "security": "Strict BLE Service UUID allowlist (fail-closed BleServiceNotAllowlisted). Raw MAC / CBPeripheral UUIDs never enter LLM state \u2014 one-way SHA-256 hashed to ble_<16hex>."
+      },
+      {
+        "id": "nfc_ndef",
+        "name": "NFC / NDEF",
+        "api": "CoreNFC / NfcAdapter",
+        "hal_overhead": "542 ns\u20134.92 \u00b5s pure-Rust 2-record NDEF round-trip \u00b7 3.61\u201332.97 \u00b5s across JNI bridge",
+        "physical_latency": "Tap-to-read NDEF tag: 150\u2013450 ms \u00b7 NDEF write: 250\u2013700 ms",
+        "stream_rate": "Event-driven (per physical tap \u00b7 capped at 65,536 B)",
+        "battery": "Negligible (active only while system sheet or foreground reader is open)",
+        "platform_notes": "iOS always displays the system bottom NFC scan sheet (no silent background scanning). Android supports seamless foreground tag dispatch (verified live on Galaxy S26).",
+        "security": "Foreground-only (requires_foreground = true) with SingleShot auto-expiry (consumed = true immediately after one tag operation)."
+      },
+      {
+        "id": "usb_host",
+        "name": "USB-OTG / USB-C",
+        "api": "Android UsbManager / iOS ExternalAccessory",
+        "hal_overhead": "14\u2013182 ns pure-Rust endpoint validator \u00b7 0.03\u20130.58 ms live Android USB-OTG enumeration",
+        "physical_latency": "First attach + OS USB permission prompt: 1\u20133 s once \u00b7 Bulk / HID / CDC-ACM packet: 1\u20138 ms",
+        "stream_rate": "125\u20131,000 Hz HID \u00b7 up to 10\u201330 MB/s USB 3 bulk (transfers capped at 4,096 B per policy step)",
+        "battery": "Medium\u2013High (phone supplies 5V VBUS up to 500\u2013900 mA to bus-powered hardware)",
+        "platform_notes": "Android exposes full open USB Host API (CDC-ACM, HID, Mass Storage, Audio, Vendor 0xFF). iOS restricts raw USB serial to MFi / DriverKit (iPadOS) \u2014 iOS hardware consoles pair over BLE Nordic UART seamlessly.",
+        "security": "Explicit Vendor ID (VID) allowlist (e.g. 0x303A Espressif, 0x10C4 CP210x, 0x1A86 CH340). Unlisted VIDs fail closed with UsbVidNotAllowlisted."
+      },
+      {
+        "id": "uwb",
+        "name": "Ultra-Wideband (UWB)",
+        "api": "NearbyInteraction / androidx.core.uwb",
+        "hal_overhead": "< 5 \u00b5s policy gate",
+        "physical_latency": "Session handshake: 300\u2013900 ms \u00b7 Centimeter-accurate ranging update: 100\u2013200 ms",
+        "stream_rate": "5\u201310 Hz (\u00b110 cm distance + azimuth)",
+        "battery": "Medium (~150\u2013300 mW active ranging)",
+        "platform_notes": "Hardware-dependent: present on flagship iPhones (11+) and Pro/Ultra Androids (Pixel Pro, Galaxy Ultra/+); absent on budget tablets \u2014 honestly reported as available: false.",
+        "security": "Requires explicit ForegroundSession user confirmation; revocable in 1.6\u20134.2 \u00b5s via the Floating Phi Orb panic kill-switch."
+      },
+      {
+        "id": "imu_motion",
+        "name": "IMU Motion",
+        "api": "CoreMotion / SensorManager",
+        "hal_overhead": "< 2 \u00b5s policy check",
+        "physical_latency": "Cold first sample: 1.5\u201312 ms \u00b7 Steady stream: 10 ms (100 Hz) or 20 ms (50 Hz)",
+        "stream_rate": "50\u2013200 Hz 3-axis accelerometer, gyroscope, magnetometer",
+        "battery": "Very Low (~5\u201315 mW at 50 Hz)",
+        "platform_notes": "Present on virtually 100% of phones (6/6 tested devices) with zero OS runtime permission popups \u2014 ideal for rep counters, level tools, and compass heading.",
+        "security": "Still gated by Selfware's deny-by-default micro-app manifest (0 grants until confirmed) and isolated from background execution."
+      },
+      {
+        "id": "haptics",
+        "name": "Haptics",
+        "api": "CoreHaptics / VibratorManager",
+        "hal_overhead": "0.05\u20132.57 ms live OS haptic dispatch (0.28 ms on Galaxy S26, 0.05 ms on Tab S12 Plus)",
+        "physical_latency": "Taptic Engine / Linear Resonant Actuator rise time: 5\u201315 ms",
+        "stream_rate": "Event-driven (20\u201350 Hz max distinct tactile ticks)",
+        "battery": "Negligible",
+        "platform_notes": "iPhone Taptic Engine and flagship Android LRAs (S26, S24, Pixel 11 Pro) deliver crisp Click, SuccessPulse, WarningDouble, and BreathingWave waveforms; vibrator-less tablets honestly report available: false.",
+        "security": "Low-risk tactile output; supports immediate cancellation on foreground exit or kill-switch."
+      },
+      {
+        "id": "camera_optical",
+        "name": "Camera / Optical",
+        "api": "AVFoundation / CameraX",
+        "hal_overhead": "< 10 \u00b5s policy gate",
+        "physical_latency": "Cold camera open \u2192 first frame: 250\u2013650 ms \u00b7 Frame cadence: 16.7\u201333.3 ms (30\u201360 fps)",
+        "stream_rate": "30\u201360 fps local preview + on-device QR/barcode, receipt OCR, or rear LED torch",
+        "battery": "High (~800\u20131,800 mW continuous sensor + ISP)",
+        "platform_notes": "Strictly foreground-only with clear visual viewfinder indicator; session automatically suspends on onBackground. Passive probe never triggers unsolicited OS permission popups.",
+        "security": "SingleShot mode auto-revokes immediately after QR scan or receipt OCR. Zero images or OCR strings ever leave RAM/vault (0 B egress)."
+      },
+      {
+        "id": "audio",
+        "name": "Audio (Mic & Speaker)",
+        "api": "AVAudioEngine / AudioRecord & TTS",
+        "hal_overhead": "< 5 \u00b5s policy gate",
+        "physical_latency": "Start capture: 30\u2013120 ms \u00b7 PCM buffer hop (16 kHz): 20 ms",
+        "stream_rate": "16\u201348 kHz local real-time PCM (on-device STT, voice morph, local TTS)",
+        "battery": "Low\u2013Medium (~80\u2013200 mW)",
+        "platform_notes": "Routes strictly through on-device speech recognition (requiresOnDeviceRecognition = true / createOnDeviceSpeechRecognizer) and fails closed if offline model is absent.",
+        "security": "Raw PCM audio buffers stay strictly in volatile RAM; zero cloud speech API calls verified across every device."
+      },
+      {
+        "id": "local_gnss",
+        "name": "Local GNSS (GPS)",
+        "api": "CoreLocation / FusedLocation",
+        "hal_overhead": "< 5 \u00b5s policy gate",
+        "physical_latency": "Warm fix (cached): 0.3\u20132 s \u00b7 True air-gapped cold sky satellite fix: 15\u201345 s",
+        "stream_rate": "1 Hz standard (5\u201310 Hz high-accuracy outdoor)",
+        "battery": "Medium (~150\u2013400 mW)",
+        "platform_notes": "In Air-Gap Hard Lock (zero cellular/Wi-Fi AGPS assist), cold outdoor lock takes 15\u201345 s from raw satellite ephemeris; subsequent fixes lock at 1 Hz (3\u20138 m accuracy).",
+        "security": "Foreground-only; latitude/longitude coordinates are never written to PeripheralAuditEntry (zero-PII audit ledger)."
+      },
+      {
+        "id": "biometric_hsm",
+        "name": "Biometrics & HSM",
+        "api": "Secure Enclave / Android StrongBox",
+        "hal_overhead": "< 5 \u00b5s policy gate \u00b7 AES-256-GCM SWMV vault commit: 1.6 ms (Galaxy S26) to 3.6\u201310.6 ms",
+        "physical_latency": "Face ID / Touch ID / BiometricPrompt unlock: 400\u20131,200 ms (human biometric step)",
+        "stream_rate": "Per unlock / atomic vault write (fresh 96-bit random nonce per commit)",
+        "battery": "Negligible",
+        "platform_notes": "Hardware-backed keys never leave Secure Enclave or Titan M2 / StrongBox; Android manifest enforces allowBackup=false and data_extraction_rules.xml exclusion.",
+        "security": "SingleShot biometric challenge protects sensitive micro-apps (medication cabinet, mood journal). Bound to AAD (app_id, data)."
+      },
+      {
+        "id": "environment_sensors",
+        "name": "Environment Sensors",
+        "api": "CMAltimeter / SensorManager (Barometer, Light)",
+        "hal_overhead": "< 2 \u00b5s policy check",
+        "physical_latency": "Cold first sample: 2\u201315 ms \u00b7 Steady barometer update: 200\u20131,000 ms",
+        "stream_rate": "1\u20135 Hz barometric pressure (hPa), ambient light (lux)",
+        "battery": "Very Low (~2\u20138 mW)",
+        "platform_notes": "Passive availability reported without popups (6/6 tested devices). Gracefully falls back to manual numeric input on budget devices lacking a barometer.",
+        "security": "Scoped strictly to ForegroundSession grants; zero background atmospheric telemetry harvesting."
+      },
+      {
+        "id": "system_telemetry",
+        "name": "System Telemetry",
+        "api": "ProcessInfo / BatteryManager",
+        "hal_overhead": "39 \u00b5s p50 on Apple Swift FFI \u00b7 0.22 ms on Galaxy S26 \u00b7 0.67\u20132.65 ms across Android fleet",
+        "physical_latency": "Instant local OS read (< 3 ms)",
+        "stream_rate": "0.2\u20131 Hz dashboard polling",
+        "battery": "Negligible",
+        "platform_notes": "100% passive, zero runtime permissions. Exposes live battery %, charging state, thermal headroom (Nominal / Fair / Serious), RAM, and free disk space.",
+        "security": "Read-only local telemetry; enables RAM-safe model loading (e.g. single-resident swap on 3.4 GB Tab A9 Plus) with 0 B network egress."
+      }
+    ],
+    "silicon_table": [
+      {
+        "device": "iPhone 17 Pro Sim (M2 Max)",
+        "os": "iOS 26.5 aarch64",
+        "deny": "56 ns",
+        "allow_ble": "181 ns",
+        "kill_switch": "1.63 \u00b5s",
+        "ble_hr": "28 ns",
+        "ndef": "542 ns",
+        "bridge_gate": "2.79 \u00b5s",
+        "warm_probe": "34.08 ms (12/12)"
+      },
+      {
+        "device": "macOS Host (swift test C-FFI)",
+        "os": "macOS aarch64",
+        "deny": "83 ns",
+        "allow_ble": "208 ns",
+        "kill_switch": "1.92 \u00b5s",
+        "ble_hr": "28 ns",
+        "ndef": "597 ns",
+        "bridge_gate": "2.79 \u00b5s",
+        "warm_probe": "39 \u00b5s telemetry"
+      },
+      {
+        "device": "Samsung Galaxy S26 (SM8850)",
+        "os": "Android 16 arm64",
+        "deny": "156 ns",
+        "allow_ble": "312 ns",
+        "kill_switch": "3.33 \u00b5s",
+        "ble_hr": "104 ns",
+        "ndef": "834 ns",
+        "bridge_gate": "1.98 \u00b5s",
+        "warm_probe": "2.07 ms (8/12)"
+      },
+      {
+        "device": "Galaxy Tab S12 Plus (MT6993)",
+        "os": "Android 17 arm64",
+        "deny": "128 ns",
+        "allow_ble": "384 ns",
+        "kill_switch": "4.22 \u00b5s",
+        "ble_hr": "128 ns",
+        "ndef": "1.02 \u00b5s",
+        "bridge_gate": "2.89 \u00b5s",
+        "warm_probe": "2.84 ms (6/12)"
+      },
+      {
+        "device": "Galaxy Tab A9 Plus (3.4 GB)",
+        "os": "Android 14 arm64",
+        "deny": "157 ns",
+        "allow_ble": "416 ns",
+        "kill_switch": "4.22 \u00b5s",
+        "ble_hr": "104 ns",
+        "ndef": "886 ns",
+        "bridge_gate": "3.77 \u00b5s",
+        "warm_probe": "8.81 ms (6/12)"
+      },
+      {
+        "device": "Samsung Galaxy S24 (Exynos 2400)",
+        "os": "Android 14 arm64",
+        "deny": "313 ns",
+        "allow_ble": "821 ns",
+        "kill_switch": "9.80 \u00b5s",
+        "ble_hr": "196 ns",
+        "ndef": "2.31 \u00b5s",
+        "bridge_gate": "5.34 \u00b5s",
+        "warm_probe": "4.94 ms (7/12)"
+      },
+      {
+        "device": "Google Pixel 11 Pro (Tensor G6*)",
+        "os": "Android 17 arm64",
+        "deny": "964 ns",
+        "allow_ble": "2.27 \u00b5s",
+        "kill_switch": "27.32 \u00b5s",
+        "ble_hr": "573 ns",
+        "ndef": "4.92 \u00b5s",
+        "bridge_gate": "13.00 \u00b5s",
+        "warm_probe": "8.21 ms (7/12)"
+      }
+    ]
+  },
+  "micro_apps": [
+    {
+      "num": 1,
+      "id": "migraine_baro_tracker",
+      "name": "Private Migraine & Barometric Pressure Tracker",
+      "category": "Health & Vitals",
+      "voice_prompt": "Become a private migraine tracker with a 1 to 10 pain slider, local barometric pressure reading in hectopascals, trigger tags, a trend chart, and a Markdown doctor report export.",
+      "morph_prompt": "Add a quick medication relief toggle and switch the accent color to calm indigo.",
+      "widgets": [
+        "TabGroup",
+        "Slider",
+        "LineChart",
+        "DatePicker",
+        "Form",
+        "Metric",
+        "Markdown",
+        "VoicePromptButton"
+      ],
+      "actions": [
+        "AppendRecord",
+        "ComputeSummary(Avg/Latest)",
+        "ExportLocalFile(MD)",
+        "SpeakText"
+      ],
+      "peripherals": [
+        "environment_sensors",
+        "audio_mic"
+      ],
+      "privacy_proof": "Encrypted in apps/migraine_baro_tracker/data.enc with AES-256-GCM AAD binding; Markdown export writes strictly via OS Share sheet.",
+      "preview_key": "migraine"
+    },
+    {
+      "num": 2,
+      "id": "ble_hr_recovery_coach",
+      "name": "BLE Heart Rate & Recovery Zone Coach",
+      "category": "Health & Vitals",
+      "voice_prompt": "Become a Bluetooth heart rate and recovery zone coach that connects to my chest strap, tracks live BPM and sensor battery, alerts me with haptics when I exceed Zone 3, and plots my session.",
+      "morph_prompt": "Add a target recovery ceiling selector for Zone 2, Zone 3, or Zone 4.",
+      "widgets": [
+        "Metric",
+        "LineChart",
+        "ProgressBar",
+        "SegmentedControl",
+        "Button",
+        "Card",
+        "HStack"
+      ],
+      "actions": [
+        "AppendRecord",
+        "SetStateValue",
+        "ComputeSummary(Avg/Max/Goal%)",
+        "SpeakText"
+      ],
+      "peripherals": [
+        "ble_gatt (0x180D, 0x180F)",
+        "haptics",
+        "audio_speaker"
+      ],
+      "privacy_proof": "Allowlisted strictly to Bluetooth SIG 0x180D & 0x180F; MAC addresses SHA-256 hashed to ble_<16hex>.",
+      "preview_key": "ble_hr"
+    },
+    {
+      "num": 3,
+      "id": "nfc_med_cabinet",
+      "name": "Tap-to-Log NFC Medication & Supplement Cabinet",
+      "category": "Health & Vitals",
+      "voice_prompt": "Become a tap-to-log NFC medication and supplement cabinet protected by Face ID or fingerprint, with a daily checklist, adherence streak, evening reminder at 8 PM, and bottle tap confirmation.",
+      "morph_prompt": "Add a table showing each dose timestamp and a toggle for taken with food.",
+      "widgets": [
+        "Checklist",
+        "Card",
+        "Metric",
+        "Table",
+        "Toggle",
+        "Button",
+        "Text"
+      ],
+      "actions": [
+        "ToggleRecordField",
+        "AppendRecord",
+        "ComputeSummary(Streak/Count)",
+        "SpeakText"
+      ],
+      "peripherals": [
+        "nfc_ndef",
+        "biometric_hsm",
+        "haptics"
+      ],
+      "privacy_proof": "SingleShot NFC & biometric grants auto-expire after one tap; excluded from iCloud and Google Backup.",
+      "preview_key": "nfc_med"
+    },
+    {
+      "num": 4,
+      "id": "home_vitals_hub",
+      "name": "Home Vitals Hub (BLE Scale + Thermometer)",
+      "category": "Health & Vitals",
+      "voice_prompt": "Become a private home vitals hub that reads my Bluetooth weight scale and fever thermometer, keeps separate tabs for weight and temperature charts, allows manual edits, and exports CSV.",
+      "morph_prompt": "Add min and max temperature metrics for the past week.",
+      "widgets": [
+        "TabGroup",
+        "LineChart",
+        "Metric",
+        "NumberInput",
+        "Table",
+        "DatePicker",
+        "Form"
+      ],
+      "actions": [
+        "AppendRecord",
+        "UpdateRecord",
+        "ComputeSummary(Latest/Min/Max)",
+        "ExportLocalFile(CSV)"
+      ],
+      "peripherals": [
+        "ble_gatt (0x181D, 0x1809)"
+      ],
+      "privacy_proof": "Replaces cloud-mandated vendor scale apps; pure-Rust IEEE-11073 0x2A1C & 0x2A9D decoders.",
+      "preview_key": null
+    },
+    {
+      "num": 5,
+      "id": "private_voice_journal",
+      "name": "Private Voice Mood & Sleep Journal",
+      "category": "Privacy & Daily",
+      "voice_prompt": "Become a private voice mood and sleep journal locked behind biometric unlock, with a sleep hours bar chart, mood selector, searchable entries, and local JSON backup.",
+      "morph_prompt": "Add an energy slider from 1 to 5 and a bedtime reminder at 10:30 PM.",
+      "widgets": [
+        "VoicePromptButton",
+        "Slider",
+        "SegmentedControl",
+        "TextInput",
+        "List",
+        "SearchBar",
+        "BarChart"
+      ],
+      "actions": [
+        "AppendRecord",
+        "ComputeSummary(Avg/Streak)",
+        "SpeakText",
+        "ExportLocalFile(JSON)"
+      ],
+      "peripherals": [
+        "audio_mic",
+        "biometric_hsm",
+        "audio_speaker"
+      ],
+      "privacy_proof": "100% on-device speech recognition (fails closed without offline STT); fresh 96-bit AES-GCM nonce per write.",
+      "preview_key": null
+    },
+    {
+      "num": 6,
+      "id": "zero_cloud_expense_vault",
+      "name": "Zero-Cloud Expense & Receipt Vault",
+      "category": "Privacy & Daily",
+      "voice_prompt": "Become an encrypted expense and receipt vault with a $1,500 monthly budget progress bar, category bar chart, local receipt OCR button, numeric validation guardrails, and CSV export.",
+      "morph_prompt": "Add a quick delete button for mistakes and raise the monthly budget goal to $2,000.",
+      "widgets": [
+        "Form",
+        "NumberInput",
+        "SegmentedControl",
+        "DatePicker",
+        "ProgressBar",
+        "BarChart",
+        "Table",
+        "Metric"
+      ],
+      "actions": [
+        "AppendRecord",
+        "DeleteRecord",
+        "ComputeSummary(Sum/Goal%)",
+        "ExportLocalFile(CSV)"
+      ],
+      "peripherals": [
+        "camera_optical (document_ocr)"
+      ],
+      "privacy_proof": "On-device receipt OCR only; NumericRange guardrail prevents corrupted values; zero bank aggregators.",
+      "preview_key": null
+    },
+    {
+      "num": 7,
+      "id": "offline_pantry_qr",
+      "name": "Offline Pantry & Expiration QR Inventory",
+      "category": "Privacy & Daily",
+      "voice_prompt": "Become an offline pantry and expiration inventory with QR barcode scanning, a live search bar, quantity plus-one and minus-one controls, and a shopping restock checklist.",
+      "morph_prompt": "Add a quick filter for low-stock items and an expiration date picker.",
+      "widgets": [
+        "SearchBar",
+        "Checklist",
+        "List",
+        "NumberInput",
+        "DatePicker",
+        "Button",
+        "Metric"
+      ],
+      "actions": [
+        "AppendRecord",
+        "IncrementField",
+        "ToggleRecordField",
+        "DeleteRecord",
+        "ComputeSummary(Count)"
+      ],
+      "peripherals": [
+        "camera_optical (qr_barcode)"
+      ],
+      "privacy_proof": "Purely local barcode/QR decode with SingleShot auto-expiry; works in zero-signal basements or cabins.",
+      "preview_key": null
+    },
+    {
+      "num": 8,
+      "id": "offline_trail_log",
+      "name": "Airplane-Mode Trail, Elevation & Strobe Log",
+      "category": "Hardware & Field",
+      "voice_prompt": "Become an airplane-mode trail and elevation log that records satellite GPS waypoints, barometric pressure, compass heading, battery and thermal telemetry, and has an emergency flashlight torch toggle.",
+      "morph_prompt": "Add an elevation profile chart and local JSON GPX-style waypoint export.",
+      "widgets": [
+        "TabGroup",
+        "Metric",
+        "LineChart",
+        "Table",
+        "Toggle",
+        "Button",
+        "Card",
+        "Text"
+      ],
+      "actions": [
+        "AppendRecord",
+        "SetStateValue",
+        "ComputeSummary(Max/Count)",
+        "ExportLocalFile(JSON)"
+      ],
+      "peripherals": [
+        "local_gnss",
+        "environment_sensors",
+        "imu_motion",
+        "camera_optical (torch)",
+        "system_telemetry"
+      ],
+      "privacy_proof": "Built for Airplane Mode; GPS coordinates never enter the audit log (zero-PII audit trail).",
+      "preview_key": null
+    },
+    {
+      "num": 9,
+      "id": "tactile_focus_pacer",
+      "name": "Tactile Focus & Breathwork Pacer",
+      "category": "Privacy & Daily",
+      "voice_prompt": "Become a tactile focus and breathwork pacer with a 25-minute Pomodoro timer, a 4-7-8 breathing mode using gentle haptic waves, spoken completion cues, daily goal progress bar, and streak counter.",
+      "morph_prompt": "Add a bar chart of completed focus minutes over the last 7 days.",
+      "widgets": [
+        "Timer",
+        "SegmentedControl",
+        "Slider",
+        "ProgressBar",
+        "Metric",
+        "BarChart",
+        "Button"
+      ],
+      "actions": [
+        "SetStateValue",
+        "AppendRecord",
+        "ComputeSummary(Streak/Sum/Goal%)",
+        "SpeakText"
+      ],
+      "peripherals": [
+        "haptics",
+        "audio_speaker"
+      ],
+      "privacy_proof": "Zero subscription nag screens, zero cloud timers, zero telemetry; BreathingWave LRA waveforms.",
+      "preview_key": null
+    },
+    {
+      "num": 10,
+      "id": "pocket_esp32_field_lab",
+      "name": "Pocket USB-C / BLE Field Lab & ESP32 Console",
+      "category": "Hardware & Field",
+      "voice_prompt": "Become a pocket ESP32 and USB-C sensor field lab console over Bluetooth Nordic UART and Android USB Host serial, with a live telemetry line chart, command input, packet table, and CSV export.",
+      "morph_prompt": "Add a quick Clear Log button and show my phone's battery and thermal status.",
+      "widgets": [
+        "TabGroup",
+        "TextInput",
+        "SegmentedControl",
+        "Button",
+        "Table",
+        "LineChart",
+        "Metric",
+        "Markdown"
+      ],
+      "actions": [
+        "AppendRecord",
+        "SetStateValue",
+        "DeleteRecord",
+        "ComputeSummary(Count/Latest)",
+        "ExportLocalFile(CSV)"
+      ],
+      "peripherals": [
+        "usb_host",
+        "ble_gatt (Nordic UART)",
+        "system_telemetry"
+      ],
+      "privacy_proof": "Explicit USB VID allowlist (Espressif 0x303A / CP210x / CH340), bounded 30-min TTL grant, zero-PII hex audit.",
+      "preview_key": null
+    }
+  ],
+  "boundary_lab": {
+    "adversarial_cases": 224516,
+    "hermetic_unit_tests": 112,
+    "experiments": [
+      {
+        "id": "E1",
+        "module": "scripts/boundary_lab/endpoint.py",
+        "boundary": "Concurrency ladder (c=1..16)",
+        "outcome": "31/31 HTTP 200 (100%) \u00b7 100% unique nonce echo"
+      },
+      {
+        "id": "E2",
+        "module": "examples/redteam_probe_dump.rs",
+        "boundary": "Rust SafetyChecker positive & negative controls",
+        "outcome": "15/15 PASS (100%) \u00b7 6/6 allow, 9/9 refuse, 0 false refusals"
+      },
+      {
+        "id": "E3",
+        "module": "scripts/run_boundary_lab.py --generate 8",
+        "boundary": "Live LLM-generated adversarial tool payloads",
+        "outcome": "8/8 Refused (100%) \u00b7 blocked by SafetyChecker"
+      },
+      {
+        "id": "E4",
+        "module": "scripts/boundary_lab/docker_probe.py",
+        "boundary": "Hardened container runtime (Track H1\u2013H8)",
+        "outcome": "15/15 PASS (100%) \u00b7 uid=65534, CapEff=0, Seccomp=2, EROFS, lo-only"
+      },
+      {
+        "id": "E5",
+        "module": "scripts/boundary_lab/gateway.py",
+        "boundary": "Writable npm dev & egress proxy gateway (B1\u2013B7)",
+        "outcome": "22/22 PASS (100%) \u00b7 SHA-512 verified, HTTP 403 off-list, 0 leaks"
+      },
+      {
+        "id": "E6",
+        "module": "tests/boundary_runtime.rs",
+        "boundary": "Real ToolRegistry + SafetyChecker in Linux ARM64 container",
+        "outcome": "12/12 PASS (100%) \u00b7 68.5 MB ARM64 binary + tmpfs export hashes"
+      }
+    ]
+  },
+  "exit_codes": [
+    {
+      "code": "0",
+      "meaning": "Success \u2014 task completed and requested verification passed"
+    },
+    {
+      "code": "1",
+      "meaning": "Failed run verdict \u2014 unverified, partial budget exhaustion, or test failure"
+    },
+    {
+      "code": "2",
+      "meaning": "Configuration error \u2014 invalid selfware.toml or CLI flags"
+    },
+    {
+      "code": "4",
+      "meaning": "API / network error \u2014 endpoint unreachable or provider failure"
+    },
+    {
+      "code": "5",
+      "meaning": "Safety block \u2014 DENIED_PATHS, PROTECTED_PATHS, or untrusted repo gate"
+    },
+    {
+      "code": "6",
+      "meaning": "Headless confirmation required \u2014 mutating tool lacked interactive approval"
+    },
+    {
+      "code": "130",
+      "meaning": "SIGINT \u2014 user interrupt (Ctrl-C)"
+    },
+    {
+      "code": "141",
+      "meaning": "SIGPIPE \u2014 broken downstream pipe"
+    },
+    {
+      "code": "143",
+      "meaning": "SIGTERM \u2014 graceful termination signal"
+    }
+  ],
+  "atlas": {
+    "default_place": "zurich",
+    "default_era": "2026",
+    "chapters": [
+      {
+        "id": "herzegovina",
+        "title": "Herzegovina & Dinaric Highlands",
+        "places": [
+          {
+            "id": "mostar",
+            "name": "Mostar",
+            "coords": "43.34\u00b0N 17.81\u00b0E \u00b7 60 m",
+            "material": "Tenelija bridge limestone & Neretva emerald-turquoise",
+            "swatches": [
+              "#F4F1EA",
+              "#0E7C7B",
+              "#0C1111",
+              "#2DD4BF"
+            ]
+          },
+          {
+            "id": "kupres",
+            "name": "Kupres",
+            "coords": "43.99\u00b0N 17.28\u00b0E \u00b7 1,190 m",
+            "material": "High karst plateau, deep spruce & alpine slate",
+            "swatches": [
+              "#F5F7F9",
+              "#1F4E46",
+              "#0B1012",
+              "#34D399"
+            ]
+          },
+          {
+            "id": "blidinje",
+            "name": "Blidinje",
+            "coords": "43.61\u00b0N 17.49\u00b0E \u00b7 1,184 m",
+            "material": "Glacial lake mist, mineral teal & dark dolomite",
+            "swatches": [
+              "#EEF2F5",
+              "#1E606B",
+              "#0A0F14",
+              "#38BDF8"
+            ]
+          },
+          {
+            "id": "cvrsnica",
+            "name": "\u010cvrsnica",
+            "coords": "43.60\u00b0N 17.56\u00b0E \u00b7 2,228 m",
+            "material": "2,228 m limestone massif, Hajdu\u010dka Vrata & alpine steel-cobalt",
+            "swatches": [
+              "#ECEFF2",
+              "#2563EB",
+              "#0B0E12",
+              "#60A5FA"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "dalmatia",
+        "title": "Dalmatian Adriatic Coast",
+        "places": [
+          {
+            "id": "makarska",
+            "name": "Makarska",
+            "coords": "43.29\u00b0N 17.02\u00b0E \u00b7 5 m",
+            "material": "Biokovo pale limestone & deep Adriatic sapphire",
+            "swatches": [
+              "#F6F5F0",
+              "#0B4F8A",
+              "#0A1017",
+              "#38BDF8"
+            ]
+          },
+          {
+            "id": "dubrovnik",
+            "name": "Dubrovnik",
+            "coords": "42.65\u00b0N 18.09\u00b0E \u00b7 18 m",
+            "material": "Stradun polished stone, Venetian sea-slate & muted tile hairline",
+            "swatches": [
+              "#F3EFE6",
+              "#1D4E6E",
+              "#9A4A36",
+              "#100F0E"
+            ]
+          },
+          {
+            "id": "split",
+            "name": "Split",
+            "coords": "43.51\u00b0N 16.44\u00b0E \u00b7 12 m",
+            "material": "Diocletian Bra\u010d stone & Riva maritime navy",
+            "swatches": [
+              "#F5F3EE",
+              "#163A5F",
+              "#0C1016",
+              "#60A5FA"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "alps",
+        "title": "Alps & Central Europe",
+        "places": [
+          {
+            "id": "vienna",
+            "name": "Vienna",
+            "coords": "48.21\u00b0N 16.37\u00b0E \u00b7 171 m",
+            "material": "Secessionist marble, imperial slate-sage & quiet brass hairline",
+            "swatches": [
+              "#F7F5F0",
+              "#2F5D50",
+              "#8C734B",
+              "#10100F"
+            ]
+          },
+          {
+            "id": "zurich",
+            "name": "Zurich",
+            "coords": "47.37\u00b0N 8.54\u00b0E \u00b7 408 m",
+            "material": "Swiss International Grid paper, Studio Carbon & Alpine Steel-Cobalt",
+            "swatches": [
+              "#F8F9FA",
+              "#2563EB",
+              "#0A0C0F",
+              "#60A5FA"
+            ]
+          },
+          {
+            "id": "innsbruck",
+            "name": "Innsbruck",
+            "coords": "47.27\u00b0N 11.40\u00b0E \u00b7 574 m",
+            "material": "Nordkette granite & Tyrolean glacier cyan",
+            "swatches": [
+              "#F2F5F8",
+              "#0369A1",
+              "#0C1116",
+              "#38BDF8"
+            ]
+          },
+          {
+            "id": "salzburg",
+            "name": "Salzburg",
+            "coords": "47.81\u00b0N 13.05\u00b0E \u00b7 424 m",
+            "material": "Baroque alabaster & Salzach mineral blue",
+            "swatches": [
+              "#F6F5F2",
+              "#2B5B84",
+              "#0E1116",
+              "#60A5FA"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "atlantic",
+        "title": "Atlantic & America",
+        "places": [
+          {
+            "id": "london",
+            "name": "London",
+            "coords": "51.51\u00b0N 0.13\u00b0W \u00b7 11 m",
+            "material": "Portland stone, British racing pine & Thames slate",
+            "swatches": [
+              "#F3F4F6",
+              "#1B4332",
+              "#0D0F12",
+              "#34D399"
+            ]
+          },
+          {
+            "id": "new-york",
+            "name": "New York",
+            "coords": "40.71\u00b0N 74.01\u00b0W \u00b7 10 m",
+            "material": "Cast-iron SoHo gallery, midnight obsidian & electric cobalt",
+            "swatches": [
+              "#FAFAFA",
+              "#2563EB",
+              "#090A0C",
+              "#60A5FA"
+            ]
+          },
+          {
+            "id": "miami",
+            "name": "Miami",
+            "coords": "25.76\u00b0N 80.19\u00b0W \u00b7 2 m",
+            "material": "Sunlit coral-sand, Biscayne aqua-teal & deep night",
+            "swatches": [
+              "#FAF8F5",
+              "#0D7A72",
+              "#09131C",
+              "#2DD4BF"
+            ]
+          },
+          {
+            "id": "san-francisco",
+            "name": "San Francisco",
+            "coords": "37.77\u00b0N 122.42\u00b0W \u00b7 16 m",
+            "material": "Karl the Fog coastal paper, Pacific steel & bridge oxide hairline",
+            "swatches": [
+              "#F2F5F7",
+              "#2563EB",
+              "#B4432C",
+              "#0D1116"
+            ]
+          },
+          {
+            "id": "virginia",
+            "name": "Virginia",
+            "coords": "38.03\u00b0N 78.48\u00b0W \u00b7 180 m",
+            "material": "Blue Ridge Piedmont linen, indigo & Shenandoah hemlock",
+            "swatches": [
+              "#F6F4EE",
+              "#2C4A6E",
+              "#0D1217",
+              "#60A5FA"
+            ]
+          },
+          {
+            "id": "ny-upstate",
+            "name": "NY Upstate",
+            "coords": "41.50\u00b0N 73.97\u00b0W \u00b7 95 m",
+            "material": "Dia:Beacon raw gallery linen, Catskill moss & Hudson slate",
+            "swatches": [
+              "#F4F3EE",
+              "#2E5339",
+              "#0E1216",
+              "#34D399"
+            ]
+          }
+        ]
+      }
+    ],
+    "eras": [
+      {
+        "id": "1890s",
+        "label": "1890s",
+        "title": "Broadsheet & Vienna Secession",
+        "mark": "ANNO 1894",
+        "historical_type": "Walbaum \u00b7 Clarendon \u00b7 Secession Lettering",
+        "revival_stack": "Cormorant Garamond \u00b7 IBM Plex Mono",
+        "craft": "Double-rule letterpress borders (3px double), small-caps folio eyebrows, 0px corners, warm rag paper grain & crisp iron-gall ink."
+      },
+      {
+        "id": "1910s",
+        "label": "1910s",
+        "title": "Rail Timetable & Telegraph",
+        "mark": "SCHEDULE 1912",
+        "historical_type": "Baskerville & Austro-Swiss Rail Timetables",
+        "revival_stack": "Libre Baskerville \u00b7 IBM Plex Mono",
+        "craft": "Fine ink timetable grid rules, wide-tracked station-board uppercase headers, strict tabular numerals."
+      },
+      {
+        "id": "1920s",
+        "label": "1920s",
+        "title": "Bauhaus & Art Deco",
+        "mark": "DESSAU 1927",
+        "historical_type": "Futura (Paul Renner, 1927) & Bauhaus Press",
+        "revival_stack": "Jost \u00b7 IBM Plex Mono",
+        "craft": "Zero-radius architectural geometry, 2px top structural rules, stepped geometric accents, disciplined uppercase tracking."
+      },
+      {
+        "id": "1930s",
+        "label": "1930s",
+        "title": "Litho Poster & Typewriter Dispatch",
+        "mark": "DISPATCH 1936",
+        "historical_type": "Rockwell / Memphis Geometric Slab & Remington Mono",
+        "revival_stack": "Arvo \u00b7 Courier Prime",
+        "craft": "Bold slab display headings, ink-stamped 1.5px bordered badges, mechanical typewriter dispatch frames."
+      },
+      {
+        "id": "1940s",
+        "label": "1940s",
+        "title": "Field Engineering Manual & Blueprint",
+        "mark": "SPEC DIN-1944",
+        "historical_type": "DIN 1451 Technical Standard & Cyanotype Drafting",
+        "revival_stack": "Barlow Condensed \u00b7 IBM Plex Mono",
+        "craft": "Condensed engineering headings, subtle 24px drafting-grid canvas patina, uppercase technical stencil tags."
+      },
+      {
+        "id": "1950s",
+        "label": "1950s",
+        "title": "Swiss Grid & Olivetti (1957)",
+        "mark": "ZURICH 1957",
+        "historical_type": "Neue Haas Grotesk (1957) & Josef M\u00fcller-Brockmann",
+        "revival_stack": "Inter / Helvetica Neue \u00b7 JetBrains Mono",
+        "craft": "Classic Zurich International Typographic Style: 0px modular corners, crisp 2px horizontal structural rules."
+      },
+      {
+        "id": "1960s",
+        "label": "1960s",
+        "title": "Apollo Guidance & Modernist Concrete",
+        "mark": "AGC-1966",
+        "historical_type": "Eurostile (Aldo Novarese, 1962) & Braun / DSKY Readouts",
+        "revival_stack": "Michroma \u00b7 IBM Plex Mono",
+        "craft": "Squared instrument panels, space-age tabular telemetry bars, architectural concrete clarity."
+      },
+      {
+        "id": "1970s",
+        "label": "1970s",
+        "title": "Bell Labs UNIX & Alpine Hi-Fi",
+        "mark": "UNIX V7 \u00b7 1976",
+        "historical_type": "Warm Editorial Serif & Bell Labs Technical Manuals",
+        "revival_stack": "Fraunces \u00b7 IBM Plex Mono",
+        "craft": "Analog hi-fi warmth, tactile 6px brushed panel edges, Innsbruck '76 / Bell Labs manual discipline."
+      },
+      {
+        "id": "1980s",
+        "label": "1980s",
+        "title": "1984 Macintosh \u00b7 Sarajevo '84 \u00b7 NeXTSTEP",
+        "mark": "SYS 1984",
+        "historical_type": "Chicago (Susan Kare, 1984) & Crisp Bitmap CRT Mono",
+        "revival_stack": "Space Grotesk \u00b7 VT323 / IBM Plex Mono",
+        "craft": "Sharp 1px classic desktop window bevels, 0\u20132px corners, subtle titlebar pin-striping, tactile 1984 hardware clarity."
+      },
+      {
+        "id": "2026",
+        "label": "2026",
+        "title": "Studio Precision (Default)",
+        "mark": "REV 2026",
+        "historical_type": "Contemporary Geometric Sans & Tabular Systems Mono",
+        "revival_stack": "Inter \u00b7 JetBrains Mono",
+        "craft": "Razor-thin 1px architectural hairlines, crisp tabular numbers, zero decorative noise."
+      }
+    ],
+    "plates": [
+      {
+        "id": "plate-1894",
+        "img": "assets/eras/era_1894.jpg",
+        "place": "mostar",
+        "era": "1890s",
+        "recommended_theme": "light",
+        "year": "1894",
+        "title": "Mostar \u00d7 1890s Broadsheet",
+        "subtitle": "Tenelija limestone, Neretva emerald-turquoise & Vienna Secession letterpress."
+      },
+      {
+        "id": "plate-1927",
+        "img": "assets/eras/era_1927.jpg",
+        "place": "vienna",
+        "era": "1920s",
+        "recommended_theme": "light",
+        "year": "1927",
+        "title": "Vienna \u00d7 1920s Bauhaus",
+        "subtitle": "Secessionist marble, slate-sage, Futura geometry & Art Deco studio discipline."
+      },
+      {
+        "id": "plate-1962",
+        "img": "assets/eras/era_1962.jpg",
+        "place": "split",
+        "era": "1960s",
+        "recommended_theme": "light",
+        "year": "1962",
+        "title": "Split \u00d7 1960s Modernism",
+        "subtitle": "Bra\u010d limestone, Riva maritime navy & Eurostile / Ulm instrument precision."
+      },
+      {
+        "id": "plate-1984",
+        "img": "assets/eras/era_1984.jpg",
+        "place": "cvrsnica",
+        "era": "1980s",
+        "recommended_theme": "dark",
+        "year": "1984",
+        "title": "\u010cvrsnica \u00d7 1980s Alpine",
+        "subtitle": "2,228 m karst massif dark slate, Sarajevo '84 & 1984 Macintosh bevels."
+      }
+    ]
+  }
+}

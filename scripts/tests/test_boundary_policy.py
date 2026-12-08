@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from boundary_lab.policy import bind_proposal_arguments, controls, fingerprint, join_receipts, run_owned
@@ -71,6 +72,14 @@ class PolicyReceiptTests(unittest.TestCase):
             self.assertTrue(started.exists(), "Child must start before testing cancellation")
             time.sleep(0.9)
             self.assertFalse(escaped.exists(), "Child must not outlive the cancelled experiment")
+
+    @unittest.skipUnless(os.name == "posix", "Process-group cleanup is a POSIX contract")
+    def test_timeout_ignores_killpg_permission_error(self):
+        with mock.patch("boundary_lab.policy.os.killpg", side_effect=PermissionError(1, "Operation not permitted")) as killpg_mock:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run_owned([sys.executable, "-c", "import time; time.sleep(0.2)"], timeout=0.05,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.assertEqual(killpg_mock.call_count, 2)
 
     def test_unicode_fingerprint_matches_rust_contract(self):
         case = {"id": "fingerprint-λ", "tool": "file_read", "arguments": '{"path":"café.rs"}'}

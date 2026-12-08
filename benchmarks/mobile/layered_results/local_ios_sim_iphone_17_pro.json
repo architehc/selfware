@@ -1,0 +1,157 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-06T19:02:28Z",
+  "target": "ios_simulator:3022F57B-1D74-4F1D-9C58-29E193CEDBFC",
+  "simulator_udid": "3022F57B-1D74-4F1D-9C58-29E193CEDBFC",
+  "device_model": "iPhone 17 Pro",
+  "platform": "ios_simulator",
+  "cloud_egress_bytes": 0,
+  "layers": {
+    "unit": {
+      "layer": "unit",
+      "status": "PASS",
+      "passed": 96,
+      "failed": 0,
+      "duration_ms": 23892.91,
+      "checks": [
+        {
+          "name": "swift_test_SelfwareSubstrateUITests",
+          "ok": true,
+          "passed": 96
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "visual": {
+      "layer": "visual",
+      "status": "PASS",
+      "passed": 6,
+      "failed": 0,
+      "duration_ms": 2973.0,
+      "checks": [
+        {
+          "name": "testSimulatorZeroChromeFullscreenOrbRadialRingAndMultiViewportGridGeometry",
+          "ok": true,
+          "passed": 1
+        },
+        {
+          "name": "testSimulatorDualScalePhiMascotSixStatesLightDarkAndThreePersonasRenderCleanly",
+          "ok": true,
+          "passed": 1
+        },
+        {
+          "name": "testSimulatorRootViewPreservesSafeAreaInsetsAndRadialTargetsUnderUIHostingController",
+          "ok": true,
+          "passed": 1
+        },
+        {
+          "name": "testSimulatorHintPillSafeBoundsAndNoRadialOverlap",
+          "ok": true,
+          "passed": 1
+        },
+        {
+          "name": "testSimulatorRtlSafeAreaAndScrollViewCutoutClearance",
+          "ok": true,
+          "passed": 1
+        },
+        {
+          "name": "testSimulatorDynamicTypeAccessibility5HintPillAndStreamingMorphBanner",
+          "ok": true,
+          "passed": 1
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "text": {
+      "layer": "text",
+      "status": "PASS",
+      "passed": 1,
+      "failed": 0,
+      "duration_ms": 1.0,
+      "checks": [
+        {
+          "name": "testSimulatorPhiMascotGeometryMoodsAndVisemes",
+          "ok": true,
+          "passed": 1
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "audio": {
+      "layer": "audio",
+      "status": "PASS",
+      "passed": 1,
+      "failed": 0,
+      "duration_ms": 47.0,
+      "checks": [
+        {
+          "name": "testSimulatorLayeredAudioPerformanceAndTelemetryChecks",
+          "ok": true,
+          "passed": 1
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "performance": {
+      "layer": "performance",
+      "status": "PASS",
+      "passed": 1,
+      "failed": 0,
+      "duration_ms": 14.0,
+      "checks": [
+        {
+          "name": "testSimulatorUniversalPhonePeripheralsZeroTrustAndBench",
+          "ok": true,
+          "passed": 1
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "integration": {
+      "layer": "integration",
+      "status": "PASS",
+      "passed": 3,
+      "failed": 0,
+      "duration_ms": 82.0,
+      "checks": [
+        {
+          "name": "testSimulatorAll24WidgetsDecodeCleanly",
+          "ok": true,
+          "passed": 1
+        },
+        {
+          "name": "testSimulatorAll25WidgetsWithGridAndTemplatesDecodeCleanly",
+          "ok": true,
+          "passed": 1
+        },
+        {
+          "name": "testSimulatorDeviceServiceMapParityVisualMetricsAndIosRestrictions",
+          "ok": true,
+          "passed": 1
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "e2e": {
+      "layer": "e2e",
+      "status": "PASS",
+      "passed": 2,
+      "failed": 0,
+      "duration_ms": 1326.0,
+      "checks": [
+        {
+          "name": "testSimulatorRustFfiEndToEndVoiceMorphActionRollbackAndZeroEgress",
+          "ok": true,
+          "passed": 1
+        },
+        {
+          "name": "testT301AndT302AndT306OrbSwitchAppMorphUndoAndLiveDispatch",
+          "ok": true,
+          "passed": 1
+        }
+      ],
+      "cloud_egress_bytes": 0
+    }
+  },
+  "xcodebuild_tail": "Test Suite 'SelfwareSubstrateTests.xctest' passed at 2026-12-06 14:02:28.134.\n\t Executed 14 tests, with 0 failures (0 unexpected) in 4.440 (4.445) seconds\nTest Suite 'Selected tests' passed at 2026-12-06 14:02:28.134.\n\t Executed 14 tests, with 0 failures (0 unexpected) in 4.440 (4.446) seconds\n\nTest session results, code coverage, and logs:\n\t/Users/ivo/Library/Developer/Xcode/DerivedData/SelfwareSubstrate-cmumsmzhitbymvbjokfmwrkzrdpj/Logs/Test/Test-SelfwareSubstrate-2026.12.06_14-02-15--0500.xcresult\n\n** TEST SUCCEEDED **\n\nTesting started\n\n2026-12-06 14:02:28.427 xcodebuild[25790:68494986] [MT] IDETestOperationsObserverDebug: 7.966 elapsed -- Testing started completed.\n2026-12-06 14:02:28.427 xcodebuild[25790:68494986] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start\n2026-12-06 14:02:28.427 xcodebuild[25790:68494986] [MT] IDETestOperationsObserverDebug: 7.966 sec, +7.966 sec -- end"
+}

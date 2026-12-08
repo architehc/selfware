@@ -257,10 +257,11 @@ final class UiNodeDecodingTests: XCTestCase {
         XCTAssertTrue(bundle.canRollback)
         XCTAssertEqual(bundle.state["alerts_enabled"], "true")
 
-        // Verify every single one of the 24 declarative widget kinds decoded cleanly.
+        // Verify every single one of the 24 legacy declarative widget kinds decoded cleanly
+        // without requiring any M1 Grid fields (100% backward compatibility).
         let decodedKinds = bundle.ui.distinctKinds()
-        XCTAssertEqual(decodedKinds, Set(UiNodeKind.allCases))
         XCTAssertEqual(decodedKinds.count, 24)
+        XCTAssertEqual(decodedKinds, Set(UiNodeKind.allCases).subtracting([.grid]))
         XCTAssertGreaterThanOrEqual(bundle.ui.totalNodeCount(), 26)
 
         // Spot-check newly added Phase 4 widget properties.
@@ -860,5 +861,221 @@ final class UiNodeDecodingTests: XCTestCase {
         XCTAssertEqual(SelfwareUnitFormatter.format(value: "25", unit: "min"), "25 min")
         XCTAssertEqual(SelfwareUnitFormatter.format(value: "72", unit: "bpm"), "72 bpm")
         XCTAssertEqual(SelfwareUnitFormatter.format(value: "8", unit: "hrs"), "8 hrs")
+    }
+
+    func testDecodesAll25WidgetKindsGridResponsiveColumnsSpansWrapAndLayoutTemplates() throws {
+        XCTAssertEqual(UiNodeKind.allCases.count, 25)
+        XCTAssertEqual(AppLayoutTemplate.allCases.count, 6)
+
+        // Tolerant ResponsiveColumns decoding: integer shorthand, partial dict, full dict, clamped 1...12
+        let colsInt = try JSONDecoder().decode(ResponsiveColumns.self, from: Data("3".utf8))
+        XCTAssertEqual(colsInt, ResponsiveColumns.fixed(3))
+        let colsClamped = try JSONDecoder().decode(ResponsiveColumns.self, from: Data("99".utf8))
+        XCTAssertEqual(colsClamped, ResponsiveColumns.fixed(12))
+        let colsPartial = try JSONDecoder().decode(
+            ResponsiveColumns.self,
+            from: Data(#"{"compact": 1, "tablet": 6}"#.utf8)
+        )
+        XCTAssertEqual(colsPartial, ResponsiveColumns(compact: 1, flagship: 2, foldable: 3, tablet: 6))
+
+        // Tolerant ResponsiveSpan decoding: integer shorthand + cascading partial dict
+        let spanInt = try JSONDecoder().decode(ResponsiveSpan.self, from: Data("2".utf8))
+        XCTAssertEqual(spanInt, ResponsiveSpan.fixed(2))
+        let spanCascade = try JSONDecoder().decode(
+            ResponsiveSpan.self,
+            from: Data(#"{"compact": 1, "flagship": 2}"#.utf8)
+        )
+        XCTAssertEqual(spanCascade, ResponsiveSpan(compact: 1, flagship: 2, foldable: 2, tablet: 2))
+
+        // Full 25-widget bundle with Grid, spans, HStack.wrap_on_compact, Table.columns, and layout_template
+        let json = """
+        {
+          "id": "dash_25",
+          "title": "Responsive 25-Widget Console",
+          "version": 1,
+          "layout_template": "dashboard_grid",
+          "ui_tree": {
+            "id": "root-grid",
+            "type": "Grid",
+            "columns": { "compact": 1, "flagship": 2, "foldable": 3, "tablet": 4 },
+            "min_item_width": 160.0,
+            "spacing": 12.0,
+            "spans": [
+              { "compact": 1, "flagship": 2, "foldable": 2, "tablet": 2 },
+              1
+            ],
+            "children": [
+              {
+                "id": "card-1",
+                "type": "Card",
+                "title": "Metrics",
+                "children": [
+                  { "id": "tx", "type": "Text", "text": "Ready" },
+                  { "id": "md", "type": "Markdown", "text": "**Live**" },
+                  {
+                    "id": "hs",
+                    "type": "HStack",
+                    "wrap_on_compact": true,
+                    "children": [
+                      { "id": "mt", "type": "Metric", "title": "BPM", "value": "68" },
+                      { "id": "pb", "type": "ProgressBar", "title": "Goal", "value_key": "g", "goal": 100 }
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "vs",
+                "type": "VStack",
+                "children": [
+                  { "id": "sb", "type": "SearchBar", "placeholder": "Find..." },
+                  {
+                    "id": "tg",
+                    "type": "TabGroup",
+                    "tabs": [
+                      { "id": "t1", "title": "Main", "content": { "id": "lc", "type": "LineChart", "points": [{ "label": "1", "value": 2 }] } }
+                    ]
+                  },
+                  { "id": "bc", "type": "BarChart", "points": [{ "label": "A", "value": 3 }] },
+                  { "id": "ls", "type": "List", "items": [{ "id": "i1", "title": "Item" }] },
+                  { "id": "tb", "type": "Table", "columns": [{ "key": "k", "label": "Key" }], "rows": [["v"]] },
+                  { "id": "cl", "type": "Checklist", "items": [{ "id": "c1", "title": "Check" }] },
+                  {
+                    "id": "fm",
+                    "type": "Form",
+                    "children": [
+                      { "id": "ti", "type": "TextInput", "title": "Note" },
+                      { "id": "tg2", "type": "Toggle", "title": "Active" },
+                      { "id": "bt", "type": "Button", "title": "Save", "action_id": "save" },
+                      { "id": "sl", "type": "Slider", "title": "Level", "min": 0, "max": 10 },
+                      { "id": "ni", "type": "NumberInput", "title": "Count", "min": 0, "max": 100 },
+                      { "id": "sc", "type": "SegmentedControl", "options": ["A", "B"] },
+                      { "id": "dp", "type": "DatePicker", "title": "Date" }
+                    ]
+                  },
+                  { "id": "tm", "type": "Timer", "title": "Focus", "duration_seconds": 60 },
+                  { "id": "vp", "type": "VoicePromptButton", "title": "Ask", "prompt": "Update" }
+                ]
+              }
+            ]
+          },
+          "rendered_state": {
+            "app_id": "dash_25",
+            "version": 1,
+            "layout_template": "dashboard_grid",
+            "metrics": {},
+            "progress": {},
+            "collections": {},
+            "state_values": {},
+            "record_counts": {}
+          }
+        }
+        """
+
+        let bundle = try JSONDecoder().decode(MicroAppBundle.self, from: XCTUnwrap(json.data(using: .utf8)))
+        XCTAssertEqual(bundle.layoutTemplate, .dashboardGrid)
+        XCTAssertEqual(bundle.renderedState?.layoutTemplate, .dashboardGrid)
+        XCTAssertEqual(bundle.effectiveLayoutTemplate, .dashboardGrid)
+        XCTAssertEqual(bundle.withSnapshotVersions([1]).layoutTemplate, .dashboardGrid)
+
+        XCTAssertEqual(bundle.ui.kind, .grid)
+        XCTAssertEqual(bundle.ui.gridColumns, ResponsiveColumns(compact: 1, flagship: 2, foldable: 3, tablet: 4))
+        XCTAssertEqual(bundle.ui.columns, [])
+        XCTAssertEqual(bundle.ui.minItemWidth, 160.0)
+        XCTAssertEqual(bundle.ui.spacing, 12.0)
+        XCTAssertEqual(bundle.ui.spans.count, 2)
+        XCTAssertEqual(bundle.ui.spans[0], ResponsiveSpan(compact: 1, flagship: 2, foldable: 2, tablet: 2))
+        XCTAssertEqual(bundle.ui.spans[1], ResponsiveSpan.fixed(1))
+
+        let hstack = bundle.ui.children[0].children[2]
+        XCTAssertEqual(hstack.kind, .hStack)
+        XCTAssertEqual(hstack.wrapOnCompact, true)
+
+        let table = bundle.ui.children[1].children[4]
+        XCTAssertEqual(table.kind, .table)
+        XCTAssertEqual(table.columns, ["Key"])
+        XCTAssertNil(table.gridColumns)
+
+        let kinds = bundle.ui.distinctKinds()
+        XCTAssertEqual(kinds.count, 25)
+        XCTAssertEqual(kinds, Set(UiNodeKind.allCases))
+
+        // Round-trip encode/decode preserves Grid columns, spans, wrapOnCompact, Table columns, and layout_template
+        let reencoded = try JSONEncoder().encode(bundle)
+        let roundTrip = try JSONDecoder().decode(MicroAppBundle.self, from: reencoded)
+        XCTAssertEqual(roundTrip.layoutTemplate, .dashboardGrid)
+        XCTAssertEqual(roundTrip.ui.gridColumns, bundle.ui.gridColumns)
+        XCTAssertEqual(roundTrip.ui.spans, bundle.ui.spans)
+        XCTAssertEqual(roundTrip.ui.children[0].children[2].wrapOnCompact, true)
+        XCTAssertEqual(roundTrip.ui.children[1].children[4].columns, ["Key"])
+    }
+
+    func testModelBenchmarkRecordAndEnergyThermalSnapshotCodableParity() throws {
+        let measuredJson = """
+        {
+          "model_id": "functiongemma-270m-it",
+          "size_bytes": 286162144,
+          "device_model": "iPhone17,1",
+          "platform": "ios",
+          "status": "measured",
+          "prefill_tps": 403.35,
+          "decode_tps": 193.75,
+          "peak_rss_mb": 420,
+          "cloud_egress_bytes": 999,
+          "pre_energy": {
+            "battery_percent": -1,
+            "is_charging": false,
+            "thermal_status": "nominal",
+            "available_ram_mb": 3250,
+            "jetsam_available_ram_mb": 3250,
+            "is_simulator": false,
+            "cloud_egress_bytes": 42
+          },
+          "compute_backend": "apple-metal",
+          "kv_precision": "RotatedQ4_0"
+        }
+        """
+        let measured = try JSONDecoder().decode(
+            ModelBenchmarkRecord.self,
+            from: XCTUnwrap(measuredJson.data(using: .utf8))
+        )
+        XCTAssertEqual(measured.status, .measured)
+        XCTAssertEqual(measured.prefillTps ?? 0.0, 403.35, accuracy: 0.01)
+        XCTAssertEqual(measured.decodeTps ?? 0.0, 193.75, accuracy: 0.01)
+        XCTAssertEqual(measured.cloudEgressBytes, 0)
+        XCTAssertNil(measured.preEnergy?.batteryPercent)
+        XCTAssertEqual(measured.preEnergy?.cloudEgressBytes, 0)
+        XCTAssertEqual(measured.preEnergy?.jetsamAvailableRamMb, 3250)
+
+        for statusStr in ["oom_preflight_refused", "unsupported"] {
+            let refusedJson = """
+            {
+              "model_id": "ternary-bonsai-2.5-27b-ptq1",
+              "size_bytes": 5993834848,
+              "device_model": "iPhone17,1",
+              "platform": "ios",
+              "status": "\(statusStr)",
+              "prefill_tps": 99.9,
+              "decode_tps": 44.4,
+              "cloud_egress_bytes": 128,
+              "refusal_reason": "preflight ceiling exceeded"
+            }
+            """
+            let refused = try JSONDecoder().decode(
+                ModelBenchmarkRecord.self,
+                from: XCTUnwrap(refusedJson.data(using: .utf8))
+            )
+            XCTAssertNil(refused.prefillTps, "Non-measured \(statusStr) must strip prefill_tps")
+            XCTAssertNil(refused.decodeTps, "Non-measured \(statusStr) must strip decode_tps")
+            XCTAssertEqual(refused.cloudEgressBytes, 0)
+        }
+
+        let simGate = ModelBenchmarkRecord.evaluateIosJetsamFeasibility(
+            requiredRamMb: 512,
+            jetsamAvailableRamMb: 16_384,
+            isSimulator: true,
+            runtimeEnvironment: "ios_simulator"
+        )
+        XCTAssertFalse(simGate.fits)
+        XCTAssertEqual(simGate.status, .unsupported)
     }
 }

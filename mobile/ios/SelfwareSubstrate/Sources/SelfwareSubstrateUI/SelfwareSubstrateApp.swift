@@ -53,6 +53,45 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public var recentSuccessActive: Bool = false
     /// Non-nil when the most recent operation failed; cleared on next instruction or success.
     @Published public var lastOperationError: String?
+    /// Live count of passively probed Apple peripheral interfaces (`ApplePeripheralBridge`).
+    @Published public var peripheralInterfacesCount: Int = ApplePeripheralBridge.allInterfaces.count
+    /// Human-readable summary from Rust zero-trust peripheral audit (`sw_mobile_peripherals_audit_json`).
+    @Published public var peripheralAuditSummary: String? = nil
+    /// Active on-device mascot persona (`elaine_fox`, `neon`, `sable`).
+    @Published public var activePersona: PersonaId = .elaineFox
+    @Published public var activePersonaProfile: PersonaProfile = SelfwarePersonaFallback.profile(for: .elaineFox)
+    /// Name of currently active/pulsing hardware peripheral (drives `.activePeripheral` / `.curious`).
+    @Published public var activePeripheralName: String? = nil
+    /// Transient eureka pulse after a breakthrough morph (drives `.spark`).
+    @Published public var recentEurekaActive: Bool = false
+    /// Most recent persona-styled speculative voice acknowledgment.
+    @Published public var lastPersonaVoiceAck: String? = nil
+    /// Presents the MedGemma 2 4B (E4B) Private Health & Self-Diagnostics sheet.
+    @Published public var showHealthDiagnosticsSheet: Bool = false
+    /// Selected peripheral permission scope (`"*"` for Global or a specific `app_id`).
+    @Published public var selectedPeripheralScopeAppId: String = "*"
+    /// Live 12-interface user toggles & grants from `sw_mobile_get_interface_toggles_json`.
+    @Published public var interfaceToggles: [PeripheralToggleEntry] = []
+    /// Live device-specific assistant endpoint prompt & counts from `sw_mobile_build_device_prompt_json`.
+    @Published public var devicePromptResult: DevicePromptBuildResult? = nil
+    /// Receipt summary from the latest instant Revoke All / Kill-Switch invocation.
+    @Published public var lastKillSwitchReceipt: String? = nil
+    /// Live 10-model compatibility report from `sw_mobile_evaluate_model_compatibility_json`.
+    @Published public var modelCompatibilityReport: ModelCompatibilityReport? = nil
+    /// All 6 sovereign medical mini-app templates from `sw_mobile_list_medical_templates_json`.
+    @Published public var medicalTemplates: [MedicalTemplateSummary] = []
+    /// Routed clinical model tier (`MedGemma2E4b` vs `4gb_fallback`) from `sw_mobile_select_clinical_model_tier_json`.
+    @Published public var clinicalModelTierDecision: ClinicalModelTierDecision? = nil
+    /// Mandatory HAI-DEF non-diagnostic notice returned alongside medical templates.
+    @Published public var medicalTemplatesDisclaimer: String = ""
+    /// Optional transient single-question ambiguity prompt surfaced after creating a micro-app.
+    @Published public var activeClarification: ClarificationPromptModel? = nil
+    #if DEBUG
+    /// Optional debug-only expression state override for deterministic iOS Simulator captures.
+    @Published public var debugPreviewExpressionOverride: MascotExpressionState? = nil
+    /// Optional debug-only calm mode (`SELFWARE_SIM_CALM=1`) disabling random blinks during deterministic captures.
+    @Published public var debugForceCalmMode: Bool = false
+    #endif
 
     public let voiceEngine: VoiceGuideEngine
     public let modelInstaller: LocalModelInstaller
@@ -60,13 +99,18 @@ public final class SubstrateAppCoordinator: ObservableObject {
     public let vaultDirectory: URL
 
     private var client: (any SelfwareSubstrateManaging)?
+    public var healthCoreClient: SelfwareCoreClient? { client as? SelfwareCoreClient }
+    private let clientFactory: ((PrivacyMode) -> Result<any SelfwareSubstrateManaging, Error>)?
     private var successRelaxTask: Task<Void, Never>?
     private var kvReuseRelaxTask: Task<Void, Never>?
+    private var peripheralRelaxTask: Task<Void, Never>?
+    private var eurekaRelaxTask: Task<Void, Never>?
 
     public init(
         client: (any SelfwareSubstrateManaging)? = nil,
         modelsDirectory: URL? = nil,
-        vaultDirectory: URL? = nil
+        vaultDirectory: URL? = nil,
+        clientFactory: ((PrivacyMode) -> Result<any SelfwareSubstrateManaging, Error>)? = nil
     ) {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -75,6 +119,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
         self.modelsDirectory = resolvedModels
         self.vaultDirectory = resolvedVault
+        self.clientFactory = clientFactory
         self.voiceEngine = VoiceGuideEngine()
         self.modelInstaller = LocalModelInstaller(modelsDirectory: resolvedModels)
         self.ledger = PrivacyLedger(
@@ -115,6 +160,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
 
         refreshFromCore()
+        refreshMedicalTemplates()
+        if let profiles = try? self.client?.listPersonas(),
+           let initial = profiles.first(where: { $0.id == activePersona })
+        {
+            self.activePersonaProfile = initial
+        }
         loadLocalModels()
     }
 
@@ -124,7 +175,348 @@ public final class SubstrateAppCoordinator: ObservableObject {
     }
 
     public var dynamicAccentColor: Color {
-        Color.fromHexOrAmber(activeRenderedState?.accentHex ?? activeApp?.accentHex)
+        Color.fromHexOrCobalt(activeRenderedState?.accentHex ?? activeApp?.accentHex)
+    }
+
+    public var dynamicAccentHex: String? {
+        activeRenderedState?.accentHex ?? activeApp?.accentHex
+    }
+
+    /// WCAG 2.1 contrast ratio between two `HexColor` values (`1.0...21.0`).
+    public static func wcagContrastRatio(_ fg: HexColor, _ bg: HexColor) -> Double {
+        let l1 = fg.relativeLuminance
+        let l2 = bg.relativeLuminance
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+    }
+
+    /// Derives a WCAG 2.1 AA (`>= 4.5:1`) foreground ink hex for default Cobalt or any custom micro-app accent
+    /// against `panelAlt` (`#F1F5F9`/`#161B22`), `canvas`, and `panel`.
+    public static func accessibleAccentInkHex(
+        forAccentHex hex: String?,
+        colorScheme: ColorScheme
+    ) -> HexColor {
+        let parsed: HexColor? = {
+            guard let raw = hex, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            let sentinel = HexColor(red: -1, green: -1, blue: -1, hex: "")
+            let candidate = HexColor.parse(raw, fallback: sentinel)
+            return candidate.hex.isEmpty ? nil : candidate
+        }()
+
+        let minRatio = 4.6
+        if colorScheme == .dark {
+            let base = parsed ?? SelfwarePalette.darkChromeAccentHex
+            if base.hex == SelfwarePalette.darkChromeAccentHex.hex
+                || base.hex == SelfwarePalette.lightChromeAccentHex.hex
+            {
+                return SelfwarePalette.darkChromeAccentHex
+            }
+            let worstDarkBg = SelfwarePalette.darkPanelAltHex
+            if wcagContrastRatio(base, worstDarkBg) >= minRatio {
+                return base
+            }
+            var lo = 0.0
+            var hi = 1.0
+            for _ in 0..<24 {
+                let mid = 0.5 * (lo + hi)
+                let candidate = HexColor(
+                    red: base.red + (1.0 - base.red) * mid,
+                    green: base.green + (1.0 - base.green) * mid,
+                    blue: base.blue + (1.0 - base.blue) * mid,
+                    hex: base.hex
+                )
+                if wcagContrastRatio(candidate, worstDarkBg) >= minRatio {
+                    hi = mid
+                } else {
+                    lo = mid
+                }
+            }
+            let r = base.red + (1.0 - base.red) * hi
+            let g = base.green + (1.0 - base.green) * hi
+            let b = base.blue + (1.0 - base.blue) * hi
+            return HexColor(red: r, green: g, blue: b, hex: formatHex(r: r, g: g, b: b))
+        } else {
+            let base = parsed ?? SelfwarePalette.lightChromeAccentInkHex
+            if base.hex == SelfwarePalette.lightChromeAccentHex.hex
+                || base.hex == SelfwarePalette.darkChromeAccentHex.hex
+            {
+                return SelfwarePalette.lightChromeAccentInkHex
+            }
+            let worstLightBg = SelfwarePalette.lightPanelAltHex
+            if wcagContrastRatio(base, worstLightBg) >= minRatio {
+                return base
+            }
+            var lo = 0.0
+            var hi = 1.0
+            for _ in 0..<24 {
+                let mid = 0.5 * (lo + hi)
+                let candidate = HexColor(
+                    red: base.red * mid,
+                    green: base.green * mid,
+                    blue: base.blue * mid,
+                    hex: base.hex
+                )
+                if wcagContrastRatio(candidate, worstLightBg) >= minRatio {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+            let r = base.red * lo
+            let g = base.green * lo
+            let b = base.blue * lo
+            return HexColor(red: r, green: g, blue: b, hex: formatHex(r: r, g: g, b: b))
+        }
+    }
+
+    private static func formatHex(r: Double, g: Double, b: Double) -> String {
+        let ri = max(0, min(255, Int((r * 255.0).rounded())))
+        let gi = max(0, min(255, Int((g * 255.0).rounded())))
+        let bi = max(0, min(255, Int((b * 255.0).rounded())))
+        return String(format: "#%02X%02X%02X", ri, gi, bi)
+    }
+
+    /// Adaptive WCAG 2.1 AA foreground ink for `streamingMorphBanner` and `voiceStateBanner`.
+    public func dynamicAccentInkColor(for colorScheme: ColorScheme) -> Color {
+        if dynamicAccentHex == nil {
+            return SelfwarePalette.chromeAccentInk
+        }
+        return Self.accessibleAccentInkHex(forAccentHex: dynamicAccentHex, colorScheme: colorScheme).swiftUIColor
+    }
+
+    /// Parses a custom `#RRGGBB` accent string if valid and non-empty; returns `nil` for default Steel-Cobalt.
+    public static func parsedAccentHex(_ hex: String?) -> HexColor? {
+        guard let raw = hex, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        let sentinel = HexColor(red: -1, green: -1, blue: -1, hex: "")
+        let candidate = HexColor.parse(raw, fallback: sentinel)
+        return candidate.hex.isEmpty ? nil : candidate
+    }
+
+    /// Prominent CTA / selected-row fill hex: preserves valid custom `accentHex`, and maps default Steel-Cobalt
+    /// to `lightChromeAccentInkHex` (`#1D4ED8`) in Light mode and `darkChromeAccentHex` (`#60A5FA`) in Dark mode.
+    public static func prominentFillHex(
+        forAccentHex hex: String?,
+        colorScheme: ColorScheme
+    ) -> HexColor {
+        if let parsed = parsedAccentHex(hex) {
+            return parsed
+        }
+        return colorScheme == .dark
+            ? SelfwarePalette.darkChromeAccentHex
+            : SelfwarePalette.lightChromeAccentInkHex
+    }
+
+    /// Prominent CTA / selected-row SwiftUI fill/tint color (`SelfwarePalette.chromeAccentInk` when default).
+    public static func prominentFillColor(forAccentHex hex: String?) -> Color {
+        if let parsed = parsedAccentHex(hex) {
+            return parsed.swiftUIColor
+        }
+        return SelfwarePalette.chromeAccentInk
+    }
+
+    /// WCAG 2.1 AA (`>= 4.5:1`) foreground ink (`#FFFFFF` vs `#0F172A` vs `#000000`) over `prominentFillHex(...)`.
+    public static func accessibleProminentForegroundHex(
+        forAccentHex hex: String?,
+        colorScheme: ColorScheme
+    ) -> HexColor {
+        let bg = prominentFillHex(forAccentHex: hex, colorScheme: colorScheme)
+        let white = HexColor(red: 1.0, green: 1.0, blue: 1.0, hex: "#FFFFFF")
+        let darkInk = HexColor(red: 0.059, green: 0.090, blue: 0.165, hex: "#0F172A")
+        let black = HexColor(red: 0.0, green: 0.0, blue: 0.0, hex: "#000000")
+        let whiteRatio = wcagContrastRatio(white, bg)
+        let darkRatio = wcagContrastRatio(darkInk, bg)
+        if max(whiteRatio, darkRatio) >= 4.5 {
+            return whiteRatio >= darkRatio ? white : darkInk
+        }
+        return black
+    }
+
+    /// SwiftUI foreground color maximizing true WCAG 2.1 AA contrast (`>= 4.5:1`) over `prominentFillColor(...)`.
+    public static func accessibleProminentForeground(
+        forAccentHex hex: String?,
+        colorScheme: ColorScheme
+    ) -> Color {
+        accessibleProminentForegroundHex(forAccentHex: hex, colorScheme: colorScheme).swiftUIColor
+    }
+
+    /// Passively probes Apple hardware peripherals and syncs zero-trust inventory with Rust core.
+    public func refreshPeripheralAudit() {
+        let inventoryJson = ApplePeripheralBridge.probeInventoryJson()
+        peripheralInterfacesCount = ApplePeripheralBridge.allInterfaces.count
+        guard let coreClient = client as? SelfwareCoreClient else {
+            peripheralAuditSummary = "\(peripheralInterfacesCount) interfaces probed · deny-by-default"
+            return
+        }
+        _ = try? coreClient.updatePeripheralInventory(json: inventoryJson)
+        if let auditJson = try? coreClient.peripheralAuditJson(),
+           let data = auditJson.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        {
+            let grants = (obj["active_grants"] as? [[String: Any]])?.count ?? 0
+            let airgap = (obj["airgap_verified"] as? Bool) ?? airGapHardLock
+            peripheralAuditSummary = "\(peripheralInterfacesCount) interfaces probed · \(grants) active grants · \(airgap ? "air-gap verified" : "LAN mode")"
+        } else {
+            peripheralAuditSummary = "\(peripheralInterfacesCount) interfaces probed · deny-by-default"
+        }
+        refreshPeripheralControls(appId: selectedPeripheralScopeAppId, syncInventory: false)
+    }
+
+    /// Refreshes per-interface toggle states and builds the live device-specific endpoint prompt.
+    public func refreshPeripheralControls(appId: String? = nil, syncInventory: Bool = true) {
+        let scope = appId ?? selectedPeripheralScopeAppId
+        selectedPeripheralScopeAppId = scope
+        guard let coreClient = client as? SelfwareCoreClient else { return }
+        if syncInventory {
+            _ = try? coreClient.updatePeripheralInventory(json: ApplePeripheralBridge.probeInventoryJson())
+        }
+        let scopedArg: String? = (scope == "*" || scope.isEmpty) ? nil : scope
+        if let togglesRes = try? coreClient.getInterfaceToggles(appId: scopedArg) {
+            interfaceToggles = togglesRes.interfaces
+        }
+        let mapJson = ApplePeripheralBridge.probeDeviceServiceMapJson()
+        if let promptRes = try? coreClient.buildDevicePrompt(capabilityMapJson: mapJson, appId: scopedArg) {
+            devicePromptResult = promptRes
+        }
+    }
+
+    public func selectPeripheralScope(appId: String) {
+        selectedPeripheralScopeAppId = appId
+        refreshPeripheralControls(appId: appId, syncInventory: false)
+    }
+
+    public func setInterfaceEnabled(appId: String, interfaceId: String, enabled: Bool) {
+        guard let coreClient = client as? SelfwareCoreClient else { return }
+        let scopedArg: String? = (appId == "*" || appId.isEmpty) ? nil : appId
+        do {
+            _ = try coreClient.setInterfaceEnabled(appId: scopedArg, interfaceId: interfaceId, enabled: enabled)
+            if !enabled {
+                if let aid = scopedArg {
+                    _ = try? coreClient.revokePeripherals(appId: "\(aid):\(interfaceId)")
+                } else {
+                    _ = try? coreClient.revokePeripherals(appId: "*:\(interfaceId)")
+                }
+            }
+            refreshPeripheralAudit()
+        } catch {
+            lastOperationError = error.localizedDescription
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    public func grantPeripheralInterface(appId: String, interfaceId: String) {
+        guard let coreClient = client as? SelfwareCoreClient else { return }
+        let targetApp = (appId == "*" || appId.isEmpty) ? "default_micro_app" : appId
+        do {
+            _ = try coreClient.setInterfaceEnabled(appId: targetApp, interfaceId: interfaceId, enabled: true)
+            let grantObj: [String: Any] = [
+                "app_id": targetApp,
+                "interface": interfaceId,
+                "scope": ["kind": "foreground_session"],
+                "granted_at_ms": ApplePeripheralBridge.currentEpochMs(),
+                "user_confirmed": true,
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: grantObj),
+               let grantJson = String(data: data, encoding: .utf8)
+            {
+                _ = try coreClient.authorizePeripheralGrant(json: grantJson)
+            }
+            triggerPeripheralPulse("\(targetApp):\(interfaceId)")
+            refreshPeripheralAudit()
+        } catch {
+            lastOperationError = error.localizedDescription
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    public func revokePeripheralInterface(appId: String, interfaceId: String) {
+        guard let coreClient = client as? SelfwareCoreClient else { return }
+        let scopedArg: String? = (appId == "*" || appId.isEmpty) ? nil : appId
+        do {
+            if let aid = scopedArg {
+                _ = try coreClient.revokePeripherals(appId: "\(aid):\(interfaceId)")
+            } else {
+                _ = try coreClient.revokePeripherals(appId: "*:\(interfaceId)")
+            }
+            _ = try coreClient.setInterfaceEnabled(appId: scopedArg, interfaceId: interfaceId, enabled: false)
+            activePeripheralName = nil
+            refreshPeripheralAudit()
+        } catch {
+            lastOperationError = error.localizedDescription
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    public func triggerGlobalRevokeAllKillSwitch() {
+        guard let coreClient = client as? SelfwareCoreClient else { return }
+        do {
+            let receipt = try coreClient.revokePeripheralsTyped(appId: nil)
+            _ = try coreClient.setInterfaceEnabled(appId: nil, interfaceId: "*", enabled: false)
+            activePeripheralName = nil
+            lastKillSwitchReceipt = "Kill-Switch executed: revoked \(receipt.revokedCount) grant(s), remaining=\(receipt.remainingGrants), egress=\(receipt.cloudEgressBytes) B."
+            statusMessage = lastKillSwitchReceipt
+            refreshPeripheralAudit()
+        } catch {
+            lastOperationError = error.localizedDescription
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    /// Probes live Apple hardware metrics and evaluates all 10 pinned 4 GB & MedGemma 2 E4B models.
+    public func evaluateModelCompatibility(verifySha256: Bool = false) {
+        guard let coreClient = client as? SelfwareCoreClient else { return }
+        let overrideJson = ApplePeripheralBridge.probeCompatibilityProbeOverrideJson(verifySha256: verifySha256)
+        if let report = try? coreClient.evaluateModelCompatibility(
+            probeOverrideJson: overrideJson,
+            modelsDir: modelsDirectory,
+            contextLen: coreClient.maxContext
+        ) {
+            modelCompatibilityReport = report
+        }
+    }
+
+    /// Refreshes the 6 sovereign medical templates and routes the active clinical model tier.
+    public func refreshMedicalTemplates() {
+        guard let coreClient = client as? SelfwareCoreClient else { return }
+        if let list = try? coreClient.listMedicalTemplates() {
+            medicalTemplates = list.templates
+            medicalTemplatesDisclaimer = list.haiDefDisclaimer
+        }
+        if let tier = try? coreClient.selectClinicalModelTier(probeJson: Self.clinicalTierProbeJson()) {
+            clinicalModelTierDecision = tier
+        }
+    }
+
+    public func launchMedicalTemplate(_ template: MedicalTemplateSummary) {
+        handleUserInstruction(template.appId)
+    }
+
+    private static func clinicalTierProbeJson() -> String {
+        let totalRamMb = ProcessInfo.processInfo.physicalMemory / (1024 * 1024)
+        let thermal = ApplePeripheralBridge.currentThermalStateLabel()
+        var obj: [String: Any] = [
+            "total_ram_mb": totalRamMb,
+            "thermal_state": thermal,
+        ]
+        #if targetEnvironment(simulator)
+        obj["platform"] = "ios_simulator"
+        #elseif os(iOS)
+        obj["platform"] = "ios"
+        if let jetsam = ApplePeripheralBridge.probeJetsamAvailableMemoryMb() {
+            obj["jetsam_available_ram_mb"] = jetsam
+            obj["available_ram_mb"] = jetsam
+        }
+        #else
+        obj["platform"] = "macos"
+        #endif
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+           let text = String(data: data, encoding: .utf8)
+        {
+            return text
+        }
+        return "{\"platform\":\"macos\"}"
     }
 
     public var isNeuralLiveActive: Bool {
@@ -152,15 +544,81 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
     }
 
-    /// Derives Phi the Fox's live mood from the active tab, morph state, voice state, and recent outcomes.
+    // MARK: - 3-Persona & 6-State Expression Hooks
+
+    /// Switches the active on-device persona (`elaine_fox`, `neon`, `sable`) and syncs Rust FFI state.
+    public func setPersona(_ personaId: PersonaId) {
+        activePersona = personaId
+        if let updated = try? client?.setPersona(personaId) {
+            activePersonaProfile = updated
+        } else {
+            activePersonaProfile = SelfwarePersonaFallback.profile(for: personaId)
+        }
+    }
+
+    public var activePersonaSystemPrePrompt: String {
+        PhiPersonaVoiceHook.systemPrePrompt(for: activePersona, client: client)
+    }
+
+    public var activePersonaToneHint: String {
+        PhiPersonaVoiceHook.toneHint(for: activePersona, client: client)
+    }
+
+    /// Maps current live substrate state onto the canonical 6-state `MascotExpressionState`.
+    public func derivedMascotExpressionState(isPrivacyTab: Bool = false) -> MascotExpressionState {
+        #if DEBUG
+        if let preview = debugPreviewExpressionOverride {
+            return preview
+        }
+        #endif
+        if isPrivacyTab {
+            if lastOperationError != nil || ledger.cloudBytesSent > 0 {
+                return .skepticalError
+            }
+            return .idle
+        }
+        return derivedPhiMood(isPrivacyTab: isPrivacyTab).expressionState
+    }
+
+    /// Renders bounded contextual under-mascot copy (`caption`, `compactHint`, `voiceAck`) via Rust FFI or fallback.
+    public func currentPersonaCopy(
+        screen: MascotScreenContext,
+        state: MascotExpressionState? = nil,
+        userTranscript: String? = nil
+    ) -> PersonaCopyOutput {
+        let resolvedState = state ?? derivedMascotExpressionState(isPrivacyTab: screen == .privacy)
+        let context = PersonaCopyContext(
+            personaId: activePersona,
+            screen: screen,
+            state: resolvedState,
+            activeAppTitle: activeApp?.name,
+            activePeripheral: activePeripheralName,
+            userTranscript: userTranscript,
+            isAirgapped: airGapHardLock,
+            isNeuralLive: isNeuralLiveActive
+        )
+        if let client, let output = try? client.renderPersonaCopy(context) {
+            return output
+        }
+        return SelfwareCoreClient.renderPersonaCopyOrFallback(context, activePersona: activePersona)
+    }
+
+    /// Derives Phi the Fox's live mood from the active tab, morph state, voice state, peripherals, and outcomes.
     public func derivedPhiMood(isPrivacyTab: Bool = false) -> PhiMood {
-        Self.derivePhiMood(
+        #if DEBUG
+        if let preview = debugPreviewExpressionOverride {
+            return PhiMood.from(expressionState: preview)
+        }
+        #endif
+        return Self.derivePhiMood(
             isPrivacyTab: isPrivacyTab,
             isMorphing: isMorphing,
             morphStreamPreview: morphStreamPreview,
             voiceState: voiceEngine.state,
             recentSuccessActive: recentSuccessActive,
-            hasError: lastOperationError != nil
+            hasError: lastOperationError != nil,
+            isPeripheralActive: activePeripheralName != nil,
+            isEurekaActive: recentEurekaActive
         )
     }
 
@@ -171,7 +629,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
         morphStreamPreview: String,
         voiceState: VoiceGuideState,
         recentSuccessActive: Bool,
-        hasError: Bool
+        hasError: Bool,
+        isPeripheralActive: Bool = false,
+        isEurekaActive: Bool = false
     ) -> PhiMood {
         if isPrivacyTab {
             return .guard
@@ -196,10 +656,46 @@ public final class SubstrateAppCoordinator: ObservableObject {
             if hasError {
                 return .error
             }
+            if isEurekaActive {
+                return .spark
+            }
             if recentSuccessActive {
                 return .success
             }
+            if isPeripheralActive {
+                return .curious
+            }
             return .idle
+        }
+    }
+
+    /// Briefly highlights an active hardware peripheral grant (`activePeripheral` -> `.curious`), then relaxes.
+    public func triggerPeripheralPulse(_ name: String, durationSeconds: Double = 3.0) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            activePeripheralName = nil
+            return
+        }
+        activePeripheralName = trimmed
+        peripheralRelaxTask?.cancel()
+        let sleepMs = max(250, Int((durationSeconds * 1000.0).rounded()))
+        peripheralRelaxTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(sleepMs))
+            guard !Task.isCancelled, let self else { return }
+            self.activePeripheralName = nil
+        }
+    }
+
+    /// Briefly celebrates a breakthrough morph with `.spark` (Eureka), then relaxes cleanly.
+    public func triggerEurekaPulse(durationSeconds: Double = 3.5) {
+        lastOperationError = nil
+        recentEurekaActive = true
+        eurekaRelaxTask?.cancel()
+        let sleepMs = max(250, Int((durationSeconds * 1000.0).rounded()))
+        eurekaRelaxTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(sleepMs))
+            guard !Task.isCancelled, let self else { return }
+            self.recentEurekaActive = false
         }
     }
 
@@ -251,7 +747,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         guard let client else { return }
         let dir = modelsDirectory
 
-        Task.detached(priority: .utility) { [weak self] in
+        Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let report = try client.loadModels(modelsDir: dir)
                 let updatedLedger = try? client.privacyLedger()
@@ -281,8 +777,14 @@ public final class SubstrateAppCoordinator: ObservableObject {
         do {
             let loadedApps = try client.listMicroApps()
             self.apps = loadedApps
-            if let currentId = activeAppId, let match = loadedApps.first(where: { $0.appId == currentId }) {
-                selectApp(match)
+            if let currentId = activeAppId {
+                if let match = loadedApps.first(where: { $0.appId == currentId }) {
+                    selectApp(match)
+                } else {
+                    activeAppId = nil
+                    activeRenderedState = nil
+                    activeAppState = [:]
+                }
             }
             self.ledger = try client.privacyLedger()
         } catch {
@@ -313,12 +815,22 @@ public final class SubstrateAppCoordinator: ObservableObject {
         switch phase {
         case .active:
             client?.onLifecycleEvent(.foreground, thermalLevel: currentThermal)
-        case .inactive, .background:
-            // Pause Metal GPU command submission immediately before iOS suspends the process.
+        case .inactive:
+            // Pause Metal GPU command submission while keeping transient sheet state intact.
             voiceEngine.cancel()
             client?.onLifecycleEvent(.background, thermalLevel: currentThermal)
+        case .background:
+            // Pause Metal GPU command submission and cryptographically burn any active burnable confidant.
+            voiceEngine.cancel()
+            client?.onLifecycleEvent(.background, thermalLevel: currentThermal)
+            burnConfidantOnLifecycleEvent()
+            morphPrompt = ""
+            typedInstruction = ""
         @unknown default:
             client?.onLifecycleEvent(.background, thermalLevel: currentThermal)
+            burnConfidantOnLifecycleEvent()
+            morphPrompt = ""
+            typedInstruction = ""
         }
     }
 
@@ -326,7 +838,29 @@ public final class SubstrateAppCoordinator: ObservableObject {
         let currentThermal = MobileThermalLevel.fromProcessInfo()
         thermalLevel = currentThermal
         client?.onLifecycleEvent(.memoryWarning, thermalLevel: currentThermal)
+        burnConfidantOnLifecycleEvent()
+        morphPrompt = ""
+        typedInstruction = ""
         statusMessage = "iOS memory warning received; Rust core notified to trim GPU KV cache."
+    }
+
+    /// Burns any active `burnable_confidant` session in Rust and clears Swift in-memory mirrors.
+    public func burnConfidantOnLifecycleEvent() {
+        _ = try? healthCoreClient?.clinicalMath(requestJson: #"{"op":"burn_confidant_session","burn_now":true}"#)
+        if activeAppId == "burnable_confidant" {
+            activeAppId = nil
+            activeRenderedState = nil
+            activeAppState = [:]
+            morphStreamPreview = ""
+            morphPrompt = ""
+            typedInstruction = ""
+        }
+        if let refreshedApps = try? client?.listMicroApps() {
+            apps = refreshedApps
+        }
+        if let refreshedLedger = try? client?.privacyLedger() {
+            ledger = refreshedLedger
+        }
     }
 
     public func handleThermalStateChange() {
@@ -339,18 +873,67 @@ public final class SubstrateAppCoordinator: ObservableObject {
         let airGap = (mode == .sovereignDeviceOnly)
         airGapHardLock = airGap
         sovereignLanPairingEnabled = !airGap
-        switch Self.tryInitializeNativeClient(
-            modelsDirectory: modelsDirectory,
-            vaultDirectory: vaultDirectory,
-            privacyMode: mode
-        ) {
+        let initResult: Result<any SelfwareSubstrateManaging, Error>
+        if let clientFactory {
+            initResult = clientFactory(mode)
+        } else {
+            initResult = Self.tryInitializeNativeClient(
+                modelsDirectory: modelsDirectory,
+                vaultDirectory: vaultDirectory,
+                privacyMode: mode
+            ).map { $0 }
+        }
+        switch initResult {
         case .success(let native):
             client = native
+            if let updated = try? native.setPersona(activePersona) {
+                activePersonaProfile = updated
+            }
             statusMessage = nil
             refreshFromCore()
             loadLocalModels()
         case .failure(let error):
             statusMessage = "Failed to switch privacy mode: \(error.localizedDescription)"
+        }
+    }
+
+    /// Executes single-action cryptographic panic-wipe across health records, vault ciphertexts,
+    /// Keychain master key, and simulator/macOS development fallback key file.
+    @discardableResult
+    public func wipeAllHealthEvidence() -> HealthWipeResponse? {
+        lastOperationError = nil
+        if let coreClient = healthCoreClient {
+            do {
+                let receipt = try coreClient.healthWipeAll()
+                apps = []
+                activeAppId = nil
+                activeRenderedState = nil
+                activeAppState = [:]
+                morphStreamPreview = ""
+                morphPrompt = ""
+                typedInstruction = ""
+                if let updatedLedger = try? coreClient.privacyLedger() {
+                    ledger = updatedLedger
+                }
+                statusMessage = "Cryptographic panic-wipe complete (\(receipt.filesWiped) file(s) wiped, 0 B cloud)."
+                return receipt
+            } catch {
+                lastOperationError = error.localizedDescription
+                statusMessage = error.localizedDescription
+                return nil
+            }
+        } else {
+            try? SelfwareKeychainVaultKey().deleteKey(
+                fallbackFileURL: SelfwareCoreClient.developmentFallbackKeyURL(in: vaultDirectory)
+            )
+            apps = []
+            activeAppId = nil
+            activeRenderedState = nil
+            activeAppState = [:]
+            morphStreamPreview = ""
+            morphPrompt = ""
+            typedInstruction = ""
+            return nil
         }
     }
 
@@ -370,7 +953,16 @@ public final class SubstrateAppCoordinator: ObservableObject {
         morphPrompt = trimmed
         morphStreamPreview = ""
         streamedTokenCount = 0
-        voiceEngine.speakSpeculativeAcknowledgment(forInstruction: trimmed)
+        let personaAck = PhiPersonaVoiceHook.speculativeAcknowledgment(
+            persona: activePersona,
+            instruction: trimmed,
+            appTitle: activeApp?.name,
+            isAirgapped: airGapHardLock,
+            isNeuralLive: isNeuralLiveActive,
+            client: client
+        )
+        lastPersonaVoiceAck = personaAck
+        voiceEngine.speakLocalReply(personaAck)
         let currentAppId = activeApp?.appId
 
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -418,6 +1010,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
                         withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
                             self.apps = mergedApps
                             self.activeAppId = morphedBundle.appId
+                            let localeId = Locale.current.identifier
+                            self.activeClarification = try? SelfwareCoreClient.detectClarification(
+                                instruction: trimmed,
+                                appId: morphedBundle.appId,
+                                localeCurrency: localeId
+                            )
                             let resolvedState = result.renderedState ?? morphedBundle.renderedState
                             self.activeRenderedState = resolvedState
                             if let resolvedState {
@@ -460,6 +1058,33 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     self.lastOperationError = error.localizedDescription
                     self.statusMessage = error.localizedDescription
                     self.voiceEngine.cancel()
+                }
+            }
+        }
+    }
+
+    /// Atomically applies a quick-pick smart-clarification chip to the active Micro-App (`0 B` cloud).
+    public func applyClarificationOption(_ option: ClarificationOptionModel) {
+        guard let prompt = activeClarification, let coreClient = healthCoreClient else {
+            activeClarification = nil
+            return
+        }
+        activeClarification = nil
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let updated = try coreClient.applyClarification(
+                    appId: prompt.appId,
+                    domain: prompt.domain,
+                    choiceId: option.id
+                )
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.apps = self.apps.map { $0.appId == updated.appId ? updated : $0 }
+                    self.statusMessage = "Updated to \(option.label) · 0 B cloud."
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.statusMessage = error.localizedDescription
                 }
             }
         }
@@ -595,7 +1220,7 @@ private struct LivingTelemetryShimmerRibbon: View {
                                 colors: [
                                     accentColor.opacity(0.0),
                                     accentColor.opacity(0.85),
-                                    SelfwarePalette.phiGold,
+                                    SelfwarePalette.chromeAccent,
                                     accentColor.opacity(0.85),
                                     accentColor.opacity(0.0),
                                 ],
@@ -628,13 +1253,16 @@ private struct KvReusePulseBadge: View {
 
     var body: some View {
         let emerald = SelfwarePalette.statusVerified
+        let emeraldInk = SelfwarePalette.statusVerifiedInk
         HStack(spacing: 4) {
             Text("KV REUSE ⚡")
                 .font(.caption2.monospaced().weight(.bold))
             Text("\(reusedPrefixTokens) tok")
                 .font(.caption2.monospaced())
         }
-        .foregroundStyle(emerald)
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
+        .foregroundStyle(emeraldInk)
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
         .background(emerald.opacity(pulseActive ? 0.24 : 0.14))
@@ -666,7 +1294,7 @@ private struct MiniSpectrumBarStrip: View {
                 let clamped = raw.isFinite ? max(0.0, min(1.0, raw)) : 0.0
                 let barHeight: CGFloat = calmMode ? 4.0 : max(3.0, CGFloat(clamped) * 16.0)
                 Capsule()
-                    .fill(clamped > 0.62 ? SelfwarePalette.phiGold : SelfwarePalette.statusVerified)
+                    .fill(clamped > 0.62 ? SelfwarePalette.chromeAccent : SelfwarePalette.statusVerified)
                     .frame(width: 3, height: barHeight)
             }
         }
@@ -675,32 +1303,204 @@ private struct MiniSpectrumBarStrip: View {
     }
 }
 
-/// Root navigation shell wiring the Voice Morph Canvas, Privacy Ledger, Model Manager, and OS lifecycle signals.
-public struct SubstrateRootView: View {
-    private enum SubstrateTab: Hashable {
-        case canvas
-        case privacy
-        case models
+/// Transient modal sheets triggered from the Floating Phi Orb's 6-action Radial Command Ring
+/// or direct canvas cards.
+public enum SubstrateModalSheet: String, Identifiable, Equatable, Sendable {
+    case morphType = "morph_type"
+    case switchApp = "switch_app"
+    case privacyPeripherals = "privacy_peripherals"
+    case models = "models"
+    case workspaceScm = "workspace_scm"
+
+    public var id: String { rawValue }
+}
+
+/// Resolved full-screen placement for `PhiCompactOrbHintPill` inside safe bounds and clear of the Radial Command Ring.
+public struct CompactOrbHintPlacement: Equatable, Sendable {
+    public let centerX: CGFloat
+    public let centerY: CGFloat
+    public let maxWidth: CGFloat
+
+    public init(centerX: CGFloat, centerY: CGFloat, maxWidth: CGFloat) {
+        self.centerX = centerX
+        self.centerY = centerY
+        self.maxWidth = maxWidth
+    }
+}
+
+/// Pure-Swift placement solver for `PhiCompactOrbHintPill` anchored adjacent to the orb on its inward side.
+public enum PhiCompactOrbHintLayout {
+    public static func shouldShowCompactHint(
+        activityState: OrbActivityState,
+        hasActiveSheet: Bool,
+        isDragging: Bool
+    ) -> Bool {
+        activityState == .active && !hasActiveSheet && !isDragging
     }
 
+    public static func resolvePlacement(
+        viewport: ViewportMetrics,
+        orbCenter: CGPoint,
+        orbDiameter: Double,
+        radialTargets: [RadialRingTarget]
+    ) -> CompactOrbHintPlacement {
+        let sa = viewport.safeArea.sanitized()
+        let safeMinX = CGFloat(sa.leading)
+        let safeMaxX = CGFloat(max(viewport.width - sa.trailing, sa.leading))
+        let safeW = max(safeMaxX - safeMinX, 0.0)
+        let safeMidX = safeMinX + safeW * 0.5
+        let maxWidth = min(192.0, max(120.0, safeW - 32.0))
+
+        let safeMinY = CGFloat(sa.top)
+        let safeMaxY = CGFloat(max(viewport.height - sa.bottom, sa.top))
+        let midSafeY = (safeMinY + safeMaxY) * 0.5
+        let safeTop = min(safeMinY + 28.0, midSafeY)
+        let safeBottom = max(safeMaxY - 28.0, midSafeY)
+
+        let ox = orbCenter.x.isFinite ? orbCenter.x : safeMidX
+        let oy = orbCenter.y.isFinite ? orbCenter.y : midSafeY
+        let orbD = orbDiameter.isFinite ? max(orbDiameter, 44.0) : OrbSnapGeometry.defaultOrbDiameter
+        let orbR = CGFloat(orbD) * 0.5
+
+        var obstacles: [(x: CGFloat, y: CGFloat, r: CGFloat)] = [
+            (ox, oy, orbR)
+        ]
+        obstacles.reserveCapacity(1 + radialTargets.count)
+        for target in radialTargets where target.x.isFinite && target.y.isFinite && target.diameter.isFinite {
+            obstacles.append((CGFloat(target.x), CGFloat(target.y), CGFloat(max(target.diameter, 44.0)) * 0.5))
+        }
+
+        let estHalfW = min(255.0, maxWidth) * 0.5
+        let gap: CGFloat = 10.0
+        let orbOnTrailing = ox >= safeMidX
+        let minCenterX = safeMinX + 16.0 + estHalfW
+        let maxCenterX = safeMaxX - 16.0 - estHalfW
+        let clampX: (CGFloat) -> CGFloat = { candidate in
+            if minCenterX <= maxCenterX {
+                return min(max(candidate, minCenterX), maxCenterX)
+            }
+            return safeMidX
+        }
+        let inwardX = clampX(orbOnTrailing ? (ox - orbR - gap - estHalfW) : (ox + orbR + gap + estHalfW))
+        let farInwardX = clampX(orbOnTrailing ? minCenterX : maxCenterX)
+        let candidateXs: [CGFloat] = {
+            var xs = [inwardX]
+            if abs(farInwardX - inwardX) > 1.0 {
+                xs.append(farInwardX)
+            }
+            if !radialTargets.isEmpty && abs(safeMidX - inwardX) > 1.0 && abs(safeMidX - farInwardX) > 1.0 {
+                xs.append(safeMidX)
+            }
+            return xs
+        }()
+
+        let ringMinY = obstacles.map { $0.y - $0.r }.min() ?? midSafeY
+        let ringMaxY = obstacles.map { $0.y + $0.r }.max() ?? midSafeY
+        let clampY: (CGFloat) -> CGFloat = { min(max($0, safeTop), safeBottom) }
+        let clampedOrbY = clampY(oy)
+        let belowRing = clampY(ringMaxY + 22.0)
+        let aboveRing = clampY(ringMinY - 22.0)
+
+        var candidateYs: [CGFloat]
+        if radialTargets.isEmpty {
+            candidateYs = [clampedOrbY]
+            if oy <= CGFloat(viewport.height) * 0.55 {
+                candidateYs.append(contentsOf: [belowRing, safeBottom, aboveRing, safeTop])
+            } else {
+                candidateYs.append(contentsOf: [aboveRing, safeTop, belowRing, safeBottom])
+            }
+        } else {
+            candidateYs = (oy <= CGFloat(viewport.height) * 0.55)
+                ? [belowRing, safeBottom, aboveRing, safeTop, clampedOrbY]
+                : [aboveRing, safeTop, belowRing, safeBottom, clampedOrbY]
+        }
+        for frac in [0.15, 0.30, 0.50, 0.70, 0.85] as [CGFloat] {
+            candidateYs.append(safeTop + (safeBottom - safeTop) * frac)
+        }
+
+        let bandHalfH: CGFloat = 18.0
+        func clearance2D(x: CGFloat, y: CGFloat, halfH: CGFloat) -> CGFloat {
+            var best = CGFloat.greatestFiniteMagnitude
+            for obs in obstacles {
+                let dx = max(abs(obs.x - x) - estHalfW, 0.0)
+                let dy = max(abs(obs.y - y) - halfH, 0.0)
+                let dist = hypot(dx, dy)
+                if dist > 0.0 {
+                    best = min(best, dist - obs.r)
+                } else {
+                    let pen = min(estHalfW - abs(obs.x - x), halfH - abs(obs.y - y))
+                    best = min(best, -(obs.r + pen))
+                }
+            }
+            return best
+        }
+
+        var pairs: [(x: CGFloat, y: CGFloat)] = []
+        pairs.reserveCapacity(candidateXs.count * candidateYs.count)
+        for x in candidateXs {
+            for y in candidateYs {
+                pairs.append((x, y))
+            }
+        }
+
+        let chosen = pairs.first(where: { clearance2D(x: $0.x, y: $0.y, halfH: bandHalfH) >= 6.0 })
+            ?? pairs.first(where: { clearance2D(x: $0.x, y: $0.y, halfH: 14.0) >= 2.0 })
+            ?? pairs.max(by: { clearance2D(x: $0.x, y: $0.y, halfH: 13.0) < clearance2D(x: $1.x, y: $1.y, halfH: 13.0) })
+            ?? (inwardX, clampedOrbY)
+
+        return CompactOrbHintPlacement(centerX: chosen.x, centerY: chosen.y, maxWidth: maxWidth)
+    }
+}
+
+/// Fullscreen zero-chrome substrate shell hosting the adaptive Voice Morph Canvas / active Micro-App,
+/// Translucent Floating Phi Orb + 6-Action Radial Command Ring, transient sheets, and OS lifecycle hooks.
+public struct SubstrateRootView: View {
     @ObservedObject public var coordinator: SubstrateAppCoordinator
     @ObservedObject private var voiceEngine: VoiceGuideEngine
+    @StateObject private var orbController: FloatingPhiOrbController
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.self) private var environment
     @FocusState private var isCommandFieldFocused: Bool
-    @State private var selectedTab: SubstrateTab = .canvas
+    @State private var activeSheet: SubstrateModalSheet?
+    @State private var heroHasInteracted: Bool = false
+    @State private var heroIdleSeconds: Double = 0.0
 
-    public init(coordinator: SubstrateAppCoordinator) {
+    public init(
+        coordinator: SubstrateAppCoordinator,
+        orbController: FloatingPhiOrbController? = nil,
+        initialSheet: SubstrateModalSheet? = nil
+    ) {
         self.coordinator = coordinator
         self._voiceEngine = ObservedObject(wrappedValue: coordinator.voiceEngine)
+        self._orbController = StateObject(wrappedValue: orbController ?? FloatingPhiOrbController())
+        self._activeSheet = State(initialValue: initialSheet)
+    }
+
+    private var heroStallStage: HeroStallGuideStage {
+        HeroStallGuideLogic.resolveStage(
+            idleSeconds: heroIdleSeconds,
+            hasInteracted: heroHasInteracted,
+            isListening: isListening,
+            isMorphing: coordinator.isMorphing
+        )
+    }
+
+    private func markHeroInteracted() {
+        heroHasInteracted = true
+        heroIdleSeconds = 0.0
     }
 
     private var calmMode: Bool {
-        reduceMotion || coordinator.isThermalThrottled
+        #if DEBUG
+        if coordinator.debugForceCalmMode { return true }
+        #endif
+        return reduceMotion || coordinator.isThermalThrottled
     }
 
     private var phiMood: PhiMood {
-        coordinator.derivedPhiMood(isPrivacyTab: selectedTab == .privacy)
+        coordinator.derivedPhiMood(isPrivacyTab: activeSheet == .privacyPeripherals)
     }
 
     private var isSpeaking: Bool {
@@ -719,7 +1519,7 @@ public struct SubstrateRootView: View {
         case .listening(_, let partial):
             if voiceEngine.isLocalPcmOnly {
                 return voiceEngine.localPcmStatusHint
-                    ?? "Mic live (16 kHz PCM) · On-device OS STT unavailable — pick a voice chip or type below"
+                    ?? "Mic live (16 kHz PCM) · On-device OS STT unavailable — pick a voice chip or use Morph / Type"
             }
             if partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return "Listening strictly on-device — tell me what private app to become."
@@ -747,53 +1547,183 @@ public struct SubstrateRootView: View {
             if coordinator.recentSuccessActive, !voiceEngine.latestSpokenReply.isEmpty {
                 return voiceEngine.latestSpokenReply
             }
-            return "Hi! I'm Phi. Tap me to speak — I'll morph this screen into any private on-device app."
+            if let activePeripheral = coordinator.activePeripheralName {
+                return "Zero-trust hardware link active: \(activePeripheral)."
+            }
+            if coordinator.recentEurekaActive {
+                return "Breakthrough verified locally — 0 B cloud egress."
+            }
+            return "Tap Phi to speak strictly on-device, or tap the floating orb for Morph, Apps, Privacy & Models."
         }
     }
 
     public var body: some View {
-        TabView(selection: $selectedTab) {
-            NavigationStack {
-                voiceMorphWorkspaceView
-            }
-            .tabItem {
-                Label("Canvas", systemImage: "waveform.circle.fill")
-            }
-            .tag(SubstrateTab.canvas)
+        GeometryReader { safeProxy in
+            let safeInsets = safeProxy.safeAreaInsets
+            let viewport = ResponsiveLayoutResolver.fullScreenViewportMetrics(
+                safeAreaSize: safeProxy.size,
+                safeAreaInsets: safeInsets
+            )
+            let resolvedSafeArea = viewport.safeArea
 
-            NavigationStack {
-                PrivacyLedgerView(
-                    ledger: coordinator.ledger,
-                    airGapHardLock: $coordinator.airGapHardLock,
-                    sovereignLanPairingEnabled: $coordinator.sovereignLanPairingEnabled,
-                    onRefresh: { coordinator.refreshFromCore() },
-                    onPrivacyModeChanged: { coordinator.reinitializePrivacyMode($0) }
-                )
-            }
-            .tabItem {
-                Label("Privacy", systemImage: "lock.shield.fill")
-            }
-            .tag(SubstrateTab.privacy)
+            VStack(spacing: 0) {
+                if coordinator.isMorphing {
+                    streamingMorphBanner
+                } else if voiceEngine.state != .idle {
+                    transientVoiceStatusRibbon
+                }
 
-            NavigationStack {
-                ModelManagerView(
-                    installer: coordinator.modelInstaller,
-                    airGapHardLock: coordinator.airGapHardLock,
-                    onReloadModels: { coordinator.loadLocalModels() }
+                if let active = coordinator.activeApp {
+                    SubstrateRendererView(
+                        bundle: active,
+                        renderedState: coordinator.activeRenderedState,
+                        inferenceMode: coordinator.isNeuralLiveActive ? .neuralLive : .offlineDeterministic,
+                        computeBackend: coordinator.modelsReport?.backend,
+                        thermalThrottled: coordinator.isThermalThrottled,
+                        viewportOverride: viewport,
+                        appState: $coordinator.activeAppState,
+                        onDispatchAction: { actionId, inputs, searchQuery, activeTab in
+                            coordinator.handleWidgetAction(
+                                actionId: actionId,
+                                inputs: inputs,
+                                searchQuery: searchQuery,
+                                activeTab: activeTab
+                            )
+                        },
+                        onVoicePrompt: { prompt in
+                            coordinator.voiceEngine.startListening(seedPrompt: prompt)
+                        },
+                        onRollback: { appId in
+                            coordinator.rollbackApp(appId: appId)
+                        }
+                    )
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                } else {
+                    heroVoiceMorphCanvas(viewport: viewport)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .opacity(orbController.activityState == .ringOpen ? 0.35 : 1.0)
+            .background {
+                ZStack {
+                    SelfwarePalette.canvas
+                    AmbientCurveBackdropView(
+                        curve: coordinator.activeApp?.ambientCurve ?? HeroStallGuideLogic.defaultHeroCurve
+                    )
+                }
+                .ignoresSafeArea(.container, edges: .all)
+            }
+            .overlay(alignment: .bottomLeading) {
+                if let active = coordinator.activeApp,
+                   let prompt = coordinator.activeClarification,
+                   prompt.appId == active.appId
+                {
+                    SmartClarificationOrbPillView(
+                        prompt: prompt,
+                        accentColor: coordinator.dynamicAccentColor,
+                        onSelectOption: { coordinator.applyClarificationOption($0) },
+                        onDismiss: { coordinator.activeClarification = nil }
+                    )
+                    .frame(maxWidth: 520)
+                    .padding(.leading, 14)
+                    .padding(.trailing, 78)
+                    .padding(.bottom, 16)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                ZStack(alignment: .topLeading) {
+                    FloatingPhiOrbView(
+                        controller: orbController,
+                        phiMood: phiMood,
+                        viseme: voiceEngine.currentViseme,
+                        isListening: isListening,
+                        isSpeaking: isSpeaking,
+                        audioLevel: voiceEngine.audioLevel,
+                        audioBands: voiceEngine.audioBands,
+                        streamingTokenCount: coordinator.isMorphing ? coordinator.streamedTokenCount : 0,
+                        thermalThrottled: coordinator.isThermalThrottled,
+                        canUndo: coordinator.activeApp?.canRollback ?? false,
+                        reduceMotion: calmMode ? true : nil,
+                        onSelectAction: { action in
+                            markHeroInteracted()
+                            handleRadialCommand(action)
+                        }
+                    )
+
+                    if PhiCompactOrbHintLayout.shouldShowCompactHint(
+                        activityState: orbController.activityState,
+                        hasActiveSheet: activeSheet != nil,
+                        isDragging: orbController.isDragging
+                    ) {
+                        let orbCopy = coordinator.currentPersonaCopy(screen: .orbCompact)
+                        let placement = PhiCompactOrbHintLayout.resolvePlacement(
+                            viewport: viewport,
+                            orbCenter: orbController.displayedCenter(),
+                            orbDiameter: orbController.orbDiameter,
+                            radialTargets: []
+                        )
+                        PhiCompactOrbHintPill(output: orbCopy)
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                            .minimumScaleFactor(0.8)
+                            .frame(maxWidth: placement.maxWidth)
+                            .position(x: placement.centerX, y: placement.centerY)
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
+                    }
+                }
+                .frame(
+                    width: max(1, CGFloat(viewport.width)),
+                    height: max(1, CGFloat(viewport.height)),
+                    alignment: .topLeading
                 )
+                .offset(x: -CGFloat(resolvedSafeArea.leading), y: -CGFloat(resolvedSafeArea.top))
             }
-            .tabItem {
-                Label("Models", systemImage: "cpu.fill")
+            .environment(\.substrateViewportMetrics, viewport)
+            .onAppear {
+                orbController.updateViewport(viewport)
             }
-            .tag(SubstrateTab.models)
+            .onChange(of: viewport) { _, updated in
+                orbController.updateViewport(updated)
+            }
+            .task(id: "\(coordinator.activeAppId ?? "")|\(heroHasInteracted)|\(isListening)|\(coordinator.isMorphing)") {
+                if coordinator.activeApp != nil || heroHasInteracted || isListening || coordinator.isMorphing {
+                    heroIdleSeconds = 0.0
+                    return
+                }
+                heroIdleSeconds = 0.0
+                try? await Task.sleep(for: .milliseconds(4_500))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    heroIdleSeconds = HeroStallGuideLogic.primaryCtaStallSeconds
+                }
+                try? await Task.sleep(for: .milliseconds(4_500))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    heroIdleSeconds = HeroStallGuideLogic.floatingOrbStallSeconds
+                }
+            }
         }
         .tint(coordinator.dynamicAccentColor)
-        .preferredColorScheme(.dark)
+        .sheet(item: $activeSheet) { sheet in
+            modalSheetContent(sheet)
+                .tint(coordinator.dynamicAccentColor)
+        }
+        .sheet(isPresented: $coordinator.showHealthDiagnosticsSheet) {
+            HealthDiagnosticsView(
+                client: coordinator.healthCoreClient,
+                airGapHardLock: coordinator.airGapHardLock,
+                onTimelineMutated: { coordinator.refreshFromCore() },
+                onClose: { coordinator.showHealthDiagnosticsSheet = false }
+            )
+            .tint(coordinator.dynamicAccentColor)
+        }
         .onChange(of: scenePhase) { _, newPhase in
             coordinator.handleScenePhase(newPhase)
         }
         .onChange(of: voiceEngine.shouldFocusComposer) { _, shouldFocus in
             if shouldFocus {
+                activeSheet = .morphType
                 isCommandFieldFocused = true
                 voiceEngine.shouldFocusComposer = false
             }
@@ -802,147 +1732,568 @@ public struct SubstrateRootView: View {
             coordinator.handleThermalStateChange()
         }
         #if canImport(UIKit)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            coordinator.handleScenePhase(.background)
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             coordinator.handleMemoryWarning()
         }
         #endif
     }
 
-    private var voiceMorphWorkspaceView: some View {
-        VStack(spacing: 0) {
-            if !coordinator.apps.isEmpty {
-                appSwitcherStrip
-                Divider().background(SelfwarePalette.hairline)
-            }
+    // MARK: - Radial Command Ring Routing & Transient Modal Sheets
 
-            if coordinator.isMorphing {
-                streamingMorphBanner
+    private func handleRadialCommand(_ action: RadialCommandAction) {
+        switch action {
+        case .voice:
+            toggleVoiceCapture()
+        case .morphType:
+            coordinator.refreshMedicalTemplates()
+            activeSheet = .morphType
+            isCommandFieldFocused = true
+        case .undo:
+            if let active = coordinator.activeApp, active.canRollback {
+                coordinator.rollbackApp(appId: active.appId)
             }
+        case .switchApp:
+            coordinator.refreshMedicalTemplates()
+            activeSheet = .switchApp
+        case .privacyPeripherals:
+            coordinator.refreshPeripheralAudit()
+            activeSheet = .privacyPeripherals
+        case .models:
+            coordinator.evaluateModelCompatibility(verifySha256: false)
+            activeSheet = .models
+        }
+    }
 
-            if let active = coordinator.activeApp {
-                SubstrateRendererView(
-                    bundle: active,
-                    renderedState: coordinator.activeRenderedState,
-                    inferenceMode: coordinator.isNeuralLiveActive ? .neuralLive : .offlineDeterministic,
-                    computeBackend: coordinator.modelsReport?.backend,
-                    thermalThrottled: coordinator.isThermalThrottled,
-                    appState: $coordinator.activeAppState,
-                    onDispatchAction: { actionId, inputs, searchQuery, activeTab in
-                        coordinator.handleWidgetAction(
-                            actionId: actionId,
-                            inputs: inputs,
-                            searchQuery: searchQuery,
-                            activeTab: activeTab
-                        )
-                    },
-                    onVoicePrompt: { prompt in
-                        coordinator.voiceEngine.startListening(seedPrompt: prompt)
-                    },
-                    onRollback: { appId in
-                        coordinator.rollbackApp(appId: appId)
-                    }
-                )
-                .transition(.opacity.combined(with: .scale(scale: 0.98)))
-            } else {
-                heroVoiceMorphCanvas
+    /// Public sheet view builder enabling direct rendering tests of Morph and App Switcher sheets.
+    @ViewBuilder
+    public func modalSheetView(for sheet: SubstrateModalSheet) -> some View {
+        modalSheetContent(sheet)
+    }
+
+    @ViewBuilder
+    private func modalSheetContent(_ sheet: SubstrateModalSheet) -> some View {
+        switch sheet {
+        case .morphType:
+            morphComposerSheet
+        case .switchApp:
+            appSwitcherSheet
+        case .privacyPeripherals:
+            PrivacyLedgerView(
+                ledger: coordinator.ledger,
+                airGapHardLock: $coordinator.airGapHardLock,
+                sovereignLanPairingEnabled: $coordinator.sovereignLanPairingEnabled,
+                peripheralInterfacesCount: coordinator.peripheralInterfacesCount,
+                peripheralAuditSummary: coordinator.peripheralAuditSummary,
+                personaCopy: coordinator.currentPersonaCopy(
+                    screen: .privacy,
+                    state: coordinator.derivedMascotExpressionState(isPrivacyTab: true)
+                ),
+                calmMode: calmMode,
+                selectedScopeAppId: coordinator.selectedPeripheralScopeAppId,
+                availableScopeAppIds: coordinator.apps.map(\.appId),
+                interfaceToggles: coordinator.interfaceToggles,
+                devicePromptResult: coordinator.devicePromptResult,
+                lastKillSwitchReceipt: coordinator.lastKillSwitchReceipt,
+                onRefresh: {
+                    coordinator.refreshFromCore()
+                    coordinator.refreshPeripheralAudit()
+                },
+                onPrivacyModeChanged: { coordinator.reinitializePrivacyMode($0) },
+                onSelectScopeApp: { coordinator.selectPeripheralScope(appId: $0) },
+                onToggleInterface: { appId, ifaceId, enabled in
+                    coordinator.setInterfaceEnabled(appId: appId, interfaceId: ifaceId, enabled: enabled)
+                },
+                onGrantInterface: { appId, ifaceId in
+                    coordinator.grantPeripheralInterface(appId: appId, interfaceId: ifaceId)
+                },
+                onRevokeInterface: { appId, ifaceId in
+                    coordinator.revokePeripheralInterface(appId: appId, interfaceId: ifaceId)
+                },
+                onRevokeAllKillSwitch: {
+                    coordinator.triggerGlobalRevokeAllKillSwitch()
+                },
+                onClose: { activeSheet = nil }
+            )
+        case .models:
+            ModelManagerView(
+                installer: coordinator.modelInstaller,
+                airGapHardLock: coordinator.airGapHardLock,
+                compatibilityReport: coordinator.modelCompatibilityReport,
+                onEvaluateCompatibility: { coordinator.evaluateModelCompatibility(verifySha256: false) },
+                onReloadModels: { coordinator.loadLocalModels() },
+                onClose: { activeSheet = nil }
+            )
+        case .workspaceScm:
+            WorkspaceScmView(
+                client: coordinator.healthCoreClient,
+                onClose: { activeSheet = nil }
+            )
+        }
+    }
+
+    private var morphComposerSheet: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Morph / Type")
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                    Text("100% On-Device App Synthesis")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(SelfwarePalette.textMuted)
+                }
+                Spacer()
+                Button("Done") {
+                    activeSheet = nil
+                }
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(SelfwarePalette.chromeAccentInk)
             }
 
             Divider().background(SelfwarePalette.hairline)
-            voiceCommandDock
-        }
-        .background(SelfwarePalette.canvas.ignoresSafeArea())
-        .navigationTitle(coordinator.activeApp?.name ?? "Voice Morph Canvas")
-    }
 
-    // MARK: - Vaulted Micro-App Switcher Strip
+            voiceStateBanner
 
-    private var appSwitcherStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
+                TextField("Describe an app or edit to morph...", text: $coordinator.typedInstruction)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($isCommandFieldFocused)
+                    .submitLabel(.send)
+                    .onSubmit {
+                        submitTypedInstructionAndDismiss()
+                    }
+                    .accessibilityLabel("Morph instruction")
+
                 Button {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                        coordinator.showVoiceMorphCanvas()
-                    }
+                    submitTypedInstructionAndDismiss()
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "sparkles")
-                        Text("New Morph")
-                    }
-                    .font(.caption.monospaced().weight(.semibold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .foregroundStyle(coordinator.activeAppId == nil ? Color.black : SelfwarePalette.textSecondary)
-                    .background(coordinator.activeAppId == nil ? coordinator.dynamicAccentColor : SelfwarePalette.panelAlt)
-                    .clipShape(Capsule())
+                    Label("Morph", systemImage: "arrow.up.circle.fill")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(
+                            SubstrateAppCoordinator.accessibleProminentForeground(
+                                forAccentHex: coordinator.dynamicAccentHex,
+                                colorScheme: colorScheme
+                            )
+                        )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderedProminent)
+                .tint(SubstrateAppCoordinator.prominentFillColor(forAccentHex: coordinator.dynamicAccentHex))
+                .disabled(
+                    coordinator.isMorphing
+                        || coordinator.typedInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+                .accessibilityLabel("Run Local Voice Morph Command")
+            }
 
-                ForEach(coordinator.apps) { app in
-                    let isSelected = app.appId == coordinator.activeAppId
-                    let chipAccent = Color.fromHexOrAmber(app.accentHex)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("QUICK MORPH PROMPTS")
+                    .font(.caption2.monospaced().weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textMuted)
+
+                ForEach(SubstrateAppCoordinator.voiceExampleChips, id: \.self) { example in
                     Button {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                            coordinator.selectApp(app)
-                        }
+                        activeSheet = nil
+                        coordinator.handleUserInstruction(example)
                     } label: {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(chipAccent)
-                                .frame(width: 7, height: 7)
-                            Text(app.name)
-                            Text("v\(app.version)")
-                                .foregroundStyle(isSelected ? Color.black.opacity(0.75) : SelfwarePalette.textMuted)
+                        HStack(spacing: 8) {
+                            Image(systemName: "wand.and.stars")
+                                .font(.caption)
+                                .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                            Text(example)
+                                .font(.callout)
+                                .foregroundStyle(SelfwarePalette.textPrimary)
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption2)
+                                .foregroundStyle(SelfwarePalette.textMuted)
                         }
-                        .font(.caption.monospaced().weight(.medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .foregroundStyle(isSelected ? Color.black : SelfwarePalette.textPrimary)
-                        .background(isSelected ? chipAccent : SelfwarePalette.panelAlt)
-                        .clipShape(Capsule())
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(SelfwarePalette.panelAlt)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+
+            if !coordinator.medicalTemplates.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("MEDICAL TEMPLATES (HAI-DEF · 0 B CLOUD)")
+                            .font(.caption2.monospaced().weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.textMuted)
+                        Spacer()
+                        if let tier = coordinator.clinicalModelTierDecision {
+                            HonestStatusBadge(
+                                tier.selectedTier,
+                                level: tier.fallbackTo4gbTier ? .partial : .verified
+                            )
+                        }
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(coordinator.medicalTemplates) { tpl in
+                                Button {
+                                    activeSheet = nil
+                                    coordinator.launchMedicalTemplate(tpl)
+                                } label: {
+                                    Text(tpl.title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(SelfwarePalette.panelAlt)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                                        )
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(minLength: 0)
         }
-        .background(SelfwarePalette.panel)
+        .padding(18)
+        .background(SelfwarePalette.canvas.ignoresSafeArea())
+        .presentationDetents([.medium, .large])
+        .onAppear {
+            isCommandFieldFocused = true
+        }
+    }
+
+    private var appSwitcherSheet: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Switch App")
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                    Text("Encrypted On-Device Vault (\(coordinator.apps.count) apps)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(SelfwarePalette.textMuted)
+                }
+                Spacer()
+                Button("Done") {
+                    activeSheet = nil
+                }
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(SelfwarePalette.chromeAccentInk)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(SelfwarePalette.panel)
+
+            Divider().background(SelfwarePalette.hairline)
+
+            ScrollView {
+                appSwitcherListContent
+            }
+        }
+        .background(SelfwarePalette.canvas.ignoresSafeArea())
+        .presentationDetents([.medium, .large])
+    }
+
+    /// Public non-scrolled App Switcher row list enabling direct `ImageRenderer` pixel contrast tests across platforms.
+    public var appSwitcherListContentView: some View {
+        appSwitcherListContent
+            .background(SelfwarePalette.canvas)
+    }
+
+    private var appSwitcherListContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            let isCanvasSelected = coordinator.activeAppId == nil
+            let canvasFill = isCanvasSelected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.panelAlt
+            let canvasFg = isCanvasSelected
+                ? SubstrateAppCoordinator.accessibleProminentForeground(forAccentHex: nil, colorScheme: colorScheme)
+                : SelfwarePalette.textPrimary
+            Button {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                    coordinator.showVoiceMorphCanvas()
+                }
+                activeSheet = nil
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "sparkles")
+                    Text("Voice Morph Canvas (New App)")
+                        .font(.callout.weight(.semibold))
+                    Spacer()
+                    if isCanvasSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                    }
+                }
+                .padding(14)
+                .foregroundStyle(canvasFg)
+                .background(canvasFill)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(isCanvasSelected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.hairline, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
+
+            ForEach(coordinator.apps) { app in
+                let isSelected = app.appId == coordinator.activeAppId
+                let chipAccent = SubstrateAppCoordinator.prominentFillColor(forAccentHex: app.accentHex)
+                let selectedFg = SubstrateAppCoordinator.accessibleProminentForeground(
+                    forAccentHex: app.accentHex,
+                    colorScheme: colorScheme
+                )
+                Button {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        coordinator.selectApp(app)
+                    }
+                    activeSheet = nil
+                } label: {
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(isSelected ? selectedFg : chipAccent)
+                            .frame(width: 8, height: 8)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(app.name)
+                                .font(.callout.weight(.semibold))
+                            if !app.summary.isEmpty {
+                                Text(app.summary)
+                                    .font(.caption)
+                                    .lineLimit(1)
+                                    .foregroundStyle(isSelected ? selectedFg : SelfwarePalette.textSecondary)
+                            }
+                        }
+                        Spacer()
+                        Text("v\(app.version)")
+                            .font(.caption.monospaced().weight(.semibold))
+                            .foregroundStyle(isSelected ? selectedFg : SelfwarePalette.textSecondary)
+                    }
+                    .padding(14)
+                    .foregroundStyle(isSelected ? selectedFg : SelfwarePalette.textPrimary)
+                    .background(isSelected ? chipAccent : SelfwarePalette.panel)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(
+                                isSelected
+                                    ? (SubstrateAppCoordinator.parsedAccentHex(app.accentHex) == nil ? SelfwarePalette.chromeAccentInk : SelfwarePalette.hairline)
+                                    : SelfwarePalette.hairline,
+                                lineWidth: 1
+                            )
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                activeSheet = .workspaceScm
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "externaldrive.badge.checkmark")
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Encrypted Workspace & Vault SCM")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.textPrimary)
+                        Text("Isolated workspaces, encrypted files, commits & rollback")
+                            .font(.caption)
+                            .foregroundStyle(SelfwarePalette.textSecondary)
+                    }
+                    Spacer()
+                    HonestStatusBadge("AES-256-GCM", level: .verified)
+                }
+                .padding(14)
+                .background(SelfwarePalette.panel)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
+
+            if !coordinator.medicalTemplates.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("MEDICAL & CLINICAL TEMPLATES (HAI-DEF · 0 B CLOUD)")
+                            .font(.caption.monospaced().weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.textMuted)
+                        Spacer()
+                        if let tier = coordinator.clinicalModelTierDecision {
+                            HonestStatusBadge(
+                                tier.selectedTier,
+                                level: tier.fallbackTo4gbTier ? .partial : .verified
+                            )
+                        }
+                    }
+
+                    if !coordinator.medicalTemplatesDisclaimer.isEmpty {
+                        Text(coordinator.medicalTemplatesDisclaimer)
+                            .font(.caption2)
+                            .foregroundStyle(SelfwarePalette.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    ForEach(coordinator.medicalTemplates) { tpl in
+                        Button {
+                            activeSheet = nil
+                            coordinator.launchMedicalTemplate(tpl)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(tpl.title)
+                                        .font(.callout.weight(.semibold))
+                                        .foregroundStyle(SelfwarePalette.textPrimary)
+                                    Spacer()
+                                    HonestStatusBadge(
+                                        tpl.effectiveModelTier.selectedTier,
+                                        level: tpl.effectiveModelTier.fallbackTo4gbTier ? .partial : .verified
+                                    )
+                                }
+                                Text(tpl.description)
+                                    .font(.caption)
+                                    .foregroundStyle(SelfwarePalette.textSecondary)
+                                    .multilineTextAlignment(.leading)
+                                HStack(spacing: 6) {
+                                    if tpl.halFirewall.smsBlocked && tpl.halFirewall.telDialerBlocked {
+                                        HonestStatusBadge("WebView/QR/SMS/tel: Blocked", level: .blocked)
+                                    }
+                                    if tpl.ephemeralBurnSupported {
+                                        HonestStatusBadge("1-Tap / Lifecycle Burn", level: .info)
+                                    }
+                                    if tpl.layoutLock {
+                                        HonestStatusBadge("Layout-Lock", level: .partial)
+                                    }
+                                }
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(SelfwarePalette.panel)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, 6)
+            }
+        }
+        .padding(16)
+    }
+
+    private var transientVoiceStatusRibbon: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            voiceStateBanner
+            if isListening && coordinator.activeApp != nil {
+                quickVoiceMorphChipBar
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(SelfwarePalette.panelAlt)
+        .overlay(
+            Rectangle()
+                .frame(height: 1)
+                .foregroundStyle(SelfwarePalette.hairline),
+            alignment: .bottom
+        )
     }
 
     // MARK: - Living Prefill/Decode Telemetry Ribbon
 
     private var streamingMorphBanner: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 8) {
-                if calmMode {
-                    ProgressView()
-                        .tint(coordinator.dynamicAccentColor)
-                } else {
-                    Circle()
-                        .fill(coordinator.dynamicAccentColor)
-                        .frame(width: 8, height: 8)
+        let titleLabel = "MORPHING ON-DEVICE · \(coordinator.isNeuralLiveActive ? "LFM3-1.7B GSQ-RCO" : "LOCAL SYNTHESIS")"
+        return VStack(alignment: .leading, spacing: 7) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    if calmMode {
+                        ProgressView()
+                            .tint(coordinator.dynamicAccentColor)
+                    } else {
+                        Circle()
+                            .fill(coordinator.dynamicAccentColor)
+                            .frame(width: 8, height: 8)
+                    }
+                    Text(titleLabel)
+                        .font(.caption.monospaced().weight(.bold))
+                        .foregroundStyle(coordinator.dynamicAccentInkColor(for: colorScheme))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer()
+                    if coordinator.lastReusedPrefixTokens > 0 {
+                        KvReusePulseBadge(
+                            reusedPrefixTokens: coordinator.lastReusedPrefixTokens,
+                            pulseActive: coordinator.kvReusePulseActive,
+                            calmMode: calmMode
+                        )
+                    }
+                    if coordinator.streamedTokenCount > 0 {
+                        Text("\(coordinator.streamedTokenCount) tok")
+                            .font(.caption2.monospaced().weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(SelfwarePalette.chromeAccent.opacity(0.14))
+                            .clipShape(Capsule())
+                    }
                 }
-                Text("MORPHING ON-DEVICE · \(coordinator.isNeuralLiveActive ? "LFM3-1.7B GSQ-RCO" : "LOCAL SYNTHESIS")")
-                    .font(.caption.monospaced().weight(.bold))
-                    .foregroundStyle(coordinator.dynamicAccentColor)
-                    .lineLimit(1)
-                Spacer()
-                if coordinator.lastReusedPrefixTokens > 0 {
-                    KvReusePulseBadge(
-                        reusedPrefixTokens: coordinator.lastReusedPrefixTokens,
-                        pulseActive: coordinator.kvReusePulseActive,
-                        calmMode: calmMode
-                    )
-                }
-                if coordinator.streamedTokenCount > 0 {
-                    Text("\(coordinator.streamedTokenCount) tok")
-                        .font(.caption2.monospaced().weight(.semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(SelfwarePalette.phiGold)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(SelfwarePalette.phiGold.opacity(0.14))
-                        .clipShape(Capsule())
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        if calmMode {
+                            ProgressView()
+                                .tint(coordinator.dynamicAccentColor)
+                        } else {
+                            Circle()
+                                .fill(coordinator.dynamicAccentColor)
+                                .frame(width: 8, height: 8)
+                        }
+                        Text(titleLabel)
+                            .font(.caption.monospaced().weight(.bold))
+                            .foregroundStyle(coordinator.dynamicAccentInkColor(for: colorScheme))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        Spacer(minLength: 0)
+                    }
+                    if coordinator.lastReusedPrefixTokens > 0 || coordinator.streamedTokenCount > 0 {
+                        HStack(spacing: 6) {
+                            if coordinator.lastReusedPrefixTokens > 0 {
+                                KvReusePulseBadge(
+                                    reusedPrefixTokens: coordinator.lastReusedPrefixTokens,
+                                    pulseActive: coordinator.kvReusePulseActive,
+                                    calmMode: calmMode
+                                )
+                            }
+                            if coordinator.streamedTokenCount > 0 {
+                                Text("\(coordinator.streamedTokenCount) tok")
+                                    .font(.caption2.monospaced().weight(.semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(SelfwarePalette.chromeAccent.opacity(0.14))
+                                    .clipShape(Capsule())
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
                 }
             }
             LivingTelemetryShimmerRibbon(accentColor: coordinator.dynamicAccentColor, calmMode: calmMode)
@@ -953,7 +2304,7 @@ public struct SubstrateRootView: View {
             if !coordinator.morphStreamPreview.isEmpty {
                 Text(String(coordinator.morphStreamPreview.suffix(96)))
                     .font(.caption2.monospaced())
-                    .foregroundStyle(SelfwarePalette.phiGold)
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
                     .lineLimit(2)
             }
         }
@@ -966,140 +2317,263 @@ public struct SubstrateRootView: View {
                 .foregroundStyle(coordinator.dynamicAccentColor.opacity(0.6)),
             alignment: .bottom
         )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("streaming_morph_banner")
     }
 
     // MARK: - Hero "Speak to Become Any App" Canvas with Animated Phi (Φ)
 
-    private var heroVoiceMorphCanvas: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                // Honest status pills: Air-Gap + Neural Live vs Offline Deterministic
-                HStack(spacing: 8) {
-                    HonestStatusBadge(
-                        coordinator.airGapHardLock ? "AIR-GAP · 0 B CLOUD" : "LOCAL LAN ENABLED",
-                        level: coordinator.airGapHardLock ? .verified : .info
-                    )
-                    HonestStatusBadge(
-                        coordinator.activeComputeBackendLabel,
-                        level: coordinator.isNeuralLiveActive ? .verified : .partial
-                    )
-                }
+    private func heroVoiceMorphCanvas(viewport: ViewportMetrics) -> some View {
+        let readableMaxWidth: CGFloat? = (viewport.viewportClass == .tablet) ? 760 : nil
+        let heroWhisper: String = {
+            if isListening || coordinator.isMorphing || coordinator.lastOperationError != nil {
+                return phiSpeechBubbleText
+            }
+            return coordinator.currentPersonaCopy(screen: .launcher).caption
+        }()
 
-                // Centerpiece animated Phi the Fox + sleek live speech bubble (tap Phi directly to talk)
-                VStack(spacing: 14) {
-                    phiSpeechBubble
+        return ScrollView {
+            HStack(spacing: 0) {
+                if readableMaxWidth != nil { Spacer(minLength: 0) }
+                VStack(alignment: .leading, spacing: 16) {
+                    // Single calm top privacy indicator (engine/model details live in Model Manager)
+                    HStack {
+                        HonestStatusBadge(
+                            coordinator.airGapHardLock ? "AIR-GAP · 0 B CLOUD" : "LOCAL LAN ENABLED",
+                            level: coordinator.airGapHardLock ? .verified : .info
+                        )
+                        Spacer(minLength: 0)
+                    }
 
-                    PhiMascotView(
-                        mood: phiMood,
-                        viseme: voiceEngine.currentViseme,
+                    // Unboxed, breathing Phi centerpiece floating seamlessly over AmbientCurveBackdropView
+                    VStack(spacing: 10) {
+                        PhiMascotView(
+                            mood: phiMood,
+                            viseme: voiceEngine.currentViseme,
+                            isListening: isListening,
+                            isSpeaking: isSpeaking,
+                            audioLevel: voiceEngine.audioLevel,
+                            audioBands: voiceEngine.audioBands,
+                            streamingTokenCount: coordinator.isMorphing ? coordinator.streamedTokenCount : 0,
+                            reduceMotion: calmMode ? true : nil,
+                            thermalThrottled: coordinator.isThermalThrottled,
+                            style: .hero,
+                            onTap: {
+                                markHeroInteracted()
+                                toggleVoiceCapture()
+                            }
+                        )
+
+                        Text("Speak to become any app.")
+                            .font(.title2.weight(.bold))
+                            .foregroundStyle(SelfwarePalette.textPrimary)
+                            .multilineTextAlignment(.center)
+
+                        Text(heroWhisper)
+                            .font(.subheadline)
+                            .foregroundStyle(SelfwarePalette.textSecondary)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 8)
+
+                        if isListening {
+                            quickVoiceMorphChipBar
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 2)
+
+                    // Prominent primary Speak CTA with sweeping specular shine + idle stall-guidance cue
+                    ShiningPrimarySpeakButton(
                         isListening: isListening,
-                        isSpeaking: isSpeaking,
-                        audioLevel: voiceEngine.audioLevel,
-                        audioBands: voiceEngine.audioBands,
-                        streamingTokenCount: coordinator.isMorphing ? coordinator.streamedTokenCount : 0,
-                        thermalThrottled: coordinator.isThermalThrottled,
-                        style: .hero,
+                        isLocalPcmOnly: voiceEngine.isLocalPcmOnly,
+                        stallStage: heroStallStage,
+                        calmMode: calmMode,
+                        accentColor: coordinator.dynamicAccentColor,
                         onTap: {
+                            markHeroInteracted()
                             toggleVoiceCapture()
                         }
                     )
 
-                    if isListening {
-                        quickVoiceMorphChipBar
+                    // Compact 3-persona selector
+                    PhiPersonaPickerView(
+                        selectedPersona: coordinator.activePersona,
+                        onSelect: {
+                            markHeroInteracted()
+                            coordinator.setPersona($0)
+                        }
+                    )
+
+                    // Quick starter morphs
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("STARTER APPS")
+                            .font(.caption.monospaced().weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.textMuted)
+
+                        if viewport.viewportClass == .foldable || viewport.viewportClass == .tablet {
+                            LazyVGrid(
+                                columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                                spacing: 10
+                            ) {
+                                ForEach(SubstrateAppCoordinator.voiceExampleChips, id: \.self) { example in
+                                    exampleChipButton(example)
+                                }
+                            }
+                        } else {
+                            ForEach(SubstrateAppCoordinator.voiceExampleChips, id: \.self) { example in
+                                exampleChipButton(example)
+                            }
+                        }
                     }
 
-                    VStack(spacing: 4) {
-                        Text(
-                            isListening
-                                ? (voiceEngine.isLocalPcmOnly ? "Mic Live (16 kHz PCM) · Tap Phi to Stop" : "Tap Phi to Stop & Morph")
-                                : "Tap Phi to Speak"
+                    Button {
+                        markHeroInteracted()
+                        coordinator.showHealthDiagnosticsSheet = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "cross.case.fill")
+                                .font(.title3)
+                                .foregroundStyle(SelfwarePalette.statusVerifiedInk)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Private Health & Self-Diagnostics")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(SelfwarePalette.textPrimary)
+                                Text("0 B CLOUD · Ephemeral Burn or Encrypted Timeline")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(SelfwarePalette.textSecondary)
+                            }
+                            Spacer(minLength: 0)
+                            HonestStatusBadge("0 B", level: .verified)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(SelfwarePalette.panel.opacity(0.95))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14)
+                                .strokeBorder(SelfwarePalette.statusVerified.opacity(0.40), lineWidth: 1)
                         )
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(SelfwarePalette.textPrimary)
-                        Text(coordinator.honestInferenceBadgeLabel)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("health_diagnostics_entry_card")
+
+                    Button {
+                        markHeroInteracted()
+                        activeSheet = .workspaceScm
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "externaldrive.badge.checkmark")
+                                .font(.title3)
+                                .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Encrypted Workspace & Vault SCM")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(SelfwarePalette.textPrimary)
+                                Text("0 B CLOUD · Branches, Commits & Atomic Rollback")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(SelfwarePalette.textSecondary)
+                            }
+                            Spacer(minLength: 0)
+                            HonestStatusBadge("AES-256", level: .verified)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(SelfwarePalette.panel.opacity(0.95))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14)
+                                .strokeBorder(SelfwarePalette.chromeAccent.opacity(0.40), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("workspace_scm_entry_card")
+
+                    if let msg = coordinator.statusMessage {
+                        Text(msg)
                             .font(.caption.monospaced())
                             .foregroundStyle(
-                                coordinator.isNeuralLiveActive
-                                    ? SelfwarePalette.statusVerified
-                                    : SelfwarePalette.statusPartial
+                                coordinator.lastOperationError != nil
+                                    ? SelfwarePalette.statusBlockedInk
+                                    : SelfwarePalette.textSecondary
                             )
-                    }
-                }
-                .padding(.vertical, 16)
-                .padding(.horizontal, 14)
-                .frame(maxWidth: .infinity)
-                .background(SelfwarePalette.panel)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 20)
-                        .strokeBorder(
-                            (isListening ? SelfwarePalette.statusVerified : phiMood.spec.accentColor).opacity(0.45),
-                            lineWidth: 1.25
-                        )
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 20))
-
-                // Quick voice example chips
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("TRY SPEAKING OR TAPPING A MORPH")
-                        .font(.caption.monospaced().weight(.semibold))
-                        .foregroundStyle(SelfwarePalette.textMuted)
-
-                    ForEach(SubstrateAppCoordinator.voiceExampleChips, id: \.self) { example in
-                        Button {
-                            coordinator.handleUserInstruction(example)
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "mic.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(coordinator.dynamicAccentColor)
-                                Text("\"\(example)\"")
-                                    .font(.callout.weight(.medium))
-                                    .foregroundStyle(SelfwarePalette.textPrimary)
-                                    .multilineTextAlignment(.leading)
-                                Spacer()
-                                Image(systemName: "arrow.up.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(SelfwarePalette.textMuted)
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 12)
+                            .padding(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(SelfwarePalette.panelAlt)
+                            .background(SelfwarePalette.panel)
                             .overlay(
-                                RoundedRectangle(cornerRadius: 12)
+                                RoundedRectangle(cornerRadius: 8)
                                     .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
                             )
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                        }
-                        .buttonStyle(.plain)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                 }
-
-                if let msg = coordinator.statusMessage {
-                    Text(msg)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(SelfwarePalette.statusPartial)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(SelfwarePalette.panel)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
+                .frame(maxWidth: readableMaxWidth ?? .infinity, alignment: .leading)
+                if readableMaxWidth != nil { Spacer(minLength: 0) }
             }
-            .padding(20)
-            .padding(.bottom, 24)
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 96)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
+    private func exampleChipButton(_ example: String) -> some View {
+        Button {
+            markHeroInteracted()
+            coordinator.handleUserInstruction(example)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "mic.fill")
+                    .font(.caption)
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                Text("\"\(example)\"")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+                    .multilineTextAlignment(.leading)
+                Spacer()
+                Image(systemName: "arrow.up.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textMuted)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(SelfwarePalette.panelAlt)
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+    }
+
     private var phiSpeechBubble: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let bubbleDotColor: Color = {
+            if isListening { return SelfwarePalette.emeraldAccent }
+            if phiMood == .error { return SelfwarePalette.statusBlocked }
+            if phiMood == .idle || phiMood == .sleep {
+                return PhiPersonaAccent.color(for: coordinator.activePersonaProfile)
+            }
+            return SelfwarePalette.chromeAccent
+        }()
+        let bubbleTextColor: Color = {
+            if isListening { return SelfwarePalette.emeraldInk }
+            if phiMood == .error { return SelfwarePalette.statusBlockedInk }
+            if phiMood == .idle || phiMood == .sleep {
+                return PhiPersonaAccent.textColor(for: coordinator.activePersonaProfile)
+            }
+            return SelfwarePalette.chromeAccentInk
+        }()
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 7) {
                 Circle()
-                    .fill(phiMood.spec.accentColor)
+                    .fill(bubbleDotColor)
                     .frame(width: 8, height: 8)
-                Text(phiMood.spec.statusText.uppercased())
+                Text("\(coordinator.activePersonaProfile.displayName.uppercased()) · \(phiMood.spec.label.uppercased())")
                     .font(.caption2.monospaced().weight(.bold))
-                    .foregroundStyle(phiMood.spec.accentColor)
+                    .foregroundStyle(bubbleTextColor)
                 Spacer()
                 Text("100% ON-DEVICE")
                     .font(.caption2.monospaced())
@@ -1111,12 +2585,12 @@ public struct SubstrateRootView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(SelfwarePalette.panelAlt)
         .overlay(
             RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(phiMood.spec.accentColor.opacity(0.35), lineWidth: 1)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 14))
     }
@@ -1148,91 +2622,35 @@ public struct SubstrateRootView: View {
                     .accessibilityLabel("Quick voice morph: \(chip.label)")
                 }
             }
-            .padding(.horizontal, 2)
+            .padding(.leading, 2)
+            .padding(.trailing, 18)
         }
-    }
-
-    // MARK: - Bottom Voice & Text Command Dock with Compact Interactive Phi
-
-    private var voiceCommandDock: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            voiceStateBanner
-
-            if isListening && coordinator.activeApp != nil {
-                quickVoiceMorphChipBar
-            }
-
-            HStack(spacing: 12) {
-                dockedPhiCompanion
-
-                TextField("Speak or type any voice morph command...", text: $coordinator.typedInstruction)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($isCommandFieldFocused)
-                    .submitLabel(.send)
-                    .onSubmit {
-                        submitTypedInstruction()
-                    }
-                    #if os(macOS)
-                    .font(.body)
-                    #endif
-
-                Button {
-                    submitTypedInstruction()
-                } label: {
-                    #if os(macOS)
-                    Label("Morph", systemImage: "arrow.up.circle.fill")
-                        .font(.callout.weight(.semibold))
-                    #else
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.title2)
-                    #endif
-                }
-                #if os(macOS)
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.return, modifiers: [.command])
-                #endif
-                .disabled(
-                    coordinator.isMorphing
-                        || coordinator.typedInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        .mask(
+            HStack(spacing: 0) {
+                Color.black
+                LinearGradient(
+                    colors: [Color.black, Color.black.opacity(0.0)],
+                    startPoint: .leading,
+                    endPoint: .trailing
                 )
-                .tint(coordinator.dynamicAccentColor)
-                .accessibilityLabel("Run Local Voice Morph Command")
-            }
-        }
-        .padding(12)
-        .background(SelfwarePalette.panel)
-    }
-
-    private var dockedPhiCompanion: some View {
-        PhiMascotView(
-            mood: phiMood,
-            viseme: voiceEngine.currentViseme,
-            isListening: isListening,
-            isSpeaking: isSpeaking,
-            audioLevel: voiceEngine.audioLevel,
-            audioBands: voiceEngine.audioBands,
-            streamingTokenCount: coordinator.isMorphing ? coordinator.streamedTokenCount : 0,
-            thermalThrottled: coordinator.isThermalThrottled,
-            style: .compact,
-            size: 46,
-            onTap: {
-                toggleVoiceCapture()
+                .frame(width: 22)
             }
         )
-        #if os(macOS)
-        .help(isListening ? "Stop On-Device Voice Capture" : "Tap Phi to speak a Voice Morph command strictly on-device")
-        #endif
     }
 
-    private func submitTypedInstruction() {
+    private func submitTypedInstructionAndDismiss() {
         let text = coordinator.typedInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !coordinator.isMorphing else { return }
         coordinator.typedInstruction = ""
+        activeSheet = nil
         coordinator.handleUserInstruction(text)
     }
 
     private var isListening: Bool {
         if case .listening = coordinator.voiceEngine.state { return true }
+        #if DEBUG
+        if coordinator.debugPreviewExpressionOverride == .listening { return true }
+        #endif
         return false
     }
 
@@ -1262,12 +2680,12 @@ public struct SubstrateRootView: View {
                     coordinator.voiceEngine.setCaptureMode(next)
                 }
                 .font(.caption2.monospaced().weight(.semibold))
-                .foregroundStyle(coordinator.dynamicAccentColor)
+                .foregroundStyle(SelfwarePalette.chromeAccentInk)
             }
         case .requestingPermission:
             Text("Requesting local microphone authorization...")
                 .font(.caption.monospaced())
-                .foregroundStyle(SelfwarePalette.phiGold)
+                .foregroundStyle(SelfwarePalette.chromeAccentInk)
         case .listening(_, let partial):
             HStack(spacing: 8) {
                 MiniSpectrumBarStrip(bands: voiceEngine.audioBands, calmMode: calmMode)
@@ -1277,29 +2695,29 @@ public struct SubstrateRootView: View {
                         : (partial.isEmpty ? "Listening strictly on-device..." : partial)
                 )
                 .font(.caption.monospaced())
-                .foregroundStyle(voiceEngine.isLocalPcmOnly ? SelfwarePalette.statusVerified : coordinator.dynamicAccentColor)
+                .foregroundStyle(voiceEngine.isLocalPcmOnly ? SelfwarePalette.statusVerifiedInk : coordinator.dynamicAccentInkColor(for: colorScheme))
                 .lineLimit(2)
             }
         case .routingIntent(let transcript):
             Text("Routing intent locally (FunctionGemma 270M): \"\(transcript)\"")
                 .font(.caption.monospaced())
-                .foregroundStyle(SelfwarePalette.statusInfo)
+                .foregroundStyle(SelfwarePalette.chromeAccentInk)
         case .buildingMicroApp(_, let streamed):
             Text("Morphing declarative ui.json (LFM3-1.7B): \(streamed.suffix(64))")
                 .font(.caption.monospaced())
-                .foregroundStyle(SelfwarePalette.phiGold)
+                .foregroundStyle(SelfwarePalette.chromeAccentInk)
         case .speaking(let reply):
             Text("Speaking locally: \(reply)")
                 .font(.caption.monospaced())
-                .foregroundStyle(SelfwarePalette.statusVerified)
+                .foregroundStyle(SelfwarePalette.statusVerifiedInk)
         case .unavailableOnDevice(let reason):
             Text(reason)
                 .font(.caption)
-                .foregroundStyle(SelfwarePalette.statusBlocked)
+                .foregroundStyle(SelfwarePalette.statusBlockedInk)
         case .error(let message):
             Text(message)
                 .font(.caption)
-                .foregroundStyle(SelfwarePalette.statusBlocked)
+                .foregroundStyle(SelfwarePalette.statusBlockedInk)
         }
     }
 

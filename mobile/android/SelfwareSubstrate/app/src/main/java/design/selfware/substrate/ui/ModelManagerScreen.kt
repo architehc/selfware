@@ -5,8 +5,11 @@ import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -27,12 +30,17 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import design.selfware.substrate.bridge.InferenceMode
 import design.selfware.substrate.bridge.LoadedModelsReport
+import design.selfware.substrate.bridge.ModelCompatibilityEntry
+import design.selfware.substrate.bridge.ModelCompatibilityReport
+import design.selfware.substrate.bridge.ModelCompatibilityStatus
+import design.selfware.substrate.peripherals.AndroidPeripheralBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -92,6 +100,91 @@ val DefaultAndroidModelCohort = listOf(
     )
 )
 
+val MedGemmaPinnedModelCohort = listOf(
+    AndroidModelCatalogEntry(
+        id = "medgemma-2-e4b-it-ud-q4-k-xl",
+        displayName = "MedGemma 2 E4B UD-Q4_K_XL",
+        filename = "medgemma-2-E4B-it-UD-Q4_K_XL.gguf",
+        role = "Clinical Reasoning & Health Diagnostics (8 GB+ Swap / 12 GB+ Full)",
+        quantization = "UD-Q4_K_XL + RotatedQ4_0 KV",
+        approxSizeBytes = 5_126_245_600L,
+        minRamGiB = 8,
+        expectedSha256 = "a197e29718b3195847f858c85063a519758ecaf4a1e4ecf549843c05c2b4e551",
+        downloadUrl = "https://huggingface.co/unsloth/medgemma-2-E4B-it-GGUF/resolve/main/medgemma-2-E4B-it-UD-Q4_K_XL.gguf"
+    ),
+    AndroidModelCatalogEntry(
+        id = "medgemma-2-e4b-it-ud-q3-k-xl",
+        displayName = "MedGemma 2 E4B UD-Q3_K_XL",
+        filename = "medgemma-2-E4B-it-UD-Q3_K_XL.gguf",
+        role = "Clinical Reasoning Compact Quant (8 GB+ Android)",
+        quantization = "UD-Q3_K_XL",
+        approxSizeBytes = 4_588_408_032L,
+        minRamGiB = 8,
+        expectedSha256 = "6d68942c6c9f70d657c05e40471c20b60c5bc9bc5cb5bc3cc4429c995aa9ca08",
+        downloadUrl = "https://huggingface.co/unsloth/medgemma-2-E4B-it-GGUF/resolve/main/medgemma-2-E4B-it-UD-Q3_K_XL.gguf"
+    ),
+    AndroidModelCatalogEntry(
+        id = "medgemma-2-e4b-it-ud-q2-k-xl",
+        displayName = "MedGemma 2 E4B UD-Q2_K_XL",
+        filename = "medgemma-2-E4B-it-UD-Q2_K_XL.gguf",
+        role = "Clinical Reasoning Low-RAM Quant (8 GB Tight)",
+        quantization = "UD-Q2_K_XL",
+        approxSizeBytes = 3_717_111_008L,
+        minRamGiB = 8,
+        expectedSha256 = "de7e33e7c20e509c1cde9c300ea04d715e14cbeb60f147b10d1909733801cd9e",
+        downloadUrl = "https://huggingface.co/unsloth/medgemma-2-E4B-it-GGUF/resolve/main/medgemma-2-E4B-it-UD-Q2_K_XL.gguf"
+    ),
+    AndroidModelCatalogEntry(
+        id = "medgemma-2-e4b-it-ud-iq2-m",
+        displayName = "MedGemma 2 E4B UD-IQ2_M",
+        filename = "medgemma-2-E4B-it-UD-IQ2_M.gguf",
+        role = "Clinical Reasoning Minimal-RAM Quant (8 GB Tight)",
+        quantization = "UD-IQ2_M",
+        approxSizeBytes = 3_545_079_008L,
+        minRamGiB = 8,
+        expectedSha256 = "cde46226c11d6b0b946bfdc8a8d0a730dbbbda3298b379ce838c5a093acefc51",
+        downloadUrl = "https://huggingface.co/unsloth/medgemma-2-E4B-it-GGUF/resolve/main/medgemma-2-E4B-it-UD-IQ2_M.gguf"
+    ),
+    AndroidModelCatalogEntry(
+        id = "medgemma-2-e4b-mmproj-f16",
+        displayName = "MedGemma 2 E4B Vision mmproj-F16",
+        filename = "mmproj-F16.gguf",
+        role = "Multimodal Vision Projector (12 GB+ Full Resident Only)",
+        quantization = "F16",
+        approxSizeBytes = 990_372_800L,
+        minRamGiB = 12,
+        expectedSha256 = "20a9200140cd7d1d9fd53e050f78ea50b1c50aa8b53752f834e07e95bda0470e",
+        downloadUrl = "https://huggingface.co/unsloth/medgemma-2-E4B-it-GGUF/resolve/main/mmproj-F16.gguf"
+    )
+)
+
+val ExtendedBenchmarkModelCohort = listOf(
+    AndroidModelCatalogEntry(
+        id = "ternary-bonsai-2.5-27b-ptq1",
+        displayName = "Ternary Bonsai 2.5 27B PTQ1",
+        filename = "ternary-bonsai-2.5-27b-ptq1.gguf",
+        role = "27B Frontier Ternary Benchmark (12 GB+ / Fail-Closed on <= 8 GB)",
+        quantization = "1.58-bit PTQ1",
+        approxSizeBytes = 5_993_834_848L,
+        minRamGiB = 12,
+        expectedSha256 = "",
+        downloadUrl = ""
+    ),
+    AndroidModelCatalogEntry(
+        id = "inkling-2-mini-gsq-rco-q2k-xl",
+        displayName = "Inkling-2-Mini GSQ-RCO Q2_K_XL",
+        filename = "inkling-2-mini-gsq-rco-q2k-xl.gguf",
+        role = "MoE Benchmark Model (12–16 GB Tier Only)",
+        quantization = "GSQ-RCO Q2_K_XL",
+        approxSizeBytes = 9_792_516_224L,
+        minRamGiB = 16,
+        expectedSha256 = "",
+        downloadUrl = ""
+    )
+)
+
+val AllPinnedModelCatalog = DefaultAndroidModelCohort + MedGemmaPinnedModelCohort + ExtendedBenchmarkModelCohort
+
 sealed interface ModelDownloadState {
     data object NotInstalled : ModelDownloadState
     data class Downloading(val progress: Float) : ModelDownloadState
@@ -101,10 +194,13 @@ sealed interface ModelDownloadState {
 }
 
 /**
- * Android Model Manager displaying measured `ActivityManager.MemoryInfo` fit badges
- * and a user-initiated, resumable, SHA-256 verified local GGUF installer.
+ * Android Model Manager displaying measured `ActivityManager.MemoryInfo` fit badges,
+ * live Rust `sw_mobile_evaluate_model_compatibility_json` compatibility evaluations
+ * across all 10 pinned `4 GB` + `MedGemma 2 E4B` + catalog models, and a user-initiated,
+ * resumable, SHA-256 verified local GGUF installer.
  * Downloads are strictly refused whenever `airGapHardLock == true`.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ModelManagerScreen(
     modelsDir: File,
@@ -116,7 +212,9 @@ fun ModelManagerScreen(
         InferenceMode.OFFLINE_DETERMINISTIC
     },
     onModelsChanged: () -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compatibilityReport: ModelCompatibilityReport? = null,
+    onEvaluateCompatibility: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -130,6 +228,10 @@ fun ModelManagerScreen(
     }
     val totalRamGiB = memInfo.totalMem.toDouble() / (1024.0 * 1024.0 * 1024.0)
     val availRamGiB = memInfo.availMem.toDouble() / (1024.0 * 1024.0 * 1024.0)
+    val liveFreeStorageMb = remember(modelsDir, compatibilityReport) {
+        compatibilityReport?.deviceMetrics?.freeStorageMb
+            ?: AndroidPeripheralBridge.probeModelsDirFreeStorageMb(modelsDir)
+    }
 
     val (tierLabel, tierLevel, tierNotes) = when {
         totalRamGiB >= 11.2 -> Triple(
@@ -156,7 +258,7 @@ fun ModelManagerScreen(
 
     LaunchedEffect(modelsDir) {
         val scanned = withContext(Dispatchers.IO) {
-            DefaultAndroidModelCohort.associate { entry ->
+            AllPinnedModelCatalog.filter { it.downloadUrl.isNotBlank() }.associate { entry ->
                 val target = File(modelsDir, entry.filename)
                 val nextState = if (target.exists()) {
                     val hex = computeFileSha256Hex(target)
@@ -171,8 +273,13 @@ fun ModelManagerScreen(
         states.putAll(scanned)
     }
 
+    val compatById = remember(compatibilityReport) {
+        compatibilityReport?.models?.associateBy { it.modelId }.orEmpty()
+    }
+
     Column(
         modifier = modifier
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -187,13 +294,19 @@ fun ModelManagerScreen(
                 modifier = Modifier.padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text("DEVICE MEMORY FIT PROFILE", fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = SelfwareColors.TextMuted)
-                    HonestStatusBadge(tierLabel, tierLevel)
+                    Text(
+                        text = "DEVICE MEMORY FIT PROFILE",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = SelfwareColors.TextMuted,
+                        modifier = Modifier.align(Alignment.CenterVertically)
+                    )
+                    HonestStatusBadge(tierLabel, tierLevel, modifier = Modifier.align(Alignment.CenterVertically))
                 }
                 Text(
                     text = String.format(Locale.US, "Total RAM: %.2f GiB · Available: %.2f GiB", totalRamGiB, availRamGiB),
@@ -206,21 +319,23 @@ fun ModelManagerScreen(
                 } else {
                     InferenceMode.OFFLINE_DETERMINISTIC
                 }
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     HonestStatusBadge(
                         label = InferenceMode.formatComputeBadge(runtimeMode, modelsReport?.backend),
-                        level = if (runtimeMode == InferenceMode.NEURAL_LIVE) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL
+                        level = if (runtimeMode == InferenceMode.NEURAL_LIVE) HonestStatusLevel.VERIFIED else HonestStatusLevel.NEUTRAL,
+                        modifier = Modifier.align(Alignment.CenterVertically)
                     )
                     if (modelsReport != null) {
                         Text(
                             text = "${modelsReport.residency} · ${modelsReport.kvPrecision.name}",
                             fontFamily = FontFamily.Monospace,
                             fontSize = 10.sp,
-                            color = SelfwareColors.TextMuted
+                            color = SelfwareColors.TextMuted,
+                            modifier = Modifier.align(Alignment.CenterVertically)
                         )
                     }
                 }
@@ -236,12 +351,16 @@ fun ModelManagerScreen(
 
         DefaultAndroidModelCohort.forEach { entry ->
             val state = states[entry.id] ?: ModelDownloadState.NotInstalled
+            val compat = compatById[entry.id]
             val fits = totalRamGiB >= (entry.minRamGiB - 0.8)
+            val downloadBlocked = airGapHardLock || compat?.status == ModelCompatibilityStatus.INCOMPATIBLE
             Card(
                 colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
                 border = BorderStroke(1.dp, SelfwareColors.Hairline),
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("model_compat_card_${entry.id}")
             ) {
                 Column(
                     modifier = Modifier.padding(14.dp),
@@ -249,7 +368,7 @@ fun ModelManagerScreen(
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.Top
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
@@ -269,57 +388,74 @@ fun ModelManagerScreen(
                         color = SelfwareColors.TextMuted
                     )
 
+                    if (compat != null) {
+                        ModelCompatibilityDetailStrip(compat)
+                    }
+
                     when (state) {
                         ModelDownloadState.NotInstalled -> {
-                            Button(
-                                onClick = {
-                                    if (airGapHardLock) {
-                                        states[entry.id] = ModelDownloadState.Failed(
-                                            "Blocked by Air-Gap Hard Lock. Unlock in Privacy tab or adb-push the GGUF to ${modelsDir.absolutePath}."
-                                        )
-                                    } else {
-                                        scope.launch {
-                                            downloadResumableSha256(entry, modelsDir) { next ->
-                                                states[entry.id] = next
-                                                if (next is ModelDownloadState.Installed && next.verified) {
-                                                    onModelsChanged()
+                                val btnContainer = if (downloadBlocked) SelfwareColors.TextMuted else SelfwareColors.Accent
+                                Button(
+                                    onClick = {
+                                        if (airGapHardLock) {
+                                            states[entry.id] = ModelDownloadState.Failed(
+                                                "Blocked by Air-Gap Hard Lock. Unlock in Privacy & Peripherals or adb-push the GGUF to ${modelsDir.absolutePath}."
+                                            )
+                                        } else if (compat?.status == ModelCompatibilityStatus.INCOMPATIBLE) {
+                                            states[entry.id] = ModelDownloadState.Failed(
+                                                compat.reasons.firstOrNull() ?: "Incompatible with live device hardware metrics."
+                                            )
+                                        } else {
+                                            scope.launch {
+                                                downloadResumableSha256(entry, modelsDir) { next ->
+                                                    states[entry.id] = next
+                                                    if (next is ModelDownloadState.Installed && next.verified) {
+                                                        onModelsChanged()
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (airGapHardLock) SelfwareColors.TextMuted else SelfwareColors.PhiAmber
-                                ),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(if (airGapHardLock) "Air-Gap Locked (Unlock to Download)" else "Download & Verify SHA-256")
+                                    },
+                                    enabled = compat?.status != ModelCompatibilityStatus.INCOMPATIBLE,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = btnContainer,
+                                        contentColor = contrastContentColor(btnContainer)
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        when {
+                                            airGapHardLock -> "Air-Gap Locked (Unlock to Download)"
+                                            compat?.status == ModelCompatibilityStatus.INCOMPATIBLE -> "Incompatible With This Device"
+                                            else -> "Download & Verify SHA-256"
+                                        }
+                                    )
+                                }
                             }
-                        }
 
-                        is ModelDownloadState.Downloading -> {
-                            LinearProgressIndicator(
-                                progress = { state.progress },
-                                modifier = Modifier.fillMaxWidth(),
-                                color = SelfwareColors.PhiAmber
-                            )
-                            Text(
-                                text = String.format(Locale.US, "Downloading %.0f%% (HTTP Range Resumable)", state.progress * 100f),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                color = SelfwareColors.TextSecondary
-                            )
-                        }
+                            is ModelDownloadState.Downloading -> {
+                                LinearProgressIndicator(
+                                    progress = { state.progress },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = SelfwareColors.Accent
+                                )
+                                Text(
+                                    text = String.format(Locale.US, "Downloading %.0f%% (HTTP Range Resumable)", state.progress * 100f),
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    color = SelfwareColors.TextSecondary
+                                )
+                            }
 
-                        ModelDownloadState.VerifyingSha256 -> {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = SelfwareColors.PhiGold)
-                            Text(
-                                "Streaming SHA-256 Verification...",
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                color = SelfwareColors.PhiGold
-                            )
-                        }
+                            ModelDownloadState.VerifyingSha256 -> {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = SelfwareColors.StatusInfo)
+                                Text(
+                                    "Streaming SHA-256 Verification...",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    color = SelfwareColors.StatusInfo
+                                )
+                            }
 
                         is ModelDownloadState.Installed -> {
                             HonestStatusBadge(
@@ -335,10 +471,10 @@ fun ModelManagerScreen(
                         }
 
                         is ModelDownloadState.Failed -> {
-                            Text(state.reason, style = MaterialTheme.typography.bodySmall, color = SelfwareColors.StatusBlocked)
+                            Text(state.reason, style = MaterialTheme.typography.bodySmall, color = HonestStatusLevel.BLOCKED.textColor())
                             OutlinedButton(
                                 onClick = {
-                                    if (!airGapHardLock) {
+                                    if (!downloadBlocked) {
                                         scope.launch {
                                             downloadResumableSha256(entry, modelsDir) { next ->
                                                 states[entry.id] = next
@@ -348,7 +484,8 @@ fun ModelManagerScreen(
                                             }
                                         }
                                     }
-                                }
+                                },
+                                enabled = !downloadBlocked
                             ) {
                                 Text("Retry / Resume")
                             }
@@ -356,6 +493,254 @@ fun ModelManagerScreen(
                     }
                 }
             }
+        }
+
+        // Live Device Compatibility Header Card (StatFs storage, RAM, thermal, SoC/accelerators, MedGemma tier)
+        Card(
+            colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+            border = BorderStroke(1.dp, SelfwareColors.Hairline),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("model_compat_header_card")
+        ) {
+            val metrics = compatibilityReport?.deviceMetrics
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "LIVE DEVICE MODEL COMPATIBILITY",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = SelfwareColors.TextMuted,
+                        modifier = Modifier.align(Alignment.CenterVertically)
+                    )
+                    HonestStatusBadge(
+                        label = metrics?.medgemmaResidencyTier?.displayLabel ?: "PROBE READY",
+                        level = when (metrics?.medgemmaResidencyTier?.wireValue) {
+                            "FullResident", "SingleResidentSwap" -> HonestStatusLevel.VERIFIED
+                            "UnsupportedThermalCritical" -> HonestStatusLevel.BLOCKED
+                            null -> HonestStatusLevel.INFO
+                            else -> HonestStatusLevel.PARTIAL
+                        },
+                        modifier = Modifier.align(Alignment.CenterVertically)
+                    )
+                }
+                val totalRamMb = metrics?.totalRamMb ?: (memInfo.totalMem / (1024L * 1024L))
+                val availRamMb = metrics?.availableRamMb ?: (memInfo.availMem / (1024L * 1024L))
+                val thermal = metrics?.thermalState ?: "nominal"
+                val socLabel = metrics?.soc ?: android.os.Build.HARDWARE ?: "unknown"
+                val accelLabel = metrics?.accelerators?.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "aarch64"
+                Text(
+                    text = "Total RAM: $totalRamMb MiB · Available RAM: $availRamMb MiB · Free Storage (StatFs): $liveFreeStorageMb MiB",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    color = SelfwareColors.TextPrimary
+                )
+                Text(
+                    text = "Thermal State: $thermal · SoC / Accelerators: $socLabel ($accelLabel) · MedGemma Residency Tier: ${metrics?.medgemmaResidencyTier?.wireValue ?: "pending_probe"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SelfwareColors.TextSecondary
+                )
+                OutlinedButton(
+                    onClick = { onEvaluateCompatibility?.invoke() ?: onModelsChanged() },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("model_compat_refresh_button")
+                ) {
+                    Text("Check Live Compatibility")
+                }
+            }
+        }
+
+        // MedGemma 2 E4B Pinned Variants + Extended Catalog Cards
+        (MedGemmaPinnedModelCohort + ExtendedBenchmarkModelCohort).forEach { entry ->
+            val state = states[entry.id] ?: ModelDownloadState.NotInstalled
+            val compat = compatById[entry.id]
+            val downloadBlocked = airGapHardLock || compat?.status == ModelCompatibilityStatus.INCOMPATIBLE
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                border = BorderStroke(1.dp, SelfwareColors.Hairline),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("model_compat_card_${entry.id}")
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(entry.displayName, color = SelfwareColors.TextPrimary, fontWeight = FontWeight.SemiBold)
+                            Text(entry.role, style = MaterialTheme.typography.bodySmall, color = SelfwareColors.TextSecondary)
+                        }
+                        if (compat != null) {
+                            CompatibilityStatusBadge(compat)
+                        } else {
+                            HonestStatusBadge(
+                                label = "REQUIRES ${entry.minRamGiB}GB+",
+                                level = HonestStatusLevel.INFO,
+                                modifier = Modifier.testTag("model_compat_badge_${entry.id}")
+                            )
+                        }
+                    }
+
+                    Text(
+                        "${entry.filename} · ${entry.quantization} · ~${formatBytes(entry.approxSizeBytes)}",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = SelfwareColors.TextMuted
+                    )
+
+                    if (compat != null) {
+                        ModelCompatibilityDetailStrip(compat, includeBadge = false)
+                    }
+
+                    if (entry.downloadUrl.isNotBlank()) {
+                        when (state) {
+                            ModelDownloadState.NotInstalled -> {
+                                val btnContainer = if (downloadBlocked) SelfwareColors.TextMuted else SelfwareColors.Accent
+                                Button(
+                                    onClick = {
+                                        if (airGapHardLock) {
+                                            states[entry.id] = ModelDownloadState.Failed(
+                                                "Blocked by Air-Gap Hard Lock. Unlock in Privacy & Peripherals or adb-push ${entry.filename} to ${modelsDir.absolutePath}."
+                                            )
+                                        } else if (compat?.status == ModelCompatibilityStatus.INCOMPATIBLE) {
+                                            states[entry.id] = ModelDownloadState.Failed(
+                                                compat.reasons.firstOrNull() ?: "Incompatible with this device."
+                                            )
+                                        } else {
+                                            scope.launch {
+                                                downloadResumableSha256(entry, modelsDir) { next ->
+                                                    states[entry.id] = next
+                                                    if (next is ModelDownloadState.Installed && next.verified) {
+                                                        onModelsChanged()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    enabled = compat?.status != ModelCompatibilityStatus.INCOMPATIBLE,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = btnContainer,
+                                        contentColor = contrastContentColor(btnContainer)
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        when {
+                                            airGapHardLock -> "Air-Gap Locked (Unlock to Download)"
+                                            compat?.status == ModelCompatibilityStatus.INCOMPATIBLE -> "Incompatible With This Device"
+                                            else -> "Download & Verify SHA-256"
+                                        }
+                                    )
+                                }
+                            }
+                            is ModelDownloadState.Downloading -> {
+                                LinearProgressIndicator(
+                                    progress = { state.progress },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = SelfwareColors.Accent
+                                )
+                            }
+                            ModelDownloadState.VerifyingSha256 -> {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = SelfwareColors.StatusInfo)
+                            }
+                            is ModelDownloadState.Installed -> {
+                                HonestStatusBadge(
+                                    if (state.verified) "INSTALLED · SHA-256 VERIFIED" else "SHA-256 CHECK REQUIRED",
+                                    if (state.verified) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL
+                                )
+                            }
+                            is ModelDownloadState.Failed -> {
+                                Text(state.reason, style = MaterialTheme.typography.bodySmall, color = HonestStatusLevel.BLOCKED.textColor())
+                                OutlinedButton(
+                                    onClick = {
+                                        if (!downloadBlocked) {
+                                            scope.launch {
+                                                downloadResumableSha256(entry, modelsDir) { next ->
+                                                    states[entry.id] = next
+                                                    if (next is ModelDownloadState.Installed && next.verified) {
+                                                        onModelsChanged()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    enabled = !downloadBlocked
+                                ) {
+                                    Text("Retry / Resume")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompatibilityStatusBadge(compat: ModelCompatibilityEntry) {
+    val level = when (compat.status) {
+        ModelCompatibilityStatus.COMPATIBLE -> HonestStatusLevel.VERIFIED
+        ModelCompatibilityStatus.TIGHT -> HonestStatusLevel.PARTIAL
+        ModelCompatibilityStatus.INCOMPATIBLE -> HonestStatusLevel.BLOCKED
+    }
+    HonestStatusBadge(
+        label = compat.status.badgeLabel,
+        level = level,
+        modifier = Modifier.testTag("model_compat_badge_${compat.modelId}")
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ModelCompatibilityDetailStrip(
+    compat: ModelCompatibilityEntry,
+    includeBadge: Boolean = true
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            if (includeBadge) {
+                CompatibilityStatusBadge(compat)
+            }
+            HonestStatusBadge(
+                label = "Est. RAM ${compat.estimatedRamMb} MiB",
+                level = HonestStatusLevel.NEUTRAL
+            )
+            HonestStatusBadge(
+                label = "Storage ${compat.storageRequiredMb} MiB",
+                level = HonestStatusLevel.NEUTRAL
+            )
+            if (compat.cachedOnDisk) {
+                HonestStatusBadge(
+                    label = if (compat.sha256Verified) "CACHED · SHA-256 OK" else "CACHED · UNVERIFIED",
+                    level = if (compat.sha256Verified) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL
+                )
+            }
+        }
+        compat.reasons.forEach { reason ->
+            Text(
+                text = "• $reason",
+                style = MaterialTheme.typography.bodySmall,
+                color = SelfwareColors.TextSecondary
+            )
         }
     }
 }

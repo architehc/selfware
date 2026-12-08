@@ -1,0 +1,580 @@
+import Foundation
+import SelfwareCoreBridge
+import SwiftUI
+
+/// Observable ViewModel driving encrypted virtual workspace FS & lightweight vault SCM
+/// operations (`sw_mobile_workspace_*`) with `0 B` cloud egress.
+@MainActor
+public final class WorkspaceScmViewModel: ObservableObject {
+    @Published public var workspaces: [WorkspaceSummary] = []
+    @Published public var activeWorkspaceId: String?
+    @Published public var selectedWorkspaceId: String = "default"
+    @Published public var files: [WorkspaceFileEntry] = []
+    @Published public var commits: [WorkspaceCommitEntry] = []
+
+    @Published public var newWorkspaceId: String = ""
+    @Published public var newWorkspaceDescription: String = ""
+    @Published public var newBranchName: String = ""
+    @Published public var filePathInput: String = "notes.md"
+    @Published public var fileContentInput: String = ""
+    @Published public var commitMessageInput: String = "checkpoint"
+
+    @Published public var statusBanner: String?
+    @Published public var errorMessage: String?
+    @Published public var cloudEgressBytes: UInt64 = 0
+
+    private let client: SelfwareCoreClient?
+
+    public init(client: SelfwareCoreClient?) {
+        self.client = client
+    }
+
+    public var currentWorkspace: WorkspaceSummary? {
+        workspaces.first(where: { $0.workspaceId == selectedWorkspaceId })
+            ?? workspaces.first(where: { $0.isActive })
+            ?? workspaces.first
+    }
+
+    public func refreshAll() {
+        guard let client else {
+            errorMessage = "Native Rust substrate client unavailable."
+            return
+        }
+        errorMessage = nil
+        do {
+            let list = try client.listWorkspaces()
+            workspaces = list.workspaces
+            activeWorkspaceId = list.activeWorkspaceId
+            cloudEgressBytes = max(cloudEgressBytes, list.cloudEgressBytes)
+
+            if let active = list.activeWorkspaceId,
+               workspaces.contains(where: { $0.workspaceId == active })
+            {
+                selectedWorkspaceId = active
+            } else if let first = workspaces.first {
+                selectedWorkspaceId = first.workspaceId
+            }
+
+            if let target = currentWorkspace?.workspaceId {
+                try refreshFilesAndLog(workspaceId: target, client: client)
+            } else {
+                files = []
+                commits = []
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func createWorkspace() {
+        let trimmed = newWorkspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "Enter a workspace identifier first."
+            return
+        }
+        guard let client else {
+            errorMessage = "Native Rust substrate client unavailable."
+            return
+        }
+        errorMessage = nil
+        do {
+            let desc = newWorkspaceDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            let res = try client.createWorkspace(id: trimmed, description: desc.isEmpty ? nil : desc)
+            cloudEgressBytes = max(cloudEgressBytes, res.cloudEgressBytes)
+            newWorkspaceId = ""
+            newWorkspaceDescription = ""
+            selectedWorkspaceId = res.workspace.workspaceId
+            statusBanner = "Created encrypted workspace '\(res.workspace.workspaceId)'."
+            refreshAll()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func switchWorkspace(_ workspaceId: String) {
+        guard let client else {
+            errorMessage = "Native Rust substrate client unavailable."
+            return
+        }
+        errorMessage = nil
+        do {
+            let res = try client.switchWorkspace(id: workspaceId)
+            cloudEgressBytes = max(cloudEgressBytes, res.cloudEgressBytes)
+            selectedWorkspaceId = res.workspace.workspaceId
+            statusBanner = "Switched active workspace to '\(res.workspace.workspaceId)'."
+            refreshAll()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func writeFile() {
+        let path = filePathInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else {
+            errorMessage = "Enter a relative file path inside the workspace."
+            return
+        }
+        guard let client else {
+            errorMessage = "Native Rust substrate client unavailable."
+            return
+        }
+        errorMessage = nil
+        do {
+            let wsId = try ensureSelectedWorkspaceExists(client: client)
+            let res = try client.writeWorkspaceFile(
+                workspaceId: wsId,
+                relPath: path,
+                contentUtf8: fileContentInput
+            )
+            cloudEgressBytes = max(cloudEgressBytes, res.cloudEgressBytes)
+            statusBanner = "Encrypted '\(res.file.relPath)' (\(res.file.sizeBytes) B, sha256 \(res.file.sha256.prefix(12))...)."
+            refreshAll()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func readFile(relPath: String) {
+        guard let client else {
+            errorMessage = "Native Rust substrate client unavailable."
+            return
+        }
+        errorMessage = nil
+        do {
+            let res = try client.readWorkspaceFile(workspaceId: selectedWorkspaceId, relPath: relPath)
+            cloudEgressBytes = max(cloudEgressBytes, res.cloudEgressBytes)
+            filePathInput = res.relPath
+            fileContentInput = res.contentUtf8
+            statusBanner = "Decrypted '\(res.relPath)' (\(res.sizeBytes) B, 0 B cloud)."
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func commitChanges() {
+        let msg = commitMessageInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !msg.isEmpty else {
+            errorMessage = "Enter a commit checkpoint message."
+            return
+        }
+        guard let client else {
+            errorMessage = "Native Rust substrate client unavailable."
+            return
+        }
+        errorMessage = nil
+        do {
+            let wsId = try ensureSelectedWorkspaceExists(client: client)
+            let res = try client.commitWorkspace(workspaceId: wsId, message: msg)
+            cloudEgressBytes = max(cloudEgressBytes, res.cloudEgressBytes)
+            statusBanner = "Committed \(res.commitHash.prefix(10)) on '\(res.branch)' (\(res.fileCount) file(s))."
+            refreshAll()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func createBranch() {
+        let branch = newBranchName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !branch.isEmpty else {
+            errorMessage = "Enter a branch name."
+            return
+        }
+        guard let client else {
+            errorMessage = "Native Rust substrate client unavailable."
+            return
+        }
+        errorMessage = nil
+        do {
+            let wsId = try ensureSelectedWorkspaceExists(client: client)
+            let res = try client.createWorkspaceBranch(workspaceId: wsId, branchName: branch)
+            cloudEgressBytes = max(cloudEgressBytes, res.cloudEgressBytes)
+            newBranchName = ""
+            statusBanner = "Created branch '\(branch)' in '\(wsId)'."
+            refreshAll()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func switchBranch(_ branchName: String) {
+        guard let client else {
+            errorMessage = "Native Rust substrate client unavailable."
+            return
+        }
+        errorMessage = nil
+        do {
+            let res = try client.switchWorkspaceBranch(workspaceId: selectedWorkspaceId, branchName: branchName)
+            cloudEgressBytes = max(cloudEgressBytes, res.cloudEgressBytes)
+            statusBanner = "Switched to branch '\(res.branch)' (\(res.fileCount) file(s))."
+            refreshAll()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func rollback(to targetCommitOrBranch: String) {
+        guard let client else {
+            errorMessage = "Native Rust substrate client unavailable."
+            return
+        }
+        errorMessage = nil
+        do {
+            let res = try client.rollbackWorkspace(
+                workspaceId: selectedWorkspaceId,
+                targetCommitOrBranch: targetCommitOrBranch
+            )
+            cloudEgressBytes = max(cloudEgressBytes, res.cloudEgressBytes)
+            statusBanner = "Rolled back '\(res.workspaceId)' to \(targetCommitOrBranch.prefix(12)) (\(res.fileCount) file(s))."
+            refreshAll()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func ensureSelectedWorkspaceExists(client: SelfwareCoreClient) throws -> String {
+        if workspaces.contains(where: { $0.workspaceId == selectedWorkspaceId }) {
+            return selectedWorkspaceId
+        }
+        let target = selectedWorkspaceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "default"
+            : selectedWorkspaceId
+        let created = try client.createWorkspace(id: target, description: "Default sovereign workspace")
+        selectedWorkspaceId = created.workspace.workspaceId
+        return selectedWorkspaceId
+    }
+
+    private func refreshFilesAndLog(workspaceId: String, client: SelfwareCoreClient) throws {
+        let fileList = try client.listWorkspaceFiles(workspaceId: workspaceId)
+        files = fileList.files
+        cloudEgressBytes = max(cloudEgressBytes, fileList.cloudEgressBytes)
+
+        let logRes = try client.workspaceLog(workspaceId: workspaceId)
+        commits = logRes.commits
+        cloudEgressBytes = max(cloudEgressBytes, logRes.cloudEgressBytes)
+    }
+}
+
+/// Encrypted Virtual Workspace Filesystem & Lightweight Vault SCM sheet view (zero NavigationStack/TabView).
+public struct WorkspaceScmView: View {
+    @StateObject private var viewModel: WorkspaceScmViewModel
+    public let onClose: (() -> Void)?
+
+    public init(
+        client: SelfwareCoreClient?,
+        onClose: (() -> Void)? = nil
+    ) {
+        self._viewModel = StateObject(wrappedValue: WorkspaceScmViewModel(client: client))
+        self.onClose = onClose
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            headerBar
+            Divider().background(SelfwarePalette.hairline)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    workspaceSelectorCard
+                    branchAndCommitCard
+                    fileExplorerAndEditorCard
+                    commitHistoryCard
+
+                    if let status = viewModel.statusBanner {
+                        bannerText(status, isError: false)
+                    }
+                    if let error = viewModel.errorMessage {
+                        bannerText(error, isError: true)
+                    }
+                }
+                .padding(16)
+            }
+        }
+        .background(SelfwarePalette.canvas.ignoresSafeArea())
+        .onAppear {
+            viewModel.refreshAll()
+        }
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Encrypted Workspace & Vault SCM")
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+                    .lineLimit(2)
+                Text("AES-256-GCM Virtual FS · Pure-Rust Checkpoints")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(SelfwarePalette.textMuted)
+            }
+            Spacer()
+            HonestStatusBadge("\(viewModel.cloudEgressBytes) B CLOUD", level: .verified)
+            Button {
+                viewModel.refreshAll()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(SelfwarePalette.chromeAccentInk)
+            .accessibilityLabel("Refresh Workspace SCM")
+
+            if let onClose {
+                Button("Done", action: onClose)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                    .accessibilityLabel("Close Workspace SCM")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(SelfwarePalette.panel)
+    }
+
+    private var workspaceSelectorCard: some View {
+        cardContainer {
+            HStack {
+                Text("ISOLATED VAULT WORKSPACES")
+                    .font(.caption.monospaced().weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                Spacer()
+                HonestStatusBadge("\(viewModel.workspaces.count) WORKSPACE(S)", level: .info)
+            }
+
+            if !viewModel.workspaces.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(viewModel.workspaces) { ws in
+                            let selected = (ws.workspaceId == viewModel.selectedWorkspaceId)
+                            Button {
+                                viewModel.switchWorkspace(ws.workspaceId)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Text(ws.workspaceId)
+                                        .font(.caption.monospaced().weight(selected ? .bold : .medium))
+                                    Text("(\(ws.activeBranch))")
+                                        .font(.caption2.monospaced())
+                                }
+                                .foregroundStyle(selected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.textSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(selected ? SelfwarePalette.chromeAccent.opacity(0.16) : SelfwarePalette.panelAlt)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .strokeBorder(
+                                            selected ? SelfwarePalette.chromeAccent : SelfwarePalette.hairline,
+                                            lineWidth: selected ? 1.25 : 1
+                                        )
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("new_workspace_id", text: $viewModel.newWorkspaceId)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption.monospaced())
+                    .accessibilityLabel("New workspace identifier")
+                Button("Create") {
+                    viewModel.createWorkspace()
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .tint(SelfwarePalette.chromeAccentInk)
+            }
+        }
+    }
+
+    private var branchAndCommitCard: some View {
+        cardContainer {
+            HStack {
+                Text("BRANCHES & CHECKPOINT COMMIT")
+                    .font(.caption.monospaced().weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                Spacer()
+                if let ws = viewModel.currentWorkspace {
+                    HonestStatusBadge(ws.dirty ? "DIRTY" : "CLEAN", level: ws.dirty ? .partial : .verified)
+                }
+            }
+
+            if let ws = viewModel.currentWorkspace {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(ws.branches, id: \.self) { branch in
+                            let active = (branch == ws.activeBranch)
+                            Button {
+                                viewModel.switchBranch(branch)
+                            } label: {
+                                Text(branch)
+                                    .font(.caption.monospaced().weight(active ? .bold : .regular))
+                                    .foregroundStyle(active ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.textSecondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(active ? SelfwarePalette.statusVerified.opacity(0.14) : SelfwarePalette.panelAlt)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("new-branch-name", text: $viewModel.newBranchName)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption.monospaced())
+                Button("Branch") {
+                    viewModel.createBranch()
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .tint(SelfwarePalette.chromeAccentInk)
+            }
+
+            HStack(spacing: 8) {
+                TextField("Commit checkpoint message", text: $viewModel.commitMessageInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                Button("Commit") {
+                    viewModel.commitChanges()
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .tint(SelfwarePalette.chromeAccentInk)
+            }
+        }
+    }
+
+    private var fileExplorerAndEditorCard: some View {
+        cardContainer {
+            HStack {
+                Text("ENCRYPTED WORKSPACE FILES (\(viewModel.files.count))")
+                    .font(.caption.monospaced().weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                Spacer()
+                HonestStatusBadge("AES-256-GCM", level: .verified)
+            }
+
+            if viewModel.files.isEmpty {
+                Text("No files in this workspace yet. Write an encrypted file below.")
+                    .font(.caption)
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+            } else {
+                ForEach(viewModel.files) { entry in
+                    Button {
+                        viewModel.readFile(relPath: entry.relPath)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.relPath)
+                                    .font(.caption.monospaced().weight(.semibold))
+                                    .foregroundStyle(SelfwarePalette.textPrimary)
+                                Text("sha256: \(entry.sha256.prefix(16))... · \(entry.sizeBytes) B")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(SelfwarePalette.textMuted)
+                            }
+                            Spacer()
+                            Text("Read")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        }
+                        .padding(8)
+                        .background(SelfwarePalette.panelAlt)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            TextField("Relative path (e.g. lab_notes/visit.md)", text: $viewModel.filePathInput)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption.monospaced())
+
+            TextEditor(text: $viewModel.fileContentInput)
+                .font(.caption.monospaced())
+                .frame(minHeight: 84)
+                .padding(6)
+                .background(SelfwarePalette.panelAlt)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            Button("Encrypt & Write File") {
+                viewModel.writeFile()
+            }
+            .font(.caption.weight(.semibold))
+            .frame(maxWidth: .infinity)
+            .buttonStyle(.borderedProminent)
+            .tint(SelfwarePalette.chromeAccentInk)
+        }
+    }
+
+    private var commitHistoryCard: some View {
+        cardContainer {
+            HStack {
+                Text("VAULT SCM COMMIT LOG & ROLLBACK")
+                    .font(.caption.monospaced().weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                Spacer()
+                HonestStatusBadge("\(viewModel.commits.count) COMMIT(S)", level: .info)
+            }
+
+            if viewModel.commits.isEmpty {
+                Text("No commits recorded on this branch yet.")
+                    .font(.caption)
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+            } else {
+                ForEach(viewModel.commits) { commit in
+                    HStack(alignment: .center, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(commit.commitId.prefix(10)) · \(commit.message)")
+                                .font(.caption.monospaced().weight(.semibold))
+                                .foregroundStyle(SelfwarePalette.textPrimary)
+                            Text("branch=\(commit.branch) · files=\(commit.fileCount)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(SelfwarePalette.textMuted)
+                        }
+                        Spacer()
+                        Button("Rollback") {
+                            viewModel.rollback(to: commit.commitId)
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .tint(SelfwarePalette.statusPartialInk)
+                    }
+                    .padding(8)
+                    .background(SelfwarePalette.panelAlt)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+            }
+        }
+    }
+
+    private func cardContainer<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            content()
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(SelfwarePalette.panel)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func bannerText(_ text: String, isError: Bool) -> some View {
+        Text(text)
+            .font(.caption.monospaced())
+            .foregroundStyle(isError ? SelfwarePalette.statusBlockedInk : SelfwarePalette.statusVerifiedInk)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background((isError ? SelfwarePalette.statusBlocked : SelfwarePalette.statusVerified).opacity(0.10))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+}

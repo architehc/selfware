@@ -65,6 +65,15 @@ var targets: [Target] = [
         linkerSettings: [
             .linkedFramework("Security"),
             .linkedFramework("Foundation"),
+            .linkedFramework("CryptoKit"),
+            .linkedFramework("AVFoundation"),
+            .linkedFramework("LocalAuthentication"),
+            .linkedFramework("CoreBluetooth"),
+            .linkedFramework("CoreLocation"),
+            .linkedFramework("UIKit", .when(platforms: [.iOS])),
+            .linkedFramework("CoreMotion", .when(platforms: [.iOS])),
+            .linkedFramework("CoreHaptics", .when(platforms: [.iOS])),
+            .linkedFramework("CoreNFC", .when(platforms: [.iOS])),
         ]
     ),
     .target(

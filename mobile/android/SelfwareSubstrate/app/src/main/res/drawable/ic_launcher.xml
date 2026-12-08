@@ -14,16 +14,16 @@
         android:strokeColor="#212830"
         android:strokeWidth="2.5"
         android:pathData="M54,18a36,36 0,1 0,0 72a36,36 0,1 0,0 -72z" />
-    <!-- Selfware Amber voice morph orb ring -->
+    <!-- Steel-Cobalt voice morph orb ring -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#E07A24"
+        android:strokeColor="#3B82F6"
         android:strokeWidth="5"
         android:pathData="M54,28a26,26 0,1 0,0 52a26,26 0,1 0,0 -52z" />
-    <!-- Gold acoustic voice-morph bars -->
+    <!-- Chalk acoustic voice-morph bars -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#F59E0B"
+        android:strokeColor="#F1F5F9"
         android:strokeWidth="5"
         android:strokeLineCap="round"
         android:pathData="M42,48 L42,60 M54,39 L54,69 M66,48 L66,60" />

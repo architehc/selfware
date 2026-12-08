@@ -287,9 +287,10 @@ impl HardwareProfile {
         match self.cpu_isa {
             CpuIsa::X86Avx512Vnni => AcceleratorBackend::CpuX86Avx512,
             CpuIsa::X86Avx2Fma => AcceleratorBackend::CpuX86Avx2,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm => {
-                AcceleratorBackend::CpuArm64Neon
-            }
+            CpuIsa::Arm64Neon
+            | CpuIsa::Arm64NeonDotProd
+            | CpuIsa::Arm64NeonI8mm
+            | CpuIsa::Arm64Sme2 => AcceleratorBackend::CpuArm64Neon,
             CpuIsa::Scalar => AcceleratorBackend::CpuPortable,
         }
     }
@@ -907,7 +908,10 @@ pub fn synthetic_compute_backends_for_profile(hw: &HardwareProfile) -> Vec<Compu
     let simd_width = match hw.cpu_isa {
         CpuIsa::X86Avx512Vnni => 16,
         CpuIsa::X86Avx2Fma => 8,
-        CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm => 4,
+        CpuIsa::Arm64Neon
+        | CpuIsa::Arm64NeonDotProd
+        | CpuIsa::Arm64NeonI8mm
+        | CpuIsa::Arm64Sme2 => 4,
         CpuIsa::Scalar => 1,
     };
 

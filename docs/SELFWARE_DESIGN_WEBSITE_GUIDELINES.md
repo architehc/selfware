@@ -1,7 +1,7 @@
 # `selfware.design` Redesign Guidelines — From AI Slop to Evidence-Backed Systems Engineering
 
 **Status:** Canonical Redesign Specification for `https://selfware.design`  
-**Target Release:** `selfware v0.9.9`  
+**Target Release:** `selfware v0.9.15` · `selfware-mobile v0.10.0-alpha.1`  
 **Governing Principles:** [`AGENTS.md`](../AGENTS.md) Rule 1 (Stop-the-line), Rule 3 (Honest status over optimistic success), Rule 4 (Measured, not estimated), Rule 5 (Sweep the bug class)
 
 ---
@@ -110,53 +110,89 @@ The current combination of `Instrument Serif` + `Newsreader` italics screams "20
 ```
 
 - **Never use italic serif words inside headings** (e.g., delete `<em>your</em>`, `<em>no one</em>`, `<em>emerge</em>`, `<em>see.</em>`).
-- **Keep body copy between `60ch` and `72ch`** with `line-height: 1.6` and `#c9d1d9` on `#0b0d10` (WCAG AAA contrast `> 11:1`, replacing the low-contrast `#7a7567` / `#8a8272` muted olive grays on the current site).
+- **Keep body copy between `60ch` and `72ch`** with `line-height: 1.6` and high-contrast ink (`#0D1117` on `#F8F9FA` in Architectural Light; `#F3F5F8` on `#0A0C0F` in Studio Carbon Dark — WCAG AAA contrast, replacing the low-contrast `#7a7567` / `#8a8272` muted olive grays on the legacy site).
 
-### 3.2 Color Tokens (Workshop Obsidian + Amber Signal + Semantic Receipt States)
+### 3.2 Color Tokens ("Less Phi" — Architectural Light + Studio Carbon Dark)
 
-Replace the murky olive-green (`#0c0f08`) and washed-out tan (`#D4A373`) with crisp obsidian slate surfaces, exposed `1px` structural borders, and the exact Amber/Copper tokens used by `Phi` ([`src/evolve/web/phi/phi_fox.js`](../src/evolve/web/phi/phi_fox.js)):
+Replace the murky olive-green (`#0c0f08`), washed-out tan (`#D4A373`), and amber-flooded UI chrome with a dual-theme **Architectural Paper (Light)** + **Studio Carbon (Dark)** system with Cool Steel-Cobalt primary accents (`#2563EB` / `#60A5FA`), instant Sun/Moon toggle, and `prefers-color-scheme` support.
+
+> **Less-Phi Chrome & 17-Place × 10-Era Atlas Rule:** Keep warm fox tones (`#D4A373`, `#B87333`, `#FFF2DF`) **strictly confined** to the small optional interactive `Phi` vector specimen and the mobile Floating Phi Orb preview — never flood headers, hero gradients, buttons, active tabs, or structural borders with orange/amber or purple SaaS gradients. **Zurich × 2026** serves as the crisp architectural default, while users may switch orthogonally across **17 real places** (`Mostar, Kupres, Blidinje, Čvrsnica` · `Makarska, Dubrovnik, Split` · `Vienna, Zurich, Innsbruck, Salzburg` · `London, New York, Miami, San Francisco, Virginia, NY Upstate`) × **10 historical typography eras** (`1890s` through `1980s` + `2026`) × **2 polarities** (`Paper Light` / `Ink Dark`), preserving WCAG AA/AAA (`>= 7:1` primary text) in every combination.
 
 ```css
-:root {
+/* Architectural Light (Default: Architectural Paper) */
+:root,
+[data-theme="light"] {
   /* Surfaces */
-  --bg-canvas:      #0a0c0e;   /* Deep carbon slate */
-  --bg-panel:       #101418;   /* Elevated card / terminal surface */
-  --bg-panel-alt:   #151a1f;   /* Table header / code gutter */
-  --border-hairline:#212830;   /* Exposed 1px structural grid line */
-  --border-focus:   #d97706;   /* Amber active border */
+  --bg-canvas:        #F8F9FA;   /* Architectural paper */
+  --bg-surface:       #FFFFFF;   /* Primary datasheet panel */
+  --bg-surface-alt:   #F1F4F8;   /* Table header / code gutter */
+  --border-hairline:  #DCE2EA;   /* Exposed 1px structural grid line */
 
   /* Typography */
-  --text-primary:   #f0f4f8;   /* Crisp off-white (contrast 16.5:1) */
-  --text-secondary: #9fb0c0;   /* Technical prose (contrast 8.4:1) */
-  --text-muted:     #6e7f91;   /* Captions, line numbers (contrast 4.7:1) */
+  --ink-primary:      #0D1117;   /* Primary architectural ink */
+  --ink-secondary:    #475569;   /* Technical prose */
+  --ink-muted:        #64748B;   /* Captions, line numbers */
 
-  /* Brand & Mascot (Phi Mathematical Palette) */
-  --phi-amber:      #e07a24;   /* Primary brand accent & Phi coat */
-  --phi-copper:     #b85618;   /* Secondary structural accent */
-  --phi-cream:      #f6ede2;   /* High-emphasis callout */
-  --phi-gold:       #f59e0b;   /* Golden-ratio spiral / Lean proof highlight */
+  /* Primary Accent (Cool Steel-Cobalt) */
+  --accent-primary:   #2563EB;   /* Links, active tabs, focus, data bars */
+  --accent-hover:     #1D4ED8;
+  --accent-subtle:    rgba(37, 99, 235, 0.08);
 
   /* Honest Status Badges (AGENTS.md Rule 3) */
-  --status-verified-bg: rgba(46, 160, 67, 0.14);
-  --status-verified-fg: #3fb950;
-  --status-partial-bg:  rgba(210, 153, 34, 0.14);
-  --status-partial-fg:  #d29922;
-  --status-blocked-bg:  rgba(248, 81, 73, 0.14);
-  --status-blocked-fg:  #f85149;
-  --status-info-bg:     rgba(56, 139, 253, 0.14);
-  --status-info-fg:     #58a6ff;
+  --status-verified-fg: #059669;
+  --status-verified-bg: rgba(5, 150, 105, 0.10);
+  --status-partial-fg:  #B45309;
+  --status-partial-bg:  rgba(180, 83, 9, 0.10);
+  --status-blocked-fg:  #DC2626;
+  --status-blocked-bg:  rgba(220, 38, 38, 0.10);
+  --status-info-fg:     #2563EB;
+  --status-info-bg:     rgba(37, 99, 235, 0.10);
+
+  /* Confined Phi Specimen Only (never for global UI chrome) */
+  --phi-specimen-fur:   #D4A373;
+  --phi-specimen-tail:  #B87333;
+  --phi-specimen-cream: #FFF2DF;
+}
+
+/* Studio Carbon (Dark) */
+[data-theme="dark"] {
+  /* Surfaces */
+  --bg-canvas:        #0A0C0F;   /* Studio carbon */
+  --bg-surface:       #111418;   /* Elevated datasheet card / console */
+  --bg-surface-alt:   #161B22;   /* Table header / code gutter */
+  --border-hairline:  #1F2630;   /* Exposed 1px structural grid line */
+
+  /* Typography */
+  --ink-primary:      #F3F5F8;   /* High-contrast off-white */
+  --ink-secondary:    #9BA7B8;   /* Technical prose */
+  --ink-muted:        #64748B;   /* Captions, metadata */
+
+  /* Primary Accent (Cool Steel-Cobalt) */
+  --accent-primary:   #60A5FA;   /* Links, active tabs, focus, data bars */
+  --accent-hover:     #3B82F6;
+  --accent-subtle:    rgba(96, 165, 250, 0.12);
+
+  /* Honest Status Badges (AGENTS.md Rule 3) */
+  --status-verified-fg: #34D399;
+  --status-verified-bg: rgba(52, 211, 153, 0.14);
+  --status-partial-fg:  #FBBF24;
+  --status-partial-bg:  rgba(251, 191, 36, 0.14);
+  --status-blocked-fg:  #F87171;
+  --status-blocked-bg:  rgba(248, 113, 113, 0.14);
+  --status-info-fg:     #60A5FA;
+  --status-info-bg:     rgba(96, 165, 250, 0.14);
 }
 ```
 
 ### 3.3 Layout & Structural Grid
-- **Exposed Blueprint Grid**: Use a `max-width: 1200px` container with visible `1px solid var(--border-hairline)` cell boundaries (inspired by technical datasheets and IC pinout manuals) instead of floating cards swimming in blurry radial gradients.
+- **Exposed Blueprint Grid**: Use a `max-width: 1240px` container with visible `1px solid var(--border-hairline)` cell boundaries (inspired by Oxide Computer, TigerBeetle, Linear engineering specs, Stripe Docs, and Swiss architectural manuals) instead of floating cards swimming in blurry radial gradients.
 - **Delete**:
   - Floating background `<canvas id="particles">`
   - Scroll-jacking fade-ins (`[data-fade]` starting at `opacity: 0; transform: translateY(28px)`) — content should be immediately visible and scannable without waiting for `IntersectionObserver`.
   - Right-hand floating `.nav-dots` and bottom-right `.sticky-cta` popups.
 - **Keep & Upgrade**:
   - A single sticky top navigation bar (`height: 52px`, `border-bottom: 1px solid var(--border-hairline)`) with:
-    `[Phi Icon] selfware v0.9.9` · `Proofs (Lean 4)` · `Grounded Review` · `Boundary Lab` · `Evolve & Context` · `Benchmarks` · `Hardware Fit` · `[GitHub ↗]` · `[Crates.io ↗]`
+    `[Phi Icon] selfware v0.9.15` · `Surfaces` · `Benchmarks` · `Lean 4 Proofs` · `Peripherals HAL` · `Micro-Apps` · `Boundaries` · `[Light / Dark Toggle]` · `[GitHub ↗]` · `[Crates.io ↗]`
 
 ---
 
@@ -432,19 +468,19 @@ Give engineers the exact CLI contract they need to wire `selfware` into scripts,
 When deploying the redesigned `index.html`, replace the stale `0.9.7` metadata in `<head>` with:
 
 ```html
-<title>Selfware v0.9.9 — Local-First Agentic Coding in Rust, Proved in Lean 4</title>
-<meta name="description" content="Open-source Rust coding agent for local GPUs (SGLang, vLLM, llama.cpp, MLX, Ollama). 11 Lean 4 formal specifications (395 bisimulation rows), line-verified code review citations, zero-egress artifact harness, and 4-gate recursive self-improvement.">
+<title>Selfware v0.9.15 — Local-First Agentic Coding & Sovereign Mobile Substrate, Proved in Lean 4</title>
+<meta name="description" content="Open-source Rust coding agent and pure-Rust on-device mobile substrate (iOS & Android). 11 Lean 4 formal specifications (681 theorems, 1,063 decision rows), real-silicon Metal/ARMv9/Vulkan benchmarks, 12 zero-trust phone peripherals, and 0 B cloud egress.">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   "name": "Selfware",
-  "softwareVersion": "0.9.9",
+  "softwareVersion": "0.9.15",
   "applicationCategory": "DeveloperApplication",
-  "operatingSystem": "Linux, macOS, Windows",
+  "operatingSystem": "Linux, macOS, Windows, iOS, Android",
   "license": "https://opensource.org/licenses/MIT",
   "codeRepository": "https://github.com/architehc/selfware",
-  "programmingLanguage": ["Rust", "Lean 4"],
+  "programmingLanguage": ["Rust", "Lean 4", "Swift", "Kotlin"],
   "downloadUrl": "https://crates.io/crates/selfware",
   "offers": {
     "@type": "Offer",
@@ -460,12 +496,12 @@ When deploying the redesigned `index.html`, replace the stale `0.9.7` metadata i
 ## 7. Pre-Deploy Verification Gate for `selfware.design`
 
 Before publishing any update to `selfware.design`, verify:
-1. **Version Sync**: `softwareVersion` in `index.html` matches `version` in [`Cargo.toml`](../Cargo.toml) (`0.9.9`).
-2. **Proof Count Sync**: The Lean 4 table row counts match `./scripts/check_formal.sh` (`1,056` total rows across `10` JSON tables, `670` theorems across `11` `.lean` files, `395` rows in `formal/phi_arena_trust_table.json`).
-3. **Zero Fake Timers**: `grep -E 'iterScores|gol-reseed|WOLFRAM' index.html` returns `0` matches.
+1. **Version Sync**: `softwareVersion` in `index.html` matches `version` in [`Cargo.toml`](../Cargo.toml) (`0.9.15`) and mobile substrate matches [`crates/selfware-mobile/Cargo.toml`](../crates/selfware-mobile/Cargo.toml) (`0.10.0-alpha.1`).
+2. **Proof Count Sync**: The Lean 4 table row counts match `./scripts/check_formal.sh` (`1,063` total rows across `10` JSON tables, `681` theorems across `11` `.lean` files / `14,988` LOC, `402` rows in `formal/phi_arena_trust_table.json`).
+3. **Zero Fake Timers**: `grep -E 'iterScores|gol-reseed|WOLFRAM|setTimeout' website/app.js website/index.html` returns `0` fake telemetry timers.
 4. **Zero Unattributed Quotes**: No anonymous testimonial cards (`"S"`, `"M"`, `"S"`) exist in the DOM.
-5. **Zero External Font/Tracker Leaks**: Remove `fonts.googleapis.com` / `fonts.gstatic.com` `<link>` tags (`L23–29`) and replace the `🦊` emoji favicon (`L20`) with [`design/mascot/selfware-phi-icon.svg`](../design/mascot/selfware-phi-icon.svg).
-6. **Contrast & Reduced Motion**: All body text meets WCAG AA (`>= 7:1` for primary prose), and `prefers-reduced-motion: reduce` disables all non-essential transitions.
+5. **Zero Tracker Leaks & Historical Font Discipline**: Zero analytics/trackers; load only the curated historical typography revivals with `display=swap` + offline system serif/slab/sans/mono fallbacks, and use [`website/assets/selfware-phi-icon.svg`](../website/assets/selfware-phi-icon.svg) instead of an emoji favicon.
+6. **Dual-Theme Contrast & Reduced Motion**: Both Architectural Light (`#F8F9FA`) and Studio Carbon Dark (`#0A0C0F`) meet WCAG AA/AAA (`>= 7:1` for primary prose), warm fox tones remain confined to the subtle Phi specimen, and `prefers-reduced-motion: reduce` disables non-essential transitions.
 
 ---
 

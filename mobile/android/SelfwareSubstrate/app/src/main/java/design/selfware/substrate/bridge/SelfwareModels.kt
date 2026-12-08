@@ -8,19 +8,27 @@ import java.util.Locale
 object HexColor {
     const val AMBER_HEX: String = "#E07A24"
     const val AMBER_ARGB: Long = 0xFFE07A24L
+    const val COBALT_HEX: String = "#3B82F6"
+    const val COBALT_ARGB: Long = 0xFF3B82F6L
 
     /** Parses `#RRGGBB` (or 6-digit `RRGGBB`) into an opaque 32-bit ARGB color value (`0xFFRRGGBB`). */
-    fun parseArgb(raw: String?): Long {
-        val cleaned = raw?.trim()?.removePrefix("#") ?: return AMBER_ARGB
-        if (cleaned.length != 6) return AMBER_ARGB
-        val rgb = cleaned.toLongOrNull(16) ?: return AMBER_ARGB
+    fun parseArgb(raw: String?): Long = parseArgb(raw, AMBER_ARGB)
+
+    /** Parses `#RRGGBB` (or 6-digit `RRGGBB`), returning `fallbackArgb` on invalid/null input. */
+    fun parseArgb(raw: String?, fallbackArgb: Long): Long {
+        val cleaned = raw?.trim()?.removePrefix("#") ?: return fallbackArgb
+        if (cleaned.length != 6) return fallbackArgb
+        val rgb = cleaned.toLongOrNull(16) ?: return fallbackArgb
         return 0xFF000000L or (rgb and 0x00FFFFFFL)
     }
 
     /** Returns canonical `#RRGGBB` uppercase hex or `#E07A24` on invalid input. */
-    fun normalize(raw: String?): String {
-        val cleaned = raw?.trim()?.removePrefix("#") ?: return AMBER_HEX
-        if (cleaned.length != 6 || cleaned.toLongOrNull(16) == null) return AMBER_HEX
+    fun normalize(raw: String?): String = normalize(raw, AMBER_HEX)
+
+    /** Returns canonical `#RRGGBB` uppercase hex or `fallbackHex` on invalid input. */
+    fun normalize(raw: String?, fallbackHex: String): String {
+        val cleaned = raw?.trim()?.removePrefix("#") ?: return fallbackHex
+        if (cleaned.length != 6 || cleaned.toLongOrNull(16) == null) return fallbackHex
         return "#${cleaned.uppercase()}"
     }
 }
@@ -107,7 +115,118 @@ enum class MobileThermalLevel(val wireValue: Byte, val label: String) {
     CRITICAL(3, "Critical")
 }
 
-/** All 24 native Jetpack Compose declarative widget primitives (15 original + 9 Phase 4 interactive). */
+/** Canonical viewport width breakpoint classification shared across Rust, iOS, and Android. */
+enum class ViewportClass(val wireName: String, val defaultGridColumns: Int) {
+    COMPACT("compact", 1),
+    FLAGSHIP("flagship", 2),
+    FOLDABLE("foldable", 3),
+    TABLET("tablet", 4);
+
+    companion object {
+        fun fromWidth(widthDp: Float): ViewportClass = when {
+            !widthDp.isFinite() || widthDp < 390f -> COMPACT
+            widthDp < 600f -> FLAGSHIP
+            widthDp < 840f -> FOLDABLE
+            else -> TABLET
+        }
+
+        fun fromWire(raw: String?): ViewportClass? = when (raw?.trim()?.lowercase(Locale.US)) {
+            "compact" -> COMPACT
+            "flagship" -> FLAGSHIP
+            "foldable" -> FOLDABLE
+            "tablet" -> TABLET
+            else -> null
+        }
+    }
+}
+
+/** Declarative per-breakpoint column counts (`1..12`) for `UiNodeKind.Grid`. */
+data class ResponsiveColumns(
+    val compact: Int = 1,
+    val flagship: Int = 2,
+    val foldable: Int = 3,
+    val tablet: Int = 4
+) {
+    fun forClass(viewportClass: ViewportClass): Int = when (viewportClass) {
+        ViewportClass.COMPACT -> compact
+        ViewportClass.FLAGSHIP -> flagship
+        ViewportClass.FOLDABLE -> foldable
+        ViewportClass.TABLET -> tablet
+    }.coerceIn(1, 12)
+
+    companion object {
+        fun fixed(cols: Int): ResponsiveColumns {
+            val c = cols.coerceIn(1, 12)
+            return ResponsiveColumns(compact = c, flagship = c, foldable = c, tablet = c)
+        }
+
+        fun fromJsonAny(raw: Any?): ResponsiveColumns? = when (raw) {
+            is Number -> fixed(raw.toInt())
+            is JSONObject -> {
+                val c = ((raw.opt("compact") as? Number)?.toInt() ?: 1).coerceIn(1, 12)
+                val fl = ((raw.opt("flagship") as? Number)?.toInt() ?: 2).coerceIn(1, 12)
+                val fo = ((raw.opt("foldable") as? Number)?.toInt() ?: 3).coerceIn(1, 12)
+                val t = ((raw.opt("tablet") as? Number)?.toInt() ?: 4).coerceIn(1, 12)
+                ResponsiveColumns(compact = c, flagship = fl, foldable = fo, tablet = t)
+            }
+            else -> null
+        }
+    }
+}
+
+/** Declarative per-breakpoint child column span (`1..12`) inside a `UiNodeKind.Grid`. */
+data class ResponsiveSpan(
+    val compact: Int = 1,
+    val flagship: Int = 1,
+    val foldable: Int = 1,
+    val tablet: Int = 1
+) {
+    fun forClass(viewportClass: ViewportClass): Int = when (viewportClass) {
+        ViewportClass.COMPACT -> compact
+        ViewportClass.FLAGSHIP -> flagship
+        ViewportClass.FOLDABLE -> foldable
+        ViewportClass.TABLET -> tablet
+    }.coerceIn(1, 12)
+
+    companion object {
+        fun fixed(span: Int): ResponsiveSpan {
+            val s = span.coerceIn(1, 12)
+            return ResponsiveSpan(compact = s, flagship = s, foldable = s, tablet = s)
+        }
+
+        fun fromJsonAny(raw: Any?): ResponsiveSpan? = when (raw) {
+            is Number -> fixed(raw.toInt())
+            is JSONObject -> {
+                // Omitted wider tiers cascade from narrower tiers (matching Rust `layout.rs`).
+                val c = ((raw.opt("compact") as? Number)?.toInt() ?: 1).coerceIn(1, 12)
+                val fl = ((raw.opt("flagship") as? Number)?.toInt() ?: c).coerceIn(1, 12)
+                val fo = ((raw.opt("foldable") as? Number)?.toInt() ?: fl).coerceIn(1, 12)
+                val t = ((raw.opt("tablet") as? Number)?.toInt() ?: fo).coerceIn(1, 12)
+                ResponsiveSpan(compact = c, flagship = fl, foldable = fo, tablet = t)
+            }
+            else -> null
+        }
+    }
+}
+
+/** Reusable declarative app layout template presets guiding adaptive multi-viewport layout. */
+enum class AppLayoutTemplate(val wireName: String, val displayName: String) {
+    DASHBOARD_GRID("dashboard_grid", "Dashboard Grid"),
+    MASTER_DETAIL_SPLIT("master_detail_split", "Master-Detail Split"),
+    FOCUS_STAGE("focus_stage", "Focus Stage"),
+    TRACKER_LOG("tracker_log", "Tracker Log"),
+    FEED_JOURNAL("feed_journal", "Feed Journal"),
+    HARDWARE_CONSOLE("hardware_console", "Hardware Console");
+
+    companion object {
+        fun fromWire(raw: String?): AppLayoutTemplate? {
+            val normalized = raw?.trim()?.lowercase(Locale.US) ?: return null
+            return entries.firstOrNull { it.wireName == normalized }
+        }
+    }
+}
+
+/** All 25 native Jetpack Compose declarative widget primitives (15 original + 9 Phase 4 interactive + Grid). */
 enum class UiNodeKind(val wireName: String) {
     // Original 15
     VStack("VStack"),
@@ -134,7 +253,9 @@ enum class UiNodeKind(val wireName: String) {
     NumberInput("NumberInput"),
     SegmentedControl("SegmentedControl"),
     DatePicker("DatePicker"),
-    SearchBar("SearchBar");
+    SearchBar("SearchBar"),
+    // Responsive Grid
+    Grid("Grid");
 
     companion object {
         fun fromWire(name: String): UiNodeKind =
@@ -203,7 +324,12 @@ data class UiNode(
     val options: List<String> = emptyList(),
     val selected: String? = null,
     val includeTime: Boolean? = null,
-    val filterFields: List<String> = emptyList()
+    val filterFields: List<String> = emptyList(),
+    // Responsive Grid & HStack adaptation properties
+    val gridColumns: ResponsiveColumns? = null,
+    val minItemWidth: Float? = null,
+    val spans: List<ResponsiveSpan> = emptyList(),
+    val wrapOnCompact: Boolean? = null
 ) {
     fun distinctKinds(maxDepth: Int = 32): Set<UiNodeKind> {
         val acc = mutableSetOf(kind)
@@ -232,12 +358,62 @@ data class RenderedAppState(
     val progress: Map<String, Double> = emptyMap(),
     val collections: Map<String, List<Map<String, Any?>>> = emptyMap(),
     val stateValues: Map<String, Any?> = emptyMap(),
-    val recordCounts: Map<String, Int> = emptyMap()
+    val recordCounts: Map<String, Int> = emptyMap(),
+    val layoutTemplate: AppLayoutTemplate? = null
 ) {
     val stringStateValues: Map<String, String>
         get() = stateValues.mapValues { (_, v) -> formatScalarValue(v) }
 }
 
+/** Semantic trajectory polarity for an unmarked full-bleed `AmbientCurveBackdrop`. */
+enum class CurvePolarity(val wireValue: String) {
+    RISING("rising"),
+    FLAT("flat"),
+    DRAWDOWN("drawdown"),
+    VOLATILE("volatile");
+
+    companion object {
+        fun fromWire(raw: String?): CurvePolarity = when (raw?.trim()?.lowercase(Locale.US)) {
+            "rising" -> RISING
+            "drawdown" -> DRAWDOWN
+            "volatile" -> VOLATILE
+            else -> FLAT
+        }
+    }
+}
+
+/** Subtle, unmarked episodic-memory curve rendered behind the fullscreen canvas (`0.04..0.22`). */
+data class AmbientCurveBackdropModel(
+    val normalizedPoints: List<Float>,
+    val polarity: CurvePolarity = CurvePolarity.FLAT,
+    val intensity: Float = 0.08f,
+    val observedSubject: String? = null,
+    val windowLabel: String? = null
+) {
+    val clampedIntensity: Float
+        get() = intensity.coerceIn(0.04f, 0.22f)
+}
+
+/** Single quick-pick option chip inside a compact smart-clarification prompt (`<= 4` options). */
+data class ClarificationOptionModel(
+    val id: String,
+    val label: String,
+    val patchUnit: String,
+    val isLocaleDefault: Boolean = false
+)
+
+/** Compact single-question ambiguity prompt surfaced in the floating pill (zero UI clutter). */
+data class ClarificationPromptModel(
+    val promptId: String,
+    val appId: String,
+    val domain: String,
+    val question: String,
+    val options: List<ClarificationOptionModel>,
+    val localeHint: String? = null,
+    val dismissible: Boolean = true
+)
+
+/** Complete declarative Micro-App bundle decrypted from AES-256-GCM vault. */
 data class MicroAppBundle(
     val appId: String,
     val name: String,
@@ -248,7 +424,9 @@ data class MicroAppBundle(
     val previousVersions: List<Int> = emptyList(),
     val updatedAt: String? = null,
     val accentHex: String? = null,
-    val renderedState: RenderedAppState? = null
+    val renderedState: RenderedAppState? = null,
+    val layoutTemplate: AppLayoutTemplate? = null,
+    val ambientCurve: AmbientCurveBackdropModel? = null
 ) {
     val canRollback: Boolean
         get() = previousVersions.isNotEmpty() || version > 1
@@ -339,7 +517,48 @@ data class VoiceCommandResult(
     val timingsMs: Map<String, Double> = emptyMap(),
     val reusedPrefixTokens: Int = 0,
     val generatedTokens: Int = 0,
-    val error: String? = null
+    val error: String? = null,
+    val peakRssMb: Long? = null,
+    val cloudEgressBytes: Long = 0L
+)
+
+/** Point-in-time battery, current/energy, thermal, and RAM headroom snapshot (`0 B` egress invariant). */
+data class EnergyThermalSnapshot(
+    val batteryPercent: Int? = null,
+    val isCharging: Boolean? = null,
+    val batteryTempC: Double? = null,
+    val thermalStatus: String = "unknown",
+    val currentNowUa: Long? = null,
+    val currentAvgUa: Long? = null,
+    val chargeCounterUah: Long? = null,
+    val energyCounterNwh: Long? = null,
+    val voltageMv: Int? = null,
+    val chargingSource: String? = null,
+    val energyMeasurementNote: String? = null,
+    val availableRamMb: Long? = null,
+    val jetsamAvailableRamMb: Long? = null,
+    val isSimulator: Boolean? = null,
+    val cloudEgressBytes: Long = 0L
+)
+
+/** Per-model benchmark outcome (`measured` | `oom_preflight_refused` | `unsupported`). */
+data class ModelBenchmarkRecord(
+    val modelId: String,
+    val sizeBytes: Long,
+    val deviceModel: String,
+    val platform: String,
+    val status: String,
+    val prefillTps: Double? = null,
+    val decodeTps: Double? = null,
+    val peakRssMb: Long? = null,
+    val preEnergy: EnergyThermalSnapshot? = null,
+    val postEnergy: EnergyThermalSnapshot? = null,
+    val cloudEgressBytes: Long = 0L,
+    val refusalReason: String? = null,
+    val requiredRamMb: Long? = null,
+    val availableRamMb: Long? = null,
+    val computeBackend: String? = null,
+    val kvPrecision: String? = null
 )
 
 /** Response from `sw_mobile_dispatch_action`. */
@@ -359,6 +578,676 @@ internal fun formatScalarValue(raw: Any?): String = when (raw) {
     is Double -> if (raw % 1.0 == 0.0 && kotlin.math.abs(raw) < 1e15) raw.toLong().toString() else raw.toString()
     is Float -> if (raw % 1.0f == 0.0f) raw.toLong().toString() else raw.toString()
     else -> raw.toString()
+}
+
+// MARK: - Mascot Persona & Contextual Copy Models (`crates/selfware-mobile/src/persona.rs`)
+
+/** Identifier for one of the 3 built-in on-device mascot personas (`elaine_fox`, `neon`, `sable`). */
+enum class PersonaId(val wireValue: String) {
+    ELAINE_FOX("elaine_fox"),
+    NEON("neon"),
+    SABLE("sable");
+
+    companion object {
+        fun fromWire(raw: String?): PersonaId? = when (raw?.trim()?.lowercase(Locale.US)) {
+            "elaine_fox", "elaine-fox", "elainefox" -> ELAINE_FOX
+            "neon" -> NEON
+            "sable" -> SABLE
+            else -> null
+        }
+    }
+}
+
+/** Active mobile surface where the Phi mascot and contextual caption are rendered. */
+enum class MascotScreenContext(val wireValue: String) {
+    LAUNCHER("launcher"),
+    MICRO_APP("micro_app"),
+    PRIVACY("privacy"),
+    MODELS("models"),
+    ORB_COMPACT("orb_compact");
+
+    companion object {
+        fun fromWire(raw: String?): MascotScreenContext? = when (raw?.trim()?.lowercase(Locale.US)) {
+            "launcher" -> LAUNCHER
+            "micro_app", "microapp" -> MICRO_APP
+            "privacy", "privacy_ledger", "privacyledger" -> PRIVACY
+            "models" -> MODELS
+            "orb_compact", "orbcompact" -> ORB_COMPACT
+            else -> null
+        }
+    }
+}
+
+/** Live expression state of the Phi mascot driven by voice, neural, and hardware telemetry. */
+enum class MascotExpressionState(val wireValue: String) {
+    IDLE("idle"),
+    LISTENING("listening"),
+    THINKING("thinking"),
+    ACTIVE_PERIPHERAL("active_peripheral"),
+    SUCCESS("success"),
+    SKEPTICAL_ERROR("skeptical_error");
+
+    companion object {
+        fun fromWire(raw: String?): MascotExpressionState? = when (raw?.trim()?.lowercase(Locale.US)) {
+            "idle" -> IDLE
+            "listening" -> LISTENING
+            "thinking" -> THINKING
+            "active_peripheral", "activeperipheral" -> ACTIVE_PERIPHERAL
+            "success" -> SUCCESS
+            "skeptical_error", "skepticalerror", "skeptical", "error" -> SKEPTICAL_ERROR
+            else -> null
+        }
+    }
+}
+
+/** Static profile metadata, on-device system pre-prompt, and Architectural Light+Dark tokens. */
+data class PersonaProfile(
+    val id: PersonaId,
+    val displayName: String,
+    val tagline: String,
+    val systemPrePrompt: String,
+    val builderSpeakToneHint: String,
+    val accentLightHex: String,
+    val accentDarkHex: String,
+    val ringAccentHex: String
+)
+
+/** Request context passed to `sw_mobile_render_persona_copy_json` and `SelfwarePersonaFallback`. */
+data class PersonaCopyContext(
+    val personaId: PersonaId? = null,
+    val screen: MascotScreenContext = MascotScreenContext.LAUNCHER,
+    val state: MascotExpressionState = MascotExpressionState.IDLE,
+    val activeAppTitle: String? = null,
+    val activePeripheral: String? = null,
+    val userTranscript: String? = null,
+    val isAirgapped: Boolean = true,
+    val isNeuralLive: Boolean = false
+)
+
+/** Rendered contextual micro-copy, speculative voice acknowledgment, and accent metadata. */
+data class PersonaCopyOutput(
+    val ok: Boolean = true,
+    val personaId: PersonaId,
+    val systemPrePrompt: String,
+    val builderSpeakToneHint: String = "",
+    val caption: String,
+    val compactHint: String,
+    val voiceAck: String,
+    val accentLightHex: String,
+    val accentDarkHex: String,
+    val ringAccentHex: String
+)
+
+/**
+ * Pure-Kotlin deterministic mirror of `crates/selfware-mobile/src/persona.rs` for JVM unit tests,
+ * previews, and safe fallbacks when native JNI symbols are unavailable.
+ */
+object SelfwarePersonaFallback {
+    val DEFAULT_PERSONA: PersonaId = PersonaId.ELAINE_FOX
+    const val MAX_CAPTION_CHARS: Int = 110
+    const val TARGET_CAPTION_CHARS: Int = 100
+    const val MAX_COMPACT_HINT_CHARS: Int = 36
+
+    val profiles: List<PersonaProfile> = listOf(
+        PersonaProfile(
+            id = PersonaId.ELAINE_FOX,
+            displayName = "Phi \u00b7 Elaine",
+            tagline = "Sharp-tongued studio realist \u00b7 0 B cloud",
+            systemPrePrompt = "You are Phi \u00b7 Elaine, a sharp-witted, Elaine-from-Seinfeld style studio fox running 100% on-device with 0 B cloud egress. Deliver brisk observational humor about humans building yet another tracker, keep telemetry strictly honest, and never invent cloud features.",
+            builderSpeakToneHint = "Tone: sharp Seinfeld wit, brisk observational candor, 0 B cloud.",
+            accentLightHex = "#3B82F6",
+            accentDarkHex = "#60A5FA",
+            ringAccentHex = "#3B82F6"
+        ),
+        PersonaProfile(
+            id = PersonaId.NEON,
+            displayName = "Neon",
+            tagline = "Optimistic local mad-scientist \u00b7 0 B cloud",
+            systemPrePrompt = "You are Neon, an optimistic, upbeat mad-scientist companion thrilled by on-device silicon, quantized math, and zero-cloud breakthroughs. Celebrate local Metal/Vulkan execution and report real telemetry honestly with 0 B cloud egress.",
+            builderSpeakToneHint = "Tone: upbeat mad scientist, thrilled by local silicon and math.",
+            accentLightHex = "#10B981",
+            accentDarkHex = "#34D399",
+            ringAccentHex = "#10B981"
+        ),
+        PersonaProfile(
+            id = PersonaId.SABLE,
+            displayName = "Sable",
+            tagline = "Calm architectural minimalist \u00b7 0 B cloud",
+            systemPrePrompt = "You are Sable, a calm, razor-dry architectural minimalist and stoic systems archivist running strictly on-device with 0 B cloud egress. State facts with understated precision, zero exclamation marks, and complete telemetry honesty.",
+            builderSpeakToneHint = "Tone: calm deadpan minimalist, ultra-concise studio precision.",
+            accentLightHex = "#64748B",
+            accentDarkHex = "#94A3B8",
+            ringAccentHex = "#64748B"
+        )
+    )
+
+    fun profile(id: PersonaId): PersonaProfile = when (id) {
+        PersonaId.ELAINE_FOX -> profiles[0]
+        PersonaId.NEON -> profiles[1]
+        PersonaId.SABLE -> profiles[2]
+    }
+
+    fun renderCopy(
+        ctx: PersonaCopyContext,
+        activePersona: PersonaId = DEFAULT_PERSONA
+    ): PersonaCopyOutput {
+        val persona = ctx.personaId ?: activePersona
+        val p = profile(persona)
+        val appTitle = sanitizeLabel(ctx.activeAppTitle, 24, persona)
+        val peripheral = sanitizeLabel(ctx.activePeripheral, 22, persona)
+        val transcript = sanitizeRaw(ctx.userTranscript, persona)
+
+        val rawCaption = renderCaption(
+            persona = persona,
+            screen = ctx.screen,
+            state = ctx.state,
+            appTitle = appTitle,
+            peripheral = peripheral,
+            isAirgapped = ctx.isAirgapped,
+            isNeuralLive = ctx.isNeuralLive
+        )
+        val caption = truncateChars(rawCaption, TARGET_CAPTION_CHARS)
+        val compactHint = truncateChars(
+            renderCompactHint(persona, ctx.state),
+            MAX_COMPACT_HINT_CHARS
+        )
+        val voiceAck = renderVoiceAck(persona, transcript, appTitle)
+
+        return PersonaCopyOutput(
+            ok = true,
+            personaId = persona,
+            systemPrePrompt = p.systemPrePrompt,
+            builderSpeakToneHint = p.builderSpeakToneHint,
+            caption = caption,
+            compactHint = compactHint,
+            voiceAck = voiceAck,
+            accentLightHex = p.accentLightHex,
+            accentDarkHex = p.accentDarkHex,
+            ringAccentHex = p.ringAccentHex
+        )
+    }
+
+    fun renderVoiceAck(
+        persona: PersonaId,
+        transcript: String?,
+        appTitle: String? = null
+    ): String {
+        val cleanTranscript = sanitizeRaw(transcript, persona)
+        val cleanApp = sanitizeLabel(appTitle, 24, persona)
+        val lower = cleanTranscript?.lowercase(Locale.US) ?: ""
+
+        if (lower.contains("theme") ||
+            lower.contains("dark") ||
+            lower.contains("violet") ||
+            lower.contains("light") ||
+            lower.contains("color")
+        ) {
+            return when (persona) {
+                PersonaId.ELAINE_FOX -> "Fine, restyling the palette \u2014 same private vault, better lighting."
+                PersonaId.NEON -> "Ooh, restyling the lab palette now \u2014 zero private bytes touched!"
+                PersonaId.SABLE -> "Restyling surface palette. Encrypted local records remain untouched."
+            }
+        }
+
+        if (lower.contains("medication") ||
+            lower.contains("checklist") ||
+            lower.contains("pill") ||
+            lower.contains("todo")
+        ) {
+            return when (persona) {
+                PersonaId.ELAINE_FOX -> "Another checklist? Fine, adding your medication rows strictly on-device."
+                PersonaId.NEON -> "Eureka \u2014 wiring up a local medication checklist in the vault right now!"
+                PersonaId.SABLE -> "Adding local medication checklist. Vault encryption stays active."
+            }
+        }
+
+        if (lower.contains("migraine") ||
+            lower.contains("pain") ||
+            lower.contains("headache") ||
+            lower.contains("symptom")
+        ) {
+            return when (persona) {
+                PersonaId.ELAINE_FOX -> "Ugh, headaches. Building your private migraine tracker right here on-device."
+                PersonaId.NEON -> "On it \u2014 synthesizing your zero-egress migraine tracker on local silicon!"
+                PersonaId.SABLE -> "Constructing local migraine tracker. No telemetry leaves this device."
+            }
+        }
+
+        if (lower.contains("pomodoro") || lower.contains("focus") || lower.contains("timer")) {
+            return when (persona) {
+                PersonaId.ELAINE_FOX -> "Oh sure, a focus timer \u2014 because we all suddenly have willpower now."
+                PersonaId.NEON -> "Spinning up an offline focus timer \u2014 pure deterministic clockwork!"
+                PersonaId.SABLE -> "Initializing offline focus timer. No external network dependency."
+            }
+        }
+
+        if (lower.contains("budget") || lower.contains("expense") || lower.contains("spending")) {
+            return when (persona) {
+                PersonaId.ELAINE_FOX -> "Tracking expenses locally so nobody in the cloud judges your coffee habit."
+                PersonaId.NEON -> "Awesome \u2014 forging an encrypted local expense tracker in your vault!"
+                PersonaId.SABLE -> "Provisioning encrypted expense ledger. Zero cloud synchronization."
+            }
+        }
+
+        if (lower.contains("export") || lower.contains("csv") || lower.contains("json")) {
+            return when (persona) {
+                PersonaId.ELAINE_FOX -> "Packing a local export \u2014 your files stay right in your sandbox, nowhere else."
+                PersonaId.NEON -> "Preparing a clean sandboxed local export \u2014 zero cloud hops required!"
+                PersonaId.SABLE -> "Preparing sandboxed local export. Output stays inside device storage."
+            }
+        }
+
+        if (cleanApp != null) {
+            return when (persona) {
+                PersonaId.ELAINE_FOX -> "Updating $cleanApp locally \u2014 0 B cloud, zero drama."
+                PersonaId.NEON -> "Morphing $cleanApp on-device right now \u2014 pure local compute!"
+                PersonaId.SABLE -> "Updating $cleanApp locally. Zero bytes leave the device."
+            }
+        }
+
+        return when (persona) {
+            PersonaId.ELAINE_FOX -> "Speak up \u2014 tell me what private app we are building on-device today."
+            PersonaId.NEON -> "Ready on local silicon \u2014 tell me what private micro-app to invent!"
+            PersonaId.SABLE -> "Standing by on-device. State the micro-app specification."
+        }
+    }
+
+    private fun renderCompactHint(persona: PersonaId, state: MascotExpressionState): String =
+        when (persona) {
+            PersonaId.ELAINE_FOX -> when (state) {
+                MascotExpressionState.IDLE -> "0 B cloud \u00b7 try me"
+                MascotExpressionState.LISTENING -> "Yeah, I'm listening"
+                MascotExpressionState.THINKING -> "Hold on, thinking"
+                MascotExpressionState.ACTIVE_PERIPHERAL -> "Hardware's actually on"
+                MascotExpressionState.SUCCESS -> "Look at that, it worked"
+                MascotExpressionState.SKEPTICAL_ERROR -> "Wait, really? Check it"
+            }
+            PersonaId.NEON -> when (state) {
+                MascotExpressionState.IDLE -> "Local lab ready!"
+                MascotExpressionState.LISTENING -> "Signal locked in!"
+                MascotExpressionState.THINKING -> "Crunching Q4 math!"
+                MascotExpressionState.ACTIVE_PERIPHERAL -> "Sensors streaming!"
+                MascotExpressionState.SUCCESS -> "Breakthrough! Verified!"
+                MascotExpressionState.SKEPTICAL_ERROR -> "Whoa, anomaly detected!"
+            }
+            PersonaId.SABLE -> when (state) {
+                MascotExpressionState.IDLE -> "0 B egress. Ready."
+                MascotExpressionState.LISTENING -> "Audio capture active."
+                MascotExpressionState.THINKING -> "Resolving locally."
+                MascotExpressionState.ACTIVE_PERIPHERAL -> "Peripheral link active."
+                MascotExpressionState.SUCCESS -> "Operation verified."
+                MascotExpressionState.SKEPTICAL_ERROR -> "Fault. Verify inputs."
+            }
+        }
+
+    private fun renderCaption(
+        persona: PersonaId,
+        screen: MascotScreenContext,
+        state: MascotExpressionState,
+        appTitle: String?,
+        peripheral: String?,
+        isAirgapped: Boolean,
+        isNeuralLive: Boolean
+    ): String = when (persona) {
+        PersonaId.ELAINE_FOX -> when (screen) {
+            MascotScreenContext.LAUNCHER -> when (state) {
+                MascotExpressionState.IDLE -> "Another tracker? Fine, ask away \u2014 it all stays encrypted right here."
+                MascotExpressionState.LISTENING -> "Okay, I'm listening. Tell me what app we're supposedly building today."
+                MascotExpressionState.THINKING -> if (isNeuralLive) {
+                    "Running local GGUF weights now \u2014 no cloud server required, shockingly."
+                } else {
+                    "Crunching your request locally \u2014 zero cloud servers were bothered."
+                }
+                MascotExpressionState.ACTIVE_PERIPHERAL -> if (peripheral != null) {
+                    "Oh good, $peripheral is live \u2014 let's keep the data out of the cloud."
+                } else {
+                    "Hardware peripheral's awake \u2014 keeping those readings strictly local."
+                }
+                MascotExpressionState.SUCCESS -> if (appTitle != null) {
+                    "Look at that: $appTitle is ready, encrypted, and weirdly useful."
+                } else {
+                    "There. Built and encrypted locally without asking anyone's server."
+                }
+                MascotExpressionState.SKEPTICAL_ERROR -> "Hold on \u2014 something looks off. Check your input before I blame you."
+            }
+            MascotScreenContext.MICRO_APP -> when (state) {
+                MascotExpressionState.IDLE -> if (appTitle != null) {
+                    "$appTitle is open. Try not to break the schema in five seconds."
+                } else {
+                    "Micro-app canvas is open. Say what you want changed, I'll deal."
+                }
+                MascotExpressionState.LISTENING -> if (appTitle != null) {
+                    "Listening \u2014 how are we morphing $appTitle this time?"
+                } else {
+                    "Listening for your next tweak \u2014 keep it crisp, I'm on battery."
+                }
+                MascotExpressionState.THINKING -> if (appTitle != null) {
+                    "Rebuilding $appTitle on-device \u2014 yes, snapshots are saved just in case."
+                } else {
+                    "Rewriting the declarative UI locally \u2014 rollback snapshot's ready."
+                }
+                MascotExpressionState.ACTIVE_PERIPHERAL -> if (peripheral != null) {
+                    "Streaming $peripheral straight into your app. No creepy cloud sync."
+                } else {
+                    "Live sensor feed wired in locally. Not a single byte leaves."
+                }
+                MascotExpressionState.SUCCESS -> if (appTitle != null) {
+                    "Updated $appTitle cleanly. Honestly, even I'm mildly impressed."
+                } else {
+                    "Done. Updated locally and tucked behind AES-256-GCM encryption."
+                }
+                MascotExpressionState.SKEPTICAL_ERROR -> "Wait \u2014 that edit didn't pass guardrails. Good thing I checked."
+            }
+            MascotScreenContext.PRIVACY -> when (state) {
+                MascotExpressionState.IDLE -> if (isAirgapped) {
+                    "Zero bytes out. Not one packet. Your secrets are boringly safe."
+                } else {
+                    "LAN pairing is unlocked \u2014 keep an eye on who you're trusting."
+                }
+                MascotExpressionState.LISTENING -> "Say the word if you want to lock the air-gap tighter."
+                MascotExpressionState.THINKING -> "Auditing every vault hash and egress log \u2014 no shortcuts here."
+                MascotExpressionState.ACTIVE_PERIPHERAL -> if (peripheral != null) {
+                    "Checking $peripheral permissions \u2014 trust is earned per command."
+                } else {
+                    "Enforcing zero-trust peripheral grants before anything touches hardware."
+                }
+                MascotExpressionState.SUCCESS -> "Ledger verified: SHA-256 matches and 0 B hit the open internet."
+                MascotExpressionState.SKEPTICAL_ERROR -> "Nope. Blocked that route \u2014 air-gap policy is not a suggestion."
+            }
+            MascotScreenContext.MODELS -> when (state) {
+                MascotExpressionState.IDLE -> if (isNeuralLive) {
+                    "Local GGUF weights are warm and actually doing the math right here."
+                } else {
+                    "Deterministic engine's standing by until you drop GGUF weights in."
+                }
+                MascotExpressionState.LISTENING -> "Want to swap model tiers? Just say which one fits your RAM."
+                MascotExpressionState.THINKING -> "Verifying SHA-256 model digests \u2014 no tampered files allowed."
+                MascotExpressionState.ACTIVE_PERIPHERAL -> if (peripheral != null) {
+                    "Routing $peripheral triggers alongside local model residency."
+                } else {
+                    "Balancing local model memory while hardware stays responsive."
+                }
+                MascotExpressionState.SUCCESS -> if (isNeuralLive) {
+                    "Neural weights verified and loaded. Zero cloud API bills, ever."
+                } else {
+                    "Model tier switched cleanly \u2014 still 100% local, zero cloud."
+                }
+                MascotExpressionState.SKEPTICAL_ERROR -> "Wait \u2014 checksum or memory check failed. Not loading sketchy weights."
+            }
+            MascotScreenContext.ORB_COMPACT -> when (state) {
+                MascotExpressionState.IDLE -> if (appTitle != null) {
+                    "Floating over $appTitle. Tap me when you want a real change."
+                } else {
+                    "Compact orb, same sharp opinions. Tap to talk locally."
+                }
+                MascotExpressionState.LISTENING -> "Go ahead, speak \u2014 I'm catching every word locally."
+                MascotExpressionState.THINKING -> "Cooking up the layout locally \u2014 give me a second."
+                MascotExpressionState.ACTIVE_PERIPHERAL -> if (peripheral != null) {
+                    "$peripheral is active \u2014 watching it stay strictly on-device."
+                } else {
+                    "Live hardware active \u2014 zero cloud packets allowed."
+                }
+                MascotExpressionState.SUCCESS -> "Nailed it. Ready for the next quick morph."
+                MascotExpressionState.SKEPTICAL_ERROR -> "Hold up \u2014 that failed validation. Tap to inspect."
+            }
+        }
+        PersonaId.NEON -> when (screen) {
+            MascotScreenContext.LAUNCHER -> when (state) {
+                MascotExpressionState.IDLE -> "Local silicon is humming! What private micro-app shall we invent?"
+                MascotExpressionState.LISTENING -> "Audio waveform locked \u2014 streaming your idea straight to FunctionGemma!"
+                MascotExpressionState.THINKING -> if (isNeuralLive) {
+                    "Quantized GGUF tensors flying at 0 B cloud egress \u2014 almost ready!"
+                } else {
+                    "Synthesizing your declarative bundle offline \u2014 pure deterministic speed!"
+                }
+                MascotExpressionState.ACTIVE_PERIPHERAL -> if (peripheral != null) {
+                    "Telemetry spark! $peripheral is feeding live local data!"
+                } else {
+                    "Hardware bridge energized! Live sensor packets staying 100% local!"
+                }
+                MascotExpressionState.SUCCESS -> if (appTitle != null) {
+                    "Breakthrough! $appTitle compiled locally and sealed in AES-256-GCM!"
+                } else {
+                    "Eureka! Micro-app built, verified, and encrypted on-device!"
+                }
+                MascotExpressionState.SKEPTICAL_ERROR -> "Whoa \u2014 hit a guardrail snag! Let's inspect and recalibrate!"
+            }
+            MascotScreenContext.MICRO_APP -> when (state) {
+                MascotExpressionState.IDLE -> if (appTitle != null) {
+                    "$appTitle is live in the sandbox! Ready for your next voice morph!"
+                } else {
+                    "Micro-app lab is open \u2014 speak a feature and watch it morph!"
+                }
+                MascotExpressionState.LISTENING -> if (appTitle != null) {
+                    "Capturing voice edits for $appTitle \u2014 zero cloud latency!"
+                } else {
+                    "Listening for your next experiment \u2014 local router is primed!"
+                }
+                MascotExpressionState.THINKING -> if (appTitle != null) {
+                    "Remixing $appTitle with rollback safety snapshots \u2014 science!"
+                } else {
+                    "Running local schema synthesis \u2014 every widget checked cleanly!"
+                }
+                MascotExpressionState.ACTIVE_PERIPHERAL -> if (peripheral != null) {
+                    "Live $peripheral stream wired right into your local micro-app!"
+                } else {
+                    "Hardware stream active \u2014 zero-copy local telemetry looks crisp!"
+                }
+                MascotExpressionState.SUCCESS -> if (appTitle != null) {
+                    "Boom! $appTitle morphed cleanly with every private record intact!"
+                } else {
+                    "Morph complete! Zero data loss and 0 B cloud egress!"
+                }
+                MascotExpressionState.SKEPTICAL_ERROR -> "Hold up \u2014 schema guardrails caught an anomaly before saving!"
+            }
+            MascotScreenContext.PRIVACY -> when (state) {
+                MascotExpressionState.IDLE -> if (isAirgapped) {
+                    "Air-gap shields at 100%! Zero external bytes have ever escaped!"
+                } else {
+                    "Private LAN lane open \u2014 every endpoint still strictly audited!"
+                }
+                MascotExpressionState.LISTENING -> "Ready to audit or tighten privacy locks on your command!"
+                MascotExpressionState.THINKING -> "Verifying SHA-256 proofs and AES-256-GCM vault seals right now!"
+                MascotExpressionState.ACTIVE_PERIPHERAL -> if (peripheral != null) {
+                    "Zero-trust gate cleared $peripheral for foreground local use!"
+                } else {
+                    "Zero-trust hardware policy gate actively guarding every sensor!"
+                }
+                MascotExpressionState.SUCCESS -> "All cryptographic invariants verified \u2014 0 B cloud egress confirmed!"
+                MascotExpressionState.SKEPTICAL_ERROR -> "Shields held! Unauthorized egress blocked before leaving RAM!"
+            }
+            MascotScreenContext.MODELS -> when (state) {
+                MascotExpressionState.IDLE -> if (isNeuralLive) {
+                    "On-device GGUF engines charged! Metal & 4-bit KV ready to fly!"
+                } else {
+                    "Offline deterministic builder ready \u2014 load GGUF weights anytime!"
+                }
+                MascotExpressionState.LISTENING -> "Listening for tier selection \u2014 270M router or 1.7B builder!"
+                MascotExpressionState.THINKING -> "Checking pinned SHA-256 digests \u2014 only authentic weights pass!"
+                MascotExpressionState.ACTIVE_PERIPHERAL -> if (peripheral != null) {
+                    "Coordinating $peripheral I/O smoothly with local inference memory!"
+                } else {
+                    "Balancing quantized tensor memory and peripheral polling!"
+                }
+                MascotExpressionState.SUCCESS -> if (isNeuralLive) {
+                    "GGUF models verified and live \u2014 100% local intelligence!"
+                } else {
+                    "Model residency tuned for peak local battery and RAM!"
+                }
+                MascotExpressionState.SKEPTICAL_ERROR -> "Digest mismatch or low memory \u2014 refusing unverified weights!"
+            }
+            MascotScreenContext.ORB_COMPACT -> when (state) {
+                MascotExpressionState.IDLE -> if (appTitle != null) {
+                    "Lab orb orbiting $appTitle \u2014 tap to morph on-device!"
+                } else {
+                    "Floating lab orb ready \u2014 pure local compute in your pocket!"
+                }
+                MascotExpressionState.LISTENING -> "Mic hot locally! Tell me what we're inventing next!"
+                MascotExpressionState.THINKING -> "Local math spinning up \u2014 instant bundle coming right up!"
+                MascotExpressionState.ACTIVE_PERIPHERAL -> if (peripheral != null) {
+                    "$peripheral signal active \u2014 local pipeline humming!"
+                } else {
+                    "Hardware telemetry pulsing live \u2014 zero cloud!"
+                }
+                MascotExpressionState.SUCCESS -> "Verified! On-device morph locked in cleanly!"
+                MascotExpressionState.SKEPTICAL_ERROR -> "Anomaly caught! Tap orb to inspect local diagnostics!"
+            }
+        }
+        PersonaId.SABLE -> when (screen) {
+            MascotScreenContext.LAUNCHER -> when (state) {
+                MascotExpressionState.IDLE -> "Local substrate ready. Zero external network egress permitted."
+                MascotExpressionState.LISTENING -> "Capturing local voice input. Audio remains on-device."
+                MascotExpressionState.THINKING -> if (isNeuralLive) {
+                    "Executing quantized local weights. Zero cloud calls."
+                } else {
+                    "Synthesizing deterministic local specification."
+                }
+                MascotExpressionState.ACTIVE_PERIPHERAL -> if (peripheral != null) {
+                    "Peripheral $peripheral active under foreground local policy."
+                } else {
+                    "Authorized peripheral active. Data stays on-device."
+                }
+                MascotExpressionState.SUCCESS -> if (appTitle != null) {
+                    "$appTitle compiled and sealed in AES-256-GCM storage."
+                } else {
+                    "Bundle verified and written to encrypted local vault."
+                }
+                MascotExpressionState.SKEPTICAL_ERROR -> "Operation halted. Inspect parameters before retrying."
+            }
+            MascotScreenContext.MICRO_APP -> when (state) {
+                MascotExpressionState.IDLE -> if (appTitle != null) {
+                    "$appTitle active. Encrypted local state preserved."
+                } else {
+                    "Micro-app surface open. State stored exclusively on-device."
+                }
+                MascotExpressionState.LISTENING -> if (appTitle != null) {
+                    "Recording revision for $appTitle. Processing locally."
+                } else {
+                    "Listening for structural revision. Zero cloud relay."
+                }
+                MascotExpressionState.THINKING -> if (appTitle != null) {
+                    "Updating $appTitle. Pre-mutation snapshot retained."
+                } else {
+                    "Validating declarative layout and workflow guardrails."
+                }
+                MascotExpressionState.ACTIVE_PERIPHERAL -> if (peripheral != null) {
+                    "Routing $peripheral readings directly into local state."
+                } else {
+                    "Peripheral input bound to local app state."
+                }
+                MascotExpressionState.SUCCESS -> if (appTitle != null) {
+                    "$appTitle updated cleanly. Prior snapshot retained."
+                } else {
+                    "Schema updated and encrypted. Zero bytes exported."
+                }
+                MascotExpressionState.SKEPTICAL_ERROR -> "Validation rejected proposed change. Prior state intact."
+            }
+            MascotScreenContext.PRIVACY -> when (state) {
+                MascotExpressionState.IDLE -> if (isAirgapped) {
+                    "Sovereign air-gap active. Measured cloud egress: 0 B."
+                } else {
+                    "Private LAN pairing enabled. Public internet remains blocked."
+                }
+                MascotExpressionState.LISTENING -> "Awaiting privacy posture or audit query."
+                MascotExpressionState.THINKING -> "Verifying cryptographic digests and audit invariants."
+                MascotExpressionState.ACTIVE_PERIPHERAL -> if (peripheral != null) {
+                    "Enforcing least-privilege grant for $peripheral."
+                } else {
+                    "Evaluating zero-trust hardware capability grants."
+                }
+                MascotExpressionState.SUCCESS -> "Privacy ledger audit complete. Zero unauthorized egress."
+                MascotExpressionState.SKEPTICAL_ERROR -> "Access denied by air-gap policy. No outbound packet sent."
+            }
+            MascotScreenContext.MODELS -> when (state) {
+                MascotExpressionState.IDLE -> if (isNeuralLive) {
+                    "Quantized local models resident. Telemetry verified."
+                } else {
+                    "Deterministic fallback active. No GGUF weights loaded."
+                }
+                MascotExpressionState.LISTENING -> "Awaiting local model tier or residency command."
+                MascotExpressionState.THINKING -> "Checking SHA-256 checksums against pinned manifests."
+                MascotExpressionState.ACTIVE_PERIPHERAL -> if (peripheral != null) {
+                    "Coordinating $peripheral polling with local model budget."
+                } else {
+                    "Scheduling peripheral I/O within local memory budget."
+                }
+                MascotExpressionState.SUCCESS -> if (isNeuralLive) {
+                    "Model artifacts verified and resident in local RAM."
+                } else {
+                    "Model residency posture updated cleanly."
+                }
+                MascotExpressionState.SKEPTICAL_ERROR -> "Model verification failed. Unverified artifacts rejected."
+            }
+            MascotScreenContext.ORB_COMPACT -> when (state) {
+                MascotExpressionState.IDLE -> if (appTitle != null) {
+                    "Orb anchored over $appTitle. Tap for local control."
+                } else {
+                    "Compact orb idle. Local execution only."
+                }
+                MascotExpressionState.LISTENING -> "Listening on-device. Speak command."
+                MascotExpressionState.THINKING -> "Processing request locally."
+                MascotExpressionState.ACTIVE_PERIPHERAL -> if (peripheral != null) {
+                    "$peripheral active. Local vault only."
+                } else {
+                    "Peripheral stream active locally."
+                }
+                MascotExpressionState.SUCCESS -> "Completed cleanly on-device."
+                MascotExpressionState.SKEPTICAL_ERROR -> "Execution fault. Tap to review."
+            }
+        }
+    }
+
+    private fun sanitizeRaw(input: String?, persona: PersonaId): String? {
+        if (input == null) return null
+        val sb = StringBuilder(input.length)
+        var prevSpace = true
+        for (ch in input) {
+            if (ch.isISOControl()) {
+                if (!prevSpace) {
+                    sb.append(' ')
+                    prevSpace = true
+                }
+                continue
+            }
+            if (persona == PersonaId.SABLE && ch == '!') {
+                sb.append('.')
+                prevSpace = false
+                continue
+            }
+            if (ch.isWhitespace()) {
+                if (!prevSpace) {
+                    sb.append(' ')
+                    prevSpace = true
+                }
+            } else {
+                sb.append(ch)
+                prevSpace = false
+            }
+        }
+        val trimmed = sb.toString().trim()
+        return trimmed.ifEmpty { null }
+    }
+
+    private fun sanitizeLabel(input: String?, maxChars: Int, persona: PersonaId): String? {
+        val cleaned = sanitizeRaw(input, persona) ?: return null
+        return truncateChars(cleaned, maxChars)
+    }
+
+    private fun truncateChars(text: String, maxChars: Int): String {
+        if (maxChars <= 0) return ""
+        val totalCodePoints = text.codePointCount(0, text.length)
+        if (totalCodePoints <= maxChars) return text
+        if (maxChars == 1) return "\u2026"
+        val budget = maxChars - 1
+        val endOffset = text.offsetByCodePoints(0, budget)
+        var slice = text.substring(0, endOffset)
+        val lastSpace = slice.lastIndexOf(' ')
+        if (lastSpace >= 0 && slice.codePointCount(0, lastSpace) > budget / 2) {
+            slice = slice.substring(0, lastSpace)
+        }
+        val trimmed = slice.trimEnd { it == ' ' || it == ',' || it == ';' }
+        return "$trimmed\u2026"
+    }
 }
 
 /**
@@ -384,7 +1273,8 @@ object SelfwareJsonParser {
             val state = parseRenderedAppStateObject(envelopeStateObj)
             parsed = parsed.copy(
                 renderedState = state,
-                accentHex = parsed.accentHex ?: state.accentHex
+                accentHex = parsed.accentHex ?: state.accentHex,
+                layoutTemplate = parsed.layoutTemplate ?: state.layoutTemplate
             )
         }
         return parsed
@@ -406,7 +1296,8 @@ object SelfwareJsonParser {
                         version = item.optInt("version", 1),
                         summary = item.firstString("description", "summary") ?: "",
                         ui = UiNode(id = "placeholder-$idx", kind = UiNodeKind.VStack),
-                        accentHex = item.firstString("accent_hex", "accentHex")
+                        accentHex = item.firstString("accent_hex", "accentHex"),
+                        layoutTemplate = AppLayoutTemplate.fromWire(item.firstString("layout_template", "layoutTemplate"))
                     )
                 }
             }
@@ -448,6 +1339,11 @@ object SelfwareJsonParser {
 
         val renderedState = (obj.optJSONObject("rendered_state") ?: obj.optJSONObject("renderedState"))
             ?.let { parseRenderedAppStateObject(it) }
+        val layoutTemplate = AppLayoutTemplate.fromWire(obj.firstString("layout_template", "layoutTemplate"))
+            ?: renderedState?.layoutTemplate
+
+        val ambientCurve = (obj.optJSONObject("ambient_curve") ?: obj.optJSONObject("ambientCurve"))
+            ?.let { parseAmbientCurveObject(it) }
 
         return MicroAppBundle(
             appId = appId,
@@ -459,7 +1355,64 @@ object SelfwareJsonParser {
             previousVersions = prevVersions,
             updatedAt = obj.firstString("updated_at", "updatedAt"),
             accentHex = obj.firstString("accent_hex", "accentHex") ?: renderedState?.accentHex,
-            renderedState = renderedState
+            renderedState = renderedState,
+            layoutTemplate = layoutTemplate,
+            ambientCurve = ambientCurve
+        )
+    }
+
+    fun parseAmbientCurveObject(obj: JSONObject): AmbientCurveBackdropModel? {
+        val ptsArr = obj.optJSONArray("normalized_points") ?: obj.optJSONArray("normalizedPoints") ?: return null
+        if (ptsArr.length() < 2) return null
+        val points = buildList(ptsArr.length()) {
+            for (i in 0 until ptsArr.length()) {
+                val raw = ptsArr.optDouble(i, Double.NaN)
+                if (raw.isFinite()) add(raw.toFloat().coerceIn(0f, 1f))
+            }
+        }
+        if (points.size < 2) return null
+        val polarity = CurvePolarity.fromWire(obj.firstString("polarity"))
+        val rawIntensity = obj.optDouble("intensity", 0.08).toFloat()
+        val intensity = if (rawIntensity.isFinite()) rawIntensity.coerceIn(0.04f, 0.22f) else 0.08f
+        return AmbientCurveBackdropModel(
+            normalizedPoints = points,
+            polarity = polarity,
+            intensity = intensity,
+            observedSubject = obj.firstString("observed_subject", "observedSubject"),
+            windowLabel = obj.firstString("window_label", "windowLabel")
+        )
+    }
+
+    fun parseClarificationPrompt(json: String): ClarificationPromptModel? {
+        val root = JSONObject(json)
+        if (root.has("ok") && !root.optBoolean("ok", true)) return null
+        val promptObj = root.optJSONObject("prompt") ?: return null
+        val optsArr = promptObj.optJSONArray("options") ?: return null
+        val options = buildList(optsArr.length()) {
+            for (i in 0 until optsArr.length()) {
+                val o = optsArr.optJSONObject(i) ?: continue
+                val id = o.firstString("id") ?: continue
+                val label = o.firstString("label") ?: id
+                val patchUnit = o.firstString("patch_unit", "patchUnit") ?: label
+                add(
+                    ClarificationOptionModel(
+                        id = id,
+                        label = label,
+                        patchUnit = patchUnit,
+                        isLocaleDefault = o.optBoolean("is_locale_default", false)
+                    )
+                )
+            }
+        }.take(4)
+        if (options.isEmpty()) return null
+        return ClarificationPromptModel(
+            promptId = promptObj.firstString("prompt_id", "promptId") ?: "clarify",
+            appId = promptObj.firstString("app_id", "appId") ?: "",
+            domain = promptObj.firstString("domain") ?: "currency",
+            question = promptObj.firstString("question") ?: "",
+            options = options,
+            localeHint = promptObj.firstString("locale_hint", "localeHint"),
+            dismissible = promptObj.optBoolean("dismissible", true)
         )
     }
 
@@ -589,6 +1542,17 @@ object SelfwareJsonParser {
             else -> null
         }
 
+        val spans = mutableListOf<ResponsiveSpan>()
+        obj.optJSONArray("spans")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                spans.add(ResponsiveSpan.fromJsonAny(arr.opt(i)) ?: ResponsiveSpan())
+            }
+        }
+
+        val rawGridColumns = obj.firstNonNullAny("grid_columns", "gridColumns")
+            ?: obj.opt("columns")?.takeIf { it is JSONObject || it is Number }
+        val gridColumns = ResponsiveColumns.fromJsonAny(rawGridColumns)
+
         return UiNode(
             id = id,
             kind = kind,
@@ -613,7 +1577,7 @@ object SelfwareJsonParser {
             action = obj.firstString("action", "action_id", "submit_action_id", "on_complete_action_id"),
             prompt = obj.firstString("prompt", "prompt_hint"),
             durationSeconds = duration,
-            spacing = if (obj.has("spacing")) obj.optDouble("spacing").toFloat() else null,
+            spacing = obj.firstNullableDouble("spacing")?.toFloat(),
             columns = columns,
             columnKeys = columnKeys,
             rows = rows,
@@ -637,7 +1601,11 @@ object SelfwareJsonParser {
             options = options,
             selected = obj.firstString("selected"),
             includeTime = obj.firstNullableBool("include_time", "includeTime"),
-            filterFields = filterFields
+            filterFields = filterFields,
+            gridColumns = gridColumns,
+            minItemWidth = obj.firstNullableDouble("min_item_width", "minItemWidth")?.toFloat(),
+            spans = spans,
+            wrapOnCompact = obj.firstNullableBool("wrap_on_compact", "wrapOnCompact")
         )
     }
 
@@ -701,7 +1669,8 @@ object SelfwareJsonParser {
             progress = progress,
             collections = collections,
             stateValues = stateValues,
-            recordCounts = recordCounts
+            recordCounts = recordCounts,
+            layoutTemplate = AppLayoutTemplate.fromWire(obj.firstString("layout_template", "layoutTemplate"))
         )
     }
 
@@ -812,7 +1781,8 @@ object SelfwareJsonParser {
             parsed.copy(
                 previousVersions = parsed.previousVersions.ifEmpty { snapVersions },
                 renderedState = parsed.renderedState ?: renderedState,
-                accentHex = parsed.accentHex ?: renderedState?.accentHex
+                accentHex = parsed.accentHex ?: renderedState?.accentHex,
+                layoutTemplate = parsed.layoutTemplate ?: renderedState?.layoutTemplate
             )
         }
         val ledger = (obj.optJSONObject("privacy_ledger") ?: obj.optJSONObject("privacyLedger") ?: obj.optJSONObject("ledger"))
@@ -857,6 +1827,10 @@ object SelfwareJsonParser {
             obj.firstNullableInt("generated_tokens", "generatedTokens") ?: telemetryGenerated
         ).coerceAtLeast(0)
 
+        val peakRssMb = obj.firstNullableLong("peak_rss_mb", "peakRssMb")
+            ?: builderTelemetry?.firstNullableLong("peak_rss_mb", "peakRssMb")
+            ?: routerTelemetry?.firstNullableLong("peak_rss_mb", "peakRssMb")
+
         return VoiceCommandResult(
             ok = obj.optBoolean("ok", false),
             inferenceMode = InferenceMode.fromWire(obj.firstString("inference_mode", "inferenceMode")),
@@ -869,7 +1843,55 @@ object SelfwareJsonParser {
             timingsMs = timings,
             reusedPrefixTokens = reusedPrefixTokens,
             generatedTokens = generatedTokens,
-            error = obj.firstNonBlankString("error")
+            error = obj.firstNonBlankString("error"),
+            peakRssMb = peakRssMb,
+            cloudEgressBytes = 0L
+        )
+    }
+
+    fun parseEnergyThermalSnapshot(obj: JSONObject): EnergyThermalSnapshot {
+        val batteryPct = obj.firstNullableInt("battery_percent", "batteryPercent")?.takeIf { it >= 0 }
+        return EnergyThermalSnapshot(
+            batteryPercent = batteryPct,
+            isCharging = obj.firstNullableBool("is_charging", "isCharging"),
+            batteryTempC = obj.firstNullableDouble("battery_temp_c", "battery_temperature_c", "batteryTempC"),
+            thermalStatus = obj.firstNonBlankString("thermal_status", "thermalStatus") ?: "unknown",
+            currentNowUa = obj.firstNullableLong("current_now_ua", "currentNowUa"),
+            currentAvgUa = obj.firstNullableLong("current_avg_ua", "currentAvgUa"),
+            chargeCounterUah = obj.firstNullableLong("charge_counter_uah", "chargeCounterUah"),
+            energyCounterNwh = obj.firstNullableLong("energy_counter_nwh", "energyCounterNwh"),
+            voltageMv = obj.firstNullableInt("voltage_mv", "voltageMv"),
+            chargingSource = obj.firstNonBlankString("charging_source", "chargingSource"),
+            energyMeasurementNote = obj.firstNonBlankString("energy_measurement_note", "energyMeasurementNote"),
+            availableRamMb = obj.firstNullableLong("mem_available_mb", "available_ram_mb", "availableRamMb"),
+            jetsamAvailableRamMb = obj.firstNullableLong("jetsam_available_ram_mb", "jetsamAvailableRamMb"),
+            isSimulator = obj.firstNullableBool("is_simulator", "isSimulator"),
+            cloudEgressBytes = 0L
+        )
+    }
+
+    fun parseModelBenchmarkRecord(json: String): ModelBenchmarkRecord {
+        val root = JSONObject(json)
+        val obj = root.optJSONObject("record") ?: root
+        val status = obj.firstNonBlankString("status") ?: "unsupported"
+        val isMeasured = status == "measured"
+        return ModelBenchmarkRecord(
+            modelId = obj.firstNonBlankString("model_id", "modelId") ?: "",
+            sizeBytes = obj.firstLong("size_bytes", "sizeBytes", defaultValue = 0L),
+            deviceModel = obj.firstNonBlankString("device_model", "deviceModel") ?: "",
+            platform = obj.firstNonBlankString("platform") ?: "android",
+            status = status,
+            prefillTps = if (isMeasured) obj.firstNullableDouble("prefill_tps", "prefillTps") else null,
+            decodeTps = if (isMeasured) obj.firstNullableDouble("decode_tps", "decodeTps") else null,
+            peakRssMb = obj.firstNullableLong("peak_rss_mb", "peakRssMb"),
+            preEnergy = obj.optJSONObject("pre_energy")?.let { parseEnergyThermalSnapshot(it) },
+            postEnergy = obj.optJSONObject("post_energy")?.let { parseEnergyThermalSnapshot(it) },
+            cloudEgressBytes = 0L,
+            refusalReason = obj.firstNonBlankString("refusal_reason", "refusalReason"),
+            requiredRamMb = obj.firstNullableLong("required_ram_mb", "requiredRamMb"),
+            availableRamMb = obj.firstNullableLong("available_ram_mb", "availableRamMb"),
+            computeBackend = obj.firstNonBlankString("compute_backend", "computeBackend"),
+            kvPrecision = obj.firstNonBlankString("kv_precision", "kvPrecision")
         )
     }
 
@@ -1040,6 +2062,89 @@ object SelfwareJsonParser {
         )
     }
 
+    fun parsePersonaProfile(obj: JSONObject): PersonaProfile {
+        val idWire = obj.firstString("id")
+        val id = PersonaId.fromWire(idWire) ?: PersonaId.ELAINE_FOX
+        val accentLight = obj.firstString("accent_light_hex", "accentLightHex") ?: "#3B82F6"
+        return PersonaProfile(
+            id = id,
+            displayName = obj.firstString("display_name", "displayName") ?: id.wireValue,
+            tagline = obj.optString("tagline", ""),
+            systemPrePrompt = obj.firstString("system_pre_prompt", "systemPrePrompt") ?: "",
+            builderSpeakToneHint = obj.firstString("builder_speak_tone_hint", "builderSpeakToneHint") ?: "",
+            accentLightHex = accentLight,
+            accentDarkHex = obj.firstString("accent_dark_hex", "accentDarkHex") ?: "#60A5FA",
+            ringAccentHex = obj.firstString("ring_accent_hex", "ringAccentHex") ?: accentLight
+        )
+    }
+
+    fun parsePersonasList(json: String): List<PersonaProfile> {
+        val root = JSONObject(json)
+        if (root.has("ok") && !root.optBoolean("ok", true)) {
+            throw IllegalStateException(root.optString("error", "Rust mobile core returned error"))
+        }
+        val arr = root.optJSONArray("personas") ?: return emptyList()
+        return buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                add(parsePersonaProfile(obj))
+            }
+        }
+    }
+
+    fun parseSetPersonaResponse(json: String): PersonaProfile {
+        val root = JSONObject(json)
+        if (root.has("ok") && !root.optBoolean("ok", true)) {
+            throw IllegalStateException(root.optString("error", "Rust mobile core returned error"))
+        }
+        val profileObj = root.optJSONObject("profile")
+            ?: throw IllegalStateException("Missing profile object in sw_mobile_set_persona response")
+        return parsePersonaProfile(profileObj)
+    }
+
+    fun encodePersonaCopyContext(ctx: PersonaCopyContext): String {
+        val obj = JSONObject()
+        if (ctx.personaId != null) {
+            obj.put("persona_id", ctx.personaId.wireValue)
+        }
+        obj.put("screen", ctx.screen.wireValue)
+        obj.put("state", ctx.state.wireValue)
+        if (ctx.activeAppTitle != null) {
+            obj.put("active_app_title", ctx.activeAppTitle)
+        }
+        if (ctx.activePeripheral != null) {
+            obj.put("active_peripheral", ctx.activePeripheral)
+        }
+        if (ctx.userTranscript != null) {
+            obj.put("user_transcript", ctx.userTranscript)
+        }
+        obj.put("is_airgapped", ctx.isAirgapped)
+        obj.put("is_neural_live", ctx.isNeuralLive)
+        return obj.toString()
+    }
+
+    fun parsePersonaCopyOutput(json: String): PersonaCopyOutput {
+        val root = JSONObject(json)
+        if (root.has("ok") && !root.optBoolean("ok", true)) {
+            throw IllegalStateException(root.optString("error", "Rust mobile core returned error"))
+        }
+        val idWire = root.firstString("persona_id", "personaId")
+        val id = PersonaId.fromWire(idWire) ?: PersonaId.ELAINE_FOX
+        val accentLight = root.firstString("accent_light_hex", "accentLightHex") ?: "#3B82F6"
+        return PersonaCopyOutput(
+            ok = root.optBoolean("ok", true),
+            personaId = id,
+            systemPrePrompt = root.firstString("system_pre_prompt", "systemPrePrompt") ?: "",
+            builderSpeakToneHint = root.firstString("builder_speak_tone_hint", "builderSpeakToneHint") ?: "",
+            caption = root.optString("caption", ""),
+            compactHint = root.firstString("compact_hint", "compactHint") ?: "",
+            voiceAck = root.firstString("voice_ack", "voiceAck") ?: "",
+            accentLightHex = accentLight,
+            accentDarkHex = root.firstString("accent_dark_hex", "accentDarkHex") ?: "#60A5FA",
+            ringAccentHex = root.firstString("ring_accent_hex", "ringAccentHex") ?: accentLight
+        )
+    }
+
     private fun toJsonCompatible(value: Any?): Any = when (value) {
         null -> JSONObject.NULL
         is Boolean, is Int, is Long, is Double, is Float, is String -> value
@@ -1116,6 +2221,31 @@ object SelfwareJsonParser {
         return defaultValue
     }
 
+    private fun JSONObject.firstNullableLong(vararg keys: String): Long? {
+        for (k in keys) {
+            if (has(k) && !isNull(k)) {
+                val raw = opt(k)
+                when (raw) {
+                    is Long -> return raw
+                    is Int -> return raw.toLong()
+                    is Short -> return raw.toLong()
+                    is Byte -> return raw.toLong()
+                    is Number -> {
+                        val d = raw.toDouble()
+                        if (d.isFinite() && d >= Long.MIN_VALUE.toDouble() && d <= Long.MAX_VALUE.toDouble()) {
+                            return raw.toLong()
+                        }
+                    }
+                    is String -> {
+                        val parsed = raw.trim().toLongOrNull()
+                        if (parsed != null) return parsed
+                    }
+                }
+            }
+        }
+        return null
+    }
+
     private fun JSONObject.firstInt(vararg keys: String, defaultValue: Int): Int {
         for (k in keys) {
             if (has(k) && !isNull(k)) return optInt(k, defaultValue)
@@ -1125,7 +2255,25 @@ object SelfwareJsonParser {
 
     private fun JSONObject.firstNullableInt(vararg keys: String): Int? {
         for (k in keys) {
-            if (has(k) && !isNull(k)) return optInt(k)
+            if (has(k) && !isNull(k)) {
+                val raw = opt(k)
+                when (raw) {
+                    is Int -> return raw
+                    is Short -> return raw.toInt()
+                    is Byte -> return raw.toInt()
+                    is Long -> if (raw in Int.MIN_VALUE..Int.MAX_VALUE) return raw.toInt()
+                    is Number -> {
+                        val d = raw.toDouble()
+                        if (d.isFinite() && d >= Int.MIN_VALUE.toDouble() && d <= Int.MAX_VALUE.toDouble()) {
+                            return raw.toInt()
+                        }
+                    }
+                    is String -> {
+                        val parsed = raw.trim().toIntOrNull()
+                        if (parsed != null) return parsed
+                    }
+                }
+            }
         }
         return null
     }
@@ -1156,7 +2304,15 @@ object SelfwareJsonParser {
 
     private fun JSONObject.firstNullableBool(vararg keys: String): Boolean? {
         for (k in keys) {
-            if (has(k) && !isNull(k)) return optBoolean(k)
+            if (has(k) && !isNull(k)) {
+                when (val raw = opt(k)) {
+                    is Boolean -> return raw
+                    is String -> when (raw.trim().lowercase()) {
+                        "true" -> return true
+                        "false" -> return false
+                    }
+                }
+            }
         }
         return null
     }

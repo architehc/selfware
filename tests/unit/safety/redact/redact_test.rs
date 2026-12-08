@@ -2057,3 +2057,127 @@ fn test_redact_json_for_model_redacts_split_argv_arrays() {
     redact_json_for_model(&mut second);
     assert_eq!(second, doc);
 }
+
+#[test]
+fn test_redact_json_argv_array_linear_context_parity() {
+    let mut doc_model = serde_json::json!({
+        "calls": [
+            ["/usr/local/bin/https", "-a", "http_user:http_pass_1"],
+            ["C:\\tools\\httpie", "-a", "ie_user:ie_pass_2"],
+            ["git", "commit", "-a", "not_a_user:not_a_pass"],
+            ["C:\\bin\\SSHPASS", "-p", "win_ssh_secret", "ssh", "host"],
+            ["/usr/bin/podman", "LOGIN", "-p", "podman_secret"],
+            ["nerdctl", "login", "-p", "nerdctl_secret"],
+            ["helm", "login", "-p", "helm_secret"],
+            ["skopeo", "login", "-p", "skopeo_secret"],
+            ["crane", "login", "-p", "crane_secret"],
+            ["docker", "run", "-p", "8080:80", "nginx"],
+            // Redacting `--password login` removes `"login"` before `-p` sees it.
+            ["docker", "--password", "login", "-p", "not_login_ctx"],
+            // Non-string elements interleaved with context and flags.
+            [42, null, "http", true, "-a", "mixed:mixed_secret"],
+            // Port, URL, and UID:GID exclusions remain untouched.
+            ["curl", "-u", ":8080", "https://example.com"],
+            ["curl", "-u", "http://example.com", "https://example.com"],
+            ["curl", "--PROXY_USER", "proxyu:proxy_secret"],
+            ["curl", "--auth", "authu:auth_secret"],
+            ["curl", "-U", "upperu:upper_secret"],
+        ]
+    });
+    let mut doc_log = doc_model.clone();
+
+    redact_json_for_model(&mut doc_model);
+    let model_str = serde_json::to_string(&doc_model).unwrap();
+    for secret in [
+        "http_pass_1",
+        "ie_pass_2",
+        "win_ssh_secret",
+        "podman_secret",
+        "nerdctl_secret",
+        "helm_secret",
+        "skopeo_secret",
+        "crane_secret",
+        "mixed_secret",
+        "proxy_secret",
+        "auth_secret",
+        "upper_secret",
+    ] {
+        assert!(
+            !model_str.contains(secret),
+            "model redaction leaked `{secret}` in {model_str}"
+        );
+    }
+    assert!(model_str.contains("not_a_user:not_a_pass"));
+    assert!(model_str.contains("8080:80"));
+    assert!(model_str.contains("not_login_ctx"));
+    assert!(model_str.contains(":8080"));
+    assert!(model_str.contains("http://example.com"));
+    assert!(model_str.contains("http_user:[REDACTED:password]"));
+
+    redact_json(&mut doc_log);
+    let log_str = serde_json::to_string(&doc_log).unwrap();
+    for secret in [
+        "http_pass_1",
+        "ie_pass_2",
+        "win_ssh_secret",
+        "podman_secret",
+        "nerdctl_secret",
+        "helm_secret",
+        "skopeo_secret",
+        "crane_secret",
+        "mixed_secret",
+        "proxy_secret",
+        "auth_secret",
+        "upper_secret",
+    ] {
+        assert!(
+            !log_str.contains(secret),
+            "log redaction leaked `{secret}` in {log_str}"
+        );
+    }
+    assert!(log_str.contains("not_a_user:not_a_pass"));
+    assert!(log_str.contains("8080:80"));
+    assert!(log_str.contains("not_login_ctx"));
+    assert!(log_str.contains("http_user:[REDACTED]"));
+
+    // Both modes are strictly idempotent.
+    let mut model_second = doc_model.clone();
+    redact_json_for_model(&mut model_second);
+    assert_eq!(model_second, doc_model);
+
+    let mut log_second = doc_log.clone();
+    redact_json(&mut log_second);
+    assert_eq!(log_second, doc_log);
+}
+
+#[test]
+fn test_redact_json_argv_array_large_array_linear_scaling() {
+    let mut items: Vec<serde_json::Value> = (0..10_000)
+        .map(|i| {
+            serde_json::Value::String(format!(
+                "mobile/android/SelfwareSubstrate/app/build/intermediates/classes_{i:05}.dex"
+            ))
+        })
+        .collect();
+    items.push(serde_json::Value::String("sshpass".to_string()));
+    items.push(serde_json::Value::String("-p".to_string()));
+    items.push(serde_json::Value::String("tail_secret_value".to_string()));
+
+    let start = std::time::Instant::now();
+    let count = redact_json_argv_array(&mut items, true);
+    let elapsed = start.elapsed();
+
+    assert_eq!(count, 1);
+    assert_eq!(
+        items.last().and_then(|v| v.as_str()),
+        Some("[REDACTED:password]")
+    );
+    assert_eq!(
+        items[0].as_str(),
+        Some("mobile/android/SelfwareSubstrate/app/build/intermediates/classes_00000.dex")
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "expected O(n) scaling on 10,003 elements, took {elapsed:?}"
+    );
+}

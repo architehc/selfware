@@ -50,6 +50,67 @@ public struct MobileModelCatalogItem: Identifiable, Equatable, Sendable {
             downloadURL: URL(string: "https://huggingface.co/kaitchup/LFM3-1.7B-GSQ-GGUF/resolve/main/LFM3-1.7B-GSQ-Q6_K_SLQ.gguf")!
         ),
     ]
+
+    /// Pinned `unsloth/medgemma-2-E4B-it-GGUF` 8 GB+ clinical cohort + optional `mmproj-F16.gguf` projector.
+    public static let medGemmaCohort: [MobileModelCatalogItem] = [
+        MobileModelCatalogItem(
+            id: "medgemma-2-e4b-it-ud-q4-k-xl",
+            displayName: "MedGemma 2 E4B UD-Q4_K_XL",
+            filename: "medgemma-2-E4B-it-UD-Q4_K_XL.gguf",
+            role: "Primary Clinical Reasoning (8 GB+ SingleResident / 12 GB+ FullResident)",
+            quantization: "UD-Q4_K_XL + RotatedQ4_0 KV",
+            approximateBytes: 5_126_245_600,
+            minRamGiB: 8,
+            expectedSha256: "a197e29718b3195847f858c85063a519758ecaf4a1e4ecf549843c05c2b4e551",
+            downloadURL: URL(string: "https://huggingface.co/unsloth/medgemma-2-E4B-it-GGUF/resolve/main/medgemma-2-E4B-it-UD-Q4_K_XL.gguf")!
+        ),
+        MobileModelCatalogItem(
+            id: "medgemma-2-e4b-it-ud-q3-k-xl",
+            displayName: "MedGemma 2 E4B UD-Q3_K_XL",
+            filename: "medgemma-2-E4B-it-UD-Q3_K_XL.gguf",
+            role: "Tight-Headroom Clinical Quant (8 GB SingleResident)",
+            quantization: "UD-Q3_K_XL + RotatedQ4_0 KV",
+            approximateBytes: 4_588_408_032,
+            minRamGiB: 8,
+            expectedSha256: "6d68942c6c9f70d657c05e40471c20b60c5bc9bc5cb5bc3cc4429c995aa9ca08",
+            downloadURL: URL(string: "https://huggingface.co/unsloth/medgemma-2-E4B-it-GGUF/resolve/main/medgemma-2-E4B-it-UD-Q3_K_XL.gguf")!
+        ),
+        MobileModelCatalogItem(
+            id: "medgemma-2-e4b-it-ud-q2-k-xl",
+            displayName: "MedGemma 2 E4B UD-Q2_K_XL",
+            filename: "medgemma-2-E4B-it-UD-Q2_K_XL.gguf",
+            role: "Compact Clinical Quant (8 GB Jetsam-Constrained)",
+            quantization: "UD-Q2_K_XL + RotatedQ4_0 KV",
+            approximateBytes: 3_717_111_008,
+            minRamGiB: 8,
+            expectedSha256: "de7e33e7c20e509c1cde9c300ea04d715e14cbeb60f147b10d1909733801cd9e",
+            downloadURL: URL(string: "https://huggingface.co/unsloth/medgemma-2-E4B-it-GGUF/resolve/main/medgemma-2-E4B-it-UD-Q2_K_XL.gguf")!
+        ),
+        MobileModelCatalogItem(
+            id: "medgemma-2-e4b-it-ud-iq2-m",
+            displayName: "MedGemma 2 E4B UD-IQ2_M",
+            filename: "medgemma-2-E4B-it-UD-IQ2_M.gguf",
+            role: "Smallest Clinical E4B Quant (8 GB Minimum)",
+            quantization: "UD-IQ2_M + RotatedQ4_0 KV",
+            approximateBytes: 3_545_079_008,
+            minRamGiB: 8,
+            expectedSha256: "cde46226c11d6b0b946bfdc8a8d0a730dbbbda3298b379ce838c5a093acefc51",
+            downloadURL: URL(string: "https://huggingface.co/unsloth/medgemma-2-E4B-it-GGUF/resolve/main/medgemma-2-E4B-it-UD-IQ2_M.gguf")!
+        ),
+        MobileModelCatalogItem(
+            id: "medgemma-2-e4b-mmproj-f16",
+            displayName: "MedGemma 2 E4B Multimodal Projector",
+            filename: "mmproj-F16.gguf",
+            role: "Vision Encoder Co-Resident (12 GB+ FullResident Only)",
+            quantization: "F16 Multimodal Projector",
+            approximateBytes: 990_372_800,
+            minRamGiB: 12,
+            expectedSha256: "20a9200140cd7d1d9fd53e050f78ea50b1c50aa8b53752f834e07e95bda0470e",
+            downloadURL: URL(string: "https://huggingface.co/unsloth/medgemma-2-E4B-it-GGUF/resolve/main/mmproj-F16.gguf")!
+        ),
+    ]
+
+    public static let allCatalogItems: [MobileModelCatalogItem] = defaultCohort + medGemmaCohort
 }
 
 /// Device Jetsam memory envelope derived from `ProcessInfo.processInfo.physicalMemory`.
@@ -97,10 +158,54 @@ public enum ModelInstallState: Equatable, Sendable {
     case failed(reason: String)
 }
 
+private final class WeakSessionDownloadDelegateProxy: NSObject, URLSessionDownloadDelegate {
+    weak var owner: LocalModelInstaller?
+
+    init(owner: LocalModelInstaller) {
+        self.owner = owner
+        super.init()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        owner?.urlSession(
+            session,
+            downloadTask: downloadTask,
+            didWriteData: bytesWritten,
+            totalBytesWritten: totalBytesWritten,
+            totalBytesExpectedToWrite: totalBytesExpectedToWrite
+        )
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        owner?.urlSession(session, downloadTask: downloadTask, didFinishDownloadingTo: location)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        owner?.urlSession(session, task: task, didCompleteWithError: error)
+    }
+}
+
 /// Resumable, SHA-256 verified GGUF installer that stays completely idle until explicitly triggered by the user.
 @MainActor
 public final class LocalModelInstaller: NSObject, ObservableObject {
+    /// Strictly holds the 3 `defaultCohort` entries to preserve existing `states.count == 3` invariants.
     @Published public private(set) var states: [String: ModelInstallState] = [:]
+    /// Holds install states for extended cohorts (`medGemmaCohort`) without altering `states.count`.
+    @Published public private(set) var extendedStates: [String: ModelInstallState] = [:]
 
     /// Invoked on the main actor immediately after a model finishes downloading and passes SHA-256 verification.
     public var onModelInstalled: ((String) -> Void)?
@@ -113,10 +218,43 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
     public init(modelsDirectory: URL) {
         self.modelsDirectory = modelsDirectory
         super.init()
+        scanInstalledModels(catalog: MobileModelCatalogItem.defaultCohort)
+    }
+
+    deinit {
+        urlSession?.invalidateAndCancel()
+    }
+
+    public func state(for item: MobileModelCatalogItem) -> ModelInstallState {
+        states[item.id] ?? extendedStates[item.id] ?? .notInstalled
+    }
+
+    private func isDefaultCohortModel(_ modelId: String) -> Bool {
+        MobileModelCatalogItem.defaultCohort.contains(where: { $0.id == modelId })
+    }
+
+    private func currentState(forModelId modelId: String) -> ModelInstallState? {
+        isDefaultCohortModel(modelId) ? states[modelId] : extendedStates[modelId]
+    }
+
+    private func setState(_ state: ModelInstallState, forModelId modelId: String) {
+        if isDefaultCohortModel(modelId) {
+            states[modelId] = state
+        } else {
+            extendedStates[modelId] = state
+        }
+    }
+
+    private func ensureURLSession() -> URLSession {
+        if let existing = urlSession {
+            return existing
+        }
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
-        self.urlSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        scanInstalledModels(catalog: MobileModelCatalogItem.defaultCohort)
+        let proxy = WeakSessionDownloadDelegateProxy(owner: self)
+        let created = URLSession(configuration: config, delegate: proxy, delegateQueue: nil)
+        self.urlSession = created
+        return created
     }
 
     public func scanInstalledModels(catalog: [MobileModelCatalogItem]) {
@@ -132,13 +270,13 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                     if let digest {
                         let matched = item.expectedSha256.isEmpty
                             || digest.caseInsensitiveCompare(item.expectedSha256) == .orderedSame
-                        self.states[item.id] = .installed(sha256Hex: digest, matchesExpected: matched)
+                        self.setState(.installed(sha256Hex: digest, matchesExpected: matched), forModelId: item.id)
                     } else {
-                        self.states[item.id] = .failed(reason: "Unable to hash installed GGUF file.")
+                        self.setState(.failed(reason: "Unable to hash installed GGUF file."), forModelId: item.id)
                     }
                 }
-            } else if states[item.id] == nil {
-                states[item.id] = .notInstalled
+            } else if currentState(forModelId: item.id) == nil {
+                setState(.notInstalled, forModelId: item.id)
             }
         }
     }
@@ -146,12 +284,15 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
     /// Starts or resumes a user-initiated GGUF download. Blocked if Air-Gap Hard Lock is active.
     public func startOrResumeDownload(item: MobileModelCatalogItem, airGapLocked: Bool) {
         guard !airGapLocked else {
-            states[item.id] = .failed(
-                reason: "Blocked by Air-Gap Hard Lock. Temporarily disable Air-Gap or sideload the GGUF via Files/AirDrop."
+            setState(
+                .failed(
+                    reason: "Blocked by Air-Gap Hard Lock. Temporarily disable Air-Gap or sideload the GGUF via Files/AirDrop."
+                ),
+                forModelId: item.id
             )
             return
         }
-        guard let session = urlSession else { return }
+        let session = ensureURLSession()
 
         let task: URLSessionDownloadTask
         if let resumeData = resumeDataByModelId.removeValue(forKey: item.id) {
@@ -161,7 +302,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         }
         task.taskDescription = item.id
         activeTasks[item.id] = task
-        states[item.id] = .downloading(progress: 0.0, resumable: true)
+        setState(.downloading(progress: 0.0, resumable: true), forModelId: item.id)
         task.resume()
     }
 
@@ -173,7 +314,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                 if let resumeData {
                     self.resumeDataByModelId[modelId] = resumeData
                 }
-                self.states[modelId] = .downloading(progress: 0.0, resumable: resumeData != nil)
+                self.setState(.downloading(progress: 0.0, resumable: resumeData != nil), forModelId: modelId)
             }
         }
     }
@@ -194,21 +335,21 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
     }
 
     private func handleCompletedDownload(modelId: String, tempLocation: URL) {
-        guard let item = MobileModelCatalogItem.defaultCohort.first(where: { $0.id == modelId }) else {
+        guard let item = MobileModelCatalogItem.allCatalogItems.first(where: { $0.id == modelId }) else {
             return
         }
-        states[modelId] = .verifyingSha256
+        setState(.verifyingSha256, forModelId: modelId)
         let destination = modelsDirectory.appendingPathComponent(item.filename)
 
         do {
             try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: modelsDirectory)
             guard let digest = Self.computeSha256Hex(forFileAt: tempLocation) else {
-                states[modelId] = .failed(reason: "SHA-256 streaming hash failed.")
+                setState(.failed(reason: "SHA-256 streaming hash failed."), forModelId: modelId)
                 return
             }
             if !item.expectedSha256.isEmpty && digest.caseInsensitiveCompare(item.expectedSha256) != .orderedSame {
                 try? FileManager.default.removeItem(at: tempLocation)
-                states[modelId] = .failed(reason: "SHA-256 mismatch: file rejected and deleted.")
+                setState(.failed(reason: "SHA-256 mismatch: file rejected and deleted."), forModelId: modelId)
                 return
             }
             if FileManager.default.fileExists(atPath: destination.path) {
@@ -219,10 +360,10 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try? excluded.setResourceValues(values)
-            states[modelId] = .installed(sha256Hex: digest, matchesExpected: true)
+            setState(.installed(sha256Hex: digest, matchesExpected: true), forModelId: modelId)
             onModelInstalled?(modelId)
         } catch {
-            states[modelId] = .failed(reason: "Install error: \(error.localizedDescription)")
+            setState(.failed(reason: "Install error: \(error.localizedDescription)"), forModelId: modelId)
         }
     }
 }
@@ -238,7 +379,7 @@ extension LocalModelInstaller: URLSessionDownloadDelegate {
         guard let modelId = downloadTask.taskDescription, totalBytesExpectedToWrite > 0 else { return }
         let progress = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
         Task { @MainActor [weak self] in
-            self?.states[modelId] = .downloading(progress: min(max(progress, 0.0), 1.0), resumable: true)
+            self?.setState(.downloading(progress: min(max(progress, 0.0), 1.0), resumable: true), forModelId: modelId)
         }
     }
 
@@ -271,56 +412,119 @@ extension LocalModelInstaller: URLSessionDownloadDelegate {
             if let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
                 self?.resumeDataByModelId[modelId] = resumeData
             }
-            self?.states[modelId] = .failed(reason: error.localizedDescription)
+            self?.setState(.failed(reason: error.localizedDescription), forModelId: modelId)
         }
     }
 }
 
-/// Native SwiftUI Model Manager displaying real iOS Jetsam tier fit badges and resumable SHA-256 installs.
+/// Native SwiftUI Model Manager displaying real iOS Jetsam tier fit badges, live compatibility checker,
+/// and resumable SHA-256 installs across the 4 GB and MedGemma 2 E4B cohorts.
 public struct ModelManagerView: View {
     @ObservedObject public var installer: LocalModelInstaller
     public let airGapHardLock: Bool
     public let jetsamTier: DeviceJetsamTier
     public let physicalRamBytes: UInt64
+    public let compatibilityReport: ModelCompatibilityReport?
+    public let onEvaluateCompatibility: (() -> Void)?
     public let onReloadModels: (() -> Void)?
+    public let onClose: (() -> Void)?
+
+    @Environment(\.colorScheme) private var colorScheme
 
     public init(
         installer: LocalModelInstaller,
         airGapHardLock: Bool,
         jetsamTier: DeviceJetsamTier = .detect(),
         physicalRamBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
-        onReloadModels: (() -> Void)? = nil
+        compatibilityReport: ModelCompatibilityReport? = nil,
+        onEvaluateCompatibility: (() -> Void)? = nil,
+        onReloadModels: (() -> Void)? = nil,
+        onClose: (() -> Void)? = nil
     ) {
         self.installer = installer
         self.airGapHardLock = airGapHardLock
         self.jetsamTier = jetsamTier
         self.physicalRamBytes = physicalRamBytes
+        self.compatibilityReport = compatibilityReport
+        self.onEvaluateCompatibility = onEvaluateCompatibility
         self.onReloadModels = onReloadModels
+        self.onClose = onClose
     }
 
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                deviceFitCard
-                if let onReloadModels {
-                    Button {
-                        installer.scanInstalledModels(catalog: MobileModelCatalogItem.defaultCohort)
-                        onReloadModels()
-                    } label: {
-                        Label("Scan & Load Local GGUF Weights", systemImage: "arrow.triangle.2.circlepath.circle.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(SelfwarePalette.phiAmber)
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Local Models")
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                    Text("On-Device GGUF Cohort · SHA-256 Verified")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(SelfwarePalette.textMuted)
                 }
-                ForEach(MobileModelCatalogItem.defaultCohort) { item in
-                    modelCard(item)
+                Spacer()
+                if let onClose {
+                    Button("Done", action: onClose)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        .accessibilityLabel("Close Local Models")
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(SelfwarePalette.panel)
+
+            Divider().background(SelfwarePalette.hairline)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    deviceFitCard
+                    compatibilityCheckerCard
+                    if let onReloadModels {
+                        Button {
+                            installer.scanInstalledModels(catalog: MobileModelCatalogItem.allCatalogItems)
+                            onEvaluateCompatibility?()
+                            onReloadModels()
+                        } label: {
+                            Label("Scan & Load Local GGUF Weights", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(SelfwarePalette.chromeAccentInk)
+                    }
+
+                    Text("4 GB SMALL-MODEL SUBSTRATE COHORT")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textMuted)
+                    ForEach(MobileModelCatalogItem.defaultCohort) { item in
+                        modelCard(item)
+                    }
+
+                    Text("8 GB+ MEDGEMMA 2 E4B CLINICAL COHORT (HAI-DEF)")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textMuted)
+                    ForEach(MobileModelCatalogItem.medGemmaCohort) { item in
+                        modelCard(item)
+                    }
+                }
+                .padding(16)
+            }
         }
         .background(SelfwarePalette.canvas.ignoresSafeArea())
-        .navigationTitle("Local Models")
+        .onAppear {
+            onEvaluateCompatibility?()
+        }
+    }
+
+    private var downloadButtonTint: Color {
+        airGapHardLock ? SelfwarePalette.textMuted : SelfwarePalette.chromeAccentInk
+    }
+
+    private var downloadButtonForeground: Color {
+        let accentHex = airGapHardLock
+            ? (colorScheme == .dark ? SelfwarePalette.darkTextMutedHex.hex : SelfwarePalette.lightTextMutedHex.hex)
+            : (colorScheme == .dark ? SelfwarePalette.darkChromeAccentHex.hex : SelfwarePalette.lightChromeAccentInkHex.hex)
+        return Color.contrastingForeground(forAccentHex: accentHex, colorScheme: colorScheme)
     }
 
     private var deviceFitCard: some View {
@@ -355,10 +559,128 @@ public struct ModelManagerView: View {
         .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
+    private var compatibilityCheckerCard: some View {
+        let storage = ApplePeripheralBridge.probeLocalStorageCapacityMb()
+        let thermal = ApplePeripheralBridge.currentThermalStateLabel()
+        let metrics = compatibilityReport?.deviceMetrics
+        let isSim = metrics?.platform == "ios_simulator"
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Live Device Model-Compatibility Checker")
+                    .font(.caption.monospaced().weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                Spacer()
+                if let metrics {
+                    HonestStatusBadge(
+                        metrics.platform.uppercased(),
+                        level: isSim ? .blocked : .verified
+                    )
+                }
+            }
+
+            if isSim {
+                HStack(spacing: 8) {
+                    HonestStatusBadge("SIMULATOR FAIL-CLOSED", level: .blocked)
+                    Text("iOS Simulator reports host macOS RAM and lacks real Jetsam ceilings; all models fail closed.")
+                        .font(.caption2)
+                        .foregroundStyle(SelfwarePalette.statusBlockedInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .background(SelfwarePalette.statusBlocked.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            if let metrics {
+                compatibilityRow("Total Physical RAM", value: "\(metrics.totalRamMb) MiB")
+                compatibilityRow(
+                    "Jetsam / Available RAM",
+                    value: metrics.jetsamCeilingMb.map { "\($0) MiB (Jetsam)" }
+                        ?? metrics.availableRamMb.map { "\($0) MiB" }
+                        ?? "Unavailable (Simulator)"
+                )
+                compatibilityRow("Free Storage", value: "\(metrics.freeStorageMb) MiB")
+                compatibilityRow("Thermal State", value: metrics.thermalState)
+                compatibilityRow(
+                    "Accelerators",
+                    value: metrics.accelerators.isEmpty ? "none" : metrics.accelerators.joined(separator: ", ")
+                )
+                compatibilityRow("MedGemma Residency", value: metrics.medgemmaResidencyTier)
+            } else {
+                compatibilityRow("Free Storage", value: "\(storage.availableMb) MiB / \(storage.totalMb) MiB")
+                compatibilityRow("Thermal State", value: thermal)
+                Text("Tap Re-evaluate Compatibility to probe all 10 pinned 4 GB & MedGemma 2 E4B models.")
+                    .font(.caption)
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+            }
+
+            if let onEvaluateCompatibility {
+                Button("Re-evaluate Compatibility", action: onEvaluateCompatibility)
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .tint(SelfwarePalette.chromeAccentInk)
+                    .accessibilityIdentifier("reevaluate_compatibility_button")
+            }
+        }
+        .padding(14)
+        .background(SelfwarePalette.panel)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func compatibilityRow(_ key: String, value: String) -> some View {
+        HStack {
+            Text(key)
+                .font(.caption)
+                .foregroundStyle(SelfwarePalette.textSecondary)
+            Spacer()
+            Text(value)
+                .font(.caption.monospaced().weight(.medium))
+                .foregroundStyle(SelfwarePalette.textPrimary)
+        }
+    }
+
+    private func compatibilityEntry(for item: MobileModelCatalogItem) -> ModelCompatibilityEntry? {
+        compatibilityReport?.models.first(where: { $0.modelId == item.id || $0.filename == item.filename })
+    }
+
     private func modelCard(_ item: MobileModelCatalogItem) -> some View {
-        let state = installer.states[item.id] ?? .notInstalled
+        let state = installer.state(for: item)
+        let compat = compatibilityEntry(for: item)
         let ramGiB = Double(physicalRamBytes) / Double(1024 * 1024 * 1024)
         let fitsDevice = ramGiB >= Double(item.minRamGiB) - 0.8
+
+        let badgeLabel: String
+        let badgeLevel: HonestStatusBadge.Level
+        if let compat {
+            switch compat.status {
+            case .compatible:
+                badgeLabel = "COMPATIBLE"
+                badgeLevel = .verified
+            case .tight:
+                badgeLabel = "TIGHT"
+                badgeLevel = .partial
+            case .incompatible:
+                badgeLabel = "INCOMPATIBLE"
+                badgeLevel = .blocked
+            }
+        } else {
+            badgeLabel = fitsDevice ? "FITS \(item.minRamGiB)GB+" : "TIGHT RAM"
+            badgeLevel = fitsDevice ? .verified : .partial
+        }
+        let isIncompatible = (compat?.status == .incompatible)
+        let buttonDisabled = isIncompatible
+        let resolvedTint = buttonDisabled ? SelfwarePalette.textMuted : downloadButtonTint
+        let resolvedFg: Color = buttonDisabled
+            ? Color.contrastingForeground(
+                forAccentHex: colorScheme == .dark ? SelfwarePalette.darkTextMutedHex.hex : SelfwarePalette.lightTextMutedHex.hex,
+                colorScheme: colorScheme
+            )
+            : downloadButtonForeground
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top) {
@@ -371,15 +693,25 @@ public struct ModelManagerView: View {
                         .foregroundStyle(SelfwarePalette.textSecondary)
                 }
                 Spacer()
-                HonestStatusBadge(
-                    fitsDevice ? "FITS \(item.minRamGiB)GB+" : "TIGHT RAM",
-                    level: fitsDevice ? .verified : .partial
-                )
+                HonestStatusBadge(badgeLabel, level: badgeLevel)
             }
 
             Text("\(item.filename) · \(item.quantization) · ~\(item.approximateBytes / (1024 * 1024)) MiB")
                 .font(.caption.monospaced())
                 .foregroundStyle(SelfwarePalette.textMuted)
+
+            if let compat {
+                Text("Est. RAM: \(compat.estimatedRamMb) MiB · Storage Req: \(compat.storageRequiredMb) MiB · Cached: \(compat.cachedOnDisk ? "yes" : "no")\(compat.sha256Verified ? " (SHA-256 ok)" : "")")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+
+                ForEach(compat.reasons, id: \.self) { reason in
+                    Text("• \(reason)")
+                        .font(.caption2)
+                        .foregroundStyle(compat.status == .incompatible ? SelfwarePalette.statusBlockedInk : SelfwarePalette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
 
             switch state {
             case .notInstalled:
@@ -387,18 +719,22 @@ public struct ModelManagerView: View {
                     installer.startOrResumeDownload(item: item, airGapLocked: airGapHardLock)
                 } label: {
                     Label(
-                        airGapHardLock ? "Air-Gap Locked (Unlock to Download)" : "Download & Verify SHA-256",
-                        systemImage: airGapHardLock ? "lock.fill" : "arrow.down.circle.fill"
+                        isIncompatible
+                            ? "Incompatible on This Device"
+                            : (airGapHardLock ? "Air-Gap Locked (Unlock to Download)" : "Download & Verify SHA-256"),
+                        systemImage: (airGapHardLock || isIncompatible) ? "lock.fill" : "arrow.down.circle.fill"
                     )
                     .frame(maxWidth: .infinity)
+                    .foregroundStyle(resolvedFg)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(airGapHardLock ? SelfwarePalette.textMuted : SelfwarePalette.phiAmber)
+                .tint(resolvedTint)
+                .disabled(buttonDisabled)
 
             case .downloading(let progress, _):
                 VStack(alignment: .leading, spacing: 6) {
                     ProgressView(value: progress)
-                        .tint(SelfwarePalette.phiAmber)
+                        .tint(SelfwarePalette.chromeAccent)
                     HStack {
                         Text(String(format: "Downloading %.0f%% (Resumable)", progress * 100))
                             .font(.caption.monospaced())
@@ -408,6 +744,7 @@ public struct ModelManagerView: View {
                             installer.pauseDownload(modelId: item.id)
                         }
                         .font(.caption.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
                     }
                 }
 
@@ -416,7 +753,7 @@ public struct ModelManagerView: View {
                     ProgressView()
                     Text("Streaming SHA-256 Verification...")
                         .font(.caption.monospaced())
-                        .foregroundStyle(SelfwarePalette.phiAmber)
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
                 }
 
             case .installed(let sha256Hex, let matches):
@@ -434,11 +771,13 @@ public struct ModelManagerView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(reason)
                         .font(.caption)
-                        .foregroundStyle(SelfwarePalette.statusBlocked)
+                        .foregroundStyle(SelfwarePalette.statusBlockedInk)
                     Button("Retry / Resume") {
                         installer.startOrResumeDownload(item: item, airGapLocked: airGapHardLock)
                     }
                     .buttonStyle(.bordered)
+                    .tint(SelfwarePalette.chromeAccentInk)
+                    .disabled(buttonDisabled)
                 }
             }
         }

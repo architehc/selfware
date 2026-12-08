@@ -23,10 +23,26 @@ android {
         }
     }
 
+    signingConfigs {
+        val storePath = System.getenv("SELFWARE_RELEASE_STORE_FILE")?.takeIf { it.isNotBlank() }
+        if (storePath != null && file(storePath).exists()) {
+            create("release") {
+                storeFile = file(storePath)
+                storePassword = System.getenv("SELFWARE_RELEASE_STORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("SELFWARE_RELEASE_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("SELFWARE_RELEASE_KEY_PASSWORD") ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            signingConfigs.findByName("release")?.let { signingConfig = it }
+            ndk {
+                debugSymbolLevel = "SYMBOL_TABLE"
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

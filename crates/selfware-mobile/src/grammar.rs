@@ -6,8 +6,9 @@
 //! - Forces root `{` opening (no markdown fences or leading prose).
 //! - Tracks container depth, string escapes, UTF-8 continuations, numbers, literals,
 //!   and forces EOG immediately once the root `{...}` object closes.
-//! - Constrains `"type"` values inside `ui_tree` (24 `UiNode` variants),
-//!   `swl_workflow.actions` (9 `SwlAction` variants), `swl_workflow.triggers`
+//! - Constrains `"type"` values inside `ui_tree` (25 `UiNode` variants),
+//!   root `layout_template` (6 [`crate::layout::AppLayoutTemplate`] presets),
+//!   `swl_workflow.actions` (10 `SwlAction` variants), `swl_workflow.triggers`
 //!   (3 `SwlTrigger` variants), and `swl_workflow.guardrails[*].check`
 //!   (6 `GuardrailCheck` variants), plus `SummaryOp`, `ExportFormat`, and `#RRGGBB`
 //!   for `accent_hex`.
@@ -33,10 +34,11 @@ use crate::voice_router::MOBILE_KV_PRECISION;
 /// GGUF `TOKEN_TYPE_CONTROL` discriminant matching `src/engine/gguf_loader.rs`.
 const TOKEN_TYPE_CONTROL: i32 = 3;
 
-/// All 24 allowed native 120 Hz [`crate::micro_app::UiNode`] enum discriminants.
-pub const ALLOWED_UI_NODE_TYPES: &[&str; 24] = &[
+/// All 25 allowed native 120 Hz [`crate::micro_app::UiNode`] enum discriminants.
+pub const ALLOWED_UI_NODE_TYPES: &[&str; 25] = &[
     "VStack",
     "HStack",
+    "Grid",
     "Card",
     "Text",
     "Markdown",
@@ -61,8 +63,8 @@ pub const ALLOWED_UI_NODE_TYPES: &[&str; 24] = &[
     "SearchBar",
 ];
 
-/// All 9 allowed local-only [`crate::micro_app::SwlAction`] enum discriminants.
-pub const ALLOWED_SWL_ACTION_TYPES: &[&str; 9] = &[
+/// All 10 allowed local-only [`crate::micro_app::SwlAction`] enum discriminants.
+pub const ALLOWED_SWL_ACTION_TYPES: &[&str; 10] = &[
     "AppendRecord",
     "UpdateRecord",
     "DeleteRecord",
@@ -72,6 +74,7 @@ pub const ALLOWED_SWL_ACTION_TYPES: &[&str; 9] = &[
     "ComputeSummary",
     "SpeakText",
     "ExportLocalFile",
+    "InvokePeripheral",
 ];
 
 /// All 3 allowed [`crate::micro_app::SwlTrigger`] enum discriminants.
@@ -94,6 +97,16 @@ pub const ALLOWED_SUMMARY_OPS: &[&str; 7] =
 
 /// All 3 allowed [`crate::micro_app::ExportFormat`] variants.
 pub const ALLOWED_EXPORT_FORMATS: &[&str; 3] = &["json", "csv", "markdown"];
+
+/// All 6 allowed [`crate::layout::AppLayoutTemplate`] wire values.
+pub const ALLOWED_LAYOUT_TEMPLATES: &[&str; 6] = &[
+    "dashboard_grid",
+    "master_detail_split",
+    "focus_stage",
+    "tracker_log",
+    "feed_journal",
+    "hardware_console",
+];
 
 /// Case-insensitive forbidden security/code-fence substrings blocked during
 /// constrained decoding (mirroring `micro_app::check_safe_text`).
@@ -389,6 +402,7 @@ enum EnumKind {
     GuardrailCheck,
     SummaryOp,
     ExportFormat,
+    LayoutTemplate,
 }
 
 impl EnumKind {
@@ -401,6 +415,7 @@ impl EnumKind {
             Self::GuardrailCheck => ALLOWED_GUARDRAIL_CHECK_TYPES,
             Self::SummaryOp => ALLOWED_SUMMARY_OPS,
             Self::ExportFormat => ALLOWED_EXPORT_FORMATS,
+            Self::LayoutTemplate => ALLOWED_LAYOUT_TEMPLATES,
         }
     }
 
@@ -462,6 +477,7 @@ enum KeyTag {
     AccentHex,
     Operation,
     Format,
+    LayoutTemplate,
 }
 
 impl KeyTag {
@@ -481,6 +497,7 @@ impl KeyTag {
             b"accent_hex" => Self::AccentHex,
             b"operation" => Self::Operation,
             b"format" => Self::Format,
+            b"layout_template" => Self::LayoutTemplate,
             _ => Self::None,
         }
     }
@@ -537,8 +554,8 @@ enum NumState {
     InExp,
 }
 
-/// Exact 9 top-level keys of [`crate::micro_app::MicroAppBundle`].
-const ROOT_BUNDLE_KEYS: &[&str; 9] = &[
+/// Exact 10 top-level keys of [`crate::micro_app::MicroAppBundle`].
+const ROOT_BUNDLE_KEYS: &[&str; 10] = &[
     "id",
     "title",
     "version",
@@ -548,6 +565,7 @@ const ROOT_BUNDLE_KEYS: &[&str; 9] = &[
     "ui_tree",
     "created_by_model",
     "kv_precision",
+    "layout_template",
 ];
 
 /// Exact 4 keys of [`crate::micro_app::SwlMobileWorkflow`].
@@ -556,7 +574,7 @@ const SWL_WORKFLOW_KEYS: &[&str; 4] = &["name", "triggers", "actions", "guardrai
 const ROOT_KEY_SWL_WORKFLOW_BIT: u16 = 1 << 5;
 const ROOT_KEY_UI_TREE_BIT: u16 = 1 << 6;
 const ROOT_KEYS_REQUIRED_MASK: u16 = ROOT_KEY_SWL_WORKFLOW_BIT | ROOT_KEY_UI_TREE_BIT;
-const ROOT_KEYS_ALL_MASK: u16 = (1 << 9) - 1;
+const ROOT_KEYS_ALL_MASK: u16 = (1 << 10) - 1;
 const SWL_KEYS_ALL_MASK: u8 = (1 << 4) - 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -697,7 +715,7 @@ impl JsonSchemaState {
                     ) | (
                         SemanticContext::ActionObj,
                         KeyTag::Operation | KeyTag::Format
-                    )
+                    ) | (SemanticContext::RootBundle, KeyTag::LayoutTemplate)
                 );
             }
         }
@@ -1447,6 +1465,30 @@ impl JsonSchemaState {
             return false;
         }
 
+        // 4b. Constrained `MicroAppBundle.layout_template` (enum string or null).
+        if ctx == SemanticContext::RootBundle && key == KeyTag::LayoutTemplate {
+            return match b {
+                b'"' => {
+                    self.scalar = ScalarState::InString {
+                        constraint: StringConstraint::Enum(EnumKind::LayoutTemplate),
+                        buf: [0u8; 28],
+                        len: 0,
+                        escaped: false,
+                        unicode_rem: 0,
+                    };
+                    true
+                }
+                b'n' => {
+                    self.scalar = ScalarState::InLiteral {
+                        target: b"null",
+                        pos: 1,
+                    };
+                    true
+                }
+                _ => false,
+            };
+        }
+
         // 5. General JSON value with semantic child-container context mapping.
         match b {
             b'{' => {
@@ -2019,11 +2061,16 @@ pub fn normalize_lfm3_bundle_json(
     }
 
     // 1. Normalize top-level metadata defaults without touching security payloads.
+    let id_has_security =
+        existing.is_none() && obj.get("id").is_some_and(value_has_security_or_traversal);
     let resolved_id = if let Some(prev) = existing {
+        obj.insert("id".to_string(), Value::String(prev.id.clone()));
         prev.id.clone()
+    } else if id_has_security {
+        "personal_micro_app".to_string()
     } else {
         let cur_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
-        if validate_app_id(cur_id).is_ok() {
+        let next_id = if validate_app_id(cur_id).is_ok() {
             cur_id.to_string()
         } else if !cur_id.is_empty() && has_security_or_traversal_chars(cur_id) {
             // Preserve suspicious/traversal id verbatim so validate_micro_app_bundle rejects it!
@@ -2037,24 +2084,34 @@ pub fn normalize_lfm3_bundle_json(
             } else {
                 "personal_micro_app".to_string()
             }
-        }
+        };
+        obj.insert("id".to_string(), Value::String(next_id.clone()));
+        next_id
     };
-    obj.insert("id".to_string(), Value::String(resolved_id.clone()));
 
-    let version = if let Some(prev) = existing {
-        prev.version.saturating_add(1)
-    } else {
-        match obj.get("version").and_then(Value::as_u64) {
-            Some(v) if v >= 1 => v,
-            _ => 1,
-        }
-    };
-    obj.insert("version".to_string(), Value::from(version));
+    if existing.is_some()
+        || !obj
+            .get("version")
+            .is_some_and(value_has_security_or_traversal)
+    {
+        let version = if let Some(prev) = existing {
+            prev.version.saturating_add(1)
+        } else {
+            match obj.get("version").and_then(Value::as_u64) {
+                Some(v) if v >= 1 => v,
+                _ => 1,
+            }
+        };
+        obj.insert("version".to_string(), Value::from(version));
+    }
 
-    if obj
+    if !obj
         .get("description")
-        .and_then(Value::as_str)
-        .is_none_or(|s| s.trim().is_empty())
+        .is_some_and(value_has_security_or_traversal)
+        && obj
+            .get("description")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
     {
         let fallback_desc = obj
             .get("title")
@@ -2065,10 +2122,13 @@ pub fn normalize_lfm3_bundle_json(
         obj.insert("description".to_string(), Value::String(fallback_desc));
     }
 
-    if obj
+    if !obj
         .get("created_by_model")
-        .and_then(Value::as_str)
-        .is_none_or(|s| s.trim().is_empty())
+        .is_some_and(value_has_security_or_traversal)
+        && obj
+            .get("created_by_model")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
     {
         obj.insert(
             "created_by_model".to_string(),
@@ -2076,10 +2136,13 @@ pub fn normalize_lfm3_bundle_json(
         );
     }
 
-    if obj
+    if !obj
         .get("kv_precision")
-        .and_then(Value::as_str)
-        .is_none_or(|s| s.trim().is_empty())
+        .is_some_and(value_has_security_or_traversal)
+        && obj
+            .get("kv_precision")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
     {
         obj.insert(
             "kv_precision".to_string(),
@@ -2093,8 +2156,38 @@ pub fn normalize_lfm3_bundle_json(
         }
     }
 
+    if let Some(tpl_val) = obj.get("layout_template").cloned() {
+        if !value_has_security_or_traversal(&tpl_val) {
+            match tpl_val {
+                Value::Null => {
+                    obj.remove("layout_template");
+                }
+                Value::String(ref s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        obj.remove("layout_template");
+                    } else if let Some(canon) = canonicalize_layout_template(trimmed) {
+                        obj.insert(
+                            "layout_template".to_string(),
+                            Value::String(canon.to_string()),
+                        );
+                    } else {
+                        obj.remove("layout_template");
+                    }
+                }
+                _ => {
+                    obj.remove("layout_template");
+                }
+            }
+        }
+    }
+
     // 2. Ensure `swl_workflow` object and normalize declared actions + Air-Gap guardrails.
-    if !obj.get("swl_workflow").is_some_and(Value::is_object) {
+    if !obj.get("swl_workflow").is_some_and(Value::is_object)
+        && !obj
+            .get("swl_workflow")
+            .is_some_and(value_has_security_or_traversal)
+    {
         obj.insert("swl_workflow".to_string(), json!({}));
     }
 
@@ -2104,10 +2197,11 @@ pub fn normalize_lfm3_bundle_json(
     let mut primary_append_action: Option<String> = None;
 
     if let Some(wf) = obj.get_mut("swl_workflow").and_then(Value::as_object_mut) {
-        if wf
-            .get("name")
-            .and_then(Value::as_str)
-            .is_none_or(|s| s.trim().is_empty())
+        if !wf.get("name").is_some_and(value_has_security_or_traversal)
+            && wf
+                .get("name")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
         {
             wf.insert(
                 "name".to_string(),
@@ -2116,7 +2210,11 @@ pub fn normalize_lfm3_bundle_json(
         }
 
         // Normalize actions array (deduplicate IDs, fill benign missing fields).
-        if !wf.get("actions").is_some_and(Value::is_array) {
+        if !wf.get("actions").is_some_and(Value::is_array)
+            && !wf
+                .get("actions")
+                .is_some_and(value_has_security_or_traversal)
+        {
             wf.insert("actions".to_string(), Value::Array(Vec::new()));
         }
         if let Some(actions) = wf.get_mut("actions").and_then(Value::as_array_mut) {
@@ -2124,21 +2222,29 @@ pub fn normalize_lfm3_bundle_json(
                 let Some(aobj) = act.as_object_mut() else {
                     continue;
                 };
-                let raw_aid = aobj
+                if aobj.get("id").is_some_and(value_has_security_or_traversal) {
+                    if let Some(raw_aid) = aobj.get("id").and_then(Value::as_str) {
+                        declared_action_ids.insert(raw_aid.to_string());
+                    }
+                } else {
+                    let raw_aid = aobj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let final_aid = if raw_aid.trim().is_empty() {
+                        unique_id(&format!("action_{}", idx + 1), &mut declared_action_ids)
+                    } else {
+                        unique_id(&raw_aid, &mut declared_action_ids)
+                    };
+                    aobj.insert("id".to_string(), Value::String(final_aid.clone()));
+                }
+
+                let final_aid = aobj
                     .get("id")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let final_aid = if raw_aid.trim().is_empty() {
-                    unique_id(&format!("action_{}", idx + 1), &mut declared_action_ids)
-                } else if has_security_or_traversal_chars(&raw_aid) {
-                    declared_action_ids.insert(raw_aid.clone());
-                    raw_aid
-                } else {
-                    unique_id(&raw_aid, &mut declared_action_ids)
-                };
-                aobj.insert("id".to_string(), Value::String(final_aid.clone()));
-
                 let atype = aobj
                     .get("type")
                     .and_then(Value::as_str)
@@ -2147,7 +2253,7 @@ pub fn normalize_lfm3_bundle_json(
                 normalize_action_fields(aobj, &atype);
 
                 if atype == "AppendRecord" {
-                    if primary_append_action.is_none() {
+                    if primary_append_action.is_none() && !final_aid.is_empty() {
                         primary_append_action = Some(final_aid.clone());
                     }
                     if let Some(c) = aobj
@@ -2198,7 +2304,11 @@ pub fn normalize_lfm3_bundle_json(
 
     // 4. Collect trigger action references and reconcile benign ButtonTap button_ids.
     if let Some(wf) = obj.get_mut("swl_workflow").and_then(Value::as_object_mut) {
-        if !wf.get("triggers").is_some_and(Value::is_array) {
+        if !wf.get("triggers").is_some_and(Value::is_array)
+            && !wf
+                .get("triggers")
+                .is_some_and(value_has_security_or_traversal)
+        {
             wf.insert("triggers".to_string(), Value::Array(Vec::new()));
         }
         if let Some(triggers) = wf.get_mut("triggers").and_then(Value::as_array_mut) {
@@ -2224,10 +2334,14 @@ pub fn normalize_lfm3_bundle_json(
                                 checked_field: None,
                             });
                         }
-                    } else if matches!(
-                        ttype.as_str(),
-                        "VoicePhrase" | "ButtonTap" | "DailyReminder"
-                    ) {
+                    } else if !tobj
+                        .get("action_id")
+                        .is_some_and(value_has_security_or_traversal)
+                        && matches!(
+                            ttype.as_str(),
+                            "VoicePhrase" | "ButtonTap" | "DailyReminder"
+                        )
+                    {
                         tobj.insert(
                             "action_id".to_string(),
                             Value::String(fallback_action_name.clone()),
@@ -2241,51 +2355,68 @@ pub fn normalize_lfm3_bundle_json(
                     }
 
                     if ttype == "ButtonTap" {
-                        let bid = tobj
+                        let bid_sec = tobj
                             .get("button_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let aid = tobj
+                            .is_some_and(value_has_security_or_traversal);
+                        let aid_sec = tobj
                             .get("action_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let exists = button_ids.iter().any(|(b, _)| b == &bid);
-                        if !exists && (bid.is_empty() || is_safe_identifier(&bid)) {
-                            if let Some((matched_btn, _)) = button_ids
-                                .iter()
-                                .find(|(_, ba)| ba == &aid)
-                                .or_else(|| button_ids.first())
-                            {
-                                tobj.insert(
-                                    "button_id".to_string(),
-                                    Value::String(matched_btn.clone()),
-                                );
-                            } else if is_safe_identifier(&aid) || aid.is_empty() {
-                                // No button in ui_tree to bind a benign ButtonTap trigger to.
-                                keep = false;
+                            .is_some_and(value_has_security_or_traversal);
+                        if !bid_sec && !aid_sec {
+                            let bid = tobj
+                                .get("button_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let aid = tobj
+                                .get("action_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let exists = button_ids.iter().any(|(b, _)| b == &bid);
+                            if !exists && (bid.is_empty() || is_safe_identifier(&bid)) {
+                                if let Some((matched_btn, _)) = button_ids
+                                    .iter()
+                                    .find(|(_, ba)| ba == &aid)
+                                    .or_else(|| button_ids.first())
+                                {
+                                    tobj.insert(
+                                        "button_id".to_string(),
+                                        Value::String(matched_btn.clone()),
+                                    );
+                                } else if is_safe_identifier(&aid) || aid.is_empty() {
+                                    // No button in ui_tree to bind a benign ButtonTap trigger to.
+                                    keep = false;
+                                }
                             }
                         }
                     } else if ttype == "DailyReminder" {
-                        if tobj
+                        if !tobj
                             .get("hour")
-                            .and_then(Value::as_u64)
-                            .is_none_or(|h| h >= 24)
+                            .is_some_and(value_has_security_or_traversal)
+                            && tobj
+                                .get("hour")
+                                .and_then(Value::as_u64)
+                                .is_none_or(|h| h >= 24)
                         {
                             tobj.insert("hour".to_string(), Value::from(9));
                         }
-                        if tobj
+                        if !tobj
                             .get("minute")
-                            .and_then(Value::as_u64)
-                            .is_none_or(|m| m >= 60)
+                            .is_some_and(value_has_security_or_traversal)
+                            && tobj
+                                .get("minute")
+                                .and_then(Value::as_u64)
+                                .is_none_or(|m| m >= 60)
                         {
                             tobj.insert("minute".to_string(), Value::from(0));
                         }
-                        if tobj
+                        if !tobj
                             .get("label")
-                            .and_then(Value::as_str)
-                            .is_none_or(|s| s.trim().is_empty())
+                            .is_some_and(value_has_security_or_traversal)
+                            && tobj
+                                .get("label")
+                                .and_then(Value::as_str)
+                                .is_none_or(|s| s.trim().is_empty())
                         {
                             tobj.insert(
                                 "label".to_string(),
@@ -2370,37 +2501,217 @@ fn normalize_ui_node(node: &mut Value, parent_form_action: Option<&str>, ctx: &m
         .to_string();
 
     // Deduplicate node id (never modifying security payloads).
-    let raw_id = obj
+    if obj.get("id").is_some_and(value_has_security_or_traversal) {
+        if let Some(raw_id) = obj.get("id").and_then(Value::as_str) {
+            ctx.seen_node_ids.insert(raw_id.to_string());
+        }
+    } else {
+        let raw_id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let node_id = if raw_id.trim().is_empty() {
+            let base = if ntype.is_empty() {
+                "node".to_string()
+            } else {
+                ntype.to_ascii_lowercase()
+            };
+            unique_id(&base, ctx.seen_node_ids)
+        } else {
+            unique_id(&raw_id, ctx.seen_node_ids)
+        };
+        obj.insert("id".to_string(), Value::String(node_id));
+    }
+    let node_id = obj
         .get("id")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let node_id = if raw_id.trim().is_empty() {
-        let base = if ntype.is_empty() {
-            "node".to_string()
-        } else {
-            ntype.to_ascii_lowercase()
-        };
-        unique_id(&base, ctx.seen_node_ids)
-    } else if has_security_or_traversal_chars(&raw_id) {
-        ctx.seen_node_ids.insert(raw_id.clone());
-        raw_id
-    } else {
-        unique_id(&raw_id, ctx.seen_node_ids)
-    };
-    obj.insert("id".to_string(), Value::String(node_id.clone()));
 
     let mut active_form_action = parent_form_action.map(str::to_string);
 
     match ntype.as_str() {
+        "HStack" => {
+            if let Some(wrap_val) = obj.get("wrap_on_compact").cloned() {
+                if !value_has_security_or_traversal(&wrap_val) {
+                    match wrap_val {
+                        Value::Bool(_) => {}
+                        Value::Null => {
+                            obj.remove("wrap_on_compact");
+                        }
+                        Value::String(ref s) => {
+                            let lower = s.trim().to_ascii_lowercase();
+                            if lower == "true" {
+                                obj.insert("wrap_on_compact".to_string(), Value::Bool(true));
+                            } else if lower == "false" {
+                                obj.insert("wrap_on_compact".to_string(), Value::Bool(false));
+                            } else {
+                                obj.remove("wrap_on_compact");
+                            }
+                        }
+                        _ => {
+                            obj.remove("wrap_on_compact");
+                        }
+                    }
+                }
+            }
+        }
+        "Grid" => {
+            if let Some(cols_val) = obj.get("columns").cloned() {
+                if !value_has_security_or_traversal(&cols_val) {
+                    match cols_val {
+                        Value::Null => {
+                            obj.remove("columns");
+                        }
+                        Value::Number(ref n) => {
+                            let c = n
+                                .as_i64()
+                                .or_else(|| {
+                                    n.as_f64()
+                                        .filter(|f| f.is_finite())
+                                        .map(|f| f.round() as i64)
+                                })
+                                .unwrap_or(2)
+                                .clamp(1, 12) as u8;
+                            obj.insert(
+                                "columns".to_string(),
+                                json!({
+                                    "compact": c.clamp(1, 2),
+                                    "flagship": c,
+                                    "foldable": c,
+                                    "tablet": c
+                                }),
+                            );
+                        }
+                        Value::Object(ref map) => {
+                            let get_col = |k: &str, def: u8| -> u8 {
+                                map.get(k)
+                                    .and_then(|v| {
+                                        v.as_i64().or_else(|| {
+                                            v.as_f64()
+                                                .filter(|f| f.is_finite())
+                                                .map(|f| f.round() as i64)
+                                        })
+                                    })
+                                    .map_or(def, |v| v.clamp(1, 12) as u8)
+                            };
+                            obj.insert(
+                                "columns".to_string(),
+                                json!({
+                                    "compact": get_col("compact", 1),
+                                    "flagship": get_col("flagship", 2),
+                                    "foldable": get_col("foldable", 3),
+                                    "tablet": get_col("tablet", 4),
+                                }),
+                            );
+                        }
+                        _ => {
+                            obj.remove("columns");
+                        }
+                    }
+                }
+            }
+            if let Some(min_w_val) = obj.get("min_item_width") {
+                if !value_has_security_or_traversal(min_w_val)
+                    && !min_w_val.as_f64().is_some_and(|w| w.is_finite() && w > 0.0)
+                {
+                    obj.remove("min_item_width");
+                }
+            }
+            if let Some(spacing_val) = obj.get("spacing") {
+                if !value_has_security_or_traversal(spacing_val)
+                    && !spacing_val
+                        .as_f64()
+                        .is_some_and(|s| s.is_finite() && s >= 0.0)
+                {
+                    obj.remove("spacing");
+                }
+            }
+            if let Some(spans_val) = obj.get("spans").cloned() {
+                match spans_val {
+                    Value::Null => {
+                        obj.remove("spans");
+                    }
+                    Value::Array(arr) => {
+                        let normalized: Vec<Value> = arr
+                            .into_iter()
+                            .map(|item| {
+                                if value_has_security_or_traversal(&item) {
+                                    return item;
+                                }
+                                match item {
+                                    Value::Number(ref n) => {
+                                        let k = n
+                                            .as_i64()
+                                            .or_else(|| {
+                                                n.as_f64()
+                                                    .filter(|f| f.is_finite())
+                                                    .map(|f| f.round() as i64)
+                                            })
+                                            .unwrap_or(1)
+                                            .clamp(1, 12)
+                                            as u8;
+                                        json!({
+                                            "compact": 1,
+                                            "flagship": k,
+                                            "foldable": k,
+                                            "tablet": k,
+                                        })
+                                    }
+                                    Value::Object(ref map) => {
+                                        let get_span = |k: &str| -> Option<u8> {
+                                            map.get(k)
+                                                .and_then(|v| {
+                                                    v.as_i64().or_else(|| {
+                                                        v.as_f64()
+                                                            .filter(|f| f.is_finite())
+                                                            .map(|f| f.round() as i64)
+                                                    })
+                                                })
+                                                .map(|v| v.clamp(1, 12) as u8)
+                                        };
+                                        let c = get_span("compact").unwrap_or(1);
+                                        let fl = get_span("flagship").unwrap_or(c);
+                                        let fo = get_span("foldable").unwrap_or(fl);
+                                        let t = get_span("tablet").unwrap_or(fo);
+                                        json!({
+                                            "compact": c,
+                                            "flagship": fl,
+                                            "foldable": fo,
+                                            "tablet": t,
+                                        })
+                                    }
+                                    _ => json!({
+                                        "compact": 1,
+                                        "flagship": 1,
+                                        "foldable": 1,
+                                        "tablet": 1,
+                                    }),
+                                }
+                            })
+                            .collect();
+                        obj.insert("spans".to_string(), Value::Array(normalized));
+                    }
+                    other => {
+                        if !value_has_security_or_traversal(&other) {
+                            obj.remove("spans");
+                        }
+                    }
+                }
+            }
+        }
         "Card" => {
             ensure_non_empty_string(obj, "title", "Overview");
         }
         "Text" | "Markdown" => {
-            if obj
+            if !obj
                 .get("content")
-                .and_then(Value::as_str)
-                .is_none_or(|s| s.trim().is_empty())
+                .is_some_and(value_has_security_or_traversal)
+                && obj
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
             {
                 let fallback = obj
                     .get("label")
@@ -2417,7 +2728,16 @@ fn normalize_ui_node(node: &mut Value, parent_form_action: Option<&str>, ctx: &m
         }
         "LineChart" => {
             ensure_non_empty_string(obj, "title", "Trend");
-            if !has_non_empty_str(obj, "series_key")
+            if !obj
+                .get("series_key")
+                .is_some_and(value_has_security_or_traversal)
+                && !obj
+                    .get("collection")
+                    .is_some_and(value_has_security_or_traversal)
+                && !obj
+                    .get("collection_key")
+                    .is_some_and(value_has_security_or_traversal)
+                && !has_non_empty_str(obj, "series_key")
                 && !has_non_empty_str(obj, "collection")
                 && !has_non_empty_str(obj, "collection_key")
             {
@@ -2435,21 +2755,38 @@ fn normalize_ui_node(node: &mut Value, parent_form_action: Option<&str>, ctx: &m
             ensure_benign_identifier(obj, "collection", ctx.default_collection);
             ensure_benign_identifier(obj, "x_field", "date");
             ensure_benign_identifier(obj, "y_field", "value");
-            let max_bars = obj
+            if !obj
                 .get("max_bars")
-                .and_then(Value::as_u64)
-                .unwrap_or(14)
-                .clamp(1, 128);
-            obj.insert("max_bars".to_string(), Value::from(max_bars));
+                .is_some_and(value_has_security_or_traversal)
+            {
+                let max_bars = obj
+                    .get("max_bars")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(14)
+                    .clamp(1, 128);
+                obj.insert("max_bars".to_string(), Value::from(max_bars));
+            }
         }
         "List" => {
-            if !has_non_empty_str(obj, "collection_key") && !has_non_empty_str(obj, "collection") {
+            if !obj
+                .get("collection_key")
+                .is_some_and(value_has_security_or_traversal)
+                && !obj
+                    .get("collection")
+                    .is_some_and(value_has_security_or_traversal)
+                && !has_non_empty_str(obj, "collection_key")
+                && !has_non_empty_str(obj, "collection")
+            {
                 obj.insert(
                     "collection_key".to_string(),
                     Value::String(ctx.default_collection.to_string()),
                 );
             }
-            if !obj.get("item_template").is_some_and(Value::is_object) {
+            if !obj.get("item_template").is_some_and(Value::is_object)
+                && !obj
+                    .get("item_template")
+                    .is_some_and(value_has_security_or_traversal)
+            {
                 obj.insert(
                     "item_template".to_string(),
                     json!({
@@ -2464,7 +2801,15 @@ fn normalize_ui_node(node: &mut Value, parent_form_action: Option<&str>, ctx: &m
             }
         }
         "Table" => {
-            if !has_non_empty_str(obj, "collection_key") && !has_non_empty_str(obj, "collection") {
+            if !obj
+                .get("collection_key")
+                .is_some_and(value_has_security_or_traversal)
+                && !obj
+                    .get("collection")
+                    .is_some_and(value_has_security_or_traversal)
+                && !has_non_empty_str(obj, "collection_key")
+                && !has_non_empty_str(obj, "collection")
+            {
                 obj.insert(
                     "collection_key".to_string(),
                     Value::String(ctx.default_collection.to_string()),
@@ -2474,7 +2819,11 @@ fn normalize_ui_node(node: &mut Value, parent_form_action: Option<&str>, ctx: &m
                 .get("columns")
                 .and_then(Value::as_array)
                 .is_none_or(Vec::is_empty);
-            if empty_cols {
+            if empty_cols
+                && !obj
+                    .get("columns")
+                    .is_some_and(value_has_security_or_traversal)
+            {
                 obj.insert(
                     "columns".to_string(),
                     json!([
@@ -2485,26 +2834,42 @@ fn normalize_ui_node(node: &mut Value, parent_form_action: Option<&str>, ctx: &m
             }
         }
         "Form" => {
-            let aid = obj
+            if !obj
                 .get("submit_action_id")
-                .or_else(|| obj.get("action_id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(ctx.fallback_action_name)
-                .to_string();
-            obj.insert("submit_action_id".to_string(), Value::String(aid.clone()));
-            obj.remove("action_id");
-            ctx.referenced_actions.push(ActionRef {
-                id: aid.clone(),
-                kind: ActionRefKind::FormSubmit,
-                collection: ctx.default_collection.to_string(),
-                checked_field: None,
-            });
-            active_form_action = Some(aid);
+                .is_some_and(value_has_security_or_traversal)
+                && !obj
+                    .get("action_id")
+                    .is_some_and(value_has_security_or_traversal)
+            {
+                let aid = obj
+                    .get("submit_action_id")
+                    .or_else(|| obj.get("action_id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(ctx.fallback_action_name)
+                    .to_string();
+                obj.insert("submit_action_id".to_string(), Value::String(aid.clone()));
+                obj.remove("action_id");
+                ctx.referenced_actions.push(ActionRef {
+                    id: aid.clone(),
+                    kind: ActionRefKind::FormSubmit,
+                    collection: ctx.default_collection.to_string(),
+                    checked_field: None,
+                });
+                active_form_action = Some(aid);
+            }
         }
         "TextInput" | "Toggle" => {
             ensure_non_empty_string(obj, "label", "Field");
-            if !has_non_empty_str(obj, "field_key") && !has_non_empty_str(obj, "field") {
+            if !obj
+                .get("field_key")
+                .is_some_and(value_has_security_or_traversal)
+                && !obj
+                    .get("field")
+                    .is_some_and(value_has_security_or_traversal)
+                && !has_non_empty_str(obj, "field_key")
+                && !has_non_empty_str(obj, "field")
+            {
                 obj.insert("field_key".to_string(), Value::String("note".to_string()));
             }
             if let Some(form_aid) = parent_form_action {
@@ -2523,30 +2888,40 @@ fn normalize_ui_node(node: &mut Value, parent_form_action: Option<&str>, ctx: &m
         }
         "Button" | "VoicePromptButton" => {
             ensure_non_empty_string(obj, "label", "Save");
-            let aid = obj
+            if !obj
                 .get("action_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(parent_form_action.unwrap_or(ctx.fallback_action_name))
-                .to_string();
-            obj.insert("action_id".to_string(), Value::String(aid.clone()));
-            ctx.button_ids.push((node_id.clone(), aid.clone()));
-            ctx.referenced_actions.push(ActionRef {
-                id: aid,
-                kind: ActionRefKind::Generic,
-                collection: ctx.default_collection.to_string(),
-                checked_field: None,
-            });
+                .is_some_and(value_has_security_or_traversal)
+            {
+                let aid = obj
+                    .get("action_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(parent_form_action.unwrap_or(ctx.fallback_action_name))
+                    .to_string();
+                obj.insert("action_id".to_string(), Value::String(aid.clone()));
+                ctx.button_ids.push((node_id.clone(), aid.clone()));
+                ctx.referenced_actions.push(ActionRef {
+                    id: aid,
+                    kind: ActionRefKind::Generic,
+                    collection: ctx.default_collection.to_string(),
+                    checked_field: None,
+                });
+            }
         }
         "Timer" => {
             ensure_non_empty_string(obj, "label", "Timer");
-            let dur = obj
+            if !obj
                 .get("duration_seconds")
-                .and_then(Value::as_u64)
-                .filter(|&d| d >= 1)
-                .unwrap_or(900)
-                .min(86_400);
-            obj.insert("duration_seconds".to_string(), Value::from(dur));
+                .is_some_and(value_has_security_or_traversal)
+            {
+                let dur = obj
+                    .get("duration_seconds")
+                    .and_then(Value::as_u64)
+                    .filter(|&d| d >= 1)
+                    .unwrap_or(900)
+                    .min(86_400);
+                obj.insert("duration_seconds".to_string(), Value::from(dur));
+            }
             if let Some(aid) = obj
                 .get("on_complete_action_id")
                 .and_then(Value::as_str)
@@ -2565,10 +2940,11 @@ fn normalize_ui_node(node: &mut Value, parent_form_action: Option<&str>, ctx: &m
             }
         }
         "TabGroup" => {
-            if obj
-                .get("tabs")
-                .and_then(Value::as_array)
-                .is_none_or(Vec::is_empty)
+            if !obj.get("tabs").is_some_and(value_has_security_or_traversal)
+                && obj
+                    .get("tabs")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
             {
                 obj.insert(
                     "tabs".to_string(),
@@ -2586,25 +2962,35 @@ fn normalize_ui_node(node: &mut Value, parent_form_action: Option<&str>, ctx: &m
                     let Some(tobj) = tab.as_object_mut() else {
                         continue;
                     };
-                    let raw_tid = tobj
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let tid = if raw_tid.trim().is_empty() {
-                        unique_id(&format!("tab_{}", tidx + 1), &mut seen_tab_ids)
-                    } else if has_security_or_traversal_chars(&raw_tid) {
-                        seen_tab_ids.insert(raw_tid.clone());
-                        raw_tid
+                    if tobj.get("id").is_some_and(value_has_security_or_traversal) {
+                        if let Some(raw_tid) = tobj.get("id").and_then(Value::as_str) {
+                            seen_tab_ids.insert(raw_tid.to_string());
+                            if first_tab_id.is_none() {
+                                first_tab_id = Some(raw_tid.to_string());
+                            }
+                        }
                     } else {
-                        unique_id(&raw_tid, &mut seen_tab_ids)
-                    };
-                    if first_tab_id.is_none() {
-                        first_tab_id = Some(tid.clone());
+                        let raw_tid = tobj
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let tid = if raw_tid.trim().is_empty() {
+                            unique_id(&format!("tab_{}", tidx + 1), &mut seen_tab_ids)
+                        } else {
+                            unique_id(&raw_tid, &mut seen_tab_ids)
+                        };
+                        if first_tab_id.is_none() {
+                            first_tab_id = Some(tid.clone());
+                        }
+                        tobj.insert("id".to_string(), Value::String(tid));
                     }
-                    tobj.insert("id".to_string(), Value::String(tid));
                     ensure_non_empty_string(tobj, "title", "Tab");
-                    if !tobj.get("content").is_some_and(Value::is_object) {
+                    if !tobj.get("content").is_some_and(Value::is_object)
+                        && !tobj
+                            .get("content")
+                            .is_some_and(value_has_security_or_traversal)
+                    {
                         tobj.insert(
                             "content".to_string(),
                             json!({"type": "Text", "id": "tab_content", "content": "Ready"}),
@@ -2615,12 +3001,17 @@ fn normalize_ui_node(node: &mut Value, parent_form_action: Option<&str>, ctx: &m
                     }
                 }
             }
-            if let Some(active) = obj.get("active_tab_id").and_then(Value::as_str) {
-                if !seen_tab_ids.contains(active) {
-                    if let Some(first) = first_tab_id {
-                        obj.insert("active_tab_id".to_string(), Value::String(first));
-                    } else {
-                        obj.remove("active_tab_id");
+            if !obj
+                .get("active_tab_id")
+                .is_some_and(value_has_security_or_traversal)
+            {
+                if let Some(active) = obj.get("active_tab_id").and_then(Value::as_str) {
+                    if !seen_tab_ids.contains(active) {
+                        if let Some(first) = first_tab_id {
+                            obj.insert("active_tab_id".to_string(), Value::String(first));
+                        } else {
+                            obj.remove("active_tab_id");
+                        }
                     }
                 }
             }
@@ -2655,10 +3046,21 @@ fn normalize_ui_node(node: &mut Value, parent_form_action: Option<&str>, ctx: &m
                 Some(v) => v.clamp(min, max),
                 None => ((min + max) * 0.5).clamp(min, max),
             };
-            obj.insert("min".to_string(), Value::from(min));
-            obj.insert("max".to_string(), Value::from(max));
-            obj.insert("step".to_string(), Value::from(step));
-            obj.insert("value".to_string(), Value::from(val));
+            if !obj.get("min").is_some_and(value_has_security_or_traversal) {
+                obj.insert("min".to_string(), Value::from(min));
+            }
+            if !obj.get("max").is_some_and(value_has_security_or_traversal) {
+                obj.insert("max".to_string(), Value::from(max));
+            }
+            if !obj.get("step").is_some_and(value_has_security_or_traversal) {
+                obj.insert("step".to_string(), Value::from(step));
+            }
+            if !obj
+                .get("value")
+                .is_some_and(value_has_security_or_traversal)
+            {
+                obj.insert("value".to_string(), Value::from(val));
+            }
             if let Some(form_aid) = parent_form_action {
                 if let Some(f) = obj
                     .get("field")
@@ -2691,12 +3093,14 @@ fn normalize_ui_node(node: &mut Value, parent_form_action: Option<&str>, ctx: &m
         "ProgressBar" => {
             ensure_non_empty_string(obj, "label", "Goal Progress");
             ensure_non_empty_string(obj, "value_key", ctx.default_metric);
-            let goal = obj
-                .get("goal")
-                .and_then(Value::as_f64)
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(100.0);
-            obj.insert("goal".to_string(), Value::from(goal));
+            if !obj.get("goal").is_some_and(value_has_security_or_traversal) {
+                let goal = obj
+                    .get("goal")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(100.0);
+                obj.insert("goal".to_string(), Value::from(goal));
+            }
             if let Some(Value::String(hex)) = obj.get("accent_hex") {
                 if hex.trim().is_empty() {
                     obj.remove("accent_hex");
@@ -2719,23 +3123,31 @@ fn normalize_ui_node(node: &mut Value, parent_form_action: Option<&str>, ctx: &m
                 .and_then(Value::as_str)
                 .unwrap_or("checked")
                 .to_string();
-            let toggle_aid = obj
+            if !obj
                 .get("toggle_action_id")
-                .or_else(|| obj.get("action_id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("toggle_checklist_item")
-                .to_string();
-            obj.insert(
-                "toggle_action_id".to_string(),
-                Value::String(toggle_aid.clone()),
-            );
-            ctx.referenced_actions.push(ActionRef {
-                id: toggle_aid,
-                kind: ActionRefKind::ChecklistToggle,
-                collection: col.clone(),
-                checked_field: Some(checked),
-            });
+                .is_some_and(value_has_security_or_traversal)
+                && !obj
+                    .get("action_id")
+                    .is_some_and(value_has_security_or_traversal)
+            {
+                let toggle_aid = obj
+                    .get("toggle_action_id")
+                    .or_else(|| obj.get("action_id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("toggle_checklist_item")
+                    .to_string();
+                obj.insert(
+                    "toggle_action_id".to_string(),
+                    Value::String(toggle_aid.clone()),
+                );
+                ctx.referenced_actions.push(ActionRef {
+                    id: toggle_aid,
+                    kind: ActionRefKind::ChecklistToggle,
+                    collection: col.clone(),
+                    checked_field: Some(checked),
+                });
+            }
             if let Some(add_aid) = obj
                 .get("add_action_id")
                 .and_then(Value::as_str)
@@ -2788,34 +3200,47 @@ fn normalize_ui_node(node: &mut Value, parent_form_action: Option<&str>, ctx: &m
             ensure_non_empty_string(obj, "label", "Option");
             promote_alias_string(obj, "field", &["field_key"]);
             ensure_benign_identifier(obj, "field", "option");
-            let opts: Vec<String> = obj
+            if !obj
                 .get("options")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .take(12)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let final_opts = if opts.is_empty() {
-                vec![
-                    "Option A".to_string(),
-                    "Option B".to_string(),
-                    "Option C".to_string(),
-                ]
-            } else {
-                opts
-            };
-            obj.insert(
-                "options".to_string(),
-                Value::Array(final_opts.iter().cloned().map(Value::String).collect()),
-            );
-            if let Some(sel) = obj.get("selected").and_then(Value::as_str) {
-                if !final_opts.iter().any(|o| o == sel) {
-                    obj.insert("selected".to_string(), Value::String(final_opts[0].clone()));
+                .is_some_and(value_has_security_or_traversal)
+            {
+                let opts: Vec<String> = obj
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .take(12)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let final_opts = if opts.is_empty() {
+                    vec![
+                        "Option A".to_string(),
+                        "Option B".to_string(),
+                        "Option C".to_string(),
+                    ]
+                } else {
+                    opts
+                };
+                obj.insert(
+                    "options".to_string(),
+                    Value::Array(final_opts.iter().cloned().map(Value::String).collect()),
+                );
+                if !obj
+                    .get("selected")
+                    .is_some_and(value_has_security_or_traversal)
+                {
+                    if let Some(sel) = obj.get("selected").and_then(Value::as_str) {
+                        if !final_opts.iter().any(|o| o == sel) {
+                            obj.insert(
+                                "selected".to_string(),
+                                Value::String(final_opts[0].clone()),
+                            );
+                        }
+                    }
                 }
             }
             if let Some(form_aid) = parent_form_action {
@@ -2872,7 +3297,11 @@ fn normalize_ui_node(node: &mut Value, parent_form_action: Option<&str>, ctx: &m
                 .get("filter_fields")
                 .and_then(Value::as_array)
                 .is_none_or(Vec::is_empty);
-            if empty_filters {
+            if empty_filters
+                && !obj
+                    .get("filter_fields")
+                    .is_some_and(value_has_security_or_traversal)
+            {
                 obj.insert("filter_fields".to_string(), json!(["note"]));
             }
         }
@@ -2913,8 +3342,11 @@ fn normalize_action_fields(aobj: &mut Map<String, Value>, atype: &str) {
             ensure_benign_identifier(aobj, "field", "count");
             if !aobj
                 .get("delta")
-                .and_then(Value::as_f64)
-                .is_some_and(f64::is_finite)
+                .is_some_and(value_has_security_or_traversal)
+                && !aobj
+                    .get("delta")
+                    .and_then(Value::as_f64)
+                    .is_some_and(f64::is_finite)
             {
                 aobj.insert("delta".to_string(), Value::from(1.0));
             }
@@ -2928,23 +3360,28 @@ fn normalize_action_fields(aobj: &mut Map<String, Value>, atype: &str) {
             promote_alias_string(aobj, "source_collection", &["collection"]);
             ensure_benign_identifier(aobj, "source_collection", "logs");
             ensure_benign_identifier(aobj, "target_metric", "total");
-            match aobj.get("operation").and_then(Value::as_str) {
-                Some("avg") | Some("mean") => {
-                    aobj.insert(
-                        "operation".to_string(),
-                        Value::String("average".to_string()),
-                    );
+            if !aobj
+                .get("operation")
+                .is_some_and(value_has_security_or_traversal)
+            {
+                match aobj.get("operation").and_then(Value::as_str) {
+                    Some("avg") | Some("mean") => {
+                        aobj.insert(
+                            "operation".to_string(),
+                            Value::String("average".to_string()),
+                        );
+                    }
+                    Some("total") => {
+                        aobj.insert("operation".to_string(), Value::String("sum".to_string()));
+                    }
+                    Some("last") => {
+                        aobj.insert("operation".to_string(), Value::String("latest".to_string()));
+                    }
+                    None if !aobj.get("operation").is_some_and(Value::is_object) => {
+                        aobj.insert("operation".to_string(), Value::String("count".to_string()));
+                    }
+                    _ => {}
                 }
-                Some("total") => {
-                    aobj.insert("operation".to_string(), Value::String("sum".to_string()));
-                }
-                Some("last") => {
-                    aobj.insert("operation".to_string(), Value::String("latest".to_string()));
-                }
-                None if !aobj.get("operation").is_some_and(Value::is_object) => {
-                    aobj.insert("operation".to_string(), Value::String("count".to_string()));
-                }
-                _ => {}
             }
         }
         "SpeakText" => {
@@ -2953,11 +3390,48 @@ fn normalize_action_fields(aobj: &mut Map<String, Value>, atype: &str) {
         "ExportLocalFile" => {
             // NEVER alter `collection` if present so path traversal like `../../etc/passwd`
             // is strictly caught and rejected by `validate_micro_app_bundle`!
-            if !has_non_empty_str(aobj, "collection") {
+            if !aobj
+                .get("collection")
+                .is_some_and(value_has_security_or_traversal)
+                && !has_non_empty_str(aobj, "collection")
+            {
                 aobj.insert("collection".to_string(), Value::String("logs".to_string()));
             }
-            if !has_non_empty_str(aobj, "format") {
+            if !aobj
+                .get("format")
+                .is_some_and(value_has_security_or_traversal)
+                && !has_non_empty_str(aobj, "format")
+            {
                 aobj.insert("format".to_string(), Value::String("csv".to_string()));
+            }
+        }
+        "InvokePeripheral" => {
+            if !aobj
+                .get("interface")
+                .is_some_and(value_has_security_or_traversal)
+                && !has_non_empty_str(aobj, "interface")
+            {
+                aobj.insert(
+                    "interface".to_string(),
+                    Value::String("system_telemetry".to_string()),
+                );
+            }
+            if !aobj
+                .get("command")
+                .is_some_and(value_has_security_or_traversal)
+                && !has_non_empty_str(aobj, "command")
+            {
+                aobj.insert(
+                    "command".to_string(),
+                    Value::String("system_telemetry_read".to_string()),
+                );
+            }
+            if !aobj
+                .get("payload_json")
+                .is_some_and(value_has_security_or_traversal)
+                && aobj.get("payload_json").is_none()
+            {
+                aobj.insert("payload_json".to_string(), Value::String("{}".to_string()));
             }
         }
         _ => {}
@@ -2965,7 +3439,11 @@ fn normalize_action_fields(aobj: &mut Map<String, Value>, atype: &str) {
 }
 
 fn normalize_guardrails(wf: &mut Map<String, Value>) {
-    if !wf.get("guardrails").is_some_and(Value::is_array) {
+    if !wf.get("guardrails").is_some_and(Value::is_array)
+        && !wf
+            .get("guardrails")
+            .is_some_and(value_has_security_or_traversal)
+    {
         wf.insert("guardrails".to_string(), Value::Array(Vec::new()));
     }
     let Some(guardrails) = wf.get_mut("guardrails").and_then(Value::as_array_mut) else {
@@ -2980,20 +3458,23 @@ fn normalize_guardrails(wf: &mut Map<String, Value>) {
         let Some(robj) = rule.as_object_mut() else {
             continue;
         };
-        let raw_id = robj
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let gid = if raw_id.trim().is_empty() {
-            unique_id(&format!("gr_{}", idx + 1), &mut seen_ids)
-        } else if has_security_or_traversal_chars(&raw_id) {
-            seen_ids.insert(raw_id.clone());
-            raw_id
+        if robj.get("id").is_some_and(value_has_security_or_traversal) {
+            if let Some(raw_id) = robj.get("id").and_then(Value::as_str) {
+                seen_ids.insert(raw_id.to_string());
+            }
         } else {
-            unique_id(&raw_id, &mut seen_ids)
-        };
-        robj.insert("id".to_string(), Value::String(gid));
+            let raw_id = robj
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let gid = if raw_id.trim().is_empty() {
+                unique_id(&format!("gr_{}", idx + 1), &mut seen_ids)
+            } else {
+                unique_id(&raw_id, &mut seen_ids)
+            };
+            robj.insert("id".to_string(), Value::String(gid));
+        }
         ensure_non_empty_string(robj, "description", "Local privacy guardrail");
 
         if let Some(check) = robj.get_mut("check").and_then(Value::as_object_mut) {
@@ -3140,7 +3621,7 @@ fn synthesize_missing_local_action(
 }
 
 fn ensure_non_empty_string(obj: &mut Map<String, Value>, key: &str, default: &str) {
-    if !has_non_empty_str(obj, key) {
+    if !has_non_empty_str(obj, key) && !obj.get(key).is_some_and(value_has_security_or_traversal) {
         obj.insert(key.to_string(), Value::String(default.to_string()));
     }
 }
@@ -3152,7 +3633,9 @@ fn has_non_empty_str(obj: &Map<String, Value>, key: &str) -> bool {
 }
 
 fn promote_alias_string(obj: &mut Map<String, Value>, target: &str, aliases: &[&str]) {
-    if has_non_empty_str(obj, target) {
+    if has_non_empty_str(obj, target)
+        || obj.get(target).is_some_and(value_has_security_or_traversal)
+    {
         return;
     }
     for &alias in aliases {
@@ -3169,6 +3652,9 @@ fn promote_alias_string(obj: &mut Map<String, Value>, target: &str, aliases: &[&
 }
 
 fn ensure_benign_identifier(obj: &mut Map<String, Value>, key: &str, default: &str) {
+    if obj.get(key).is_some_and(value_has_security_or_traversal) {
+        return;
+    }
     match obj.get(key).and_then(Value::as_str) {
         Some(s) if is_safe_identifier(s) => {}
         Some(s) if !s.trim().is_empty() => {
@@ -3195,6 +3681,9 @@ fn ensure_benign_identifier(obj: &mut Map<String, Value>, key: &str, default: &s
 }
 
 fn normalize_identifier_array(obj: &mut Map<String, Value>, key: &str, default: &[&str]) {
+    if obj.get(key).is_some_and(value_has_security_or_traversal) {
+        return;
+    }
     let needs_default = obj
         .get(key)
         .and_then(Value::as_array)
@@ -3273,6 +3762,39 @@ fn has_security_or_traversal_chars(s: &str) -> bool {
     FORBIDDEN_SUBSTRINGS
         .iter()
         .any(|pat| contains_subslice(lower.as_bytes(), pat))
+}
+
+fn value_has_security_or_traversal(v: &Value) -> bool {
+    match v {
+        Value::String(s) => has_security_or_traversal_chars(s),
+        Value::Array(arr) => arr.iter().any(value_has_security_or_traversal),
+        Value::Object(map) => map.iter().any(|(k, val)| {
+            has_security_or_traversal_chars(k) || value_has_security_or_traversal(val)
+        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+fn canonicalize_layout_template(raw: &str) -> Option<&'static str> {
+    let norm: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c == '-' || c == ' ' { '_' } else { c })
+        .collect();
+    let trimmed = norm.trim_matches('_');
+    if let Some(&exact) = ALLOWED_LAYOUT_TEMPLATES.iter().find(|&&t| t == trimmed) {
+        return Some(exact);
+    }
+    match trimmed {
+        "dashboard" | "grid" => Some("dashboard_grid"),
+        "master_detail" | "split" | "master_detail_view" => Some("master_detail_split"),
+        "focus" | "stage" => Some("focus_stage"),
+        "tracker" | "log" => Some("tracker_log"),
+        "feed" | "journal" => Some("feed_journal"),
+        "hardware" | "console" => Some("hardware_console"),
+        _ => None,
+    }
 }
 
 fn slugify_benign(raw: &str) -> Option<String> {

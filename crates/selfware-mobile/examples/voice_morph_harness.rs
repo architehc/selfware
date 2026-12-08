@@ -328,6 +328,31 @@ fn render_ui_node_ascii(node: &UiNode, prefix: &str, is_last: bool, rendered_sta
                 );
             }
         }
+        UiNode::Grid {
+            id,
+            columns,
+            min_item_width,
+            spacing,
+            children,
+            ..
+        } => {
+            let cols_desc = columns
+                .map(|c| format!("{}/{}/{}/{}", c.compact, c.flagship, c.foldable, c.tablet))
+                .unwrap_or_else(|| "auto".to_string());
+            let min_w = min_item_width
+                .map(|w| format!(", min={w:.0}"))
+                .unwrap_or_default();
+            let gap = spacing.unwrap_or(12.0);
+            println!("{prefix}{branch} Grid [{id}] (cols={cols_desc}{min_w}, gap={gap:.0})");
+            for (idx, child) in children.iter().enumerate() {
+                render_ui_node_ascii(
+                    child,
+                    &child_prefix,
+                    idx + 1 == children.len(),
+                    rendered_state,
+                );
+            }
+        }
         UiNode::Card {
             id,
             title,

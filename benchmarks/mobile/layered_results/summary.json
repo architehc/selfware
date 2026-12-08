@@ -1,0 +1,590 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-06T19:29:50Z",
+  "target": "all_persisted_devices",
+  "requested_layers": [
+    "unit",
+    "visual",
+    "text",
+    "audio",
+    "performance",
+    "integration",
+    "e2e"
+  ],
+  "cloud_egress_bytes": 0,
+  "layers": {
+    "unit": {
+      "layer": "unit",
+      "status": "PASS",
+      "passed": 956,
+      "failed": 0,
+      "duration_ms": 250648.05,
+      "checks": [
+        {
+          "target": "seeker:SM02G4061995835",
+          "ok": true,
+          "passed": 346,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Google Pixel 11 Pro-17.0",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy S25-15.0",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy S26-16.0",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy Tab S12 Plus-17.0",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 13",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 14",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 16 Pro",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 17 Pro",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "emulator:emulator-5554",
+          "ok": true,
+          "passed": 64,
+          "failed": 0
+        },
+        {
+          "target": "local_macos_host",
+          "ok": true,
+          "passed": 442,
+          "failed": 0
+        },
+        {
+          "target": "ios_simulator:3022F57B-1D74-4F1D-9C58-29E193CEDBFC",
+          "ok": true,
+          "passed": 96,
+          "failed": 0
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "visual": {
+      "layer": "visual",
+      "status": "PASS",
+      "passed": 83,
+      "failed": 0,
+      "duration_ms": 82281.82,
+      "checks": [
+        {
+          "target": "browserstack:android:Samsung Galaxy S25-15.0",
+          "ok": true,
+          "passed": 4,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy S26-16.0",
+          "ok": true,
+          "passed": 4,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 13",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 14",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 16 Pro",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 17 Pro",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "emulator:emulator-5554",
+          "ok": true,
+          "passed": 4,
+          "failed": 0
+        },
+        {
+          "target": "local_macos_host",
+          "ok": true,
+          "passed": 61,
+          "failed": 0
+        },
+        {
+          "target": "ios_simulator:3022F57B-1D74-4F1D-9C58-29E193CEDBFC",
+          "ok": true,
+          "passed": 6,
+          "failed": 0
+        }
+      ],
+      "cloud_egress_bytes": 0,
+      "skipped_devices": [
+        "seeker:SM02G4061995835 (SKIPPED_LOCKED_SCREEN)",
+        "browserstack:android:Google Pixel 11 Pro-17.0 (SKIPPED_API37_UPSTREAM_ESPRESSO)",
+        "browserstack:android:Samsung Galaxy Tab S12 Plus-17.0 (SKIPPED_API37_UPSTREAM_ESPRESSO)"
+      ]
+    },
+    "text": {
+      "layer": "text",
+      "status": "PASS",
+      "passed": 26,
+      "failed": 0,
+      "duration_ms": 70268.59,
+      "checks": [
+        {
+          "target": "seeker:SM02G4061995835",
+          "ok": true,
+          "passed": 8,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Google Pixel 11 Pro-17.0",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy S25-15.0",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy S26-16.0",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy Tab S12 Plus-17.0",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 13",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 14",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 16 Pro",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 17 Pro",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "emulator:emulator-5554",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "local_macos_host",
+          "ok": true,
+          "passed": 8,
+          "failed": 0
+        },
+        {
+          "target": "ios_simulator:3022F57B-1D74-4F1D-9C58-29E193CEDBFC",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "audio": {
+      "layer": "audio",
+      "status": "PASS",
+      "passed": 25,
+      "failed": 0,
+      "duration_ms": 14333.31,
+      "checks": [
+        {
+          "target": "seeker:SM02G4061995835",
+          "ok": true,
+          "passed": 2,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Google Pixel 11 Pro-17.0",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy S25-15.0",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy S26-16.0",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy Tab S12 Plus-17.0",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 13",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 14",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 16 Pro",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 17 Pro",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "emulator:emulator-5554",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "local_macos_host",
+          "ok": true,
+          "passed": 13,
+          "failed": 0
+        },
+        {
+          "target": "ios_simulator:3022F57B-1D74-4F1D-9C58-29E193CEDBFC",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "performance": {
+      "layer": "performance",
+      "status": "PASS",
+      "passed": 28,
+      "failed": 0,
+      "duration_ms": 14045.36,
+      "checks": [
+        {
+          "target": "seeker:SM02G4061995835",
+          "ok": true,
+          "passed": 7,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Google Pixel 11 Pro-17.0",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy S25-15.0",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy S26-16.0",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy Tab S12 Plus-17.0",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 13",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 14",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 16 Pro",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 17 Pro",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "emulator:emulator-5554",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "local_macos_host",
+          "ok": true,
+          "passed": 11,
+          "failed": 0
+        },
+        {
+          "target": "ios_simulator:3022F57B-1D74-4F1D-9C58-29E193CEDBFC",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "integration": {
+      "layer": "integration",
+      "status": "PASS",
+      "passed": 112,
+      "failed": 0,
+      "duration_ms": 39855.75,
+      "checks": [
+        {
+          "target": "seeker:SM02G4061995835",
+          "ok": true,
+          "passed": 7,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Google Pixel 11 Pro-17.0",
+          "ok": true,
+          "passed": 6,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy S25-15.0",
+          "ok": true,
+          "passed": 6,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy S26-16.0",
+          "ok": true,
+          "passed": 6,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy Tab S12 Plus-17.0",
+          "ok": true,
+          "passed": 6,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 13",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 14",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 16 Pro",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 17 Pro",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "emulator:emulator-5554",
+          "ok": true,
+          "passed": 6,
+          "failed": 0
+        },
+        {
+          "target": "local_macos_host",
+          "ok": true,
+          "passed": 68,
+          "failed": 0
+        },
+        {
+          "target": "ios_simulator:3022F57B-1D74-4F1D-9C58-29E193CEDBFC",
+          "ok": true,
+          "passed": 3,
+          "failed": 0
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "e2e": {
+      "layer": "e2e",
+      "status": "PASS",
+      "passed": 63,
+      "failed": 0,
+      "duration_ms": 62219.02,
+      "checks": [
+        {
+          "target": "browserstack:android:Google Pixel 11 Pro-17.0",
+          "ok": true,
+          "passed": 6,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy S25-15.0",
+          "ok": true,
+          "passed": 10,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy S26-16.0",
+          "ok": true,
+          "passed": 10,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:android:Samsung Galaxy Tab S12 Plus-17.0",
+          "ok": true,
+          "passed": 6,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 13",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 14",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 16 Pro",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "browserstack:ios:iPhone 17 Pro",
+          "ok": true,
+          "passed": 1,
+          "failed": 0
+        },
+        {
+          "target": "emulator:emulator-5554",
+          "ok": true,
+          "passed": 10,
+          "failed": 0
+        },
+        {
+          "target": "local_macos_host",
+          "ok": true,
+          "passed": 15,
+          "failed": 0
+        },
+        {
+          "target": "ios_simulator:3022F57B-1D74-4F1D-9C58-29E193CEDBFC",
+          "ok": true,
+          "passed": 2,
+          "failed": 0
+        }
+      ],
+      "cloud_egress_bytes": 0,
+      "skipped_devices": [
+        "seeker:SM02G4061995835 (SKIPPED_LOCKED_SCREEN)"
+      ]
+    }
+  },
+  "device_reports_count": 12,
+  "device_targets": [
+    "seeker:SM02G4061995835",
+    "browserstack:android:Google Pixel 11 Pro-17.0",
+    "browserstack:android:Samsung Galaxy S25-15.0",
+    "browserstack:android:Samsung Galaxy S26-16.0",
+    "browserstack:android:Samsung Galaxy Tab S12 Plus-17.0",
+    "browserstack:ios:iPhone 13",
+    "browserstack:ios:iPhone 14",
+    "browserstack:ios:iPhone 16 Pro",
+    "browserstack:ios:iPhone 17 Pro",
+    "emulator:emulator-5554",
+    "local_macos_host",
+    "ios_simulator:3022F57B-1D74-4F1D-9C58-29E193CEDBFC"
+  ]
+}

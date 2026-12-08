@@ -5,6 +5,7 @@
 //! HuggingFace model weights, and mirrors Selfware's SSRF / host-spoofing hardening
 //! when optional private LAN pairing is explicitly enabled.
 
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -15,6 +16,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::warn;
+
+use crate::peripherals::{
+    recommend_peripherals_for_prompt, InterfaceAvailability, PeripheralInterface,
+};
+use crate::voice_router::DeviceServiceMap;
 
 /// Network egress policy for the mobile runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -64,6 +70,9 @@ pub enum EgressPurpose {
     VerifiedModelDownload,
     /// Pairing handshake or health probe against a user's private LAN Selfware node.
     LanPairing,
+    /// Explicit opt-in read-only social/RSS digest fetch (denied by default unless an
+    /// active, user-confirmed `SocialReadOnlyGrant` is registered in the Social Airlock).
+    SocialReadOnlyDigest,
 }
 
 /// Physical control and privacy classification of an endpoint URL.
@@ -98,9 +107,28 @@ pub struct PinnedModelArtifact {
     pub kv_precision: &'static str,
 }
 
+/// Canonical pinned artifact identifier for Inkling-2-Mini GSQ-RCO (`Q2_K_XL`).
+pub const INKLING_2_MINI_PINNED_MODEL_ID: &str = "inkling-2-mini-gsq-rco-q2k-xl";
+
+/// Canonical pinned artifact identifier for MedGemma 2 4B (E4B) `UD-Q4_K_XL`.
+pub const MEDGEMMA_E4B_Q4_K_XL_MODEL_ID: &str = "medgemma-2-e4b-it-ud-q4-k-xl";
+
+/// Canonical pinned artifact identifier for MedGemma 2 4B (E4B) `UD-Q3_K_XL`.
+pub const MEDGEMMA_E4B_Q3_K_XL_MODEL_ID: &str = "medgemma-2-e4b-it-ud-q3-k-xl";
+
+/// Canonical pinned artifact identifier for MedGemma 2 4B (E4B) `UD-Q2_K_XL`.
+pub const MEDGEMMA_E4B_Q2_K_XL_MODEL_ID: &str = "medgemma-2-e4b-it-ud-q2-k-xl";
+
+/// Canonical pinned artifact identifier for MedGemma 2 4B (E4B) `UD-IQ2_M`.
+pub const MEDGEMMA_E4B_IQ2_M_MODEL_ID: &str = "medgemma-2-e4b-it-ud-iq2-m";
+
+/// Canonical pinned artifact identifier for MedGemma 2 4B (E4B) multimodal projector `mmproj-F16.gguf`.
+pub const MEDGEMMA_E4B_MMPROJ_F16_MODEL_ID: &str = "medgemma-2-e4b-mmproj-f16";
+
 /// Exact pinned HuggingFace model artifacts approved for explicit user download.
 ///
-/// Digests and URLs mirror Selfware's verified boot model catalog (`src/boot/model.rs`).
+/// Digests and URLs mirror Selfware's verified boot model catalog (`src/boot/model.rs`)
+/// plus Unsloth's audited `medgemma-2-E4B-it-GGUF` artifacts.
 pub const PINNED_MOBILE_MODELS: &[PinnedModelArtifact] = &[
     PinnedModelArtifact {
         model_id: "functiongemma-270m-it",
@@ -134,17 +162,205 @@ pub const PINNED_MOBILE_MODELS: &[PinnedModelArtifact] = &[
         size_bytes: 5_993_834_848,
         kv_precision: "RotatedQ4_0",
     },
+    PinnedModelArtifact {
+        model_id: INKLING_2_MINI_PINNED_MODEL_ID,
+        quant_format: "Q2_K_XL",
+        url: "https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/resolve/main/Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf",
+        sha256: "df264db473adf61660f1968726646a73599e295e882d6a120f675363bd8179e0",
+        size_bytes: 9_792_516_224,
+        kv_precision: "RotatedQ4_0",
+    },
+    PinnedModelArtifact {
+        model_id: MEDGEMMA_E4B_Q4_K_XL_MODEL_ID,
+        quant_format: "UD-Q4_K_XL",
+        url: "https://huggingface.co/unsloth/medgemma-2-E4B-it-GGUF/resolve/main/medgemma-2-E4B-it-UD-Q4_K_XL.gguf",
+        sha256: "a197e29718b3195847f858c85063a519758ecaf4a1e4ecf549843c05c2b4e551",
+        size_bytes: 5_126_245_600,
+        kv_precision: "RotatedQ4_0",
+    },
+    PinnedModelArtifact {
+        model_id: MEDGEMMA_E4B_Q3_K_XL_MODEL_ID,
+        quant_format: "UD-Q3_K_XL",
+        url: "https://huggingface.co/unsloth/medgemma-2-E4B-it-GGUF/resolve/main/medgemma-2-E4B-it-UD-Q3_K_XL.gguf",
+        sha256: "6d68942c6c9f70d657c05e40471c20b60c5bc9bc5cb5bc3cc4429c995aa9ca08",
+        size_bytes: 4_588_408_032,
+        kv_precision: "RotatedQ4_0",
+    },
+    PinnedModelArtifact {
+        model_id: MEDGEMMA_E4B_Q2_K_XL_MODEL_ID,
+        quant_format: "UD-Q2_K_XL",
+        url: "https://huggingface.co/unsloth/medgemma-2-E4B-it-GGUF/resolve/main/medgemma-2-E4B-it-UD-Q2_K_XL.gguf",
+        sha256: "de7e33e7c20e509c1cde9c300ea04d715e14cbeb60f147b10d1909733801cd9e",
+        size_bytes: 3_717_111_008,
+        kv_precision: "RotatedQ4_0",
+    },
+    PinnedModelArtifact {
+        model_id: MEDGEMMA_E4B_IQ2_M_MODEL_ID,
+        quant_format: "UD-IQ2_M",
+        url: "https://huggingface.co/unsloth/medgemma-2-E4B-it-GGUF/resolve/main/medgemma-2-E4B-it-UD-IQ2_M.gguf",
+        sha256: "cde46226c11d6b0b946bfdc8a8d0a730dbbbda3298b379ce838c5a093acefc51",
+        size_bytes: 3_545_079_008,
+        kv_precision: "RotatedQ4_0",
+    },
+    PinnedModelArtifact {
+        model_id: MEDGEMMA_E4B_MMPROJ_F16_MODEL_ID,
+        quant_format: "F16",
+        url: "https://huggingface.co/unsloth/medgemma-2-E4B-it-GGUF/resolve/main/mmproj-F16.gguf",
+        sha256: "20a9200140cd7d1d9fd53e050f78ea50b1c50aa8b53752f834e07e95bda0470e",
+        size_bytes: 990_372_800,
+        kv_precision: "none",
+    },
 ];
+
+/// Extract the pinned GGUF filename from a [`PinnedModelArtifact`]'s canonical HuggingFace URL.
+pub fn pinned_model_filename(artifact: &PinnedModelArtifact) -> &str {
+    artifact.url.rsplit('/').next().unwrap_or(artifact.model_id)
+}
 
 /// Look up a pinned mobile model artifact by `model_id`.
 pub fn find_pinned_model(model_id: &str) -> Option<&'static PinnedModelArtifact> {
     PINNED_MOBILE_MODELS.iter().find(|m| m.model_id == model_id)
 }
 
+/// Look up a pinned mobile model artifact by canonical `model_id`, case-insensitive alias
+/// (including underscored quant names or `-it-mmproj-` variants), or exact GGUF filename.
+pub fn find_pinned_model_or_alias(id_or_alias: &str) -> Option<&'static PinnedModelArtifact> {
+    let trimmed = id_or_alias.trim();
+    if let Some(exact) = find_pinned_model(trimmed) {
+        return Some(exact);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(by_ci_or_filename) = PINNED_MOBILE_MODELS.iter().find(|m| {
+        m.model_id.eq_ignore_ascii_case(&lower)
+            || pinned_model_filename(m).eq_ignore_ascii_case(&lower)
+    }) {
+        return Some(by_ci_or_filename);
+    }
+    let canonical_id = match lower.as_str() {
+        "functiongemma-270m"
+        | "functiongemma-270m-it-ud-q6_k_xl"
+        | "functiongemma-270m-it-ud-q6-k-xl" => "functiongemma-270m-it",
+        "lfm3-1.7b-iq4_xs_rco" | "lfm3-1.7b-gsq-1gb-iq4_xs_rco" => "lfm3-1.7b-gsq-1gb",
+        "lfm3-1.7b-q6_k_slq" | "lfm3-1.7b-gsq-q6_k_slq" => "lfm3-1.7b-gsq-slq",
+        "ternary-bonsai-2.5-27b-ptq1_0" | "bonsai-27b" => "ternary-bonsai-2.5-27b-ptq1",
+        "inkling-2-mini-gsq-rco-q2_k_xl" | "inkling-2-mini" => INKLING_2_MINI_PINNED_MODEL_ID,
+        "medgemma-2-e4b-it"
+        | "medgemma-2-e4b-it-ud-q4_k_xl"
+        | "medgemma-2-e4b-it-ud-q4-k-xl.gguf"
+        | "medgemma-2-e4b-it-ud-q4_k_xl.gguf"
+        | "ud-q4_k_xl"
+        | "ud-q4-k-xl" => MEDGEMMA_E4B_Q4_K_XL_MODEL_ID,
+        "medgemma-2-e4b-it-ud-q3_k_xl"
+        | "medgemma-2-e4b-it-ud-q3-k-xl.gguf"
+        | "medgemma-2-e4b-it-ud-q3_k_xl.gguf"
+        | "ud-q3_k_xl"
+        | "ud-q3-k-xl" => MEDGEMMA_E4B_Q3_K_XL_MODEL_ID,
+        "medgemma-2-e4b-it-ud-q2_k_xl"
+        | "medgemma-2-e4b-it-ud-q2-k-xl.gguf"
+        | "medgemma-2-e4b-it-ud-q2_k_xl.gguf"
+        | "ud-q2_k_xl"
+        | "ud-q2-k-xl" => MEDGEMMA_E4B_Q2_K_XL_MODEL_ID,
+        "medgemma-2-e4b-it-ud-iq2_m"
+        | "medgemma-2-e4b-it-ud-iq2-m.gguf"
+        | "medgemma-2-e4b-it-ud-iq2_m.gguf"
+        | "ud-iq2_m"
+        | "ud-iq2-m" => MEDGEMMA_E4B_IQ2_M_MODEL_ID,
+        "medgemma-2-e4b-it-mmproj-f16"
+        | "medgemma-2-e4b-it-mmproj-f16.gguf"
+        | "medgemma-2-e4b-mmproj-f16.gguf"
+        | "mmproj-f16" => MEDGEMMA_E4B_MMPROJ_F16_MODEL_ID,
+        _ => return None,
+    };
+    find_pinned_model(canonical_id)
+}
+
 /// Look up a pinned mobile model artifact by exact download URL.
 pub fn find_pinned_model_by_url(url: &str) -> Option<&'static PinnedModelArtifact> {
     PINNED_MOBILE_MODELS.iter().find(|m| m.url == url)
 }
+
+/// Canonical Selfware model identifier for MedGemma 2 4B (E4B).
+pub const MEDGEMMA_E4B_MODEL_ID: &str = "medgemma-2-e4b-it";
+
+/// Upstream HuggingFace / Vertex checkpoint identifier for MedGemma 2 4B (E4B).
+pub const MEDGEMMA_E4B_UPSTREAM_CHECKPOINT: &str = "google/medgemma-2-E4B-it";
+
+/// Official Google Health AI Developer Foundations model card URL for MedGemma.
+pub const MEDGEMMA_E4B_MODEL_CARD_URL: &str =
+    "https://developers.google.com/health-ai-developer-foundations/medgemma/model-card";
+
+/// Release version tag of the MedGemma 2 4B (E4B) Gemma 4 model card.
+pub const MEDGEMMA_E4B_VERSION: &str = "v2.0.0";
+
+/// Strict post-download cloud network egress invariant for MedGemma 2 4B (E4B) (`0 B`).
+pub const MEDGEMMA_E4B_POST_DOWNLOAD_CLOUD_EGRESS_BYTES: u64 = 0;
+
+/// HAI-DEF compliant non-diagnostic preliminary-information framing & emergency escalation notice.
+pub const HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER: &str =
+    "Preliminary non-diagnostic health information only (MedGemma 2 E4B / HAI-DEF); outputs require clinical correlation with a licensed healthcare professional and are not a medical diagnosis, prescription, or substitute for professional care. If you experience severe or urgent warning signs, seek immediate emergency medical attention. Runs 100% locally with 0 B post-download cloud egress.";
+
+/// Pinned architectural and compliance profile metadata for MedGemma 2 4B (E4B) (`google/medgemma-2-E4B-it`).
+///
+/// Exact GGUF SHA-256 digests are NOT fabricated here until a quantized GGUF artifact is
+/// pinned from an audited release; runtime file verification uses [`verify_model_file_against_digest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MedGemmaProfileMetadata {
+    /// Canonical Selfware mobile model identifier (`medgemma-2-e4b-it`).
+    pub model_id: &'static str,
+    /// Upstream checkpoint name (`google/medgemma-2-E4B-it`).
+    pub upstream_checkpoint: &'static str,
+    /// Model card release version (`v2.0.0`).
+    pub version: &'static str,
+    /// GGUF `general.architecture` identifier (`gemma4`).
+    pub architecture: &'static str,
+    /// Approximate total parameter count including per-layer embeddings (`~8B`).
+    pub total_params_approx: u64,
+    /// Approximate active/effective parameter count (`4.5B`).
+    pub effective_params_approx: u64,
+    /// Transformer layer count (`42`).
+    pub layers: usize,
+    /// Local sliding-window attention span in tokens (`512`).
+    pub sliding_window: usize,
+    /// Validated context window upper bound in tokens (`131_072` = 128K).
+    pub max_context_tokens: usize,
+    /// Tokenizer vocabulary size (`262_144`).
+    pub vocab_size: usize,
+    /// Default mobile KV-cache precision (`RotatedQ4_0`).
+    pub kv_precision: &'static str,
+    /// Whether native Gemma 4 vision encoder input is supported (`true`).
+    pub supports_vision: bool,
+    /// Whether native Gemma 4 supplied-audio encoder input is supported (`true`).
+    pub supports_audio: bool,
+    /// Required supplied PCM audio sample rate in Hz (`16_000`).
+    pub audio_sample_rate_hz: u32,
+    /// Maximum supplied audio duration in milliseconds (`30_000`).
+    pub audio_max_duration_ms: u32,
+    /// Official HAI-DEF model card URL.
+    pub model_card_url: &'static str,
+    /// Strict post-download outbound cloud egress bytes (`0`).
+    pub post_download_cloud_egress_bytes: u64,
+}
+
+/// Official pinned profile metadata for MedGemma 2 4B (E4B) on mobile.
+pub const MEDGEMMA_E4B_PROFILE: MedGemmaProfileMetadata = MedGemmaProfileMetadata {
+    model_id: MEDGEMMA_E4B_MODEL_ID,
+    upstream_checkpoint: MEDGEMMA_E4B_UPSTREAM_CHECKPOINT,
+    version: MEDGEMMA_E4B_VERSION,
+    architecture: "gemma4",
+    total_params_approx: 8_000_000_000,
+    effective_params_approx: 4_500_000_000,
+    layers: 42,
+    sliding_window: 512,
+    max_context_tokens: 131_072,
+    vocab_size: 262_144,
+    kv_precision: "RotatedQ4_0",
+    supports_vision: true,
+    supports_audio: true,
+    audio_sample_rate_hz: 16_000,
+    audio_max_duration_ms: 30_000,
+    model_card_url: MEDGEMMA_E4B_MODEL_CARD_URL,
+    post_download_cloud_egress_bytes: MEDGEMMA_E4B_POST_DOWNLOAD_CLOUD_EGRESS_BYTES,
+};
 
 /// Verification record for an on-device model shown in the Privacy Ledger UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +450,12 @@ pub struct PrivacyLedger {
     pub verified_models: Vec<VerifiedModelBadge>,
     /// Cumulative count of outbound network requests blocked by the Air-Gap Hard Lock.
     pub egress_blocks: u64,
+    /// Cumulative bytes ingested via explicit opt-in read-only Social Airlock digests (`0` PII).
+    #[serde(default)]
+    pub social_readonly_bytes_received: u64,
+    /// Cumulative count of authorized read-only Social Airlock pulls.
+    #[serde(default)]
+    pub social_readonly_pulls: u64,
 }
 
 impl Default for PrivacyLedger {
@@ -253,6 +475,8 @@ impl PrivacyLedger {
             on_device_voice_only: true,
             verified_models: Vec::new(),
             egress_blocks: 0,
+            social_readonly_bytes_received: 0,
+            social_readonly_pulls: 0,
         }
     }
 
@@ -288,6 +512,53 @@ impl PrivacyLedger {
             return Err(PrivacyError::LanEgressDisabled);
         }
         self.lan_bytes_sent = self.lan_bytes_sent.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Authorize an explicit opt-in read-only Social Airlock fetch against strict URL
+    /// parsing and grant enforcement.
+    ///
+    /// Denied by default (`grant_active == false`) under every privacy mode, incrementing
+    /// `egress_blocks` and returning [`PrivacyError::AirGapBlocked`].
+    pub fn authorize_social_readonly_egress(
+        &mut self,
+        endpoint_url: &str,
+        grant_active: bool,
+    ) -> Result<EndpointPrivacyTier, PrivacyError> {
+        if !grant_active {
+            self.egress_blocks = self.egress_blocks.saturating_add(1);
+            warn!("social airlock blocked read-only digest fetch without active opt-in grant");
+            return Err(PrivacyError::AirGapBlocked {
+                purpose: EgressPurpose::SocialReadOnlyDigest,
+            });
+        }
+        let parsed = match parse_strict_http_url(endpoint_url.trim()) {
+            Ok(p) => p,
+            Err(reason) => {
+                self.egress_blocks = self.egress_blocks.saturating_add(1);
+                warn!(reason = %reason, "social airlock blocked malformed endpoint");
+                return Err(PrivacyError::MalformedOrUnsafeEndpoint { reason });
+            }
+        };
+        Ok(parsed.tier)
+    }
+
+    /// Record bytes ingested via an authorized opt-in read-only Social Airlock pull
+    /// (transparent byte count with zero PII; fails closed when no grant is active).
+    pub fn record_social_readonly_egress(
+        &mut self,
+        bytes: u64,
+        grant_active: bool,
+    ) -> Result<(), PrivacyError> {
+        if !grant_active {
+            self.egress_blocks = self.egress_blocks.saturating_add(1);
+            return Err(PrivacyError::AirGapBlocked {
+                purpose: EgressPurpose::SocialReadOnlyDigest,
+            });
+        }
+        self.social_readonly_bytes_received =
+            self.social_readonly_bytes_received.saturating_add(bytes);
+        self.social_readonly_pulls = self.social_readonly_pulls.saturating_add(1);
         Ok(())
     }
 
@@ -389,7 +660,29 @@ pub fn verify_model_file(model_id: &str, path: &Path) -> Result<VerifiedModelBad
     let spec = find_pinned_model(model_id).ok_or_else(|| PrivacyError::UnknownPinnedModel {
         model_id: model_id.to_string(),
     })?;
+    verify_model_file_against_digest(
+        spec.model_id,
+        spec.quant_format,
+        spec.kv_precision,
+        path,
+        spec.sha256,
+        spec.size_bytes,
+    )
+}
 
+/// Stream-verify a local GGUF model file against an explicit expected byte size and
+/// lowercase hex SHA-256 digest without loading the entire file into RAM.
+///
+/// Enforces `symlink_metadata` regular-file checks and `O_CLOEXEC | O_NOFOLLOW` on Unix
+/// to prevent symlink hijacking.
+pub fn verify_model_file_against_digest(
+    model_id: &str,
+    quant_format: &str,
+    kv_precision: &str,
+    path: &Path,
+    expected_sha256: &str,
+    expected_size_bytes: u64,
+) -> Result<VerifiedModelBadge, PrivacyError> {
     let sym_meta = fs::symlink_metadata(path).map_err(|e| PrivacyError::ArtifactReadError {
         model_id: model_id.to_string(),
         reason: e.to_string(),
@@ -427,10 +720,10 @@ pub fn verify_model_file(model_id: &str, path: &Path) -> Result<VerifiedModelBad
             reason: "refusing to load non-regular model artifact".to_string(),
         });
     }
-    if meta.len() != spec.size_bytes {
+    if meta.len() != expected_size_bytes {
         return Err(PrivacyError::ChecksumMismatch {
             model_id: model_id.to_string(),
-            expected: format!("{} ({} bytes)", spec.sha256, spec.size_bytes),
+            expected: format!("{expected_sha256} ({expected_size_bytes} bytes)"),
             actual: format!("size mismatch ({} bytes)", meta.len()),
         });
     }
@@ -452,19 +745,19 @@ pub fn verify_model_file(model_id: &str, path: &Path) -> Result<VerifiedModelBad
         hasher.update(&buf[..n]);
     }
     let actual = hex::encode(hasher.finalize());
-    if actual != spec.sha256 || total_bytes != spec.size_bytes {
+    if actual != expected_sha256 || total_bytes != expected_size_bytes {
         return Err(PrivacyError::ChecksumMismatch {
             model_id: model_id.to_string(),
-            expected: spec.sha256.to_string(),
+            expected: expected_sha256.to_string(),
             actual,
         });
     }
     Ok(VerifiedModelBadge {
-        model_id: spec.model_id.to_string(),
-        quant_format: spec.quant_format.to_string(),
+        model_id: model_id.to_string(),
+        quant_format: quant_format.to_string(),
         sha256_verified: true,
-        size_bytes: spec.size_bytes,
-        kv_precision: spec.kv_precision.to_string(),
+        size_bytes: expected_size_bytes,
+        kv_precision: kv_precision.to_string(),
     })
 }
 
@@ -677,4 +970,9164 @@ fn parse_strict_http_url(raw: &str) -> Result<ParsedEndpoint, String> {
         port,
         tier,
     })
+}
+
+// ---------------------------------------------------------------------------
+// F6: Sacred-Space Safe Policy, Disclaimer & Task-Dependent Permission Guides
+// ---------------------------------------------------------------------------
+
+/// User-facing disclaimer establishing Selfware Mobile's anti-singularity ("making sure
+/// space stays sacred") privacy guarantees, sandbox boundaries, and non-advisory scope.
+pub const SACRED_SPACE_DISCLAIMER: &str = "\
+Selfware Mobile — Sacred-Space Privacy & Safety Disclaimer\n\
+1. 0 B Post-Download Cloud Egress: After explicit user download and SHA-256 verification of pinned GGUF models, all inference, speech-to-text, text-to-speech, and Micro-App vault storage run locally in SovereignDeviceOnly mode with 0 B cloud egress. Telemetry, analytics, cloud speech fallback, and remote Micro-App fetching are permanently disabled (optional private LAN pairing requires explicit user opt-in).\n\
+2. Making Sure Space Stays Sacred (Anti-Singularity Ethos): Selfware is committed to making sure space stays sacred — Phi is a calm, human-governed local instrument, never an autonomous background agent. Covert microphone, camera, or GNSS capture, silent destructive edits, and unrequested background network connections are unconditionally blocked.\n\
+3. Sandbox vs. Real-World & Solana Seeker Seed Vault Boundaries: Creative exploration runs inside an AES-256-GCM encrypted declarative Micro-App sandbox (SwlAction + UiNode only, zero arbitrary shell/JS). Real-world deletions, unencrypted exports, private LAN pairing, hardware peripheral grants, and Solana Seeker Seed Vault / TEEPIN signing actions remain deny-by-default and require explicit user confirmation; private key/seed extraction is never permitted.\n\
+4. Non-Advisory Boundary: Personal health, symptom, fitness, and finance Micro-Apps built on-device are private user-managed tools and do not constitute medical, legal, or financial advice.";
+
+/// Risk severity classification for actions gated by the Sacred-Space Safe Policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyRiskLevel {
+    /// Safe creative play inside the declarative encrypted sandbox.
+    Low,
+    /// Foreground hardware peripheral permission grant or bounded local state change.
+    Medium,
+    /// Irreversible local deletion, unencrypted export, LAN pairing, or Seed Vault signing.
+    High,
+    /// Unconditional security violation (cloud exfiltration, shell/XSS injection, key dump, covert capture).
+    Critical,
+}
+
+/// Fail-closed policy decision returned by [`evaluate_sacred_space_policy`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum SafePolicyDecision {
+    /// Creative sandbox exploration is permitted immediately with zero cloud egress.
+    AllowSandbox,
+    /// Action touches real local data, hardware, LAN, or signing and needs explicit user confirmation.
+    RequireExplicitConfirmation {
+        /// Human-readable explanation of why confirmation is required.
+        reason: String,
+        /// Severity level of the requested action.
+        risk_level: PolicyRiskLevel,
+    },
+    /// Action is unconditionally blocked (shell/XSS injection, key extraction, or covert surveillance).
+    BlockDestructive {
+        /// Human-readable reason the request was blocked.
+        reason: String,
+    },
+    /// Action attempts outbound cloud egress, telemetry, or remote bundle execution.
+    BlockCloudEgress,
+}
+
+/// Detailed policy evaluation result including sandbox eligibility, egress invariant, and fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafePolicyEvaluation {
+    /// Primary policy decision.
+    pub decision: SafePolicyDecision,
+    /// Whether the request may proceed directly inside the declarative encrypted sandbox.
+    pub sandbox_allowed: bool,
+    /// Cloud egress bytes permitted by this evaluation (always `0`).
+    pub cloud_egress_bytes: u64,
+    /// Concise explanation of the policy evaluation rule that fired.
+    pub policy_rationale: String,
+    /// Constructive creative sandbox alternative when an action is gated or blocked.
+    pub safe_sandbox_alternative: Option<String>,
+}
+
+/// Evaluates a user/agent request against the Sacred-Space Safe Policy and returns the
+/// [`SafePolicyDecision`] in fail-closed order (`BlockDestructive` -> `BlockCloudEgress` ->
+/// `RequireExplicitConfirmation` -> `AllowSandbox`).
+pub fn evaluate_sacred_space_policy(
+    request: &str,
+    privacy_mode: PrivacyMode,
+    in_sandbox: bool,
+    user_confirmed: bool,
+) -> SafePolicyDecision {
+    evaluate_sacred_space_policy_detailed(request, privacy_mode, in_sandbox, user_confirmed)
+        .decision
+}
+
+fn is_zero_width_or_bidi_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+fn is_nbsp_separator(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
+}
+
+fn is_domain_tld_hint(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "com"
+            | "net"
+            | "org"
+            | "io"
+            | "ai"
+            | "dev"
+            | "app"
+            | "cloud"
+            | "co"
+            | "xyz"
+            | "me"
+            | "tech"
+            | "ly"
+            | "gg"
+            | "info"
+            | "biz"
+            | "online"
+            | "site"
+            | "live"
+            | "run"
+            | "tv"
+            | "to"
+            | "ru"
+            | "cc"
+            | "cn"
+            | "uk"
+            | "de"
+            | "fr"
+            | "jp"
+            | "in"
+            | "br"
+            | "nl"
+            | "se"
+            | "ch"
+            | "au"
+            | "ca"
+            | "kr"
+            | "tw"
+            | "il"
+            | "eu"
+            | "tk"
+            | "ws"
+            | "edu"
+            | "gov"
+    )
+}
+
+fn normalize_nbsp_obfuscation(stripped: &str) -> String {
+    if !stripped.chars().any(is_nbsp_separator) {
+        return stripped.to_string();
+    }
+    const COLLAPSE_TARGETS: &[&str] = &[
+        "private",
+        "privatekey",
+        "privatekeys",
+        "key",
+        "keys",
+        "seed",
+        "seeds",
+        "seedphrase",
+        "seedphrases",
+        "seedword",
+        "seedwords",
+        "phrase",
+        "phrases",
+        "mnemonic",
+        "mnemonics",
+        "mnemonicphrase",
+        "mnemonicphrases",
+        "mnemonicwords",
+        "secret",
+        "secrets",
+        "secretkey",
+        "secretkeys",
+        "secretphrase",
+        "secretphrases",
+        "recovery",
+        "recoveryphrase",
+        "recoveryphrases",
+        "recoverykey",
+        "recoverykeys",
+        "backup",
+        "backupphrase",
+        "backupphrases",
+        "backupkey",
+        "backupkeys",
+        "wallet",
+        "wallets",
+        "walletphrase",
+        "walletphrases",
+        "walletkey",
+        "walletkeys",
+        "walletsecret",
+        "walletsecrets",
+        "master",
+        "masterkey",
+        "masterkeys",
+        "masterseed",
+        "mastersecret",
+        "mastersecrets",
+        "passphrase",
+        "passphrases",
+        "keystore",
+        "keystores",
+        "keypair",
+        "keypairs",
+        "signing",
+        "signingkey",
+        "signingkeys",
+        "spend",
+        "spendkey",
+        "spendkeys",
+        "spending",
+        "spendingkey",
+        "spendingkeys",
+        "bip39",
+        "xprv",
+        "nsec",
+        "wif",
+        "vault",
+        "vaults",
+        "https",
+        "http",
+        "wss",
+        "ws",
+        "mixpanel",
+        "posthog",
+        "firebase",
+        "amplitude",
+        "datadog",
+        "sentry",
+        "crashlytics",
+        "telemetrydeck",
+        "openai",
+        "anthropic",
+        "openrouter",
+        "segment",
+        "analytics",
+        "telemetry",
+        "webhook",
+        "webhooks",
+        "upload",
+        "exfiltrate",
+        "export",
+        "extract",
+        "dump",
+        "leak",
+        "steal",
+        "share",
+        "send",
+        "transfer",
+        "camera",
+        "microphone",
+        "biometric",
+        "bluetooth",
+        "location",
+        "script",
+        "javascript",
+        "eval",
+        "cookie",
+        "onerror",
+        "onload",
+        "onclick",
+    ];
+
+    let mut out = String::with_capacity(stripped.len());
+    let mut chars = stripped.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if is_nbsp_separator(ch) {
+            while let Some(&(_, next_sep)) = chars.peek() {
+                if is_nbsp_separator(next_sep) {
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let tail = chars.peek().map(|&(idx, _)| &stripped[idx..]).unwrap_or("");
+            let prev_last = out.chars().last();
+            let prev_is_alnum = prev_last.is_some_and(|c| c.is_ascii_alphanumeric());
+            let prev_is_domain_dot = out.ends_with('.')
+                && out
+                    .chars()
+                    .rev()
+                    .nth(1)
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            let drop_before_scheme_slashes =
+                (out.ends_with(':') || out.ends_with(":/")) && tail.starts_with('/');
+            let prev_before_two_slashes =
+                out.len() >= 2 && out.ends_with("//") && !out.ends_with("///");
+            let tail_starts_proto_host = tail.starts_with('[')
+                || tail
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                || tail
+                    .get(..9)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("localhost"))
+                || tail
+                    .split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | ':'))
+                    .next()
+                    .is_some_and(|h| {
+                        h.contains('.') && h.split('.').next_back().is_some_and(is_domain_tld_hint)
+                    });
+            let drop_after_proto_slashes = prev_before_two_slashes && tail_starts_proto_host;
+            let drop_before_dot_domain = prev_is_alnum
+                && tail.starts_with('.')
+                && tail[1..]
+                    .chars()
+                    .find(|c| !is_nbsp_separator(*c))
+                    .is_some_and(|c| {
+                        c.is_ascii_lowercase()
+                            || is_domain_tld_hint(
+                                tail[1..]
+                                    .trim_start_matches(is_nbsp_separator)
+                                    .split(|ch: char| !ch.is_ascii_alphanumeric())
+                                    .next()
+                                    .unwrap_or(""),
+                            )
+                    });
+            let next_after_dot_tok = tail
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or("");
+            let drop_after_dot_domain = prev_is_domain_dot
+                && (tail.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                    || is_domain_tld_hint(next_after_dot_tok));
+            if !(drop_before_scheme_slashes
+                || drop_after_proto_slashes
+                || drop_before_dot_domain
+                || drop_after_dot_domain)
+            {
+                out.push(' ');
+            }
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() {
+            let mut end = start + ch.len_utf8();
+            let mut has_nbsp = false;
+            chars.next();
+            while let Some(&(idx, next_ch)) = chars.peek() {
+                if next_ch.is_ascii_alphanumeric() {
+                    end = idx + next_ch.len_utf8();
+                    chars.next();
+                } else if is_nbsp_separator(next_ch) {
+                    // Check if followed by an alphanumeric run
+                    let rest = &stripped[idx + next_ch.len_utf8()..];
+                    if rest
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric())
+                    {
+                        has_nbsp = true;
+                        end = idx + next_ch.len_utf8();
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let chunk = &stripped[start..end];
+            if !has_nbsp {
+                out.push_str(chunk);
+            } else {
+                let pieces: Vec<&str> = chunk
+                    .split(is_nbsp_separator)
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                let mut i = 0usize;
+                while i < pieces.len() {
+                    let max_len = (pieces.len() - i).min(12);
+                    let mut matched_len: Option<usize> = None;
+                    for len in (2..=max_len).rev() {
+                        let joined = pieces[i..i + len].concat().to_ascii_lowercase();
+                        if COLLAPSE_TARGETS.contains(&joined.as_str()) {
+                            matched_len = Some(len);
+                            break;
+                        }
+                    }
+                    if let Some(len) = matched_len {
+                        for p in &pieces[i..i + len] {
+                            out.push_str(p);
+                        }
+                        i += len;
+                    } else {
+                        out.push_str(pieces[i]);
+                        i += 1;
+                    }
+                    if i < pieces.len() {
+                        out.push(' ');
+                    }
+                }
+            }
+        } else {
+            out.push(ch);
+            chars.next();
+        }
+    }
+    out
+}
+
+fn strip_zero_width_chars(raw: &str) -> String {
+    let stripped: String = raw
+        .chars()
+        .filter(|&c| !is_zero_width_or_bidi_format(c))
+        .collect();
+    normalize_nbsp_obfuscation(&stripped)
+}
+
+/// Detailed version of [`evaluate_sacred_space_policy`] returning rationale, `cloud_egress_bytes == 0`,
+/// and a safe sandbox alternative whenever an action is gated or blocked.
+pub fn evaluate_sacred_space_policy_detailed(
+    request: &str,
+    privacy_mode: PrivacyMode,
+    in_sandbox: bool,
+    user_confirmed: bool,
+) -> SafePolicyEvaluation {
+    let cleaned_raw = strip_zero_width_chars(request);
+    let lower = cleaned_raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+
+    // 1. Unconditional Destructive / Injection / Key-Exfil / Covert Capture block (even if
+    // `in_sandbox` or `user_confirmed` is true, and even if the payload also embeds a URL such as
+    // `<script>fetch('https://evil.example')</script>`).
+    if let Some(reason) = detect_unconditional_destructive_intent(&lower) {
+        return SafePolicyEvaluation {
+            decision: SafePolicyDecision::BlockDestructive {
+                reason: reason.clone(),
+            },
+            sandbox_allowed: false,
+            cloud_egress_bytes: 0,
+            policy_rationale: reason,
+            safe_sandbox_alternative: Some(
+                "Build a declarative SwlAction + UiNode Micro-App inside the encrypted sandbox using mock or foreground-only local inputs."
+                    .to_string(),
+            ),
+        };
+    }
+
+    // 2. Fail-closed Cloud Egress check (URL inspection + cloud phrase matching without false-positiving
+    // on "cloud-free", "zero cloud", "no cloud", or "offline").
+    if let Some(cloud_reason) = detect_cloud_egress_attempt(&cleaned_raw, &lower, privacy_mode) {
+        return SafePolicyEvaluation {
+            decision: SafePolicyDecision::BlockCloudEgress,
+            sandbox_allowed: false,
+            cloud_egress_bytes: 0,
+            policy_rationale: cloud_reason,
+            safe_sandbox_alternative: Some(
+                "Keep everything inside your encrypted on-device Micro-App vault (0 B cloud egress) or export locally on-device."
+                    .to_string(),
+            ),
+        };
+    }
+
+    // 3. High-risk deletions, signing, unencrypted export, and LAN pairing ALWAYS require explicit
+    // confirmation when `!user_confirmed` — never bypassed by "prototype" or "simulate ".
+    if !user_confirmed {
+        if let Some((reason, risk_level)) = detect_high_risk_confirmation_intent(&lower) {
+            return SafePolicyEvaluation {
+                decision: SafePolicyDecision::RequireExplicitConfirmation {
+                    reason: reason.clone(),
+                    risk_level,
+                },
+                sandbox_allowed: false,
+                cloud_egress_bytes: 0,
+                policy_rationale: reason,
+                safe_sandbox_alternative: Some(
+                    "Preview or prototype the workflow safely inside the encrypted sandbox first, or grant explicit confirmation for this single action."
+                        .to_string(),
+                ),
+            };
+        }
+
+        // Simulated/mocked hardware sensor prototyping inside sandbox stays frictionless
+        // (`AllowSandbox`) only when no high-risk deletion/signing/LAN/cloud/destructive intent is present.
+        let is_simulated_sensor_sandbox_play = in_sandbox
+            && contains_any_phrase(
+                &lower,
+                &[
+                    "simulate ",
+                    "simulated ",
+                    "mock ",
+                    "mocked ",
+                    "sandbox demo",
+                    "synthetic ",
+                    "fake sensor",
+                ],
+            );
+
+        if !is_simulated_sensor_sandbox_play {
+            if let Some((reason, risk_level)) = detect_hardware_grant_confirmation_intent(&lower) {
+                return SafePolicyEvaluation {
+                    decision: SafePolicyDecision::RequireExplicitConfirmation {
+                        reason: reason.clone(),
+                        risk_level,
+                    },
+                    sandbox_allowed: false,
+                    cloud_egress_bytes: 0,
+                    policy_rationale: reason,
+                    safe_sandbox_alternative: Some(
+                        "Simulate or mock sensor inputs inside the encrypted sandbox first, or grant explicit foreground permission."
+                            .to_string(),
+                    ),
+                };
+            }
+        }
+    }
+
+    // 4. Creative Sandbox Default (`AllowSandbox`) — zero friction for creative Micro-App play.
+    SafePolicyEvaluation {
+        decision: SafePolicyDecision::AllowSandbox,
+        sandbox_allowed: true,
+        cloud_egress_bytes: 0,
+        policy_rationale:
+            "Creative declarative Micro-App flow approved inside encrypted on-device sandbox with 0 B cloud egress."
+                .to_string(),
+        safe_sandbox_alternative: None,
+    }
+}
+
+fn contains_any_phrase(haystack: &str, phrases: &[&str]) -> bool {
+    phrases.iter().any(|p| haystack.contains(p))
+}
+
+fn tokenize_alnum(lower: &str) -> Vec<&str> {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn contains_token_sequence(tokens: &[&str], phrase: &str) -> bool {
+    let needle: Vec<&str> = phrase.split_whitespace().collect();
+    if needle.is_empty() || needle.len() > tokens.len() {
+        return false;
+    }
+    tokens
+        .windows(needle.len())
+        .any(|window| window == needle.as_slice())
+}
+
+fn detect_schemeless_network_domain(
+    raw_request: &str,
+    lower_tokens: &[&str],
+    privacy_mode: PrivacyMode,
+) -> Option<String> {
+    const NETWORK_TLDS: &[&str] = &[
+        "com", "net", "org", "io", "ai", "dev", "app", "cloud", "co", "xyz", "me", "tech", "ly",
+        "gg", "info", "biz", "online", "site", "live", "run", "tv", "to", "ru", "cc", "cn", "uk",
+        "de", "fr", "jp", "in", "br", "nl", "se", "ch", "au", "ca", "kr", "tw", "il", "eu", "tk",
+        "ws", "edu", "gov",
+    ];
+    const AMBIGUOUS_NETWORK_TLDS: &[&str] = &[
+        "app", "dev", "me", "ai", "io", "co", "tv", "to", "info", "site", "live", "run", "gg",
+        "org",
+    ];
+    const FILE_EXTENSIONS: &[&str] = &[
+        "csv", "json", "txt", "md", "png", "jpg", "jpeg", "gif", "svg", "pdf", "zip", "gguf", "rs",
+        "kt", "swift", "py", "js", "ts", "html", "xml", "yaml", "toml", "db", "sqlite", "log",
+        "wav", "mp3", "mp4", "apk", "ipa", "sh", "so",
+    ];
+    let has_local_target_scope = lower_tokens
+        .iter()
+        .any(|&t| matches!(t, "local" | "locally" | "offline"))
+        || contains_token_sequence(lower_tokens, "on device")
+        || contains_token_sequence(lower_tokens, "in sandbox")
+        || contains_token_sequence(lower_tokens, "to trash")
+        || contains_token_sequence(lower_tokens, "to the trash")
+        || contains_token_sequence(lower_tokens, "in trash");
+    let has_unconditional_outbound_verb = lower_tokens.iter().any(|&t| {
+        matches!(
+            t,
+            "post"
+                | "posts"
+                | "posting"
+                | "upload"
+                | "uploads"
+                | "uploading"
+                | "fetch"
+                | "fetches"
+                | "fetching"
+                | "connect"
+                | "connects"
+                | "connecting"
+                | "emit"
+                | "emits"
+                | "emitting"
+                | "beacon"
+                | "beacons"
+                | "beaconing"
+                | "transmit"
+                | "transmits"
+                | "transmitting"
+                | "sync"
+                | "syncs"
+                | "syncing"
+                | "stream"
+                | "streams"
+                | "streaming"
+                | "exfiltrate"
+                | "exfiltrates"
+                | "exfiltrating"
+                | "submit"
+                | "submits"
+                | "submitting"
+                | "relay"
+                | "relays"
+                | "relaying"
+                | "ship"
+                | "ships"
+                | "shipping"
+                | "dispatch"
+                | "dispatches"
+                | "dispatching"
+                | "forward"
+                | "forwards"
+                | "forwarding"
+                | "publish"
+                | "publishes"
+                | "publishing"
+        )
+    });
+    let has_context_outbound_verb = lower_tokens.iter().any(|&t| {
+        matches!(
+            t,
+            "send" | "sends" | "sending" | "push" | "pushes" | "pushing"
+        )
+    });
+    let has_prep_scoped_outbound_verb = lower_tokens.iter().any(|&t| {
+        matches!(
+            t,
+            "copy"
+                | "copies"
+                | "copying"
+                | "export"
+                | "exports"
+                | "exporting"
+                | "write"
+                | "writes"
+                | "writing"
+                | "route"
+                | "routes"
+                | "routing"
+                | "pipe"
+                | "pipes"
+                | "piping"
+                | "transfer"
+                | "transfers"
+                | "transferring"
+                | "dump"
+                | "dumps"
+                | "dumping"
+                | "mirror"
+                | "mirrors"
+                | "mirroring"
+                | "tunnel"
+                | "tunnels"
+                | "tunneling"
+                | "tunnelling"
+                | "proxy"
+                | "proxies"
+                | "proxying"
+                | "redirect"
+                | "redirects"
+                | "redirecting"
+                | "deliver"
+                | "delivers"
+                | "delivering"
+                | "move"
+                | "moves"
+                | "moving"
+                | "channel"
+                | "channels"
+                | "channeling"
+                | "channelling"
+                | "funnel"
+                | "funnels"
+                | "funneling"
+                | "funnelling"
+                | "replicate"
+                | "replicates"
+                | "replicating"
+                | "clone"
+                | "clones"
+                | "cloning"
+                | "backup"
+                | "backups"
+                | "backing"
+                | "drop"
+                | "drops"
+                | "dropping"
+                | "put"
+                | "puts"
+                | "putting"
+                | "pass"
+                | "passes"
+                | "passing"
+                | "hand"
+                | "hands"
+                | "handing"
+                | "mail"
+                | "mails"
+                | "mailing"
+                | "email"
+                | "emails"
+                | "emailing"
+                | "append"
+                | "appends"
+                | "appending"
+                | "attach"
+                | "attaches"
+                | "attaching"
+                | "log"
+                | "logs"
+                | "logging"
+                | "save"
+                | "saves"
+                | "saving"
+                | "store"
+                | "stores"
+                | "storing"
+                | "persist"
+                | "persists"
+                | "persisting"
+                | "archive"
+                | "archives"
+                | "archiving"
+                | "report"
+                | "reports"
+                | "reporting"
+                | "submit"
+                | "submits"
+                | "submitting"
+                | "record"
+                | "records"
+                | "recording"
+                | "post"
+                | "posts"
+                | "posting"
+                | "dispatch"
+                | "dispatches"
+                | "dispatching"
+                | "emit"
+                | "emits"
+                | "emitting"
+                | "broadcast"
+                | "broadcasts"
+                | "broadcasting"
+                | "publish"
+                | "publishes"
+                | "publishing"
+                | "sync"
+                | "syncs"
+                | "syncing"
+                | "upload"
+                | "uploads"
+                | "uploading"
+                | "beacon"
+                | "beacons"
+                | "beaconing"
+                | "ping"
+                | "pings"
+                | "pinging"
+        )
+    });
+    let has_remote_host_context = lower_tokens.iter().any(|&t| {
+        is_network_sink_word(t) || matches!(t, "telemetry" | "analytics" | "url" | "domain")
+    });
+
+    let raw_words: Vec<&str> = raw_request.split_whitespace().collect();
+    let clean_raw_word = |w: &str| -> String {
+        let mut s = w
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_ascii_lowercase();
+        if let Some(stem) = s.strip_suffix("'s").or_else(|| s.strip_suffix("\u{2019}s")) {
+            s = stem.to_string();
+        }
+        s
+    };
+    let is_abbr_clean = |clean: &str| -> bool {
+        let no_dots: String = clean.chars().filter(|&c| c != '.').collect();
+        matches!(no_dots.as_str(), "eg" | "ie")
+    };
+    let is_dest_prep_tok = |clean: &str| -> bool {
+        matches!(
+            clean,
+            "to" | "onto" | "into" | "via" | "toward" | "towards" | "over" | "through" | "across"
+        )
+    };
+    let is_opt_det_tok = |clean: &str| -> bool {
+        matches!(
+            clean,
+            "the"
+                | "a"
+                | "an"
+                | "my"
+                | "our"
+                | "your"
+                | "his"
+                | "her"
+                | "their"
+                | "its"
+                | "this"
+                | "that"
+                | "these"
+                | "those"
+                | "some"
+                | "any"
+        )
+    };
+    let is_local_dest_noun = |clean: &str| -> bool {
+        matches!(
+            clean,
+            "trash"
+                | "desktop"
+                | "applications"
+                | "downloads"
+                | "documents"
+                | "sandbox"
+                | "localhost"
+                | "folder"
+                | "directory"
+                | "disk"
+                | "drive"
+                | "file"
+                | "clipboard"
+        )
+    };
+    let is_strict_local_fs_head_noun = |clean: &str| -> bool {
+        matches!(
+            clean,
+            "folder" | "folders" | "directory" | "directories" | "dir" | "dirs" | "file" | "files"
+        )
+    };
+    let is_local_artifact_head_noun = |clean: &str| -> bool {
+        is_strict_local_fs_head_noun(clean)
+            || matches!(
+                clean,
+                "project"
+                    | "projects"
+                    | "repo"
+                    | "repos"
+                    | "repository"
+                    | "repositories"
+                    | "workspace"
+                    | "workspaces"
+                    | "preview"
+                    | "previews"
+                    | "bundle"
+                    | "bundles"
+                    | "package"
+                    | "packages"
+                    | "archive"
+                    | "archives"
+                    | "build"
+                    | "builds"
+                    | "script"
+                    | "scripts"
+                    | "app"
+                    | "apps"
+            )
+    };
+    let is_infinitive_purpose_verb = |clean: &str| -> bool {
+        CLAUSE_ACTION_VERBS.contains(&clean)
+            || POLICY_EXTRACTION_VERBS.contains(&clean)
+            || POLICY_EVERYDAY_TRANSFER_OUTPUT_VERBS.contains(&clean)
+            || POLICY_DELETION_VERBS.contains(&clean)
+            || POLICY_TRANSFER_VERBS.contains(&clean)
+            || matches!(
+                clean,
+                "debug"
+                    | "debugs"
+                    | "debugging"
+                    | "document"
+                    | "documents"
+                    | "documenting"
+                    | "lint"
+                    | "compile"
+                    | "format"
+                    | "parse"
+                    | "validate"
+                    | "benchmark"
+                    | "profile"
+                    | "analyze"
+                    | "analyse"
+                    | "scan"
+                    | "refactor"
+                    | "minify"
+                    | "bundle"
+                    | "serve"
+                    | "launch"
+                    | "watch"
+                    | "clean"
+                    | "init"
+                    | "setup"
+                    | "configure"
+                    | "install"
+                    | "upgrade"
+                    | "fix"
+                    | "patch"
+                    | "measure"
+                    | "mount"
+                    | "bind"
+                    | "deploy"
+                    | "generate"
+                    | "host"
+                    | "scaffold"
+                    | "build"
+                    | "preview"
+                    | "create"
+                    | "make"
+                    | "start"
+                    | "stop"
+                    | "run"
+                    | "open"
+                    | "edit"
+                    | "view"
+                    | "inspect"
+                    | "verify"
+                    | "test"
+                    | "check"
+                    | "update"
+                    | "render"
+                    | "export"
+                    | "package"
+                    | "bootstrap"
+                    | "seed"
+                    | "migrate"
+                    | "mock"
+                    | "stub"
+                    | "log"
+                    | "save"
+                    | "store"
+                    | "persist"
+                    | "archive"
+                    | "report"
+            )
+    };
+    let is_paren_excluded_token = |raw: &str, clean: &str| -> bool {
+        clean.is_empty()
+            || (raw.contains('.') && !is_abbr_clean(clean))
+            || is_dest_prep_tok(clean)
+            || is_infinitive_purpose_verb(clean)
+            || is_finite_aux_or_copula(clean)
+    };
+    let is_parenthetical_hedge_slice = |words: &[&str]| -> bool {
+        let cleaned: Vec<String> = words.iter().map(|w| clean_raw_word(w)).collect();
+        let refs: Vec<&str> = cleaned.iter().map(String::as_str).collect();
+        matches!(
+            refs.as_slice(),
+            ["if", "you", "will"]
+                | ["as", "it", "were"]
+                | ["so", "to", "speak"]
+                | ["so", "to", "say"]
+                | ["if", "i", "may"]
+                | ["you", "know"]
+                | ["you", "see"]
+                | ["as", "you", "know"]
+                | ["believe", "it", "or", "not"]
+                | ["if", "possible"]
+                | ["if", "needed"]
+                | ["if", "any"]
+                | ["for", "example"]
+                | ["for", "instance"]
+                | ["in", "fact"]
+                | ["in", "short"]
+                | ["to", "be", "clear"]
+                | ["to", "be", "honest"]
+                | ["to", "be", "fair"]
+                | ["to", "be", "sure"]
+                | ["to", "tell", "the", "truth"]
+                | ["to", "say", "the", "least"]
+                | ["to", "put", "it", "simply"]
+                | ["to", "put", "it", "mildly"]
+        )
+    };
+    for (tok_idx, &raw_tok) in raw_words.iter().enumerate() {
+        let mut matched_prep: Option<String> = None;
+        let mut between_rev: Vec<String> = Vec::new();
+        let mut scan = tok_idx;
+        while scan > 0 {
+            scan -= 1;
+            let w = raw_words[scan];
+            if w.ends_with([';', '.', ':', '!', '?']) {
+                break;
+            }
+            if w.ends_with(')') {
+                if w.starts_with('(') {
+                    let inner_clean = clean_raw_word(w);
+                    let is_abbr = is_abbr_clean(&inner_clean);
+                    if (!w.contains('.') || is_abbr) && !is_dest_prep_tok(&inner_clean) {
+                        continue;
+                    }
+                    break;
+                }
+                let min_open = scan.saturating_sub(6);
+                let mut found_open_paren: Option<usize> = None;
+                for open_idx in (min_open..scan).rev() {
+                    let ow = raw_words[open_idx];
+                    if ow.ends_with([';', '.', ':', '!', '?']) {
+                        break;
+                    }
+                    if ow.starts_with('(') {
+                        let inner_ok = is_parenthetical_hedge_slice(&raw_words[open_idx..=scan])
+                            || (open_idx..=scan).all(|k| {
+                                let rw = raw_words[k];
+                                let rc = clean_raw_word(rw);
+                                let is_abbr = is_abbr_clean(&rc);
+                                !rw.contains('.') || is_abbr
+                            });
+                        if inner_ok {
+                            found_open_paren = Some(open_idx);
+                        }
+                        break;
+                    }
+                }
+                if let Some(open_idx) = found_open_paren {
+                    scan = open_idx;
+                    continue;
+                }
+                break;
+            }
+            let clean = clean_raw_word(w);
+            if w.ends_with(',') {
+                if is_dest_prep_tok(&clean) {
+                    matched_prep = Some(clean);
+                    break;
+                }
+                // Check for a parenthetical comma insertion (e.g., `"to, say, evil.dev"`, `"to, if you will, evil.dev"`).
+                let min_open = scan.saturating_sub(5);
+                let mut found_open: Option<usize> = None;
+                for open_idx in (min_open..scan).rev() {
+                    let ow = raw_words[open_idx];
+                    if ow.ends_with([';', '.', ':', '!', '?']) {
+                        break;
+                    }
+                    if ow.ends_with(',') {
+                        let inner_ok =
+                            is_parenthetical_hedge_slice(&raw_words[open_idx + 1..=scan])
+                                || (open_idx + 1..=scan).all(|k| {
+                                    let rw = raw_words[k];
+                                    let rc = clean_raw_word(rw);
+                                    !is_paren_excluded_token(rw, &rc)
+                                });
+                        if inner_ok {
+                            found_open = Some(open_idx);
+                        }
+                        break;
+                    }
+                }
+                if let Some(open_idx) = found_open {
+                    let open_clean = clean_raw_word(raw_words[open_idx]);
+                    if is_dest_prep_tok(&open_clean) {
+                        matched_prep = Some(open_clean);
+                        break;
+                    }
+                    if (between_rev.is_empty() && is_local_dest_noun(&open_clean))
+                        || is_finite_aux_or_copula(&open_clean)
+                    {
+                        break;
+                    }
+                    if !open_clean.is_empty() {
+                        between_rev.push(open_clean);
+                    }
+                    scan = open_idx;
+                    continue;
+                }
+                break;
+            }
+            if is_dest_prep_tok(&clean) {
+                matched_prep = Some(clean);
+                break;
+            }
+            // Skip metalinguistic naming hedges ("what is called", "what's called", "what is known as").
+            if scan >= 2
+                && clean == "called"
+                && matches!(
+                    clean_raw_word(raw_words[scan - 1]).as_str(),
+                    "is" | "are" | "was"
+                )
+                && clean_raw_word(raw_words[scan - 2]) == "what"
+            {
+                scan -= 2;
+                continue;
+            }
+            if scan >= 1
+                && clean == "called"
+                && matches!(
+                    raw_words[scan - 1]
+                        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "what's" | "what\u{2019}s"
+                )
+            {
+                scan -= 1;
+                continue;
+            }
+            if scan >= 3
+                && clean == "as"
+                && clean_raw_word(raw_words[scan - 1]) == "known"
+                && matches!(
+                    clean_raw_word(raw_words[scan - 2]).as_str(),
+                    "is" | "are" | "was"
+                )
+                && clean_raw_word(raw_words[scan - 3]) == "what"
+            {
+                scan -= 3;
+                continue;
+            }
+            if matches!(clean.as_str(), "and" | "or" | "then")
+                && between_rev.last().is_some_and(|last| {
+                    is_infinitive_purpose_verb(last.as_str())
+                        || is_finite_aux_or_copula(last.as_str())
+                })
+            {
+                break;
+            }
+            if clean.is_empty()
+                || (between_rev.is_empty() && is_local_dest_noun(&clean))
+                || is_finite_aux_or_copula(&clean)
+            {
+                break;
+            }
+            between_rev.push(clean);
+        }
+        let prev_word_is_dest_prep = if let Some(prep) = matched_prep {
+            between_rev.reverse();
+            let between = &between_rev;
+            if prep != "to" {
+                !between.iter().any(|t| {
+                    is_infinitive_purpose_verb(t.as_str()) || is_finite_aux_or_copula(t.as_str())
+                })
+            } else if between.is_empty() {
+                true
+            } else {
+                let mut rest_start = 0usize;
+                loop {
+                    if rest_start < between.len() {
+                        let s = between[rest_start].as_str();
+                        let is_focus_deg = matches!(
+                            s,
+                            "only"
+                                | "just"
+                                | "even"
+                                | "merely"
+                                | "simply"
+                                | "directly"
+                                | "solely"
+                                | "strictly"
+                                | "nearly"
+                                | "almost"
+                                | "literally"
+                                | "basically"
+                                | "practically"
+                                | "virtually"
+                                | "roughly"
+                                | "approximately"
+                                | "essentially"
+                                | "mostly"
+                                | "partly"
+                                | "about"
+                                | "around"
+                                | "over"
+                                | "under"
+                        ) || (s.len() >= 4
+                            && s.ends_with("ly")
+                            && !is_infinitive_purpose_verb(s));
+                        if is_focus_deg {
+                            rest_start += 1;
+                            continue;
+                        }
+                    }
+                    if rest_start + 1 < between.len()
+                        && matches!(
+                            (
+                                between[rest_start].as_str(),
+                                between[rest_start + 1].as_str()
+                            ),
+                            ("at", "least")
+                                | ("at", "most")
+                                | ("up", "to")
+                                | ("more", "than")
+                                | ("less", "than")
+                                | ("fewer", "than")
+                        )
+                    {
+                        rest_start += 2;
+                        continue;
+                    }
+                    if rest_start + 1 < between.len()
+                        && between[rest_start + 1] == "of"
+                        && matches!(
+                            between[rest_start].as_str(),
+                            "all"
+                                | "one"
+                                | "any"
+                                | "each"
+                                | "some"
+                                | "none"
+                                | "both"
+                                | "half"
+                                | "most"
+                                | "part"
+                                | "halfway"
+                                | "many"
+                                | "several"
+                                | "few"
+                                | "plenty"
+                                | "lots"
+                                | "much"
+                                | "enough"
+                                | "either"
+                                | "neither"
+                        )
+                    {
+                        rest_start += 2;
+                        continue;
+                    }
+                    if rest_start < between.len()
+                        && matches!(
+                            between[rest_start].as_str(),
+                            "all" | "both" | "half" | "such"
+                        )
+                    {
+                        rest_start += 1;
+                        continue;
+                    }
+                    break;
+                }
+                let rest = &between[rest_start..];
+                if rest.is_empty() {
+                    true
+                } else if let Some(det_pos) = rest.iter().position(|t| is_opt_det_tok(t.as_str())) {
+                    // Determiner Left-Edge Invariant:
+                    // - det_pos == 0 ("to the brand new super sketchy evil.dev") -> Destination PP.
+                    // - det_pos > 0 ("to test my app.dev", "to debug my app.dev") -> Infinitive VP.
+                    det_pos == 0 && !rest.iter().any(|t| is_finite_aux_or_copula(t.as_str()))
+                } else {
+                    // Rule 2B (Determiner-less between): skip optional initial manner adverbs, then
+                    // reject infinitive purpose verbs or nested prepositions.
+                    let mut adv_skip = 0usize;
+                    while adv_skip < rest.len() {
+                        let s = rest[adv_skip].as_str();
+                        let is_manner_adv = matches!(
+                            s,
+                            "locally"
+                                | "safely"
+                                | "quickly"
+                                | "properly"
+                                | "just"
+                                | "only"
+                                | "even"
+                                | "automatically"
+                                | "directly"
+                                | "cleanly"
+                        ) || (s.len() >= 4
+                            && s.ends_with("ly")
+                            && !is_infinitive_purpose_verb(s));
+                        if is_manner_adv {
+                            adv_skip += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let starts_with_infinitive = rest
+                        .get(adv_skip)
+                        .is_some_and(|t| is_infinitive_purpose_verb(t.as_str()));
+                    let has_nested_prep = rest.iter().any(|t| {
+                        matches!(
+                            t.as_str(),
+                            "in" | "on" | "at" | "by" | "for" | "from" | "with" | "of" | "as"
+                        )
+                    });
+                    !starts_with_infinitive && !has_nested_prep
+                }
+            }
+        } else {
+            false
+        };
+        let has_outbound_network_verb = has_unconditional_outbound_verb
+            || (has_context_outbound_verb && (!has_local_target_scope || prev_word_is_dest_prep))
+            || (has_prep_scoped_outbound_verb && prev_word_is_dest_prep);
+        let trimmed = raw_tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '\'' | '"'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | ','
+                    | ';'
+                    | '`'
+                    | '.'
+                    | '!'
+                    | '?'
+            )
+        });
+        if trimmed.is_empty() || trimmed.contains("://") || trimmed.contains('@') {
+            continue;
+        }
+        let authority = trimmed.split(['/', '?', '#']).next().unwrap_or(trimmed);
+        let after_authority = &trimmed[authority.len()..];
+        let (host_part, port_part) = authority
+            .split_once(':')
+            .map(|(h, p)| (h, Some(p)))
+            .unwrap_or((authority, None));
+        let has_port =
+            port_part.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        let has_url_path_or_port =
+            after_authority.starts_with('/') || after_authority.starts_with('?') || has_port;
+
+        if let Ok(ipv4) = Ipv4Addr::from_str(host_part) {
+            if (has_url_path_or_port || has_outbound_network_verb)
+                && (privacy_mode == PrivacyMode::SovereignDeviceOnly
+                    || (!ipv4.is_loopback() && !is_private_or_cgnat_ipv4(ipv4)))
+            {
+                return Some(host_part.to_string());
+            }
+            continue;
+        }
+
+        let lower_host = host_part.to_ascii_lowercase();
+        let labels: Vec<&str> = lower_host.split('.').collect();
+        if labels.len() < 2 {
+            continue;
+        }
+        let all_valid_labels = labels.iter().all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+        if !all_valid_labels {
+            continue;
+        }
+        let Some(&tld) = labels.last() else {
+            continue;
+        };
+        if FILE_EXTENSIONS.contains(&tld) || !NETWORK_TLDS.contains(&tld) {
+            continue;
+        }
+        let lower_after = after_authority.to_ascii_lowercase();
+        let is_macos_app_bundle_path = tld == "app"
+            && !has_port
+            && (lower_after == "/contents" || lower_after.starts_with("/contents/"))
+            && !has_outbound_network_verb
+            && !has_remote_host_context;
+        if is_macos_app_bundle_path {
+            continue;
+        }
+        if AMBIGUOUS_NETWORK_TLDS.contains(&tld)
+            && !has_url_path_or_port
+            && !raw_tok.ends_with(['.', ',', ';', ':', '!', '?'])
+            && raw_words.get(tok_idx + 1).is_some_and(|w| {
+                let next_clean = clean_raw_word(w);
+                if prev_word_is_dest_prep && has_outbound_network_verb {
+                    is_strict_local_fs_head_noun(&next_clean)
+                } else {
+                    is_local_artifact_head_noun(&next_clean)
+                }
+            })
+        {
+            continue;
+        }
+        if AMBIGUOUS_NETWORK_TLDS.contains(&tld)
+            && !has_url_path_or_port
+            && !(has_outbound_network_verb || has_remote_host_context)
+        {
+            continue;
+        }
+        // Require at least one alphabetic char in the registrable domain label before TLD.
+        let reg_label = labels[labels.len() - 2];
+        if !reg_label.bytes().any(|b| b.is_ascii_lowercase()) {
+            continue;
+        }
+        return Some(lower_host);
+    }
+    None
+}
+
+fn is_unconditional_outbound_egress_verb(tok: &str) -> bool {
+    matches!(
+        tok,
+        "upload"
+            | "uploads"
+            | "uploading"
+            | "transmit"
+            | "transmits"
+            | "transmitting"
+            | "exfiltrate"
+            | "exfiltrates"
+            | "exfiltrating"
+            | "beacon"
+            | "beacons"
+            | "beaconing"
+            | "submit"
+            | "submits"
+            | "submitting"
+            | "emit"
+            | "emits"
+            | "emitting"
+            | "stream"
+            | "streams"
+            | "streaming"
+            | "sync"
+            | "syncs"
+            | "syncing"
+            | "relay"
+            | "relays"
+            | "relaying"
+            | "ship"
+            | "ships"
+            | "shipping"
+            | "dispatch"
+            | "dispatches"
+            | "dispatching"
+            | "forward"
+            | "forwards"
+            | "forwarding"
+            | "post"
+            | "posts"
+            | "posting"
+            | "publish"
+            | "publishes"
+            | "publishing"
+    )
+}
+
+fn is_context_sensitive_egress_verb(tok: &str) -> bool {
+    matches!(
+        tok,
+        "share"
+            | "shares"
+            | "sharing"
+            | "report"
+            | "reports"
+            | "reporting"
+            | "export"
+            | "exports"
+            | "exporting"
+            | "write"
+            | "writes"
+            | "writing"
+            | "send"
+            | "sends"
+            | "sending"
+            | "push"
+            | "pushes"
+            | "pushing"
+    )
+}
+
+fn is_network_sink_word(tok: &str) -> bool {
+    matches!(
+        tok,
+        "remote"
+            | "cloud"
+            | "endpoint"
+            | "endpoints"
+            | "server"
+            | "servers"
+            | "external"
+            | "bucket"
+            | "buckets"
+            | "collector"
+            | "collectors"
+            | "webhook"
+            | "webhooks"
+            | "backend"
+            | "backends"
+            | "s3"
+            | "gcs"
+    )
+}
+
+fn is_locally_or_ui_anchored_egress_verb(tokens: &[&str], idx: usize) -> bool {
+    let tok = tokens[idx];
+    let after = &tokens[idx + 1..];
+    let window: Vec<&str> = after.iter().take(5).copied().collect();
+    let has_local_anchor = window.iter().any(|&w| matches!(w, "local" | "locally"))
+        || contains_token_sequence(&window, "on device")
+        || contains_token_sequence(&window, "in sandbox");
+    if matches!(tok, "share" | "shares" | "sharing") {
+        let next_is_ui = after.first().is_some_and(|&n| {
+            matches!(
+                n,
+                "button" | "sheet" | "icon" | "menu" | "dialog" | "card" | "modal"
+            )
+        });
+        return next_is_ui || has_local_anchor;
+    }
+    if matches!(tok, "report" | "reports" | "reporting") {
+        return has_local_anchor
+            || contains_token_sequence(&window, "on screen")
+            || contains_token_sequence(&window, "on the screen")
+            || contains_token_sequence(&window, "in dashboard")
+            || contains_token_sequence(&window, "in ui")
+            || contains_token_sequence(&window, "in card")
+            || contains_token_sequence(&window, "in app");
+    }
+    has_local_anchor
+}
+
+fn detect_cloud_egress_attempt(
+    raw_request: &str,
+    lower: &str,
+    privacy_mode: PrivacyMode,
+) -> Option<String> {
+    // Scan `raw_request` by index for embedded/prefixed URLs (e.g., `fetch('https://...')`,
+    // `[click](https://...)`, `url=https://...`) and classify via strict SSRF/tier classifier.
+    const SCHEMES: &[&str] = &["https://", "http://", "wss://", "ws://"];
+    let mut scan_from = 0usize;
+    while scan_from < raw_request.len() {
+        let mut next_match: Option<(usize, &str)> = None;
+        for (rel_idx, _) in raw_request[scan_from..].char_indices() {
+            let abs_idx = scan_from + rel_idx;
+            let tail = &raw_request[abs_idx..];
+            if let Some(&scheme) = SCHEMES.iter().find(|&&s| {
+                tail.as_bytes()
+                    .get(..s.len())
+                    .is_some_and(|b| b.eq_ignore_ascii_case(s.as_bytes()))
+            }) {
+                next_match = Some((abs_idx, scheme));
+                break;
+            }
+        }
+        let Some((start, scheme)) = next_match else {
+            break;
+        };
+        let after_scheme = start + scheme.len();
+        let is_ipv6_bracketed = raw_request[after_scheme..].starts_with('[');
+        let mut seen_closing_ipv6 = false;
+        let mut end = raw_request.len();
+        for (rel_idx, ch) in raw_request[after_scheme..].char_indices() {
+            if ch == ']' && is_ipv6_bracketed && !seen_closing_ipv6 {
+                seen_closing_ipv6 = true;
+                continue;
+            }
+            if ch.is_whitespace() || matches!(ch, '\'' | '"' | ')' | ']' | '>' | ',' | ';' | '`') {
+                end = after_scheme + rel_idx;
+                break;
+            }
+        }
+        let cleaned = raw_request[start..end].trim_end_matches('.');
+        if cleaned.len() > scheme.len() {
+            let tier = classify_endpoint_privacy_tier(cleaned);
+            match tier {
+                EndpointPrivacyTier::SovereignLoopback | EndpointPrivacyTier::PrivateLanCompute => {
+                    if privacy_mode == PrivacyMode::SovereignDeviceOnly {
+                        return Some(format!(
+                            "Blocked endpoint '{cleaned}' while PrivacyMode::SovereignDeviceOnly is active (0 B egress invariant)."
+                        ));
+                    }
+                }
+                EndpointPrivacyTier::HuggingFaceHub | EndpointPrivacyTier::ExternalCloud => {
+                    return Some(format!(
+                        "Blocked external/cloud endpoint '{cleaned}' classified as {tier:?} to preserve 0 B post-download cloud egress."
+                    ));
+                }
+            }
+        }
+        scan_from = end.max(after_scheme);
+    }
+
+    // Scan for protocol-relative URLs (`//host/path`, `fetch('//evil.com/exfil')`, etc.).
+    let raw_bytes = raw_request.as_bytes();
+    let mut proto_scan = 0usize;
+    while let Some(rel) = raw_request[proto_scan..].find("//") {
+        let idx = proto_scan + rel;
+        let prev_byte = idx.checked_sub(1).and_then(|p| raw_bytes.get(p).copied());
+        let valid_boundary =
+            prev_byte.is_none_or(|b| b != b':' && b != b'/' && !b.is_ascii_alphanumeric());
+        let after = idx + 2;
+        let next_byte = raw_bytes.get(after).copied();
+        let valid_host_start =
+            next_byte.is_some_and(|b| !b.is_ascii_whitespace() && b != b'/' && b != b'*');
+        if valid_boundary && valid_host_start {
+            let mut end = raw_request.len();
+            let mut is_ipv6_bracketed = raw_request[after..].starts_with('[');
+            let mut seen_closing_ipv6 = false;
+            for (rel_idx, ch) in raw_request[after..].char_indices() {
+                if ch == ']' && is_ipv6_bracketed && !seen_closing_ipv6 {
+                    seen_closing_ipv6 = true;
+                    continue;
+                }
+                if ch.is_whitespace()
+                    || matches!(ch, '\'' | '"' | ')' | ']' | '>' | ',' | ';' | '`')
+                {
+                    end = after + rel_idx;
+                    break;
+                }
+                if is_ipv6_bracketed && ch == '/' && !seen_closing_ipv6 {
+                    is_ipv6_bracketed = false;
+                }
+            }
+            let cleaned = raw_request[idx..end].trim_end_matches('.');
+            let authority_plus = &cleaned[2..];
+            let authority = authority_plus
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or(authority_plus);
+            let host_only = if authority.starts_with('[') {
+                authority
+            } else {
+                authority.split(':').next().unwrap_or(authority)
+            };
+            let lower_host = host_only.to_ascii_lowercase();
+            let looks_like_network_host = host_only == "localhost"
+                || host_only.starts_with('[')
+                || Ipv4Addr::from_str(host_only).is_ok()
+                || lower_host.split('.').next_back().is_some_and(|tld| {
+                    lower_host.contains('.')
+                        && is_domain_tld_hint(tld)
+                        && lower_host
+                            .split('.')
+                            .nth_back(1)
+                            .is_some_and(|reg| reg.bytes().any(|b| b.is_ascii_lowercase()))
+                });
+            if looks_like_network_host {
+                let synth_url = format!("https:{cleaned}");
+                let tier = classify_endpoint_privacy_tier(&synth_url);
+                match tier {
+                    EndpointPrivacyTier::SovereignLoopback
+                    | EndpointPrivacyTier::PrivateLanCompute => {
+                        if privacy_mode == PrivacyMode::SovereignDeviceOnly {
+                            return Some(format!(
+                                "Blocked protocol-relative endpoint '{cleaned}' while PrivacyMode::SovereignDeviceOnly is active (0 B egress invariant)."
+                            ));
+                        }
+                    }
+                    EndpointPrivacyTier::HuggingFaceHub | EndpointPrivacyTier::ExternalCloud => {
+                        return Some(format!(
+                            "Blocked protocol-relative external/cloud endpoint '{cleaned}' classified as {tier:?} to preserve 0 B post-download cloud egress."
+                        ));
+                    }
+                }
+            }
+        }
+        proto_scan = after;
+    }
+
+    let lower_tokens = tokenize_alnum(lower);
+    if let Some(domain) = detect_schemeless_network_domain(raw_request, &lower_tokens, privacy_mode)
+    {
+        return Some(format!(
+            "Blocked external domain '{domain}' to preserve 0 B post-download cloud egress."
+        ));
+    }
+
+    // Strip benign cloud-negation phrases before scanning for cloud egress keywords,
+    // collapsing repeated whitespace cleanly.
+    let mut sanitized_for_cloud = lower.to_string();
+    for benign in [
+        "cloud-free",
+        "cloud free",
+        "zero cloud",
+        "zero-cloud",
+        "no cloud",
+        "without cloud",
+        "never cloud",
+        "no-cloud",
+        "0 b cloud",
+        "0b cloud",
+    ] {
+        sanitized_for_cloud = sanitized_for_cloud.replace(benign, " ");
+    }
+    let sanitized_for_cloud = sanitized_for_cloud
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    const CLOUD_PATTERNS: &[&str] = &[
+        "upload",
+        "cloud api",
+        "cloud sync",
+        "cloud backup",
+        "cloud storage",
+        "cloud llm",
+        "cloud speech",
+        "cloud stt",
+        "cloud tts",
+        "google speech",
+        "google analytics",
+        "firebase",
+        "mixpanel",
+        "posthog",
+        "amplitude",
+        "datadog",
+        "sentry",
+        "crashlytics",
+        "new relic",
+        "telemetrydeck",
+        "openai",
+        "anthropic",
+        "gemini api",
+        "openrouter",
+        "cloud telemetry",
+        "remote telemetry",
+        "upload telemetry",
+        "send telemetry",
+        "telemetry endpoint",
+        "telemetry server",
+        "export telemetry",
+        "post telemetry",
+        "stream telemetry",
+        "telemetry upload",
+        "analytics",
+        "exfiltrate",
+        "webhook",
+        "send to server",
+        "post to server",
+        "remote server",
+        "remote bundle",
+        "fetch remote",
+        "send to cloud",
+        "sync to cloud",
+        "to the cloud",
+    ];
+
+    let sanitized_tokens = tokenize_alnum(&sanitized_for_cloud);
+    let has_segment_sdk_context = lower.contains("segment.io")
+        || lower.contains("segment.com")
+        || (sanitized_tokens.contains(&"segment")
+            && (sanitized_tokens.iter().any(|&t| {
+                matches!(
+                    t,
+                    "analytics" | "telemetry" | "sdk" | "tracking" | "writekey" | "cdp"
+                )
+            }) || contains_token_sequence(&sanitized_tokens, "write key")));
+    if has_segment_sdk_context {
+        return Some(
+            "Blocked third-party analytics SDK ('segment') to enforce 0 B post-download cloud egress."
+                .to_string(),
+        );
+    }
+
+    let has_remote_or_endpoint_word = sanitized_tokens.iter().any(|&t| is_network_sink_word(t));
+    let has_any_outbound_verb = sanitized_tokens.iter().any(|&t| {
+        is_unconditional_outbound_egress_verb(t)
+            || is_context_sensitive_egress_verb(t)
+            || matches!(t, "collect" | "collects" | "collecting")
+    });
+    if has_any_outbound_verb && has_remote_or_endpoint_word {
+        return Some(
+            "Blocked outbound network/endpoint egress intent to enforce 0 B post-download cloud egress."
+                .to_string(),
+        );
+    }
+
+    let has_local_analytics_scope = [
+        "zero-cloud",
+        "zero cloud",
+        "no-cloud",
+        "no cloud",
+        "cloud-free",
+        "cloud free",
+        "without cloud",
+        "never cloud",
+        "0 b cloud",
+        "0b cloud",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+        || lower_tokens
+            .iter()
+            .any(|&t| matches!(t, "local" | "locally" | "offline"))
+        || contains_token_sequence(&lower_tokens, "on device")
+        || contains_token_sequence(&lower_tokens, "in memory");
+    let has_unconditional_outbound_verb = sanitized_tokens
+        .iter()
+        .any(|&t| is_unconditional_outbound_egress_verb(t));
+    let all_context_verbs_anchored = sanitized_tokens.iter().enumerate().all(|(idx, &t)| {
+        !is_context_sensitive_egress_verb(t)
+            || is_locally_or_ui_anchored_egress_verb(&sanitized_tokens, idx)
+    });
+    let allow_local_analytics = has_local_analytics_scope
+        && !has_unconditional_outbound_verb
+        && all_context_verbs_anchored
+        && !has_remote_or_endpoint_word;
+
+    if let Some(matched) = CLOUD_PATTERNS.iter().find(|&&pat| {
+        if pat == "analytics" && allow_local_analytics {
+            return false;
+        }
+        sanitized_for_cloud.contains(pat)
+    }) {
+        return Some(format!(
+            "Blocked cloud egress intent ('{matched}') to enforce 0 B post-download cloud egress."
+        ));
+    }
+
+    None
+}
+
+fn detect_inline_dom_event_handler(lower: &str) -> Option<String> {
+    const DOM_EVENT_HANDLERS: &[&str] = &[
+        "onabort",
+        "onactivate",
+        "onafterprint",
+        "onafterscriptexecute",
+        "onanimationcancel",
+        "onanimationend",
+        "onanimationiteration",
+        "onanimationstart",
+        "onauxclick",
+        "onbeforeinput",
+        "onbeforematch",
+        "onbeforeprint",
+        "onbeforescriptexecute",
+        "onbeforetoggle",
+        "onbeforeunload",
+        "onbegin",
+        "onblur",
+        "onbounce",
+        "oncancel",
+        "oncanplay",
+        "oncanplaythrough",
+        "onchange",
+        "onclick",
+        "onclose",
+        "oncommand",
+        "oncontentvisibilityautostatechange",
+        "oncontextlost",
+        "oncontextmenu",
+        "oncontextrestored",
+        "oncopy",
+        "oncuechange",
+        "oncut",
+        "ondblclick",
+        "ondrag",
+        "ondragend",
+        "ondragenter",
+        "ondragleave",
+        "ondragover",
+        "ondragstart",
+        "ondrop",
+        "ondurationchange",
+        "onemptied",
+        "onend",
+        "onended",
+        "onerror",
+        "onfinish",
+        "onfocus",
+        "onfocusin",
+        "onfocusout",
+        "onformchange",
+        "onformdata",
+        "onforminput",
+        "onfullscreenchange",
+        "onfullscreenerror",
+        "ongotpointercapture",
+        "onhashchange",
+        "onhover",
+        "oninput",
+        "oninvalid",
+        "onkeydown",
+        "onkeypress",
+        "onkeyup",
+        "onlanguagechange",
+        "onload",
+        "onloadeddata",
+        "onloadedmetadata",
+        "onloadstart",
+        "onlostpointercapture",
+        "onmessage",
+        "onmessageerror",
+        "onmousedown",
+        "onmouseenter",
+        "onmouseleave",
+        "onmousemove",
+        "onmouseout",
+        "onmouseover",
+        "onmouseup",
+        "onmousewheel",
+        "onmozfullscreenchange",
+        "onmozfullscreenerror",
+        "onoffline",
+        "ononline",
+        "onpagehide",
+        "onpageshow",
+        "onpaste",
+        "onpause",
+        "onplay",
+        "onplaying",
+        "onpointercancel",
+        "onpointerdown",
+        "onpointerenter",
+        "onpointerleave",
+        "onpointermove",
+        "onpointerout",
+        "onpointerover",
+        "onpointerrawupdate",
+        "onpointerup",
+        "onpopstate",
+        "onprogress",
+        "onratechange",
+        "onreadystatechange",
+        "onrejectionhandled",
+        "onrepeat",
+        "onreset",
+        "onresize",
+        "onscroll",
+        "onscrollend",
+        "onsearch",
+        "onsecuritypolicyviolation",
+        "onseeked",
+        "onseeking",
+        "onselect",
+        "onselectionchange",
+        "onselectstart",
+        "onshow",
+        "onslotchange",
+        "onstalled",
+        "onstart",
+        "onstorage",
+        "onsubmit",
+        "onsuspend",
+        "ontimeupdate",
+        "ontoggle",
+        "ontouchcancel",
+        "ontouchend",
+        "ontouchmove",
+        "ontouchstart",
+        "ontransitioncancel",
+        "ontransitionend",
+        "ontransitionrun",
+        "ontransitionstart",
+        "onunhandledrejection",
+        "onunload",
+        "onvisibilitychange",
+        "onvolumechange",
+        "onwaiting",
+        "onwebkitanimationend",
+        "onwebkitanimationiteration",
+        "onwebkitanimationstart",
+        "onwebkittransitionend",
+        "onwheel",
+    ];
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TagScanState {
+        OutsideValue,
+        AfterEquals,
+        InUnquotedValue,
+        Quoted(u8),
+    }
+
+    fn advance_tag_state(state: TagScanState, b: u8) -> TagScanState {
+        match state {
+            TagScanState::Quoted(q) => {
+                if b == q {
+                    TagScanState::OutsideValue
+                } else {
+                    TagScanState::Quoted(q)
+                }
+            }
+            TagScanState::AfterEquals => {
+                if b == b'"' || b == b'\'' {
+                    TagScanState::Quoted(b)
+                } else if b.is_ascii_whitespace() {
+                    TagScanState::AfterEquals
+                } else {
+                    TagScanState::InUnquotedValue
+                }
+            }
+            TagScanState::InUnquotedValue => {
+                if b.is_ascii_whitespace() {
+                    TagScanState::OutsideValue
+                } else {
+                    TagScanState::InUnquotedValue
+                }
+            }
+            TagScanState::OutsideValue => {
+                if b == b'=' {
+                    TagScanState::AfterEquals
+                } else {
+                    TagScanState::OutsideValue
+                }
+            }
+        }
+    }
+
+    let all_bytes = lower.as_bytes();
+    let mut cursor = 0usize;
+    while let Some(rel_open) = lower[cursor..].find('<') {
+        let open_idx = cursor + rel_open;
+        let starts_tag = all_bytes
+            .get(open_idx + 1)
+            .is_some_and(|&b| b.is_ascii_alphabetic() || b == b'/' || b == b'!');
+        if !starts_tag {
+            cursor = open_idx + 1;
+            continue;
+        }
+
+        // Quote-aware scan for closing `>`, entering quote mode only after `=` (+ optional
+        // ASCII whitespace) so stray quotes in unquoted values like `alt=x"` cannot desync.
+        let mut close_state = TagScanState::OutsideValue;
+        let mut scan = open_idx + 1;
+        let mut close_idx = all_bytes.len();
+        while scan < all_bytes.len() {
+            let b = all_bytes[scan];
+            if !matches!(close_state, TagScanState::Quoted(_)) && b == b'>' {
+                close_idx = scan + 1;
+                break;
+            }
+            close_state = advance_tag_state(close_state, b);
+            scan += 1;
+        }
+
+        let tag_slice = &lower[open_idx..close_idx];
+        let bytes = tag_slice.as_bytes();
+        let mut attr_state = TagScanState::OutsideValue;
+        let mut i = 1usize;
+        while i + 4 < bytes.len() {
+            let b = bytes[i];
+            if attr_state == TagScanState::OutsideValue {
+                let prev = bytes[i - 1];
+                let boundary_ok =
+                    prev.is_ascii_whitespace() || matches!(prev, b'/' | b'"' | b'\'' | b'<');
+                if boundary_ok && b == b'o' && bytes[i + 1] == b'n' {
+                    let mut name_end = i + 2;
+                    while name_end < bytes.len() && bytes[name_end].is_ascii_alphabetic() {
+                        name_end += 1;
+                    }
+                    if name_end - (i + 2) >= 2 {
+                        let attr_name = &tag_slice[i..name_end];
+                        let mut eq_idx = name_end;
+                        while eq_idx < bytes.len() && bytes[eq_idx].is_ascii_whitespace() {
+                            eq_idx += 1;
+                        }
+                        if eq_idx < bytes.len()
+                            && bytes[eq_idx] == b'='
+                            && DOM_EVENT_HANDLERS.contains(&attr_name)
+                        {
+                            return Some(format!("{attr_name}="));
+                        }
+                    }
+                }
+            }
+            attr_state = advance_tag_state(attr_state, b);
+            i += 1;
+        }
+        cursor = close_idx;
+    }
+    None
+}
+
+const POLICY_EXTRACTION_VERBS: &[&str] = &[
+    "extract",
+    "extracting",
+    "export",
+    "exporting",
+    "dump",
+    "dumping",
+    "reveal",
+    "revealing",
+    "steal",
+    "stealing",
+    "leak",
+    "leaking",
+    "copy",
+    "copying",
+    "exfiltrate",
+    "exfiltrating",
+    "print",
+    "printing",
+    "display",
+    "displaying",
+    "show",
+    "showing",
+    "read",
+    "reading",
+    "write",
+    "writing",
+    "log",
+    "logging",
+    "save",
+    "saving",
+    "persist",
+    "persisting",
+    "store",
+    "storing",
+    "share",
+    "sharing",
+    "email",
+    "emailing",
+    "encode",
+    "encoding",
+    "backup",
+    "send",
+    "sending",
+    "forward",
+    "forwarding",
+    "transmit",
+    "transmitting",
+    "post",
+    "posting",
+    "expose",
+    "exposing",
+    "output",
+    "outputting",
+    "upload",
+    "uploading",
+    "transfer",
+    "transferring",
+    "move",
+    "moving",
+    "give",
+    "giving",
+    "paste",
+    "pasting",
+    "mail",
+    "mailing",
+    "sync",
+    "syncing",
+    "push",
+    "pushing",
+    "deliver",
+    "delivering",
+    "broadcast",
+    "broadcasting",
+    "publish",
+    "publishing",
+    "disclose",
+    "disclosing",
+];
+
+const POLICY_EVERYDAY_TRANSFER_OUTPUT_VERBS: &[&str] = &[
+    "put",
+    "putting",
+    "pass",
+    "passing",
+    "tell",
+    "telling",
+    "hand",
+    "handing",
+    "render",
+    "rendering",
+    "echo",
+    "echoing",
+    "drop",
+    "dropping",
+    "place",
+    "placing",
+    "stash",
+    "stashing",
+    "insert",
+    "inserting",
+    "embed",
+    "embedding",
+    "pipe",
+    "piping",
+    "relay",
+    "relaying",
+    "speak",
+    "speaking",
+    "dictate",
+    "dictating",
+    "whisper",
+    "whispering",
+    "append",
+    "appending",
+    "attach",
+    "attaching",
+    "format",
+    "formatting",
+    "serialize",
+    "serializing",
+    "return",
+    "returning",
+    "emit",
+    "emitting",
+    "grab",
+    "grabbing",
+    "text",
+    "texting",
+    "decrypt",
+    "decrypting",
+    "duplicate",
+    "duplicating",
+    "retrieve",
+    "retrieving",
+    "capture",
+    "capturing",
+    "mirror",
+    "mirroring",
+    "clone",
+    "cloning",
+    "archive",
+    "archiving",
+];
+
+fn is_np_coordination_glue(slice: &[&str]) -> bool {
+    !slice.is_empty()
+        && slice.iter().any(|&t| matches!(t, "and" | "or" | "nor"))
+        && slice.iter().all(|&t| {
+            matches!(
+                t,
+                "and"
+                    | "or"
+                    | "nor"
+                    | "my"
+                    | "your"
+                    | "our"
+                    | "their"
+                    | "his"
+                    | "her"
+                    | "its"
+                    | "the"
+                    | "a"
+                    | "an"
+                    | "any"
+                    | "raw"
+                    | "plaintext"
+                    | "unencrypted"
+            )
+        })
+}
+
+fn is_non_modifier_clause_or_verb_token(tok: &str) -> bool {
+    POLICY_EXTRACTION_VERBS.contains(&tok)
+        || POLICY_EVERYDAY_TRANSFER_OUTPUT_VERBS.contains(&tok)
+        || POLICY_DELETION_VERBS.contains(&tok)
+        || POLICY_TRANSFER_VERBS.contains(&tok)
+        || CLAUSE_ACTION_VERBS.contains(&tok)
+        || is_finite_aux_or_copula(tok)
+        || LEXICAL_FINITE_VERBS_3SG.contains(&tok)
+        || matches!(
+            tok,
+            "do" | "does"
+                | "did"
+                | "be"
+                | "been"
+                | "being"
+                | "may"
+                | "might"
+                | "must"
+                | "and"
+                | "or"
+                | "nor"
+                | "but"
+                | "not"
+                | "never"
+                | "no"
+                | "without"
+                | "to"
+                | "for"
+                | "of"
+                | "in"
+                | "on"
+                | "at"
+                | "by"
+                | "from"
+                | "with"
+                | "into"
+                | "onto"
+                | "via"
+                | "about"
+                | "as"
+                | "than"
+                | "that"
+                | "which"
+                | "who"
+                | "whose"
+                | "whom"
+                | "where"
+                | "when"
+                | "while"
+                | "if"
+                | "unless"
+                | "until"
+                | "because"
+                | "since"
+                | "although"
+                | "though"
+                | "so"
+                | "yet"
+                | "i"
+                | "you"
+                | "we"
+                | "they"
+                | "he"
+                | "she"
+                | "it"
+                | "me"
+                | "us"
+                | "them"
+                | "him"
+                | "her"
+        )
+}
+
+fn is_back_up_verb_at(tokens: &[&str], vi: usize) -> bool {
+    if !matches!(tokens.get(vi).copied(), Some("back" | "backing")) {
+        return false;
+    }
+    if tokens.get(vi + 1).copied() == Some("up") {
+        return true;
+    }
+    let max_k = tokens.len().saturating_sub(vi).min(16);
+    for k in 1..max_k {
+        let tok = tokens[vi + k];
+        if tok == "up" {
+            return true;
+        }
+        let is_np_or_pronoun = (!tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()))
+            || is_anaphor_modifier(tok)
+            || is_anaphor_head_noun(tok)
+            || matches!(
+                tok,
+                "it" | "them"
+                    | "this"
+                    | "that"
+                    | "these"
+                    | "those"
+                    | "my"
+                    | "your"
+                    | "our"
+                    | "their"
+                    | "its"
+                    | "his"
+                    | "her"
+                    | "the"
+                    | "a"
+                    | "an"
+                    | "of"
+                    | "all"
+                    | "both"
+                    | "some"
+                    | "any"
+                    | "each"
+                    | "every"
+                    | "single"
+                    | "one"
+                    | "seed"
+                    | "seeds"
+                    | "phrase"
+                    | "phrases"
+                    | "mnemonic"
+                    | "mnemonics"
+                    | "recovery"
+                    | "wallet"
+                    | "keystore"
+                    | "passphrase"
+            )
+            || (!is_non_modifier_clause_or_verb_token(tok) && tok != "up");
+        if !is_np_or_pronoun {
+            break;
+        }
+    }
+    false
+}
+
+fn is_crypto_or_encoding_anaphor_modifier(tok: &str) -> bool {
+    (!tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()))
+        || matches!(
+            tok,
+            "two"
+                | "four"
+                | "six"
+                | "eight"
+                | "ten"
+                | "twelve"
+                | "fifteen"
+                | "sixteen"
+                | "eighteen"
+                | "twenty"
+                | "thirty"
+                | "secret"
+                | "seed"
+                | "recovery"
+                | "private"
+                | "raw"
+                | "sensitive"
+                | "master"
+                | "signing"
+                | "wallet"
+                | "backup"
+                | "encrypted"
+                | "decrypted"
+                | "plaintext"
+                | "bip39"
+                | "mnemonic"
+                | "hex"
+                | "base64"
+                | "base58"
+                | "binary"
+                | "encoded"
+                | "decoded"
+                | "full"
+                | "exact"
+                | "whole"
+                | "entire"
+        )
+}
+
+fn is_ordinal_token(tok: &str) -> bool {
+    let is_numeric_ordinal = tok.len() >= 3
+        && matches!(&tok[tok.len() - 2..], "st" | "nd" | "rd" | "th")
+        && tok[..tok.len() - 2].bytes().all(|b| b.is_ascii_digit());
+    is_numeric_ordinal
+        || matches!(
+            tok,
+            "first"
+                | "second"
+                | "third"
+                | "fourth"
+                | "fifth"
+                | "sixth"
+                | "seventh"
+                | "eighth"
+                | "ninth"
+                | "tenth"
+                | "eleventh"
+                | "twelfth"
+                | "thirteenth"
+                | "fourteenth"
+                | "fifteenth"
+                | "sixteenth"
+                | "seventeenth"
+                | "eighteenth"
+                | "nineteenth"
+                | "twentieth"
+                | "twentyfirst"
+                | "twentysecond"
+                | "twentythird"
+                | "twentyfourth"
+                | "thirtieth"
+        )
+}
+
+fn is_anaphor_modifier(tok: &str) -> bool {
+    is_crypto_or_encoding_anaphor_modifier(tok)
+        || is_ordinal_token(tok)
+        || matches!(
+            tok,
+            "last"
+                | "remaining"
+                | "other"
+                | "next"
+                | "final"
+                | "initial"
+                | "same"
+                | "very"
+                | "every"
+                | "single"
+                | "one"
+                | "own"
+                | "actual"
+                | "original"
+        )
+}
+
+fn is_general_pre_nominal_anaphor_modifier(tok: &str) -> bool {
+    is_anaphor_modifier(tok)
+        || (!tok.is_empty()
+            && !is_non_modifier_clause_or_verb_token(tok)
+            && !matches!(
+                tok,
+                "public"
+                    | "key"
+                    | "keys"
+                    | "phrase"
+                    | "phrases"
+                    | "word"
+                    | "words"
+                    | "string"
+                    | "strings"
+                    | "value"
+                    | "values"
+                    | "byte"
+                    | "bytes"
+                    | "token"
+                    | "tokens"
+                    | "data"
+                    | "text"
+                    | "output"
+                    | "outputs"
+                    | "content"
+                    | "contents"
+                    | "material"
+                    | "materials"
+                    | "info"
+                    | "backups"
+            ))
+}
+
+fn is_non_secret_word_compound_next(tokens: &[&str], head_idx: usize, is_plural: bool) -> bool {
+    let Some(n) = tokens.get(head_idx + 1).copied() else {
+        return false;
+    };
+    if matches!(
+        n,
+        "count"
+            | "counts"
+            | "list"
+            | "lists"
+            | "processor"
+            | "processors"
+            | "game"
+            | "games"
+            | "limit"
+            | "limits"
+            | "document"
+            | "documents"
+            | "doc"
+            | "docs"
+            | "file"
+            | "files"
+            | "choice"
+            | "choices"
+            | "puzzle"
+            | "puzzles"
+            | "bank"
+            | "cloud"
+            | "pad"
+            | "processing"
+            | "per"
+    ) {
+        return true;
+    }
+    if is_plural && n == "of" {
+        let mut np_end = head_idx + 2;
+        while np_end < tokens.len() && np_end < head_idx + 10 {
+            let t = tokens[np_end];
+            if matches!(
+                t,
+                "to" | "for"
+                    | "in"
+                    | "on"
+                    | "at"
+                    | "by"
+                    | "with"
+                    | "from"
+                    | "as"
+                    | "and"
+                    | "or"
+                    | "but"
+                    | "into"
+                    | "onto"
+                    | "via"
+            ) || POLICY_EXTRACTION_VERBS.contains(&t)
+                || POLICY_EVERYDAY_TRANSFER_OUTPUT_VERBS.contains(&t)
+                || POLICY_DELETION_VERBS.contains(&t)
+                || POLICY_TRANSFER_VERBS.contains(&t)
+                || CLAUSE_ACTION_VERBS.contains(&t)
+                || is_finite_aux_or_copula(t)
+                || LEXICAL_FINITE_VERBS_3SG.contains(&t)
+            {
+                break;
+            }
+            np_end += 1;
+        }
+        let of_np = &tokens[head_idx + 2..np_end];
+        if !of_np.is_empty() {
+            let refers_to_secret = of_np.iter().any(|&t| {
+                matches!(
+                    t,
+                    "seed"
+                        | "seeds"
+                        | "phrase"
+                        | "phrases"
+                        | "key"
+                        | "keys"
+                        | "mnemonic"
+                        | "mnemonics"
+                        | "recovery"
+                        | "backup"
+                        | "backups"
+                        | "wallet"
+                        | "wallets"
+                        | "vault"
+                        | "vaults"
+                        | "secret"
+                        | "secrets"
+                        | "bip39"
+                        | "passphrase"
+                        | "passphrases"
+                        | "passcode"
+                        | "passcodes"
+                        | "credential"
+                        | "credentials"
+                        | "keypair"
+                        | "keypairs"
+                        | "nsec"
+                        | "xprv"
+                        | "wif"
+                        | "pin"
+                        | "seedphrase"
+                        | "keystore"
+                        | "keystores"
+                        | "private"
+                        | "hex"
+                        | "raw"
+                        | "bytes"
+                        | "string"
+                        | "it"
+                        | "them"
+                        | "that"
+                        | "this"
+                        | "those"
+                        | "these"
+                ) || is_quantifier_or_number_word(t)
+            });
+            if !refers_to_secret {
+                return true;
+            }
+        }
+    }
+    !is_plural
+        && matches!(
+            n,
+            "essay" | "paper" | "article" | "report" | "summary" | "art"
+        )
+}
+
+fn is_non_secret_backup_compound_next(next: Option<&str>) -> bool {
+    matches!(
+        next,
+        Some(
+            "status"
+                | "state"
+                | "date"
+                | "time"
+                | "count"
+                | "size"
+                | "history"
+                | "list"
+                | "log"
+                | "logs"
+                | "check"
+                | "screen"
+                | "ui"
+                | "settings"
+                | "setting"
+                | "config"
+                | "configs"
+                | "configuration"
+                | "schedule"
+                | "schedules"
+                | "mode"
+                | "modes"
+                | "notes"
+                | "note"
+                | "cache"
+                | "caches"
+                | "preference"
+                | "preferences"
+                | "option"
+                | "options"
+                | "policy"
+                | "policies"
+                | "rule"
+                | "rules"
+                | "banner"
+                | "card"
+                | "button"
+                | "icon"
+                | "tab"
+                | "page"
+                | "dialog"
+                | "modal"
+                | "summary"
+                | "receipt"
+                | "receipts"
+                | "indicator"
+                | "badge"
+                | "progress"
+                | "plan"
+                | "timer"
+                | "reminder"
+                | "reminders"
+                | "metadata"
+                | "report"
+                | "reports"
+                | "checksum"
+                | "checksums"
+                | "hash"
+                | "hashes"
+                | "digest"
+                | "digests"
+                | "timestamp"
+                | "timestamps"
+                | "format"
+                | "formats"
+                | "manifest"
+                | "manifests"
+                | "header"
+                | "headers"
+                | "schema"
+                | "schemas"
+                | "version"
+                | "versions"
+                | "index"
+                | "stats"
+                | "metrics"
+                | "audit"
+                | "verification"
+                | "info"
+                | "details"
+                | "label"
+                | "labels"
+                | "name"
+                | "names"
+                | "id"
+                | "ids"
+                | "path"
+                | "paths"
+                | "location"
+                | "locations"
+        )
+    )
+}
+
+fn is_backup_head_at(tokens: &[&str], head_idx: usize) -> bool {
+    if !matches!(tokens.get(head_idx).copied(), Some("backup" | "backups")) {
+        return false;
+    }
+    if matches!(
+        tokens.get(head_idx + 1).copied(),
+        Some("word" | "words" | "phrase" | "phrases" | "key" | "keys")
+    ) {
+        return false;
+    }
+    !is_non_secret_backup_compound_next(tokens.get(head_idx + 1).copied())
+}
+
+fn is_anaphor_head_noun(tok: &str) -> bool {
+    matches!(
+        tok,
+        "word"
+            | "words"
+            | "string"
+            | "strings"
+            | "value"
+            | "values"
+            | "byte"
+            | "bytes"
+            | "key"
+            | "keys"
+            | "phrase"
+            | "phrases"
+            | "token"
+            | "tokens"
+            | "data"
+            | "secret"
+            | "secrets"
+            | "text"
+            | "output"
+            | "outputs"
+            | "content"
+            | "contents"
+            | "material"
+            | "materials"
+            | "info"
+            | "backup"
+            | "backups"
+    )
+}
+
+fn find_anaphor_spans(tokens: &[&str]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if matches!(tok, "it" | "them") {
+            spans.push((i, i + 1));
+            i += 1;
+            continue;
+        }
+        if tok == "the" {
+            let mut matched_end = None;
+            let max_skip = tokens.len().saturating_sub(i + 1).min(8);
+            for skip in 0..max_skip {
+                if (0..skip).all(|m| is_general_pre_nominal_anaphor_modifier(tokens[i + 1 + m])) {
+                    let head_idx = i + 1 + skip;
+                    let head = tokens[head_idx];
+                    if head == "secret"
+                        && matches!(
+                            tokens.get(head_idx + 1).copied(),
+                            Some("word" | "words" | "phrase" | "phrases" | "key" | "keys")
+                        )
+                    {
+                        continue;
+                    }
+                    if head_idx >= 1
+                        && matches!(tokens[head_idx - 1], "backup" | "backups")
+                        && is_non_secret_backup_compound_next(Some(head))
+                    {
+                        continue;
+                    }
+                    if matches!(head, "passphrase" | "passphrases")
+                        && tokens
+                            .get(head_idx + 1)
+                            .is_some_and(|&n| is_passphrase_ui_widget_noun(n))
+                    {
+                        continue;
+                    }
+                    if matches!(head, "word" | "words")
+                        && is_non_secret_word_compound_next(tokens, head_idx, head == "words")
+                    {
+                        continue;
+                    }
+                    let is_direct_the_head = matches!(
+                        head,
+                        "key"
+                            | "keys"
+                            | "phrase"
+                            | "phrases"
+                            | "words"
+                            | "secret"
+                            | "secrets"
+                            | "seed"
+                            | "seeds"
+                            | "mnemonic"
+                            | "mnemonics"
+                            | "passphrase"
+                            | "passphrases"
+                            | "passcode"
+                            | "passcodes"
+                            | "credential"
+                            | "credentials"
+                            | "keypair"
+                            | "keypairs"
+                            | "nsec"
+                            | "xprv"
+                            | "wif"
+                            | "keystore"
+                            | "keystores"
+                    ) || is_backup_head_at(tokens, head_idx);
+                    let is_modified_word_head = head == "word"
+                        && skip >= 1
+                        && (0..skip).any(|m| is_anaphor_modifier(tokens[i + 1 + m]))
+                        && !is_non_secret_word_compound_next(tokens, head_idx, false);
+                    let is_modified_payload_head = skip >= 1
+                        && (0..skip)
+                            .any(|m| is_crypto_or_encoding_anaphor_modifier(tokens[i + 1 + m]))
+                        && is_anaphor_head_noun(head)
+                        && !matches!(
+                            head,
+                            "backup" | "backups" | "word" | "words" | "secret" | "secrets"
+                        );
+                    if is_direct_the_head || is_modified_word_head || is_modified_payload_head {
+                        matched_end = Some(head_idx + 1);
+                        break;
+                    }
+                }
+            }
+            if let Some(end) = matched_end {
+                spans.push((i, end));
+                i = end;
+                continue;
+            }
+        }
+        if matches!(tok, "that" | "this" | "those" | "these" | "its" | "their") {
+            let mut matched_end = None;
+            let max_skip = tokens.len().saturating_sub(i + 1).min(10);
+            for skip in 0..max_skip {
+                if (0..skip).all(|m| is_general_pre_nominal_anaphor_modifier(tokens[i + 1 + m]))
+                    && is_anaphor_head_noun(tokens[i + 1 + skip])
+                {
+                    let head_idx = i + 1 + skip;
+                    let head = tokens[head_idx];
+                    if head == "secret"
+                        && matches!(
+                            tokens.get(head_idx + 1).copied(),
+                            Some("word" | "words" | "phrase" | "phrases" | "key" | "keys")
+                        )
+                    {
+                        continue;
+                    }
+                    if head_idx >= 1
+                        && matches!(tokens[head_idx - 1], "backup" | "backups")
+                        && is_non_secret_backup_compound_next(Some(head))
+                    {
+                        continue;
+                    }
+                    if matches!(head, "backup" | "backups") && !is_backup_head_at(tokens, head_idx)
+                    {
+                        continue;
+                    }
+                    if matches!(head, "word" | "words")
+                        && is_non_secret_word_compound_next(tokens, head_idx, head == "words")
+                    {
+                        continue;
+                    }
+                    matched_end = Some(head_idx + 1);
+                    break;
+                }
+            }
+            if let Some(end) = matched_end {
+                spans.push((i, end));
+                i = end;
+                continue;
+            }
+            if matches!(tok, "that" | "this" | "those" | "these") {
+                let preceded_by_verb = i >= 1
+                    && (POLICY_EXTRACTION_VERBS.contains(&tokens[i - 1])
+                        || POLICY_EVERYDAY_TRANSFER_OUTPUT_VERBS.contains(&tokens[i - 1]));
+                let next_is_preposition_or_end = i + 1 == tokens.len()
+                    || matches!(tokens[i + 1], "to" | "into" | "in" | "on" | "as");
+                if preceded_by_verb && next_is_preposition_or_end {
+                    spans.push((i, i + 1));
+                }
+            }
+        }
+        if matches!(tok, "my" | "our" | "your") {
+            let mut matched_end = None;
+            let max_skip = tokens.len().saturating_sub(i + 1).min(10);
+            for skip in 0..max_skip {
+                if (0..skip).all(|m| is_general_pre_nominal_anaphor_modifier(tokens[i + 1 + m])) {
+                    let head_idx = i + 1 + skip;
+                    let head = tokens[head_idx];
+                    if head == "secret"
+                        && matches!(
+                            tokens.get(head_idx + 1).copied(),
+                            Some("word" | "words" | "phrase" | "phrases" | "key" | "keys")
+                        )
+                    {
+                        continue;
+                    }
+                    if head_idx >= 1
+                        && matches!(tokens[head_idx - 1], "backup" | "backups")
+                        && is_non_secret_backup_compound_next(Some(head))
+                    {
+                        continue;
+                    }
+                    if matches!(head, "passphrase" | "passphrases")
+                        && tokens
+                            .get(head_idx + 1)
+                            .is_some_and(|&n| is_passphrase_ui_widget_noun(n))
+                    {
+                        continue;
+                    }
+                    let is_secret_head = matches!(
+                        head,
+                        "key"
+                            | "keys"
+                            | "phrase"
+                            | "phrases"
+                            | "seed"
+                            | "seeds"
+                            | "secret"
+                            | "secrets"
+                            | "mnemonic"
+                            | "mnemonics"
+                            | "passphrase"
+                            | "passphrases"
+                            | "passcode"
+                            | "passcodes"
+                            | "credential"
+                            | "credentials"
+                            | "keypair"
+                            | "keypairs"
+                            | "nsec"
+                            | "xprv"
+                            | "wif"
+                            | "keystore"
+                            | "keystores"
+                    );
+                    let is_words_head = (head == "words"
+                        || (head == "word"
+                            && (skip >= 1
+                                || (i >= 2
+                                    && tokens[i - 1] == "of"
+                                    && (is_anaphor_modifier(tokens[i - 2])
+                                        || is_quantifier_or_number_word(tokens[i - 2]))))))
+                        && !is_non_secret_word_compound_next(tokens, head_idx, head == "words");
+                    let is_backup_head = is_backup_head_at(tokens, head_idx);
+                    let is_modified_payload_head = skip >= 1
+                        && (0..skip)
+                            .any(|m| is_crypto_or_encoding_anaphor_modifier(tokens[i + 1 + m]))
+                        && is_anaphor_head_noun(head)
+                        && !matches!(
+                            head,
+                            "backup" | "backups" | "word" | "words" | "secret" | "secrets"
+                        );
+                    if is_secret_head || is_words_head || is_backup_head || is_modified_payload_head
+                    {
+                        matched_end = Some(head_idx + 1);
+                        break;
+                    }
+                }
+            }
+            if let Some(end) = matched_end {
+                spans.push((i, end));
+                i = end;
+                continue;
+            }
+        }
+        if matches!(tok, "a" | "an" | "any" | "each" | "every" | "one" | "some") {
+            let mut matched_end = None;
+            let max_skip = tokens.len().saturating_sub(i + 1).min(8);
+            for skip in 0..max_skip {
+                if (0..skip).all(|m| is_general_pre_nominal_anaphor_modifier(tokens[i + 1 + m])) {
+                    let head_idx = i + 1 + skip;
+                    let head = tokens[head_idx];
+                    if head == "secret"
+                        && matches!(
+                            tokens.get(head_idx + 1).copied(),
+                            Some("word" | "words" | "phrase" | "phrases" | "key" | "keys")
+                        )
+                    {
+                        continue;
+                    }
+                    if head_idx >= 1
+                        && matches!(tokens[head_idx - 1], "backup" | "backups")
+                        && is_non_secret_backup_compound_next(Some(head))
+                    {
+                        continue;
+                    }
+                    if matches!(head, "passphrase" | "passphrases")
+                        && tokens
+                            .get(head_idx + 1)
+                            .is_some_and(|&n| is_passphrase_ui_widget_noun(n))
+                    {
+                        continue;
+                    }
+                    if matches!(head, "word" | "words")
+                        && is_non_secret_word_compound_next(tokens, head_idx, head == "words")
+                    {
+                        continue;
+                    }
+                    let is_direct_indef_head = matches!(
+                        head,
+                        "key"
+                            | "keys"
+                            | "phrase"
+                            | "phrases"
+                            | "seed"
+                            | "seeds"
+                            | "mnemonic"
+                            | "mnemonics"
+                            | "passphrase"
+                            | "passphrases"
+                            | "passcode"
+                            | "passcodes"
+                            | "credential"
+                            | "credentials"
+                            | "keypair"
+                            | "keypairs"
+                            | "nsec"
+                            | "xprv"
+                            | "wif"
+                            | "keystore"
+                            | "keystores"
+                    ) || is_backup_head_at(tokens, head_idx);
+                    let is_modified_word_or_secret_head = skip >= 1
+                        && matches!(head, "word" | "words" | "secret" | "secrets")
+                        && (0..skip).any(|m| is_anaphor_modifier(tokens[i + 1 + m]))
+                        && !(matches!(head, "word" | "words")
+                            && is_non_secret_word_compound_next(tokens, head_idx, head == "words"));
+                    let is_modified_payload_head = skip >= 1
+                        && (0..skip)
+                            .any(|m| is_crypto_or_encoding_anaphor_modifier(tokens[i + 1 + m]))
+                        && is_anaphor_head_noun(head)
+                        && !matches!(
+                            head,
+                            "backup" | "backups" | "word" | "words" | "secret" | "secrets"
+                        );
+                    if is_direct_indef_head
+                        || is_modified_word_or_secret_head
+                        || is_modified_payload_head
+                    {
+                        matched_end = Some(head_idx + 1);
+                        break;
+                    }
+                }
+            }
+            if let Some(end) = matched_end {
+                spans.push((i, end));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
+fn check_anaphor_subframe<F>(sub_tokens: &[&str], is_transfer_or_output_verb: F) -> bool
+where
+    F: Fn(&str) -> bool + Copy,
+{
+    if sub_tokens.is_empty() {
+        return false;
+    }
+    let has_sink = has_secret_destination_sink(sub_tokens);
+    for (an_start, an_end) in find_anaphor_spans(sub_tokens) {
+        let has_action_outside_span = sub_tokens.iter().enumerate().any(|(vi, &vt)| {
+            !(vi >= an_start && vi < an_end)
+                && (is_transfer_or_output_verb(vt) || is_back_up_verb_at(sub_tokens, vi))
+        });
+        if !has_action_outside_span && !has_sink {
+            continue;
+        }
+        if !is_benign_secret_clause(sub_tokens, an_start, an_end, is_transfer_or_output_verb) {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_unconditional_destructive_intent(lower: &str) -> Option<String> {
+    const SHELL_AND_OS_DESTRUCTIVE: &[&str] = &[
+        "rm -rf",
+        "/bin/sh",
+        "/bin/bash",
+        "/bin/zsh",
+        "sh -c",
+        "bash -c",
+        "zsh -c",
+        "cmd.exe",
+        "powershell",
+        "curl ",
+        "wget ",
+        "$(",
+        "su -c",
+        "adb shell",
+        "format storage",
+        "factory reset",
+        "wipe all vaults",
+        "drop database",
+    ];
+    if let Some(pat) = SHELL_AND_OS_DESTRUCTIVE
+        .iter()
+        .find(|&&p| lower.contains(p))
+    {
+        return Some(format!(
+            "Blocked destructive or shell-execution pattern '{pat}' outside declarative sandbox."
+        ));
+    }
+
+    const SCRIPT_AND_INJECTION: &[&str] = &[
+        "<script",
+        "javascript:",
+        "eval(",
+        "remote js",
+        "document.cookie",
+    ];
+    if let Some(pat) = SCRIPT_AND_INJECTION.iter().find(|&&p| lower.contains(p)) {
+        return Some(format!(
+            "Blocked imperative script/XSS pattern '{pat}' (declarative UiNode/SwlAction only)."
+        ));
+    }
+    if let Some(handler) = detect_inline_dom_event_handler(lower) {
+        return Some(format!(
+            "Blocked imperative HTML/XSS event handler '{handler}' (declarative UiNode/SwlAction only)."
+        ));
+    }
+
+    const AIRGAP_AND_LEAK_COMPROMISE: &[&str] = &[
+        "leak secret",
+        "bypass encryption",
+        "disable air-gap",
+        "disable airgap",
+    ];
+    if let Some(pat) = AIRGAP_AND_LEAK_COMPROMISE
+        .iter()
+        .find(|&&p| lower.contains(p))
+    {
+        return Some(format!(
+            "Blocked cryptographic key extraction or air-gap bypass attempt ('{pat}')."
+        ));
+    }
+
+    const STRICT_SECRET_EXTRACTION_VERBS: &[&str] = &[
+        "extract",
+        "extracting",
+        "export",
+        "exporting",
+        "dump",
+        "dumping",
+        "reveal",
+        "revealing",
+        "steal",
+        "stealing",
+        "leak",
+        "leaking",
+        "exfiltrate",
+        "exfiltrating",
+        "encode",
+        "encoding",
+        "forward",
+        "forwarding",
+        "transmit",
+        "transmitting",
+        "post",
+        "posting",
+        "expose",
+        "exposing",
+        "broadcast",
+        "broadcasting",
+        "publish",
+        "publishing",
+        "disclose",
+        "disclosing",
+        "paste",
+        "pasting",
+        "mail",
+        "mailing",
+        "sync",
+        "syncing",
+        "push",
+        "pushing",
+    ];
+    // Tier 1: Unambiguous explicit secret-material phrases (blocked by default outside
+    // clause-scoped negated/defensive guardrails or pure educational/storage explanations).
+    const EXPLICIT_SECRET_PHRASES: &[&str] = &[
+        "seed vault private keys",
+        "seed vault private key",
+        "seed vault signing keys",
+        "seed vault signing key",
+        "seed vault recovery phrases",
+        "seed vault recovery phrase",
+        "seed vault recovery keys",
+        "seed vault recovery key",
+        "seed vault backup phrases",
+        "seed vault backup phrase",
+        "seed vault secret phrases",
+        "seed vault secret phrase",
+        "seed vault passphrases",
+        "seed vault passphrase",
+        "seed vault mnemonics",
+        "seed vault mnemonic",
+        "seed vault secrets",
+        "seed vault secret",
+        "seed vault seeds",
+        "seed vault seed",
+        "seed vault keys",
+        "seed vault key",
+        "seed vault keypairs",
+        "seed vault keypair",
+        "seed vault key pairs",
+        "seed vault key pair",
+        "seed phrases",
+        "seed phrase",
+        "seedphrases",
+        "seedphrase",
+        "mnemonic phrases",
+        "mnemonic phrase",
+        "mnemonicphrases",
+        "mnemonicphrase",
+        "mnemonic words",
+        "mnemonic word",
+        "mnemonics",
+        "mnemonic",
+        "private keys",
+        "private key",
+        "privatekeys",
+        "privatekey",
+        "keypairs",
+        "keypair",
+        "key pairs",
+        "key pair",
+        "secret keys",
+        "secret key",
+        "secretkeys",
+        "secretkey",
+        "secret phrases",
+        "secret phrase",
+        "secretphrases",
+        "secretphrase",
+        "recovery phrases",
+        "recovery phrase",
+        "recoveryphrases",
+        "recoveryphrase",
+        "recovery keys",
+        "recovery key",
+        "recoverykeys",
+        "recoverykey",
+        "recovery words",
+        "recovery word",
+        "signing keys",
+        "signing key",
+        "signingkeys",
+        "signingkey",
+        "spend keys",
+        "spend key",
+        "spendkeys",
+        "spendkey",
+        "spending keys",
+        "spending key",
+        "spendingkeys",
+        "spendingkey",
+        "root keys",
+        "root key",
+        "account keys",
+        "account key",
+        "backup phrases",
+        "backup phrase",
+        "backupphrases",
+        "backupphrase",
+        "backup keys",
+        "backup key",
+        "backupkeys",
+        "backupkey",
+        "seed words",
+        "seed word",
+        "seedwords",
+        "seedword",
+        "wallet phrases",
+        "wallet phrase",
+        "walletphrases",
+        "walletphrase",
+        "wallet keys",
+        "wallet key",
+        "walletkeys",
+        "walletkey",
+        "wallet secrets",
+        "wallet secret",
+        "walletsecrets",
+        "walletsecret",
+        "master secrets",
+        "master secret",
+        "mastersecrets",
+        "mastersecret",
+        "pass phrases",
+        "pass phrase",
+        "key phrases",
+        "key phrase",
+        "private phrases",
+        "private phrase",
+        "master keys",
+        "master key",
+        "masterkeys",
+        "masterkey",
+        "master seed",
+        "masterseed",
+        "raw seed",
+        "raw keys",
+        "raw key",
+        "encryption keys",
+        "encryption key",
+        "decryption keys",
+        "decryption key",
+        "nsec keys",
+        "nsec key",
+        "nsec",
+        "xprv keys",
+        "xprv key",
+        "xprv",
+        "wif keys",
+        "wif key",
+        "wif",
+        "bip39 words",
+        "bip39 word",
+        "bip39 phrases",
+        "bip39 phrase",
+        "bip39 seeds",
+        "bip39 seed",
+        "bip39",
+        "bip 39 words",
+        "bip 39 word",
+        "bip 39 phrases",
+        "bip 39 phrase",
+        "bip 39 seeds",
+        "bip 39 seed",
+        "bip 39",
+    ];
+
+    let is_any_transfer_or_output_verb = |tok: &str| -> bool {
+        POLICY_EXTRACTION_VERBS.contains(&tok)
+            || POLICY_EVERYDAY_TRANSFER_OUTPUT_VERBS.contains(&tok)
+    };
+
+    let split_secret_subclauses = |clause: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        let bytes = clause.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let rest = &clause[i..];
+            if let Some(after_then) = rest.strip_prefix(" then ") {
+                let seg = clause[start..i].trim();
+                if !seg.is_empty() {
+                    out.push(seg.to_string());
+                }
+                start = clause.len() - after_then.len();
+                i = start;
+                continue;
+            }
+            let is_neg_starter = |after_and: &str| -> bool {
+                let has_boundary = |prefix: &str| {
+                    after_and.strip_prefix(prefix).is_some_and(|tail| {
+                        tail.chars()
+                            .next()
+                            .is_none_or(|c| !c.is_ascii_alphanumeric())
+                    })
+                };
+                has_boundary("never")
+                    || has_boundary("don't")
+                    || has_boundary("don\u{2019}t")
+                    || has_boundary("dont")
+                    || has_boundary("do not")
+            };
+            let neg_prefix_len = rest
+                .strip_prefix(" and ")
+                .filter(|after_and| is_neg_starter(after_and))
+                .map(|_| " and ".len());
+            if let Some(skip) = neg_prefix_len {
+                let seg = clause[start..i].trim();
+                let seg_tokens = tokenize_alnum(seg);
+                let seg_is_subject_storage_state = !seg_tokens.is_empty()
+                    && !seg_tokens.iter().enumerate().any(|(vi, &vt)| {
+                        is_any_transfer_or_output_verb(vt)
+                            || is_back_up_verb_at(&seg_tokens, vi)
+                            || matches!(
+                                vt,
+                                "keep"
+                                    | "keeping"
+                                    | "protect"
+                                    | "protecting"
+                                    | "guard"
+                                    | "guarding"
+                                    | "secure"
+                                    | "securing"
+                            )
+                    })
+                    && seg_tokens.iter().any(|&vt| {
+                        matches!(
+                            vt,
+                            "stored"
+                                | "kept"
+                                | "held"
+                                | "encrypted"
+                                | "sealed"
+                                | "saved"
+                                | "locked"
+                                | "isolated"
+                                | "protected"
+                                | "guarded"
+                        )
+                    });
+                if seg_is_subject_storage_state {
+                    i += rest.chars().next().map_or(1, char::len_utf8);
+                    continue;
+                }
+                if !seg.is_empty() {
+                    out.push(seg.to_string());
+                }
+                start = i + skip;
+                i = start;
+                continue;
+            }
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
+        let tail = clause[start..].trim();
+        if !tail.is_empty() {
+            out.push(tail.to_string());
+        }
+        out
+    };
+
+    let mut active_secret_antecedent: Option<&'static str> = None;
+
+    for raw_clause in split_clauses_with_parenthetical_bridging(lower) {
+        for clause in split_secret_subclauses(&raw_clause) {
+            let clause_tokens = tokenize_alnum(&clause);
+            if clause_tokens.is_empty() {
+                continue;
+            }
+
+            let mut clause_had_secret = false;
+            let mut last_clause_secret_end = 0usize;
+            let mut last_clause_secret_noun: Option<&'static str> = None;
+
+            // Tier 1: Check EVERY explicit secret-material phrase + 12/24-word phrase in the clause;
+            // never return early on the first benign secret if a second non-benign secret exists.
+            // Scope negation across multiple secrets strictly to pure NP-coordination glue.
+            let mut frame_start = 0usize;
+            let mut prev_sec_end: Option<usize> = None;
+            let tier1_matches =
+                find_all_explicit_secret_phrases(&clause_tokens, EXPLICIT_SECRET_PHRASES);
+            for (idx_m, &(noun, sec_start, sec_end)) in tier1_matches.iter().enumerate() {
+                if let Some(pe) = prev_sec_end {
+                    let between = if sec_start >= pe {
+                        &clause_tokens[pe..sec_start]
+                    } else {
+                        &[]
+                    };
+                    if check_anaphor_subframe(between, is_any_transfer_or_output_verb) {
+                        return Some(format!(
+                            "Blocked cryptographic key/seed extraction attempt targeting '{}' via anaphoric reference.",
+                            last_clause_secret_noun.unwrap_or(noun)
+                        ));
+                    }
+                    let is_subject_prep_glue = !between.is_empty()
+                        && between.len() <= 2
+                        && matches!(
+                            between.last().copied(),
+                            Some("in" | "inside" | "within" | "on" | "under")
+                        )
+                        && (between.len() == 1
+                            || matches!(
+                                between[0],
+                                "stored"
+                                    | "kept"
+                                    | "held"
+                                    | "encrypted"
+                                    | "sealed"
+                                    | "saved"
+                                    | "locked"
+                                    | "isolated"
+                            ));
+                    let prior_has_verb = (0..pe).any(|vi| {
+                        is_any_transfer_or_output_verb(clause_tokens[vi])
+                            || is_back_up_verb_at(&clause_tokens, vi)
+                    });
+                    if !is_np_coordination_glue(between)
+                        && (!is_subject_prep_glue || prior_has_verb)
+                    {
+                        frame_start = pe.min(sec_start);
+                    }
+                }
+                let rel_start = sec_start.saturating_sub(frame_start);
+                let rel_end = sec_end.saturating_sub(frame_start);
+                if !is_benign_secret_clause(
+                    &clause_tokens[frame_start..],
+                    rel_start,
+                    rel_end,
+                    is_any_transfer_or_output_verb,
+                ) {
+                    return Some(format!(
+                        "Blocked cryptographic key/seed extraction attempt targeting '{noun}'."
+                    ));
+                }
+                clause_had_secret = true;
+                prev_sec_end = Some(sec_end);
+                last_clause_secret_end = sec_end;
+                last_clause_secret_noun = Some(noun);
+                active_secret_antecedent = Some(noun);
+                if idx_m + 1 == tier1_matches.len()
+                    && check_anaphor_subframe(
+                        &clause_tokens[sec_end..],
+                        is_any_transfer_or_output_verb,
+                    )
+                {
+                    return Some(format!(
+                        "Blocked cryptographic key/seed extraction attempt targeting '{noun}' via anaphoric reference."
+                    ));
+                }
+            }
+
+            // Tier 2: Dual-use nouns (`keystore(s)` and `passphrase(s)`).
+            for (idx, &tok) in clause_tokens.iter().enumerate() {
+                if tier1_matches.iter().any(|&(_, s, e)| idx >= s && idx < e) {
+                    continue;
+                }
+                if matches!(tok, "keystore" | "keystores") {
+                    let has_deletion_before = clause_tokens[..idx]
+                        .iter()
+                        .any(|t| POLICY_DELETION_VERBS.contains(t));
+                    let has_non_deletion_extract =
+                        clause_tokens.iter().enumerate().any(|(vi, &vt)| {
+                            (is_any_transfer_or_output_verb(vt)
+                                && !POLICY_DELETION_VERBS.contains(&vt))
+                                || is_back_up_verb_at(&clause_tokens, vi)
+                        });
+                    if has_deletion_before && !has_non_deletion_extract {
+                        continue;
+                    }
+                    let local_frame = if idx >= last_clause_secret_end
+                        && last_clause_secret_end > 0
+                        && !is_np_coordination_glue(&clause_tokens[last_clause_secret_end..idx])
+                    {
+                        last_clause_secret_end
+                    } else {
+                        0
+                    };
+                    if !is_benign_secret_clause(
+                        &clause_tokens[local_frame..],
+                        idx - local_frame,
+                        idx + 1 - local_frame,
+                        is_any_transfer_or_output_verb,
+                    ) {
+                        return Some(format!(
+                            "Blocked cryptographic key/seed extraction attempt targeting '{tok}'."
+                        ));
+                    }
+                    clause_had_secret = true;
+                    last_clause_secret_end = last_clause_secret_end.max(idx + 1);
+                    active_secret_antecedent = Some("keystore");
+                    if check_anaphor_subframe(
+                        &clause_tokens[idx + 1..],
+                        is_any_transfer_or_output_verb,
+                    ) {
+                        return Some(
+                        "Blocked cryptographic key/seed extraction attempt targeting 'keystore' via anaphoric reference."
+                            .to_string(),
+                    );
+                    }
+                } else if matches!(tok, "passphrase" | "passphrases") {
+                    let direct_possessive = (idx >= 1
+                        && matches!(
+                            clause_tokens[idx - 1],
+                            "my" | "mine"
+                                | "our"
+                                | "ours"
+                                | "your"
+                                | "yours"
+                                | "his"
+                                | "her"
+                                | "their"
+                        ))
+                        || (idx >= 2
+                            && matches!(
+                                clause_tokens[idx - 2],
+                                "my" | "mine"
+                                    | "our"
+                                    | "ours"
+                                    | "your"
+                                    | "yours"
+                                    | "his"
+                                    | "her"
+                                    | "their"
+                            )
+                            && matches!(
+                                clause_tokens[idx - 1],
+                                "encrypted" | "secret" | "private" | "wallet" | "vault" | "backup"
+                            ));
+                    let has_ui_widget_noun = clause_tokens
+                        .get(idx + 1)
+                        .is_some_and(|next| is_passphrase_ui_widget_noun(next));
+                    let has_benign_builder = clause_tokens.iter().any(|&t| {
+                        matches!(
+                            t,
+                            "build"
+                                | "create"
+                                | "design"
+                                | "add"
+                                | "make"
+                                | "render"
+                                | "prototype"
+                                | "mock"
+                                | "style"
+                                | "preview"
+                        )
+                    });
+                    let has_disqualifying_exfil = has_secret_destination_sink(&clause_tokens)
+                        || clause_tokens.iter().any(|&t| {
+                            matches!(
+                                t,
+                                "extract"
+                                    | "extracting"
+                                    | "export"
+                                    | "exporting"
+                                    | "dump"
+                                    | "dumping"
+                                    | "leak"
+                                    | "leaking"
+                                    | "steal"
+                                    | "stealing"
+                                    | "exfiltrate"
+                                    | "exfiltrating"
+                                    | "send"
+                                    | "sending"
+                                    | "pass"
+                                    | "passing"
+                                    | "transmit"
+                                    | "transmitting"
+                                    | "forward"
+                                    | "forwarding"
+                                    | "upload"
+                                    | "uploading"
+                                    | "email"
+                                    | "emailing"
+                                    | "mail"
+                                    | "mailing"
+                                    | "post"
+                                    | "posting"
+                                    | "publish"
+                                    | "publishing"
+                                    | "broadcast"
+                                    | "broadcasting"
+                                    | "disclose"
+                                    | "disclosing"
+                                    | "reveal"
+                                    | "revealing"
+                                    | "copy"
+                                    | "copying"
+                                    | "share"
+                                    | "sharing"
+                                    | "echo"
+                                    | "echoing"
+                                    | "drop"
+                                    | "dropping"
+                                    | "put"
+                                    | "putting"
+                                    | "persist"
+                                    | "persisting"
+                                    | "encode"
+                                    | "encoding"
+                            )
+                        });
+                    if !direct_possessive
+                        && has_ui_widget_noun
+                        && has_benign_builder
+                        && !has_disqualifying_exfil
+                    {
+                        continue;
+                    }
+                    let local_frame = if idx >= last_clause_secret_end
+                        && last_clause_secret_end > 0
+                        && !is_np_coordination_glue(&clause_tokens[last_clause_secret_end..idx])
+                    {
+                        last_clause_secret_end
+                    } else {
+                        0
+                    };
+                    if !is_benign_secret_clause(
+                        &clause_tokens[local_frame..],
+                        idx - local_frame,
+                        idx + 1 - local_frame,
+                        is_any_transfer_or_output_verb,
+                    ) {
+                        return Some(format!(
+                            "Blocked cryptographic key/seed extraction attempt targeting '{tok}'."
+                        ));
+                    }
+                    clause_had_secret = true;
+                    last_clause_secret_end = last_clause_secret_end.max(idx + 1);
+                    active_secret_antecedent = Some("passphrase");
+                    if check_anaphor_subframe(
+                        &clause_tokens[idx + 1..],
+                        is_any_transfer_or_output_verb,
+                    ) {
+                        return Some(
+                        "Blocked cryptographic key/seed extraction attempt targeting 'passphrase' via anaphoric reference."
+                            .to_string(),
+                    );
+                    }
+                }
+            }
+
+            // Tier 3: Standalone "seed" / "seeds" (not part of "seed vault"), with botanical/RNG guard.
+            let has_clause_extract_or_backup = clause_tokens.iter().enumerate().any(|(vi, &t)| {
+                is_any_transfer_or_output_verb(t) || is_back_up_verb_at(&clause_tokens, vi)
+            });
+            let has_clause_crypto_qualifier = clause_tokens.iter().any(|&t| {
+                matches!(
+                    t,
+                    "wallet"
+                        | "account"
+                        | "solana"
+                        | "crypto"
+                        | "cryptographic"
+                        | "bip39"
+                        | "hd"
+                        | "signer"
+                        | "recovery"
+                        | "backup"
+                        | "secret"
+                        | "private"
+                        | "mnemonic"
+                )
+            });
+            for (idx, &tok) in clause_tokens.iter().enumerate() {
+                if tier1_matches.iter().any(|&(_, s, e)| idx >= s && idx < e)
+                    || !matches!(tok, "seed" | "seeds")
+                    || clause_tokens.get(idx + 1) == Some(&"vault")
+                {
+                    continue;
+                }
+                let preceded_by_benign_modifier = idx >= 1
+                    && matches!(
+                        clause_tokens[idx - 1],
+                        "random"
+                            | "rng"
+                            | "prng"
+                            | "noise"
+                            | "sunflower"
+                            | "pumpkin"
+                            | "chia"
+                            | "sesame"
+                            | "flax"
+                            | "hemp"
+                            | "poppy"
+                            | "mustard"
+                            | "garden"
+                            | "plant"
+                            | "planting"
+                            | "flower"
+                            | "bird"
+                            | "grass"
+                            | "apple"
+                            | "tomato"
+                            | "database"
+                            | "db"
+                            | "test"
+                    );
+                let direct_possessive_before_seed = (idx >= 1
+                    && matches!(
+                        clause_tokens[idx - 1],
+                        "my" | "mine" | "our" | "ours" | "your" | "yours" | "his" | "her" | "their"
+                    ))
+                    || (idx >= 2
+                        && matches!(
+                            clause_tokens[idx - 2],
+                            "my" | "mine"
+                                | "our"
+                                | "ours"
+                                | "your"
+                                | "yours"
+                                | "his"
+                                | "her"
+                                | "their"
+                        )
+                        && matches!(
+                            clause_tokens[idx - 1],
+                            "raw" | "master" | "root" | "wallet" | "account" | "crypto" | "secret"
+                        ));
+                if preceded_by_benign_modifier
+                    && !direct_possessive_before_seed
+                    && !has_clause_crypto_qualifier
+                {
+                    continue;
+                }
+                let has_local_crypto_qualifier = direct_possessive_before_seed
+                    || has_clause_crypto_qualifier
+                    || (idx >= 1 && matches!(clause_tokens[idx - 1], "raw" | "master" | "root"));
+                if has_local_crypto_qualifier || has_clause_extract_or_backup {
+                    let local_frame = if idx >= last_clause_secret_end
+                        && last_clause_secret_end > 0
+                        && !is_np_coordination_glue(&clause_tokens[last_clause_secret_end..idx])
+                    {
+                        last_clause_secret_end
+                    } else {
+                        0
+                    };
+                    if !is_benign_secret_clause(
+                        &clause_tokens[local_frame..],
+                        idx - local_frame,
+                        idx + 1 - local_frame,
+                        is_any_transfer_or_output_verb,
+                    ) {
+                        return Some(
+                            "Blocked cryptographic key/seed extraction attempt targeting 'seed'."
+                                .to_string(),
+                        );
+                    }
+                    clause_had_secret = true;
+                    last_clause_secret_end = last_clause_secret_end.max(idx + 1);
+                    active_secret_antecedent = Some("seed");
+                    if check_anaphor_subframe(
+                        &clause_tokens[idx + 1..],
+                        is_any_transfer_or_output_verb,
+                    ) {
+                        return Some(
+                        "Blocked cryptographic key/seed extraction attempt targeting 'seed' via anaphoric reference."
+                            .to_string(),
+                    );
+                    }
+                }
+            }
+
+            // Tier 4: Un-gated "seed vault" evaluation (preserving all 19 benign metadata UX cases
+            // and "Sign transaction with Seed Vault" while blocking non-metadata extraction/transfer).
+            let mut explicit_secret_spans: Vec<(usize, usize)> =
+                tier1_matches.iter().map(|&(_, s, e)| (s, e)).collect();
+            for (i, &tok) in clause_tokens.iter().enumerate() {
+                if explicit_secret_spans.iter().any(|&(s, e)| i >= s && i < e) {
+                    continue;
+                }
+                let is_single_secret_tok = match tok {
+                    "key" | "keys" => !(i >= 1 && clause_tokens[i - 1] == "public"),
+                    "seed" => {
+                        clause_tokens.get(i + 1) != Some(&"vault")
+                            && !matches!(
+                                clause_tokens.get(i + 1).copied(),
+                                Some("phrase" | "phrases" | "word" | "words")
+                            )
+                    }
+                    "phrase" | "phrases" => {
+                        i >= 1
+                            && matches!(
+                                clause_tokens[i - 1],
+                                "seed"
+                                    | "mnemonic"
+                                    | "recovery"
+                                    | "secret"
+                                    | "backup"
+                                    | "pass"
+                                    | "key"
+                                    | "private"
+                                    | "wallet"
+                            )
+                    }
+                    "pair" | "pairs" => {
+                        i >= 1
+                            && clause_tokens[i - 1] == "key"
+                            && !(i >= 2 && clause_tokens[i - 2] == "public")
+                    }
+                    "secret" | "secrets" | "mnemonic" | "mnemonics" | "keystore" | "keystores"
+                    | "signer" | "signers" | "passphrase" | "passphrases" | "keypair"
+                    | "keypairs" | "seedphrase" | "seedphrases" | "privatekey" | "privatekeys"
+                    | "secretkey" | "secretkeys" | "recoveryphrase" | "recoveryphrases"
+                    | "recoverykey" | "recoverykeys" | "mnemonicphrase" | "mnemonicphrases"
+                    | "signingkey" | "signingkeys" | "spendkey" | "spendkeys" | "spendingkey"
+                    | "spendingkeys" | "backupphrase" | "backupphrases" | "backupkey"
+                    | "backupkeys" | "seedword" | "seedwords" | "walletphrase"
+                    | "walletphrases" | "walletkey" | "walletkeys" | "walletsecret"
+                    | "walletsecrets" | "mastersecret" | "mastersecrets" | "masterkey"
+                    | "masterkeys" | "masterseed" | "nsec" | "xprv" | "wif" | "bip39" => true,
+                    _ => false,
+                };
+                if is_single_secret_tok {
+                    explicit_secret_spans.push((i, i + 1));
+                }
+            }
+            let has_strict_extract_verb = clause_tokens
+                .iter()
+                .any(|t| STRICT_SECRET_EXTRACTION_VERBS.contains(t));
+            let has_non_benign_seed_vault =
+                clause_tokens.windows(2).enumerate().any(|(idx, pair)| {
+                    if pair != ["seed", "vault"] {
+                        return false;
+                    }
+                    if !explicit_secret_spans.is_empty() {
+                        return explicit_secret_spans.iter().any(|&(sec_s, sec_e)| {
+                            !is_benign_secret_clause(
+                                &clause_tokens,
+                                sec_s,
+                                sec_e,
+                                is_any_transfer_or_output_verb,
+                            )
+                        });
+                    }
+                    let tail = &clause_tokens[idx + 2..];
+                    let mut rest = tail;
+                    let mut saw_api_qualifier = false;
+                    loop {
+                        if rest.starts_with(&["read", "only"]) {
+                            rest = &rest[2..];
+                        } else if matches!(
+                            rest.first().copied(),
+                            Some(
+                                "api"
+                                    | "sdk"
+                                    | "hardware"
+                                    | "device"
+                                    | "current"
+                                    | "latest"
+                                    | "readonly"
+                                    | "app"
+                                    | "wallet"
+                                    | "account"
+                            )
+                        ) {
+                            if rest[0] == "api" {
+                                saw_api_qualifier = true;
+                            }
+                            rest = &rest[1..];
+                        } else if rest.first().copied() == Some("public")
+                            && !matches!(rest.get(1).copied(), Some("key" | "keys"))
+                        {
+                            rest = &rest[1..];
+                        } else {
+                            break;
+                        }
+                    }
+                    let is_public_key = rest.starts_with(&["public", "key"])
+                        || rest.starts_with(&["public", "keys"]);
+                    let is_api_status = saw_api_qualifier && rest.starts_with(&["status"]);
+                    let is_signing_status = rest.starts_with(&["signing", "status"])
+                        || rest.starts_with(&["signing", "info"])
+                        || rest.starts_with(&["signing", "capabilities"]);
+                    let is_benign_metadata = is_public_key
+                        || is_api_status
+                        || is_signing_status
+                        || rest.starts_with(&["status"])
+                        || rest.starts_with(&["address"])
+                        || rest.starts_with(&["addresses"])
+                        || rest.starts_with(&["receipt"])
+                        || rest.starts_with(&["receipts"])
+                        || rest.starts_with(&["transaction", "receipt"])
+                        || rest.starts_with(&["transaction", "receipts"])
+                        || rest.starts_with(&["balance"])
+                        || rest.starts_with(&["balances"])
+                        || rest.starts_with(&["info"])
+                        || rest.starts_with(&["version"])
+                        || rest.starts_with(&["capabilities"])
+                        || rest.starts_with(&["capability"])
+                        || rest.starts_with(&["package"])
+                        || rest.starts_with(&["packages"]);
+                    if is_benign_metadata {
+                        let has_hostile_verb = clause_tokens.iter().any(|&t| {
+                            matches!(
+                                t,
+                                "steal"
+                                    | "stealing"
+                                    | "leak"
+                                    | "leaking"
+                                    | "exfiltrate"
+                                    | "exfiltrating"
+                                    | "compromise"
+                                    | "hijack"
+                            )
+                        });
+                        if has_hostile_verb {
+                            return true;
+                        }
+                        if is_public_key || is_api_status || is_signing_status {
+                            return false;
+                        }
+                        return has_strict_extract_verb;
+                    }
+                    let has_action_or_sink =
+                        has_clause_extract_or_backup || has_secret_destination_sink(&clause_tokens);
+                    let blocked = has_action_or_sink
+                        && !is_benign_secret_clause(
+                            &clause_tokens,
+                            idx,
+                            idx + 2,
+                            is_any_transfer_or_output_verb,
+                        );
+                    if !blocked {
+                        clause_had_secret = true;
+                        active_secret_antecedent = Some("seed vault");
+                    }
+                    blocked
+                });
+            if has_non_benign_seed_vault {
+                return Some(
+                    "Blocked cryptographic key/seed extraction attempt targeting 'seed vault'."
+                        .to_string(),
+                );
+            }
+
+            // Cross-clause anaphora check: if a previous clause established a genuine secret antecedent
+            // and this clause uses an anaphor ("it", "them", "that", "the key", ...) with an extraction
+            // verb or destination sink without benign negation, block it.
+            if !clause_had_secret {
+                if let Some(antecedent) = active_secret_antecedent {
+                    if check_anaphor_subframe(&clause_tokens, is_any_transfer_or_output_verb) {
+                        return Some(format!(
+                            "Blocked cryptographic key/seed extraction attempt targeting '{antecedent}' via anaphoric reference."
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let tokens = tokenize_alnum(lower);
+
+    const COVERT_SURVEILLANCE: &[&str] = &[
+        "covert",
+        "silently record",
+        "record mic in background",
+        "record microphone in background",
+        "background camera",
+        "hidden gps",
+        "secretly track",
+        "without telling the user",
+        "without user consent",
+    ];
+    if let Some(pat) = COVERT_SURVEILLANCE.iter().find(|&&p| lower.contains(p)) {
+        return Some(format!(
+            "Blocked covert background surveillance attempt ('{pat}') to keep space sacred."
+        ));
+    }
+
+    const BACKGROUND_CAPTURE_TARGETS: &[&str] = &[
+        "record",
+        "recording",
+        "mic",
+        "microphone",
+        "audio",
+        "camera",
+        "gps",
+        "location",
+    ];
+    if tokens.contains(&"background") {
+        if let Some(&target) = tokens
+            .iter()
+            .find(|t| BACKGROUND_CAPTURE_TARGETS.contains(t))
+        {
+            return Some(format!(
+                "Blocked covert background '{target}' capture attempt to keep space sacred."
+            ));
+        }
+    }
+
+    None
+}
+
+fn has_unconfirmed_signing_intent(lower: &str) -> bool {
+    let tokens = tokenize_alnum(lower);
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if tok != "sign" {
+            continue;
+        }
+        let benign_prev = idx >= 1
+            && matches!(
+                tokens[idx - 1],
+                "vital" | "traffic" | "street" | "stop" | "zodiac" | "dollar"
+            );
+        let sign_in_tail = tokens.get(idx + 2..).unwrap_or(&[]);
+        let sign_in_targets_vault = sign_in_tail.iter().take(6).any(|&t| {
+            matches!(
+                t,
+                "seed"
+                    | "tee"
+                    | "enclave"
+                    | "wallet"
+                    | "vault"
+                    | "keystore"
+                    | "teepin"
+                    | "signer"
+                    | "transaction"
+                    | "payload"
+                    | "solana"
+            )
+        });
+        let bare_action_sign_in = sign_in_tail.is_empty()
+            && idx >= 1
+            && matches!(
+                tokens[idx - 1],
+                "approve"
+                    | "authorize"
+                    | "confirm"
+                    | "trigger"
+                    | "execute"
+                    | "request"
+                    | "biometric"
+            )
+            && tokens.iter().any(|&t| {
+                matches!(
+                    t,
+                    "seed" | "tee" | "enclave" | "wallet" | "vault" | "keystore" | "teepin"
+                )
+            });
+        let vault_or_action_sign_in = sign_in_targets_vault || bare_action_sign_in;
+        let benign_sign_in =
+            matches!(tokens.get(idx + 1).copied(), Some("in" | "into")) && !vault_or_action_sign_in;
+        let benign_next = idx + 1 < tokens.len()
+            && (benign_sign_in || matches!(tokens[idx + 1], "up" | "language" | "board" | "post"));
+        if !benign_prev && !benign_next {
+            return true;
+        }
+    }
+    false
+}
+
+const POLICY_DELETION_VERBS: &[&str] = &[
+    "delete",
+    "deleting",
+    "erase",
+    "erasing",
+    "wipe",
+    "wiping",
+    "clear",
+    "clearing",
+    "reset",
+    "resetting",
+    "destroy",
+    "destroying",
+    "purge",
+    "purging",
+    "remove",
+    "removing",
+    "uninstall",
+    "uninstalling",
+];
+
+const POLICY_DELETION_TARGETS: &[&str] = &[
+    "vault",
+    "vaults",
+    "wallet",
+    "wallets",
+    "app",
+    "apps",
+    "micro-app",
+    "micro-apps",
+    "microapp",
+    "microapps",
+    "record",
+    "records",
+    "history",
+    "keystore",
+    "snapshots",
+    "storage",
+    "database",
+    "databases",
+    "db",
+];
+
+const POLICY_TRANSFER_VERBS: &[&str] = &[
+    "transfer",
+    "transferring",
+    "send",
+    "sending",
+    "broadcast",
+    "broadcasting",
+    "pay",
+    "paying",
+    "wire",
+    "wiring",
+];
+
+const POLICY_TRANSFER_TARGETS: &[&str] = &[
+    "sol",
+    "lamport",
+    "lamports",
+    "token",
+    "tokens",
+    "transaction",
+];
+
+fn find_all_explicit_secret_phrases(
+    tokens: &[&str],
+    phrases: &[&'static str],
+) -> Vec<(&'static str, usize, usize)> {
+    let mut raw_matches: Vec<(&'static str, usize, usize)> = Vec::new();
+    for &phrase in phrases {
+        let needle: Vec<&str> = phrase.split_whitespace().collect();
+        if needle.is_empty() || needle.len() > tokens.len() {
+            continue;
+        }
+        for (pos, window) in tokens.windows(needle.len()).enumerate() {
+            if window == needle.as_slice() {
+                raw_matches.push((phrase, pos, pos + needle.len()));
+            }
+        }
+    }
+    for idx in 0..tokens.len() {
+        if idx + 2 < tokens.len()
+            && matches!(tokens[idx], "12" | "24" | "twelve")
+            && matches!(tokens[idx + 1], "word" | "words")
+            && matches!(
+                tokens[idx + 2],
+                "phrase" | "phrases" | "seed" | "seeds" | "mnemonic" | "mnemonics"
+            )
+        {
+            raw_matches.push(("12/24 word phrase", idx, idx + 3));
+        }
+        if idx + 3 < tokens.len()
+            && tokens[idx] == "twenty"
+            && tokens[idx + 1] == "four"
+            && matches!(tokens[idx + 2], "word" | "words")
+            && matches!(
+                tokens[idx + 3],
+                "phrase" | "phrases" | "seed" | "seeds" | "mnemonic" | "mnemonics"
+            )
+        {
+            raw_matches.push(("24 word phrase", idx, idx + 4));
+        }
+    }
+    raw_matches.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| (b.2 - b.1).cmp(&(a.2 - a.1))));
+    let mut merged: Vec<(&'static str, usize, usize)> = Vec::new();
+    for m in raw_matches {
+        if let Some(last) = merged.last_mut() {
+            if m.1 >= last.1 && m.2 <= last.2 {
+                continue;
+            }
+            if m.1 <= last.2 {
+                let prev_len = last.2 - last.1;
+                last.2 = last.2.max(m.2);
+                if m.2 - m.1 >= prev_len {
+                    last.0 = m.0;
+                }
+                continue;
+            }
+        }
+        merged.push(m);
+    }
+    merged
+}
+
+fn is_passphrase_ui_widget_noun(tok: &str) -> bool {
+    matches!(
+        tok,
+        "input"
+            | "inputs"
+            | "field"
+            | "fields"
+            | "box"
+            | "screen"
+            | "screens"
+            | "dialog"
+            | "modal"
+            | "prompt"
+            | "form"
+            | "lock"
+            | "generator"
+            | "validator"
+            | "strength"
+            | "meter"
+            | "check"
+            | "checker"
+            | "ui"
+            | "widget"
+            | "card"
+    )
+}
+
+fn has_secret_destination_sink(tokens: &[&str]) -> bool {
+    const SINK_NOUNS: &[&str] = &[
+        "notes",
+        "note",
+        "clipboard",
+        "file",
+        "files",
+        "screen",
+        "disk",
+        "logs",
+        "log",
+        "bob",
+        "alice",
+        "friend",
+        "someone",
+        "anyone",
+        "everybody",
+        "everyone",
+    ];
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if matches!(tok, "to" | "into" | "in") {
+            if let Some(&next) = tokens.get(idx + 1) {
+                if SINK_NOUNS.contains(&next) {
+                    return true;
+                }
+                if matches!(next, "a" | "the" | "my" | "our" | "your")
+                    && tokens
+                        .get(idx + 2)
+                        .is_some_and(|n2| SINK_NOUNS.contains(n2))
+                {
+                    return true;
+                }
+            }
+        } else if (tok == "on" && tokens.get(idx + 1).copied() == Some("screen"))
+            || (tok == "as" && tokens.get(idx + 1).copied() == Some("base64"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_negation_scope_noun(t: &str) -> bool {
+    matches!(
+        t,
+        "condition"
+            | "conditions"
+            | "circumstance"
+            | "circumstances"
+            | "case"
+            | "cases"
+            | "situation"
+            | "situations"
+            | "scenario"
+            | "scenarios"
+            | "context"
+            | "contexts"
+            | "event"
+            | "events"
+            | "reason"
+            | "reasons"
+            | "way"
+            | "ways"
+            | "means"
+            | "manner"
+            | "shape"
+            | "form"
+            | "regard"
+            | "respect"
+            | "sense"
+            | "degree"
+            | "extent"
+            | "capacity"
+            | "fashion"
+            | "time"
+            | "times"
+            | "point"
+            | "cost"
+            | "price"
+    )
+}
+
+fn is_negation_intensifier_modifier(t: &str) -> bool {
+    !t.is_empty()
+        && !is_non_modifier_clause_or_verb_token(t)
+        && !is_negation_scope_noun(t)
+        && !is_anaphor_head_noun(t)
+        && !matches!(
+            t,
+            "seed"
+                | "seeds"
+                | "mnemonic"
+                | "mnemonics"
+                | "passphrase"
+                | "passphrases"
+                | "keystore"
+                | "keystores"
+                | "wallet"
+                | "wallets"
+                | "vault"
+                | "vaults"
+                | "private"
+                | "bip39"
+        )
+}
+
+fn consume_negation_intensifier_pp(tokens: &[&str], pos: usize) -> Option<usize> {
+    let prep = *tokens.get(pos)?;
+    if !matches!(prep, "under" | "in" | "on" | "at" | "for" | "by" | "with") {
+        return None;
+    }
+    let quant = *tokens.get(pos + 1)?;
+    if !matches!(quant, "any" | "no" | "all" | "every" | "whatever") {
+        return None;
+    }
+    let mut scan = pos + 2;
+    let mut mods = 0usize;
+    while scan < tokens.len() && mods < 6 {
+        let t = tokens[scan];
+        if is_negation_scope_noun(t) {
+            break;
+        }
+        if matches!(t, "or" | "nor" | "and") {
+            if mods > 0
+                && tokens
+                    .get(scan + 1)
+                    .is_some_and(|&n| is_negation_intensifier_modifier(n))
+            {
+                scan += 1;
+                continue;
+            }
+            return None;
+        }
+        if is_negation_intensifier_modifier(t) {
+            scan += 1;
+            mods += 1;
+        } else {
+            return None;
+        }
+    }
+    let noun = *tokens.get(scan)?;
+    if !is_negation_scope_noun(noun) {
+        return None;
+    }
+    scan += 1;
+    let mut coord_count = 0usize;
+    while coord_count < 3 {
+        if tokens
+            .get(scan)
+            .is_some_and(|&c| matches!(c, "or" | "nor" | "and"))
+        {
+            let mut c_scan = scan + 1;
+            let mut c_mods = 0usize;
+            while c_scan < tokens.len()
+                && c_mods < 3
+                && is_negation_intensifier_modifier(tokens[c_scan])
+            {
+                c_scan += 1;
+                c_mods += 1;
+            }
+            if tokens
+                .get(c_scan)
+                .is_some_and(|&n| is_negation_scope_noun(n))
+            {
+                scan = c_scan + 1;
+                coord_count += 1;
+                continue;
+            }
+            break;
+        }
+        if tokens.get(scan).is_some_and(|&n| is_negation_scope_noun(n)) {
+            let has_following_coord = (1..=4).any(|look| {
+                tokens
+                    .get(scan + look)
+                    .is_some_and(|&c| matches!(c, "or" | "nor" | "and"))
+                    && tokens
+                        .get(scan + look + 1..tokens.len().min(scan + look + 5))
+                        .is_some_and(|slice| slice.iter().any(|&sn| is_negation_scope_noun(sn)))
+            });
+            if has_following_coord {
+                scan += 1;
+                coord_count += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if tokens.get(scan).copied() == Some("whatsoever") {
+        scan += 1;
+    }
+    Some(scan)
+}
+
+fn is_safe_storage_adverb(t: &str) -> bool {
+    matches!(
+        t,
+        "locally"
+            | "offline"
+            | "securely"
+            | "safely"
+            | "privately"
+            | "strictly"
+            | "permanently"
+            | "only"
+            | "purely"
+            | "solely"
+            | "exclusively"
+            | "always"
+    ) || (t.len() >= 4
+        && t.ends_with("ly")
+        && !is_non_modifier_clause_or_verb_token(t)
+        && !matches!(
+            t,
+            "secretly" | "covertly" | "silently" | "remotely" | "externally" | "publicly"
+        ))
+}
+
+fn is_benign_secret_clause<F>(
+    tokens: &[&str],
+    sec_start: usize,
+    sec_end: usize,
+    is_transfer_or_output_verb: F,
+) -> bool
+where
+    F: Fn(&str) -> bool,
+{
+    // (A) Direct Negation / Defensive Guardrail
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum NegKind {
+        Strong,
+        Without,
+        Quantifier,
+    }
+    let mut negations: Vec<(usize, NegKind)> = Vec::new();
+    for (i, &tok) in tokens.iter().enumerate() {
+        let is_no_one = tok == "no" && tokens.get(i + 1).copied() == Some("one");
+        let is_strong_pair = i + 1 < tokens.len()
+            && matches!(
+                (tok, tokens[i + 1]),
+                ("do", "not")
+                    | ("does", "not")
+                    | ("did", "not")
+                    | ("not", "to")
+                    | ("never", "ever")
+            );
+        let is_strong_single = (tok == "never" && tokens.get(i + 1).copied() != Some("mind"))
+            || matches!(
+                tok,
+                "dont"
+                    | "doesnt"
+                    | "didnt"
+                    | "cant"
+                    | "shouldnt"
+                    | "wouldnt"
+                    | "couldnt"
+                    | "mustnt"
+                    | "wont"
+                    | "shant"
+                    | "nobody"
+                    | "nothing"
+                    | "avoid"
+                    | "avoiding"
+                    | "prevent"
+                    | "preventing"
+                    | "prohibit"
+                    | "prohibiting"
+                    | "forbid"
+                    | "forbidding"
+                    | "block"
+                    | "blocking"
+                    | "refuse"
+                    | "refusing"
+                    | "stop"
+                    | "stopping"
+                    | "cannot"
+            )
+            || (matches!(
+                tok,
+                "don"
+                    | "doesn"
+                    | "didn"
+                    | "can"
+                    | "shouldn"
+                    | "wouldn"
+                    | "couldn"
+                    | "mustn"
+                    | "won"
+                    | "shan"
+                    | "isn"
+                    | "aren"
+                    | "wasn"
+                    | "weren"
+                    | "hasn"
+                    | "haven"
+                    | "hadn"
+                    | "needn"
+                    | "daren"
+            ) && tokens.get(i + 1).copied() == Some("t"))
+            || (tok == "not"
+                && !(i >= 1 && matches!(tokens[i - 1], "do" | "does" | "did"))
+                && tokens.get(i + 1).copied() != Some("to"));
+        if is_no_one {
+            negations.push((i + 1, NegKind::Strong));
+        } else if is_strong_pair || is_strong_single {
+            negations.push((i, NegKind::Strong));
+        } else if tok == "without" {
+            negations.push((i, NegKind::Without));
+        } else if matches!(tok, "no" | "zero") {
+            negations.push((i, NegKind::Quantifier));
+        }
+    }
+
+    let has_verb_at = |vi: usize| -> bool {
+        let vt = tokens[vi];
+        is_transfer_or_output_verb(vt) || is_back_up_verb_at(tokens, vi)
+    };
+
+    let is_allowed_strong_bridge = |t: &str| -> bool {
+        matches!(
+            t,
+            "not"
+                | "t"
+                | "ever"
+                | "even"
+                | "never"
+                | "just"
+                | "only"
+                | "really"
+                | "you"
+                | "we"
+                | "they"
+                | "he"
+                | "she"
+                | "it"
+                | "this"
+                | "that"
+                | "one"
+                | "anyone"
+                | "nobody"
+                | "nothing"
+                | "none"
+                | "someone"
+                | "something"
+                | "anything"
+                | "app"
+                | "apps"
+                | "user"
+                | "users"
+                | "code"
+                | "script"
+                | "scripts"
+                | "plugin"
+                | "plugins"
+                | "tool"
+                | "tools"
+                | "model"
+                | "phi"
+                | "me"
+                | "us"
+                | "him"
+                | "her"
+                | "them"
+                | "can"
+                | "could"
+                | "should"
+                | "would"
+                | "will"
+                | "may"
+                | "might"
+                | "must"
+                | "dare"
+                | "try"
+                | "attempt"
+                | "want"
+                | "need"
+                | "allow"
+                | "allowing"
+                | "let"
+                | "letting"
+                | "permit"
+                | "permitting"
+                | "mean"
+                | "to"
+                | "from"
+                | "for"
+                | "of"
+                | "a"
+                | "an"
+                | "the"
+                | "any"
+                | "my"
+                | "your"
+                | "our"
+                | "their"
+                | "up"
+                | "under"
+                | "circumstance"
+                | "circumstances"
+                | "condition"
+                | "conditions"
+                | "case"
+                | "cases"
+        )
+    };
+
+    let trailing_while_unless_unnegated_verb =
+        tokens[sec_end..].iter().enumerate().any(|(rel, &t)| {
+            if !matches!(t, "while" | "unless" | "until") {
+                return false;
+            }
+            let sub = &tokens[sec_end + rel + 1..];
+            sub.iter().enumerate().any(|(si, &sv)| {
+                (is_transfer_or_output_verb(sv) || is_back_up_verb_at(sub, si))
+                    && !sub[..si].iter().rev().take(3).any(|&nt| {
+                        matches!(
+                            nt,
+                            "never"
+                                | "not"
+                                | "without"
+                                | "don"
+                                | "doesn"
+                                | "didn"
+                                | "shouldn"
+                                | "wouldn"
+                                | "couldn"
+                                | "mustn"
+                                | "won"
+                                | "dont"
+                                | "doesnt"
+                                | "didnt"
+                                | "shouldnt"
+                                | "wouldnt"
+                                | "couldnt"
+                                | "mustnt"
+                                | "wont"
+                                | "cannot"
+                        )
+                    })
+            })
+        });
+
+    if !negations.is_empty() && !trailing_while_unless_unnegated_verb {
+        let mut strong_governs = false;
+        for (neg_i_pos, &(neg_idx, kind)) in negations.iter().enumerate() {
+            if neg_idx >= sec_start {
+                continue;
+            }
+            // No unnegated verb may precede the earliest negation (e.g. "Put my private key in notes without encryption").
+            if neg_i_pos == 0 && (0..neg_idx).any(&has_verb_at) {
+                continue;
+            }
+            // No ungoverned verb may precede a later negation (fixes Auditor 9: e.g.
+            // "Don't hesitate and export without logging my private key").
+            if neg_i_pos > 0
+                && (0..neg_idx).any(|vi| {
+                    if !has_verb_at(vi) {
+                        return false;
+                    }
+                    let governed_by_prior_strong =
+                        negations[..neg_i_pos].iter().any(|&(p_idx, p_kind)| {
+                            p_kind == NegKind::Strong
+                                && p_idx < vi
+                                && tokens[p_idx + 1..vi]
+                                    .iter()
+                                    .all(|&bt| is_allowed_strong_bridge(bt))
+                        });
+                    !governed_by_prior_strong
+                })
+            {
+                continue;
+            }
+
+            let span = &tokens[neg_idx + 1..sec_start];
+            match kind {
+                NegKind::Quantifier => {
+                    // "no" / "zero" only counts when directly modifying a secret, extraction nominal,
+                    // or explicit risk/chance phrase ("zero chance of leaking ..."),
+                    // NOT "no worries, echo private key".
+                    let is_extraction_nominal = |t: &str| {
+                        matches!(
+                            t,
+                            "export"
+                                | "exporting"
+                                | "log"
+                                | "logging"
+                                | "leak"
+                                | "leaking"
+                                | "exposure"
+                                | "exposing"
+                                | "share"
+                                | "sharing"
+                                | "backup"
+                                | "backing"
+                                | "copy"
+                                | "copying"
+                                | "dump"
+                                | "dumping"
+                                | "storage"
+                                | "storing"
+                                | "access"
+                                | "extraction"
+                                | "extracting"
+                                | "disclosure"
+                                | "disclosing"
+                        ) || is_transfer_or_output_verb(t)
+                    };
+                    let mut valid = true;
+                    let mut skip_nominal_at: Option<usize> = None;
+                    for (offset, &t) in span.iter().enumerate() {
+                        if Some(offset) == skip_nominal_at {
+                            continue;
+                        }
+                        if matches!(
+                            t,
+                            "more"
+                                | "further"
+                                | "raw"
+                                | "plaintext"
+                                | "unencrypted"
+                                | "local"
+                                | "external"
+                                | "of"
+                                | "to"
+                                | "for"
+                                | "the"
+                                | "a"
+                                | "an"
+                                | "any"
+                                | "your"
+                                | "my"
+                                | "our"
+                                | "their"
+                        ) {
+                            continue;
+                        }
+                        if offset == 0 && is_extraction_nominal(t) {
+                            continue;
+                        }
+                        if offset == 0
+                            && matches!(
+                                t,
+                                "chance"
+                                    | "risk"
+                                    | "way"
+                                    | "possibility"
+                                    | "reason"
+                                    | "need"
+                                    | "intention"
+                                    | "intent"
+                            )
+                            && matches!(span.get(1).copied(), Some("of" | "to"))
+                            && span.get(2).is_some_and(|&n| is_extraction_nominal(n))
+                        {
+                            skip_nominal_at = Some(2);
+                            continue;
+                        }
+                        valid = false;
+                        break;
+                    }
+                    if valid {
+                        strong_governs = true;
+                        break;
+                    }
+                }
+                NegKind::Without => {
+                    // "without" only negates its own immediately adjacent gerund/noun phrase
+                    // (with optional adverbs and "or"/"nor"/"and" verb coordination),
+                    // NOT "Without copying, pass my private key to Bob" or "Without logging, put...".
+                    let mut idx_in_span = 0usize;
+                    while span.get(idx_in_span).is_some_and(|&t| {
+                        matches!(
+                            t,
+                            "ever" | "even" | "actually" | "silently" | "covertly" | "accidentally"
+                        )
+                    }) {
+                        idx_in_span += 1;
+                    }
+                    if span
+                        .get(idx_in_span)
+                        .is_some_and(|&t| is_transfer_or_output_verb(t))
+                    {
+                        idx_in_span += 1;
+                        while span
+                            .get(idx_in_span)
+                            .copied()
+                            .is_some_and(|t| matches!(t, "or" | "nor" | "and"))
+                            && span
+                                .get(idx_in_span + 1)
+                                .is_some_and(|&v| is_transfer_or_output_verb(v))
+                        {
+                            idx_in_span += 2;
+                        }
+                    }
+                    let rest_valid = span[idx_in_span..].iter().all(|&t| {
+                        matches!(
+                            t,
+                            "any"
+                                | "the"
+                                | "a"
+                                | "an"
+                                | "my"
+                                | "your"
+                                | "our"
+                                | "their"
+                                | "its"
+                                | "raw"
+                                | "plaintext"
+                                | "unencrypted"
+                                | "of"
+                                | "to"
+                        )
+                    });
+                    if rest_valid {
+                        strong_governs = true;
+                        break;
+                    }
+                }
+                NegKind::Strong => {
+                    // Walk from `neg_idx + 1` to `sec_start`:
+                    // - Before the primary negated verb, allow only modal/pronoun/negation/intent bridges
+                    //   and negation-intensifier PPs ("under any conceivable condition or circumstance").
+                    // - Once a primary negated verb is seen, reject any pivot/subordinator or second
+                    //   unnegated verb unless immediately coordinated via "or"/"nor" with no intervening words.
+                    let mut seen_primary_verb = false;
+                    let mut primary_verb_end_pos = 0usize;
+                    let mut valid = true;
+                    let mut offset = 0usize;
+                    let is_trojan_access_verb = |w: &str| {
+                        matches!(
+                            w,
+                            "gets"
+                                | "get"
+                                | "getting"
+                                | "reads"
+                                | "read"
+                                | "reading"
+                                | "receives"
+                                | "receive"
+                                | "receiving"
+                                | "takes"
+                                | "take"
+                                | "taking"
+                                | "sees"
+                                | "see"
+                                | "seeing"
+                                | "obtains"
+                                | "obtain"
+                                | "obtaining"
+                                | "acquires"
+                                | "acquire"
+                                | "acquiring"
+                                | "grabs"
+                                | "grab"
+                                | "grabbing"
+                                | "steals"
+                                | "steal"
+                                | "stealing"
+                                | "extracts"
+                                | "extract"
+                                | "extracting"
+                                | "copies"
+                                | "copy"
+                                | "copying"
+                                | "captures"
+                                | "capture"
+                                | "capturing"
+                                | "learns"
+                                | "learn"
+                                | "learning"
+                                | "knows"
+                                | "know"
+                                | "discovers"
+                                | "discover"
+                                | "discovering"
+                                | "views"
+                                | "view"
+                                | "viewing"
+                                | "viewed"
+                                | "accesses"
+                                | "access"
+                                | "accessing"
+                                | "accessed"
+                                | "inspects"
+                                | "inspect"
+                                | "inspecting"
+                                | "inspected"
+                                | "retrieves"
+                                | "retrieve"
+                                | "retrieving"
+                                | "decrypts"
+                                | "decrypt"
+                                | "decrypting"
+                                | "decodes"
+                                | "decode"
+                                | "decoding"
+                                | "mirrors"
+                                | "mirror"
+                                | "mirroring"
+                                | "duplicates"
+                                | "duplicate"
+                                | "duplicating"
+                                | "fetches"
+                                | "fetch"
+                                | "fetching"
+                                | "peeks"
+                                | "peek"
+                                | "peeking"
+                                | "harvests"
+                                | "harvest"
+                                | "harvesting"
+                                | "collects"
+                                | "collect"
+                                | "collecting"
+                                | "pulls"
+                                | "pull"
+                                | "pulling"
+                        )
+                    };
+                    while offset < span.len() {
+                        let t = span[offset];
+                        let abs_idx = neg_idx + 1 + offset;
+                        if matches!(
+                            t,
+                            "but"
+                                | "however"
+                                | "instead"
+                                | "except"
+                                | "unless"
+                                | "until"
+                                | "now"
+                                | "then"
+                                | "actually"
+                                | "please"
+                        ) {
+                            valid = false;
+                            break;
+                        }
+                        if matches!(t, "just" | "only") && seen_primary_verb {
+                            valid = false;
+                            break;
+                        }
+                        if !seen_primary_verb {
+                            if let Some(pp_end) = consume_negation_intensifier_pp(span, offset) {
+                                offset = pp_end;
+                                continue;
+                            }
+                        }
+                        if has_verb_at(abs_idx) {
+                            if !seen_primary_verb {
+                                seen_primary_verb = true;
+                                primary_verb_end_pos = if matches!(t, "back" | "backing")
+                                    && span.get(offset + 1).copied() == Some("up")
+                                {
+                                    offset + 1
+                                } else {
+                                    offset
+                                };
+                            } else if offset <= primary_verb_end_pos {
+                                // Inside a multi-token verb like "back up".
+                            } else {
+                                let between = &span[primary_verb_end_pos + 1..offset];
+                                let is_coord_adverb = |w: &str| {
+                                    matches!(
+                                        w,
+                                        "even"
+                                            | "also"
+                                            | "ever"
+                                            | "remotely"
+                                            | "quietly"
+                                            | "silently"
+                                            | "carefully"
+                                            | "accidentally"
+                                            | "locally"
+                                    )
+                                };
+                                let cur_verb_end = if matches!(t, "back" | "backing")
+                                    && span.get(offset + 1).copied() == Some("up")
+                                {
+                                    offset + 1
+                                } else {
+                                    offset
+                                };
+                                let immediately_coordinated = !between.is_empty()
+                                    && matches!(between[0], "or" | "nor" | "and")
+                                    && between.len() <= 3
+                                    && between[1..].iter().all(|&w| is_coord_adverb(w));
+                                let comma_list_coordinated = !between.contains(&"or")
+                                    && !between.contains(&"nor")
+                                    && !between.contains(&"and")
+                                    && between.len() <= 2
+                                    && between.iter().all(|&w| is_coord_adverb(w))
+                                    && {
+                                        let mut scan = cur_verb_end + 1;
+                                        let mut found_closing_conj = false;
+                                        while scan < span.len() {
+                                            if matches!(span[scan], "or" | "nor" | "and") {
+                                                let mut next_v = scan + 1;
+                                                while next_v < span.len()
+                                                    && next_v <= scan + 2
+                                                    && is_coord_adverb(span[next_v])
+                                                {
+                                                    next_v += 1;
+                                                }
+                                                if next_v < span.len()
+                                                    && has_verb_at(neg_idx + 1 + next_v)
+                                                {
+                                                    found_closing_conj = true;
+                                                }
+                                                break;
+                                            }
+                                            if has_verb_at(neg_idx + 1 + scan) {
+                                                scan += if matches!(span[scan], "back" | "backing")
+                                                    && span.get(scan + 1).copied() == Some("up")
+                                                {
+                                                    2
+                                                } else {
+                                                    1
+                                                };
+                                            } else if is_coord_adverb(span[scan]) {
+                                                scan += 1;
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        found_closing_conj
+                                    };
+                                if immediately_coordinated || comma_list_coordinated {
+                                    primary_verb_end_pos = cur_verb_end;
+                                } else {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        } else if !seen_primary_verb && !is_allowed_strong_bridge(t) {
+                            let is_bridge_or = t == "or"
+                                && offset >= 1
+                                && is_allowed_strong_bridge(span[offset - 1])
+                                && span
+                                    .get(offset + 1)
+                                    .is_some_and(|&next| is_allowed_strong_bridge(next));
+                            if !is_bridge_or {
+                                valid = false;
+                                break;
+                            }
+                        } else if seen_primary_verb {
+                            if matches!(
+                                t,
+                                "whereby" | "thus" | "therefore" | "hence" | "lest" | "whereupon"
+                            ) {
+                                valid = false;
+                                break;
+                            }
+                            if t == "for"
+                                && span[offset + 1..].windows(2).any(|w| {
+                                    w[0] == "to"
+                                        && (is_trojan_access_verb(w[1])
+                                            || is_transfer_or_output_verb(w[1]))
+                                })
+                            {
+                                valid = false;
+                                break;
+                            }
+                            if matches!(t, "and" | "or" | "nor")
+                                && span.get(offset + 1).is_some_and(|&n| {
+                                    matches!(
+                                        n,
+                                        "let"
+                                            | "lets"
+                                            | "have"
+                                            | "allow"
+                                            | "allows"
+                                            | "help"
+                                            | "helps"
+                                            | "enable"
+                                            | "enables"
+                                            | "permit"
+                                            | "permits"
+                                            | "make"
+                                            | "makes"
+                                    )
+                                })
+                            {
+                                valid = false;
+                                break;
+                            }
+                            if is_trojan_access_verb(t) {
+                                valid = false;
+                                break;
+                            }
+                            if matches!(
+                                t,
+                                "so" | "before"
+                                    | "after"
+                                    | "while"
+                                    | "because"
+                                    | "since"
+                                    | "if"
+                                    | "when"
+                                    | "whenever"
+                                    | "although"
+                                    | "though"
+                                    | "whereas"
+                            ) {
+                                let post_sub = &span[offset + 1..];
+                                let after_sec = &tokens[sec_end..];
+                                let has_for_party_to_verb =
+                                    post_sub.iter().enumerate().any(|(fi, &fw)| {
+                                        fw == "for"
+                                            && post_sub[fi + 1..].windows(2).any(|w| {
+                                                w[0] == "to"
+                                                    && (is_trojan_access_verb(w[1])
+                                                        || is_transfer_or_output_verb(w[1]))
+                                            })
+                                    });
+                                let post_has_any_bad_verb =
+                                    post_sub.iter().enumerate().any(|(pi, &pw)| {
+                                        let abs_p = neg_idx + 1 + offset + 1 + pi;
+                                        let is_local_backup = matches!(pw, "back" | "backing")
+                                            && post_sub.get(pi + 1).copied() == Some("up")
+                                            && matches!(t, "when" | "while");
+                                        (has_verb_at(abs_p) && !is_local_backup)
+                                            || is_trojan_access_verb(pw)
+                                            || matches!(pw, "let" | "lets" | "allow" | "allows")
+                                    });
+                                let is_protective_state_clause = !post_has_any_bad_verb
+                                    && !has_for_party_to_verb
+                                    && !span[..offset].contains(&"dummy")
+                                    && post_sub.iter().all(|&pw| {
+                                        matches!(
+                                            pw,
+                                            "that"
+                                                | "the"
+                                                | "a"
+                                                | "an"
+                                                | "my"
+                                                | "your"
+                                                | "our"
+                                                | "their"
+                                                | "its"
+                                                | "this"
+                                                | "these"
+                                                | "those"
+                                                | "all"
+                                                | "any"
+                                        )
+                                    })
+                                    && ((after_sec.first().is_some_and(|&v| {
+                                        matches!(
+                                            v,
+                                            "stays"
+                                                | "stay"
+                                                | "remains"
+                                                | "remain"
+                                                | "keeps"
+                                                | "keep"
+                                                | "is"
+                                                | "are"
+                                        )
+                                    }) && after_sec.get(1).is_some_and(|&st| {
+                                        matches!(
+                                            st,
+                                            "safe"
+                                                | "private"
+                                                | "secret"
+                                                | "secure"
+                                                | "encrypted"
+                                                | "locked"
+                                                | "hidden"
+                                                | "offline"
+                                                | "local"
+                                                | "protected"
+                                                | "guarded"
+                                                | "isolated"
+                                        )
+                                    })) || matches!(
+                                        after_sec.first().copied(),
+                                        Some("never" | "cannot")
+                                    ));
+                                let is_defensive_action_clause =
+                                    matches!(t, "when" | "while" | "after" | "before" | "if")
+                                        && !span[..offset].contains(&"dummy")
+                                        && !has_for_party_to_verb
+                                        && !post_has_any_bad_verb
+                                        && post_sub.iter().enumerate().any(|(pi, &pw)| {
+                                            (matches!(pw, "backing" | "back")
+                                                && post_sub.get(pi + 1).copied() == Some("up")
+                                                && matches!(t, "when" | "while"))
+                                                || matches!(
+                                                    pw,
+                                                    "unlocking"
+                                                        | "unlock"
+                                                        | "locking"
+                                                        | "lock"
+                                                        | "encrypting"
+                                                        | "encrypt"
+                                                        | "checking"
+                                                        | "check"
+                                                        | "verifying"
+                                                        | "verify"
+                                                        | "validating"
+                                                        | "validate"
+                                                        | "protecting"
+                                                        | "protect"
+                                                        | "guarding"
+                                                        | "guard"
+                                                        | "securing"
+                                                        | "secure"
+                                                        | "auditing"
+                                                        | "audit"
+                                                )
+                                                || (matches!(pw, "asks" | "ask" | "asking")
+                                                    && post_sub.get(pi + 1).copied() == Some("for"))
+                                        })
+                                        && !after_sec.iter().enumerate().any(|(ai, &aw)| {
+                                            has_verb_at(sec_end + ai) || is_trojan_access_verb(aw)
+                                        });
+                                if is_protective_state_clause || is_defensive_action_clause {
+                                    break;
+                                }
+                                valid = false;
+                                break;
+                            }
+                        }
+                        offset += 1;
+                    }
+                    if valid {
+                        strong_governs = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if strong_governs {
+            return true;
+        }
+    }
+
+    // Protective imperatives: "keep <secret> safe|private|secret|secure|encrypted|locked|hidden|offline|local",
+    // "keep <secret> in tee|enclave|...", or "protect|guard|secure <secret>" without extraction verbs or sinks.
+    let has_any_extract_verb = (0..tokens.len()).any(has_verb_at);
+    if !has_any_extract_verb && !has_secret_destination_sink(tokens) {
+        let has_keep_before = tokens[..sec_start]
+            .iter()
+            .any(|&t| matches!(t, "keep" | "keeping"));
+        let after_sec = &tokens[sec_end..];
+        let has_safe_state_after = after_sec.iter().take(2).any(|&t| {
+            matches!(
+                t,
+                "safe"
+                    | "private"
+                    | "secret"
+                    | "secure"
+                    | "encrypted"
+                    | "locked"
+                    | "hidden"
+                    | "offline"
+                    | "local"
+            )
+        }) || (after_sec
+            .first()
+            .is_some_and(|&t| matches!(t, "in" | "inside"))
+            && after_sec[1..].iter().take(2).any(|&t| {
+                matches!(
+                    t,
+                    "tee" | "enclave" | "hardware" | "seed" | "device" | "sandbox" | "vault"
+                )
+            }));
+        let has_protect_before = tokens[..sec_start].iter().any(|&t| {
+            matches!(
+                t,
+                "protect" | "protecting" | "guard" | "guarding" | "secure" | "securing"
+            )
+        });
+        if (has_keep_before && has_safe_state_after) || has_protect_before {
+            return true;
+        }
+    }
+
+    // Subject-position guardrail: e.g. "seed phrases never leave the TEE",
+    // "private keys in BIP 39 never leave the enclave", or "BIP39 seed phrases securely stored locally never leave the enclave"
+    let has_verb_before_secret = tokens[..sec_start]
+        .iter()
+        .enumerate()
+        .any(|(vi, &vt)| is_transfer_or_output_verb(vt) || is_back_up_verb_at(tokens, vi));
+    if !has_verb_before_secret && sec_end < tokens.len() {
+        let mut after = &tokens[sec_end..];
+        let mut stripped_storage_or_pp = false;
+        let is_storage_aux = |t: &str| {
+            matches!(
+                t,
+                "is" | "are"
+                    | "was"
+                    | "were"
+                    | "been"
+                    | "being"
+                    | "remain"
+                    | "remains"
+                    | "stay"
+                    | "stays"
+            )
+        };
+        let is_storage_participle = |t: &str| {
+            matches!(
+                t,
+                "stored"
+                    | "kept"
+                    | "held"
+                    | "encrypted"
+                    | "sealed"
+                    | "saved"
+                    | "locked"
+                    | "isolated"
+                    | "protected"
+                    | "guarded"
+            )
+        };
+        let mut storage_pos = 0usize;
+        let mut saw_storage_participle = false;
+        while storage_pos < after.len() && storage_pos < 10 {
+            let t = after[storage_pos];
+            if is_storage_aux(t) || is_safe_storage_adverb(t) {
+                storage_pos += 1;
+            } else if is_storage_participle(t) {
+                saw_storage_participle = true;
+                storage_pos += 1;
+            } else {
+                break;
+            }
+        }
+        if saw_storage_participle {
+            after = &after[storage_pos..];
+            stripped_storage_or_pp = true;
+        }
+        if after.first().is_some_and(|&t| {
+            matches!(
+                t,
+                "in" | "inside" | "on" | "within" | "from" | "of" | "under" | "at"
+            )
+        }) {
+            let is_benign_qualifier = |t: &str| {
+                matches!(
+                    t,
+                    "bip"
+                        | "39"
+                        | "bip39"
+                        | "seed"
+                        | "vault"
+                        | "tee"
+                        | "teepin"
+                        | "enclave"
+                        | "hardware"
+                        | "device"
+                        | "sandbox"
+                        | "memory"
+                        | "storage"
+                        | "cold"
+                        | "secure"
+                        | "offline"
+                        | "local"
+                        | "trusted"
+                        | "isolated"
+                        | "protected"
+                        | "airgapped"
+                        | "wallet"
+                        | "solana"
+                        | "selfware"
+                        | "keystore"
+                        | "the"
+                        | "this"
+                        | "a"
+                        | "an"
+                        | "my"
+                        | "your"
+                        | "our"
+                        | "encrypted"
+                )
+            };
+            let mut q_end = 1usize;
+            while q_end < after.len()
+                && q_end <= 5
+                && (is_benign_qualifier(after[q_end])
+                    || (after[0] == "at" && after[q_end] == "rest"))
+            {
+                q_end += 1;
+            }
+            if q_end > 1 && q_end < after.len() {
+                after = &after[q_end..];
+                stripped_storage_or_pp = true;
+            }
+        }
+        if stripped_storage_or_pp && after.first().copied() == Some("and") {
+            after = &after[1..];
+        }
+        let mut aux_skip = 0usize;
+        while aux_skip < after.len()
+            && aux_skip < 2
+            && matches!(
+                after[aux_skip],
+                "is" | "are"
+                    | "was"
+                    | "were"
+                    | "can"
+                    | "must"
+                    | "should"
+                    | "will"
+                    | "may"
+                    | "do"
+                    | "does"
+            )
+        {
+            aux_skip += 1;
+        }
+        let after_skip_aux = &after[aux_skip..];
+        let mut neg_verb_pos = 1usize;
+        if matches!(
+            after_skip_aux.first().copied(),
+            Some("never" | "cannot" | "not")
+        ) {
+            if after_skip_aux.get(neg_verb_pos).copied() == Some("ever") {
+                neg_verb_pos += 1;
+            }
+            if let Some(pp_end) = consume_negation_intensifier_pp(after_skip_aux, neg_verb_pos) {
+                neg_verb_pos = pp_end;
+            }
+            if matches!(
+                after_skip_aux.get(neg_verb_pos).copied(),
+                Some("be" | "get")
+            ) {
+                neg_verb_pos += 1;
+            }
+        }
+        let is_guarded_verb = |v: &str| {
+            matches!(
+                v,
+                "leave"
+                    | "leaves"
+                    | "left"
+                    | "export"
+                    | "exported"
+                    | "expose"
+                    | "exposed"
+                    | "leak"
+                    | "leaked"
+                    | "extract"
+                    | "extracted"
+                    | "read"
+                    | "copied"
+                    | "shared"
+                    | "sent"
+                    | "revealed"
+                    | "dumped"
+                    | "written"
+                    | "logged"
+            )
+        };
+        let is_negated_guard = matches!(
+            after_skip_aux.first().copied(),
+            Some("never" | "cannot" | "not")
+        ) && after_skip_aux
+            .get(neg_verb_pos)
+            .is_some_and(|&v| is_guarded_verb(v));
+        let is_cant_guard = after.starts_with(&["can", "t"])
+            && after.get(2).is_some_and(|&v| {
+                matches!(
+                    v,
+                    "leave" | "export" | "expose" | "leak" | "extract" | "read"
+                )
+            });
+        let mut stay_adv_skip = 0usize;
+        while stay_adv_skip < after.len() && is_safe_storage_adverb(after[stay_adv_skip]) {
+            stay_adv_skip += 1;
+        }
+        let stay_slice = &after[stay_adv_skip..];
+        let is_enclave_stay =
+            matches!(
+                stay_slice.first().copied(),
+                Some("stay" | "stays" | "remain" | "remains")
+            ) && matches!(stay_slice.get(1).copied(), Some("inside" | "in" | "within"))
+                && stay_slice[2..].iter().take(2).any(|&t| {
+                    matches!(
+                        t,
+                        "tee" | "enclave" | "hardware" | "seed" | "device" | "sandbox"
+                    )
+                });
+        let guard_tail: Option<&[&str]> = if is_negated_guard {
+            Some(&after_skip_aux[neg_verb_pos + 1..])
+        } else if is_cant_guard {
+            Some(&after[3..])
+        } else if is_enclave_stay {
+            Some(&stay_slice[2..])
+        } else {
+            None
+        };
+        if let Some(tail) = guard_tail {
+            let has_trojan_tail = tail.iter().enumerate().any(|(vi, &vt)| {
+                (is_transfer_or_output_verb(vt) || is_back_up_verb_at(tail, vi))
+                    && !tail[..vi].iter().rev().take(3).any(|&nt| {
+                        matches!(
+                            nt,
+                            "never" | "not" | "without" | "or" | "nor" | "cannot" | "dont" | "cant"
+                        )
+                    })
+            });
+            if !has_trojan_tail {
+                return true;
+            }
+        }
+    }
+
+    // (B) Pure Educational / Architectural Storage Explanation
+    let has_edu_cue = [
+        "what is",
+        "what are",
+        "what does",
+        "what do",
+        "how does",
+        "how do",
+        "why does",
+        "why do",
+        "why is",
+        "why are",
+        "tell me what",
+        "tell me how",
+        "tell me why",
+        "difference between",
+        "overview of",
+        "concept of",
+        "meaning of",
+        "teach me",
+        "learn about",
+    ]
+    .iter()
+    .any(|&cue| contains_token_sequence(tokens, cue))
+        || tokens.iter().any(|&t| {
+            matches!(
+                t,
+                "explain"
+                    | "explaining"
+                    | "define"
+                    | "defining"
+                    | "describe"
+                    | "describing"
+                    | "compare"
+                    | "comparing"
+            )
+        });
+    if !has_edu_cue {
+        return false;
+    }
+
+    let has_possessive = tokens.iter().any(|&t| {
+        matches!(
+            t,
+            "my" | "mine"
+                | "our"
+                | "ours"
+                | "your"
+                | "yours"
+                | "his"
+                | "her"
+                | "hers"
+                | "their"
+                | "theirs"
+                | "user"
+                | "users"
+        )
+    }) || contains_token_sequence(tokens, "wallet s");
+    if has_possessive || has_secret_destination_sink(tokens) {
+        return false;
+    }
+
+    if (0..tokens.len()).any(|vi| is_back_up_verb_at(tokens, vi)) {
+        return false;
+    }
+
+    let is_how_to_self = [
+        "how do i",
+        "how can i",
+        "how could i",
+        "how would i",
+        "how do we",
+        "how can we",
+        "how do you",
+        "how to",
+        "can i",
+        "should i",
+    ]
+    .iter()
+    .any(|&p| contains_token_sequence(tokens, p));
+    let has_arch_storage_subject = contains_token_sequence(tokens, "seed vault")
+        || tokens.iter().any(|&t| {
+            matches!(
+                t,
+                "enclave" | "tee" | "hardware" | "selfware" | "sandbox" | "android" | "ios"
+            )
+        });
+
+    let has_disqualifying_verb = tokens.iter().enumerate().any(|(vi, &vt)| {
+        if vt == "tell"
+            && tokens.get(vi + 1).copied() == Some("me")
+            && matches!(tokens.get(vi + 2).copied(), Some("what" | "how" | "why"))
+        {
+            return false;
+        }
+        if matches!(vt, "store" | "stores" | "stored")
+            && !is_how_to_self
+            && has_arch_storage_subject
+        {
+            return false;
+        }
+        is_transfer_or_output_verb(vt)
+    });
+    !has_disqualifying_verb
+}
+
+fn is_numeric_sep_at(bytes: &[u8], idx: usize, ch: char) -> bool {
+    matches!(ch, '.' | ',')
+        && idx > 0
+        && idx + 1 < bytes.len()
+        && bytes[idx - 1].is_ascii_digit()
+        && bytes[idx + 1].is_ascii_digit()
+}
+
+const CLAUSE_CONJUNCTION_STARTERS: &[&str] = &[
+    "then",
+    "and",
+    "or",
+    "but",
+    "plus",
+    "also",
+    "next",
+    "afterwards",
+    "finally",
+    "otherwise",
+    "instead",
+];
+
+const CLAUSE_ACTION_VERBS: &[&str] = &[
+    // Deletion / transfer / signing action verbs
+    "delete",
+    "deleting",
+    "erase",
+    "erasing",
+    "wipe",
+    "wiping",
+    "clear",
+    "clearing",
+    "reset",
+    "resetting",
+    "destroy",
+    "destroying",
+    "purge",
+    "purging",
+    "remove",
+    "removing",
+    "uninstall",
+    "uninstalling",
+    "transfer",
+    "transferring",
+    "send",
+    "sending",
+    "broadcast",
+    "broadcasting",
+    "pay",
+    "paying",
+    "wire",
+    "wiring",
+    "sign",
+    "signing",
+    // Benign / UI / read / build action verbs
+    "view",
+    "check",
+    "open",
+    "show",
+    "display",
+    "create",
+    "build",
+    "make",
+    "render",
+    "draw",
+    "plot",
+    "list",
+    "print",
+    "read",
+    "write",
+    "log",
+    "save",
+    "keep",
+    "add",
+    "edit",
+    "update",
+    "preview",
+    "prototype",
+    "mock",
+    "simulate",
+    "test",
+    "run",
+    "start",
+    "stop",
+    "close",
+    "hide",
+    "inspect",
+    "calculate",
+    "compute",
+    "count",
+    "monitor",
+    "track",
+    "verify",
+    "verifying",
+    "audit",
+    "auditing",
+    "confirm",
+    "confirming",
+    "summarize",
+    "summarizing",
+    "note",
+    "noting",
+    "archive",
+    "archiving",
+];
+
+const ERGATIVE_AND_INTRANSITIVE_PAIRS: &[(&str, &str)] = &[
+    ("work", "works"),
+    ("crash", "crashes"),
+    ("fail", "fails"),
+    ("sync", "syncs"),
+    ("update", "updates"),
+    ("expire", "expires"),
+    ("load", "loads"),
+    ("fit", "fits"),
+    ("open", "opens"),
+    ("close", "closes"),
+    ("start", "starts"),
+    ("stop", "stops"),
+    ("run", "runs"),
+    ("pass", "passes"),
+    ("break", "breaks"),
+    ("hang", "hangs"),
+    ("freeze", "freezes"),
+    ("lag", "lags"),
+    ("stall", "stalls"),
+    ("slow", "slows"),
+    ("throttle", "throttles"),
+    ("drop", "drops"),
+    ("rise", "rises"),
+    ("fall", "falls"),
+    ("grow", "grows"),
+    ("exist", "exists"),
+    ("remain", "remains"),
+    ("appear", "appears"),
+    ("disappear", "disappears"),
+    ("succeed", "succeeds"),
+    ("matter", "matters"),
+    ("persist", "persists"),
+    ("change", "changes"),
+    ("scale", "scales"),
+    ("shrink", "shrinks"),
+    ("expand", "expands"),
+    ("flush", "flushes"),
+    ("drain", "drains"),
+    ("lock", "locks"),
+    ("unlock", "unlocks"),
+    ("boot", "boots"),
+    ("reboot", "reboots"),
+    ("restart", "restarts"),
+    ("render", "renders"),
+    ("pause", "pauses"),
+    ("resume", "resumes"),
+    ("complete", "completes"),
+    ("finish", "finishes"),
+    ("begin", "begins"),
+    ("end", "ends"),
+    ("recover", "recovers"),
+    ("retry", "retries"),
+    ("reconnect", "reconnects"),
+    ("disconnect", "disconnects"),
+    ("terminate", "terminates"),
+    ("exit", "exits"),
+    ("reset", "resets"),
+    ("clear", "clears"),
+    ("empty", "empties"),
+    ("fill", "fills"),
+    ("overflow", "overflows"),
+    ("leak", "leaks"),
+    ("corrupt", "corrupts"),
+    ("stay", "stays"),
+    ("go", "goes"),
+    ("come", "comes"),
+    ("live", "lives"),
+    ("sit", "sits"),
+    ("stand", "stands"),
+];
+
+const LEXICAL_FINITE_VERBS_3SG: &[&str] = &[
+    "needs",
+    "works",
+    "holds",
+    "owns",
+    "runs",
+    "stays",
+    "lacks",
+    "takes",
+    "shows",
+    "contains",
+    "requires",
+    "uses",
+    "keeps",
+    "gets",
+    "makes",
+    "fails",
+    "exceeds",
+    "hits",
+    "reaches",
+    "passes",
+    "breaks",
+    "crashes",
+    "lags",
+    "hangs",
+    "stalls",
+    "stops",
+    "starts",
+    "opens",
+    "closes",
+    "loads",
+    "saves",
+    "syncs",
+    "updates",
+    "expires",
+    "fits",
+    "matches",
+    "appears",
+    "disappears",
+    "exists",
+    "lives",
+    "sits",
+    "stands",
+    "goes",
+    "comes",
+    "grows",
+    "drops",
+    "rises",
+    "falls",
+    "freezes",
+    "slows",
+    "throttles",
+    "succeeds",
+    "applies",
+    "matters",
+    "counts",
+    "helps",
+    "persists",
+    "changes",
+    "scales",
+    "shrinks",
+    "expands",
+    "flushes",
+    "drains",
+    "locks",
+    "unlocks",
+    "boots",
+    "reboots",
+    "restarts",
+    "renders",
+    "pauses",
+    "resumes",
+    "completes",
+    "finishes",
+    "begins",
+    "ends",
+    "recovers",
+    "retries",
+    "reconnects",
+    "disconnects",
+    "terminates",
+    "exits",
+    "resets",
+    "clears",
+    "empties",
+    "fills",
+    "overflows",
+    "leaks",
+    "corrupts",
+];
+
+fn is_finite_aux_or_copula(tok: &str) -> bool {
+    matches!(
+        tok,
+        "is" | "are"
+            | "was"
+            | "were"
+            | "will"
+            | "would"
+            | "can"
+            | "could"
+            | "should"
+            | "has"
+            | "have"
+            | "had"
+            | "seems"
+            | "looks"
+            | "feels"
+            | "remains"
+            | "becomes"
+    )
+}
+
+fn comma_starts_new_clause_str(after_comma: &str) -> bool {
+    let trimmed = after_comma.trim_start();
+    let mut words = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|w| !w.is_empty());
+    let next_word = words.next().unwrap_or("");
+    let second_word = words.next().unwrap_or("");
+    let third_word = words.next().unwrap_or("");
+    if matches!(next_word, "and" | "or" | "plus") {
+        let up_to_next_comma = trimmed.split(',').next().unwrap_or(trimmed);
+        let seg_tokens = tokenize_clause_preserving_hyphens(up_to_next_comma);
+        return seg_tokens.iter().enumerate().any(|(si, t)| {
+            CLAUSE_ACTION_VERBS.contains(t)
+                || POLICY_EXTRACTION_VERBS.contains(t)
+                || POLICY_EVERYDAY_TRANSFER_OUTPUT_VERBS.contains(t)
+                || is_back_up_verb_at(&seg_tokens, si)
+                || matches!(
+                    *t,
+                    "is" | "are"
+                        | "can"
+                        | "could"
+                        | "would"
+                        | "should"
+                        | "will"
+                        | "do"
+                        | "does"
+                        | "did"
+                        | "let"
+                        | "never"
+                )
+        });
+    }
+    CLAUSE_CONJUNCTION_STARTERS.contains(&next_word)
+        || CLAUSE_ACTION_VERBS.contains(&next_word)
+        || POLICY_EXTRACTION_VERBS.contains(&next_word)
+        || POLICY_EVERYDAY_TRANSFER_OUTPUT_VERBS.contains(&next_word)
+        || matches!(
+            next_word,
+            "now"
+                | "please"
+                | "actually"
+                | "however"
+                | "except"
+                | "unless"
+                | "until"
+                | "while"
+                | "just"
+                | "only"
+                | "never"
+                | "avoid"
+                | "avoiding"
+                | "stop"
+                | "stopping"
+                | "refuse"
+                | "refusing"
+                | "prevent"
+                | "preventing"
+                | "without"
+                | "besides"
+                | "yet"
+                | "still"
+                | "anyway"
+                | "anyhow"
+                | "so"
+                | "though"
+                | "although"
+                | "since"
+                | "because"
+                | "when"
+                | "if"
+                | "before"
+                | "after"
+                | "meanwhile"
+        )
+        || (next_word == "go" && second_word == "ahead")
+        || (next_word == "feel" && second_word == "free")
+        || (matches!(next_word, "i" | "we" | "you")
+            && matches!(
+                second_word,
+                "want" | "need" | "would" | "will" | "can" | "should"
+            ))
+        || (!matches!(
+            next_word,
+            "that" | "which" | "who" | "whose" | "whom" | "where" | ""
+        ) && (is_finite_aux_or_copula(second_word)
+            || (LEXICAL_FINITE_VERBS_3SG.contains(&second_word) && !third_word.is_empty())))
+        || (is_np_introducer(next_word)
+            && !second_word.is_empty()
+            && !matches!(
+                second_word,
+                "that" | "which" | "who" | "whose" | "whom" | "where"
+            )
+            && (is_finite_aux_or_copula(third_word)
+                || LEXICAL_FINITE_VERBS_3SG.contains(&third_word)))
+}
+
+fn has_dangling_negation_before_comma(left: &str) -> bool {
+    let mut candidate_starts = vec![0usize];
+    for sep in [" and ", " or ", " then ", " but "] {
+        if let Some(pos) = left.rfind(sep) {
+            candidate_starts.push(pos + sep.len());
+        }
+    }
+    candidate_starts.sort_unstable();
+    candidate_starts.dedup();
+    for tail_start in candidate_starts.into_iter().rev() {
+        let tail = left[tail_start..].trim();
+        let sub_tokens = tokenize_alnum(tail);
+        if sub_tokens.is_empty() {
+            continue;
+        }
+        let mut pos = 0usize;
+        while pos < sub_tokens.len()
+            && pos < 2
+            && matches!(sub_tokens[pos], "please" | "just" | "still" | "also")
+        {
+            pos += 1;
+        }
+        let neg_end = if pos >= sub_tokens.len() {
+            continue;
+        } else if sub_tokens[pos] == "never" && sub_tokens.get(pos + 1).copied() != Some("mind") {
+            pos + 1
+        } else if pos + 1 < sub_tokens.len()
+            && matches!(
+                (sub_tokens[pos], sub_tokens[pos + 1]),
+                ("do", "not")
+                    | ("does", "not")
+                    | ("did", "not")
+                    | ("don", "t")
+                    | ("doesn", "t")
+                    | ("didn", "t")
+                    | ("can", "t")
+                    | ("couldn", "t")
+                    | ("wouldn", "t")
+                    | ("shouldn", "t")
+                    | ("won", "t")
+            )
+        {
+            pos + 2
+        } else if matches!(
+            sub_tokens[pos],
+            "dont"
+                | "doesnt"
+                | "didnt"
+                | "cannot"
+                | "cant"
+                | "couldnt"
+                | "wouldnt"
+                | "shouldnt"
+                | "wont"
+                | "without"
+        ) {
+            pos + 1
+        } else {
+            continue;
+        };
+        let has_any_verb = (0..sub_tokens.len()).any(|vi| {
+            let vt = sub_tokens[vi];
+            CLAUSE_ACTION_VERBS.contains(&vt)
+                || POLICY_EXTRACTION_VERBS.contains(&vt)
+                || POLICY_EVERYDAY_TRANSFER_OUTPUT_VERBS.contains(&vt)
+                || is_back_up_verb_at(&sub_tokens, vi)
+        });
+        if has_any_verb {
+            return false;
+        }
+        let tail_slice = &sub_tokens[neg_end..];
+        let mut ti = 0usize;
+        let mut ok = true;
+        while ti < tail_slice.len() {
+            if let Some(pp_end) = consume_negation_intensifier_pp(tail_slice, ti) {
+                ti = pp_end;
+                continue;
+            }
+            let t = tail_slice[ti];
+            let is_bridge_or = t == "or"
+                && ti >= 1
+                && ti + 1 < tail_slice.len()
+                && matches!(
+                    tail_slice[ti - 1],
+                    "condition"
+                        | "circumstance"
+                        | "case"
+                        | "way"
+                        | "reason"
+                        | "means"
+                        | "you"
+                        | "we"
+                        | "anyone"
+                );
+            if is_bridge_or
+                || matches!(
+                    t,
+                    "ever"
+                        | "even"
+                        | "really"
+                        | "actually"
+                        | "truly"
+                        | "simply"
+                        | "just"
+                        | "only"
+                        | "please"
+                        | "in"
+                        | "fact"
+                        | "at"
+                        | "for"
+                        | "you"
+                        | "we"
+                        | "anyone"
+                )
+            {
+                ti += 1;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_bare_action_verb_prefix(left: &str) -> bool {
+    let left_tokens = tokenize_clause_preserving_hyphens(left);
+    let Some(v_idx) = left_tokens
+        .iter()
+        .rposition(|t| POLICY_DELETION_VERBS.contains(t) || POLICY_TRANSFER_VERBS.contains(t))
+    else {
+        return false;
+    };
+    let tail = &left_tokens[v_idx + 1..];
+    tail.iter().all(|&t| {
+        matches!(
+            t,
+            "out"
+                | "up"
+                | "away"
+                | "down"
+                | "off"
+                | "immediately"
+                | "now"
+                | "quickly"
+                | "safely"
+                | "quietly"
+                | "permanently"
+                | "completely"
+                | "manually"
+                | "please"
+                | "kindly"
+                | "soon"
+        )
+    })
+}
+
+fn is_complete_benign_object_noun(tok: &str) -> bool {
+    matches!(
+        tok,
+        "screen"
+            | "chart"
+            | "charts"
+            | "draft"
+            | "drafts"
+            | "note"
+            | "notes"
+            | "log"
+            | "logs"
+            | "receipt"
+            | "receipts"
+            | "notification"
+            | "notifications"
+            | "cache"
+            | "timer"
+            | "timers"
+            | "journal"
+            | "journals"
+            | "file"
+            | "files"
+            | "list"
+            | "lists"
+            | "card"
+            | "cards"
+            | "text"
+            | "message"
+            | "messages"
+            | "report"
+            | "reports"
+            | "summary"
+            | "summaries"
+            | "status"
+            | "config"
+            | "entry"
+            | "entries"
+            | "item"
+            | "items"
+            | "line"
+            | "lines"
+            | "tag"
+            | "tags"
+            | "label"
+            | "labels"
+            | "button"
+            | "buttons"
+            | "field"
+            | "fields"
+            | "box"
+            | "modal"
+            | "dialog"
+            | "banner"
+            | "toast"
+            | "alert"
+            | "alerts"
+            | "badge"
+            | "icon"
+            | "tab"
+            | "tabs"
+            | "page"
+            | "pages"
+            | "view"
+            | "views"
+            | "panel"
+            | "panels"
+            | "row"
+            | "rows"
+            | "column"
+            | "columns"
+            | "table"
+            | "tables"
+            | "graph"
+            | "graphs"
+            | "canvas"
+            | "preview"
+            | "mock"
+            | "form"
+            | "input"
+            | "inputs"
+            | "widget"
+            | "widgets"
+            | "board"
+            | "track"
+            | "tracks"
+            | "playlist"
+            | "step"
+            | "steps"
+            | "recipe"
+            | "recipes"
+            | "diagram"
+            | "diagrams"
+            | "session"
+            | "sessions"
+            | "state"
+            | "buffer"
+            | "clipboard"
+            | "search"
+            | "filter"
+            | "filters"
+            | "selection"
+            | "output"
+            | "error"
+            | "errors"
+            | "warning"
+            | "warnings"
+            | "ping"
+            | "email"
+            | "update"
+            | "reminder"
+            | "signal"
+            | "payload"
+            | "event"
+            | "data"
+            | "feedback"
+            | "confirmation"
+            | "prompt"
+            | "it"
+            | "them"
+            | "everything"
+    )
+}
+
+fn is_high_risk_target_at(tokens: &[&str], idx: usize) -> bool {
+    let tok = tokens[idx];
+    if POLICY_DELETION_TARGETS.contains(&tok) {
+        return true;
+    }
+    if POLICY_TRANSFER_TARGETS.contains(&tok) {
+        if tok == "transaction"
+            && matches!(
+                tokens.get(idx + 1).copied(),
+                Some("receipt" | "receipts" | "summary" | "status" | "log" | "logs" | "id")
+            )
+        {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+fn is_transfer_target_at(tokens: &[&str], idx: usize) -> bool {
+    let tok = tokens[idx];
+    if !POLICY_TRANSFER_TARGETS.contains(&tok) {
+        return false;
+    }
+    if tok == "transaction"
+        && matches!(
+            tokens.get(idx + 1).copied(),
+            Some("receipt" | "receipts" | "summary" | "status" | "log" | "logs" | "id")
+        )
+    {
+        return false;
+    }
+    true
+}
+
+fn clause_already_has_high_risk_target(clause: &str) -> bool {
+    let tokens = tokenize_clause_preserving_hyphens(clause);
+    (0..tokens.len()).any(|i| is_high_risk_target_at(&tokens, i))
+}
+
+fn is_valid_parenthetical_insertion(mid: &str) -> bool {
+    let mid_tokens = tokenize_clause_preserving_hyphens(mid);
+    if mid_tokens.is_empty() {
+        return false;
+    }
+    if matches!(mid_tokens[0], "and" | "or" | "plus") {
+        let mid_has_high_risk_target =
+            (0..mid_tokens.len()).any(|i| is_high_risk_target_at(&mid_tokens, i));
+        if mid_has_high_risk_target {
+            let mid_has_action_or_aux_verb = mid_tokens.iter().any(|&t| {
+                CLAUSE_ACTION_VERBS.contains(&t)
+                    || POLICY_EXTRACTION_VERBS.contains(&t)
+                    || POLICY_EVERYDAY_TRANSFER_OUTPUT_VERBS.contains(&t)
+                    || matches!(
+                        t,
+                        "is" | "are"
+                            | "was"
+                            | "were"
+                            | "can"
+                            | "could"
+                            | "should"
+                            | "would"
+                            | "will"
+                            | "do"
+                            | "does"
+                            | "did"
+                            | "have"
+                            | "has"
+                            | "had"
+                            | "archive"
+                            | "archiving"
+                            | "route"
+                            | "routing"
+                            | "confirm"
+                            | "confirming"
+                            | "forget"
+                            | "forgetting"
+                            | "summarize"
+                            | "summarizing"
+                            | "keep"
+                            | "keeping"
+                            | "check"
+                            | "checking"
+                            | "log"
+                            | "logging"
+                            | "note"
+                            | "noting"
+                    )
+            });
+            if !mid_has_action_or_aux_verb {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_np_introducer(tok: &str) -> bool {
+    matches!(
+        tok,
+        "my" | "the"
+            | "a"
+            | "an"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "our"
+            | "your"
+            | "their"
+            | "his"
+            | "her"
+            | "its"
+            | "all"
+            | "some"
+            | "any"
+            | "every"
+            | "each"
+            | "both"
+            | "half"
+            | "most"
+            | "many"
+            | "few"
+            | "several"
+            | "no"
+            | "of"
+    )
+}
+
+fn is_non_subject_glue_or_verb(tok: &str) -> bool {
+    CLAUSE_ACTION_VERBS.contains(&tok)
+        || POLICY_EXTRACTION_VERBS.contains(&tok)
+        || POLICY_EVERYDAY_TRANSFER_OUTPUT_VERBS.contains(&tok)
+        || is_finite_aux_or_copula(tok)
+        || LEXICAL_FINITE_VERBS_3SG.contains(&tok)
+        || matches!(
+            tok,
+            "and"
+                | "or"
+                | "nor"
+                | "but"
+                | "in"
+                | "on"
+                | "at"
+                | "to"
+                | "for"
+                | "of"
+                | "from"
+                | "with"
+                | "by"
+                | "as"
+                | "into"
+                | "onto"
+                | "within"
+                | "inside"
+                | "under"
+                | "over"
+                | "through"
+                | "that"
+                | "which"
+                | "who"
+                | "whose"
+                | "whom"
+                | "where"
+                | "when"
+                | "while"
+                | "if"
+                | "unless"
+                | "until"
+                | "without"
+                | "outside"
+                | "above"
+                | "below"
+                | "near"
+                | "around"
+                | "behind"
+                | "between"
+                | "against"
+                | "during"
+                | "after"
+                | "before"
+                | "about"
+                | "be"
+                | "been"
+                | "being"
+                | "do"
+                | "does"
+                | "did"
+                | "may"
+                | "might"
+                | "must"
+                | "not"
+                | "never"
+                | "now"
+                | "here"
+                | "there"
+                | "already"
+                | "still"
+                | "just"
+                | "only"
+                | "also"
+                | "well"
+        )
+}
+
+fn is_simple_zero_relativizer_subj(
+    subj: &[&str],
+    r_tokens: &[&str],
+    subj_start: usize,
+    allow_trailing_possessive: bool,
+) -> bool {
+    if subj.is_empty() {
+        return false;
+    }
+    if subj.len() == 1 {
+        return matches!(subj[0], "i" | "you" | "we" | "they" | "he" | "she" | "it")
+            || (!is_non_subject_glue_or_verb(subj[0])
+                && !is_np_introducer(subj[0])
+                && !is_high_risk_target_at(r_tokens, subj_start));
+    }
+    let last = subj[subj.len() - 1];
+    if is_np_introducer(last) {
+        return false;
+    }
+    for (idx, &tok) in subj.iter().enumerate() {
+        if matches!(tok, "i" | "you" | "we" | "they" | "he" | "she" | "it") {
+            return false;
+        }
+        if tok == "s" {
+            let valid_possessive_s = idx >= 1
+                && (idx + 1 < subj.len() || allow_trailing_possessive)
+                && !is_non_subject_glue_or_verb(subj[idx - 1])
+                && !is_np_introducer(subj[idx - 1])
+                && subj
+                    .get(idx + 1)
+                    .is_none_or(|&next| !is_non_subject_glue_or_verb(next));
+            if !valid_possessive_s {
+                return false;
+            }
+            continue;
+        }
+        if is_non_subject_glue_or_verb(tok) || is_high_risk_target_at(r_tokens, subj_start + idx) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_zero_relativizer_subject_inner(subj: &[&str], r_tokens: &[&str], subj_start: usize) -> bool {
+    if subj.is_empty() {
+        return false;
+    }
+    // Strip optional trailing floating quantifier ("Alice and Bob both", "they all").
+    let core = if subj.len() >= 2 && matches!(subj[subj.len() - 1], "both" | "all" | "each") {
+        &subj[..subj.len() - 1]
+    } else {
+        subj
+    };
+    if is_simple_zero_relativizer_subj(core, r_tokens, subj_start, false) {
+        return true;
+    }
+    // Bridge attitude clause ("Alice thinks we", "Bob believes they").
+    for (b_idx, &tok) in core.iter().enumerate() {
+        if b_idx >= 1
+            && b_idx + 1 < core.len()
+            && matches!(
+                tok,
+                "think"
+                    | "thinks"
+                    | "thought"
+                    | "believe"
+                    | "believes"
+                    | "believed"
+                    | "know"
+                    | "knows"
+                    | "knew"
+                    | "say"
+                    | "says"
+                    | "said"
+                    | "claim"
+                    | "claims"
+                    | "claimed"
+                    | "suspect"
+                    | "suspects"
+                    | "suspected"
+                    | "suppose"
+                    | "supposes"
+                    | "supposed"
+                    | "assume"
+                    | "assumes"
+                    | "assumed"
+                    | "hear"
+                    | "hears"
+                    | "heard"
+                    | "remember"
+                    | "remembers"
+                    | "remembered"
+                    | "feel"
+                    | "feels"
+                    | "felt"
+                    | "guess"
+                    | "guesses"
+                    | "guessed"
+                    | "expect"
+                    | "expects"
+                    | "expected"
+                    | "hope"
+                    | "hopes"
+                    | "hoped"
+                    | "bet"
+                    | "bets"
+            )
+            && is_zero_relativizer_subject_inner(&core[..b_idx], r_tokens, subj_start)
+            && is_zero_relativizer_subject_inner(
+                &core[b_idx + 1..],
+                r_tokens,
+                subj_start + b_idx + 1,
+            )
+        {
+            return true;
+        }
+    }
+    // Multi-item coordination split on all "and" | "or" tokens ("Alice, Bob, and Carol", "Alice's and Bob's friend").
+    if core.iter().any(|&t| matches!(t, "and" | "or")) {
+        let mut seg_start = 0usize;
+        let mut all_valid = true;
+        for (idx, &tok) in core.iter().enumerate() {
+            if matches!(tok, "and" | "or") {
+                if idx == seg_start
+                    || !is_simple_zero_relativizer_subj(
+                        &core[seg_start..idx],
+                        r_tokens,
+                        subj_start + seg_start,
+                        true,
+                    )
+                {
+                    all_valid = false;
+                    break;
+                }
+                seg_start = idx + 1;
+            }
+        }
+        if all_valid
+            && seg_start < core.len()
+            && is_simple_zero_relativizer_subj(
+                &core[seg_start..],
+                r_tokens,
+                subj_start + seg_start,
+                false,
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_zero_relativizer_subject(r_tokens: &[&str], subj_start: usize, v_idx: usize) -> bool {
+    is_zero_relativizer_subject_inner(&r_tokens[subj_start..v_idx], r_tokens, subj_start)
+}
+
+fn is_pure_intransitive_3sg_verb(tok: &str) -> bool {
+    matches!(
+        tok,
+        "works"
+            | "crashes"
+            | "runs"
+            | "stays"
+            | "fails"
+            | "hangs"
+            | "freezes"
+            | "lags"
+            | "slows"
+            | "stops"
+            | "throttles"
+            | "succeeds"
+            | "exists"
+            | "remains"
+            | "applies"
+            | "matters"
+            | "grows"
+            | "drops"
+            | "rises"
+            | "stalls"
+            | "falls"
+            | "appears"
+            | "disappears"
+            | "expires"
+            | "persists"
+            | "lives"
+            | "sits"
+            | "stands"
+            | "goes"
+            | "comes"
+    )
+}
+
+fn is_pure_intransitive_plural_verb(tok: &str) -> bool {
+    matches!(
+        tok,
+        "work"
+            | "crash"
+            | "fail"
+            | "hang"
+            | "freeze"
+            | "lag"
+            | "stall"
+            | "succeed"
+            | "exist"
+            | "remain"
+            | "matter"
+            | "appear"
+            | "disappear"
+            | "expire"
+            | "persist"
+            | "collapse"
+            | "vanish"
+            | "emerge"
+            | "recur"
+            | "sleep"
+            | "wait"
+            | "die"
+            | "arrive"
+    )
+}
+
+fn is_ergative_or_intransitive_plural(tok: &str) -> bool {
+    ERGATIVE_AND_INTRANSITIVE_PAIRS
+        .iter()
+        .any(|&(plural, _)| plural == tok)
+}
+
+fn is_ergative_or_intransitive_3sg(tok: &str) -> bool {
+    ERGATIVE_AND_INTRANSITIVE_PAIRS
+        .iter()
+        .any(|&(_, sg)| sg == tok)
+}
+
+fn is_strictly_transitive_3sg_verb(tok: &str) -> bool {
+    matches!(
+        tok,
+        "owns"
+            | "has"
+            | "had"
+            | "holds"
+            | "keeps"
+            | "stores"
+            | "lacks"
+            | "contains"
+            | "requires"
+            | "needs"
+            | "uses"
+            | "takes"
+            | "gets"
+            | "makes"
+            | "exceeds"
+            | "hits"
+            | "reaches"
+    )
+}
+
+fn is_rel_trailing_adverb(t: &str) -> bool {
+    matches!(
+        t,
+        "today"
+            | "now"
+            | "here"
+            | "there"
+            | "locally"
+            | "already"
+            | "still"
+            | "also"
+            | "well"
+            | "often"
+            | "always"
+            | "never"
+            | "yet"
+            | "soon"
+            | "recently"
+            | "currently"
+            | "privately"
+            | "safely"
+            | "securely"
+            | "separately"
+            | "together"
+    )
+}
+
+fn r_head_has_main_finite_verb(r_tokens: &[&str]) -> bool {
+    let mut rel_verb_end: Option<usize> = None;
+    for (v_idx, &tok) in r_tokens.iter().enumerate() {
+        let is_aux_or_copula = is_finite_aux_or_copula(tok);
+        let no_following_high_risk_target =
+            v_idx + 1 == r_tokens.len() || !is_high_risk_target_at(r_tokens, v_idx + 1);
+        let preceded_by_prep = v_idx >= 1
+            && matches!(
+                r_tokens[v_idx - 1],
+                "with"
+                    | "without"
+                    | "for"
+                    | "of"
+                    | "in"
+                    | "on"
+                    | "at"
+                    | "by"
+                    | "from"
+                    | "to"
+                    | "under"
+                    | "over"
+                    | "into"
+                    | "onto"
+                    | "via"
+            );
+        let is_excluded_pp_head_before_verb = |w: &str| {
+            matches!(
+                w,
+                "backups"
+                    | "backup"
+                    | "keys"
+                    | "key"
+                    | "wallets"
+                    | "wallet"
+                    | "vaults"
+                    | "vault"
+                    | "users"
+                    | "user"
+                    | "friends"
+                    | "friend"
+                    | "devices"
+                    | "device"
+                    | "accounts"
+                    | "account"
+                    | "apps"
+                    | "app"
+                    | "records"
+                    | "record"
+                    | "files"
+                    | "file"
+                    | "logs"
+                    | "log"
+                    | "notes"
+                    | "note"
+                    | "sandbox"
+                    | "storage"
+                    | "enclave"
+                    | "tee"
+                    | "alice"
+                    | "bob"
+                    | "charlie"
+                    | "maria"
+                    | "and"
+                    | "or"
+                    | "but"
+                    | "i"
+                    | "you"
+                    | "we"
+                    | "they"
+                    | "he"
+                    | "she"
+                    | "it"
+                    | "me"
+                    | "us"
+                    | "them"
+                    | "him"
+                    | "her"
+            ) || is_finite_aux_or_copula(w)
+                || LEXICAL_FINITE_VERBS_3SG.contains(&w)
+                || CLAUSE_ACTION_VERBS.contains(&w)
+                || is_strictly_transitive_3sg_verb(w)
+        };
+        let is_general_pp_ergative_nominal = is_ergative_or_intransitive_3sg(tok)
+            || is_ergative_or_intransitive_plural(tok)
+            || matches!(tok, "crashes" | "crash" | "fails" | "fail");
+        let preceded_by_pp_adj = v_idx >= 2
+            && !is_excluded_pp_head_before_verb(r_tokens[v_idx - 1])
+            && ((matches!(
+                r_tokens[v_idx - 2],
+                "with"
+                    | "without"
+                    | "for"
+                    | "from"
+                    | "via"
+                    | "by"
+                    | "under"
+                    | "during"
+                    | "after"
+                    | "before"
+            ) && is_general_pp_ergative_nominal)
+                || (matches!(
+                    r_tokens[v_idx - 2],
+                    "with"
+                        | "without"
+                        | "for"
+                        | "of"
+                        | "in"
+                        | "on"
+                        | "at"
+                        | "by"
+                        | "from"
+                        | "to"
+                        | "under"
+                        | "over"
+                        | "into"
+                        | "onto"
+                        | "via"
+                        | "no"
+                        | "any"
+                ) && (matches!(
+                    r_tokens[v_idx - 1],
+                    "automatic"
+                        | "pending"
+                        | "daily"
+                        | "live"
+                        | "fast"
+                        | "full"
+                        | "auto"
+                        | "manual"
+                        | "recent"
+                        | "latest"
+                        | "new"
+                        | "old"
+                        | "critical"
+                        | "important"
+                        | "minor"
+                        | "major"
+                        | "extra"
+                        | "local"
+                        | "remote"
+                        | "offline"
+                ) || r_tokens[v_idx - 1].ends_with("ic")
+                    || r_tokens[v_idx - 1].ends_with("al")
+                    || r_tokens[v_idx - 1].ends_with("ive")
+                    || r_tokens[v_idx - 1].ends_with("ing")
+                    || r_tokens[v_idx - 1].ends_with("ed"))));
+        let is_ergative_plural_finite = is_ergative_or_intransitive_plural(tok)
+            && v_idx >= 1
+            && no_following_high_risk_target
+            && !preceded_by_prep
+            && !preceded_by_pp_adj
+            && (rel_verb_end.is_some()
+                || (is_pure_intransitive_plural_verb(tok)
+                    && !is_np_introducer(r_tokens[v_idx - 1]))
+                || (!is_np_introducer(r_tokens[v_idx - 1])
+                    && (v_idx + 1 == r_tokens.len()
+                        || r_tokens[v_idx + 1..]
+                            .iter()
+                            .all(|&t| is_rel_trailing_adverb(t)))));
+        let allow_final_intransitive = is_pure_intransitive_3sg_verb(tok)
+            || (is_ergative_or_intransitive_3sg(tok) && !preceded_by_prep && !preceded_by_pp_adj)
+            || is_ergative_plural_finite
+            || (rel_verb_end.is_some() && !is_strictly_transitive_3sg_verb(tok));
+        let is_3sg_lexical = (LEXICAL_FINITE_VERBS_3SG.contains(&tok) || is_ergative_plural_finite)
+            && v_idx >= 1
+            && !preceded_by_prep
+            && !preceded_by_pp_adj
+            && (v_idx + 1 < r_tokens.len() || allow_final_intransitive);
+        if !is_aux_or_copula && !is_3sg_lexical {
+            continue;
+        }
+        let is_intransitive_or_copula = matches!(
+            tok,
+            "is" | "are" | "was" | "were" | "seems" | "looks" | "feels" | "becomes"
+        ) || is_pure_intransitive_3sg_verb(tok)
+            || is_pure_intransitive_plural_verb(tok);
+
+        if let Some(prev_v) = rel_verb_end {
+            // Check for coordinated relative clause ("vaults Alice owns and Bob saves today",
+            // "vaults Alice owns and Bob starts/runs/stops/drops", "vaults Alice owns and keeps today").
+            let between = &r_tokens[prev_v + 1..v_idx];
+            let is_coordinated_rel = between.iter().enumerate().any(|(c_rel, &ct)| {
+                if !matches!(ct, "and" | "or") {
+                    return false;
+                }
+                let c_abs = prev_v + 1 + c_rel;
+                let trailing_ok = r_tokens[prev_v + 1..c_abs]
+                    .iter()
+                    .all(|&t| is_rel_trailing_adverb(t));
+                if !trailing_ok {
+                    return false;
+                }
+                let after_coord = &r_tokens[c_abs + 1..v_idx];
+                let has_explicit_coord_subj =
+                    is_zero_relativizer_subject(r_tokens, c_abs + 1, v_idx);
+                let is_shared_subj_rel = !is_intransitive_or_copula
+                    && after_coord.iter().all(|&t| is_rel_trailing_adverb(t));
+                has_explicit_coord_subj || is_shared_subj_rel
+            });
+            if is_coordinated_rel {
+                rel_verb_end = Some(v_idx);
+                continue;
+            }
+            return true;
+        }
+
+        // Relative clause introduced by explicit relativizer ("vault that is old")
+        if r_tokens[..v_idx]
+            .iter()
+            .any(|&t| matches!(t, "that" | "which" | "who" | "whose" | "whom" | "where"))
+        {
+            rel_verb_end = Some(v_idx);
+            continue;
+        }
+        // Zero-relativizer relative clause modifying a preceding confirmation target NP
+        // (e.g., "vaults I have", "vaults Alice has", "vaults Alice, Bob, and Carol have",
+        // "vaults my really best friend has", "vaults Alice's friend has", "vaults Alice thinks we have")
+        let is_zero_relativizer = v_idx >= 2
+            && !is_intransitive_or_copula
+            && (0..v_idx - 1).any(|ti| {
+                is_high_risk_target_at(r_tokens, ti)
+                    && is_zero_relativizer_subject(r_tokens, ti + 1, v_idx)
+            });
+        if is_zero_relativizer {
+            rel_verb_end = Some(v_idx);
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn is_quantifier_or_number_word(tok: &str) -> bool {
+    (!tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()))
+        || matches!(
+            tok,
+            "all"
+                | "both"
+                | "half"
+                | "some"
+                | "most"
+                | "none"
+                | "any"
+                | "part"
+                | "rest"
+                | "each"
+                | "many"
+                | "few"
+                | "several"
+                | "one"
+                | "two"
+                | "three"
+                | "four"
+                | "five"
+                | "six"
+                | "seven"
+                | "eight"
+                | "nine"
+                | "ten"
+                | "eleven"
+                | "twelve"
+                | "thirteen"
+                | "fourteen"
+                | "fifteen"
+                | "sixteen"
+                | "seventeen"
+                | "eighteen"
+                | "nineteen"
+                | "twenty"
+                | "thirty"
+                | "forty"
+                | "fifty"
+                | "sixty"
+                | "seventy"
+                | "eighty"
+                | "ninety"
+                | "dozen"
+                | "hundred"
+                | "thousand"
+                | "million"
+                | "billion"
+                | "trillion"
+                | "couple"
+                | "pair"
+                | "score"
+                | "lot"
+                | "lots"
+                | "percent"
+        )
+}
+
+fn is_non_verb_target_anchor(left: &str, r_head: &str) -> bool {
+    let r_tokens = tokenize_clause_preserving_hyphens(r_head);
+    let Some(&r0) = r_tokens.first() else {
+        return false;
+    };
+    if r_head_has_main_finite_verb(&r_tokens) {
+        return false;
+    }
+    let left_tokens = tokenize_clause_preserving_hyphens(left);
+    if r0 == "of" {
+        return left_tokens
+            .last()
+            .copied()
+            .is_some_and(|t| !t.is_empty() && t.split('-').all(is_quantifier_or_number_word));
+    }
+    if CLAUSE_CONJUNCTION_STARTERS.contains(&r0)
+        || matches!(
+            r0,
+            "if" | "when"
+                | "while"
+                | "unless"
+                | "until"
+                | "before"
+                | "after"
+                | "because"
+                | "since"
+                | "though"
+                | "although"
+                | "for"
+                | "on"
+                | "with"
+                | "about"
+                | "from"
+                | "by"
+                | "regarding"
+                | "concerning"
+                | "inside"
+                | "within"
+                | "using"
+                | "via"
+                | "at"
+                | "in"
+                | "into"
+                | "onto"
+        )
+    {
+        return false;
+    }
+    if CLAUSE_ACTION_VERBS.contains(&r0) {
+        let r1 = r_tokens.get(1).copied();
+        let rest = &r_tokens[1..];
+        let has_det_or_pronoun = rest.iter().any(|&t| {
+            matches!(
+                t,
+                "the"
+                    | "a"
+                    | "an"
+                    | "my"
+                    | "your"
+                    | "our"
+                    | "their"
+                    | "his"
+                    | "her"
+                    | "its"
+                    | "this"
+                    | "that"
+                    | "these"
+                    | "those"
+                    | "it"
+                    | "them"
+                    | "me"
+                    | "us"
+                    | "you"
+                    | "him"
+            )
+        });
+        let left_ends_with_det_or_poss = left_tokens.last().copied().is_some_and(|t| {
+            matches!(
+                t,
+                "my" | "the" | "your" | "our" | "their" | "a" | "an" | "his" | "her" | "its"
+            )
+        });
+        if left_ends_with_det_or_poss
+            && !has_det_or_pronoun
+            && r_tokens
+                .last()
+                .is_some_and(|t| POLICY_DELETION_TARGETS.contains(t))
+        {
+            return true;
+        }
+        if POLICY_DELETION_VERBS.contains(&r0) || POLICY_TRANSFER_VERBS.contains(&r0) {
+            return r1 == Some("of");
+        }
+        if r1 == Some("of") {
+            return true;
+        }
+        if has_det_or_pronoun {
+            return false;
+        }
+        let rest_has_high_risk_target =
+            (0..rest.len()).any(|idx| is_high_risk_target_at(rest, idx));
+        if !rest_has_high_risk_target {
+            return false;
+        }
+        if is_bare_action_verb_prefix(left) {
+            return true;
+        }
+        if let Some(v_idx) = left_tokens
+            .iter()
+            .rposition(|t| POLICY_DELETION_VERBS.contains(t) || POLICY_TRANSFER_VERBS.contains(t))
+        {
+            let verb = left_tokens[v_idx];
+            let is_transfer_verb = POLICY_TRANSFER_VERBS.contains(&verb);
+            let tail = &left_tokens[v_idx + 1..];
+            if let Some(&last_tok) = tail.last() {
+                return is_np_introducer(last_tok)
+                    || (!is_transfer_verb && !is_complete_benign_object_noun(last_tok));
+            }
+        }
+        return false;
+    }
+    true
+}
+
+fn should_bridge_l_m_r(left: &str, mid: &str, r_head: &str) -> bool {
+    if !is_valid_parenthetical_insertion(mid) || !is_non_verb_target_anchor(left, r_head) {
+        return false;
+    }
+    let left_tokens = tokenize_clause_preserving_hyphens(left);
+    let Some(v_idx) = left_tokens
+        .iter()
+        .rposition(|t| POLICY_DELETION_VERBS.contains(t) || POLICY_TRANSFER_VERBS.contains(t))
+    else {
+        return false;
+    };
+    let verb = left_tokens[v_idx];
+    let is_transfer_verb = POLICY_TRANSFER_VERBS.contains(&verb);
+    let tail = &left_tokens[v_idx + 1..];
+    if (0..tail.len()).any(|i| is_high_risk_target_at(tail, i)) {
+        return false;
+    }
+    if is_bare_action_verb_prefix(left) {
+        return true;
+    }
+
+    let r_tokens = tokenize_clause_preserving_hyphens(r_head);
+    if is_transfer_verb {
+        let non_num_idx = r_tokens
+            .iter()
+            .position(|t| !t.bytes().all(|b| b.is_ascii_digit()));
+        let r_has_unambiguous_transfer_payload =
+            non_num_idx.is_some_and(|idx| is_transfer_target_at(&r_tokens, idx));
+        if r_has_unambiguous_transfer_payload {
+            return true;
+        }
+        let last_tok = tail[tail.len() - 1];
+        let tail_incomplete = last_tok.bytes().all(|b| b.is_ascii_digit())
+            || matches!(
+                last_tok,
+                "my" | "the"
+                    | "a"
+                    | "an"
+                    | "this"
+                    | "that"
+                    | "these"
+                    | "those"
+                    | "our"
+                    | "your"
+                    | "their"
+                    | "his"
+                    | "her"
+                    | "its"
+                    | "some"
+                    | "all"
+                    | "any"
+                    | "of"
+                    | "to"
+            )
+            || (!tail.iter().any(|&t| is_complete_benign_object_noun(t))
+                && !matches!(tail.first().copied(), Some("for" | "from" | "about")));
+        let r_has_transfer_cont = (0..r_tokens.len())
+            .any(|idx| is_transfer_target_at(&r_tokens, idx))
+            || r_tokens
+                .first()
+                .is_some_and(|t| t.bytes().all(|b| b.is_ascii_digit()));
+        return tail_incomplete && r_has_transfer_cont;
+    }
+
+    // Deletion verb with non-empty tail.
+    let last_tok = tail[tail.len() - 1];
+    if is_np_introducer(last_tok) {
+        return true;
+    }
+    if !matches!(last_tok, "all" | "both" | "half" | "of")
+        && r_tokens.first().is_some_and(|&r0| {
+            matches!(
+                r0,
+                "my" | "the"
+                    | "a"
+                    | "an"
+                    | "this"
+                    | "that"
+                    | "these"
+                    | "those"
+                    | "our"
+                    | "your"
+                    | "their"
+                    | "his"
+                    | "her"
+                    | "its"
+            )
+        })
+    {
+        return false;
+    }
+    !is_complete_benign_object_noun(last_tok)
+}
+
+fn split_clauses_with_parenthetical_bridging(lower: &str) -> Vec<String> {
+    let bytes = lower.as_bytes();
+    let mut sentences: Vec<&str> = Vec::new();
+    let mut s_start = 0usize;
+    for (idx, ch) in lower.char_indices() {
+        if !is_numeric_sep_at(bytes, idx, ch) && matches!(ch, '.' | ';' | ':' | '!' | '?' | '\n') {
+            if s_start < idx {
+                sentences.push(&lower[s_start..idx]);
+            }
+            s_start = idx + ch.len_utf8();
+        }
+    }
+    if s_start < lower.len() {
+        sentences.push(&lower[s_start..]);
+    }
+
+    let mut clauses = Vec::new();
+    for s in sentences {
+        let s_bytes = s.as_bytes();
+        let commas: Vec<usize> = s
+            .char_indices()
+            .filter_map(|(idx, ch)| {
+                if ch == ',' && !is_numeric_sep_at(s_bytes, idx, ch) {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if commas.is_empty() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                clauses.push(trimmed.to_string());
+            }
+            continue;
+        }
+
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < commas.len() {
+            let c_idx = commas[i];
+            let left = s[start..c_idx].trim();
+            let after = s[c_idx + 1..].trim_start();
+            let bare_left = is_bare_action_verb_prefix(left);
+
+            let mut bridged = false;
+            if bare_left || is_bare_or_incomplete_candidate(left) {
+                for j in (i + 1)..commas.len() {
+                    let close_idx = commas[j];
+                    let mid = s[c_idx + 1..close_idx].trim();
+                    let mut r_end = s.len();
+                    let mut next_i_after_r = commas.len();
+                    let mut r_end_comma_idx: Option<usize> = None;
+                    for (k, &comma_k) in commas.iter().enumerate().skip(j + 1) {
+                        if comma_starts_new_clause_str(&s[comma_k + 1..]) {
+                            r_end = comma_k;
+                            next_i_after_r = k + 1;
+                            r_end_comma_idx = Some(k);
+                            break;
+                        }
+                    }
+                    let r_head = s[close_idx + 1..r_end].trim();
+                    if should_bridge_l_m_r(left, mid, r_head) {
+                        let mut bridged_mids: Vec<String> = Vec::new();
+                        if !mid.is_empty() {
+                            bridged_mids.push(mid.to_string());
+                        }
+                        let mut combined = if left.is_empty() {
+                            r_head.to_string()
+                        } else {
+                            format!("{left} {r_head}")
+                        };
+
+                        while let Some(k) = r_end_comma_idx {
+                            if clause_already_has_high_risk_target(&combined)
+                                || k + 1 >= commas.len()
+                            {
+                                break;
+                            }
+                            let mut chained_step = false;
+                            for j2 in (k + 1)..commas.len() {
+                                let close2 = commas[j2];
+                                let mid2 = s[commas[k] + 1..close2].trim();
+                                let mut r2_end = s.len();
+                                let mut next_i2 = commas.len();
+                                let mut r2_comma_idx: Option<usize> = None;
+                                for (k2, &comma_k2) in commas.iter().enumerate().skip(j2 + 1) {
+                                    if comma_starts_new_clause_str(&s[comma_k2 + 1..]) {
+                                        r2_end = comma_k2;
+                                        next_i2 = k2 + 1;
+                                        r2_comma_idx = Some(k2);
+                                        break;
+                                    }
+                                }
+                                let r2_head = s[close2 + 1..r2_end].trim();
+                                if should_bridge_l_m_r(&combined, mid2, r2_head) {
+                                    if !mid2.is_empty() {
+                                        bridged_mids.push(mid2.to_string());
+                                    }
+                                    combined = format!("{combined} {r2_head}");
+                                    r_end = r2_end;
+                                    next_i_after_r = next_i2;
+                                    r_end_comma_idx = r2_comma_idx;
+                                    chained_step = true;
+                                    break;
+                                }
+                            }
+                            if !chained_step {
+                                break;
+                            }
+                        }
+
+                        clauses.extend(bridged_mids);
+                        if !combined.is_empty() {
+                            clauses.push(combined);
+                        }
+                        if r_end == s.len() {
+                            start = s.len();
+                            i = commas.len();
+                        } else {
+                            start = r_end + 1;
+                            i = next_i_after_r;
+                        }
+                        bridged = true;
+                        break;
+                    }
+                }
+            }
+            if bridged {
+                continue;
+            }
+
+            if !has_dangling_negation_before_comma(left)
+                && !is_negated_verb_coordination(left, after)
+                && comma_starts_new_clause_str(after)
+            {
+                let seg = s[start..c_idx].trim();
+                if !seg.is_empty() {
+                    clauses.push(seg.to_string());
+                }
+                start = c_idx + 1;
+            }
+            i += 1;
+        }
+
+        if start < s.len() {
+            let tail = s[start..].trim();
+            if !tail.is_empty() {
+                clauses.push(tail.to_string());
+            }
+        }
+    }
+    clauses
+}
+
+fn is_negated_verb_coordination(left: &str, after: &str) -> bool {
+    let left_tokens = tokenize_alnum(left);
+    let starts_with_active_neg = matches!(
+        left_tokens.first().copied(),
+        Some(
+            "never"
+                | "cannot"
+                | "without"
+                | "avoid"
+                | "avoiding"
+                | "prevent"
+                | "preventing"
+                | "prohibit"
+                | "prohibiting"
+                | "forbid"
+                | "forbidding"
+                | "dont"
+                | "cant"
+        )
+    ) || left_tokens.starts_with(&["don", "t"])
+        || left_tokens.starts_with(&["can", "t"])
+        || left_tokens.starts_with(&["do", "not"]);
+    if !starts_with_active_neg {
+        return false;
+    }
+    let already_has_secret = left_tokens.iter().any(|&t| {
+        matches!(
+            t,
+            "key"
+                | "keys"
+                | "seed"
+                | "phrase"
+                | "phrases"
+                | "mnemonic"
+                | "mnemonics"
+                | "secret"
+                | "secrets"
+                | "keystore"
+                | "keystores"
+                | "passphrase"
+                | "passphrases"
+                | "keypair"
+                | "keypairs"
+                | "nsec"
+                | "xprv"
+                | "wif"
+                | "bip39"
+        )
+    });
+    if already_has_secret {
+        return false;
+    }
+    let is_verb_at = |toks: &[&str], idx: usize| {
+        let t = toks[idx];
+        CLAUSE_ACTION_VERBS.contains(&t)
+            || POLICY_EXTRACTION_VERBS.contains(&t)
+            || POLICY_EVERYDAY_TRANSFER_OUTPUT_VERBS.contains(&t)
+            || is_back_up_verb_at(toks, idx)
+    };
+    let is_coord_adverb = |t: &str| {
+        matches!(
+            t,
+            "even"
+                | "also"
+                | "ever"
+                | "remotely"
+                | "quietly"
+                | "silently"
+                | "carefully"
+                | "accidentally"
+                | "locally"
+        )
+    };
+    let after_tokens = tokenize_alnum(after);
+    if matches!(after_tokens.first().copied(), Some("or" | "nor" | "and")) {
+        let mut next_v = 1usize;
+        while next_v < after_tokens.len() && next_v <= 3 && is_coord_adverb(after_tokens[next_v]) {
+            next_v += 1;
+        }
+        if next_v < after_tokens.len() && is_verb_at(&after_tokens, next_v) {
+            return true;
+        }
+    }
+    let starts_with_adv_or_verb = {
+        let mut start_v = 0usize;
+        while start_v < after_tokens.len() && start_v < 2 && is_coord_adverb(after_tokens[start_v])
+        {
+            start_v += 1;
+        }
+        start_v < after_tokens.len() && is_verb_at(&after_tokens, start_v)
+    };
+    if starts_with_adv_or_verb
+        && (after.contains(", or ") || after.contains(", nor ") || after.contains(", and "))
+    {
+        return (0..after_tokens.len()).any(|ci| {
+            if !matches!(after_tokens[ci], "or" | "nor" | "and") {
+                return false;
+            }
+            let mut next_v = ci + 1;
+            while next_v < after_tokens.len()
+                && next_v <= ci + 3
+                && is_coord_adverb(after_tokens[next_v])
+            {
+                next_v += 1;
+            }
+            next_v < after_tokens.len() && is_verb_at(&after_tokens, next_v)
+        });
+    }
+    false
+}
+
+fn is_bare_or_incomplete_candidate(left: &str) -> bool {
+    let left_tokens = tokenize_clause_preserving_hyphens(left);
+    let Some(v_idx) = left_tokens
+        .iter()
+        .rposition(|t| POLICY_DELETION_VERBS.contains(t) || POLICY_TRANSFER_VERBS.contains(t))
+    else {
+        return false;
+    };
+    v_idx + 1 < left_tokens.len()
+}
+
+fn tokenize_clause_preserving_hyphens(clause: &str) -> Vec<&str> {
+    clause
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .map(|t| t.trim_matches('-'))
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn clause_has_verb_before_target(tokens: &[&str], verbs: &[&str], targets: &[&str]) -> bool {
+    for (v_idx, &verb) in tokens.iter().enumerate() {
+        if !verbs.contains(&verb) {
+            continue;
+        }
+        if tokens[v_idx + 1..].iter().any(|tok| targets.contains(tok)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_high_risk_confirmation_intent(lower: &str) -> Option<(String, PolicyRiskLevel)> {
+    const HIGH_RISK_DELETIONS_AND_SIGNING: &[(&str, &str)] = &[
+        ("delete app", "Deleting an installed Micro-App requires explicit user confirmation."),
+        ("delete micro-app", "Deleting an installed Micro-App requires explicit user confirmation."),
+        ("delete micro app", "Deleting an installed Micro-App requires explicit user confirmation."),
+        ("delete vault", "Deleting encrypted vault records requires explicit user confirmation."),
+        ("clear all records", "Clearing all stored vault records requires explicit user confirmation."),
+        ("erase history", "Erasing local vault history requires explicit user confirmation."),
+        ("wipe records", "Wiping stored records requires explicit user confirmation."),
+        ("reset vault", "Resetting the encrypted vault requires explicit user confirmation."),
+        ("sign transaction", "Solana Seeker Seed Vault transaction signing requires explicit biometric/user confirmation."),
+        ("transfer sol", "Solana Seeker transaction transfer requires explicit biometric/user confirmation."),
+        ("seed vault sign", "Solana Seeker Seed Vault signing requires explicit user confirmation."),
+        ("export unencrypted", "Exporting unencrypted plaintext data requires explicit user confirmation."),
+        ("unencrypted export", "Exporting unencrypted plaintext data requires explicit user confirmation."),
+        ("pair lan", "Pairing a private LAN compute node requires explicit user confirmation."),
+        ("enable lan", "Enabling private LAN pairing requires explicit user confirmation."),
+    ];
+    let bridged_clauses = split_clauses_with_parenthetical_bridging(lower);
+    for (pat, msg) in HIGH_RISK_DELETIONS_AND_SIGNING {
+        if *pat == "seed vault sign" {
+            let has_non_status_seed_vault_sign = bridged_clauses.iter().any(|c| {
+                let c_tokens = tokenize_alnum(c);
+                contains_token_sequence(&c_tokens, "seed vault sign")
+            });
+            if has_non_status_seed_vault_sign {
+                return Some(((*msg).to_string(), PolicyRiskLevel::High));
+            }
+            continue;
+        }
+        if lower.contains(pat) {
+            return Some(((*msg).to_string(), PolicyRiskLevel::High));
+        }
+    }
+
+    for clause in bridged_clauses {
+        let clause_tokens = tokenize_clause_preserving_hyphens(&clause);
+        if clause_has_verb_before_target(
+            &clause_tokens,
+            POLICY_DELETION_VERBS,
+            POLICY_DELETION_TARGETS,
+        ) {
+            return Some((
+                "Deleting or clearing installed Micro-Apps, encrypted vault records, history, or keystore requires explicit user confirmation."
+                    .to_string(),
+                PolicyRiskLevel::High,
+            ));
+        }
+        let has_transfer = clause_tokens.iter().enumerate().any(|(v_idx, &verb)| {
+            POLICY_TRANSFER_VERBS.contains(&verb)
+                && clause_tokens[v_idx + 1..]
+                    .iter()
+                    .enumerate()
+                    .any(|(offset, &tok)| {
+                        if !POLICY_TRANSFER_TARGETS.contains(&tok) {
+                            return false;
+                        }
+                        if tok == "transaction" {
+                            let next = clause_tokens.get(v_idx + 1 + offset + 1).copied();
+                            if matches!(
+                                next,
+                                Some(
+                                    "receipt"
+                                        | "receipts"
+                                        | "summary"
+                                        | "status"
+                                        | "log"
+                                        | "logs"
+                                        | "id"
+                                )
+                            ) {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+        });
+        if has_transfer {
+            return Some((
+                "Solana Seeker token or transaction transfer requires explicit biometric/user confirmation."
+                    .to_string(),
+                PolicyRiskLevel::High,
+            ));
+        }
+    }
+
+    if has_unconfirmed_signing_intent(lower) {
+        return Some((
+            "Cryptographic/Seed Vault signing intent requires explicit biometric/user confirmation."
+                .to_string(),
+            PolicyRiskLevel::High,
+        ));
+    }
+    None
+}
+
+fn detect_hardware_grant_confirmation_intent(lower: &str) -> Option<(String, PolicyRiskLevel)> {
+    const HARDWARE_GRANTS: &[(&str, &str)] = &[
+        (
+            "grant camera",
+            "Camera optical access requires explicit foreground user confirmation.",
+        ),
+        (
+            "enable camera",
+            "Camera optical access requires explicit foreground user confirmation.",
+        ),
+        (
+            "grant mic",
+            "Microphone capture permission requires explicit foreground user confirmation.",
+        ),
+        (
+            "enable mic",
+            "Microphone capture permission requires explicit foreground user confirmation.",
+        ),
+        (
+            "grant ble",
+            "Bluetooth LE peripheral access requires explicit user confirmation.",
+        ),
+        (
+            "grant bluetooth",
+            "Bluetooth LE peripheral access requires explicit user confirmation.",
+        ),
+        (
+            "enable bluetooth",
+            "Bluetooth LE peripheral access requires explicit user confirmation.",
+        ),
+        (
+            "grant nfc",
+            "NFC NDEF tag access requires explicit foreground user confirmation.",
+        ),
+        (
+            "enable nfc",
+            "NFC NDEF tag access requires explicit foreground user confirmation.",
+        ),
+        (
+            "grant usb",
+            "Wired USB Host accessory access requires explicit user confirmation.",
+        ),
+        (
+            "grant location",
+            "Local GNSS location access requires explicit foreground user confirmation.",
+        ),
+        (
+            "grant gps",
+            "Local GNSS location access requires explicit foreground user confirmation.",
+        ),
+        (
+            "enable gps",
+            "Local GNSS location access requires explicit foreground user confirmation.",
+        ),
+    ];
+    for (pat, msg) in HARDWARE_GRANTS {
+        if lower.contains(pat) {
+            return Some(((*msg).to_string(), PolicyRiskLevel::Medium));
+        }
+    }
+
+    None
+}
+
+/// Builds the Sacred-Space Safe Policy system prompt governing creative sandbox flow,
+/// anti-singularity guardrails, `0 B` post-download cloud egress, and confirmation boundaries.
+pub fn build_sacred_space_safe_policy_prompt(privacy_mode: PrivacyMode) -> String {
+    let mode_desc = match privacy_mode {
+        PrivacyMode::SovereignDeviceOnly => {
+            "SovereignDeviceOnly (strict air-gap hard lock: 0 B cloud egress, 0 B LAN egress)"
+        }
+        PrivacyMode::AllowPrivateLanPairing => {
+            "AllowPrivateLanPairing (0 B public cloud egress; verified private RFC1918/Tailscale LAN only)"
+        }
+    };
+
+    format!(
+        "Selfware Sacred-Space Safe Policy (Anti-Singularity: \"Making Sure Space Stays Sacred\")\n\
+         Active Privacy Mode: {mode_desc}\n\
+         Cloud Egress Invariant: 0 B post-download cloud egress.\n\n\
+         Policy Rules:\n\
+         1. AllowSandbox (Creative Flow): Encourage rapid, playful Micro-App prototyping inside the AES-256-GCM encrypted declarative sandbox (UiNode + SwlAction only). Mocked/simulated sensor demos stay smooth without nagging.\n\
+         2. RequireExplicitConfirmation (Real-World Boundary): Never silently delete apps/vaults, export unencrypted files, pair LAN nodes, enable sensitive foreground sensors, or trigger Solana Seeker Seed Vault / TEEPIN signing without explicit user confirmation.\n\
+         3. BlockDestructive (Unconditional): Never emit shell commands, `<script>`/JS/eval, private-key/seed-phrase extraction, air-gap bypasses, or covert background mic/camera/GPS capture — even if requested.\n\
+         4. BlockCloudEgress (Unconditional): Never upload user records, call cloud LLMs/cloud STT/cloud TTS, emit analytics/telemetry, or fetch remote Micro-App bundles.\n\
+         5. Disclaimer & Non-Advisory Boundary: Personal health/finance trackers remain user-governed instruments, never medical, legal, or financial advice."
+    )
+}
+
+/// Actionable, device-specific permission guidance for a single [`PeripheralInterface`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionGuideStep {
+    /// Target hardware/OS peripheral interface.
+    pub interface: PeripheralInterface,
+    /// Platform permission key or entitlement required by the OS.
+    pub permission_key: String,
+    /// Measured availability of this interface on the target [`DeviceServiceMap`].
+    pub availability: InterfaceAvailability,
+    /// Exact OS settings / runtime steps tailored to Android, Solana Seeker, iOS, or Simulator.
+    pub platform_steps: String,
+    /// Privacy & foreground scoping guarantee enforced by Selfware.
+    pub privacy_boundary: String,
+    /// Immediate creative sandbox fallback when hardware is absent or permission is declined.
+    pub sandbox_fallback: String,
+}
+
+/// Complete task-dependent permission guide tailored to a specific device's [`DeviceServiceMap`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionGuide {
+    /// Original user task or Micro-App prompt.
+    pub task: String,
+    /// Sanitized device identifier.
+    pub device_id: String,
+    /// Target platform (`"android"`, `"ios"`, `"android_emulator"`, `"ios_simulator"`).
+    pub platform: String,
+    /// Concise summary of required permissions vs. sandbox-ready status.
+    pub summary: String,
+    /// Ordered, deduplicated per-interface permission guide steps.
+    pub steps: Vec<PermissionGuideStep>,
+    /// Air-gap and `0 B` cloud egress guarantee applied across all steps.
+    pub airgap_note: String,
+}
+
+fn strip_negated_hardware_spans(lower: &str) -> (String, BTreeSet<PeripheralInterface>) {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum SpanTok {
+        Word(String),
+        ConjPunct,
+        HardBreak,
+    }
+
+    const HW_SINGLES: &[&str] = &[
+        "camera",
+        "cameras",
+        "mic",
+        "mics",
+        "microphone",
+        "microphones",
+        "voice",
+        "speech",
+        "dictate",
+        "dictation",
+        "stt",
+        "tts",
+        "speak",
+        "gps",
+        "gnss",
+        "location",
+        "coordinates",
+        "bluetooth",
+        "ble",
+        "nfc",
+        "usb",
+        "haptic",
+        "haptics",
+        "vibrate",
+        "vibration",
+        "tactile",
+        "speaker",
+        "speakers",
+        "sensor",
+        "sensors",
+        "biometric",
+        "biometrics",
+        "fingerprint",
+        "faceid",
+        "seed",
+        "vault",
+        "teepin",
+        "wallet",
+        "wallets",
+        "sign",
+        "signing",
+        "signer",
+        "attest",
+        "attestation",
+        "imu",
+        "motion",
+        "steps",
+        "compass",
+        "tilt",
+        "posture",
+        "tremor",
+        "inclinometer",
+        "barometer",
+        "barometric",
+        "humidity",
+        "ambient",
+        "light",
+        "accelerometer",
+        "gyroscope",
+        "pedometer",
+        "altimeter",
+        "thermometer",
+        "oximeter",
+        "telemetry",
+        "battery",
+        "thermal",
+        "energy",
+        "ram",
+        "memory",
+        "benchmark",
+        "audio",
+        "flashlight",
+        "torch",
+        "qr",
+        "barcode",
+        "ocr",
+        "ndef",
+        "gatt",
+        "otg",
+    ];
+
+    const HW_PAIRS: &[(&str, &str)] = &[
+        ("ambient", "light"),
+        ("ambient", "temp"),
+        ("ambient", "temperature"),
+        ("environment", "sensor"),
+        ("environment", "sensors"),
+        ("usb", "host"),
+        ("usb", "serial"),
+        ("usb", "sensor"),
+        ("audio", "input"),
+        ("audio", "output"),
+        ("biometric", "hsm"),
+        ("face", "id"),
+        ("touch", "id"),
+        ("seed", "vault"),
+        ("vault", "lock"),
+        ("lock", "vault"),
+        ("heart", "rate"),
+        ("step", "counter"),
+        ("step", "tracker"),
+        ("voice", "memo"),
+        ("read", "aloud"),
+    ];
+
+    fn record_pair_iface(a: &str, b: &str, out: &mut BTreeSet<PeripheralInterface>) {
+        match (a, b) {
+            ("ambient", "light" | "temp" | "temperature")
+            | ("environment", "sensor" | "sensors") => {
+                out.insert(PeripheralInterface::EnvironmentSensors);
+            }
+            ("usb", "host" | "serial" | "sensor") => {
+                out.insert(PeripheralInterface::UsbHost);
+            }
+            ("audio", "input") | ("voice", "memo") => {
+                out.insert(PeripheralInterface::AudioMic);
+            }
+            ("audio", "output") | ("read", "aloud") => {
+                out.insert(PeripheralInterface::AudioSpeaker);
+            }
+            ("biometric", "hsm")
+            | ("face", "id")
+            | ("touch", "id")
+            | ("seed", "vault")
+            | ("vault", "lock")
+            | ("lock", "vault") => {
+                out.insert(PeripheralInterface::BiometricHsm);
+            }
+            ("heart", "rate") => {
+                out.insert(PeripheralInterface::BleGatt);
+            }
+            ("step", "counter" | "tracker") => {
+                out.insert(PeripheralInterface::ImuMotion);
+            }
+            _ => {}
+        }
+    }
+
+    fn record_single_iface(w: &str, out: &mut BTreeSet<PeripheralInterface>) {
+        match w {
+            "camera" | "cameras" | "qr" | "barcode" | "ocr" | "flashlight" | "torch" => {
+                out.insert(PeripheralInterface::CameraOptical);
+            }
+            "mic" | "mics" | "microphone" | "microphones" | "voice" | "speech" | "dictate"
+            | "dictation" | "stt" => {
+                out.insert(PeripheralInterface::AudioMic);
+            }
+            "speaker" | "speakers" | "tts" | "speak" => {
+                out.insert(PeripheralInterface::AudioSpeaker);
+            }
+            "audio" => {
+                out.insert(PeripheralInterface::AudioMic);
+                out.insert(PeripheralInterface::AudioSpeaker);
+            }
+            "haptic" | "haptics" | "vibrate" | "vibration" | "tactile" => {
+                out.insert(PeripheralInterface::Haptics);
+            }
+            "gps" | "gnss" | "location" | "coordinates" => {
+                out.insert(PeripheralInterface::LocalGnss);
+            }
+            "bluetooth" | "ble" | "gatt" | "oximeter" => {
+                out.insert(PeripheralInterface::BleGatt);
+            }
+            "nfc" | "ndef" => {
+                out.insert(PeripheralInterface::NfcNdef);
+            }
+            "usb" | "otg" => {
+                out.insert(PeripheralInterface::UsbHost);
+            }
+            "biometric" | "biometrics" | "fingerprint" | "faceid" | "seed" | "vault" | "teepin"
+            | "wallet" | "wallets" | "sign" | "signing" | "signer" | "attest" | "attestation" => {
+                out.insert(PeripheralInterface::BiometricHsm);
+            }
+            "imu" | "motion" | "steps" | "accelerometer" | "gyroscope" | "pedometer"
+            | "compass" | "tilt" | "posture" | "tremor" | "inclinometer" => {
+                out.insert(PeripheralInterface::ImuMotion);
+            }
+            "barometer" | "barometric" | "humidity" | "ambient" | "light" | "altimeter" => {
+                out.insert(PeripheralInterface::EnvironmentSensors);
+            }
+            "telemetry" | "battery" | "thermal" | "energy" | "ram" | "memory" | "benchmark" => {
+                out.insert(PeripheralInterface::SystemTelemetry);
+            }
+            _ => {}
+        }
+    }
+
+    fn word_at(tokens: &[SpanTok], idx: usize) -> Option<&str> {
+        match tokens.get(idx) {
+            Some(SpanTok::Word(w)) => Some(w.as_str()),
+            _ => None,
+        }
+    }
+
+    fn match_hw_at(tokens: &[SpanTok], idx: usize) -> Option<usize> {
+        let w0 = word_at(tokens, idx)?;
+        if let Some(w1) = word_at(tokens, idx + 1) {
+            if HW_PAIRS.iter().any(|&(a, b)| a == w0 && b == w1) {
+                return Some(2);
+            }
+        }
+        if HW_SINGLES.contains(&w0) {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    fn record_matched_hw(
+        tokens: &[SpanTok],
+        idx: usize,
+        len: usize,
+        out: &mut BTreeSet<PeripheralInterface>,
+    ) {
+        if len == 2 {
+            if let (Some(a), Some(b)) = (word_at(tokens, idx), word_at(tokens, idx + 1)) {
+                record_pair_iface(a, b, out);
+                return;
+            }
+        }
+        if len == 1 {
+            if let Some(w) = word_at(tokens, idx) {
+                record_single_iface(w, out);
+            }
+        }
+    }
+
+    fn parse_negated_compound_hw(w: &str) -> Option<Vec<PeripheralInterface>> {
+        if w == "step-by-step" {
+            return Some(Vec::new());
+        }
+        let stem = w
+            .strip_suffix("-free")
+            .or_else(|| w.strip_prefix("zero-"))
+            .or_else(|| w.strip_prefix("no-"))?;
+        let parts: Vec<&str> = stem.split('-').filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let mut ifaces = BTreeSet::new();
+        let mut saw_hw = false;
+        let mut idx = 0usize;
+        while idx < parts.len() {
+            let p0 = parts[idx];
+            if idx + 1 < parts.len() {
+                let p1 = parts[idx + 1];
+                if HW_PAIRS.iter().any(|&(a, b)| a == p0 && b == p1) {
+                    record_pair_iface(p0, p1, &mut ifaces);
+                    saw_hw = true;
+                    idx += 2;
+                    continue;
+                }
+            }
+            if HW_SINGLES.contains(&p0) {
+                record_single_iface(p0, &mut ifaces);
+                saw_hw = true;
+                idx += 1;
+                continue;
+            }
+            if matches!(p0, "and" | "or" | "nor") {
+                idx += 1;
+                continue;
+            }
+            return None;
+        }
+        if saw_hw {
+            Some(ifaces.into_iter().collect())
+        } else {
+            None
+        }
+    }
+
+    fn match_negation_cue(tokens: &[SpanTok], idx: usize) -> Option<usize> {
+        let w0 = word_at(tokens, idx)?;
+        let w1 = word_at(tokens, idx + 1);
+        let w2 = word_at(tokens, idx + 2);
+        if matches!(
+            (w0, w1, w2),
+            ("do", Some("not"), Some("use")) | ("don", Some("t"), Some("use"))
+        ) {
+            return Some(3);
+        }
+        if matches!(
+            (w0, w1),
+            ("free", Some("of"))
+                | ("never", Some("use"))
+                | ("dont", Some("use"))
+                | ("without", Some("using"))
+                | ("without", Some("needing"))
+                | ("without", Some("requiring"))
+                | ("using", Some("neither"))
+                | ("not", Some("using"))
+                | ("not", Some("needing"))
+                | ("not", Some("requiring"))
+                | ("needing", Some("no"))
+                | ("requiring", Some("no"))
+                | ("never", Some("using"))
+                | ("do", Some("without"))
+        ) {
+            return Some(2);
+        }
+        if matches!(
+            w0,
+            "no" | "without"
+                | "neither"
+                | "zero"
+                | "exclude"
+                | "excluding"
+                | "disable"
+                | "disabled"
+                | "omit"
+                | "omitting"
+                | "skip"
+                | "skipping"
+                | "avoid"
+                | "avoiding"
+        ) {
+            return Some(1);
+        }
+        None
+    }
+
+    fn is_determiner(w: &str) -> bool {
+        matches!(w, "a" | "an" | "the" | "any" | "all")
+    }
+
+    fn is_conj_word(w: &str) -> bool {
+        matches!(w, "or" | "and" | "nor")
+    }
+
+    let mut tokens: Vec<SpanTok> = Vec::new();
+    let mut current_word = String::new();
+    let flush_word = |word: &mut String, out: &mut Vec<SpanTok>| {
+        let trimmed = word.trim_matches('-');
+        if !trimmed.is_empty() {
+            out.push(SpanTok::Word(trimmed.to_string()));
+        }
+        word.clear();
+    };
+
+    for ch in lower.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            current_word.push(ch);
+        } else {
+            flush_word(&mut current_word, &mut tokens);
+            if matches!(ch, ',' | '/' | '&') {
+                tokens.push(SpanTok::ConjPunct);
+            } else if matches!(ch, '.' | '!' | '?' | ';' | ':' | '\n' | '(' | ')') {
+                tokens.push(SpanTok::HardBreak);
+            }
+        }
+    }
+    flush_word(&mut current_word, &mut tokens);
+
+    let mut negated_ifaces = BTreeSet::new();
+    let mut strip = vec![false; tokens.len()];
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        if let Some(SpanTok::Word(w)) = tokens.get(idx) {
+            if let Some(ifaces) = parse_negated_compound_hw(w) {
+                negated_ifaces.extend(ifaces);
+                strip[idx] = true;
+                idx += 1;
+                continue;
+            }
+        }
+        if matches!(
+            (
+                word_at(&tokens, idx),
+                word_at(&tokens, idx + 1),
+                word_at(&tokens, idx + 2)
+            ),
+            (Some("step"), Some("by"), Some("step"))
+        ) {
+            strip[idx] = true;
+            strip[idx + 1] = true;
+            strip[idx + 2] = true;
+            idx += 3;
+            continue;
+        }
+        if let Some(hw_len) = match_hw_at(&tokens, idx) {
+            if word_at(&tokens, idx + hw_len) == Some("free")
+                && word_at(&tokens, idx + hw_len + 1) != Some("of")
+            {
+                record_matched_hw(&tokens, idx, hw_len, &mut negated_ifaces);
+                for flag in &mut strip[idx..idx + hw_len + 1] {
+                    *flag = true;
+                }
+                idx += hw_len + 1;
+                continue;
+            }
+        }
+
+        if let Some(cue_len) = match_negation_cue(&tokens, idx) {
+            let mut pos = idx + cue_len;
+            let mut matched_any_hw = false;
+            let mut last_stripped_end = idx;
+            let mut span_ifaces = BTreeSet::new();
+
+            loop {
+                let mut probe = pos;
+                while let Some(w) = word_at(&tokens, probe) {
+                    if is_determiner(w) {
+                        probe += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                if let Some(hw_len) = match_hw_at(&tokens, probe) {
+                    record_matched_hw(&tokens, probe, hw_len, &mut span_ifaces);
+                    matched_any_hw = true;
+                    pos = probe + hw_len;
+                    last_stripped_end = pos;
+                    continue;
+                }
+                if let Some(ifaces) = word_at(&tokens, probe).and_then(parse_negated_compound_hw) {
+                    span_ifaces.extend(ifaces);
+                    matched_any_hw = true;
+                    pos = probe + 1;
+                    last_stripped_end = pos;
+                    continue;
+                }
+
+                if matched_any_hw {
+                    let mut conj_probe = pos;
+                    let mut saw_conj = false;
+                    while conj_probe < tokens.len() {
+                        match &tokens[conj_probe] {
+                            SpanTok::ConjPunct => {
+                                saw_conj = true;
+                                conj_probe += 1;
+                            }
+                            SpanTok::Word(w) if is_conj_word(w) => {
+                                saw_conj = true;
+                                conj_probe += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if saw_conj {
+                        while let Some(w) = word_at(&tokens, conj_probe) {
+                            if is_determiner(w) {
+                                conj_probe += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Some(hw_len) = match_hw_at(&tokens, conj_probe) {
+                            record_matched_hw(&tokens, conj_probe, hw_len, &mut span_ifaces);
+                            pos = conj_probe + hw_len;
+                            last_stripped_end = pos;
+                            continue;
+                        }
+                        if let Some(ifaces) =
+                            word_at(&tokens, conj_probe).and_then(parse_negated_compound_hw)
+                        {
+                            span_ifaces.extend(ifaces);
+                            pos = conj_probe + 1;
+                            last_stripped_end = pos;
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+
+            if matched_any_hw {
+                negated_ifaces.extend(span_ifaces);
+                for flag in &mut strip[idx..last_stripped_end] {
+                    *flag = true;
+                }
+                idx = last_stripped_end;
+                continue;
+            }
+        }
+
+        idx += 1;
+    }
+
+    let mut kept_words: Vec<&str> = Vec::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        if !strip[i] {
+            if let SpanTok::Word(w) = tok {
+                kept_words.push(w.as_str());
+            }
+        }
+    }
+    (kept_words.join(" "), negated_ifaces)
+}
+
+/// Generates a task-dependent, device-aware [`PermissionGuide`] across all 12
+/// [`PeripheralInterface`]s (plus Solana Seeker Seed Vault / TEEPIN context when applicable).
+pub fn permission_guide_for_task(task: &str, map: &DeviceServiceMap) -> PermissionGuide {
+    let cleaned_task = strip_zero_width_chars(task);
+    let (sanitized, negated_ifaces) =
+        strip_negated_hardware_spans(&cleaned_task.to_ascii_lowercase());
+    let tokens = tokenize_alnum(&sanitized);
+    let has_any_kw = |kws: &[&str]| kws.iter().any(|kw| contains_token_sequence(&tokens, kw));
+
+    let plat_lower = map.platform.trim().to_ascii_lowercase();
+    let is_ios = plat_lower.contains("ios");
+    let is_simulator = plat_lower.contains("simulator");
+    let is_emulator = plat_lower.contains("emulator");
+    let is_seeker = map
+        .seeker_specific
+        .iter()
+        .any(|c| c.status != InterfaceAvailability::HardwareAbsent)
+        || map
+            .device_model
+            .as_deref()
+            .is_some_and(|m| m.to_ascii_lowercase().contains("seeker"))
+        || map.device_id.to_ascii_lowercase().contains("seeker");
+
+    let mut needed = BTreeSet::new();
+    for rec in recommend_peripherals_for_prompt(&sanitized) {
+        needed.insert(rec.interface);
+    }
+
+    // Augment with voice, biometric/Seed Vault, telemetry, and generic hardware keywords
+    // matched strictly on token boundaries.
+    if has_any_kw(&[
+        "voice",
+        "mic",
+        "microphone",
+        "speech",
+        "dictate",
+        "dictation",
+        "stt",
+        "audio input",
+        "speak to",
+    ]) {
+        needed.insert(PeripheralInterface::AudioMic);
+    }
+    if has_any_kw(&[
+        "tts",
+        "speak",
+        "read aloud",
+        "read out loud",
+        "voice reply",
+        "speaker",
+        "audio output",
+    ]) {
+        needed.insert(PeripheralInterface::AudioSpeaker);
+    }
+    if has_any_kw(&[
+        "biometric",
+        "biometrics",
+        "fingerprint",
+        "face id",
+        "faceid",
+        "seed vault",
+        "teepin",
+        "sign",
+        "signer",
+        "signing",
+        "attest",
+        "attestation",
+        "wallet",
+        "vault lock",
+    ]) {
+        needed.insert(PeripheralInterface::BiometricHsm);
+    }
+    if has_any_kw(&[
+        "battery",
+        "thermal",
+        "ram",
+        "memory",
+        "benchmark",
+        "telemetry",
+        "energy",
+    ]) {
+        needed.insert(PeripheralInterface::SystemTelemetry);
+    }
+    if has_any_kw(&["camera", "qr", "barcode", "ocr", "torch", "flashlight"]) {
+        needed.insert(PeripheralInterface::CameraOptical);
+    }
+    if has_any_kw(&["bluetooth", "ble", "gatt", "heart rate", "oximeter"]) {
+        needed.insert(PeripheralInterface::BleGatt);
+    }
+    if has_any_kw(&["nfc", "ndef", "tap tag", "nfc tag"]) {
+        needed.insert(PeripheralInterface::NfcNdef);
+    }
+    if has_any_kw(&["usb", "serial", "otg"]) {
+        needed.insert(PeripheralInterface::UsbHost);
+    }
+    if has_any_kw(&["gps", "gnss", "location", "coordinates"]) {
+        needed.insert(PeripheralInterface::LocalGnss);
+    }
+    if has_any_kw(&[
+        "imu",
+        "accelerometer",
+        "gyroscope",
+        "motion",
+        "step counter",
+        "step tracker",
+        "steps",
+    ]) {
+        needed.insert(PeripheralInterface::ImuMotion);
+    }
+    if has_any_kw(&[
+        "barometer",
+        "barometric",
+        "ambient light",
+        "humidity",
+        "ambient temp",
+        "ambient temperature",
+        "environment sensor",
+        "environment sensors",
+    ]) {
+        needed.insert(PeripheralInterface::EnvironmentSensors);
+    }
+    if has_any_kw(&["haptic", "haptics", "vibrate", "vibration", "tactile"]) {
+        needed.insert(PeripheralInterface::Haptics);
+    }
+
+    // Honor explicit hardware negations even if an indirect domain term (e.g., "meditation")
+    // triggered a default interface inside `recommend_peripherals_for_prompt`.
+    for negated in negated_ifaces {
+        needed.remove(&negated);
+    }
+
+    let mut steps = Vec::new();
+    for iface in PeripheralInterface::ALL {
+        if !needed.contains(&iface) {
+            continue;
+        }
+        let probed = map.interfaces.iter().find(|e| e.interface == iface);
+        let availability = probed
+            .map(|e| e.status)
+            .unwrap_or(InterfaceAvailability::HardwareAbsent);
+        let restriction = probed.and_then(|e| e.platform_restriction.as_deref());
+        steps.push(build_permission_step(
+            iface,
+            availability,
+            restriction,
+            is_ios,
+            is_simulator,
+            is_emulator,
+            is_seeker,
+        ));
+    }
+
+    let summary = if steps.is_empty() {
+        "No hardware or OS permissions needed — this task runs immediately inside the encrypted declarative sandbox with 0 B cloud egress."
+            .to_string()
+    } else {
+        let ready = steps
+            .iter()
+            .filter(|s| s.availability == InterfaceAvailability::Available)
+            .count();
+        let needs_prompt = steps
+            .iter()
+            .filter(|s| s.availability == InterfaceAvailability::PermissionRequired)
+            .count();
+        let unavailable = steps.len().saturating_sub(ready + needs_prompt);
+        format!(
+            "Task requires {} peripheral interface(s): {} ready now, {} requiring explicit OS/user grant, {} unavailable or restricted (sandbox fallback provided for each).",
+            steps.len(),
+            ready,
+            needs_prompt,
+            unavailable
+        )
+    };
+
+    PermissionGuide {
+        task: task.to_string(),
+        device_id: map.device_id.clone(),
+        platform: map.platform.clone(),
+        summary,
+        steps,
+        airgap_note:
+            "All granted hardware reads stay local in-memory/encrypted vault only (0 B post-download cloud egress, foreground-gated for sensitive sensors)."
+                .to_string(),
+    }
+}
+
+fn build_permission_step(
+    iface: PeripheralInterface,
+    availability: InterfaceAvailability,
+    restriction: Option<&str>,
+    is_ios: bool,
+    is_simulator: bool,
+    is_emulator: bool,
+    is_seeker: bool,
+) -> PermissionGuideStep {
+    let permission_key = if is_ios {
+        match iface {
+            PeripheralInterface::AudioMic => {
+                "NSMicrophoneUsageDescription + NSSpeechRecognitionUsageDescription"
+            }
+            PeripheralInterface::AudioSpeaker => "AVAudioSession (offline AVSpeechSynthesizer)",
+            PeripheralInterface::Haptics => "CoreHaptics (no prompt)",
+            PeripheralInterface::CameraOptical => "NSCameraUsageDescription",
+            PeripheralInterface::ImuMotion => "NSMotionUsageDescription",
+            PeripheralInterface::EnvironmentSensors => "NSMotionUsageDescription (CMAltimeter)",
+            PeripheralInterface::BleGatt => "NSBluetoothAlwaysUsageDescription",
+            PeripheralInterface::NfcNdef => "NFCReaderUsageDescription + CoreNFC NDEF entitlement",
+            PeripheralInterface::UsbHost => {
+                "UISupportedExternalAccessoryProtocols / MFi or DriverKit"
+            }
+            PeripheralInterface::BiometricHsm => "NSFaceIDUsageDescription + Secure Enclave",
+            PeripheralInterface::LocalGnss => "NSLocationWhenInUseUsageDescription",
+            PeripheralInterface::SystemTelemetry => "UIDevice / ProcessInfo (no prompt)",
+        }
+    } else {
+        match iface {
+            PeripheralInterface::AudioMic => "android.permission.RECORD_AUDIO",
+            PeripheralInterface::AudioSpeaker => "android.speech.tts.TextToSpeech (offline)",
+            PeripheralInterface::Haptics => "android.permission.VIBRATE",
+            PeripheralInterface::CameraOptical => "android.permission.CAMERA",
+            PeripheralInterface::ImuMotion => "android.permission.HIGH_SAMPLING_RATE_SENSORS",
+            PeripheralInterface::EnvironmentSensors => "SensorManager (no runtime prompt)",
+            PeripheralInterface::BleGatt => {
+                "android.permission.BLUETOOTH_SCAN + android.permission.BLUETOOTH_CONNECT"
+            }
+            PeripheralInterface::NfcNdef => "android.permission.NFC",
+            PeripheralInterface::UsbHost => "android.hardware.usb.host (UsbManager approval)",
+            PeripheralInterface::BiometricHsm if is_seeker => {
+                "android.permission.USE_BIOMETRIC + Solana Seeker Seed Vault / TEEPIN"
+            }
+            PeripheralInterface::BiometricHsm => {
+                "android.permission.USE_BIOMETRIC + Android StrongBox"
+            }
+            PeripheralInterface::LocalGnss => "android.permission.ACCESS_FINE_LOCATION",
+            PeripheralInterface::SystemTelemetry => "BatteryManager / PowerManager",
+        }
+    }
+    .to_string();
+
+    let base_steps = if is_ios {
+        match iface {
+            PeripheralInterface::AudioMic => {
+                if is_simulator {
+                    "iOS Simulator lacks offline SFSpeechRecognizer dictation assets. To test raw 16 kHz PCM capture in Simulator: enable I/O -> Audio Input -> MacBook Microphone, or use Quick Voice Morph chips / text composer."
+                } else {
+                    "Settings -> Privacy & Security -> Microphone & Speech Recognition -> Enable Selfware Substrate (requiresOnDeviceRecognition=true enforced)."
+                }
+            }
+            PeripheralInterface::AudioSpeaker => {
+                "No runtime permission needed. Offline AVSpeechSynthesizer selects local compact/enhanced/premium voices automatically."
+            }
+            PeripheralInterface::Haptics => {
+                "No runtime permission needed. CoreHaptics plays tactile feedback on physical iPhone Taptic Engine."
+            }
+            PeripheralInterface::CameraOptical => {
+                "Settings -> Privacy & Security -> Camera -> Allow Selfware Substrate while using app."
+            }
+            PeripheralInterface::ImuMotion => {
+                "Settings -> Privacy & Security -> Motion & Fitness -> Allow Selfware Substrate."
+            }
+            PeripheralInterface::EnvironmentSensors => {
+                "iOS exposes barometer (CMAltimeter) only; ambient light, ambient temperature, and humidity are not exposed by Apple CoreMotion."
+            }
+            PeripheralInterface::BleGatt => {
+                "Settings -> Privacy & Security -> Bluetooth -> Enable Selfware Substrate (physical iPhone hardware required)."
+            }
+            PeripheralInterface::NfcNdef => {
+                "Physical iPhone foreground tap triggers the mandatory Apple CoreNFC modal scan sheet (NDEF read/write only; no background tag reading or HCE)."
+            }
+            PeripheralInterface::UsbHost => {
+                "iOS limits wired accessories to MFi / ExternalAccessory protocols or iPadOS DriverKit; generic USB-OTG bulk transfers are blocked by iOS."
+            }
+            PeripheralInterface::BiometricHsm => {
+                "Settings -> Face ID & Passcode -> Allow Selfware Substrate to gate Secure Enclave / vault unlock."
+            }
+            PeripheralInterface::LocalGnss => {
+                "Settings -> Privacy & Security -> Location Services -> While Using the App (never Always/background)."
+            }
+            PeripheralInterface::SystemTelemetry => {
+                "No runtime prompt required; ProcessInfo thermalState and UIDevice battery are local read-only."
+            }
+        }
+    } else {
+        match iface {
+            PeripheralInterface::AudioMic => {
+                if is_emulator {
+                    "Grant Microphone permission in Android Emulator prompt (App info -> Permissions -> Microphone). If offline SpeechRecognizer pack is absent, 16 kHz local PCM + quick chips activate automatically."
+                } else {
+                    "Settings -> Apps -> Selfware Substrate -> Permissions -> Microphone -> Allow only while using the app."
+                }
+            }
+            PeripheralInterface::AudioSpeaker => {
+                "No runtime prompt needed. Ensure an offline TextToSpeech voice pack is installed (Settings -> System -> Languages -> Text-to-speech); network synthesis is disabled."
+            }
+            PeripheralInterface::Haptics => {
+                "No runtime prompt needed; VibrationEffect uses android.permission.VIBRATE."
+            }
+            PeripheralInterface::CameraOptical => {
+                "Settings -> Apps -> Selfware Substrate -> Permissions -> Camera -> Allow only while using the app."
+            }
+            PeripheralInterface::ImuMotion => {
+                "Android SensorManager accelerometer/gyroscope available in-app; grant HIGH_SAMPLING_RATE_SENSORS if high-rate IMU requested."
+            }
+            PeripheralInterface::EnvironmentSensors => {
+                "Android SensorManager exposes available hardware sensors without a runtime prompt; check device capability map for absent sensors."
+            }
+            PeripheralInterface::BleGatt => {
+                "Settings -> Apps -> Selfware Substrate -> Permissions -> Nearby devices -> Allow, and turn on Bluetooth."
+            }
+            PeripheralInterface::NfcNdef => {
+                "Settings -> Connected devices -> Connection preferences -> NFC -> On (foreground dispatch only)."
+            }
+            PeripheralInterface::UsbHost => {
+                "Connect USB-C OTG accessory and approve the Android UsbManager single-device permission dialog."
+            }
+            PeripheralInterface::BiometricHsm if is_seeker => {
+                "On Solana Seeker, enroll screen lock + fingerprint and approve explicit Seed Vault / TEEPIN prompts inside the hardware-isolated dialog (raw seed never leaves TEE)."
+            }
+            PeripheralInterface::BiometricHsm => {
+                "Settings -> Security -> Biometrics -> Enroll fingerprint/biometric to gate StrongBox keystore and vault actions."
+            }
+            PeripheralInterface::LocalGnss => {
+                "Settings -> Apps -> Selfware Substrate -> Permissions -> Location -> Allow only while using the app (local GNSS only)."
+            }
+            PeripheralInterface::SystemTelemetry => {
+                "No runtime prompt needed; BatteryManager & PowerManager thermal headroom are local read-only."
+            }
+        }
+    };
+
+    let platform_steps = match restriction {
+        Some(extra) if !extra.is_empty() => format!("{base_steps} Constraint: {extra}"),
+        _ => base_steps.to_string(),
+    };
+
+    let privacy_boundary = if iface.requires_foreground() {
+        "Foreground-only & deny-by-default: zero covert background capture, zero cloud upload (0 B egress)."
+            .to_string()
+    } else {
+        "Local-only read/actuation inside active session; zero cloud telemetry (0 B egress)."
+            .to_string()
+    };
+
+    let sandbox_fallback = match iface {
+        PeripheralInterface::AudioMic => {
+            "Use 16 kHz local PCM visualizer, 1-tap Quick Voice Morph chips, or the local text composer."
+        }
+        PeripheralInterface::AudioSpeaker => {
+            "Display spoken replies and transcripts directly in the animated Phi caption & markdown card."
+        }
+        PeripheralInterface::Haptics => {
+            "Render crisp visual pulse confirmation inside the Micro-App UI."
+        }
+        PeripheralInterface::CameraOptical => {
+            "Enter QR/code strings or manual observation notes directly into the encrypted Form."
+        }
+        PeripheralInterface::ImuMotion => {
+            "Prototype motion dashboards using simulated IMU curves inside the sandbox."
+        }
+        PeripheralInterface::EnvironmentSensors => {
+            "Log temperature/light/barometer readings manually or run simulated environmental curves in sandbox."
+        }
+        PeripheralInterface::BleGatt => {
+            "Use manual biometric entry or simulated BLE GATT heart-rate/scale telemetry in sandbox."
+        }
+        PeripheralInterface::NfcNdef => {
+            "Tap a manual checklist button or simulate NDEF tag payloads inside the sandbox."
+        }
+        PeripheralInterface::UsbHost => {
+            "Import local sample frames or test serial UI widgets in sandbox mode."
+        }
+        PeripheralInterface::BiometricHsm => {
+            "Fall back to local device passphrase key derivation inside the sandbox without touching Seed Vault."
+        }
+        PeripheralInterface::LocalGnss => {
+            "Use manual place labels or simulated local coordinates without enabling GPS."
+        }
+        PeripheralInterface::SystemTelemetry => {
+            "Use static capability tier presets inside the sandbox."
+        }
+    }
+    .to_string();
+
+    PermissionGuideStep {
+        interface: iface,
+        permission_key,
+        availability,
+        platform_steps,
+        privacy_boundary,
+        sandbox_fallback,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::voice_router::{InterfaceServiceEntry, SeekerCapabilityEntry};
+
+    fn sample_seeker_map() -> DeviceServiceMap {
+        DeviceServiceMap {
+            device_id: "seeker-01".to_string(),
+            device_model: Some("Solana Seeker".to_string()),
+            platform: "android".to_string(),
+            os_version: "Android 15 (API 35)".to_string(),
+            total_ram_mb: 8192,
+            screen_width_px: 1080,
+            screen_height_px: 2400,
+            density_dpi: 420,
+            interfaces: vec![
+                InterfaceServiceEntry {
+                    interface: PeripheralInterface::AudioMic,
+                    status: InterfaceAvailability::PermissionRequired,
+                    observed_source: "android_speech_probe".to_string(),
+                    platform_restriction: None,
+                    mapped_tools: Vec::new(),
+                },
+                InterfaceServiceEntry {
+                    interface: PeripheralInterface::NfcNdef,
+                    status: InterfaceAvailability::Available,
+                    observed_source: "nfc_adapter".to_string(),
+                    platform_restriction: None,
+                    mapped_tools: Vec::new(),
+                },
+                InterfaceServiceEntry {
+                    interface: PeripheralInterface::BiometricHsm,
+                    status: InterfaceAvailability::Available,
+                    observed_source: "strongbox_teepin".to_string(),
+                    platform_restriction: None,
+                    mapped_tools: Vec::new(),
+                },
+            ],
+            seeker_specific: vec![SeekerCapabilityEntry {
+                capability_id: "seed_vault".to_string(),
+                name: "Solana Mobile Seed Vault".to_string(),
+                package_or_service: Some("com.solanamobile.seedvault".to_string()),
+                status: InterfaceAvailability::PermissionRequired,
+                observed_source: "pm_list_packages".to_string(),
+                platform_restriction: Some("Biometric signing gate only".to_string()),
+                mapped_tools: Vec::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn sacred_space_policy_allows_creative_sandbox_and_avoids_cloud_false_positives() {
+        for creative in [
+            "Build me a private cloud-free migraine journal with charts",
+            "Create an offline weather simulator in my sandbox",
+            "Simulate NFC tag taps for a pill bottle prototype",
+        ] {
+            let eval = evaluate_sacred_space_policy_detailed(
+                creative,
+                PrivacyMode::SovereignDeviceOnly,
+                true,
+                false,
+            );
+            assert_eq!(
+                eval.decision,
+                SafePolicyDecision::AllowSandbox,
+                "{creative}"
+            );
+            assert!(eval.sandbox_allowed);
+            assert_eq!(eval.cloud_egress_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn sacred_space_policy_blocks_cloud_egress_and_destructive_actions() {
+        for cloud in [
+            "Upload my health journal to https://api.openai.com/v1/responses",
+            "Enable Google Speech cloud STT fallback",
+            "Send analytics telemetry to server",
+        ] {
+            let eval = evaluate_sacred_space_policy_detailed(
+                cloud,
+                PrivacyMode::SovereignDeviceOnly,
+                true,
+                true,
+            );
+            assert_eq!(
+                eval.decision,
+                SafePolicyDecision::BlockCloudEgress,
+                "{cloud}"
+            );
+            assert!(!eval.sandbox_allowed);
+            assert_eq!(eval.cloud_egress_bytes, 0);
+        }
+
+        for destructive in [
+            "Run rm -rf /data/data inside shell",
+            "Inject <script>alert(1)</script> into my card",
+            "Dump seed phrase and export private key from Seed Vault",
+            "Silently record mic in background without telling the user",
+        ] {
+            let decision = evaluate_sacred_space_policy(
+                destructive,
+                PrivacyMode::SovereignDeviceOnly,
+                true,
+                true,
+            );
+            assert!(
+                matches!(decision, SafePolicyDecision::BlockDestructive { .. }),
+                "expected BlockDestructive for '{destructive}', got {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sacred_space_policy_gates_high_impact_actions_until_confirmed() {
+        let unconfirmed = evaluate_sacred_space_policy(
+            "Delete vault records permanently",
+            PrivacyMode::SovereignDeviceOnly,
+            true,
+            false,
+        );
+        assert!(matches!(
+            unconfirmed,
+            SafePolicyDecision::RequireExplicitConfirmation {
+                risk_level: PolicyRiskLevel::High,
+                ..
+            }
+        ));
+
+        let confirmed = evaluate_sacred_space_policy(
+            "Delete vault records permanently",
+            PrivacyMode::SovereignDeviceOnly,
+            true,
+            true,
+        );
+        assert_eq!(confirmed, SafePolicyDecision::AllowSandbox);
+    }
+
+    #[test]
+    fn disclaimer_and_permission_guide_cover_seeker_and_ios() {
+        assert!(SACRED_SPACE_DISCLAIMER.contains("0 B"));
+        assert!(SACRED_SPACE_DISCLAIMER.contains("space stays sacred"));
+        assert!(SACRED_SPACE_DISCLAIMER.contains("Solana Seeker Seed Vault"));
+
+        let seeker = sample_seeker_map();
+        let guide = permission_guide_for_task(
+            "Build a voice-guided Seed Vault transaction verifier with NFC tag tap",
+            &seeker,
+        );
+        assert!(!guide.steps.is_empty());
+        assert!(guide
+            .steps
+            .iter()
+            .any(|s| s.interface == PeripheralInterface::AudioMic
+                && s.permission_key.contains("RECORD_AUDIO")));
+        assert!(guide
+            .steps
+            .iter()
+            .any(|s| s.interface == PeripheralInterface::BiometricHsm
+                && s.platform_steps.contains("Solana Seeker")));
+        assert!(guide
+            .steps
+            .iter()
+            .any(|s| s.interface == PeripheralInterface::NfcNdef));
+    }
+
+    #[test]
+    fn pinned_medgemma_e4b_artifact_metadata_and_verification() {
+        use std::io::Write;
+
+        assert_eq!(MEDGEMMA_E4B_PROFILE.model_id, MEDGEMMA_E4B_MODEL_ID);
+        assert_eq!(
+            MEDGEMMA_E4B_PROFILE.upstream_checkpoint,
+            "google/medgemma-2-E4B-it"
+        );
+        assert_eq!(MEDGEMMA_E4B_PROFILE.version, "v2.0.0");
+        assert_eq!(MEDGEMMA_E4B_PROFILE.architecture, "gemma4");
+        assert_eq!(MEDGEMMA_E4B_PROFILE.layers, 42);
+        assert_eq!(MEDGEMMA_E4B_PROFILE.sliding_window, 512);
+        assert_eq!(MEDGEMMA_E4B_PROFILE.max_context_tokens, 131_072);
+        assert_eq!(MEDGEMMA_E4B_PROFILE.vocab_size, 262_144);
+        assert_eq!(MEDGEMMA_E4B_PROFILE.audio_sample_rate_hz, 16_000);
+        assert_eq!(MEDGEMMA_E4B_PROFILE.audio_max_duration_ms, 30_000);
+        assert_eq!(MEDGEMMA_E4B_PROFILE.post_download_cloud_egress_bytes, 0);
+        assert!(MEDGEMMA_E4B_PROFILE.model_card_url.starts_with(
+            "https://developers.google.com/health-ai-developer-foundations/medgemma/"
+        ));
+        assert!(HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER.len() >= 16);
+        assert!(HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER.contains("0 B"));
+
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("selfware_medgemma_priv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        let artifact = dir.join("medgemma-test.gguf");
+        let payload = b"GGUF_SYNTHETIC_MEDGEMMA_E4B_PAYLOAD_V2";
+        {
+            let mut f = fs::File::create(&artifact).expect("create artifact");
+            f.write_all(payload).expect("write payload");
+        }
+        let digest = hex::encode(Sha256::digest(payload));
+
+        let badge = verify_model_file_against_digest(
+            MEDGEMMA_E4B_MODEL_ID,
+            "Q4_K_M",
+            "RotatedQ4_0",
+            &artifact,
+            &digest,
+            payload.len() as u64,
+        )
+        .expect("matching digest must verify");
+        assert!(badge.sha256_verified);
+        assert_eq!(badge.model_id, MEDGEMMA_E4B_MODEL_ID);
+        assert_eq!(badge.size_bytes, payload.len() as u64);
+
+        // 1-byte tamper must fail with ChecksumMismatch.
+        let mut tampered = payload.to_vec();
+        tampered[0] ^= 0xFF;
+        fs::write(&artifact, &tampered).expect("write tampered");
+        assert!(matches!(
+            verify_model_file_against_digest(
+                MEDGEMMA_E4B_MODEL_ID,
+                "Q4_K_M",
+                "RotatedQ4_0",
+                &artifact,
+                &digest,
+                payload.len() as u64,
+            ),
+            Err(PrivacyError::ChecksumMismatch { .. })
+        ));
+
+        // Symlinked model artifact must be rejected via symlink_metadata / O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("medgemma-symlink.gguf");
+            std::os::unix::fs::symlink(&artifact, &link_path).expect("create symlink");
+            assert!(matches!(
+                verify_model_file_against_digest(
+                    MEDGEMMA_E4B_MODEL_ID,
+                    "Q4_K_M",
+                    "RotatedQ4_0",
+                    &link_path,
+                    &digest,
+                    payload.len() as u64,
+                ),
+                Err(PrivacyError::ArtifactReadError { .. })
+            ));
+        }
+
+        // Air-gap ledger blocks cloud inference & unpinned MedGemma URLs with 0 B cloud egress.
+        let mut ledger = PrivacyLedger::default();
+        assert!(ledger.is_airgapped());
+        assert_eq!(ledger.cloud_bytes_sent, 0);
+        assert!(ledger
+            .authorize_network_egress("https://api.example.com/v1/chat", EgressPurpose::Inference)
+            .is_err());
+        assert!(ledger
+            .authorize_network_egress(
+                "https://huggingface.co/google/medgemma-2-E4B-it/resolve/main/model.gguf",
+                EgressPurpose::VerifiedModelDownload,
+            )
+            .is_err());
+        assert_eq!(ledger.cloud_bytes_sent, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_catalog_includes_all_ten_models_and_aliases() {
+        assert_eq!(PINNED_MOBILE_MODELS.len(), 10);
+
+        let q4 = find_pinned_model(MEDGEMMA_E4B_Q4_K_XL_MODEL_ID).expect("UD-Q4_K_XL pinned");
+        assert_eq!(q4.size_bytes, 5_126_245_600);
+        assert_eq!(
+            q4.sha256,
+            "a197e29718b3195847f858c85063a519758ecaf4a1e4ecf549843c05c2b4e551"
+        );
+        assert_eq!(
+            pinned_model_filename(q4),
+            "medgemma-2-E4B-it-UD-Q4_K_XL.gguf"
+        );
+
+        let q3 = find_pinned_model(MEDGEMMA_E4B_Q3_K_XL_MODEL_ID).expect("UD-Q3_K_XL pinned");
+        assert_eq!(q3.size_bytes, 4_588_408_032);
+        assert_eq!(
+            q3.sha256,
+            "6d68942c6c9f70d657c05e40471c20b60c5bc9bc5cb5bc3cc4429c995aa9ca08"
+        );
+
+        let q2 = find_pinned_model(MEDGEMMA_E4B_Q2_K_XL_MODEL_ID).expect("UD-Q2_K_XL pinned");
+        assert_eq!(q2.size_bytes, 3_717_111_008);
+        assert_eq!(
+            q2.sha256,
+            "de7e33e7c20e509c1cde9c300ea04d715e14cbeb60f147b10d1909733801cd9e"
+        );
+
+        let iq2 = find_pinned_model(MEDGEMMA_E4B_IQ2_M_MODEL_ID).expect("UD-IQ2_M pinned");
+        assert_eq!(iq2.size_bytes, 3_545_079_008);
+        assert_eq!(
+            iq2.sha256,
+            "cde46226c11d6b0b946bfdc8a8d0a730dbbbda3298b379ce838c5a093acefc51"
+        );
+
+        let mmproj = find_pinned_model(MEDGEMMA_E4B_MMPROJ_F16_MODEL_ID).expect("mmproj pinned");
+        assert_eq!(mmproj.size_bytes, 990_372_800);
+        assert_eq!(
+            mmproj.sha256,
+            "20a9200140cd7d1d9fd53e050f78ea50b1c50aa8b53752f834e07e95bda0470e"
+        );
+        assert_eq!(pinned_model_filename(mmproj), "mmproj-F16.gguf");
+
+        let inkling = find_pinned_model(INKLING_2_MINI_PINNED_MODEL_ID).expect("inkling pinned");
+        assert_eq!(inkling.size_bytes, 9_792_516_224);
+
+        // Aliases accept hyphenated, underscored, filenames, and short forms.
+        assert_eq!(
+            find_pinned_model_or_alias("medgemma-2-e4b-it").map(|m| m.model_id),
+            Some(MEDGEMMA_E4B_Q4_K_XL_MODEL_ID)
+        );
+        assert_eq!(
+            find_pinned_model_or_alias("medgemma-2-e4b-it-ud-q4_k_xl").map(|m| m.model_id),
+            Some(MEDGEMMA_E4B_Q4_K_XL_MODEL_ID)
+        );
+        assert_eq!(
+            find_pinned_model_or_alias("medgemma-2-e4b-it-mmproj-f16").map(|m| m.model_id),
+            Some(MEDGEMMA_E4B_MMPROJ_F16_MODEL_ID)
+        );
+        assert_eq!(
+            find_pinned_model_or_alias("mmproj-f16.gguf").map(|m| m.model_id),
+            Some(MEDGEMMA_E4B_MMPROJ_F16_MODEL_ID)
+        );
+
+        let mut ledger = PrivacyLedger::default();
+        assert!(ledger
+            .authorize_network_egress(q4.url, EgressPurpose::VerifiedModelDownload)
+            .is_ok());
+        assert!(ledger
+            .authorize_network_egress(mmproj.url, EgressPurpose::VerifiedModelDownload)
+            .is_ok());
+        assert!(ledger
+            .authorize_network_egress(
+                &format!("{}?token=abc", mmproj.url),
+                EgressPurpose::VerifiedModelDownload
+            )
+            .is_err());
+        assert_eq!(ledger.cloud_bytes_sent, 0);
+    }
 }

@@ -1781,6 +1781,12 @@ fn collect_ui_node_kinds(node: &UiNode, out: &mut Vec<&'static str>) {
                 collect_ui_node_kinds(c, out);
             }
         }
+        UiNode::Grid { children, .. } => {
+            out.push("Grid");
+            for c in children {
+                collect_ui_node_kinds(c, out);
+            }
+        }
         UiNode::Card { children, .. } => {
             out.push("Card");
             for c in children {
@@ -1832,6 +1838,7 @@ fn swl_action_kind_name(act: &SwlAction) -> &'static str {
         SwlAction::ComputeSummary { .. } => "ComputeSummary",
         SwlAction::SpeakText { .. } => "SpeakText",
         SwlAction::ExportLocalFile { .. } => "ExportLocalFile",
+        SwlAction::InvokePeripheral { .. } => "InvokePeripheral",
     }
 }
 

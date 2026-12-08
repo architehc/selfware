@@ -37,6 +37,8 @@ pub enum CpuIsa {
     Arm64Neon,
     Arm64NeonDotProd,
     Arm64NeonI8mm,
+    /// ARMv9.2+ Scalable Matrix Extension 2 (`FEAT_SME` + `FEAT_SME2`, `SMOPA` int8 outer product).
+    Arm64Sme2,
 }
 
 impl CpuIsa {
@@ -48,6 +50,7 @@ impl CpuIsa {
             Self::Arm64Neon => "aarch64-neon",
             Self::Arm64NeonDotProd => "aarch64-neon-dotprod",
             Self::Arm64NeonI8mm => "aarch64-neon-i8mm",
+            Self::Arm64Sme2 => "aarch64-sme2",
         }
     }
 }
@@ -58,8 +61,8 @@ pub fn detect_cpu_isa() -> CpuIsa {
 }
 
 /// Resolve the active [`CpuIsa`], honoring an optional `SELFWARE_FORCE_ISA`
-/// override (`scalar`, `avx2`, `avx512`, `neon`, `dotprod`) clamped to what
-/// the CPU can actually execute safely.
+/// override (`scalar`, `avx2`, `avx512`, `neon`, `dotprod`, `i8mm`, `sme2`)
+/// clamped to what the CPU can actually execute safely.
 pub fn resolve_cpu_isa(force_override: Option<&str>) -> CpuIsa {
     let hw = detect_hw_cpu_isa();
     match force_override
@@ -80,17 +83,124 @@ pub fn resolve_cpu_isa(force_override: Option<&str>) -> CpuIsa {
         Some("neon")
             if matches!(
                 hw,
-                CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+                CpuIsa::Arm64Neon
+                    | CpuIsa::Arm64NeonDotProd
+                    | CpuIsa::Arm64NeonI8mm
+                    | CpuIsa::Arm64Sme2
             ) =>
         {
             CpuIsa::Arm64Neon
         }
         Some("neon-dotprod" | "neon_dotprod" | "dotprod")
-            if matches!(hw, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm) =>
+            if matches!(
+                hw,
+                CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+            ) =>
         {
             CpuIsa::Arm64NeonDotProd
         }
+        Some("i8mm" | "neon-i8mm" | "neon_i8mm")
+            if matches!(hw, CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2) =>
+        {
+            CpuIsa::Arm64NeonI8mm
+        }
+        Some("sme2" | "sme" | "arm64-sme2" | "aarch64-sme2") if hw == CpuIsa::Arm64Sme2 => {
+            CpuIsa::Arm64Sme2
+        }
         _ => hw,
+    }
+}
+
+/// Query hardware Streaming Vector Length (`SVLb`, in bytes) via non-streaming
+/// `RDSVL X0, #1` (`0x04BF5820`) on ARMv9 SME2 hosts; returns `0` if SME2 is absent.
+#[inline]
+pub fn arm64_sme_svl_bytes() -> usize {
+    #[cfg(target_arch = "aarch64")]
+    {
+        static SVL_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *SVL_BYTES.get_or_init(|| {
+            if !host_has_arm64_sme2_raw() {
+                return 0;
+            }
+            // SAFETY: OS explicitly advertised FEAT_SME + FEAT_SME2 via AT_HWCAP2 / sysctl;
+            // `rdsvl x0, #1` reads SVL in bytes without entering streaming mode.
+            let svl: usize;
+            unsafe {
+                core::arch::asm!(
+                    ".inst 0x04bf5820",
+                    out("x0") svl,
+                    options(nomem, nostack, pure)
+                );
+            }
+            if (16..=256).contains(&svl) && svl.is_power_of_two() {
+                svl
+            } else {
+                0
+            }
+        })
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        0
+    }
+}
+
+/// Runtime OS feature check for ARMv9 `FEAT_SME` + `FEAT_SME2` (`SMOPA` int8 outer product)
+/// paired with `neon` + `dotprod` + `i8mm` and a valid power-of-two `SVLb >= 16`.
+#[inline]
+pub fn host_has_arm64_sme2() -> bool {
+    arm64_sme_svl_bytes() >= 16
+}
+
+#[cfg(target_arch = "aarch64")]
+fn host_has_arm64_sme2_raw() -> bool {
+    if !std::arch::is_aarch64_feature_detected!("neon")
+        || !std::arch::is_aarch64_feature_detected!("dotprod")
+        || !std::arch::is_aarch64_feature_detected!("i8mm")
+    {
+        return false;
+    }
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        // Linux / Android `arch/arm64/include/uapi/asm/hwcap.h`:
+        // HWCAP2_SME = 1 << 23 (base FEAT_SME: rdsvl, smstart/smstop, zero {za}, ld1b, st1w),
+        // HWCAP2_SME_I8I32 = 1 << 26 (int8 widening SMOPA za0.s, z.b, z.b).
+        // Checking SME + SME_I8I32 (without requiring SME2) unlocks hardware SMOPA across
+        // Snapdragon 8 Elite Gen 5 (SM8850), MediaTek Dimensity 9500 (MT6993), AND Tensor G6!
+        const HWCAP2_SME: u64 = 1u64 << 23;
+        const HWCAP2_SME_I8I32: u64 = 1u64 << 26;
+        // SAFETY: `getauxval(AT_HWCAP2)` is a thread-safe libc query returning kernel hwcap bits.
+        let hwcap2 = unsafe { libc::getauxval(libc::AT_HWCAP2) } as u64;
+        (hwcap2 & (HWCAP2_SME | HWCAP2_SME_I8I32)) == (HWCAP2_SME | HWCAP2_SME_I8I32)
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        fn sysctl_flag(name: &std::ffi::CStr) -> bool {
+            let mut val: i32 = 0;
+            let mut size = std::mem::size_of::<i32>();
+            // SAFETY: `sysctlbyname` writes at most `size` bytes into `val`.
+            let rc = unsafe {
+                libc::sysctlbyname(
+                    name.as_ptr(),
+                    (&mut val as *mut i32).cast(),
+                    &mut size,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            rc == 0 && val == 1
+        }
+        // Apple M4/M5 advertises FEAT_SME (which mandates I8I32 SMOPA).
+        sysctl_flag(c"hw.optional.arm.FEAT_SME")
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
+    {
+        false
     }
 }
 
@@ -130,6 +240,9 @@ fn detect_hw_cpu_isa() -> CpuIsa {
     }
     #[cfg(target_arch = "aarch64")]
     {
+        if host_has_arm64_sme2() {
+            return CpuIsa::Arm64Sme2;
+        }
         if std::arch::is_aarch64_feature_detected!("i8mm") {
             return CpuIsa::Arm64NeonI8mm;
         }
@@ -693,7 +806,10 @@ pub fn vec_dot_q8_0_f32(weights: &[u8], activations: &[f32], isa: CpuIsa) -> Res
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON was checked immediately above and buffer lengths were validated.
@@ -868,7 +984,10 @@ pub fn vec_dot_q4_0_f32(q4_bytes: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> 
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON checked immediately above and buffer lengths validated.
@@ -1095,7 +1214,10 @@ fn axpy_q4_0_f32_full_blocks(
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON checked immediately above and `full_blocks` bounds verified.
@@ -1311,7 +1433,10 @@ fn axpy_q8_0_f32_full_blocks(
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON checked immediately above and `full_blocks` bounds verified.
@@ -1520,7 +1645,10 @@ pub fn vec_dot_q6_k_f32(weights: &[u8], activations: &[f32], isa: CpuIsa) -> Res
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON was checked immediately above and buffer lengths were validated.
@@ -1876,7 +2004,10 @@ pub fn dot_f32_slice(a: &[f32], b: &[f32], isa: CpuIsa) -> f32 {
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON was verified immediately above via runtime feature detection.
@@ -2017,7 +2148,10 @@ pub fn axpy_f32_slice(dst: &mut [f32], src: &[f32], scale: f32, isa: CpuIsa) {
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON checked immediately above and slice lengths match.
@@ -2152,7 +2286,10 @@ pub fn scale_f32_slice(dst: &mut [f32], scale: f32, isa: CpuIsa) {
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON checked immediately above.
@@ -2280,7 +2417,10 @@ pub fn axpby_f32_slice(dst: &mut [f32], alpha: f32, src: &[f32], beta: f32, isa:
     {
         if matches!(
             isa,
-            CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
             // SAFETY: NEON checked immediately above and slice lengths match.
@@ -3610,6 +3750,7 @@ mod tests {
     }
 
     fn host_test_isas() -> Vec<CpuIsa> {
+        #[allow(unused_mut)]
         let mut isas = vec![CpuIsa::Scalar];
         #[cfg(target_arch = "x86_64")]
         {
@@ -3658,7 +3799,10 @@ mod tests {
         {
             if matches!(
                 hw,
-                CpuIsa::Arm64Neon | CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm
+                CpuIsa::Arm64Neon
+                    | CpuIsa::Arm64NeonDotProd
+                    | CpuIsa::Arm64NeonI8mm
+                    | CpuIsa::Arm64Sme2
             ) {
                 assert_eq!(resolve_cpu_isa(Some("neon")), CpuIsa::Arm64Neon);
             }

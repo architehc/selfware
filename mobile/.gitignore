@@ -1,0 +1,20 @@
+# Transient Android / Gradle / CMake / Kotlin build caches
+.gradle/
+.kotlin/
+build/
+**/app/build/
+**/app/.cxx/
+
+# Transient SwiftPM / Xcode build & user-state caches
+.build/
+DerivedData/
+**/.swiftpm/xcode/
+*.xcuserstate
+
+# Generated mobile native libraries & XcodeGen projects (rebuilt from source in mobile-ci.yml)
+**/app/src/main/jniLibs/
+**/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework/
+**/SelfwareSubstrateApp/SelfwareSubstrate.xcodeproj/
+
+# Test caches
+.pytest_cache/

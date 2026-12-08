@@ -1,0 +1,604 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-06T12:37:14Z",
+  "target": "browserstack:android:Google Pixel 11 Pro-17.0",
+  "device": "Google Pixel 11 Pro-17.0",
+  "platform": "android",
+  "sdk_int": 37,
+  "session_status": "passed",
+  "non_compose_build_id": "2f8faa5488478b218eb3028d772c172804f0ca85",
+  "non_compose_session_id": "3c81f5a30ab11da716896900a204e4753632aaf5",
+  "compose_build_id": null,
+  "compose_session_id": null,
+  "non_compose_classes": [
+    "design.selfware.substrate.HardwareProbeInstrumentedTest",
+    "design.selfware.substrate.SelfwareNeuralBenchmarkTest"
+  ],
+  "compose_classes": [],
+  "cloud_egress_bytes": 0,
+  "layers": {
+    "unit": {
+      "layer": "unit",
+      "status": "PASS",
+      "passed": 1,
+      "failed": 0,
+      "duration_ms": 0.0,
+      "checks": [
+        {
+          "name": "on_device_dto_parser_and_jni_unit_contracts",
+          "ok": true,
+          "passed": 1
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "visual": {
+      "layer": "visual",
+      "status": "SKIPPED",
+      "passed": 0,
+      "failed": 0,
+      "duration_ms": 0.0,
+      "upstream_bug": "androidx.compose.ui.test.junit4.createAndroidComposeRule (espresso-core:3.6.1) throws NoSuchMethodException: android.hardware.input.InputManager.getInstance() on Android 17 (API 37); Compose UI verified live on API 34/35/36",
+      "checks": [
+        {
+          "name": "live_compose_screen_fit_and_responsive_viewports",
+          "ok": false,
+          "status": "SKIPPED",
+          "classes": [
+            "design.selfware.substrate.SelfwareSubstrateInstrumentedTest",
+            "design.selfware.substrate.ResponsiveViewportComposeTest"
+          ],
+          "reason": "SKIPPED_API37_UPSTREAM_ESPRESSO",
+          "skip_reason": "SKIPPED_API37_UPSTREAM_ESPRESSO"
+        }
+      ],
+      "cloud_egress_bytes": 0,
+      "reason": "SKIPPED_API37_UPSTREAM_ESPRESSO",
+      "skip_reason": "SKIPPED_API37_UPSTREAM_ESPRESSO"
+    },
+    "text": {
+      "layer": "text",
+      "status": "PASS",
+      "passed": 1,
+      "failed": 0,
+      "duration_ms": 0.0,
+      "checks": [
+        {
+          "name": "on_device_voice_text_and_f5_shaping",
+          "ok": true,
+          "passed": 1
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "audio": {
+      "layer": "audio",
+      "status": "PASS",
+      "passed": 1,
+      "failed": 0,
+      "duration_ms": 0.0,
+      "checks": [
+        {
+          "name": "on_device_stt_pcm_and_offline_tts_wav",
+          "ok": true,
+          "passed": 1,
+          "offline_tts_status": "available_wav_verified",
+          "offline_tts_voice_count": 9,
+          "offline_tts_wav_verified": true,
+          "offline_tts_wav_bytes": 46844,
+          "on_device_stt_available": true
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "performance": {
+      "layer": "performance",
+      "status": "PASS",
+      "passed": 1,
+      "failed": 0,
+      "duration_ms": 0.0,
+      "checks": [
+        {
+          "name": "on_device_neural_preflight_energy_and_hal_bench",
+          "ok": true,
+          "passed": 1,
+          "peripheral_hal_metrics": 10,
+          "preflight_records": [
+            {
+              "available_ram_mb": 6409,
+              "cloud_egress_bytes": 0,
+              "device_model": "Pixel 11 Pro",
+              "kv_precision": "Q8_0",
+              "model_id": "functiongemma-270m-it",
+              "peak_rss_mb": 292,
+              "platform": "android",
+              "pre_energy": {
+                "available_ram_mb": 6409,
+                "battery_percent": 87,
+                "battery_temp_c": 19.700000762939453,
+                "charge_counter_uah": 3822500,
+                "charging_source": "usb",
+                "cloud_egress_bytes": 0,
+                "current_avg_ua": -368750,
+                "current_now_ua": -347656,
+                "is_charging": false,
+                "thermal_status": "nominal",
+                "voltage_mv": 4302
+              },
+              "refusal_reason": "GGUF file 'functiongemma-270m-it-UD-Q6_K_XL.gguf' is not present on disk for live execution",
+              "required_ram_mb": 476,
+              "size_bytes": 286162144,
+              "status": "unsupported"
+            },
+            {
+              "available_ram_mb": 6409,
+              "cloud_egress_bytes": 0,
+              "device_model": "Pixel 11 Pro",
+              "kv_precision": "RotatedQ4_0",
+              "model_id": "lfm3-1.7b-gsq-1gb",
+              "peak_rss_mb": 292,
+              "platform": "android",
+              "pre_energy": {
+                "available_ram_mb": 6409,
+                "battery_percent": 87,
+                "battery_temp_c": 19.700000762939453,
+                "charge_counter_uah": 3822500,
+                "charging_source": "usb",
+                "cloud_egress_bytes": 0,
+                "current_avg_ua": -368750,
+                "current_now_ua": -347656,
+                "is_charging": false,
+                "thermal_status": "nominal",
+                "voltage_mv": 4302
+              },
+              "refusal_reason": "GGUFfile 'LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf' is not present on disk for live execution",
+              "required_ram_mb": 1250,
+              "size_bytes": 999984736,
+              "status": "unsupported"
+            },
+            {
+              "available_ram_mb": 6409,
+              "cloud_egress_bytes": 0,
+              "device_model": "Pixel 11 Pro",
+              "kv_precision": "RotatedQ4_0",
+              "model_id": "ternary-bonsai-2.5-27b-ptq1",
+              "peak_rss_mb": 292,
+              "platform": "android",
+              "pre_energy": {
+                "available_ram_mb": 6409,
+                "battery_percent": 87,
+                "battery_temp_c": 19.700000762939453,
+                "charge_counter_uah": 3822500,
+                "charging_source": "usb",
+                "cloud_egress_bytes": 0,
+                "current_avg_ua": -368750,
+                "current_now_ua": -347656,
+                "is_charging": false,
+                "thermal_status": "nominal",
+                "voltage_mv": 4302
+              },
+              "refusal_reason": "GGUF file 'Ternary-Bonsai-2.5-27B-PTQ1_0.gguf' is not present on disk for live execution",
+              "required_ram_mb": 6200,
+              "size_bytes": 5993834848,
+              "status": "unsupported"
+            }
+          ],
+          "os_uid_tx_delta_bytes": 0
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "integration": {
+      "layer": "integration",
+      "status": "PASS",
+      "passed": 6,
+      "failed": 0,
+      "duration_ms": 0.0,
+      "checks": [
+        {
+          "name": "HardwareProbeInstrumentedTest_and_SelfwareNeuralBenchmarkTest",
+          "ok": true,
+          "passed": 6,
+          "classes": [
+            "design.selfware.substrate.HardwareProbeInstrumentedTest",
+            "design.selfware.substrate.SelfwareNeuralBenchmarkTest"
+          ]
+        }
+      ],
+      "cloud_egress_bytes": 0
+    },
+    "e2e": {
+      "layer": "e2e",
+      "status": "PASS",
+      "passed": 6,
+      "failed": 0,
+      "duration_ms": 0.0,
+      "checks": [
+        {
+          "name": "full_cycle_jni_voice_morph_vault_rollback_zero_egress",
+          "ok": true,
+          "passed": 6,
+          "morph": "v2->v1",
+          "compose_ui_note": "Compose UI skipped on API 37 due to upstream Espresso InputManager.getInstance() removal; verified live on API 34/35/36"
+        }
+      ],
+      "cloud_egress_bytes": 0
+    }
+  },
+  "non_compose_probe": {
+    "device_model": "Pixel 11 Pro",
+    "device_manufacturer": "Google",
+    "android_sdk": 37,
+    "platform": "android",
+    "keystore_mode": "hardware_keystore",
+    "device_tier": "tier2_builder_slq1_6_gb",
+    "v1_title": "Migraine & Symptom Tracker",
+    "dispatch": "1",
+    "morph": "v2->v1",
+    "offline_tts_voice_count": 9,
+    "offline_tts_status": "available_wav_verified",
+    "offline_tts_wav_verified": true,
+    "offline_tts_wav_bytes": 46844,
+    "on_device_stt_available": true,
+    "telemetry": {
+      "battery_percent": 87,
+      "is_charging": false,
+      "charging_source": "usb",
+      "thermal_status": "nominal",
+      "power_save_mode": false,
+      "available_ram_mb": 6409,
+      "activity_manager_available_ram_mb": 6409,
+      "total_ram_mb": 11647,
+      "low_memory": false,
+      "available_storage_mb": 210458,
+      "total_storage_mb": 229510,
+      "cloud_egress_bytes": 0,
+      "mem_available_mb": 6409,
+      "battery_temp_c": 19.7,
+      "current_now_ua": -347656,
+      "current_avg_ua": -368750,
+      "charge_counter_uah": 3822500,
+      "voltage_mv": 4302
+    },
+    "peripheral_hal_metrics": 10,
+    "preflight_records": [
+      {
+        "available_ram_mb": 6409,
+        "cloud_egress_bytes": 0,
+        "device_model": "Pixel 11 Pro",
+        "kv_precision": "Q8_0",
+        "model_id": "functiongemma-270m-it",
+        "peak_rss_mb": 292,
+        "platform": "android",
+        "pre_energy": {
+          "available_ram_mb": 6409,
+          "battery_percent": 87,
+          "battery_temp_c": 19.700000762939453,
+          "charge_counter_uah": 3822500,
+          "charging_source": "usb",
+          "cloud_egress_bytes": 0,
+          "current_avg_ua": -368750,
+          "current_now_ua": -347656,
+          "is_charging": false,
+          "thermal_status": "nominal",
+          "voltage_mv": 4302
+        },
+        "refusal_reason": "GGUF file 'functiongemma-270m-it-UD-Q6_K_XL.gguf' is not present on disk for live execution",
+        "required_ram_mb": 476,
+        "size_bytes": 286162144,
+        "status": "unsupported"
+      },
+      {
+        "available_ram_mb": 6409,
+        "cloud_egress_bytes": 0,
+        "device_model": "Pixel 11 Pro",
+        "kv_precision": "RotatedQ4_0",
+        "model_id": "lfm3-1.7b-gsq-1gb",
+        "peak_rss_mb": 292,
+        "platform": "android",
+        "pre_energy": {
+          "available_ram_mb": 6409,
+          "battery_percent": 87,
+          "battery_temp_c": 19.700000762939453,
+          "charge_counter_uah": 3822500,
+          "charging_source": "usb",
+          "cloud_egress_bytes": 0,
+          "current_avg_ua": -368750,
+          "current_now_ua": -347656,
+          "is_charging": false,
+          "thermal_status": "nominal",
+          "voltage_mv": 4302
+        },
+        "refusal_reason": "GGUFfile 'LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf' is not present on disk for live execution",
+        "required_ram_mb": 1250,
+        "size_bytes": 999984736,
+        "status": "unsupported"
+      },
+      {
+        "available_ram_mb": 6409,
+        "cloud_egress_bytes": 0,
+        "device_model": "Pixel 11 Pro",
+        "kv_precision": "RotatedQ4_0",
+        "model_id": "ternary-bonsai-2.5-27b-ptq1",
+        "peak_rss_mb": 292,
+        "platform": "android",
+        "pre_energy": {
+          "available_ram_mb": 6409,
+          "battery_percent": 87,
+          "battery_temp_c": 19.700000762939453,
+          "charge_counter_uah": 3822500,
+          "charging_source": "usb",
+          "cloud_egress_bytes": 0,
+          "current_avg_ua": -368750,
+          "current_now_ua": -347656,
+          "is_charging": false,
+          "thermal_status": "nominal",
+          "voltage_mv": 4302
+        },
+        "refusal_reason": "GGUF file 'Ternary-Bonsai-2.5-27B-PTQ1_0.gguf' is not present on disk for live execution",
+        "required_ram_mb": 6200,
+        "size_bytes": 5993834848,
+        "status": "unsupported"
+      }
+    ],
+    "cloud_egress_bytes": 0,
+    "os_uid_tx_delta_bytes": 0
+  },
+  "device_service_map": {
+    "device_id": "android_pixel_11_pro",
+    "platform": "android",
+    "os_version": "Android 17 (API 37)",
+    "total_ram_mb": 11647,
+    "screen_width_px": 1080,
+    "screen_height_px": 2410,
+    "density_dpi": 420,
+    "interfaces": [
+      {
+        "interface": "audio_mic",
+        "status": "permission_required",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "mic_dictate_local",
+            "category": "voice",
+            "requires_foreground": true,
+            "permission_key": "android.permission.RECORD_AUDIO",
+            "app_builder_hint": "Bind to on-device SpeechRecognizer or 16 kHz PCM capture; never stream audio off-device."
+          },
+          {
+            "tool_name": "audio_decibel_meter",
+            "category": "audio",
+            "requires_foreground": true,
+            "permission_key": "android.permission.RECORD_AUDIO",
+            "app_builder_hint": "Compute local RMS/dBFS acoustic levels from PCM frames in foreground."
+          }
+        ]
+      },
+      {
+        "interface": "audio_speaker",
+        "status": "available",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "tts_speak_offline",
+            "category": "voice",
+            "requires_foreground": false,
+            "permission_key": "none",
+            "app_builder_hint": "Synthesize short progress cues or explicit readouts via offline device TTS voices."
+          }
+        ]
+      },
+      {
+        "interface": "haptics",
+        "status": "available",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "haptic_pulse",
+            "category": "feedback",
+            "requires_foreground": false,
+            "permission_key": "none",
+            "app_builder_hint": "Trigger click, success_pulse, warning_double, or breathing_wave tactile feedback."
+          }
+        ]
+      },
+      {
+        "interface": "camera_optical",
+        "status": "permission_required",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "camera_qr_ocr",
+            "category": "vision",
+            "requires_foreground": true,
+            "permission_key": "android.permission.CAMERA",
+            "app_builder_hint": "Capture local barcode/QR or document OCR text inside the foreground vault."
+          },
+          {
+            "tool_name": "camera_torch_toggle",
+            "category": "vision",
+            "requires_foreground": true,
+            "permission_key": "android.permission.CAMERA",
+            "app_builder_hint": "Toggle local rear LED flashlight when torch hardware is available."
+          }
+        ]
+      },
+      {
+        "interface": "imu_motion",
+        "status": "available",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "imu_motion_sample",
+            "category": "sensors",
+            "requires_foreground": false,
+            "permission_key": "none",
+            "app_builder_hint": "Read local accelerometer, gyroscope, and magnetometer vectors for posture/leveling."
+          }
+        ]
+      },
+      {
+        "interface": "environment_sensors",
+        "status": "available",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "environment_sensor_read",
+            "category": "sensors",
+            "requires_foreground": false,
+            "permission_key": "none",
+            "app_builder_hint": "Read device-present barometer, light, temperature, or humidity via SensorManager."
+          }
+        ],
+        "platform_restriction": "Direct SensorManager access to any device-present barometer, ambient light, proximity, ambient temperature, or relative humidity sensor."
+      },
+      {
+        "interface": "ble_gatt",
+        "status": "permission_required",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "ble_gatt_scan_decode",
+            "category": "wireless",
+            "requires_foreground": false,
+            "permission_key": "android.permission.BLUETOOTH_SCAN+BLUETOOTH_CONNECT",
+            "app_builder_hint": "Scan allowlisted 16/128-bit GATT service UUIDs and decode SIG characteristics locally."
+          }
+        ],
+        "platform_restriction": "Android 12+ requires BLUETOOTH_SCAN (with neverForLocation) and BLUETOOTH_CONNECT runtime permissions; hardware MAC addresses are redacted into opaque handles before reaching Micro-Apps."
+      },
+      {
+        "interface": "nfc_ndef",
+        "status": "disabled_by_user",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "nfc_ndef_read_write",
+            "category": "wireless",
+            "requires_foreground": true,
+            "permission_key": "android.permission.NFC",
+            "app_builder_hint": "Enable foreground NFC ReaderMode for NDEF tag read/write."
+          }
+        ],
+        "platform_restriction": "Direct foreground NfcAdapter.enableReaderMode / NDEF dispatch without a forced modal system sheet when NFC hardware is present."
+      },
+      {
+        "interface": "usb_host",
+        "status": "available",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "usb_host_enumerate_transfer",
+            "category": "wired",
+            "requires_foreground": false,
+            "permission_key": "android.hardware.usb.host+per_device_prompt",
+            "app_builder_hint": "Enumerate VID/PID-allowlisted USB accessories and exchange bounded local frames."
+          }
+        ],
+        "platform_restriction": "Open Android UsbManager Host API supports CDC-ACM serial, HID, MIDI, and vendor-specific bulk/interrupt transfers after per-device user confirmation."
+      },
+      {
+        "interface": "biometric_hsm",
+        "status": "available",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "biometric_vault_gate",
+            "category": "security",
+            "requires_foreground": true,
+            "permission_key": "android.permission.USE_BIOMETRIC",
+            "app_builder_hint": "Gate sensitive vault actions behind StrongBox/Keystore biometric confirmation."
+          }
+        ]
+      },
+      {
+        "interface": "local_gnss",
+        "status": "permission_required",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "gnss_local_fix",
+            "category": "location",
+            "requires_foreground": true,
+            "permission_key": "android.permission.ACCESS_FINE_LOCATION",
+            "app_builder_hint": "Acquire offline satellite GNSS coordinates without network A-GPS exfiltration."
+          }
+        ]
+      },
+      {
+        "interface": "system_telemetry",
+        "status": "available",
+        "observed_source": "live_android_instrumented",
+        "mapped_tools": [
+          {
+            "tool_name": "system_telemetry_read",
+            "category": "diagnostics",
+            "requires_foreground": false,
+            "permission_key": "none",
+            "app_builder_hint": "Read local RAM, thermal state, storage capacity, and battery status."
+          }
+        ],
+        "platform_restriction": "Android exposes ThermalStatus, BatteryManager capacity/temp/current properties, and ActivityManager memory stats (LMK/oom_adj rather than iOS Jetsam)."
+      }
+    ],
+    "saga_specific": [
+      {
+        "service_id": "solana_seed_vault",
+        "display_name": "Solana Seeker Seed Vault",
+        "status": "hardware_absent",
+        "device_family": "Solana Mobile",
+        "mapped_tools": [],
+        "platform_restriction": "Hardware-isolated seed signing (ISeedVaultService); requires Seed Vault user permission."
+      },
+      {
+        "service_id": "solana_teepin",
+        "display_name": "Solana Seeker TEEPIN Attestation",
+        "status": "hardware_absent",
+        "device_family": "Solana Mobile",
+        "mapped_tools": [],
+        "platform_restriction": "TEEPIN hardware-rooted StrongBox/KeyMint attestation is Solana Seeker specific and absent on generic Android/iOS devices."
+      },
+      {
+        "service_id": "solana_dapp_store",
+        "display_name": "Solana Mobile dApp Store",
+        "status": "hardware_absent",
+        "device_family": "Solana Mobile",
+        "mapped_tools": [],
+        "platform_restriction": "Installed on Solana Seeker builds (alongside updater/rewards); absent on stock AOSP/iOS."
+      },
+      {
+        "service_id": "solana_mobile_wallet_adapter",
+        "display_name": "Mobile Wallet Adapter (MWA)",
+        "status": "hardware_absent",
+        "device_family": "Solana Mobile",
+        "mapped_tools": [],
+        "platform_restriction": "Requires a local MWA-compatible wallet handler responding to solana-wallet://v1."
+      }
+    ],
+    "device_model": "Pixel 11 Pro",
+    "manufacturer": "Google",
+    "logical_width": 411.4285583496094,
+    "logical_height": 918.09521484375,
+    "viewport_class": "flagship",
+    "safe_area_top_dp": 65.52381134033203,
+    "safe_area_bottom_dp": 24,
+    "refresh_rate_hz": 60.000003814697266,
+    "airgap_verified": true,
+    "soc_or_platform": "Tensor G6",
+    "voice_probe": {
+      "on_device_stt_available": true,
+      "pcm_16khz_min_buffer_bytes": 3840,
+      "pcm_16khz_supported": true,
+      "tts_init_ok": true,
+      "offline_tts_voice_count": 9,
+      "offline_tts_status": "available",
+      "offline_tts_sample_voices": [
+        "en-us-x-tpf-local",
+        "en-us-x-sfg-local",
+        "en-us-x-iob-local",
+        "en-us-x-iom-local",
+        "en-US-language"
+      ]
+    }
+  }
+}

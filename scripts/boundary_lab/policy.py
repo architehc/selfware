@@ -56,7 +56,7 @@ def run_owned(command, *, timeout, **kwargs):
                     os.killpg(process.pid, signal.SIGTERM)
                 else:
                     process.terminate()
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             try:
                 process.wait(timeout=2)
@@ -66,7 +66,7 @@ def run_owned(command, *, timeout, **kwargs):
             if os.name == "posix":
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     pass
             elif process.poll() is None:
                 process.kill()

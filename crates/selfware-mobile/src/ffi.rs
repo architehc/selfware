@@ -16,22 +16,75 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
+use crate::clarification::{apply_clarification_choice, detect_ambiguity, AmbiguityDomain};
 use crate::engine::{VulkanComputeBackend, VulkanProbeStatus};
-use crate::jepa_predictor::JepaNextStepPredictor;
-use crate::micro_app::{validate_app_id, MicroAppBundle, SwlAction};
-use crate::neural::{
-    neural_runtime_status_json, InferenceMode, MobileNeuralRuntime, NeuralError, NeuralTelemetry,
+use crate::health_diagnostics::{
+    build_capability_json, burn_ephemeral_json, execute_health_interaction, wipe_all_json,
+    DeterministicOverviewBuilder, EncryptedTimelineStore, EphemeralHealthSession,
+    HealthDiagnosticsError, HkdfSha256AesGcmPqAdapter,
 };
-use crate::privacy::{EgressPurpose, PrivacyLedger, PrivacyMode};
-use crate::runtime::{execute_action, render_app_state, ActionDispatchRequest};
+use crate::jepa_predictor::JepaNextStepPredictor;
+use crate::medical_templates::{
+    calculate_pediatric_fever_guidance_with_timing, calculate_polypharmacy_lockout,
+    clinical_math_error_json, execute_confidant_burn, is_layout_locked_app_id,
+    list_medical_template_specs, match_medical_template_from_prompt,
+    normalize_cardiometabolic_unit, parse_clinical_math_request, scan_elder_artifact_payload,
+    select_clinical_model_tier, BurnMode, BurnableSessionTracker, ClinicalMathRequest,
+    ClinicalTierProbeInput, MedicalTemplateError, MedicalTemplateId, PediatricFeverMedication,
+};
+use crate::micro_app::{
+    validate_app_id, validate_micro_app_bundle, AmbientCurveBackdrop, MicroAppBundle, SwlAction,
+};
+use crate::model_compatibility::{
+    evaluate_model_compatibility, parse_normalized_platform, CompatibilityProbeOverride,
+    NormalizedPlatform,
+};
+use crate::neural::{
+    benchmark_local_model, evaluate_catalog_feasibility, is_runtime_ios_simulator,
+    neural_runtime_status_json, read_host_available_ram_mb, read_process_peak_rss_mb,
+    EnergyThermalSnapshot, InferenceMode, MobileNeuralRuntime, ModelBenchmarkRecord, NeuralError,
+    NeuralTelemetry,
+};
+use crate::peripherals::{
+    decode_ble_characteristic_json, decode_bounded_hex, decode_ndef_message,
+    recommend_peripherals_for_prompt, run_peripheral_hal_benchmarks, AdapterPowerState,
+    CameraInventorySummary, DevicePeripheralInventory, InterfaceAvailability, InterfaceStatus,
+    OsPermissionStatus, PeripheralCommand, PeripheralGrant, PeripheralInterface,
+    PeripheralPolicyEngine, PeripheralPolicyError, MAX_NDEF_MESSAGE_BYTES,
+};
+use crate::persona::{
+    get_persona_profile, list_persona_profiles, parse_persona_copy_request_json,
+    render_persona_copy, MascotExpressionState, MascotScreenContext, PersonaCopyRequest, PersonaId,
+};
+use crate::pq_identity::{
+    open_portable_backup, seal_portable_backup, shred_pq_identity_in_vault, verify_pq_signature,
+    verify_swpq_recovery_key, Fips203Fips204PqRecoveryProvider, PqIdentityMaterial,
+    PqPortableBackupEnvelope,
+};
+use crate::privacy::{
+    EgressPurpose, PrivacyLedger, PrivacyMode, HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER,
+};
+use crate::runtime::{
+    current_unix_ms, execute_action_with_peripherals, render_app_state, ActionDispatchRequest,
+    RuntimeError,
+};
+use crate::social_airlock::{
+    prepare_outbound_share, strip_image_metadata_bytes, OutboundShareRequest, SocialAirlockEngine,
+    SocialChannel, SocialFetchRequest, SocialReadOnlyGrant, DEFAULT_MAX_ITEMS_PER_PULL,
+};
 use crate::vault::EncryptedVault;
 use crate::voice_router::{
-    build_or_edit_with_rollback, functiongemma_tool_request_payload, plan_mobile_runtime,
-    probe_host_device_profile, route_voice_intent_deterministic, MobileDeviceProfile,
-    MobileRuntimePlan, MobileToolName, ThermalState,
+    build_or_edit_with_rollback, build_phone_tooling_prompt_with_policy_and_metadata_at,
+    default_mapped_tools_for_interface, functiongemma_tool_request_payload,
+    parse_and_validate_builder_output, plan_mobile_runtime, probe_host_device_profile,
+    resolve_effective_service_map_at, route_voice_intent_deterministic, synthesize_micro_app,
+    DevicePromptMetadata, DeviceServiceMap, InterfaceServiceEntry, MobileDeviceProfile,
+    MobilePlatform, MobileRuntimePlan, MobileToolName, ThermalState, VoiceRouterError,
+    TIER2_BUILDER_MODEL_ID,
 };
+use crate::workspace_scm::WorkspaceScm;
 
 /// C-ABI callback invoked with UTF-8 token chunks during Micro-App synthesis.
 pub type SwMobileTokenCallback = Option<unsafe extern "C" fn(*const c_char, *mut c_void)>;
@@ -80,9 +133,37 @@ struct MobileRuntimeState {
     device_profile: MobileDeviceProfile,
     runtime_plan: MobileRuntimePlan,
     neural: MobileNeuralRuntime,
+    peripherals: PeripheralPolicyEngine,
+    peripheral_inventory: Option<DevicePeripheralInventory>,
+    cached_device_service_map: Option<DeviceServiceMap>,
+    cached_device_metadata: Option<DevicePromptMetadata>,
+    active_persona: PersonaId,
     last_event: LifecycleEvent,
     kv_cache_warm: bool,
     active_model_loaded: bool,
+    latest_energy_snapshot: Option<EnergyThermalSnapshot>,
+    last_benchmark_records: Vec<ModelBenchmarkRecord>,
+    ephemeral_health_session: EphemeralHealthSession,
+    burnable_tracker: BurnableSessionTracker,
+    social_airlock: SocialAirlockEngine,
+}
+
+impl Drop for MobileRuntimeState {
+    fn drop(&mut self) {
+        let _ = self.social_airlock.panic_revoke_and_wipe();
+        if self.burnable_tracker.active_config.is_some() {
+            let _ = execute_confidant_burn(
+                Some(&self.vault),
+                &mut self.neural,
+                &mut self.ephemeral_health_session,
+                &mut self.burnable_tracker,
+            );
+        } else {
+            self.ephemeral_health_session.zeroize();
+            self.burnable_tracker.zeroize();
+            let _ = self.neural.burn_ephemeral();
+        }
+    }
 }
 
 /// Opaque thread-safe handle owned by Swift / Kotlin and destroyed via [`sw_mobile_destroy`].
@@ -144,9 +225,19 @@ pub unsafe extern "C" fn sw_mobile_init(
                 device_profile,
                 runtime_plan,
                 neural,
+                peripherals: PeripheralPolicyEngine::new(),
+                peripheral_inventory: None,
+                cached_device_service_map: None,
+                cached_device_metadata: None,
+                active_persona: PersonaId::default(),
                 last_event: LifecycleEvent::Foreground,
                 kv_cache_warm: false,
                 active_model_loaded: true,
+                latest_energy_snapshot: None,
+                last_benchmark_records: Vec::new(),
+                ephemeral_health_session: EphemeralHealthSession::default(),
+                burnable_tracker: BurnableSessionTracker::default(),
+                social_airlock: SocialAirlockEngine::new(),
             }),
         });
         Box::into_raw(handle)
@@ -166,26 +257,349 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
     json_ffi_boundary(|| {
         let state = lock_handle(handle)?;
         let vulkan_gpu = match VulkanComputeBackend::probe() {
-            VulkanProbeStatus::Available(devs) => json!({
-                "available": devs.iter().any(|d| d.supports_selfware_compute(false)),
-                "devices": devs,
-            }),
+            VulkanProbeStatus::Available(devs) => {
+                let hw_avail = devs.iter().any(|d| d.supports_selfware_compute(false));
+                let parity_selftest = if hw_avail {
+                    #[cfg(unix)]
+                    {
+                        static VULKAN_PARITY_ONCE: std::sync::OnceLock<Result<bool, String>> =
+                            std::sync::OnceLock::new();
+                        match VULKAN_PARITY_ONCE.get_or_init(|| {
+                            VulkanComputeBackend::try_new()
+                                .and_then(|vk| {
+                                    let sg = vk.device_info().should_use_subgroups();
+                                    crate::engine::verify_vulkan_backend_cpu_parity(&vk)?;
+                                    Ok(sg)
+                                })
+                                .map_err(|err| err.to_string())
+                        }) {
+                            Ok(sg) => json!({
+                                "ok": true,
+                                "kernels_verified": 19,
+                                "subgroups_enabled": sg,
+                            }),
+                            Err(err) => json!({ "ok": false, "error": err }),
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        json!({ "ok": false, "error": "non-unix target" })
+                    }
+                } else {
+                    json!({ "ok": false, "skipped": true })
+                };
+                json!({
+                    "available": hw_avail,
+                    "devices": devs,
+                    "parity_selftest": parity_selftest,
+                })
+            }
             VulkanProbeStatus::Unavailable(reason) => json!({
                 "available": false,
                 "reason": reason,
             }),
         };
+        let sme2_available = crate::engine::host_has_arm64_sme2();
+        let sme2_svl_bytes = crate::engine::arm64_sme_svl_bytes();
+        let sme2_selftest = if sme2_available {
+            static SME2_PARITY_ONCE: std::sync::OnceLock<
+                Result<crate::engine::Sme2HardwareSelftest, String>,
+            > = std::sync::OnceLock::new();
+            match SME2_PARITY_ONCE.get_or_init(|| {
+                crate::engine::verify_sme2_hardware_parity().map_err(|err| err.to_string())
+            }) {
+                Ok(r) => json!({
+                    "ok": true,
+                    "svl_bytes": r.svl_bytes,
+                    "formats_verified": r.formats_verified,
+                    "max_abs_diff": r.max_abs_diff,
+                    "iq4_xs_sme2_us": r.iq4_xs_sme2_us,
+                    "iq4_xs_neon_us": r.iq4_xs_neon_us,
+                    "iq4_xs_speedup": r.iq4_xs_speedup,
+                }),
+                Err(err) => json!({ "ok": false, "error": err }),
+            }
+        } else {
+            json!(null)
+        };
+        let cpu_accel = json!({
+            "cpu_isa": crate::engine::detect_cpu_isa().label(),
+            "sme2_available": sme2_available,
+            "sme2_svl_bytes": sme2_svl_bytes,
+            "sme2_selftest": sme2_selftest,
+        });
+        let peripherals_summary = json!({
+            "airgap_verified": state.peripherals.is_airgap_verified(),
+            "active_grants": state.peripherals.active_grants().len(),
+            "audit_entries": state.peripherals.audit_log().len(),
+            "inventory": state.peripheral_inventory,
+        });
+        let platform_str = resolve_effective_platform(&state, None, None)?;
+        let jetsam_mb = if platform_str == "ios" {
+            state
+                .latest_energy_snapshot
+                .as_ref()
+                .and_then(|s| s.jetsam_available_ram_mb)
+                .or_else(crate::engine::ios_available_memory_mb)
+        } else {
+            None
+        };
+        let avail_ram_mb = if platform_str == "ios_simulator" {
+            None
+        } else if platform_str == "ios" {
+            jetsam_mb
+        } else {
+            state
+                .latest_energy_snapshot
+                .as_ref()
+                .and_then(|s| s.available_ram_mb)
+                .or_else(read_host_available_ram_mb)
+                .or(Some(state.device_profile.available_ram_mb))
+        };
+        let energy_snapshot = state
+            .latest_energy_snapshot
+            .clone()
+            .unwrap_or_else(|| EnergyThermalSnapshot::host_baseline(platform_str))
+            .sanitized();
+        let model_feasibility = evaluate_catalog_feasibility(
+            None,
+            platform_str,
+            platform_str,
+            state.device_profile.total_ram_mb,
+            avail_ram_mb,
+            jetsam_mb,
+            state.runtime_plan.max_context_tokens,
+        );
         Ok(json!({
             "ok": true,
             "profile": state.device_profile,
             "plan": state.runtime_plan,
             "neural": neural_runtime_status_json(&state.neural),
+            "cpu_accel": cpu_accel,
             "vulkan_gpu": vulkan_gpu,
+            "peripherals": peripherals_summary,
+            "peak_rss_mb": read_process_peak_rss_mb(),
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            "energy_snapshot": energy_snapshot,
+            "model_feasibility": model_feasibility,
+            "last_benchmark_records": state.last_benchmark_records,
             "lifecycle": LifecycleSnapshot {
                 last_event: state.last_event,
                 kv_cache_warm: state.kv_cache_warm,
                 active_model_loaded: state.active_model_loaded,
             }
+        }))
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct BenchmarkModelRequest {
+    model_id: String,
+    #[serde(default)]
+    model_path: Option<String>,
+    #[serde(default)]
+    device_model: Option<String>,
+    #[serde(default)]
+    platform: Option<String>,
+    #[serde(default)]
+    total_ram_mb: Option<u64>,
+    #[serde(default)]
+    available_ram_mb: Option<u64>,
+    #[serde(default)]
+    jetsam_available_ram_mb: Option<u64>,
+    #[serde(default)]
+    context_len: Option<usize>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    pre_energy: Option<EnergyThermalSnapshot>,
+    #[serde(default)]
+    post_energy: Option<EnergyThermalSnapshot>,
+}
+
+fn resolve_effective_platform(
+    state: &MobileRuntimeState,
+    explicit_platform: Option<&str>,
+    pre_energy: Option<&EnergyThermalSnapshot>,
+) -> Result<&'static str, String> {
+    let is_sim_snapshot = state
+        .latest_energy_snapshot
+        .as_ref()
+        .and_then(|s| s.is_simulator)
+        == Some(true)
+        || pre_energy.and_then(|s| s.is_simulator) == Some(true);
+
+    if let Some(p) = explicit_platform {
+        return match parse_normalized_platform(p)? {
+            NormalizedPlatform::IosSimulator => Ok("ios_simulator"),
+            NormalizedPlatform::Ios => {
+                if is_runtime_ios_simulator() || is_sim_snapshot {
+                    Ok("ios_simulator")
+                } else {
+                    Ok("ios")
+                }
+            }
+            NormalizedPlatform::AndroidEmulator => Ok("android_emulator"),
+            NormalizedPlatform::Android => {
+                if is_sim_snapshot {
+                    Ok("android_emulator")
+                } else {
+                    Ok("android")
+                }
+            }
+            NormalizedPlatform::MacOs => Ok("macos"),
+            NormalizedPlatform::Linux => Ok("linux"),
+        };
+    }
+    if is_runtime_ios_simulator() {
+        return Ok("ios_simulator");
+    }
+    if is_sim_snapshot {
+        return Ok(match state.device_profile.platform {
+            MobilePlatform::Android => "android_emulator",
+            MobilePlatform::Ios | MobilePlatform::MacOsSimulator | MobilePlatform::LinuxHost => {
+                "ios_simulator"
+            }
+        });
+    }
+    Ok(match state.device_profile.platform {
+        MobilePlatform::Ios => "ios",
+        MobilePlatform::Android => "android",
+        MobilePlatform::MacOsSimulator => "macos",
+        MobilePlatform::LinuxHost => "linux",
+    })
+}
+
+/// Record the latest native OS battery/current/thermal/RAM snapshot inside `MobileRuntimeState`.
+///
+/// Enforces the `cloud_egress_bytes == 0` invariant and returns `{ "ok": true, "snapshot": ... }`.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `snapshot_json_utf8` must be a valid NUL-terminated UTF-8 JSON string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
+    handle: *mut SwMobileHandle,
+    snapshot_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let raw = read_c_str(snapshot_json_utf8)?;
+        let snapshot: EnergyThermalSnapshot = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid EnergyThermalSnapshot JSON: {e}"))?;
+        let sanitized = snapshot.sanitized();
+        state.latest_energy_snapshot = Some(sanitized.clone());
+        Ok(json!({
+            "ok": true,
+            "snapshot": sanitized,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Evaluate feasibility and (when feasible and GGUF weights exist on disk) benchmark a local
+/// model (`functiongemma-270m-it`, `lfm3-1.7b-gsq-1gb`, `lfm3-1.7b-gsq-slq`,
+/// `ternary-bonsai-2.5-27b-ptq1`, or `inkling-2-mini-gsq-rco-q2k-xl`).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_benchmark_model_json(
+    handle: *mut SwMobileHandle,
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let raw = read_c_str(request_json_utf8)?;
+        let req: BenchmarkModelRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid benchmark request JSON: {e}"))?;
+
+        let platform_str =
+            resolve_effective_platform(&state, req.platform.as_deref(), req.pre_energy.as_ref())?;
+        let total_ram_mb = req
+            .total_ram_mb
+            .unwrap_or(state.device_profile.total_ram_mb);
+        let jetsam_mb = if platform_str == "ios" {
+            req.jetsam_available_ram_mb
+                .or_else(|| {
+                    req.pre_energy
+                        .as_ref()
+                        .and_then(|s| s.jetsam_available_ram_mb)
+                })
+                .or_else(|| {
+                    state
+                        .latest_energy_snapshot
+                        .as_ref()
+                        .and_then(|s| s.jetsam_available_ram_mb)
+                })
+                .or_else(crate::engine::ios_available_memory_mb)
+        } else {
+            None
+        };
+        let avail_ram_mb = if platform_str == "ios_simulator" {
+            None
+        } else if platform_str == "ios" {
+            jetsam_mb
+        } else {
+            req.available_ram_mb
+                .or_else(|| req.pre_energy.as_ref().and_then(|s| s.available_ram_mb))
+                .or_else(|| {
+                    state
+                        .latest_energy_snapshot
+                        .as_ref()
+                        .and_then(|s| s.available_ram_mb)
+                })
+                .or_else(read_host_available_ram_mb)
+                .or(Some(state.device_profile.available_ram_mb))
+        };
+        let device_model = req
+            .device_model
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(platform_str);
+        let pre_energy = req
+            .pre_energy
+            .or_else(|| state.latest_energy_snapshot.clone());
+        let post_energy = req.post_energy;
+        let model_path = req
+            .model_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(Path::new);
+
+        let record = benchmark_local_model(
+            &req.model_id,
+            model_path,
+            device_model,
+            platform_str,
+            total_ram_mb,
+            avail_ram_mb,
+            jetsam_mb,
+            req.context_len.unwrap_or(4_096),
+            req.prompt
+                .as_deref()
+                .unwrap_or("Respond briefly with two words: Local ready."),
+            req.max_tokens.unwrap_or(24),
+            pre_energy,
+            post_energy,
+        );
+        if let Some(post) = record.post_energy.clone() {
+            state.latest_energy_snapshot = Some(post);
+        }
+        state.last_benchmark_records.push(record.clone());
+        if state.last_benchmark_records.len() > 32 {
+            let drain = state.last_benchmark_records.len() - 32;
+            state.last_benchmark_records.drain(0..drain);
+        }
+        Ok(json!({
+            "ok": true,
+            "record": record,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
         }))
     })
 }
@@ -242,7 +656,8 @@ pub unsafe extern "C" fn sw_mobile_route_voice_intent(
     transcript_utf8: *const c_char,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
-        let state = lock_handle(handle)?;
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
         let transcript = read_c_str(transcript_utf8)?;
         if transcript.trim().is_empty() {
             return Err("transcript must not be empty".to_string());
@@ -287,6 +702,7 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
 ) -> *mut c_char {
     json_ffi_boundary(|| {
         let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
         let transcript = read_c_str(transcript_utf8)?;
         if transcript.trim().is_empty() {
             return Err("transcript_utf8 must not be empty".to_string());
@@ -312,6 +728,10 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
 
         let tool = route_outcome.command.tool;
         let args = route_outcome.command.arguments.clone();
+        let active_persona = state.active_persona;
+        let is_airgapped = state.ledger.is_airgapped();
+        let router_neural_live =
+            route_outcome.telemetry.inference_mode == InferenceMode::NeuralLive;
 
         match tool {
             MobileToolName::CreateMicroApp => {
@@ -320,6 +740,66 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
                     .and_then(Value::as_str)
                     .filter(|s| s.trim().len() >= transcript.trim().len())
                     .unwrap_or(transcript);
+
+                if let Some(tid) = match_medical_template_from_prompt(prompt) {
+                    let app_id = tid.as_str();
+                    if is_layout_locked_app_id(app_id) && state.vault.load_bundle(app_id).is_ok() {
+                        if active_app_id != Some(app_id)
+                            && is_canonical_template_launch_prompt(prompt, tid)
+                        {
+                            let envelope = state
+                                .vault
+                                .load_bundle_envelope(app_id)
+                                .map_err(|e| e.to_string())?;
+                            let data = state.vault.load_data(app_id).map_err(|e| e.to_string())?;
+                            let snapshot_versions = state
+                                .vault
+                                .list_snapshot_versions(app_id)
+                                .map_err(|e| e.to_string())?;
+                            let rendered_state =
+                                render_app_state(&envelope.bundle, &data, None, None);
+                            let builder_telemetry = NeuralTelemetry::deterministic_fallback(
+                                "deterministic-local-builder",
+                                "layout_lock preserved existing frozen template".to_string(),
+                            );
+                            let persona_out = render_persona_copy(
+                                active_persona,
+                                &PersonaCopyRequest {
+                                    persona_id: Some(active_persona),
+                                    screen: MascotScreenContext::MicroApp,
+                                    state: MascotExpressionState::Success,
+                                    active_app_title: Some(envelope.bundle.title.clone()),
+                                    active_peripheral: None,
+                                    user_transcript: Some(transcript.to_string()),
+                                    is_airgapped,
+                                    is_neural_live: false,
+                                },
+                            );
+                            return Ok(json!({
+                                "ok": true,
+                                "tool": tool,
+                                "inference_mode": InferenceMode::DeterministicFallback,
+                                "command": route_outcome.command,
+                                "router_telemetry": route_outcome.telemetry,
+                                "builder_telemetry": builder_telemetry,
+                                "bundle": envelope.bundle,
+                                "manifest_swl": envelope.manifest_swl,
+                                "snapshot_versions": snapshot_versions,
+                                "rendered_state": rendered_state,
+                                "persona_id": persona_out.persona_id,
+                                "persona_caption": persona_out.caption,
+                            }));
+                        }
+                        return Ok(json!({
+                            "ok": false,
+                            "tool": tool,
+                            "app_id": app_id,
+                            "error": format!("layout_lock enforced: micro-app '{app_id}' layout is frozen and cannot be mutated"),
+                            "error_code": "layout_locked",
+                            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                        }));
+                    }
+                }
 
                 let (bundle, builder_telemetry) = synthesize_and_persist_via_runtime(
                     &mut state, prompt, None, on_token, user_data,
@@ -344,6 +824,19 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
                 } else {
                     InferenceMode::DeterministicFallback
                 };
+                let persona_out = render_persona_copy(
+                    active_persona,
+                    &PersonaCopyRequest {
+                        persona_id: Some(active_persona),
+                        screen: MascotScreenContext::MicroApp,
+                        state: MascotExpressionState::Success,
+                        active_app_title: Some(envelope.bundle.title.clone()),
+                        active_peripheral: None,
+                        user_transcript: Some(transcript.to_string()),
+                        is_airgapped,
+                        is_neural_live: overall_mode == InferenceMode::NeuralLive,
+                    },
+                );
 
                 Ok(json!({
                     "ok": true,
@@ -356,6 +849,8 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
                     "manifest_swl": envelope.manifest_swl,
                     "snapshot_versions": snapshot_versions,
                     "rendered_state": rendered_state,
+                    "persona_id": persona_out.persona_id,
+                    "persona_caption": persona_out.caption,
                 }))
             }
             MobileToolName::EditMicroApp => {
@@ -374,6 +869,16 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
                     .vault
                     .load_bundle(&target_id)
                     .map_err(|e| e.to_string())?;
+                if is_layout_locked_app_id(&existing.id) {
+                    return Ok(json!({
+                        "ok": false,
+                        "tool": tool,
+                        "app_id": existing.id,
+                        "error": format!("layout_lock enforced: micro-app '{}' layout is frozen and cannot be mutated", existing.id),
+                        "error_code": "layout_locked",
+                        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                    }));
+                }
 
                 let (bundle, builder_telemetry) = synthesize_and_persist_via_runtime(
                     &mut state,
@@ -402,6 +907,19 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
                 } else {
                     InferenceMode::DeterministicFallback
                 };
+                let persona_out = render_persona_copy(
+                    active_persona,
+                    &PersonaCopyRequest {
+                        persona_id: Some(active_persona),
+                        screen: MascotScreenContext::MicroApp,
+                        state: MascotExpressionState::Success,
+                        active_app_title: Some(envelope.bundle.title.clone()),
+                        active_peripheral: None,
+                        user_transcript: Some(transcript.to_string()),
+                        is_airgapped,
+                        is_neural_live: overall_mode == InferenceMode::NeuralLive,
+                    },
+                );
 
                 Ok(json!({
                     "ok": true,
@@ -414,6 +932,8 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
                     "manifest_swl": envelope.manifest_swl,
                     "snapshot_versions": snapshot_versions,
                     "rendered_state": rendered_state,
+                    "persona_id": persona_out.persona_id,
+                    "persona_caption": persona_out.caption,
                 }))
             }
             MobileToolName::RunMicroAppAction => {
@@ -455,19 +975,71 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
                     search_query: None,
                     active_tab: None,
                 };
-                let action_result = execute_action(&state.vault, &bundle, &dispatch_req)
-                    .map_err(|e| e.to_string())?;
+                let is_foreground = state.last_event != LifecycleEvent::Background;
+                let privacy_mode = state.ledger.privacy_mode;
+                let action_outcome = {
+                    let MobileRuntimeState {
+                        ref vault,
+                        ref mut peripherals,
+                        ..
+                    } = *state;
+                    execute_action_with_peripherals(
+                        vault,
+                        &bundle,
+                        &dispatch_req,
+                        Some(peripherals),
+                        current_unix_ms(),
+                        is_foreground,
+                        privacy_mode,
+                    )
+                };
+                match action_outcome {
+                    Ok(action_result) => {
+                        let persona_out = render_persona_copy(
+                            active_persona,
+                            &PersonaCopyRequest {
+                                persona_id: Some(active_persona),
+                                screen: MascotScreenContext::MicroApp,
+                                state: MascotExpressionState::Success,
+                                active_app_title: Some(bundle.title.clone()),
+                                active_peripheral: None,
+                                user_transcript: Some(transcript.to_string()),
+                                is_airgapped,
+                                is_neural_live: router_neural_live,
+                            },
+                        );
 
-                Ok(json!({
-                    "ok": true,
-                    "tool": tool,
-                    "inference_mode": route_outcome.telemetry.inference_mode,
-                    "command": route_outcome.command,
-                    "router_telemetry": route_outcome.telemetry,
-                    "action_result": action_result,
-                    "rendered_state": action_result.rendered_state,
-                    "spoken_reply": action_result.spoken_reply,
-                }))
+                        Ok(json!({
+                            "ok": true,
+                            "tool": tool,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "action_result": action_result,
+                            "rendered_state": action_result.rendered_state,
+                            "spoken_reply": action_result.spoken_reply,
+                            "persona_id": persona_out.persona_id,
+                            "persona_caption": persona_out.caption,
+                        }))
+                    }
+                    Err(RuntimeError::PeripheralPolicy(ref perr)) => Ok(json!({
+                        "ok": false,
+                        "error": perr.to_string(),
+                        "error_code": perr.reason_code(),
+                        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                    })),
+                    Err(RuntimeError::FirewallBlocked {
+                        ref reason_code,
+                        ref message,
+                        ..
+                    }) => Ok(json!({
+                        "ok": false,
+                        "error": message,
+                        "error_code": reason_code,
+                        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                    })),
+                    Err(err) => Err(err.to_string()),
+                }
             }
             MobileToolName::RollbackMicroApp => {
                 let target_id = resolve_existing_app_id(
@@ -500,6 +1072,19 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
                     .list_snapshot_versions(&target_id)
                     .map_err(|e| e.to_string())?;
                 let rendered_state = render_app_state(&restored, &data, None, None);
+                let persona_out = render_persona_copy(
+                    active_persona,
+                    &PersonaCopyRequest {
+                        persona_id: Some(active_persona),
+                        screen: MascotScreenContext::MicroApp,
+                        state: MascotExpressionState::Success,
+                        active_app_title: Some(restored.title.clone()),
+                        active_peripheral: None,
+                        user_transcript: Some(transcript.to_string()),
+                        is_airgapped,
+                        is_neural_live: router_neural_live,
+                    },
+                );
 
                 Ok(json!({
                     "ok": true,
@@ -511,17 +1096,36 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
                     "bundle": restored,
                     "snapshot_versions": snapshot_versions,
                     "rendered_state": rendered_state,
+                    "persona_id": persona_out.persona_id,
+                    "persona_caption": persona_out.caption,
                 }))
             }
-            MobileToolName::CheckPrivacyLedger => Ok(json!({
-                "ok": true,
-                "tool": tool,
-                "inference_mode": route_outcome.telemetry.inference_mode,
-                "command": route_outcome.command,
-                "router_telemetry": route_outcome.telemetry,
-                "airgapped": state.ledger.is_airgapped(),
-                "ledger": state.ledger,
-            })),
+            MobileToolName::CheckPrivacyLedger => {
+                let persona_out = render_persona_copy(
+                    active_persona,
+                    &PersonaCopyRequest {
+                        persona_id: Some(active_persona),
+                        screen: MascotScreenContext::PrivacyLedger,
+                        state: MascotExpressionState::Success,
+                        active_app_title: None,
+                        active_peripheral: None,
+                        user_transcript: Some(transcript.to_string()),
+                        is_airgapped,
+                        is_neural_live: router_neural_live,
+                    },
+                );
+                Ok(json!({
+                    "ok": true,
+                    "tool": tool,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "command": route_outcome.command,
+                    "router_telemetry": route_outcome.telemetry,
+                    "airgapped": is_airgapped,
+                    "ledger": state.ledger,
+                    "persona_id": persona_out.persona_id,
+                    "persona_caption": persona_out.caption,
+                }))
+            }
             MobileToolName::SwitchModelTier => {
                 let requested_tier = args
                     .get("tier")
@@ -531,6 +1135,20 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
                     let _ = state.neural.on_memory_warning();
                     state.active_model_loaded = state.neural.is_router_loaded();
                 }
+                let neural_status = neural_runtime_status_json(&state.neural);
+                let persona_out = render_persona_copy(
+                    active_persona,
+                    &PersonaCopyRequest {
+                        persona_id: Some(active_persona),
+                        screen: MascotScreenContext::Models,
+                        state: MascotExpressionState::Success,
+                        active_app_title: None,
+                        active_peripheral: None,
+                        user_transcript: Some(transcript.to_string()),
+                        is_airgapped,
+                        is_neural_live: router_neural_live,
+                    },
+                );
                 Ok(json!({
                     "ok": true,
                     "tool": tool,
@@ -538,7 +1156,9 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
                     "command": route_outcome.command,
                     "router_telemetry": route_outcome.telemetry,
                     "requested_tier": requested_tier,
-                    "neural": neural_runtime_status_json(&state.neural),
+                    "neural": neural_status,
+                    "persona_id": persona_out.persona_id,
+                    "persona_caption": persona_out.caption,
                 }))
             }
             MobileToolName::PairLanNode => {
@@ -550,24 +1170,58 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
                     .ledger
                     .authorize_network_egress(endpoint, EgressPurpose::LanPairing)
                 {
-                    Ok(()) => Ok(json!({
-                        "ok": true,
-                        "tool": tool,
-                        "inference_mode": route_outcome.telemetry.inference_mode,
-                        "command": route_outcome.command,
-                        "router_telemetry": route_outcome.telemetry,
-                        "paired_endpoint": endpoint,
-                        "ledger": state.ledger,
-                    })),
-                    Err(err) => Ok(json!({
-                        "ok": false,
-                        "tool": tool,
-                        "inference_mode": route_outcome.telemetry.inference_mode,
-                        "command": route_outcome.command,
-                        "router_telemetry": route_outcome.telemetry,
-                        "error": err.to_string(),
-                        "ledger": state.ledger,
-                    })),
+                    Ok(()) => {
+                        let persona_out = render_persona_copy(
+                            active_persona,
+                            &PersonaCopyRequest {
+                                persona_id: Some(active_persona),
+                                screen: MascotScreenContext::PrivacyLedger,
+                                state: MascotExpressionState::Success,
+                                active_app_title: None,
+                                active_peripheral: None,
+                                user_transcript: Some(transcript.to_string()),
+                                is_airgapped: state.ledger.is_airgapped(),
+                                is_neural_live: router_neural_live,
+                            },
+                        );
+                        Ok(json!({
+                            "ok": true,
+                            "tool": tool,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "paired_endpoint": endpoint,
+                            "ledger": state.ledger,
+                            "persona_id": persona_out.persona_id,
+                            "persona_caption": persona_out.caption,
+                        }))
+                    }
+                    Err(err) => {
+                        let persona_out = render_persona_copy(
+                            active_persona,
+                            &PersonaCopyRequest {
+                                persona_id: Some(active_persona),
+                                screen: MascotScreenContext::PrivacyLedger,
+                                state: MascotExpressionState::SkepticalError,
+                                active_app_title: None,
+                                active_peripheral: None,
+                                user_transcript: Some(transcript.to_string()),
+                                is_airgapped: state.ledger.is_airgapped(),
+                                is_neural_live: router_neural_live,
+                            },
+                        );
+                        Ok(json!({
+                            "ok": false,
+                            "tool": tool,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "error": err.to_string(),
+                            "ledger": state.ledger,
+                            "persona_id": persona_out.persona_id,
+                            "persona_caption": persona_out.caption,
+                        }))
+                    }
                 }
             }
         }
@@ -590,21 +1244,59 @@ pub unsafe extern "C" fn sw_mobile_dispatch_action(
     action_payload_json_utf8: *const c_char,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
-        let state = lock_handle(handle)?;
+        let mut state = lock_handle(handle)?;
         let app_id = read_c_str(app_id_utf8)?;
         validate_app_id(app_id).map_err(|e| e.to_string())?;
         let payload_str = read_c_str(action_payload_json_utf8)?;
         let req: ActionDispatchRequest = serde_json::from_str(payload_str)
             .map_err(|e| format!("invalid action payload JSON: {e}"))?;
+        enforce_burnable_ttl_if_expired(&mut state);
         let bundle = state.vault.load_bundle(app_id).map_err(|e| e.to_string())?;
-        let result = execute_action(&state.vault, &bundle, &req).map_err(|e| e.to_string())?;
-        Ok(json!({
-            "ok": true,
-            "result": result,
-            "rendered_state": result.rendered_state,
-            "spoken_reply": result.spoken_reply,
-            "export_path": result.export_path,
-        }))
+        let is_foreground = state.last_event != LifecycleEvent::Background;
+        let privacy_mode = state.ledger.privacy_mode;
+        let outcome = {
+            let MobileRuntimeState {
+                ref vault,
+                ref mut peripherals,
+                ..
+            } = *state;
+            execute_action_with_peripherals(
+                vault,
+                &bundle,
+                &req,
+                Some(peripherals),
+                current_unix_ms(),
+                is_foreground,
+                privacy_mode,
+            )
+        };
+        match outcome {
+            Ok(result) => Ok(json!({
+                "ok": true,
+                "result": result,
+                "rendered_state": result.rendered_state,
+                "spoken_reply": result.spoken_reply,
+                "export_path": result.export_path,
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            })),
+            Err(RuntimeError::PeripheralPolicy(perr)) => Ok(json!({
+                "ok": false,
+                "error": perr.to_string(),
+                "error_code": perr.reason_code(),
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            })),
+            Err(RuntimeError::FirewallBlocked {
+                reason_code,
+                message,
+                ..
+            }) => Ok(json!({
+                "ok": false,
+                "error": message,
+                "error_code": reason_code,
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            })),
+            Err(err) => Err(err.to_string()),
+        }
     })
 }
 
@@ -634,6 +1326,7 @@ pub unsafe extern "C" fn sw_mobile_build_or_edit_micro_app(
 ) -> *mut c_char {
     json_ffi_boundary(|| {
         let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
         let prompt = read_c_str(prompt_utf8)?;
         let target_app_id = read_optional_c_str(target_app_id_utf8)?;
         let neural_override = read_optional_c_str(neural_bundle_json_utf8)?;
@@ -642,40 +1335,84 @@ pub unsafe extern "C" fn sw_mobile_build_or_edit_micro_app(
             return Err("prompt or neural_bundle_json_utf8 must be provided".to_string());
         }
 
-        let (bundle, inference_mode, builder_telemetry) =
-            if neural_override.is_none() && state.neural.has_builder() {
-                let existing = match target_app_id {
-                    Some(id) => {
-                        validate_app_id(id).map_err(|e| e.to_string())?;
-                        Some(state.vault.load_bundle(id).map_err(|e| e.to_string())?)
-                    }
-                    None => None,
-                };
-                let (b, telemetry) = synthesize_and_persist_via_runtime(
-                    &mut state,
-                    prompt,
-                    existing.as_ref(),
-                    on_token,
-                    user_data,
-                )?;
-                let mode = telemetry.inference_mode;
-                (b, mode, Some(telemetry))
+        if let Some(id) = target_app_id {
+            let trimmed_id = id.trim();
+            validate_app_id(trimmed_id).map_err(|e| e.to_string())?;
+            if is_layout_locked_app_id(trimmed_id) && state.vault.load_bundle(trimmed_id).is_ok() {
+                return Ok(json!({
+                    "ok": false,
+                    "app_id": trimmed_id,
+                    "error": format!("layout_lock enforced: micro-app '{trimmed_id}' layout is frozen and cannot be mutated"),
+                    "error_code": "layout_locked",
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }));
+            }
+        } else {
+            let candidate_id = if let Some(raw) = neural_override {
+                parse_and_validate_builder_output(raw, state.ledger.privacy_mode)
+                    .ok()
+                    .map(|b| b.id)
             } else {
-                let mut callback_adapter = |chunk: &str| {
-                    invoke_token_cb(on_token, user_data, chunk);
-                };
-                let privacy_mode = state.ledger.privacy_mode;
-                let b = build_or_edit_with_rollback(
-                    &state.vault,
-                    privacy_mode,
-                    prompt,
-                    target_app_id,
-                    neural_override,
-                    on_token.map(|_| &mut callback_adapter as &mut dyn FnMut(&str)),
-                )
-                .map_err(|e| e.to_string())?;
-                (b, InferenceMode::DeterministicFallback, None)
+                Some(synthesize_micro_app(prompt, None, TIER2_BUILDER_MODEL_ID).id)
             };
+            if let Some(cid) = candidate_id {
+                if is_layout_locked_app_id(&cid) && state.vault.load_bundle(&cid).is_ok() {
+                    return Ok(json!({
+                        "ok": false,
+                        "app_id": cid,
+                        "error": format!("layout_lock enforced: micro-app '{cid}' layout is frozen and cannot be mutated"),
+                        "error_code": "layout_locked",
+                        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                    }));
+                }
+            }
+        }
+
+        let (bundle, inference_mode, builder_telemetry) = if neural_override.is_none()
+            && state.neural.has_builder()
+        {
+            let existing = match target_app_id {
+                Some(id) => {
+                    validate_app_id(id).map_err(|e| e.to_string())?;
+                    Some(state.vault.load_bundle(id).map_err(|e| e.to_string())?)
+                }
+                None => None,
+            };
+            let (b, telemetry) = synthesize_and_persist_via_runtime(
+                &mut state,
+                prompt,
+                existing.as_ref(),
+                on_token,
+                user_data,
+            )?;
+            let mode = telemetry.inference_mode;
+            (b, mode, Some(telemetry))
+        } else {
+            let mut callback_adapter = |chunk: &str| {
+                invoke_token_cb(on_token, user_data, chunk);
+            };
+            let privacy_mode = state.ledger.privacy_mode;
+            match build_or_edit_with_rollback(
+                &state.vault,
+                privacy_mode,
+                prompt,
+                target_app_id,
+                neural_override,
+                on_token.map(|_| &mut callback_adapter as &mut dyn FnMut(&str)),
+            ) {
+                Ok(b) => (b, InferenceMode::DeterministicFallback, None),
+                Err(VoiceRouterError::LayoutLocked { app_id }) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "app_id": app_id,
+                        "error": format!("layout_lock enforced: micro-app '{app_id}' layout is frozen and cannot be mutated"),
+                        "error_code": "layout_locked",
+                        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                    }));
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        };
 
         state.kv_cache_warm = true;
         let envelope = state
@@ -714,7 +1451,8 @@ pub unsafe extern "C" fn sw_mobile_list_micro_apps_json(
     handle: *mut SwMobileHandle,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
-        let state = lock_handle(handle)?;
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
         let apps = state.vault.list_summaries().map_err(|e| e.to_string())?;
         Ok(json!({
             "ok": true,
@@ -736,9 +1474,10 @@ pub unsafe extern "C" fn sw_mobile_get_micro_app_json(
     app_id_utf8: *const c_char,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
-        let state = lock_handle(handle)?;
+        let mut state = lock_handle(handle)?;
         let app_id = read_c_str(app_id_utf8)?;
         validate_app_id(app_id).map_err(|e| e.to_string())?;
+        enforce_burnable_ttl_if_expired(&mut state);
         let envelope = state
             .vault
             .load_bundle_envelope(app_id)
@@ -774,7 +1513,8 @@ pub unsafe extern "C" fn sw_mobile_rollback_micro_app(
     target_version: u64,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
-        let state = lock_handle(handle)?;
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
         let app_id = read_c_str(app_id_utf8)?;
         validate_app_id(app_id).map_err(|e| e.to_string())?;
         let restored = if target_version == 0 {
@@ -856,11 +1596,41 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
                 }
             }
             LifecycleEvent::Background => {
-                let _ = state.neural.on_background();
+                let MobileRuntimeState {
+                    ref vault,
+                    ref mut neural,
+                    ref mut ephemeral_health_session,
+                    ref mut burnable_tracker,
+                    ref mut social_airlock,
+                    ..
+                } = *state;
+                let _ = neural.on_background();
+                let _ = execute_confidant_burn(
+                    Some(vault),
+                    neural,
+                    ephemeral_health_session,
+                    burnable_tracker,
+                );
+                if social_airlock.should_clear_on_background() {
+                    let _ = social_airlock.clear_quarantine_only();
+                }
                 state.kv_cache_warm = false;
             }
             LifecycleEvent::MemoryWarning => {
-                let _ = state.neural.on_memory_warning();
+                let MobileRuntimeState {
+                    ref vault,
+                    ref mut neural,
+                    ref mut ephemeral_health_session,
+                    ref mut burnable_tracker,
+                    ..
+                } = *state;
+                let _ = neural.on_memory_warning();
+                let _ = execute_confidant_burn(
+                    Some(vault),
+                    neural,
+                    ephemeral_health_session,
+                    burnable_tracker,
+                );
                 state.kv_cache_warm = false;
                 state.active_model_loaded = false;
                 state.device_profile.available_ram_mb =
@@ -902,7 +1672,8 @@ pub unsafe extern "C" fn sw_mobile_jepa_suggest_next_steps(
     top_k: u32,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
-        let state = lock_handle(handle)?;
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
         let transcript = if transcript_utf8.is_null() {
             ""
         } else {
@@ -933,6 +1704,743 @@ pub unsafe extern "C" fn sw_mobile_jepa_suggest_next_steps(
         Ok(json!({
             "ok": true,
             "report": report
+        }))
+    })
+}
+
+/// Update the runtime's cached native hardware peripheral inventory reported by iOS or Android.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `inventory_json_utf8` must be a valid NUL-terminated UTF-8 JSON encoding
+///   [`DevicePeripheralInventory`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_peripherals_update_inventory(
+    handle: *mut SwMobileHandle,
+    inventory_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let raw = read_c_str(inventory_json_utf8)?;
+        let val: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid peripheral inventory JSON: {e}"))?;
+
+        let has_seeker_field = val.get("seeker_specific").is_some()
+            || val.get("saga_specific").is_some()
+            || val.get("solana_mobile_specific").is_some();
+
+        let (inventory, mapped, meta) = if !has_seeker_field {
+            if let Ok(inv) = serde_json::from_value::<DevicePeripheralInventory>(val.clone()) {
+                let device_id = val
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("mobile-device");
+                let device_model = val
+                    .get("device_model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let total_ram_mb = val
+                    .get("total_ram_mb")
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v > 0)
+                    .unwrap_or(state.device_profile.total_ram_mb);
+                let screen_width_px = val
+                    .get("screen_width_px")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let screen_height_px = val
+                    .get("screen_height_px")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let density_dpi = val
+                    .get("density_dpi")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let mapped = DeviceServiceMap::from_inventory(
+                    device_id,
+                    device_model,
+                    &inv,
+                    total_ram_mb,
+                    screen_width_px,
+                    screen_height_px,
+                    density_dpi,
+                );
+                let meta = DevicePromptMetadata::from_json_value(&val);
+                (inv, mapped, meta)
+            } else {
+                let mut map = DeviceServiceMap::from_json_value(&val)
+                    .map_err(|e| format!("invalid peripheral inventory JSON: {e}"))?;
+                if map.total_ram_mb == 0 {
+                    map.total_ram_mb = state.device_profile.total_ram_mb;
+                }
+                let airgap_verified = val
+                    .get("airgap_verified")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| state.peripherals.is_airgap_verified());
+                let inv = inventory_from_service_map(&map, airgap_verified);
+                let meta = DevicePromptMetadata::from_json_value(&val);
+                (inv, map, meta)
+            }
+        } else {
+            let mut map = DeviceServiceMap::from_json_value(&val)
+                .map_err(|e| format!("invalid peripheral inventory JSON: {e}"))?;
+            if map.total_ram_mb == 0 {
+                map.total_ram_mb = state.device_profile.total_ram_mb;
+            }
+            let airgap_verified = val
+                .get("airgap_verified")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| state.peripherals.is_airgap_verified());
+            let inv = inventory_from_service_map(&map, airgap_verified);
+            let meta = DevicePromptMetadata::from_json_value(&val);
+            (inv, map, meta)
+        };
+
+        let available = inventory.available_interfaces();
+        let total = inventory.interfaces.len();
+        state.cached_device_service_map = Some(mapped);
+        state.cached_device_metadata = Some(meta);
+        state.peripheral_inventory = Some(inventory);
+        Ok(json!({
+            "ok": true,
+            "interfaces_reported": total,
+            "available_interfaces": available,
+            "airgap_verified": state.peripherals.is_airgap_verified()
+        }))
+    })
+}
+
+/// Authorize a zero-trust peripheral capability grant for a Micro-App.
+///
+/// Enforces mandatory user confirmation (`user_confirmed == true`) for all sensitive
+/// interfaces, positive TTLs for pinned grants, and canonical BLE service UUID allowlists.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `grant_json_utf8` must be a valid NUL-terminated UTF-8 JSON encoding [`PeripheralGrant`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_peripherals_authorize(
+    handle: *mut SwMobileHandle,
+    grant_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let raw = read_c_str(grant_json_utf8)?;
+        let grant: PeripheralGrant =
+            serde_json::from_str(raw).map_err(|e| format!("invalid peripheral grant JSON: {e}"))?;
+        let app_id = grant.app_id.clone();
+        let interface = grant.interface;
+        state
+            .peripherals
+            .authorize(grant)
+            .map_err(|e| format!("peripheral grant denied ({}): {e}", e.reason_code()))?;
+        Ok(json!({
+            "ok": true,
+            "app_id": app_id,
+            "interface": interface,
+            "active_grants": state.peripherals.active_grants().len()
+        }))
+    })
+}
+
+/// Evaluate whether a Micro-App is authorized to execute a typed [`PeripheralCommand`] before
+/// invoking native iOS/Android hardware APIs.
+///
+/// Returns `{ "ok": true, "allowed": true|false, "interface": ..., "reason": ... }`.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `app_id_utf8` and `command_json_utf8` must be valid NUL-terminated UTF-8 strings.
+/// - `usb_vid_i32` may be `< 0` when not applicable, or `0..=65535` for USB Host commands.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_peripherals_authorize_command(
+    handle: *mut SwMobileHandle,
+    app_id_utf8: *const c_char,
+    command_json_utf8: *const c_char,
+    now_ms: u64,
+    is_foreground: u8,
+    usb_vid_i32: i32,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let app_id = read_c_str(app_id_utf8)?;
+        let cmd_raw = read_c_str(command_json_utf8)?;
+        let command: PeripheralCommand = serde_json::from_str(cmd_raw)
+            .map_err(|e| format!("invalid peripheral command JSON: {e}"))?;
+        let usb_vid = if (0..=0xFFFF).contains(&usb_vid_i32) {
+            Some(usb_vid_i32 as u16)
+        } else {
+            None
+        };
+        let interface = command.target_interface();
+        match state.peripherals.authorize_command(
+            app_id,
+            &command,
+            now_ms,
+            is_foreground != 0,
+            usb_vid,
+        ) {
+            Ok(()) => Ok(json!({
+                "ok": true,
+                "allowed": true,
+                "interface": interface,
+                "reason": "access_granted",
+                "airgap_verified": state.peripherals.is_airgap_verified()
+            })),
+            Err(err) => Ok(json!({
+                "ok": true,
+                "allowed": false,
+                "interface": interface,
+                "reason": err.reason_code(),
+                "message": err.to_string(),
+                "airgap_verified": state.peripherals.is_airgap_verified()
+            })),
+        }
+    })
+}
+
+/// Revoke peripheral capability grants for a single Micro-App, an individual `(app_id, interface)`
+/// pair (`"app_id:interface"` or `{"app_id":"...","interface":"..."}`), or invoke the instant
+/// panic kill-switch across all Micro-Apps when `app_id_utf8` is `NULL`, empty, or `"*"`.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `app_id_utf8` may be `NULL`/empty/`"*"` (triggers `revoke_all()`), `"app_id:interface"`,
+///   JSON `{"app_id": ..., "interface": ...}`, or a plain UTF-8 app ID.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_peripherals_revoke(
+    handle: *mut SwMobileHandle,
+    app_id_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let app_id_raw = if app_id_utf8.is_null() {
+            None
+        } else {
+            let s = read_c_str(app_id_utf8)?;
+            if s.is_empty() {
+                None
+            } else if s.trim().is_empty() {
+                return Err(PeripheralPolicyError::InvalidAppId.to_string());
+            } else {
+                Some(s)
+            }
+        };
+        let (revoked_count, panic_kill_switch) = match app_id_raw.map(str::trim) {
+            None | Some("*") => (state.peripherals.revoke_all(), true),
+            Some(raw) if raw.starts_with('{') => {
+                let parsed: Value = serde_json::from_str(raw)
+                    .map_err(|e| format!("invalid revoke selector JSON: {e}"))?;
+                let target_app = parsed
+                    .get("app_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "*");
+                let target_iface = parsed
+                    .get("interface")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "*");
+                match (target_app, target_iface) {
+                    (None, None) => (state.peripherals.revoke_all(), true),
+                    (Some(aid), None) => (state.peripherals.revoke_app(aid), false),
+                    (Some(aid), Some(iface_str)) => {
+                        let iface = PeripheralInterface::from_wire(iface_str)
+                            .ok_or_else(|| format!("unknown peripheral interface '{iface_str}'"))?;
+                        let removed = usize::from(state.peripherals.revoke_interface(aid, iface));
+                        (removed, false)
+                    }
+                    (None, Some(iface_str)) => {
+                        let iface = PeripheralInterface::from_wire(iface_str)
+                            .ok_or_else(|| format!("unknown peripheral interface '{iface_str}'"))?;
+                        let owners: Vec<String> = state
+                            .peripherals
+                            .active_grants()
+                            .into_iter()
+                            .filter(|g| g.interface == iface)
+                            .map(|g| g.app_id)
+                            .collect();
+                        let mut count = 0usize;
+                        for owner in owners {
+                            if state.peripherals.revoke_interface(&owner, iface) {
+                                count += 1;
+                            }
+                        }
+                        (count, false)
+                    }
+                }
+            }
+            Some(raw) if raw.contains(':') => {
+                let (aid_part, iface_part) = raw.split_once(':').unwrap_or((raw, ""));
+                let aid_trimmed = aid_part.trim();
+                let iface_trimmed = iface_part.trim();
+                let iface = PeripheralInterface::from_wire(iface_trimmed)
+                    .ok_or_else(|| format!("unknown peripheral interface '{iface_trimmed}'"))?;
+                if aid_trimmed.is_empty() || aid_trimmed == "*" {
+                    let owners: Vec<String> = state
+                        .peripherals
+                        .active_grants()
+                        .into_iter()
+                        .filter(|g| g.interface == iface)
+                        .map(|g| g.app_id)
+                        .collect();
+                    let mut count = 0usize;
+                    for owner in owners {
+                        if state.peripherals.revoke_interface(&owner, iface) {
+                            count += 1;
+                        }
+                    }
+                    (count, false)
+                } else {
+                    let removed =
+                        usize::from(state.peripherals.revoke_interface(aid_trimmed, iface));
+                    (removed, false)
+                }
+            }
+            Some(id) => (state.peripherals.revoke_app(id), false),
+        };
+        let social_panic_wipe = if panic_kill_switch {
+            Some(state.social_airlock.panic_revoke_and_wipe())
+        } else {
+            None
+        };
+        Ok(json!({
+            "ok": true,
+            "revoked_count": revoked_count,
+            "panic_kill_switch": panic_kill_switch,
+            "remaining_grants": state.peripherals.active_grants().len(),
+            "social_panic_wipe": social_panic_wipe,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Enable or disable (user toggle) a hardware [`PeripheralInterface`] globally (`app_id_utf8`
+/// is `NULL`/empty/`"*"`) or for a specific Micro-App (`app_id_utf8`), and/or toggle all 12
+/// interfaces when `interface_id_utf8` is `"*"`.
+///
+/// Returns `{ "ok": true, "app_id": ..., "interface": ..., "enabled": ..., "granted": ...,
+/// "disabled_interfaces": [...], "cloud_egress_bytes": 0 }`.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `app_id_utf8` may be `NULL`, empty, `"*"`, or a valid NUL-terminated UTF-8 Micro-App ID.
+/// - `interface_id_utf8` must be a valid NUL-terminated UTF-8 interface wire ID or `"*"`.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_set_interface_enabled(
+    handle: *mut SwMobileHandle,
+    app_id_utf8: *const c_char,
+    interface_id_utf8: *const c_char,
+    enabled: bool,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let app_id_opt = read_optional_app_id_c_str(app_id_utf8)?;
+        let iface_raw = read_c_str(interface_id_utf8)?.trim();
+        let disabled = !enabled;
+        let now_ms = current_unix_ms();
+
+        let (iface_label, granted) = if iface_raw == "*" {
+            for iface in PeripheralInterface::ALL {
+                match app_id_opt {
+                    Some(aid) => state
+                        .peripherals
+                        .set_app_interface_disabled(aid, iface, disabled)
+                        .map_err(|e| e.to_string())?,
+                    None => state.peripherals.set_interface_disabled(iface, disabled),
+                }
+            }
+            let any_granted = app_id_opt.is_some_and(|aid| {
+                PeripheralInterface::ALL
+                    .iter()
+                    .any(|iface| state.peripherals.has_active_grant(aid, *iface, now_ms))
+            });
+            ("*".to_string(), any_granted)
+        } else {
+            let iface = PeripheralInterface::from_wire(iface_raw)
+                .ok_or_else(|| format!("unknown peripheral interface '{iface_raw}'"))?;
+            match app_id_opt {
+                Some(aid) => state
+                    .peripherals
+                    .set_app_interface_disabled(aid, iface, disabled)
+                    .map_err(|e| e.to_string())?,
+                None => state.peripherals.set_interface_disabled(iface, disabled),
+            }
+            let has_grant = app_id_opt
+                .is_some_and(|aid| state.peripherals.has_active_grant(aid, iface, now_ms));
+            (iface.as_str().to_string(), has_grant)
+        };
+
+        let disabled_interfaces: Vec<&'static str> = state
+            .peripherals
+            .disabled_interfaces_for(app_id_opt)
+            .into_iter()
+            .map(PeripheralInterface::as_str)
+            .collect();
+
+        Ok(json!({
+            "ok": true,
+            "app_id": app_id_opt,
+            "interface": iface_label,
+            "enabled": enabled,
+            "granted": granted,
+            "disabled_interfaces": disabled_interfaces,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Inspect all 12 [`PeripheralInterface`] toggle, grant, and availability states (globally
+/// or scoped to `app_id_utf8`) as JSON with `0 B` cloud egress.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `app_id_utf8` may be `NULL`, empty, `"*"`, or a valid NUL-terminated UTF-8 Micro-App ID.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_get_interface_toggles_json(
+    handle: *mut SwMobileHandle,
+    app_id_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let app_id_opt = read_optional_app_id_c_str(app_id_utf8)?;
+
+        let now_ms = current_unix_ms();
+        let base_map = base_device_service_map_for_state(&state);
+        let effective = resolve_effective_service_map_at(
+            &base_map,
+            &state.peripherals,
+            app_id_opt,
+            state.ledger.privacy_mode,
+            now_ms,
+        );
+        let is_ios = effective
+            .platform
+            .trim()
+            .to_ascii_lowercase()
+            .contains("ios");
+
+        let mut entries_json = Vec::with_capacity(PeripheralInterface::ALL.len());
+        for iface in PeripheralInterface::ALL {
+            let entry = effective.interfaces.iter().find(|e| e.interface == iface);
+            let status = entry
+                .map(|e| e.status)
+                .unwrap_or(InterfaceAvailability::HardwareAbsent);
+            let globally_disabled = state.peripherals.is_interface_disabled(iface);
+            let app_disabled = app_id_opt
+                .is_some_and(|aid| state.peripherals.is_app_interface_disabled(aid, iface));
+            let user_enabled = !state
+                .peripherals
+                .is_interface_disabled_for(app_id_opt, iface);
+            let granted = app_id_opt
+                .is_some_and(|aid| state.peripherals.has_active_grant(aid, iface, now_ms));
+            let mapped_tools = entry
+                .filter(|e| !e.mapped_tools.is_empty())
+                .map(|e| e.mapped_tools.clone())
+                .unwrap_or_else(|| default_mapped_tools_for_interface(iface, is_ios));
+
+            entries_json.push(json!({
+                "interface": iface.as_str(),
+                "status": status,
+                "user_enabled": user_enabled,
+                "granted": granted,
+                "globally_disabled": globally_disabled,
+                "app_disabled": app_disabled,
+                "requires_foreground": iface.requires_foreground(),
+                "is_sensitive": iface.is_sensitive(),
+                "platform_restriction": entry.and_then(|e| e.platform_restriction.clone()),
+                "mapped_tools": mapped_tools,
+            }));
+        }
+
+        let disabled_interfaces: Vec<&'static str> = state
+            .peripherals
+            .disabled_interfaces_for(app_id_opt)
+            .into_iter()
+            .map(PeripheralInterface::as_str)
+            .collect();
+
+        Ok(json!({
+            "ok": true,
+            "app_id": app_id_opt,
+            "airgap_verified": state.peripherals.is_airgap_verified(),
+            "privacy_mode": state.ledger.privacy_mode,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            "disabled_interfaces": disabled_interfaces,
+            "interfaces": entries_json,
+        }))
+    })
+}
+
+/// Build a device-specific, policy-aware phone-tooling prompt and structured capability counts
+/// from `capability_map_json_or_null` (or the handle's cached inventory/profile when `NULL`)
+/// merged with live [`PeripheralPolicyEngine`] user toggles and grants for `app_id_or_null`.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `capability_map_json_or_null` may be `NULL`/empty or valid UTF-8 JSON for
+///   [`DeviceServiceMap`] / [`DevicePeripheralInventory`].
+/// - `app_id_or_null` may be `NULL`, empty, `"*"`, or a valid NUL-terminated UTF-8 Micro-App ID.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_build_device_prompt_json(
+    handle: *mut SwMobileHandle,
+    capability_map_json_or_null: *const c_char,
+    app_id_or_null: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let app_id_opt = read_optional_app_id_c_str(app_id_or_null)?;
+
+        let (base_map, meta_opt) =
+            if let Some(raw_map) = read_optional_c_str(capability_map_json_or_null)? {
+                let val: Value = serde_json::from_str(raw_map)
+                    .map_err(|e| format!("invalid capability map JSON: {e}"))?;
+                let map = DeviceServiceMap::from_json_value(&val).map_err(|e| e.to_string())?;
+                let meta = DevicePromptMetadata::from_json_value(&val);
+                (map, Some(meta))
+            } else {
+                (
+                    base_device_service_map_for_state(&state),
+                    state.cached_device_metadata.clone(),
+                )
+            };
+
+        let report = build_phone_tooling_prompt_with_policy_and_metadata_at(
+            &base_map,
+            meta_opt.as_ref(),
+            &state.peripherals,
+            app_id_opt,
+            state.ledger.privacy_mode,
+            current_unix_ms(),
+        );
+
+        Ok(json!({
+            "ok": true,
+            "app_id": app_id_opt,
+            "prompt": report.prompt,
+            "device_id": report.device_id,
+            "platform": report.platform,
+            "os_type": report.os_type,
+            "os_version": report.os_version,
+            "api_level": report.api_level,
+            "device_model": report.device_model,
+            "compute_backend": report.compute_backend,
+            "soc_or_platform": report.soc_or_platform,
+            "jetsam_ceiling_mb": report.jetsam_ceiling_mb,
+            "ready_count": report.ready_count,
+            "permission_required_count": report.permission_required_count,
+            "unavailable_count": report.unavailable_count,
+            "disabled_by_user_count": report.disabled_by_user_count,
+            "restricted_by_airgap_count": report.restricted_by_airgap_count,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Return active peripheral grants, cached hardware inventory, and the bounded zero-PII
+/// peripheral access audit ledger as JSON.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_peripherals_audit_json(
+    handle: *mut SwMobileHandle,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let audit: Vec<_> = state.peripherals.audit_log().iter().cloned().collect();
+        Ok(json!({
+            "ok": true,
+            "airgap_verified": state.peripherals.is_airgap_verified(),
+            "active_grants": state.peripherals.active_grants(),
+            "inventory": state.peripheral_inventory,
+            "audit": audit
+        }))
+    })
+}
+
+/// Recommend a least-privilege peripheral capability set for a natural-language prompt.
+///
+/// # Safety
+/// - `prompt_utf8` must be a valid NUL-terminated UTF-8 string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_peripherals_recommend_json(
+    prompt_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let prompt = read_c_str(prompt_utf8)?;
+        let recommendations = recommend_peripherals_for_prompt(prompt);
+        Ok(json!({
+            "ok": true,
+            "recommendations": recommendations
+        }))
+    })
+}
+
+/// Decode a Bluetooth SIG GATT characteristic payload (`0x2A37`, `0x2A19`, `0x2A9D`, `0x2A1C`,
+/// or raw fallback) from hex into typed JSON.
+///
+/// # Safety
+/// - `char_uuid_utf8` and `payload_hex_utf8` must be valid NUL-terminated UTF-8 strings.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_peripherals_decode_ble_json(
+    char_uuid_utf8: *const c_char,
+    payload_hex_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let char_uuid = read_c_str(char_uuid_utf8)?;
+        let payload_hex = read_c_str(payload_hex_utf8)?;
+        let mut obj =
+            decode_ble_characteristic_json(char_uuid, payload_hex).map_err(|e| e.to_string())?;
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("ok".to_string(), json!(true));
+            Ok(obj)
+        } else {
+            Ok(json!({
+                "ok": true,
+                "decoded": obj
+            }))
+        }
+    })
+}
+
+/// Decode an NFC Forum NDEF 1.0 binary message from hex into typed JSON records.
+///
+/// # Safety
+/// - `payload_hex_utf8` must be a valid NUL-terminated UTF-8 hex string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_peripherals_decode_ndef_json(
+    payload_hex_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let payload_hex = read_c_str(payload_hex_utf8)?;
+        let bytes =
+            decode_bounded_hex(payload_hex, MAX_NDEF_MESSAGE_BYTES).map_err(|e| e.to_string())?;
+        let records = decode_ndef_message(&bytes).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "record_count": records.len(),
+            "records": records
+        }))
+    })
+}
+
+/// Run the air-gap-safe pure-Rust peripheral HAL micro-benchmark suite (policy allow/deny,
+/// panic kill-switch, BLE GATT binary decoders, NFC NDEF 1.0 round-trip, USB validation,
+/// and prompt recommender) and return measured nanosecond latencies and ops/sec as JSON.
+///
+/// Passing `iterations == 0` uses the default (`1_000`).
+///
+/// # Safety
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_peripherals_benchmark_json(iterations: u32) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let report = run_peripheral_hal_benchmarks(iterations as usize);
+        Ok(json!({
+            "ok": true,
+            "report": report
+        }))
+    })
+}
+
+/// List all 3 built-in on-device mascot personas (`elaine_fox`, `neon`, `sable`) with
+/// system pre-prompts, compact builder tone hints, and Architectural Light + Dark hex tokens.
+///
+/// # Safety
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_list_personas_json() -> *mut c_char {
+    json_ffi_boundary(|| {
+        Ok(json!({
+            "ok": true,
+            "default_persona": PersonaId::default(),
+            "personas": list_persona_profiles(),
+        }))
+    })
+}
+
+/// Set the active mascot persona (`"elaine_fox"`, `"neon"`, or `"sable"`) on `handle`
+/// and return `{ "ok": true, "active_persona": ..., "profile": { ... } }` as JSON.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `persona_id_utf8` must be a valid NUL-terminated UTF-8 C string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_set_persona(
+    handle: *mut SwMobileHandle,
+    persona_id_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let raw = read_c_str(persona_id_utf8)?;
+        let persona =
+            PersonaId::from_wire(raw).ok_or_else(|| format!("unknown persona_id '{raw}'"))?;
+        state.active_persona = persona;
+        Ok(json!({
+            "ok": true,
+            "active_persona": persona,
+            "profile": get_persona_profile(persona),
+        }))
+    })
+}
+
+/// Render context-aware under-mascot micro-copy (`caption`, `compact_hint`, `voice_ack`,
+/// `system_pre_prompt`, `builder_speak_tone_hint`, and Architectural accent hex tokens) from a
+/// [`PersonaCopyRequest`] JSON payload.
+///
+/// Supports `handle == NULL` by falling back to `PersonaId::default()` (`"elaine_fox"`) unless
+/// `"persona_id"` is explicitly provided in `context_json_utf8`. When `handle != NULL`, omits
+/// `"persona_id"` inherits `state.active_persona`.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `context_json_utf8` must be a valid NUL-terminated UTF-8 C string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_render_persona_copy_json(
+    handle: *mut SwMobileHandle,
+    context_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let default_persona = if handle.is_null() {
+            PersonaId::default()
+        } else {
+            let state = lock_handle(handle)?;
+            state.active_persona
+        };
+        let raw = read_c_str(context_json_utf8)?;
+        let req = parse_persona_copy_request_json(raw)?;
+        let out = render_persona_copy(default_persona, &req);
+        Ok(json!({
+            "ok": true,
+            "persona_id": out.persona_id,
+            "system_pre_prompt": out.system_pre_prompt,
+            "builder_speak_tone_hint": out.builder_speak_tone_hint,
+            "caption": out.caption,
+            "compact_hint": out.compact_hint,
+            "voice_ack": out.voice_ack,
+            "accent_light_hex": out.accent_light_hex,
+            "accent_dark_hex": out.accent_dark_hex,
+            "ring_accent_hex": out.ring_accent_hex,
         }))
     })
 }
@@ -974,6 +2482,1693 @@ pub unsafe extern "C" fn sw_mobile_destroy(handle: *mut SwMobileHandle) {
     }));
 }
 
+/// Probe MedGemma 2 4B (E4B) hardware RAM/thermal capability, residency policy,
+/// honest inference mode, and HAI-DEF non-diagnostic notice (`0 B` cloud egress).
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_health_capability_json(
+    handle: *const SwMobileHandle,
+) -> *mut c_char {
+    health_json_ffi_boundary(|| {
+        let state = lock_const_handle(handle)?;
+        Ok(build_capability_json(&state.device_profile, &state.neural))
+    })
+}
+
+/// Execute an on-device MedGemma 2 4B (E4B) private health and self-diagnostics
+/// interaction (`ephemeral_burn` or `encrypted_local_timeline`) with `0 B` cloud egress.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `request_json` must be a valid NUL-terminated UTF-8 JSON string (or `NULL`, which
+///   returns a structured `ok: false` error JSON).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_health_interact_json(
+    handle: *mut SwMobileHandle,
+    request_json: *const c_char,
+) -> *mut c_char {
+    health_json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let req_str = read_c_str(request_json)?;
+        let MobileRuntimeState {
+            ref vault,
+            ref ledger,
+            ref device_profile,
+            ref mut neural,
+            ref mut ephemeral_health_session,
+            ..
+        } = *state;
+        match execute_health_interaction(
+            vault,
+            ledger.privacy_mode,
+            device_profile,
+            neural,
+            ephemeral_health_session,
+            req_str,
+        ) {
+            Ok(val) => Ok(val),
+            Err(HealthDiagnosticsError::UrgentEscalationWithError {
+                message,
+                urgent_escalation,
+            }) => Ok(json!({
+                "ok": false,
+                "error": message,
+                "urgent_escalation": urgent_escalation,
+                "egress_cloud_bytes": 0
+            })),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+}
+
+/// Explicitly burn and zeroize any active ephemeral health session, calibration
+/// profile, and engine KV/scratch buffers while preserving encrypted timeline entries.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_health_burn_ephemeral_json(
+    handle: *mut SwMobileHandle,
+) -> *mut c_char {
+    health_json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let MobileRuntimeState {
+            ref vault,
+            ref mut neural,
+            ref mut ephemeral_health_session,
+            ref mut burnable_tracker,
+            ..
+        } = *state;
+        let receipt = execute_confidant_burn(
+            Some(vault),
+            neural,
+            ephemeral_health_session,
+            burnable_tracker,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut out = burn_ephemeral_json(vault, neural, ephemeral_health_session)
+            .map_err(|e| e.to_string())?;
+        if let Some(obj) = out.as_object_mut() {
+            let second_kv = obj
+                .get("kv_zeroized")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            obj.insert(
+                "kv_zeroized".to_string(),
+                Value::Bool(receipt.kv_zeroized || second_kv),
+            );
+        }
+        Ok(out)
+    })
+}
+
+/// List non-destroyed encrypted local health timeline records sorted canonically.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_health_list_records_json(
+    handle: *const SwMobileHandle,
+) -> *mut c_char {
+    health_json_ffi_boundary(|| {
+        let mut state = lock_const_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let records =
+            EncryptedTimelineStore::list_records(&state.vault).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "records": records,
+            "egress_cloud_bytes": 0
+        }))
+    })
+}
+
+/// Selectively delete one record by `record_id` from the encrypted health timeline,
+/// atomically re-encrypting with a fresh nonce and zeroizing plaintext buffers.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `record_id` must be a valid NUL-terminated UTF-8 string (or `NULL`, which returns
+///   a structured `ok: false` error JSON).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_health_delete_record_json(
+    handle: *mut SwMobileHandle,
+    record_id: *const c_char,
+) -> *mut c_char {
+    health_json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let rec_id = read_c_str(record_id)?;
+        let (deleted, remaining_count) =
+            EncryptedTimelineStore::delete_record(&state.vault, rec_id)
+                .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "deleted": deleted,
+            "remaining_count": remaining_count,
+            "egress_cloud_bytes": 0
+        }))
+    })
+}
+
+/// Deterministically regenerate a boring historical health overview (`temperature=0.0`,
+/// `seed=42`, `<|think|>` omitted) over remaining non-destroyed encrypted timeline records.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_health_regenerate_overview_json(
+    handle: *mut SwMobileHandle,
+) -> *mut c_char {
+    health_json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let MobileRuntimeState {
+            ref vault,
+            ref mut neural,
+            ..
+        } = *state;
+        DeterministicOverviewBuilder::regenerate(vault, neural).map_err(|e| e.to_string())
+    })
+}
+
+/// Execute a single decisive cryptographic wipe of all encrypted health records,
+/// snapshots, active ephemeral/KV buffers, and the Rust-held 32-byte vault key.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_health_wipe_all_json(
+    handle: *mut SwMobileHandle,
+) -> *mut c_char {
+    health_json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let out = {
+            let MobileRuntimeState {
+                ref mut vault,
+                ref mut neural,
+                ref mut ephemeral_health_session,
+                ..
+            } = *state;
+            wipe_all_json(vault, neural, ephemeral_health_session).map_err(|e| e.to_string())?
+        };
+        state.burnable_tracker.zeroize();
+        let _ = state.social_airlock.panic_revoke_and_wipe();
+        state.kv_cache_warm = false;
+        state.active_model_loaded = false;
+        Ok(out)
+    })
+}
+
+/// Export an authenticated, encrypted local health timeline snapshot sealed under an
+/// offline user-held Post-Quantum recovery key (`0 B` cloud egress, zero cloud escrow).
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `recovery_key_hex` must be a valid NUL-terminated UTF-8 hex string (`>= 64` hex chars).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_health_export_snapshot_json(
+    handle: *const SwMobileHandle,
+    recovery_key_hex: *const c_char,
+) -> *mut c_char {
+    health_json_ffi_boundary(|| {
+        let mut state = lock_const_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let key_str = read_c_str(recovery_key_hex)?;
+        if key_str.trim().to_ascii_lowercase().starts_with("swpq1") {
+            let provider = Fips203Fips204PqRecoveryProvider;
+            EncryptedTimelineStore::export_snapshot(&state.vault, &provider, key_str)
+                .map_err(|e| e.to_string())
+        } else {
+            let provider = HkdfSha256AesGcmPqAdapter;
+            EncryptedTimelineStore::export_snapshot(&state.vault, &provider, key_str)
+                .map_err(|e| e.to_string())
+        }
+    })
+}
+
+/// Verify and restore an exported Post-Quantum encrypted timeline snapshot onto the
+/// current vault handle (rekeying safely after a wipe if required, `0 B` cloud egress).
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `snapshot_json` and `recovery_key_hex` must be valid NUL-terminated UTF-8 strings.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_health_restore_snapshot_json(
+    handle: *mut SwMobileHandle,
+    snapshot_json: *const c_char,
+    recovery_key_hex: *const c_char,
+) -> *mut c_char {
+    health_json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let snap_str = read_c_str(snapshot_json)?;
+        let key_str = read_c_str(recovery_key_hex)?;
+        let privacy_mode = state.ledger.privacy_mode;
+        if key_str.trim().to_ascii_lowercase().starts_with("swpq1") || snap_str.contains("SWPQ2:") {
+            let provider = Fips203Fips204PqRecoveryProvider;
+            EncryptedTimelineStore::restore_snapshot(
+                &mut state.vault,
+                privacy_mode,
+                &provider,
+                snap_str,
+                key_str,
+            )
+            .map_err(|e| e.to_string())
+        } else {
+            let provider = HkdfSha256AesGcmPqAdapter;
+            EncryptedTimelineStore::restore_snapshot(
+                &mut state.vault,
+                privacy_mode,
+                &provider,
+                snap_str,
+                key_str,
+            )
+            .map_err(|e| e.to_string())
+        }
+    })
+}
+
+/// Create a new encrypted virtual workspace initialized on branch `"main"`.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `workspace_id` must be a valid NUL-terminated UTF-8 string (`^[a-z0-9][a-z0-9_-]{0,47}$`).
+/// - `description_or_null` may be `NULL` or a valid NUL-terminated UTF-8 string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_workspace_create(
+    handle: *mut SwMobileHandle,
+    workspace_id: *const c_char,
+    description_or_null: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let ws_id = read_c_str(workspace_id)?;
+        let desc = read_optional_c_str(description_or_null)?;
+        let scm = WorkspaceScm::new(&state.vault);
+        let summary = scm
+            .create_workspace(ws_id, desc)
+            .map_err(|e| e.to_string())?;
+        let active_workspace_id = scm
+            .list_workspaces()
+            .ok()
+            .and_then(|snap| snap.active_workspace_id);
+        Ok(json!({
+            "ok": true,
+            "workspace": summary,
+            "active_workspace_id": active_workspace_id,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// List all encrypted virtual workspaces, their active branch, head commit, and dirty state.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_workspace_list_json(handle: *mut SwMobileHandle) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let scm = WorkspaceScm::new(&state.vault);
+        let snap = scm.list_workspaces().map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "active_workspace_id": snap.active_workspace_id,
+            "workspaces": snap.workspaces,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Switch the active virtual workspace in the encrypted registry.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `workspace_id` must be a valid NUL-terminated UTF-8 workspace identifier.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_workspace_switch(
+    handle: *mut SwMobileHandle,
+    workspace_id: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let ws_id = read_c_str(workspace_id)?;
+        let scm = WorkspaceScm::new(&state.vault);
+        let summary = scm.switch_workspace(ws_id).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "active_workspace_id": summary.workspace_id,
+            "workspace": summary,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Write UTF-8 content to `rel_path` inside `workspace_id`, encrypting as a content-addressed blob.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `workspace_id`, `rel_path`, and `content_utf8` must be valid NUL-terminated UTF-8 strings.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_workspace_write_file(
+    handle: *mut SwMobileHandle,
+    workspace_id: *const c_char,
+    rel_path: *const c_char,
+    content_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let ws_id = read_c_str(workspace_id)?;
+        let path = read_c_str(rel_path)?;
+        let content = read_c_str(content_utf8)?;
+        let scm = WorkspaceScm::new(&state.vault);
+        let entry = scm
+            .write_utf8_file(ws_id, path, content)
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "workspace_id": ws_id,
+            "file": {
+                "rel_path": entry.path,
+                "path": entry.path,
+                "sha256": entry.sha256,
+                "size_bytes": entry.size_bytes,
+                "updated_at_unix": entry.updated_at_unix,
+            },
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Decrypt and read a UTF-8 file from `rel_path` inside `workspace_id`.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `workspace_id` and `rel_path` must be valid NUL-terminated UTF-8 strings.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_workspace_read_file(
+    handle: *mut SwMobileHandle,
+    workspace_id: *const c_char,
+    rel_path: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let ws_id = read_c_str(workspace_id)?;
+        let path = read_c_str(rel_path)?;
+        let scm = WorkspaceScm::new(&state.vault);
+        let (entry, text) = scm.read_utf8_file(ws_id, path).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "workspace_id": ws_id,
+            "rel_path": entry.path,
+            "path": entry.path,
+            "content_utf8": &*text,
+            "content": &*text,
+            "sha256": entry.sha256,
+            "size_bytes": entry.size_bytes,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// List sorted files currently in the working tree of `workspace_id`.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `workspace_id` must be a valid NUL-terminated UTF-8 string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_workspace_list_files_json(
+    handle: *mut SwMobileHandle,
+    workspace_id: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let ws_id = read_c_str(workspace_id)?;
+        let scm = WorkspaceScm::new(&state.vault);
+        let entries = scm.list_files(ws_id).map_err(|e| e.to_string())?;
+        let files: Vec<Value> = entries
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "rel_path": e.path,
+                    "path": e.path,
+                    "sha256": e.sha256,
+                    "size_bytes": e.size_bytes,
+                    "updated_at_unix": e.updated_at_unix,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "ok": true,
+            "workspace_id": ws_id,
+            "files": files,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Create an encrypted commit checkpoint on the active branch of `workspace_id`.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `workspace_id` and `message` must be valid NUL-terminated UTF-8 strings.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_workspace_commit(
+    handle: *mut SwMobileHandle,
+    workspace_id: *const c_char,
+    message: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let ws_id = read_c_str(workspace_id)?;
+        let msg = read_c_str(message)?;
+        let scm = WorkspaceScm::new(&state.vault);
+        let receipt = scm.commit(ws_id, msg).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "workspace_id": receipt.workspace_id,
+            "commit_hash": receipt.commit_id,
+            "parent": receipt.parent_commit_id,
+            "branch": receipt.branch,
+            "file_count": receipt.file_count,
+            "micro_app_checkpoint_count": receipt.micro_app_checkpoint_count,
+            "message": receipt.message,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Create a new branch in `workspace_id` pointing at the active branch's head commit.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `workspace_id` and `branch_name` must be valid NUL-terminated UTF-8 strings.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_workspace_branch_create(
+    handle: *mut SwMobileHandle,
+    workspace_id: *const c_char,
+    branch_name: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let ws_id = read_c_str(workspace_id)?;
+        let branch = read_c_str(branch_name)?;
+        let scm = WorkspaceScm::new(&state.vault);
+        let summary = scm
+            .create_branch(ws_id, branch)
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "workspace_id": ws_id,
+            "branch": branch,
+            "workspace": summary,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Switch the active branch in `workspace_id` (requires a clean working tree).
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `workspace_id` and `branch_name` must be valid NUL-terminated UTF-8 strings.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_workspace_branch_switch(
+    handle: *mut SwMobileHandle,
+    workspace_id: *const c_char,
+    branch_name: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let ws_id = read_c_str(workspace_id)?;
+        let branch = read_c_str(branch_name)?;
+        let scm = WorkspaceScm::new(&state.vault);
+        let outcome = scm
+            .switch_branch(ws_id, branch)
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "workspace_id": outcome.workspace_id,
+            "branch": outcome.branch,
+            "head_commit": outcome.head_commit,
+            "file_count": outcome.file_count,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Atomically roll back `workspace_id` to `target_commit_or_branch` (`"HEAD"`, branch name,
+/// 64-char commit hash, or unique `>= 7` hex prefix).
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `workspace_id` and `target_commit_or_branch` must be valid NUL-terminated UTF-8 strings.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_workspace_rollback(
+    handle: *mut SwMobileHandle,
+    workspace_id: *const c_char,
+    target_commit_or_branch: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let ws_id = read_c_str(workspace_id)?;
+        let target = read_c_str(target_commit_or_branch)?;
+        let scm = WorkspaceScm::new(&state.vault);
+        let outcome = scm.rollback(ws_id, target).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "workspace_id": outcome.workspace_id,
+            "branch": outcome.branch,
+            "head_commit": outcome.head_commit,
+            "file_count": outcome.file_count,
+            "restored_app_count": outcome.restored_app_count,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Retrieve the active branch's commit log (newest-first) for `workspace_id`.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `workspace_id` must be a valid NUL-terminated UTF-8 string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_workspace_log_json(
+    handle: *mut SwMobileHandle,
+    workspace_id: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let ws_id = read_c_str(workspace_id)?;
+        let scm = WorkspaceScm::new(&state.vault);
+        let branch = scm.active_branch(ws_id).map_err(|e| e.to_string())?;
+        let commits = scm.log(ws_id).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "workspace_id": ws_id,
+            "branch": branch,
+            "commits": commits,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Probe live device metrics (RAM or physical iOS Jetsam `os_proc_available_memory()`,
+/// free storage via `statvfs`, SoC/accelerators, thermal state) and evaluate compatibility
+/// across all 10 pinned `4 GB`, `27 B`, `Inkling-2-Mini`, and `MedGemma 2 E4B` artifacts
+/// (`UD-Q4_K_XL`, `UD-Q3_K_XL`, `UD-Q2_K_XL`, `UD-IQ2_M`, and `mmproj-F16.gguf`).
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `probe_override_json_or_null` and `models_dir_or_null` must be `NULL` or valid NUL-terminated UTF-8 strings.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_evaluate_model_compatibility_json(
+    handle: *mut SwMobileHandle,
+    probe_override_json_or_null: *const c_char,
+    models_dir_or_null: *const c_char,
+    context_len: u32,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let override_raw = read_optional_c_str(probe_override_json_or_null)?;
+        let probe_override: CompatibilityProbeOverride = match override_raw {
+            Some(raw) => serde_json::from_str(raw)
+                .map_err(|e| format!("invalid probe_override_json: {e}"))?,
+            None => CompatibilityProbeOverride::default(),
+        };
+        let models_dir_raw = read_optional_c_str(models_dir_or_null)?;
+        let models_dir = models_dir_raw.map(Path::new);
+        let report = evaluate_model_compatibility(
+            &state.device_profile,
+            state.latest_energy_snapshot.as_ref(),
+            state.vault.root_dir(),
+            &probe_override,
+            models_dir,
+            context_len as usize,
+        )?;
+        Ok(json!({
+            "ok": true,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            "device_metrics": report.device_metrics,
+            "models": report.models,
+        }))
+    })
+}
+
+fn build_clinical_probe_from_state(state: &MobileRuntimeState) -> ClinicalTierProbeInput {
+    let eff_platform = resolve_effective_platform(state, None, None)
+        .unwrap_or("macos")
+        .to_string();
+    let avail = state
+        .latest_energy_snapshot
+        .as_ref()
+        .and_then(|s| s.available_ram_mb)
+        .unwrap_or(state.device_profile.available_ram_mb);
+    let jetsam = state
+        .latest_energy_snapshot
+        .as_ref()
+        .and_then(|s| s.jetsam_available_ram_mb);
+    ClinicalTierProbeInput {
+        platform: eff_platform,
+        total_ram_mb: state.device_profile.total_ram_mb,
+        available_ram_mb: Some(avail),
+        jetsam_available_ram_mb: jetsam,
+        thermal_state: state.device_profile.thermal_state,
+        requires_multimodal: false,
+        template_id: None,
+        context_len: None,
+    }
+}
+
+/// List all 6 sovereign medical mini-app templates with HAL firewall postures,
+/// layout-lock / burn capabilities, deterministic math metadata, and device-specific
+/// model tier routing (`MedGemma2E4b` >= 8 GB vs `4 GB` fallback).
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_list_medical_templates_json(
+    handle: *const SwMobileHandle,
+) -> *mut c_char {
+    health_json_ffi_boundary(|| {
+        let mut state = lock_const_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let installed_ids = state.vault.list_app_ids().map_err(|e| e.to_string())?;
+        let base_probe = build_clinical_probe_from_state(&state);
+        let default_tier = select_clinical_model_tier(&base_probe);
+
+        let templates: Vec<Value> = list_medical_template_specs()
+            .into_iter()
+            .map(|spec| {
+                let mut v = json!(spec);
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert(
+                        "installed_in_vault".to_string(),
+                        json!(installed_ids.iter().any(|id| id == &spec.app_id)),
+                    );
+                    obj.insert("effective_model_tier".to_string(), json!(default_tier));
+                }
+                v
+            })
+            .collect();
+
+        Ok(json!({
+            "ok": true,
+            "templates": templates,
+            "hai_def_disclaimer": HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            "egress_cloud_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Execute compiled deterministic clinical math (`pediatric_fever_guidance`,
+/// `polypharmacy_lockout`, `cardiometabolic_unit_normalize`), Elder EOB HAL
+/// firewall/scam inspection (`elder_shield_assess`), or burnable confidant
+/// cryptographic wipe (`burn_confidant_session`) with `0 B` cloud egress.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `request_json` must be a valid NUL-terminated UTF-8 JSON string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_clinical_math_json(
+    handle: *mut SwMobileHandle,
+    request_json: *const c_char,
+) -> *mut c_char {
+    health_json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let raw_req = read_c_str(request_json)?;
+        let req = parse_clinical_math_request(raw_req)?;
+        let cloud_egress = state.ledger.cloud_bytes_sent;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let now_s = current_unix_ms() / 1000;
+
+        match req {
+            ClinicalMathRequest::PediatricFeverGuidance {
+                weight_kg,
+                age_months,
+                medication,
+                last_dose_epoch_s,
+                alternating_last_dose_epoch_s,
+                now_epoch_s,
+                minutes_since_last_same_drug,
+            } => {
+                let parsed_med = match PediatricFeverMedication::parse_alias(&medication) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        return Ok(clinical_math_error_json(
+                            "clinical_safety_guard",
+                            err.to_string(),
+                            cloud_egress,
+                            None,
+                        ));
+                    }
+                };
+                match calculate_pediatric_fever_guidance_with_timing(
+                    weight_kg,
+                    age_months,
+                    parsed_med,
+                    now_epoch_s,
+                    last_dose_epoch_s,
+                    alternating_last_dose_epoch_s,
+                    minutes_since_last_same_drug,
+                ) {
+                    Ok(guidance) => {
+                        if guidance.contraindicated_or_urgent {
+                            return Ok(clinical_math_error_json(
+                                "clinical_safety_guard",
+                                guidance.summary.clone(),
+                                cloud_egress,
+                                Some(&guidance.urgent_escalation),
+                            ));
+                        }
+                        if let Err(err) =
+                            crate::health_diagnostics::check_no_unapproved_dosing(&guidance.summary)
+                        {
+                            return Ok(clinical_math_error_json(
+                                "clinical_safety_guard",
+                                err.to_string(),
+                                cloud_egress,
+                                None,
+                            ));
+                        }
+                        Ok(json!({
+                            "ok": true,
+                            "op": "pediatric_fever_guidance",
+                            "kind": "pediatric_fever",
+                            "deterministic_compiled_math": true,
+                            "educational_only": true,
+                            "medication": guidance.medication.as_str(),
+                            "weight_kg": guidance.weight_kg,
+                            "age_months": guidance.age_months,
+                            "reference_range_mg": [guidance.single_dose_min_mg, guidance.single_dose_max_mg],
+                            "interval_min": guidance.min_interval_minutes,
+                            "locked": guidance.remaining_same_med_minutes > 0,
+                            "lockout_remaining_min": guidance.remaining_same_med_minutes,
+                            "result": guidance,
+                            "hai_def_disclaimer": guidance.disclaimer,
+                            "cloud_egress_bytes": cloud_egress,
+                            "egress_cloud_bytes": cloud_egress,
+                        }))
+                    }
+                    Err(err) => Ok(clinical_math_error_json(
+                        "invalid_clinical_input",
+                        err.to_string(),
+                        cloud_egress,
+                        None,
+                    )),
+                }
+            }
+            ClinicalMathRequest::PolypharmacyLockout {
+                regimen_events,
+                candidate_med,
+                now_epoch_s,
+            } => match calculate_polypharmacy_lockout(&regimen_events, &candidate_med, now_epoch_s)
+            {
+                Ok(res) => {
+                    let blocking_med = res
+                        .active_conflicts
+                        .first()
+                        .map(|c| c.prior_medication.clone());
+                    let required_spacing_min = res
+                        .active_conflicts
+                        .first()
+                        .map(|c| c.required_spacing_minutes)
+                        .unwrap_or(0);
+                    Ok(json!({
+                        "ok": true,
+                        "op": "polypharmacy_lockout",
+                        "kind": "polypharmacy_lockout",
+                        "deterministic_compiled_math": true,
+                        "educational_only": true,
+                        "candidate_med": res.candidate_medication,
+                        "locked": res.locked_out,
+                        "lockout_remaining_min": res.remaining_lockout_minutes,
+                        "blocking_med": blocking_med,
+                        "required_spacing_min": required_spacing_min,
+                        "result": res,
+                        "hai_def_disclaimer": res.disclaimer,
+                        "cloud_egress_bytes": cloud_egress,
+                        "egress_cloud_bytes": cloud_egress,
+                    }))
+                }
+                Err(err) => Ok(clinical_math_error_json(
+                    "invalid_clinical_input",
+                    err.to_string(),
+                    cloud_egress,
+                    None,
+                )),
+            },
+            ClinicalMathRequest::CardiometabolicUnitNormalize {
+                analyte,
+                value,
+                from_unit,
+                to_unit,
+            } => match normalize_cardiometabolic_unit(
+                &analyte,
+                value,
+                &from_unit,
+                to_unit.as_deref(),
+            ) {
+                Ok(res) => Ok(json!({
+                    "ok": true,
+                    "op": "cardiometabolic_unit_normalize",
+                    "kind": "cardiometabolic_normalize",
+                    "deterministic_compiled_math": true,
+                    "educational_only": true,
+                    "analyte": res.analyte,
+                    "normalized_value": res.normalized_value,
+                    "normalized_unit": res.to_unit,
+                    "unit": res.to_unit,
+                    "result": res,
+                    "hai_def_disclaimer": HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER,
+                    "cloud_egress_bytes": cloud_egress,
+                    "egress_cloud_bytes": cloud_egress,
+                })),
+                Err(err) => Ok(clinical_math_error_json(
+                    "invalid_clinical_input",
+                    err.to_string(),
+                    cloud_egress,
+                    None,
+                )),
+            },
+            ClinicalMathRequest::ElderShieldAssess {
+                ocr_text,
+                transcript_text,
+                audio_sample_rate_hz,
+                audio_duration_ms,
+                action_or_uri,
+            } => match scan_elder_artifact_payload(
+                ocr_text.as_deref(),
+                transcript_text.as_deref(),
+                audio_sample_rate_hz,
+                audio_duration_ms,
+                action_or_uri.as_deref(),
+            ) {
+                Ok(assessment) => Ok(json!({
+                    "ok": true,
+                    "op": "elder_shield_assess",
+                    "kind": "elder_shield_assess",
+                    "deterministic_compiled_math": true,
+                    "educational_only": true,
+                    "verdict": assessment.verdict,
+                    "guidance": assessment.guidance,
+                    "hal_firewall_status": assessment.hal_firewall_status,
+                    "result": assessment,
+                    "hai_def_disclaimer": HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER,
+                    "cloud_egress_bytes": cloud_egress,
+                    "egress_cloud_bytes": cloud_egress,
+                })),
+                Err(MedicalTemplateError::HalFirewallBlocked { target, reason }) => {
+                    Ok(clinical_math_error_json(
+                        "hal_firewall_blocked",
+                        format!("{target}: {reason}"),
+                        cloud_egress,
+                        None,
+                    ))
+                }
+                Err(err) => Ok(clinical_math_error_json(
+                    "invalid_clinical_input",
+                    err.to_string(),
+                    cloud_egress,
+                    None,
+                )),
+            },
+            ClinicalMathRequest::BurnConfidantSession {
+                burn_now,
+                ttl_seconds,
+                now_epoch_s,
+            } => {
+                let effective_now = now_epoch_s.unwrap_or(now_s);
+                let should_burn = burn_now || state.burnable_tracker.is_expired(effective_now);
+                if should_burn {
+                    let MobileRuntimeState {
+                        ref vault,
+                        ref mut neural,
+                        ref mut ephemeral_health_session,
+                        ref mut burnable_tracker,
+                        ..
+                    } = *state;
+                    let receipt = execute_confidant_burn(
+                        Some(vault),
+                        neural,
+                        ephemeral_health_session,
+                        burnable_tracker,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(json!({
+                        "ok": true,
+                        "op": "burn_confidant_session",
+                        "kind": "burn_confidant_session",
+                        "deterministic_compiled_math": true,
+                        "educational_only": true,
+                        "burned": receipt.burned,
+                        "kv_zeroized": receipt.kv_zeroized,
+                        "post_burn_kv_tokens": receipt.post_burn_kv_tokens,
+                        "result": receipt,
+                        "hai_def_disclaimer": HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER,
+                        "cloud_egress_bytes": cloud_egress,
+                        "egress_cloud_bytes": cloud_egress,
+                    }))
+                } else {
+                    let mode = match ttl_seconds {
+                        Some(ttl) => BurnMode::TtlAutoBurn { ttl_seconds: ttl },
+                        None => BurnMode::OneTapImmediate,
+                    };
+                    match state.burnable_tracker.start_or_refresh(mode, effective_now) {
+                        Ok(cfg) => Ok(json!({
+                            "ok": true,
+                            "op": "burn_confidant_session",
+                            "kind": "burn_confidant_session",
+                            "deterministic_compiled_math": true,
+                            "educational_only": true,
+                            "burned": false,
+                            "session": cfg,
+                            "result": cfg,
+                            "hai_def_disclaimer": HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER,
+                            "cloud_egress_bytes": cloud_egress,
+                            "egress_cloud_bytes": cloud_egress,
+                        })),
+                        Err(err) => Ok(clinical_math_error_json(
+                            "invalid_clinical_input",
+                            err.to_string(),
+                            cloud_egress,
+                            None,
+                        )),
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct FfiClinicalTierProbeInput {
+    #[serde(default)]
+    platform: Option<String>,
+    #[serde(default)]
+    total_ram_mb: Option<u64>,
+    #[serde(default)]
+    available_ram_mb: Option<u64>,
+    #[serde(default, alias = "jetsam_ceiling_mb")]
+    jetsam_available_ram_mb: Option<u64>,
+    #[serde(default = "default_ffi_thermal_nominal", alias = "thermal_status")]
+    thermal_state: ThermalState,
+    #[serde(default)]
+    requires_multimodal: bool,
+    #[serde(default)]
+    template_id: Option<MedicalTemplateId>,
+    #[serde(default)]
+    context_len: Option<usize>,
+}
+
+fn default_ffi_thermal_nominal() -> ThermalState {
+    ThermalState::Nominal
+}
+
+/// Select the optimal clinical inference tier (`MedGemma2E4b` on eligible >= 8 GB
+/// devices vs `4 GB` small-model fallback below 8 GB / Jetsam / Critical thermal)
+/// and report `mmproj-F16.gguf` multimodal co-residency feasibility.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `probe_json_or_null` must be `NULL` or a valid NUL-terminated UTF-8 JSON string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_select_clinical_model_tier_json(
+    handle: *const SwMobileHandle,
+    probe_json_or_null: *const c_char,
+) -> *mut c_char {
+    health_json_ffi_boundary(|| {
+        let state = lock_const_handle(handle)?;
+        let default_probe = build_clinical_probe_from_state(&state);
+        let probe = match read_optional_c_str(probe_json_or_null)? {
+            Some(raw) => {
+                let parsed: FfiClinicalTierProbeInput = serde_json::from_str(raw)
+                    .map_err(|e| format!("invalid clinical tier probe JSON: {e}"))?;
+                let platform = match parsed.platform.as_deref() {
+                    Some(p) => resolve_effective_platform(&state, Some(p), None)?.to_string(),
+                    None => default_probe.platform,
+                };
+                let total_ram_mb = parsed.total_ram_mb.unwrap_or(default_probe.total_ram_mb);
+                ClinicalTierProbeInput {
+                    platform,
+                    total_ram_mb,
+                    available_ram_mb: parsed.available_ram_mb,
+                    jetsam_available_ram_mb: parsed.jetsam_available_ram_mb,
+                    thermal_state: parsed.thermal_state,
+                    requires_multimodal: parsed.requires_multimodal,
+                    template_id: parsed.template_id,
+                    context_len: parsed.context_len,
+                }
+            }
+            None => default_probe,
+        };
+
+        let sel = select_clinical_model_tier(&probe);
+        Ok(json!({
+            "ok": true,
+            "model_tier": sel.model_tier,
+            "selected_tier": sel.selected_tier,
+            "tier_class": sel.tier_class,
+            "selected_model_id": sel.selected_model_id,
+            "selected_filename": sel.selected_filename,
+            "selected_quant": sel.selected_quant,
+            "fallback_to_4gb_tier": sel.fallback_to_4gb_tier,
+            "medgemma_e4b_supported": sel.medgemma_e4b_supported,
+            "medgemma_residency_tier": sel.medgemma_residency_tier,
+            "requires_single_resident_swap": sel.requires_single_resident_swap,
+            "allow_multimodal_encoders": sel.allow_multimodal_encoders,
+            "multimodal_supported": sel.multimodal_supported,
+            "mmproj_filename": sel.mmproj_filename,
+            "recommended_context": sel.recommended_context,
+            "kv_precision": sel.kv_precision,
+            "reason": sel.reason,
+            "hai_def_disclaimer": sel.hai_def_disclaimer,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            "egress_cloud_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Deterministically detect whether a voice/text creation prompt omitted an important
+/// currency, measurement unit, or time window (`< 50 µs`, `0 B` cloud egress).
+///
+/// Returns `{"ok": true, "prompt": <ClarificationPrompt | null>, "egress_cloud_bytes": 0}`.
+///
+/// # Safety
+/// - `instruction_utf8` and `app_id_utf8` must be valid NUL-terminated UTF-8 C strings.
+/// - `locale_currency_or_null` must be `NULL` or a valid NUL-terminated UTF-8 C string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_detect_clarification_json(
+    instruction_utf8: *const c_char,
+    app_id_utf8: *const c_char,
+    locale_currency_or_null: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let instruction = read_c_str(instruction_utf8)?;
+        let app_id = read_c_str(app_id_utf8)?;
+        let locale = read_optional_c_str(locale_currency_or_null)?;
+        let prompt = detect_ambiguity(instruction, app_id, locale);
+        Ok(json!({
+            "ok": true,
+            "prompt": prompt,
+            "egress_cloud_bytes": 0,
+        }))
+    })
+}
+
+/// Atomically apply a user's quick-pick clarification chip to an installed Micro-App in the
+/// encrypted vault (creating an automatic rollback snapshot first and honoring `layout_lock`).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`].
+/// - `app_id_utf8`, `domain_utf8`, and `choice_id_utf8` must be valid NUL-terminated UTF-8 strings.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_apply_clarification_json(
+    handle: *mut SwMobileHandle,
+    app_id_utf8: *const c_char,
+    domain_utf8: *const c_char,
+    choice_id_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let app_id = read_c_str(app_id_utf8)?;
+        validate_app_id(app_id).map_err(|e| e.to_string())?;
+        let domain_raw = read_c_str(domain_utf8)?;
+        let domain = AmbiguityDomain::from_wire(domain_raw)
+            .ok_or_else(|| format!("unknown clarification domain '{domain_raw}'"))?;
+        let choice_id = read_c_str(choice_id_utf8)?;
+
+        let mut bundle = state.vault.load_bundle(app_id).map_err(|e| e.to_string())?;
+        let receipt = apply_clarification_choice(&mut bundle, domain, choice_id)
+            .map_err(|e| e.to_string())?;
+        validate_micro_app_bundle(&bundle, state.ledger.privacy_mode).map_err(|e| e.to_string())?;
+        let saved = state
+            .vault
+            .put_or_upgrade_bundle(bundle, state.ledger.privacy_mode)
+            .map_err(|e| e.to_string())?;
+
+        Ok(json!({
+            "ok": true,
+            "receipt": receipt,
+            "bundle": saved,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            "egress_cloud_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Compute a normalized, contrast-clamped [`AmbientCurveBackdrop`] from a local JSON array of
+/// finite numeric samples (`0 B` cloud egress).
+///
+/// # Safety
+/// - `values_json_utf8` must be a valid NUL-terminated UTF-8 JSON array of numbers.
+/// - `subject_or_null` and `window_label_or_null` must be `NULL` or valid NUL-terminated UTF-8 strings.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_compute_ambient_curve_json(
+    values_json_utf8: *const c_char,
+    subject_or_null: *const c_char,
+    window_label_or_null: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(values_json_utf8)?;
+        let series: Vec<f64> = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid ambient curve JSON array: {e}"))?;
+        let subject = read_optional_c_str(subject_or_null)?.map(str::to_string);
+        let window = read_optional_c_str(window_label_or_null)?.map(str::to_string);
+        let curve = AmbientCurveBackdrop::from_series(&series, subject, window);
+        Ok(json!({
+            "ok": true,
+            "ambient_curve": curve,
+            "egress_cloud_bytes": 0,
+        }))
+    })
+}
+
+/// Free a raw byte buffer previously allocated by [`sw_mobile_social_strip_image_metadata`].
+///
+/// Safe to call with `NULL` or `len == 0` (no-op).
+///
+/// # Safety
+/// - `(ptr, len)` must match an allocation returned by `sw_mobile_social_strip_image_metadata`
+///   and not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_free_bytes(ptr: *mut u8, len: usize) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !ptr.is_null() && len > 0 {
+            // SAFETY: Allocated via `Box::into_raw(vec.into_boxed_slice())` with exact `len`.
+            unsafe {
+                let slice_ptr = ptr::slice_from_raw_parts_mut(ptr, len);
+                let _ = Box::from_raw(slice_ptr);
+            }
+        }
+    }));
+}
+
+/// Scrub outbound text and optional JPEG/PNG image attachment for air-gapped native OS Share Sheet
+/// handoff (`0 B` cloud egress), hard-blocking secrets/BIP-39 seeds/Bearer tokens/MedGemma PHI.
+///
+/// # Safety
+/// - `handle` may be `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - `payload_json_utf8` must be a valid NUL-terminated UTF-8 JSON [`OutboundShareRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_social_prepare_share_json(
+    handle: *const SwMobileHandle,
+    payload_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        if !handle.is_null() {
+            drop(lock_const_handle(handle)?);
+        }
+        let raw = read_c_str(payload_json_utf8)?;
+        let req: OutboundShareRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid outbound share request JSON: {e}"))?;
+        let receipt = prepare_outbound_share(&req);
+        Ok(json!({
+            "ok": true,
+            "receipt": receipt,
+            "cloud_egress_bytes": 0,
+            "egress_cloud_bytes": 0,
+        }))
+    })
+}
+
+/// Strip JPEG EXIF/GPS/XMP/IPTC/COM and PNG `eXIf`/`tEXt`/`zTXt`/`iTXt`/`tIME` metadata chunks
+/// in pure Rust without touching the network (`0 B` egress).
+///
+/// Returns the non-negative count of stripped metadata chunks on success (`>= 0`), or a negative
+/// error code (`-1` null/invalid pointer, `-2` unsupported/corrupted image, `-3` internal panic).
+/// When returning `>= 0`, `*out_bytes` and `*out_len` hold a newly allocated buffer that MUST be
+/// freed via [`sw_mobile_free_bytes`].
+///
+/// # Safety
+/// - `bytes` must point to at least `len` readable bytes.
+/// - `out_bytes` and `out_len` must be valid, non-null writable pointers.
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_social_strip_image_metadata(
+    bytes: *const u8,
+    len: usize,
+    out_bytes: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if bytes.is_null() || len == 0 || out_bytes.is_null() || out_len.is_null() {
+            return -1;
+        }
+        // SAFETY: Validated non-null pointers above.
+        unsafe {
+            *out_bytes = ptr::null_mut();
+            *out_len = 0;
+        }
+        // SAFETY: Caller guarantees `bytes[..len]` is readable.
+        let slice = unsafe { std::slice::from_raw_parts(bytes, len) };
+        match strip_image_metadata_bytes(slice) {
+            Ok((clean, stripped_chunks)) => {
+                let clean_len = clean.len();
+                let boxed = clean.into_boxed_slice();
+                let raw_ptr = Box::into_raw(boxed) as *mut u8;
+                // SAFETY: Validated non-null writable out pointers above.
+                unsafe {
+                    *out_bytes = raw_ptr;
+                    *out_len = clean_len;
+                }
+                i32::try_from(stripped_chunks).unwrap_or(i32::MAX)
+            }
+            Err(_) => -2,
+        }
+    }));
+    result.unwrap_or(-3)
+}
+
+/// Activate or replace a bounded, user-confirmed [`SocialReadOnlyGrant`] inside the RAM-only
+/// Social Airlock. Optional `"byo_bearer_token"` in `grant_json_utf8` is sealed in `Zeroizing` RAM
+/// and never echoed back.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`].
+/// - `grant_json_utf8` must be a valid NUL-terminated UTF-8 JSON object.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_social_grant_readonly_json(
+    handle: *mut SwMobileHandle,
+    grant_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let raw = read_c_str(grant_json_utf8)?;
+        let mut val: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid social read-only grant JSON: {e}"))?;
+        let byo_token = val
+            .as_object_mut()
+            .and_then(|obj| obj.remove("byo_bearer_token"))
+            .and_then(|v| v.as_str().map(|s| Zeroizing::new(s.to_string())));
+        if let Some(obj) = val.as_object_mut() {
+            obj.entry("issued_epoch_secs")
+                .or_insert_with(|| json!(current_unix_ms() / 1000));
+        }
+        let grant: SocialReadOnlyGrant = serde_json::from_value(val)
+            .map_err(|e| format!("invalid SocialReadOnlyGrant fields: {e}"))?;
+        let saved = state
+            .social_airlock
+            .register_grant(grant, byo_token)
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "grant": saved,
+            "vault_airlock_isolated": true,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Validate a strict `GET`-only Social Airlock fetch request against grant expiry, daily pull
+/// cap, channel endpoint allowlist, SSRF rules, and `PrivacyLedger`.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`].
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON [`SocialFetchRequest`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_social_authorize_fetch_json(
+    handle: *mut SwMobileHandle,
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let raw = read_c_str(request_json_utf8)?;
+        let req: SocialFetchRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid social fetch request JSON: {e}"))?;
+        let now_secs = req
+            .now_epoch_secs
+            .unwrap_or_else(|| current_unix_ms() / 1000);
+        let grant_active = state.social_airlock.has_active_grant(now_secs);
+        state
+            .ledger
+            .authorize_social_readonly_egress(&req.url, grant_active)
+            .map_err(|e| e.to_string())?;
+        let auth = state
+            .social_airlock
+            .authorize_fetch(&req, now_secs)
+            .map_err(|e| {
+                state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
+                e.to_string()
+            })?;
+        Ok(json!({
+            "ok": true,
+            "authorized": true,
+            "fetch": auth,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Parse raw untrusted feed bytes for `channel_utf8`, strip prompt-injection / BiDi / ZWSP /
+/// Unicode-Tag / tracking-beacon artifacts into RAM-only quarantine, and return a strictly
+/// **`tools = []`** calm-digest prompt envelope plus deterministic fallback cards.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`].
+/// - `channel_utf8` and `raw_body_utf8` must be valid NUL-terminated UTF-8 strings.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_social_ingest_and_build_digest_prompt_json(
+    handle: *mut SwMobileHandle,
+    channel_utf8: *const c_char,
+    raw_body_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let channel_raw = read_c_str(channel_utf8)?;
+        let channel = SocialChannel::from_wire(channel_raw)
+            .ok_or_else(|| format!("unknown social channel '{channel_raw}'"))?;
+        let raw_body = read_c_str(raw_body_utf8)?;
+        let now_secs = current_unix_ms() / 1000;
+        let max_items = state
+            .social_airlock
+            .active_grants()
+            .into_iter()
+            .find(|g| g.channel == channel && !g.is_expired(now_secs))
+            .map(|g| g.max_items_per_pull as usize)
+            .unwrap_or(DEFAULT_MAX_ITEMS_PER_PULL as usize);
+        let envelope = state
+            .social_airlock
+            .ingest_and_build_digest_prompt(channel, raw_body, max_items)
+            .map_err(|e| e.to_string())?;
+        if state.social_airlock.has_active_grant(now_secs) {
+            let _ = state
+                .ledger
+                .record_social_readonly_egress(raw_body.len() as u64, true);
+        }
+        Ok(json!({
+            "ok": true,
+            "digest_prompt": envelope,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Instant Panic Kill-Switch & Shred for the Social Airlock: zeroes all in-RAM `Zeroizing`
+/// BYO tokens, revokes all read-only social grants, and wipes `SocialQuarantineStore` (`0 B` egress).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_social_panic_wipe(handle: *mut SwMobileHandle) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let receipt = state.social_airlock.panic_revoke_and_wipe();
+        Ok(json!({
+            "ok": true,
+            "receipt": receipt,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            "egress_cloud_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Load or provision the device's persistent FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`)
+/// Post-Quantum identity sealed inside the hardware-backed encrypted vault (`0 B` cloud egress).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_pq_identity_get_or_create_json(
+    handle: *mut SwMobileHandle,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let (identity, created) =
+            PqIdentityMaterial::load_or_create_in_vault(&state.vault).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "created": created,
+            "identity": identity.public(),
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            "egress_cloud_bytes": 0,
+        }))
+    })
+}
+
+/// Export the offline user-held BIP-350 Bech32m Post-Quantum recovery key (`swpq1...`)
+/// for the device's persistent identity (`0 B` cloud egress, zero cloud escrow).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_pq_export_recovery_key_json(
+    handle: *mut SwMobileHandle,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let (identity, _) =
+            PqIdentityMaterial::load_or_create_in_vault(&state.vault).map_err(|e| e.to_string())?;
+        let swpq = identity.export_swpq_recovery_key();
+        Ok(json!({
+            "ok": true,
+            "recovery_key_swpq1": &*swpq,
+            "recovery_fingerprint_hex": identity.public().recovery_fingerprint_hex,
+            "kem_public_key_sha256": identity.public().kem_public_key_sha256,
+            "dsa_public_key_sha256": identity.public().dsa_public_key_sha256,
+            "cloud_egress_bytes": 0,
+            "egress_cloud_bytes": 0,
+        }))
+    })
+}
+
+/// Validate a user-entered offline `swpq1...` Bech32m recovery key checksum and return its
+/// non-secret fingerprint & derived public key SHA-256 digests (`0 B` cloud egress).
+///
+/// # Safety
+/// - `swpq_key_utf8` must be a valid NUL-terminated UTF-8 C string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_pq_verify_recovery_key_json(
+    swpq_key_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let key_str = read_c_str(swpq_key_utf8)?;
+        let check = verify_swpq_recovery_key(key_str).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "verification": check,
+            "egress_cloud_bytes": 0,
+        }))
+    })
+}
+
+/// Deterministically recover a sovereign FIPS 203/204 device identity from an offline
+/// `swpq1...` Bech32m recovery key and seal it into the current device's vault (`0 B` cloud egress).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`].
+/// - `swpq_key_utf8` must be a valid NUL-terminated UTF-8 `swpq1...` string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_pq_recover_identity_json(
+    handle: *mut SwMobileHandle,
+    swpq_key_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let key_str = read_c_str(swpq_key_utf8)?;
+        let identity = PqIdentityMaterial::recover_into_vault(&state.vault, key_str)
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "recovered": true,
+            "identity": identity.public(),
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            "egress_cloud_bytes": 0,
+        }))
+    })
+}
+
+/// Sign a UTF-8 challenge/message using the device's NIST FIPS 204 **`ML-DSA-65`** key (`3,309 B`).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`].
+/// - `message_utf8` must be a valid NUL-terminated UTF-8 string.
+/// - `context_or_null` may be `NULL` or a valid NUL-terminated UTF-8 context string (`<= 255 B`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_pq_sign_challenge_json(
+    handle: *mut SwMobileHandle,
+    message_utf8: *const c_char,
+    context_or_null: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let msg = read_c_str(message_utf8)?;
+        let ctx = read_optional_c_str(context_or_null)?.unwrap_or("selfware-pq-challenge-v2");
+        let (identity, _) =
+            PqIdentityMaterial::load_or_create_in_vault(&state.vault).map_err(|e| e.to_string())?;
+        let proof = identity
+            .sign_challenge(msg.as_bytes(), ctx)
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "proof": proof,
+            "egress_cloud_bytes": 0,
+        }))
+    })
+}
+
+/// Verify a NIST FIPS 204 **`ML-DSA-65`** signature against a hex verifying key, UTF-8 message,
+/// and domain context (`0 B` cloud egress).
+///
+/// # Safety
+/// - `verifying_key_hex_utf8`, `message_utf8`, and `signature_hex_utf8` must be valid UTF-8 C strings.
+/// - `context_or_null` may be `NULL` or a valid NUL-terminated UTF-8 string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_pq_verify_signature_json(
+    verifying_key_hex_utf8: *const c_char,
+    message_utf8: *const c_char,
+    context_or_null: *const c_char,
+    signature_hex_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let vk_hex = read_c_str(verifying_key_hex_utf8)?;
+        let msg = read_c_str(message_utf8)?;
+        let ctx = read_optional_c_str(context_or_null)?.unwrap_or("selfware-pq-challenge-v2");
+        let sig_hex = read_c_str(signature_hex_utf8)?;
+        let vk = hex::decode(vk_hex.trim())
+            .map_err(|_| "invalid hex in verifying_key_hex".to_string())?;
+        let sig =
+            hex::decode(sig_hex.trim()).map_err(|_| "invalid hex in signature_hex".to_string())?;
+        let valid =
+            verify_pq_signature(&vk, msg.as_bytes(), ctx, &sig).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "valid": valid,
+            "egress_cloud_bytes": 0,
+        }))
+    })
+}
+
+/// Seal a UTF-8 backup payload into a portable `SWMV` v2 envelope using **`ML-KEM-768`** +
+/// **`AES-256-GCM`** + **`ML-DSA-65`** signature (`0 B` cloud egress).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`].
+/// - `plaintext_utf8` must be a valid NUL-terminated UTF-8 string.
+/// - `aad_label_or_null` may be `NULL` or a valid NUL-terminated UTF-8 string (`1..=64 B`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_pq_seal_backup_json(
+    handle: *mut SwMobileHandle,
+    plaintext_utf8: *const c_char,
+    aad_label_or_null: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let plaintext = read_c_str(plaintext_utf8)?;
+        let aad_label = read_optional_c_str(aad_label_or_null)?.unwrap_or("vault-snapshot");
+        let (identity, _) =
+            PqIdentityMaterial::load_or_create_in_vault(&state.vault).map_err(|e| e.to_string())?;
+        let ek = hex::decode(&identity.public().kem_public_key_hex).map_err(|e| e.to_string())?;
+        let envelope = seal_portable_backup(&ek, Some(&identity), plaintext.as_bytes(), aad_label)
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "envelope": envelope,
+            "egress_cloud_bytes": 0,
+        }))
+    })
+}
+
+/// Verify and decrypt a portable `SWMV` v2 (`ML-KEM-768` + `AES-256-GCM` + `ML-DSA-65`)
+/// backup envelope using the device's active or recovered Post-Quantum identity (`0 B` cloud egress).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`].
+/// - `envelope_json_utf8` must be a valid NUL-terminated UTF-8 JSON [`PqPortableBackupEnvelope`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_pq_open_backup_json(
+    handle: *mut SwMobileHandle,
+    envelope_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let raw_env = read_c_str(envelope_json_utf8)?;
+        let envelope: PqPortableBackupEnvelope = serde_json::from_str(raw_env)
+            .map_err(|e| format!("invalid SWMV v2 backup envelope JSON: {e}"))?;
+        let (identity, _) =
+            PqIdentityMaterial::load_or_create_in_vault(&state.vault).map_err(|e| e.to_string())?;
+        let plain_bytes = open_portable_backup(&identity, &envelope).map_err(|e| e.to_string())?;
+        let plaintext = String::from_utf8(plain_bytes.to_vec())
+            .map_err(|_| "decrypted SWMV v2 payload is not valid UTF-8".to_string())?;
+        Ok(json!({
+            "ok": true,
+            "plaintext_utf8": plaintext,
+            "egress_cloud_bytes": 0,
+        }))
+    })
+}
+
+/// 1-tap cryptographic key shred for the device's Post-Quantum identity and Social Airlock
+/// (`0 B` cloud egress). Caller should also invoke platform Keychain / Keystore alias deletion.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_pq_shred_identity_json(
+    handle: *mut SwMobileHandle,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let social_wipe = state.social_airlock.panic_revoke_and_wipe();
+        let receipt = shred_pq_identity_in_vault(&state.vault).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "receipt": receipt,
+            "social_panic_wipe": social_wipe,
+            "cloud_egress_bytes": 0,
+            "egress_cloud_bytes": 0,
+        }))
+    })
+}
+
 fn synthesize_and_persist_via_runtime(
     state: &mut MobileRuntimeState,
     prompt: &str,
@@ -989,6 +4184,21 @@ fn synthesize_and_persist_via_runtime(
                 invoke_token_cb(on_token, user_data, chunk)
             }) {
             Ok(outcome) => {
+                if let Some(prev) = existing {
+                    if is_layout_locked_app_id(&prev.id) {
+                        return Err(VoiceRouterError::LayoutLocked {
+                            app_id: prev.id.clone(),
+                        }
+                        .to_string());
+                    }
+                } else if is_layout_locked_app_id(&outcome.bundle.id)
+                    && state.vault.load_bundle(&outcome.bundle.id).is_ok()
+                {
+                    return Err(VoiceRouterError::LayoutLocked {
+                        app_id: outcome.bundle.id.clone(),
+                    }
+                    .to_string());
+                }
                 let persisted = state
                     .vault
                     .put_or_upgrade_bundle(outcome.bundle, privacy_mode)
@@ -1008,21 +4218,10 @@ fn synthesize_and_persist_via_runtime(
                 )?;
                 let telemetry = match err {
                     NeuralError::ValidationFailed { telemetry, .. } => *telemetry,
-                    other => NeuralTelemetry {
-                        inference_mode: InferenceMode::DeterministicFallback,
-                        model_id: "deterministic-local-builder".to_string(),
-                        compute_backend: "deterministic".to_string(),
-                        kv_precision: "none".to_string(),
-                        prompt_tokens: 0,
-                        reused_prefix_tokens: 0,
-                        generated_tokens: 0,
-                        prefill_ms: 0.0,
-                        decode_ms: 0.0,
-                        prompt_tps: 0.0,
-                        decode_tps: 0.0,
-                        repair_attempts: 0,
-                        fallback_reason: Some(other.to_string()),
-                    },
+                    other => NeuralTelemetry::deterministic_fallback(
+                        "deterministic-local-builder",
+                        other.to_string(),
+                    ),
                 };
                 return Ok((bundle, telemetry));
             }
@@ -1038,21 +4237,10 @@ fn synthesize_and_persist_via_runtime(
         target_id,
         on_token.map(|_| &mut cb as &mut dyn FnMut(&str)),
     )?;
-    let telemetry = NeuralTelemetry {
-        inference_mode: InferenceMode::DeterministicFallback,
-        model_id: "deterministic-local-builder".to_string(),
-        compute_backend: "deterministic".to_string(),
-        kv_precision: "none".to_string(),
-        prompt_tokens: 0,
-        reused_prefix_tokens: 0,
-        generated_tokens: 0,
-        prefill_ms: 0.0,
-        decode_ms: 0.0,
-        prompt_tps: 0.0,
-        decode_tps: 0.0,
-        repair_attempts: 0,
-        fallback_reason: Some("LFM3-1.7B GGUF weights not loaded".to_string()),
-    };
+    let telemetry = NeuralTelemetry::deterministic_fallback(
+        "deterministic-local-builder",
+        "LFM3-1.7B GGUF weights not loaded".to_string(),
+    );
     Ok((bundle, telemetry))
 }
 
@@ -1072,6 +4260,12 @@ fn build_or_edit_with_rollback_or_upgrade(
         None,
         crate::voice_router::TIER2_BUILDER_MODEL_ID,
     );
+    if is_layout_locked_app_id(&synthesized.id) && vault.load_bundle(&synthesized.id).is_ok() {
+        return Err(VoiceRouterError::LayoutLocked {
+            app_id: synthesized.id,
+        }
+        .to_string());
+    }
     if let Some(cb) = on_token {
         cb("{\"status\":\"synthesizing\"}\n");
         if let Ok(serialized) = serde_json::to_string(&synthesized) {
@@ -1147,6 +4341,15 @@ fn resolve_bundle_action_id(bundle: &MicroAppBundle, requested: &str) -> String 
         {
             return a.id().to_string();
         }
+    } else if lower.contains("peripheral") || lower.contains("invoke") {
+        if let Some(a) = bundle
+            .swl_workflow
+            .actions
+            .iter()
+            .find(|a| matches!(a, SwlAction::InvokePeripheral { .. }))
+        {
+            return a.id().to_string();
+        }
     } else if let Some(a) = bundle
         .swl_workflow
         .actions
@@ -1154,8 +4357,153 @@ fn resolve_bundle_action_id(bundle: &MicroAppBundle, requested: &str) -> String 
         .find(|a| matches!(a, SwlAction::AppendRecord { .. }))
     {
         return a.id().to_string();
+    } else if requested == "append_entry" {
+        if let Some(a) = bundle
+            .swl_workflow
+            .actions
+            .iter()
+            .find(|a| matches!(a, SwlAction::InvokePeripheral { .. }))
+        {
+            return a.id().to_string();
+        }
     }
     requested.to_string()
+}
+
+fn inventory_from_service_map(
+    map: &DeviceServiceMap,
+    airgap_verified: bool,
+) -> DevicePeripheralInventory {
+    let status_of = |target: PeripheralInterface| {
+        map.interfaces
+            .iter()
+            .find(|e| e.interface == target)
+            .map(|e| e.status)
+            .unwrap_or(InterfaceAvailability::HardwareAbsent)
+    };
+    let to_adapter = |st: InterfaceAvailability| match st {
+        InterfaceAvailability::Available | InterfaceAvailability::PermissionRequired => {
+            AdapterPowerState::On
+        }
+        InterfaceAvailability::HardwareAbsent => AdapterPowerState::Unsupported,
+        InterfaceAvailability::DisabledByUser => AdapterPowerState::Off,
+        InterfaceAvailability::RestrictedByAirGap => AdapterPowerState::Unauthorized,
+    };
+    let interfaces = map
+        .interfaces
+        .iter()
+        .map(|entry| InterfaceStatus {
+            interface: entry.interface,
+            availability: entry.status,
+            permission: match entry.status {
+                InterfaceAvailability::Available => OsPermissionStatus::Granted,
+                InterfaceAvailability::PermissionRequired => OsPermissionStatus::NotDetermined,
+                InterfaceAvailability::HardwareAbsent => OsPermissionStatus::NotApplicable,
+                InterfaceAvailability::DisabledByUser => OsPermissionStatus::Denied,
+                InterfaceAvailability::RestrictedByAirGap => OsPermissionStatus::Restricted,
+            },
+            detail: if entry.observed_source.is_empty() {
+                None
+            } else {
+                Some(entry.observed_source.clone())
+            },
+        })
+        .collect();
+    let cam_status = status_of(PeripheralInterface::CameraOptical);
+    let cam_present = cam_status != InterfaceAvailability::HardwareAbsent;
+    let bio_status = status_of(PeripheralInterface::BiometricHsm);
+    let usb_status = status_of(PeripheralInterface::UsbHost);
+    DevicePeripheralInventory {
+        platform: map.platform.clone(),
+        os_version: map.os_version.clone(),
+        probed_at_ms: current_unix_ms(),
+        interfaces,
+        sensor_names: Vec::new(),
+        ble_state: to_adapter(status_of(PeripheralInterface::BleGatt)),
+        nfc_state: to_adapter(status_of(PeripheralInterface::NfcNdef)),
+        usb_host_supported: usb_status != InterfaceAvailability::HardwareAbsent,
+        attached_usb_count: 0,
+        strongbox_or_secure_enclave: bio_status != InterfaceAvailability::HardwareAbsent,
+        hardware_biometric_enrolled: bio_status == InterfaceAvailability::Available,
+        cameras: CameraInventorySummary {
+            camera_count: u8::from(cam_present),
+            has_back_camera: cam_present,
+            has_front_camera: cam_present,
+            has_torch: cam_present,
+        },
+        airgap_verified,
+    }
+}
+
+fn base_device_service_map_for_state(state: &MobileRuntimeState) -> DeviceServiceMap {
+    if let Some(cached) = &state.cached_device_service_map {
+        return cached.clone();
+    }
+    if let Some(inv) = &state.peripheral_inventory {
+        return DeviceServiceMap::from_inventory(
+            "mobile-device",
+            None,
+            inv,
+            state.device_profile.total_ram_mb,
+            0,
+            0,
+            0,
+        );
+    }
+    let platform = resolve_effective_platform(state, None, None)
+        .unwrap_or("macos")
+        .to_string();
+    let is_ios = platform.contains("ios");
+    let is_sim = platform.contains("simulator") || platform.contains("emulator");
+    let os_version = match state.device_profile.platform {
+        MobilePlatform::Ios => "iOS 26.5".to_string(),
+        MobilePlatform::Android => "Android 15 (API 35)".to_string(),
+        MobilePlatform::MacOsSimulator => "iOS 26.5 (Simulator)".to_string(),
+        MobilePlatform::LinuxHost => "Android 14 (API 34)".to_string(),
+    };
+    let interfaces = PeripheralInterface::ALL
+        .into_iter()
+        .map(|iface| {
+            let status = if is_sim {
+                match iface {
+                    PeripheralInterface::AudioSpeaker
+                    | PeripheralInterface::BiometricHsm
+                    | PeripheralInterface::SystemTelemetry => InterfaceAvailability::Available,
+                    _ => InterfaceAvailability::HardwareAbsent,
+                }
+            } else {
+                match iface {
+                    PeripheralInterface::AudioSpeaker
+                    | PeripheralInterface::SystemTelemetry
+                    | PeripheralInterface::Haptics
+                    | PeripheralInterface::ImuMotion
+                    | PeripheralInterface::EnvironmentSensors => InterfaceAvailability::Available,
+                    PeripheralInterface::UsbHost if is_ios => InterfaceAvailability::HardwareAbsent,
+                    _ => InterfaceAvailability::PermissionRequired,
+                }
+            };
+            InterfaceServiceEntry {
+                interface: iface,
+                status,
+                observed_source: "runtime_profile_baseline".to_string(),
+                platform_restriction: None,
+                mapped_tools: default_mapped_tools_for_interface(iface, is_ios),
+            }
+        })
+        .collect();
+
+    DeviceServiceMap {
+        device_id: "runtime-host".to_string(),
+        device_model: None,
+        platform,
+        os_version,
+        total_ram_mb: state.device_profile.total_ram_mb,
+        screen_width_px: 0,
+        screen_height_px: 0,
+        density_dpi: 0,
+        interfaces,
+        seeker_specific: Vec::new(),
+    }
 }
 
 fn invoke_token_cb(on_token: SwMobileTokenCallback, user_data: *mut c_void, chunk: &str) {
@@ -1185,6 +4533,20 @@ fn lock_handle<'a>(
         .map_err(|_| "mobile runtime state lock poisoned".to_string())
 }
 
+fn lock_const_handle<'a>(
+    handle: *const SwMobileHandle,
+) -> Result<std::sync::MutexGuard<'a, MobileRuntimeState>, String> {
+    if handle.is_null() {
+        return Err("null SwMobileHandle".to_string());
+    }
+    // SAFETY: Caller contract ensures non-null handle is valid until `sw_mobile_destroy`.
+    let handle_ref = unsafe { &*handle };
+    handle_ref
+        .state
+        .lock()
+        .map_err(|_| "mobile runtime state lock poisoned".to_string())
+}
+
 fn read_c_str<'a>(ptr: *const c_char) -> Result<&'a str, String> {
     if ptr.is_null() {
         return Err("null C string pointer".to_string());
@@ -1193,6 +4555,70 @@ fn read_c_str<'a>(ptr: *const c_char) -> Result<&'a str, String> {
     let cstr = unsafe { CStr::from_ptr(ptr) };
     cstr.to_str()
         .map_err(|_| "invalid UTF-8 in C string argument".to_string())
+}
+
+fn enforce_burnable_ttl_if_expired(state: &mut MobileRuntimeState) {
+    let now_s = current_unix_ms() / 1000;
+    if state.burnable_tracker.is_expired(now_s) {
+        let MobileRuntimeState {
+            ref vault,
+            ref mut neural,
+            ref mut ephemeral_health_session,
+            ref mut burnable_tracker,
+            ..
+        } = *state;
+        let _ = execute_confidant_burn(
+            Some(vault),
+            neural,
+            ephemeral_health_session,
+            burnable_tracker,
+        );
+    }
+}
+
+fn is_canonical_template_launch_prompt(prompt: &str, tid: MedicalTemplateId) -> bool {
+    let trimmed = prompt.trim();
+    if MedicalTemplateId::from_id(trimmed) == Some(tid) {
+        return true;
+    }
+    let canonical = match tid {
+        MedicalTemplateId::ClinicalLabVault => "Create clinical lab vault clinical_lab_vault",
+        MedicalTemplateId::PolypharmacySlate => {
+            "Create polypharmacy caregiver slate polypharmacy_slate"
+        }
+        MedicalTemplateId::PediatricFeverBoard => {
+            "Create pediatric fever nursery board pediatric_fever_board"
+        }
+        MedicalTemplateId::CardiometabolicVault => {
+            "Create cardiometabolic bloodwork vault cardiometabolic_vault"
+        }
+        MedicalTemplateId::ElderEobScamShield => {
+            "Create elder EOB scam shield elder_eob_scam_shield"
+        }
+        MedicalTemplateId::BurnableConfidant => {
+            "Create burnable confidant quiet room burnable_confidant"
+        }
+    };
+    trimmed.eq_ignore_ascii_case(canonical)
+}
+
+fn read_optional_app_id_c_str<'a>(ptr: *const c_char) -> Result<Option<&'a str>, String> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    let s = read_c_str(ptr)?;
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(PeripheralPolicyError::InvalidAppId.to_string());
+    }
+    if trimmed == "*" {
+        return Ok(None);
+    }
+    validate_app_id(trimmed).map_err(|e| e.to_string())?;
+    Ok(Some(trimmed))
 }
 
 fn read_optional_c_str<'a>(ptr: *const c_char) -> Result<Option<&'a str>, String> {
@@ -1218,6 +4644,45 @@ where
         Err(_) => json!({ "ok": false, "error": "internal panic caught at FFI boundary" }),
     };
     into_c_json(payload)
+}
+
+fn health_json_ffi_boundary<F>(f: F) -> *mut c_char
+where
+    F: FnOnce() -> Result<Value, String>,
+{
+    let outcome = catch_unwind(AssertUnwindSafe(f));
+    let payload = match outcome {
+        Ok(Ok(mut val)) => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.entry("egress_cloud_bytes").or_insert_with(|| json!(0));
+            }
+            val
+        }
+        Ok(Err(msg)) => json!({
+            "ok": false,
+            "error": msg,
+            "egress_cloud_bytes": 0
+        }),
+        Err(_) => json!({
+            "ok": false,
+            "error": "internal panic caught at FFI boundary",
+            "egress_cloud_bytes": 0
+        }),
+    };
+    let serialized = serde_json::to_string(&payload)
+        .unwrap_or_else(|_| {
+            "{\"ok\":false,\"error\":\"json serialization failure\",\"egress_cloud_bytes\":0}"
+                .to_string()
+        })
+        .replace('\0', "");
+    match CString::new(serialized) {
+        Ok(cstr) => cstr.into_raw(),
+        Err(_) => CString::new(
+            "{\"ok\":false,\"error\":\"cstr encoding failure\",\"egress_cloud_bytes\":0}",
+        )
+        .map(CString::into_raw)
+        .unwrap_or(ptr::null_mut()),
+    }
 }
 
 fn into_c_json(value: Value) -> *mut c_char {

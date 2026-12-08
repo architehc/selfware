@@ -91,9 +91,13 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build static library for iOS device (aarch64-apple-ios)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
         run: cargo build --release -p selfware-mobile --target aarch64-apple-ios
 
       - name: Build static library for iOS simulator (aarch64-apple-ios-sim)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
         run: cargo build --release -p selfware-mobile --target aarch64-apple-ios-sim
 
       - name: Package SelfwareCore.xcframework
@@ -145,6 +149,7 @@ jobs:
           rm -rf mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework
           mkdir -p mobile/ios/SelfwareSubstrateApp/Frameworks
           cp -R build/SelfwareCore.xcframework mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework
+          diff -u crates/selfware-mobile/include/selfware_mobile.h mobile/ios/SelfwareSubstrateApp/Frameworks/SelfwareCore.xcframework/ios-arm64-simulator/Headers/selfware_mobile.h
           xcodegen generate \
             --spec mobile/ios/SelfwareSubstrateApp/project.yml \
             --project mobile/ios/SelfwareSubstrateApp
@@ -298,6 +303,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build arm64-v8a libselfware_mobile.so via cargo-ndk
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: |
           set -euo pipefail
           cargo ndk \
@@ -305,7 +312,7 @@ jobs:
             -o mobile/android/SelfwareSubstrate/app/src/main/jniLibs \
             build --release -p selfware-mobile
 
-      - name: Verify libselfware_mobile.so ELF AArch64 header
+      - name: Verify libselfware_mobile.so ELF AArch64 header and 16 KiB page alignment
         run: |
           set -euo pipefail
           SO_PATH="mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile.so"
@@ -314,6 +321,7 @@ jobs:
           readelf -h "$SO_PATH"
           readelf -h "$SO_PATH" | grep -E "Class:[[:space:]]+ELF64"
           readelf -h "$SO_PATH" | grep -E "Machine:[[:space:]]+AArch64"
+          readelf -lW "$SO_PATH" | awk '$1 == "LOAD" && $NF != "0x4000" { print "Non-16KiB LOAD segment:", $0; exit 1 }'
 
       - name: Compile and link Android arm64-v8a JNI bridge (libselfware_mobile_jni.so)
         run: |
@@ -326,9 +334,11 @@ jobs:
             mobile/android/SelfwareSubstrate/app/src/main/cpp/selfware_jni.c \
             -L mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a \
             -lselfware_mobile \
+            -Wl,-z,max-page-size=16384 \
             -Wl,-soname,libselfware_mobile_jni.so \
             -o "$JNI_SO"
           readelf -h "$JNI_SO" | grep -E "Machine:[[:space:]]+AArch64"
+          readelf -lW "$JNI_SO" | awk '$1 == "LOAD" && $NF != "0x4000" { print "Non-16KiB LOAD segment:", $0; exit 1 }'
           for sym in \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeInit \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeDeviceJson \
@@ -342,6 +352,8 @@ jobs:
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRollbackMicroApp \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePrivacyLedgerJson \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeOnLifecycleEvent \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSocialPrepareShareJson \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePqIdentityGetOrCreateJson \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDestroy
           do
             nm -D --defined-only "$JNI_SO" | grep -q "$sym"

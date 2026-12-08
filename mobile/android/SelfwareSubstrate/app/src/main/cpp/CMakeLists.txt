@@ -11,6 +11,7 @@ set(SELFWARE_RUST_SO
 add_library(selfware_mobile SHARED IMPORTED)
 set_target_properties(selfware_mobile PROPERTIES
     IMPORTED_LOCATION "${SELFWARE_RUST_SO}"
+    IMPORTED_NO_SONAME TRUE
 )
 
 add_library(selfware_mobile_jni SHARED
@@ -24,6 +25,9 @@ target_compile_options(selfware_mobile_jni PRIVATE
     -Wall
     -Wextra
     -Werror
+)
+target_link_options(selfware_mobile_jni PRIVATE
+    -Wl,-z,max-page-size=16384
 )
 target_link_libraries(selfware_mobile_jni
     selfware_mobile

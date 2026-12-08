@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Selfware Substrate iOS App Store Connect ExportOptions Template.
+
+  Usage:
+    1. Copy to an untracked local path (e.g. /tmp/ExportOptions.plist) and replace
+       YOUR_APPLE_TEAM_ID with your 10-character Apple Developer Team ID.
+    2. Never commit real Team IDs, signing certificates, or provisioning profile UUIDs.
+    3. `destination = export` produces a signed `.ipa` suitable for local inspection
+       and upload via Apple Transporter or `xcrun altool --upload-app`.
+       Switch `destination` to `upload` to push directly to App Store Connect from
+       `xcodebuild -exportArchive` (requires an authenticated Xcode account or
+       `-authenticationKeyPath` / `-authenticationKeyID` / `-authenticationKeyIssuerID`).
+    4. `method = app-store-connect` requires Xcode 15.4+. For older Xcode releases,
+       replace with `app-store`.
+-->
+<plist version="1.0">
+<dict>
+	<key>destination</key>
+	<string>export</string>
+	<key>manageAppVersionAndBuildNumber</key>
+	<false/>
+	<key>method</key>
+	<string>app-store-connect</string>
+	<key>signingStyle</key>
+	<string>automatic</string>
+	<key>stripSwiftSymbols</key>
+	<true/>
+	<key>teamID</key>
+	<string>YOUR_APPLE_TEAM_ID</string>
+	<key>testFlightInternalTestingOnly</key>
+	<false/>
+	<key>uploadSymbols</key>
+	<true/>
+</dict>
+</plist>

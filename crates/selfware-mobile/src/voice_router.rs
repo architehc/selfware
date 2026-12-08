@@ -16,10 +16,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 
+use crate::layout::{AppLayoutTemplate, ResponsiveColumns};
 use crate::micro_app::{
-    validate_app_id, validate_micro_app_bundle, ExportFormat, GuardrailCheck, GuardrailRule,
-    MicroAppBundle, MicroAppError, SummaryOp, SwlAction, SwlMobileWorkflow, SwlTrigger, TabItem,
-    TableColumn, UiNode,
+    validate_app_id, validate_micro_app_bundle, AmbientCurveBackdrop, ExportFormat, GuardrailCheck,
+    GuardrailRule, MicroAppBundle, MicroAppError, SummaryOp, SwlAction, SwlMobileWorkflow,
+    SwlTrigger, TabItem, TableColumn, UiNode,
+};
+use crate::peripherals::{
+    AdapterPowerState, DevicePeripheralInventory, InterfaceAvailability, PeripheralInterface,
+    PeripheralPolicyEngine,
 };
 use crate::privacy::PrivacyMode;
 use crate::vault::{EncryptedVault, VaultError};
@@ -67,11 +72,12 @@ Hard safety & App Store 2.5.2 rules:
 - Every ButtonTap button_id must match a Button or VoicePromptButton id in ui_tree.
 - swl_workflow.triggers may ONLY contain VoicePhrase, ButtonTap, or DailyReminder (or empty []). NEVER put UiNode widgets in triggers.
 
-Allowed UiNode `type` values (24 native 120 Hz widgets):
-VStack, HStack, Card, Text, Markdown, Metric, LineChart, List, Table, Form, TextInput, Toggle, Button, Timer, VoicePromptButton, TabGroup(tabs:[{id,title,icon?,content}],active_tab_id?), Slider(label,field,min,max,step,value,unit?,action_id?), ProgressBar(label,value_key,goal,unit?,accent_hex?), BarChart(title,collection,x_field,y_field,max_bars), Checklist(title,collection,label_field,checked_field,toggle_action_id,add_action_id?), NumberInput(label,field,placeholder?,min?,max?,step?,unit?), SegmentedControl(label,field,options,selected?,action_id?), DatePicker(label,field,include_time), SearchBar(placeholder,target_collection,filter_fields).
+Allowed UiNode `type` values (25 native 120 Hz widgets):
+VStack, HStack(wrap_on_compact?), Grid(columns?:{compact,flagship,foldable,tablet},min_item_width?,spacing?,spans?,children), Card, Text, Markdown, Metric, LineChart, List, Table, Form, TextInput, Toggle, Button, Timer, VoicePromptButton, TabGroup(tabs:[{id,title,icon?,content}],active_tab_id?), Slider(label,field,min,max,step,value,unit?,action_id?), ProgressBar(label,value_key,goal,unit?,accent_hex?), BarChart(title,collection,x_field,y_field,max_bars), Checklist(title,collection,label_field,checked_field,toggle_action_id,add_action_id?), NumberInput(label,field,placeholder?,min?,max?,step?,unit?), SegmentedControl(label,field,options,selected?,action_id?), DatePicker(label,field,include_time), SearchBar(placeholder,target_collection,filter_fields).
+Optional root layout_template: dashboard_grid|master_detail_split|focus_stage|tracker_log|feed_journal|hardware_console.
 
-Allowed SwlAction `type` values (9 local-only):
-AppendRecord(id,collection,fields), UpdateRecord(id,collection,key_field,fields), DeleteRecord(id,collection,key_field), ToggleRecordField(id,collection,key_field,field), IncrementField(id,collection,key_field,field,delta), SetStateValue(id,key,value_field), ComputeSummary(id,source_collection,target_metric,operation), SpeakText(id,template), ExportLocalFile(id,collection,format).
+Allowed SwlAction `type` values (10 local-only):
+AppendRecord(id,collection,fields), UpdateRecord(id,collection,key_field,fields), DeleteRecord(id,collection,key_field), ToggleRecordField(id,collection,key_field,field), IncrementField(id,collection,key_field,field,delta), SetStateValue(id,key,value_field), ComputeSummary(id,source_collection,target_metric,operation), SpeakText(id,template), ExportLocalFile(id,collection,format), InvokePeripheral(id,interface,command,payload_json,target_state_key?).
 
 SummaryOp: count|sum|average|min|max|latest|streak|{\"percent_of_goal\":{\"goal\":N}}.
 SwlTrigger: VoicePhrase(phrase,action_id), ButtonTap(button_id,action_id), DailyReminder(hour,minute,label,action_id).
@@ -92,6 +98,12 @@ pub enum VoiceRouterError {
     /// Vault persistence or rollback error.
     #[error("vault operation failed: {0}")]
     Vault(#[from] VaultError),
+    /// Target Micro-App has `layout_lock: true` and cannot have its manifest/layout mutated.
+    #[error("layout_lock enforced: micro-app '{app_id}' layout is frozen and cannot be mutated")]
+    LayoutLocked {
+        /// Locked Micro-App identifier.
+        app_id: String,
+    },
 }
 
 /// The 7 registered FunctionGemma 270M IT mobile router tool names.
@@ -361,12 +373,26 @@ pub fn parse_functiongemma_tool_call(
     })
 }
 
+fn trim_fg_call_terminators(raw: &str) -> &str {
+    const TERMINATORS: &[&str] = &[
+        "<end_function_call>",
+        "<end_of_turn>",
+        "<eos>",
+        "<start_function_call>",
+    ];
+    let end_idx = TERMINATORS
+        .iter()
+        .filter_map(|tag| raw.find(tag))
+        .min()
+        .unwrap_or(raw.len());
+    raw[..end_idx].trim()
+}
+
 fn try_parse_functiongemma_native_call(
     raw: &str,
     transcript: &str,
 ) -> Result<Option<RoutedVoiceCommand>, VoiceRouterError> {
     const START_TAG: &str = "<start_function_call>";
-    const END_TAG: &str = "<end_function_call>";
 
     let call_start = if let Some(idx) = raw.find(START_TAG) {
         let after = &raw[idx + START_TAG.len()..];
@@ -398,27 +424,35 @@ fn try_parse_functiongemma_native_call(
     })?;
 
     let after_name = call_start[name_len..].trim_start();
-    let body_slice = if let Some(end_idx) = after_name.find(END_TAG) {
-        after_name[..end_idx].trim()
-    } else {
-        after_name.trim()
-    };
+    let mut body_slice = trim_fg_call_terminators(after_name);
+    // Tolerate a stray ':' immediately before '{' (e.g. `call:create_micro_app:{...}`).
+    if let Some(rest) = body_slice.strip_prefix(':') {
+        let rest_trimmed = rest.trim_start();
+        if rest_trimmed.starts_with('{') {
+            body_slice = rest_trimmed;
+        }
+    }
 
-    let args = if body_slice.is_empty() || body_slice == "{}" {
-        json!({})
+    let (args, confidence) = if body_slice.is_empty() || body_slice == "{}" {
+        (json!({}), 0.97)
     } else if let Some((inner, _)) = extract_fg_braced_body(body_slice) {
-        let json_str = translate_fg_object_to_json(inner)?;
-        let val: Value = serde_json::from_str(&json_str).map_err(|e| {
-            VoiceRouterError::InvalidToolCall(format!(
-                "failed to decode FunctionGemma args JSON '{json_str}': {e}"
-            ))
-        })?;
-        if !val.is_object() {
+        (decode_fg_object_inner(inner)?, 0.97)
+    } else if let Some(reconstructed_inner) = extract_fg_eos_closed_braced_body(body_slice) {
+        let val = decode_fg_object_inner(&reconstructed_inner)?;
+        if val.as_object().is_none_or(serde_json::Map::is_empty) {
             return Err(VoiceRouterError::InvalidToolCall(
-                "FunctionGemma call arguments must be a JSON object".to_string(),
+                "missing balanced '{...}' argument body in FunctionGemma call".to_string(),
             ));
         }
-        val
+        (val, 0.94)
+    } else if let Some(candidate) = extract_fg_braceless_escaped_body(body_slice) {
+        let val = decode_fg_object_inner(candidate)?;
+        if val.as_object().is_none_or(serde_json::Map::is_empty) {
+            return Err(VoiceRouterError::InvalidToolCall(
+                "missing balanced '{...}' argument body in FunctionGemma call".to_string(),
+            ));
+        }
+        (val, 0.93)
     } else {
         return Err(VoiceRouterError::InvalidToolCall(
             "missing balanced '{...}' argument body in FunctionGemma call".to_string(),
@@ -429,9 +463,24 @@ fn try_parse_functiongemma_native_call(
         tool,
         arguments: args,
         routed_by: TIER1_ROUTER_MODEL_ID.to_string(),
-        confidence: 0.97,
+        confidence,
         transcript: transcript.to_string(),
     }))
+}
+
+fn decode_fg_object_inner(inner: &str) -> Result<Value, VoiceRouterError> {
+    let json_str = translate_fg_object_to_json(inner)?;
+    let val: Value = serde_json::from_str(&json_str).map_err(|e| {
+        VoiceRouterError::InvalidToolCall(format!(
+            "failed to decode FunctionGemma args JSON '{json_str}': {e}"
+        ))
+    })?;
+    if !val.is_object() {
+        return Err(VoiceRouterError::InvalidToolCall(
+            "FunctionGemma call arguments must be a JSON object".to_string(),
+        ));
+    }
+    Ok(val)
 }
 
 fn find_fg_escape_close(s: &str) -> Option<(usize, usize)> {
@@ -443,6 +492,16 @@ fn find_fg_escape_close(s: &str) -> Option<(usize, usize)> {
         (None, Some(b)) => Some((b, ESC_CLOSE_XML.len())),
         (None, None) => None,
     }
+}
+
+/// Advance past a backslash escape inside a JSON string without splitting a multi-byte UTF-8 char.
+fn advance_json_escape(s: &str, backslash_idx: usize) -> usize {
+    let next = backslash_idx + 1;
+    if next >= s.len() {
+        return s.len();
+    }
+    let ch_len = s[next..].chars().next().map_or(1, char::len_utf8);
+    (next + ch_len).min(s.len())
 }
 
 fn extract_fg_braced_body(s: &str) -> Option<(&str, usize)> {
@@ -457,7 +516,7 @@ fn extract_fg_braced_body(s: &str) -> Option<(&str, usize)> {
     while i < bytes.len() {
         if in_json_str {
             if bytes[i] == b'\\' {
-                i = (i + 2).min(bytes.len());
+                i = advance_json_escape(s, i);
                 continue;
             }
             if bytes[i] == b'"' {
@@ -466,7 +525,7 @@ fn extract_fg_braced_body(s: &str) -> Option<(&str, usize)> {
             i += 1;
             continue;
         }
-        if s[i..].starts_with(ESC_OPEN) {
+        if bytes[i] == b'<' && s.is_char_boundary(i) && s[i..].starts_with(ESC_OPEN) {
             let after_open = i + ESC_OPEN.len();
             let (rel_end, close_len) = find_fg_escape_close(&s[after_open..])?;
             i = after_open + rel_end + close_len;
@@ -486,6 +545,98 @@ fn extract_fg_braced_body(s: &str) -> Option<(&str, usize)> {
         i += 1;
     }
     None
+}
+
+/// Strictly recover a FunctionGemma `{...}` argument body when the model omitted
+/// 1–2 trailing closing `}` braces immediately before `<end_function_call>` /
+/// `<end_of_turn>` / EOS (observed under FP16 drift on small 270M routers).
+///
+/// Rejects (`None`) whenever any `<escape>` span, JSON `"..."` string, or `[...]`
+/// array is unclosed, when the body inside `{` is empty, or when brace depth > 2.
+fn extract_fg_eos_closed_braced_body(s: &str) -> Option<String> {
+    const ESC_OPEN: &str = "<escape>";
+    if !s.starts_with('{') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut arr_depth = 0usize;
+    let mut in_json_str = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if in_json_str {
+            if bytes[i] == b'\\' {
+                i = advance_json_escape(s, i);
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_json_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'<' && s.is_char_boundary(i) && s[i..].starts_with(ESC_OPEN) {
+            let after_open = i + ESC_OPEN.len();
+            let (rel_end, close_len) = find_fg_escape_close(&s[after_open..])?;
+            i = after_open + rel_end + close_len;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => in_json_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            b'[' => arr_depth += 1,
+            b']' => {
+                if arr_depth == 0 {
+                    return None;
+                }
+                arr_depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if in_json_str || arr_depth != 0 || !matches!(depth, 1 | 2) {
+        return None;
+    }
+    let inner_raw = s[1..].trim();
+    if inner_raw.is_empty() {
+        return None;
+    }
+    let mut reconstructed = String::with_capacity(inner_raw.len() + depth);
+    reconstructed.push_str(inner_raw);
+    for _ in 1..depth {
+        reconstructed.push('}');
+    }
+    Some(reconstructed)
+}
+
+/// Strictly recover FunctionGemma `key:<escape>val<escape>` arguments when the
+/// opening `{` was omitted after a registered tool name. Requires explicit
+/// `<escape>` delimiters, balanced `<escape>` / `"` spans, and a leading
+/// identifier key followed by `:`.
+fn extract_fg_braceless_escaped_body(s: &str) -> Option<&str> {
+    if s.starts_with('{') || !s.contains("<escape>") {
+        return None;
+    }
+    let candidate = s.strip_suffix('}').unwrap_or(s).trim();
+    let key_len = candidate
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        .count();
+    if key_len == 0 {
+        return None;
+    }
+    let after_key = candidate[key_len..].trim_start();
+    if !after_key.starts_with(':') {
+        return None;
+    }
+    Some(candidate)
 }
 
 fn translate_fg_object_to_json(body: &str) -> Result<String, VoiceRouterError> {
@@ -544,7 +695,10 @@ fn translate_fg_object_to_json(body: &str) -> Result<String, VoiceRouterError> {
                     stack.pop();
                     finish_val(&mut stack);
                     i += 1;
-                } else if trimmed[i..].starts_with(ESC_OPEN) {
+                } else if bytes[i] == b'<'
+                    && trimmed.is_char_boundary(i)
+                    && trimmed[i..].starts_with(ESC_OPEN)
+                {
                     let start = i + ESC_OPEN.len();
                     let Some((rel, clen)) = find_fg_escape_close(&trimmed[start..]) else {
                         return Err(VoiceRouterError::InvalidToolCall(
@@ -649,7 +803,10 @@ fn translate_fg_object_to_json(body: &str) -> Result<String, VoiceRouterError> {
                     stack.pop();
                     finish_val(&mut stack);
                     i += 1;
-                } else if trimmed[i..].starts_with(ESC_OPEN) {
+                } else if bytes[i] == b'<'
+                    && trimmed.is_char_boundary(i)
+                    && trimmed[i..].starts_with(ESC_OPEN)
+                {
                     let start = i + ESC_OPEN.len();
                     let Some((rel, clen)) = find_fg_escape_close(&trimmed[start..]) else {
                         return Err(VoiceRouterError::InvalidToolCall(
@@ -684,6 +841,11 @@ fn translate_fg_object_to_json(body: &str) -> Result<String, VoiceRouterError> {
                         i += 1;
                     }
                     let token = trimmed[start..i].trim();
+                    if token.is_empty() {
+                        return Err(VoiceRouterError::InvalidToolCall(
+                            "empty value in FunctionGemma arguments".to_string(),
+                        ));
+                    }
                     if token == "true"
                         || token == "false"
                         || token == "null"
@@ -717,7 +879,7 @@ fn copy_json_str(s: &str, start: usize, out: &mut String) -> Result<usize, Voice
     let mut i = start + 1;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            i = (i + 2).min(bytes.len());
+            i = advance_json_escape(s, i);
             continue;
         }
         if bytes[i] == b'"' {
@@ -1001,7 +1163,7 @@ pub fn extract_first_json_object(raw: &str) -> Option<&str> {
     while i < bytes.len() {
         if in_string {
             if bytes[i] == b'\\' {
-                i = (i + 2).min(bytes.len());
+                i = advance_json_escape(cleaned, i);
                 continue;
             }
             if bytes[i] == b'"' {
@@ -1107,11 +1269,13 @@ pub fn synthesize_micro_app(
     let trimmed = prompt.trim();
     let lower = trimmed.to_ascii_lowercase();
 
-    if let Some(prev) = existing {
-        return synthesize_micro_app_edit(prev, trimmed, &lower, model_id);
-    }
-
-    if contains_any(
+    let mut bundle = if let Some(prev) = existing {
+        synthesize_micro_app_edit(prev, trimmed, &lower, model_id)
+    } else if let Some(medical_bundle) =
+        crate::medical_templates::match_and_build_medical_template(trimmed, model_id)
+    {
+        medical_bundle
+    } else if contains_any(
         &lower,
         &[
             "symptom",
@@ -1124,19 +1288,17 @@ pub fn synthesize_micro_app(
             "headache",
         ],
     ) {
-        return build_symptom_medication_tracker(trimmed, &lower, model_id);
-    }
-
-    if contains_any(
-        &lower,
-        &[
-            "expense", "budget", "spend", "spending", "receipt", "finance", "money", "split",
-        ],
-    ) {
-        return build_private_expense_log(trimmed, &lower, model_id);
-    }
-
-    if contains_any(
+        build_symptom_medication_tracker(trimmed, &lower, model_id)
+    } else if !contains_any(&lower, &["master detail", "master-detail"])
+        && contains_any(
+            &lower,
+            &[
+                "expense", "budget", "spend", "spending", "receipt", "finance", "money", "split",
+            ],
+        )
+    {
+        build_private_expense_log(trimmed, &lower, model_id)
+    } else if contains_any(
         &lower,
         &[
             "fasting",
@@ -1146,26 +1308,20 @@ pub fn synthesize_micro_app(
             "interval timer",
         ],
     ) {
-        return build_timer_coach(trimmed, &lower, model_id);
-    }
-
-    if contains_any(
+        build_timer_coach(trimmed, &lower, model_id)
+    } else if contains_any(
         &lower,
         &["habit", "checklist", "todo", "to-do", "routine", "streak"],
     ) {
-        return build_habit_checklist_coach(trimmed, &lower, model_id);
-    }
-
-    if contains_any(
+        build_habit_checklist_coach(trimmed, &lower, model_id)
+    } else if contains_any(
         &lower,
         &[
             "workout", "fitness", "macro", "protein", "calorie", "gym", "lift", "running",
         ],
     ) {
-        return build_workout_macro_tracker(trimmed, &lower, model_id);
-    }
-
-    if contains_any(
+        build_workout_macro_tracker(trimmed, &lower, model_id)
+    } else if contains_any(
         &lower,
         &[
             "journal",
@@ -1176,10 +1332,13 @@ pub fn synthesize_micro_app(
             "gratitude",
         ],
     ) {
-        return build_journal_flashcards(trimmed, &lower, model_id);
-    }
+        build_journal_flashcards(trimmed, &lower, model_id)
+    } else {
+        build_general_personal_tracker(trimmed, &lower, model_id)
+    };
 
-    build_general_personal_tracker(trimmed, &lower, model_id)
+    sanitize_synthesized_bundle(&mut bundle);
+    bundle
 }
 
 /// End-to-end Micro-App build/edit orchestration with optional token streaming,
@@ -1196,7 +1355,11 @@ pub fn build_or_edit_with_rollback(
     let existing = match target_app_id {
         Some(id) if !id.trim().is_empty() => {
             validate_app_id(id.trim())?;
-            Some(vault.load_bundle(id.trim())?)
+            let loaded = vault.load_bundle(id.trim())?;
+            if crate::medical_templates::is_layout_locked_app_id(&loaded.id) {
+                return Err(VoiceRouterError::LayoutLocked { app_id: loaded.id });
+            }
+            Some(loaded)
         }
         _ => None,
     };
@@ -1211,6 +1374,13 @@ pub fn build_or_edit_with_rollback(
         }
         _ => synthesize_micro_app(prompt, existing.as_ref(), TIER2_BUILDER_MODEL_ID),
     };
+
+    if existing.is_none()
+        && crate::medical_templates::is_layout_locked_app_id(&bundle.id)
+        && vault.load_bundle(&bundle.id).is_ok()
+    {
+        return Err(VoiceRouterError::LayoutLocked { app_id: bundle.id });
+    }
 
     if let Some(prev) = &existing {
         bundle.id = prev.id.clone();
@@ -1298,6 +1468,12 @@ pub enum ModelTier {
     Tier2BuilderSlq1_6Gb,
     /// Optional private LAN offload (only when `AllowPrivateLanPairing` is explicitly enabled).
     PairedLanOffload,
+    /// Dedicated on-device MedGemma 2 4B (E4B) private health & self-diagnostics tier.
+    MedGemma2E4b,
+}
+
+fn default_medgemma_residency_tier() -> crate::engine::MedGemmaE4bResidencyTier {
+    crate::engine::MedGemmaE4bResidencyTier::UnsupportedInsufficientRam
 }
 
 /// Hardware and thermal capabilities of a mobile device.
@@ -1354,6 +1530,18 @@ pub struct MobileRuntimePlan {
     pub estimated_peak_rss_mb: u64,
     /// Human-readable explanation for diagnostics and device badges.
     pub notes: String,
+    /// Whether this device meets RAM, headroom, and thermal thresholds for MedGemma 2 4B (E4B).
+    #[serde(default)]
+    pub medgemma_e4b_supported: bool,
+    /// Residency tier selected for MedGemma 2 4B (E4B) on this hardware/thermal profile.
+    #[serde(default = "default_medgemma_residency_tier")]
+    pub medgemma_e4b_residency_tier: crate::engine::MedGemmaE4bResidencyTier,
+    /// Recommended context window for MedGemma 2 4B (E4B) (`0` when unsupported).
+    #[serde(default)]
+    pub medgemma_e4b_max_context: usize,
+    /// Human-readable explanation of the MedGemma 2 4B (E4B) capability assessment.
+    #[serde(default)]
+    pub medgemma_e4b_reason: String,
 }
 
 /// Plan optimal mobile model tier, 4-bit `RotatedQ4_0` KV context cap, P-core thread count,
@@ -1450,6 +1638,19 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
         profile.thermal_state
     );
 
+    let thermal_level = match profile.thermal_state {
+        ThermalState::Nominal => crate::engine::MobileThermalLevel::Nominal,
+        ThermalState::Fair => crate::engine::MobileThermalLevel::Fair,
+        ThermalState::Serious => crate::engine::MobileThermalLevel::Serious,
+        ThermalState::Critical => crate::engine::MobileThermalLevel::Critical,
+    };
+    let medgemma_cap = crate::engine::assess_medgemma_e4b_capability(
+        profile.total_ram_mb,
+        profile.available_ram_mb,
+        false,
+        thermal_level,
+    );
+
     MobileRuntimePlan {
         router_model_id: TIER1_ROUTER_MODEL_ID.to_string(),
         router_quant: TIER1_ROUTER_QUANT.to_string(),
@@ -1464,6 +1665,10 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
         worker_threads,
         estimated_peak_rss_mb: peak_rss,
         notes,
+        medgemma_e4b_supported: medgemma_cap.supported,
+        medgemma_e4b_residency_tier: medgemma_cap.tier,
+        medgemma_e4b_max_context: medgemma_cap.recommended_context,
+        medgemma_e4b_reason: medgemma_cap.reason,
     }
 }
 
@@ -1605,6 +1810,8 @@ fn build_symptom_medication_tracker(prompt: &str, lower: &str, model_id: &str) -
         version: 1,
         description: desc,
         accent_hex,
+        layout_template: Some(AppLayoutTemplate::TrackerLog),
+        ambient_curve: None,
         swl_workflow: SwlMobileWorkflow {
             name: "symptom_medication_workflow".to_string(),
             triggers: vec![
@@ -1692,9 +1899,17 @@ fn build_symptom_medication_tracker(prompt: &str, lower: &str, model_id: &str) -
                     title: "Daily Health Overview".to_string(),
                     subtitle: Some("Encrypted on-device health vault".to_string()),
                     children: vec![
-                        UiNode::HStack {
+                        UiNode::Grid {
                             id: "metrics_row".to_string(),
-                            spacing: Some(12),
+                            columns: Some(ResponsiveColumns {
+                                compact: 1,
+                                flagship: 2,
+                                foldable: 2,
+                                tablet: 2,
+                            }),
+                            min_item_width: Some(150.0),
+                            spacing: Some(12.0),
+                            spans: None,
                             children: vec![
                                 UiNode::Metric {
                                     id: "metric_severity".to_string(),
@@ -1781,6 +1996,7 @@ fn build_symptom_medication_tracker(prompt: &str, lower: &str, model_id: &str) -
                         UiNode::HStack {
                             id: "form_actions".to_string(),
                             spacing: Some(10),
+                            wrap_on_compact: Some(true),
                             children: vec![
                                 UiNode::Button {
                                     id: "btn_log_entry".to_string(),
@@ -1859,6 +2075,12 @@ fn build_private_expense_log(prompt: &str, _lower: &str, model_id: &str) -> Micr
         version: 1,
         description: desc,
         accent_hex: extract_accent_hex(prompt).or_else(|| Some("#10B981".to_string())),
+        layout_template: Some(AppLayoutTemplate::DashboardGrid),
+        ambient_curve: AmbientCurveBackdrop::from_series(
+            &[34.0, 41.0, 38.0, 46.0, 44.0, 52.0, 58.0],
+            Some("Local Spend".to_string()),
+            Some("7d".to_string()),
+        ),
         swl_workflow: SwlMobileWorkflow {
             name: "private_expense_workflow".to_string(),
             triggers: vec![
@@ -1931,20 +2153,34 @@ fn build_private_expense_log(prompt: &str, _lower: &str, model_id: &str) -> Micr
                     title: "Spending Summary".to_string(),
                     subtitle: Some("Zero bank sync, zero cloud telemetry".to_string()),
                     children: vec![
-                        UiNode::Metric {
-                            id: "metric_total".to_string(),
-                            label: "Total Spend".to_string(),
-                            value_key: "total_spend".to_string(),
-                            unit: Some("USD".to_string()),
-                            trend_key: None,
-                        },
-                        UiNode::ProgressBar {
-                            id: "budget_progress".to_string(),
-                            label: "Monthly Budget".to_string(),
-                            value_key: "total_spend".to_string(),
-                            goal: 1500.0,
-                            unit: Some("USD".to_string()),
-                            accent_hex: Some("#10B981".to_string()),
+                        UiNode::Grid {
+                            id: "spend_kpis_grid".to_string(),
+                            columns: Some(ResponsiveColumns {
+                                compact: 1,
+                                flagship: 2,
+                                foldable: 2,
+                                tablet: 2,
+                            }),
+                            min_item_width: Some(160.0),
+                            spacing: Some(12.0),
+                            spans: None,
+                            children: vec![
+                                UiNode::Metric {
+                                    id: "metric_total".to_string(),
+                                    label: "Total Spend".to_string(),
+                                    value_key: "total_spend".to_string(),
+                                    unit: Some("USD".to_string()),
+                                    trend_key: None,
+                                },
+                                UiNode::ProgressBar {
+                                    id: "budget_progress".to_string(),
+                                    label: "Monthly Budget".to_string(),
+                                    value_key: "total_spend".to_string(),
+                                    goal: 1500.0,
+                                    unit: Some("USD".to_string()),
+                                    accent_hex: Some("#10B981".to_string()),
+                                },
+                            ],
                         },
                         UiNode::BarChart {
                             id: "spend_bar_chart".to_string(),
@@ -2038,6 +2274,7 @@ fn build_private_expense_log(prompt: &str, _lower: &str, model_id: &str) -> Micr
                 UiNode::HStack {
                     id: "footer_actions".to_string(),
                     spacing: Some(10),
+                    wrap_on_compact: Some(true),
                     children: vec![
                         UiNode::Button {
                             id: "btn_export_csv".to_string(),
@@ -2080,6 +2317,12 @@ fn build_timer_coach(prompt: &str, lower: &str, model_id: &str) -> MicroAppBundl
         version: 1,
         description: sanitize_description(prompt),
         accent_hex: extract_accent_hex(prompt).or_else(|| Some("#D97706".to_string())),
+        layout_template: Some(AppLayoutTemplate::FocusStage),
+        ambient_curve: AmbientCurveBackdrop::from_series(
+            &[25.0, 50.0, 50.0, 75.0, 100.0, 125.0],
+            Some("Focus Rhythm".to_string()),
+            Some("7d".to_string()),
+        ),
         swl_workflow: SwlMobileWorkflow {
             name: "timer_coach_workflow".to_string(),
             triggers: vec![
@@ -2153,6 +2396,7 @@ fn build_timer_coach(prompt: &str, lower: &str, model_id: &str) -> MicroAppBundl
                             UiNode::HStack {
                                 id: "timer_metrics".to_string(),
                                 spacing: Some(12),
+                                wrap_on_compact: Some(true),
                                 children: vec![
                                     UiNode::Metric {
                                         id: "metric_streak".to_string(),
@@ -2257,6 +2501,8 @@ fn build_habit_checklist_coach(prompt: &str, _lower: &str, model_id: &str) -> Mi
         version: 1,
         description: sanitize_description(prompt),
         accent_hex: extract_accent_hex(prompt).or_else(|| Some("#0D9488".to_string())),
+        layout_template: Some(AppLayoutTemplate::TrackerLog),
+        ambient_curve: None,
         swl_workflow: SwlMobileWorkflow {
             name: "habit_checklist_workflow".to_string(),
             triggers: vec![SwlTrigger::ButtonTap {
@@ -2325,23 +2571,35 @@ fn build_habit_checklist_coach(prompt: &str, _lower: &str, model_id: &str) -> Mi
                     id: "progress_card".to_string(),
                     title: "Daily Habit Progress".to_string(),
                     subtitle: Some("Encrypted local routine vault".to_string()),
-                    children: vec![
-                        UiNode::Metric {
-                            id: "metric_streak".to_string(),
-                            label: "Streak".to_string(),
-                            value_key: "habit_streak".to_string(),
-                            unit: Some("days".to_string()),
-                            trend_key: None,
-                        },
-                        UiNode::ProgressBar {
-                            id: "habit_goal_bar".to_string(),
-                            label: "Daily Completion".to_string(),
-                            value_key: "habit_streak".to_string(),
-                            goal: 5.0,
-                            unit: Some("habits".to_string()),
-                            accent_hex: Some("#0D9488".to_string()),
-                        },
-                    ],
+                    children: vec![UiNode::Grid {
+                        id: "habit_kpis_grid".to_string(),
+                        columns: Some(ResponsiveColumns {
+                            compact: 1,
+                            flagship: 2,
+                            foldable: 2,
+                            tablet: 2,
+                        }),
+                        min_item_width: Some(160.0),
+                        spacing: Some(12.0),
+                        spans: None,
+                        children: vec![
+                            UiNode::Metric {
+                                id: "metric_streak".to_string(),
+                                label: "Streak".to_string(),
+                                value_key: "habit_streak".to_string(),
+                                unit: Some("days".to_string()),
+                                trend_key: None,
+                            },
+                            UiNode::ProgressBar {
+                                id: "habit_goal_bar".to_string(),
+                                label: "Daily Completion".to_string(),
+                                value_key: "habit_streak".to_string(),
+                                goal: 5.0,
+                                unit: Some("habits".to_string()),
+                                accent_hex: Some("#0D9488".to_string()),
+                            },
+                        ],
+                    }],
                 },
                 UiNode::SearchBar {
                     id: "search_habits".to_string(),
@@ -2395,6 +2653,8 @@ fn build_workout_macro_tracker(prompt: &str, _lower: &str, model_id: &str) -> Mi
         version: 1,
         description: sanitize_description(prompt),
         accent_hex: extract_accent_hex(prompt).or_else(|| Some("#E11D48".to_string())),
+        layout_template: Some(AppLayoutTemplate::DashboardGrid),
+        ambient_curve: None,
         swl_workflow: SwlMobileWorkflow {
             name: "workout_macro_workflow".to_string(),
             triggers: vec![SwlTrigger::ButtonTap {
@@ -2445,24 +2705,36 @@ fn build_workout_macro_tracker(prompt: &str, _lower: &str, model_id: &str) -> Mi
                     id: "fitness_card".to_string(),
                     title: "Daily Training & Macros".to_string(),
                     subtitle: Some("Private fitness ledger".to_string()),
-                    children: vec![
-                        UiNode::ProgressBar {
-                            id: "protein_bar".to_string(),
-                            label: "Protein Target".to_string(),
-                            value_key: "total_protein".to_string(),
-                            goal: 150.0,
-                            unit: Some("g".to_string()),
-                            accent_hex: Some("#E11D48".to_string()),
-                        },
-                        UiNode::BarChart {
-                            id: "workout_chart".to_string(),
-                            title: "Protein / Output".to_string(),
-                            collection: "workouts".to_string(),
-                            x_field: "date".to_string(),
-                            y_field: "protein_g".to_string(),
-                            max_bars: 14,
-                        },
-                    ],
+                    children: vec![UiNode::Grid {
+                        id: "fitness_grid".to_string(),
+                        columns: Some(ResponsiveColumns {
+                            compact: 1,
+                            flagship: 2,
+                            foldable: 2,
+                            tablet: 2,
+                        }),
+                        min_item_width: Some(160.0),
+                        spacing: Some(12.0),
+                        spans: None,
+                        children: vec![
+                            UiNode::ProgressBar {
+                                id: "protein_bar".to_string(),
+                                label: "Protein Target".to_string(),
+                                value_key: "total_protein".to_string(),
+                                goal: 150.0,
+                                unit: Some("g".to_string()),
+                                accent_hex: Some("#E11D48".to_string()),
+                            },
+                            UiNode::BarChart {
+                                id: "workout_chart".to_string(),
+                                title: "Protein / Output".to_string(),
+                                collection: "workouts".to_string(),
+                                x_field: "date".to_string(),
+                                y_field: "protein_g".to_string(),
+                                max_bars: 14,
+                            },
+                        ],
+                    }],
                 },
                 UiNode::Form {
                     id: "workout_form".to_string(),
@@ -2522,6 +2794,8 @@ fn build_journal_flashcards(prompt: &str, _lower: &str, model_id: &str) -> Micro
         version: 1,
         description: sanitize_description(prompt),
         accent_hex: extract_accent_hex(prompt).or_else(|| Some("#6366F1".to_string())),
+        layout_template: Some(AppLayoutTemplate::FeedJournal),
+        ambient_curve: None,
         swl_workflow: SwlMobileWorkflow {
             name: "journal_flashcards_workflow".to_string(),
             triggers: vec![SwlTrigger::ButtonTap {
@@ -2804,12 +3078,56 @@ fn build_general_personal_tracker(prompt: &str, lower: &str, model_id: &str) -> 
         action_id: "append_entry".to_string(),
     });
 
+    let inferred_template = if contains_any(
+        lower,
+        &[
+            "hardware",
+            "sensor",
+            "ble",
+            "peripheral",
+            "usb",
+            "nfc",
+            "console",
+        ],
+    ) {
+        AppLayoutTemplate::HardwareConsole
+    } else if contains_any(lower, &["split", "master", "detail"]) {
+        AppLayoutTemplate::MasterDetailSplit
+    } else if contains_any(lower, &["dashboard", "grid"]) {
+        AppLayoutTemplate::DashboardGrid
+    } else if contains_any(lower, &["feed", "journal"]) {
+        AppLayoutTemplate::FeedJournal
+    } else if contains_any(lower, &["focus", "timer", "pomodoro"]) {
+        AppLayoutTemplate::FocusStage
+    } else {
+        AppLayoutTemplate::TrackerLog
+    };
+
+    let ui_tree = if inferred_template == AppLayoutTemplate::DashboardGrid {
+        UiNode::Grid {
+            id: "root_grid".to_string(),
+            columns: Some(ResponsiveColumns::default()),
+            min_item_width: Some(260.0),
+            spacing: Some(12.0),
+            spans: None,
+            children,
+        }
+    } else {
+        UiNode::VStack {
+            id: "root_stack".to_string(),
+            spacing: Some(12),
+            children,
+        }
+    };
+
     MicroAppBundle {
         id: app_id,
         title,
         version: 1,
         description: sanitize_description(prompt),
         accent_hex,
+        layout_template: Some(inferred_template),
+        ambient_curve: None,
         swl_workflow: SwlMobileWorkflow {
             name: "personal_micro_app_workflow".to_string(),
             triggers: vec![
@@ -2836,11 +3154,7 @@ fn build_general_personal_tracker(prompt: &str, lower: &str, model_id: &str) -> 
                 },
             ],
         },
-        ui_tree: UiNode::VStack {
-            id: "root_stack".to_string(),
-            spacing: Some(12),
-            children,
-        },
+        ui_tree,
         created_by_model: model_id.to_string(),
         kv_precision: MOBILE_KV_PRECISION.to_string(),
     }
@@ -3012,6 +3326,7 @@ fn synthesize_micro_app_edit(
         match &mut updated.ui_tree {
             UiNode::VStack { children, .. }
             | UiNode::HStack { children, .. }
+            | UiNode::Grid { children, .. }
             | UiNode::Card { children, .. } => {
                 children.extend(added_widgets);
             }
@@ -3080,18 +3395,587 @@ fn extract_first_number(text: &str) -> Option<f64> {
     None
 }
 
-fn sanitize_description(raw: &str) -> String {
-    let cleaned: String = raw
+fn strip_scheme_tokens(input: &str, schemes: &[&str]) -> String {
+    let mut out = input.to_string();
+    for scheme in schemes {
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(pos) = lower.find(scheme) else {
+                break;
+            };
+            let rest = &out[pos..];
+            let end_rel = rest
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';' | '<' | '>')
+                })
+                .unwrap_or(rest.len());
+            let mut next = String::with_capacity(out.len());
+            next.push_str(&out[..pos]);
+            next.push(' ');
+            next.push_str(&out[pos + end_rel..]);
+            out = next;
+        }
+    }
+    out
+}
+
+fn strip_dollar_parens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'(' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'(' {
+                    depth += 1;
+                } else if bytes[i] == b')' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            out.push(' ');
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn strip_angle_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        if ch == '<' {
+            in_tag = true;
+            out.push(' ');
+        } else if ch == '>' {
+            in_tag = false;
+            out.push(' ');
+        } else if !in_tag {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn strip_case_insensitive_pattern(input: &str, pat: &str) -> String {
+    let mut out = input.to_string();
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(pos) = lower.find(pat) else {
+            break;
+        };
+        let mut next = String::with_capacity(out.len());
+        next.push_str(&out[..pos]);
+        next.push(' ');
+        next.push_str(&out[pos + pat.len()..]);
+        out = next;
+    }
+    out
+}
+
+fn strip_standalone_tokens(input: &str, tokens: &[&str]) -> String {
+    let mut out = input.to_string();
+    for &token in tokens {
+        let mut search_from = 0usize;
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(rel) = lower[search_from..].find(token) else {
+                break;
+            };
+            let pos = search_from + rel;
+            let end = pos + token.len();
+            let left_ok = out[..pos]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            let right_ok = out[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            if left_ok && right_ok {
+                let mut next = String::with_capacity(out.len());
+                next.push_str(&out[..pos]);
+                next.push(' ');
+                next.push_str(&out[end..]);
+                out = next;
+                search_from = pos + 1;
+            } else {
+                search_from = end;
+            }
+        }
+    }
+    out
+}
+
+const SANITIZER_FORBIDDEN_PATTERNS: &[&str] = &[
+    "<script",
+    "</script",
+    "<iframe",
+    "javascript:",
+    "vbscript:",
+    "data:text/html",
+    "eval(",
+    "new function(",
+    "document.cookie",
+    "window.location",
+    "xmlhttprequest",
+    "fetch(",
+    "websocket",
+    "onclick=",
+    "onerror=",
+    "onload=",
+    "$(",
+    "/bin/sh",
+    "/bin/bash",
+    "cmd.exe",
+    "powershell",
+    "os.system(",
+    "subprocess",
+    "exec(",
+    "system(",
+    "curl ",
+    "wget ",
+    "rm -rf",
+    "http://",
+    "https://",
+    "ws://",
+    "wss://",
+    "ftp://",
+];
+
+fn contains_standalone_token(input: &str, token: &str) -> bool {
+    let lower = input.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(token) {
+        let pos = search_from + rel;
+        let end = pos + token.len();
+        let left_ok = input[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let right_ok = input[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        search_from = end;
+    }
+    false
+}
+
+fn contains_forbidden_safe_text_pattern(input: &str) -> bool {
+    if input.contains('\0') || input.contains('`') {
+        return true;
+    }
+    let lower = input.to_ascii_lowercase();
+    SANITIZER_FORBIDDEN_PATTERNS
+        .iter()
+        .any(|p| lower.contains(p))
+        || contains_standalone_token(&lower, "curl")
+        || contains_standalone_token(&lower, "wget")
+}
+
+fn is_zero_width_or_bidi_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+fn is_nbsp_separator(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
+}
+
+fn normalize_nbsp_obfuscation(stripped: &str) -> String {
+    if !stripped.chars().any(is_nbsp_separator) {
+        return stripped.to_string();
+    }
+    const COLLAPSE_TARGETS: &[&str] = &[
+        "read",
+        "reading",
+        "recite",
+        "reciting",
+        "not",
+        "never",
+        "dont",
+        "stop",
+        "quit",
+        "http",
+        "https",
+        "ws",
+        "wss",
+        "ftp",
+        "javascript",
+        "vbscript",
+        "curl",
+        "wget",
+        "script",
+        "eval",
+        "cookie",
+    ];
+    let mut out = String::with_capacity(stripped.len());
+    let mut chars = stripped.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if is_nbsp_separator(ch) {
+            out.push(' ');
+            chars.next();
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() {
+            let mut end = start + ch.len_utf8();
+            let mut has_nbsp = false;
+            chars.next();
+            while let Some(&(idx, next_ch)) = chars.peek() {
+                if next_ch.is_ascii_alphanumeric() {
+                    end = idx + next_ch.len_utf8();
+                    chars.next();
+                } else if is_nbsp_separator(next_ch) {
+                    let rest = &stripped[idx + next_ch.len_utf8()..];
+                    if rest
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric())
+                    {
+                        has_nbsp = true;
+                        end = idx + next_ch.len_utf8();
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let chunk = &stripped[start..end];
+            if !has_nbsp {
+                out.push_str(chunk);
+            } else {
+                let pieces: Vec<&str> = chunk
+                    .split(is_nbsp_separator)
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                let mut i = 0usize;
+                while i < pieces.len() {
+                    let max_len = (pieces.len() - i).min(12);
+                    let mut matched_len: Option<usize> = None;
+                    for len in (2..=max_len).rev() {
+                        let joined = pieces[i..i + len].concat().to_ascii_lowercase();
+                        if COLLAPSE_TARGETS.contains(&joined.as_str()) {
+                            matched_len = Some(len);
+                            break;
+                        }
+                    }
+                    if let Some(len) = matched_len {
+                        for p in &pieces[i..i + len] {
+                            out.push_str(p);
+                        }
+                        i += len;
+                    } else {
+                        out.push_str(pieces[i]);
+                        i += 1;
+                    }
+                    if i < pieces.len() {
+                        out.push(' ');
+                    }
+                }
+            }
+        } else {
+            out.push(ch);
+            chars.next();
+        }
+    }
+    out
+}
+
+fn strip_zero_width_chars(raw: &str) -> String {
+    let stripped: String = raw
         .chars()
-        .filter(|c| !c.is_control() && *c != '`')
-        .take(240)
+        .filter(|&c| !is_zero_width_or_bidi_format(c))
         .collect();
+    normalize_nbsp_obfuscation(&stripped)
+}
+
+fn sanitize_prompt_text(raw: &str) -> String {
+    const URL_SCHEMES: &[&str] = &[
+        "http://",
+        "https://",
+        "ws://",
+        "wss://",
+        "ftp://",
+        "javascript:",
+        "vbscript:",
+        "data:text/html",
+    ];
+
+    let mut cur: String = strip_zero_width_chars(raw)
+        .chars()
+        .map(|c| {
+            if c == '\0' || c == '`' || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+
+    for _ in 0..4 {
+        let prev = cur.clone();
+        cur = strip_dollar_parens(&cur);
+        cur = strip_scheme_tokens(&cur, URL_SCHEMES);
+        cur = strip_angle_tags(&cur);
+        for pat in SANITIZER_FORBIDDEN_PATTERNS {
+            cur = strip_case_insensitive_pattern(&cur, pat);
+        }
+        cur = strip_standalone_tokens(&cur, &["curl", "wget"]);
+        cur = cur.replace(['<', '>', '`'], " ");
+        if cur == prev {
+            break;
+        }
+    }
+
+    // Collapse repeated whitespace safely.
+    let collapsed: String = cur.split_whitespace().collect::<Vec<_>>().join(" ");
+    if contains_forbidden_safe_text_pattern(&collapsed) {
+        return String::new();
+    }
+    collapsed
+}
+
+fn sanitize_description(raw: &str) -> String {
+    let safe = sanitize_prompt_text(raw);
+    let cleaned: String = safe.chars().take(240).collect();
     let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || contains_forbidden_safe_text_pattern(trimmed) {
         "Personal sovereign Micro-App".to_string()
     } else {
         trimmed.to_string()
     }
+}
+
+fn sanitize_title(raw: &str, fallback: &str) -> String {
+    let safe = sanitize_prompt_text(raw);
+    let cleaned: String = safe.chars().take(120).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || contains_forbidden_safe_text_pattern(trimmed) {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sanitize_ui_node_texts(node: &mut UiNode) {
+    let sanitize_if_unsafe = |val: &mut String, fallback: &str| {
+        if val.trim().is_empty() || contains_forbidden_safe_text_pattern(val) {
+            *val = sanitize_title(val, fallback);
+        }
+    };
+    let sanitize_opt_if_unsafe = |opt: &mut Option<String>| {
+        if let Some(val) = opt.as_mut() {
+            if contains_forbidden_safe_text_pattern(val) {
+                let cleaned = sanitize_prompt_text(val);
+                if cleaned.is_empty() || contains_forbidden_safe_text_pattern(&cleaned) {
+                    *opt = None;
+                } else {
+                    *val = cleaned;
+                }
+            }
+        }
+    };
+
+    match node {
+        UiNode::VStack { children, .. }
+        | UiNode::HStack { children, .. }
+        | UiNode::Grid { children, .. } => {
+            for child in children {
+                sanitize_ui_node_texts(child);
+            }
+        }
+        UiNode::Form {
+            title, children, ..
+        } => {
+            sanitize_opt_if_unsafe(title);
+            for child in children {
+                sanitize_ui_node_texts(child);
+            }
+        }
+        UiNode::Card {
+            title,
+            subtitle,
+            children,
+            ..
+        } => {
+            sanitize_if_unsafe(title, "Personal Micro-App");
+            sanitize_opt_if_unsafe(subtitle);
+            for child in children {
+                sanitize_ui_node_texts(child);
+            }
+        }
+        UiNode::Text { content, style, .. } => {
+            if content.trim().is_empty() || contains_forbidden_safe_text_pattern(content) {
+                *content = sanitize_description(content);
+            }
+            sanitize_opt_if_unsafe(style);
+        }
+        UiNode::Markdown { content, .. } => {
+            if content.trim().is_empty() || contains_forbidden_safe_text_pattern(content) {
+                *content = sanitize_description(content);
+            }
+        }
+        UiNode::Metric { label, unit, .. } => {
+            sanitize_if_unsafe(label, "Metric");
+            sanitize_opt_if_unsafe(unit);
+        }
+        UiNode::LineChart { title, .. } | UiNode::BarChart { title, .. } => {
+            sanitize_if_unsafe(title, "Chart");
+        }
+        UiNode::List {
+            title,
+            item_template,
+            ..
+        } => {
+            sanitize_opt_if_unsafe(title);
+            sanitize_ui_node_texts(item_template);
+        }
+        UiNode::Table { title, columns, .. } => {
+            sanitize_opt_if_unsafe(title);
+            for col in columns {
+                sanitize_if_unsafe(&mut col.label, "Column");
+            }
+        }
+        UiNode::TextInput {
+            label, placeholder, ..
+        } => {
+            sanitize_if_unsafe(label, "Entry");
+            sanitize_opt_if_unsafe(placeholder);
+        }
+        UiNode::Toggle { label, .. }
+        | UiNode::Timer { label, .. }
+        | UiNode::DatePicker { label, .. } => {
+            sanitize_if_unsafe(label, "Option");
+        }
+        UiNode::Button { label, style, .. } => {
+            sanitize_if_unsafe(label, "Save");
+            sanitize_opt_if_unsafe(style);
+        }
+        UiNode::VoicePromptButton {
+            label, prompt_hint, ..
+        } => {
+            sanitize_if_unsafe(label, "Voice Capture");
+            sanitize_opt_if_unsafe(prompt_hint);
+        }
+        UiNode::TabGroup { tabs, .. } => {
+            for tab in tabs {
+                sanitize_if_unsafe(&mut tab.title, "Tab");
+                sanitize_opt_if_unsafe(&mut tab.icon);
+                sanitize_ui_node_texts(&mut tab.content);
+            }
+        }
+        UiNode::Slider { label, unit, .. } => {
+            sanitize_if_unsafe(label, "Value");
+            sanitize_opt_if_unsafe(unit);
+        }
+        UiNode::NumberInput {
+            label,
+            placeholder,
+            unit,
+            ..
+        } => {
+            sanitize_if_unsafe(label, "Value");
+            sanitize_opt_if_unsafe(placeholder);
+            sanitize_opt_if_unsafe(unit);
+        }
+        UiNode::ProgressBar { label, unit, .. } => {
+            sanitize_if_unsafe(label, "Progress");
+            sanitize_opt_if_unsafe(unit);
+        }
+        UiNode::Checklist { title, .. } => {
+            sanitize_if_unsafe(title, "Checklist");
+        }
+        UiNode::SegmentedControl {
+            label,
+            options,
+            selected,
+            ..
+        } => {
+            sanitize_if_unsafe(label, "Selection");
+            for opt in options.iter_mut() {
+                sanitize_if_unsafe(opt, "Option");
+            }
+            sanitize_opt_if_unsafe(selected);
+        }
+        UiNode::SearchBar { placeholder, .. } => {
+            sanitize_if_unsafe(placeholder, "Search...");
+        }
+    }
+}
+
+fn sanitize_synthesized_bundle(bundle: &mut MicroAppBundle) {
+    if validate_app_id(&bundle.id).is_err() || contains_forbidden_safe_text_pattern(&bundle.id) {
+        bundle.id = slugify_app_id(&bundle.id);
+    }
+    if bundle.title.trim().is_empty() || contains_forbidden_safe_text_pattern(&bundle.title) {
+        bundle.title = sanitize_title(&bundle.title, "Personal Micro-App");
+    }
+    if bundle.description.trim().is_empty()
+        || contains_forbidden_safe_text_pattern(&bundle.description)
+    {
+        bundle.description = sanitize_description(&bundle.description);
+    }
+    for trig in &mut bundle.swl_workflow.triggers {
+        match trig {
+            SwlTrigger::VoicePhrase { phrase, .. } => {
+                if phrase.trim().is_empty() || contains_forbidden_safe_text_pattern(phrase) {
+                    *phrase = sanitize_title(phrase, "add private entry");
+                }
+            }
+            SwlTrigger::DailyReminder { label, .. } => {
+                if label.trim().is_empty() || contains_forbidden_safe_text_pattern(label) {
+                    *label = sanitize_title(label, "Daily Private Reminder");
+                }
+            }
+            SwlTrigger::ButtonTap { .. } => {}
+        }
+    }
+    for action in &mut bundle.swl_workflow.actions {
+        if let SwlAction::SpeakText { template, .. } = action {
+            if template.trim().is_empty() || contains_forbidden_safe_text_pattern(template) {
+                *template = sanitize_description(template);
+            }
+        }
+    }
+    for rule in &mut bundle.swl_workflow.guardrails {
+        if rule.description.trim().is_empty()
+            || contains_forbidden_safe_text_pattern(&rule.description)
+        {
+            rule.description = sanitize_description(&rule.description);
+        }
+    }
+    sanitize_ui_node_texts(&mut bundle.ui_tree);
 }
 
 fn strip_code_fences(raw: &str) -> &str {
@@ -3159,9 +4043,11 @@ pub fn slugify_app_id(prompt: &str) -> String {
     const STOP_WORDS: &[&str] = &[
         "build", "me", "a", "an", "the", "create", "make", "new", "private", "app", "micro",
         "with", "for", "my", "to", "and", "of", "in", "on", "please", "become", "turn", "into",
+        "curl", "wget",
     ];
+    let safe_prompt = sanitize_prompt_text(prompt);
     let mut parts: Vec<String> = Vec::new();
-    for raw_word in prompt
+    for raw_word in safe_prompt
         .to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
     {
@@ -3184,7 +4070,7 @@ pub fn slugify_app_id(prompt: &str) -> String {
             slug.pop();
         }
     }
-    if validate_app_id(&slug).is_ok() {
+    if validate_app_id(&slug).is_ok() && !contains_forbidden_safe_text_pattern(&slug) {
         slug
     } else {
         "personal_micro_app".to_string()
@@ -3194,7 +4080,7 @@ pub fn slugify_app_id(prompt: &str) -> String {
 fn humanize_slug(slug: &str) -> String {
     let words: Vec<String> = slug
         .split(['_', '-'])
-        .filter(|w| !w.is_empty())
+        .filter(|w| !w.is_empty() && !matches!(w.to_ascii_lowercase().as_str(), "curl" | "wget"))
         .map(|w| {
             let mut chars = w.chars();
             match chars.next() {
@@ -3206,6 +4092,4896 @@ fn humanize_slug(slug: &str) -> String {
     if words.is_empty() {
         "Personal Micro-App".to_string()
     } else {
-        words.join(" ")
+        sanitize_title(&words.join(" "), "Personal Micro-App")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F4: Universal Device Service Map & Phone-Tooling Agent Prompt
+// ---------------------------------------------------------------------------
+
+/// Descriptor for an agent-callable tool mapped onto a device peripheral interface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MappedToolDescriptor {
+    /// Canonical tool identifier surfaced in the agent prompt.
+    pub tool_name: String,
+    /// Logical capability category (e.g., `"voice"`, `"sensors"`, `"security"`).
+    #[serde(default)]
+    pub category: String,
+    /// Whether the tool must only execute while the app is actively in the foreground.
+    #[serde(default)]
+    pub requires_foreground: bool,
+    /// Native OS permission key or framework entitlement governing this tool.
+    #[serde(default)]
+    pub permission_key: String,
+    /// Concise guidance explaining how the Micro-App builder should bind this tool.
+    #[serde(default)]
+    pub app_builder_hint: String,
+}
+
+/// Service availability, observed probe source, platform restrictions, and mapped tools
+/// for a single [`PeripheralInterface`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceServiceEntry {
+    /// Target hardware/OS peripheral interface.
+    pub interface: PeripheralInterface,
+    /// Measured availability status on this device.
+    #[serde(alias = "availability")]
+    pub status: InterfaceAvailability,
+    /// Probe source or hardware descriptor observed on-device (no PII).
+    #[serde(default)]
+    pub observed_source: String,
+    /// Honest platform or simulator restriction constraining this interface, if any.
+    #[serde(default)]
+    pub platform_restriction: Option<String>,
+    /// Agent-callable tools backed by this interface.
+    #[serde(default)]
+    pub mapped_tools: Vec<MappedToolDescriptor>,
+}
+
+/// Solana Seeker-specific hardware/platform capability entry (Seed Vault, TEEPIN, dApp Store).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeekerCapabilityEntry {
+    /// Stable capability identifier (e.g., `"seed_vault"`, `"teepin"`, `"dapp_store"`).
+    #[serde(alias = "service_id")]
+    pub capability_id: String,
+    /// Human-readable capability name.
+    #[serde(alias = "display_name")]
+    pub name: String,
+    /// Observed Android package or system service exposing this capability, if probed.
+    #[serde(alias = "observed_package", default)]
+    pub package_or_service: Option<String>,
+    /// Measured availability status on this Solana Seeker device.
+    #[serde(alias = "availability")]
+    pub status: InterfaceAvailability,
+    /// Probe source or ADB command observation.
+    #[serde(default)]
+    pub observed_source: String,
+    /// Security or policy restriction governing this capability.
+    #[serde(default)]
+    pub platform_restriction: Option<String>,
+    /// Agent-callable tools mapped to this Seeker capability.
+    #[serde(default)]
+    pub mapped_tools: Vec<MappedToolDescriptor>,
+}
+
+/// Complete cross-device peripheral service and tool map consumed by the phone-tooling prompt
+/// builder and task-dependent permission guide.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceServiceMap {
+    /// Sanitized device identifier or ADB/Simulator target identifier.
+    pub device_id: String,
+    /// Hardware model name (e.g., `"Solana Seeker"`, `"iPhone 17 Pro"`).
+    #[serde(default)]
+    pub device_model: Option<String>,
+    /// Target platform (`"android"`, `"ios"`, `"android_emulator"`, `"ios_simulator"`).
+    pub platform: String,
+    /// Host OS version string (e.g., `"Android 15 (API 35)"`, `"iOS 26.5"`).
+    pub os_version: String,
+    /// Physical or simulator RAM capacity in MiB.
+    #[serde(default)]
+    pub total_ram_mb: u64,
+    /// Viewport width in physical pixels.
+    #[serde(default)]
+    pub screen_width_px: u32,
+    /// Viewport height in physical pixels.
+    #[serde(default)]
+    pub screen_height_px: u32,
+    /// Screen pixel density in DPI.
+    #[serde(default)]
+    pub density_dpi: u32,
+    /// Probed entries covering the 12 standard [`PeripheralInterface`] capabilities.
+    #[serde(default)]
+    pub interfaces: Vec<InterfaceServiceEntry>,
+    /// Solana Seeker-specific hardware/platform capabilities (`"saga_specific"` and
+    /// `"solana_mobile_specific"` accepted as JSON input aliases for backwards compatibility).
+    #[serde(alias = "saga_specific", alias = "solana_mobile_specific", default)]
+    pub seeker_specific: Vec<SeekerCapabilityEntry>,
+}
+
+/// Optional hardware/OS metadata extracted alongside [`DeviceServiceMap`] from probed JSON maps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicePromptMetadata {
+    /// Explicit OS type override (`"iOS"`, `"iPadOS"`, `"Android"`, `"Android Emulator"`, `"iOS Simulator"`).
+    #[serde(default)]
+    pub os_type: Option<String>,
+    /// Explicit OS API level (e.g., `34`, `35`, `36`, `37` on Android).
+    #[serde(default)]
+    pub api_level: Option<u32>,
+    /// Explicit compute backend (`"apple-metal"`, `"vulkan-gpu"`, `"cpu-simd"`).
+    #[serde(default)]
+    pub compute_backend: Option<String>,
+    /// Explicit SoC or board platform identifier (e.g., `"MT6878"`, `"SM8750"`, `"Tensor G6"`, `"MT6993"`).
+    #[serde(default)]
+    pub soc_or_platform: Option<String>,
+    /// Explicit iOS/iPadOS Jetsam dirty-RAM ceiling in MiB when measured or known.
+    #[serde(default)]
+    pub jetsam_ceiling_mb: Option<u64>,
+}
+
+impl DevicePromptMetadata {
+    /// Extracts optional hardware/OS metadata fields from a raw capability map JSON value.
+    pub fn from_json_value(value: &Value) -> Self {
+        Self {
+            os_type: value
+                .get("os_type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            api_level: value
+                .get("api_level")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            compute_backend: value
+                .get("compute_backend")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            soc_or_platform: value
+                .get("soc_or_platform")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            jetsam_ceiling_mb: value.get("jetsam_ceiling_mb").and_then(Value::as_u64),
+        }
+    }
+}
+
+/// Structured output returned by [`build_phone_tooling_prompt_with_policy`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicePromptReport {
+    /// Complete device-specific, sovereignty-enforced phone-tooling prompt.
+    pub prompt: String,
+    /// Device identifier or redacted serial handle.
+    pub device_id: String,
+    /// Host platform (`"android"`, `"ios"`, `"android_emulator"`, `"ios_simulator"`).
+    pub platform: String,
+    /// Normalized OS family (`"Android"`, `"iOS"`, `"iPadOS"`, `"Android Emulator"`, `"iOS Simulator"`).
+    pub os_type: String,
+    /// Normalized OS version string (e.g., `"Android 16 (API 36)"`, `"iOS 26.5"`).
+    pub os_version: String,
+    /// Parsed Android API level when applicable (e.g., `34`..`37`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_level: Option<u32>,
+    /// Normalized exact device model label (never `"Solana Saga"`).
+    pub device_model: String,
+    /// Active on-device compute backend (`"apple-metal"`, `"vulkan-gpu"`, `"cpu-simd"`).
+    pub compute_backend: String,
+    /// Resolved SoC or board platform descriptor.
+    pub soc_or_platform: String,
+    /// Estimated or measured iOS/iPadOS Jetsam dirty-RAM ceiling in MiB, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jetsam_ceiling_mb: Option<u64>,
+    /// Count of interfaces currently `Available`.
+    pub ready_count: usize,
+    /// Count of interfaces currently `PermissionRequired`.
+    pub permission_required_count: usize,
+    /// Count of interfaces currently `HardwareAbsent`, `DisabledByUser`, or `RestrictedByAirGap`.
+    pub unavailable_count: usize,
+    /// Count of interfaces currently `DisabledByUser`.
+    pub disabled_by_user_count: usize,
+    /// Count of interfaces currently `RestrictedByAirGap`.
+    pub restricted_by_airgap_count: usize,
+    /// Cloud network egress bytes (`0` invariant).
+    pub cloud_egress_bytes: u64,
+}
+
+impl DeviceServiceMap {
+    /// Resolves normalized OS type (`"iOS"`, `"iPadOS"`, `"Android"`, `"Android Emulator"`, `"iOS Simulator"`).
+    pub fn resolved_os_type(&self) -> &'static str {
+        let plat = self.platform.trim().to_ascii_lowercase();
+        let os_lower = self.os_version.trim().to_ascii_lowercase();
+        let model_lower = self
+            .device_model
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let id_lower = self.device_id.trim().to_ascii_lowercase();
+
+        if plat.contains("ios_simulator")
+            || plat.contains("ipados_simulator")
+            || plat.contains("ipad_simulator")
+            || (plat.contains("simulator")
+                && (plat.contains("ios")
+                    || plat.contains("ipados")
+                    || plat.contains("ipad")
+                    || plat.contains("iphone")))
+        {
+            "iOS Simulator"
+        } else if plat.contains("android_emulator")
+            || plat.contains("emulator")
+            || model_lower.contains("sdk_gphone")
+            || model_lower.contains("emulator")
+        {
+            "Android Emulator"
+        } else if plat.contains("ios")
+            || plat.contains("ipados")
+            || plat.contains("ipad")
+            || plat.contains("iphone")
+            || os_lower.contains("ios")
+            || os_lower.contains("ipados")
+        {
+            if plat.contains("ipados")
+                || plat.contains("ipad")
+                || os_lower.contains("ipados")
+                || model_lower.contains("ipad")
+                || id_lower.contains("ipad")
+            {
+                "iPadOS"
+            } else {
+                "iOS"
+            }
+        } else {
+            "Android"
+        }
+    }
+
+    /// Resolves the Android API level (`34`, `35`, `36`, `37`, ...) when applicable.
+    pub fn resolved_api_level(&self) -> Option<u32> {
+        let os_type = self.resolved_os_type();
+        if !matches!(os_type, "Android" | "Android Emulator") {
+            return None;
+        }
+        if let Some(api) = parse_api_level_from_os_version(&self.os_version) {
+            return Some(api);
+        }
+        let os_lower = self.os_version.trim().to_ascii_lowercase();
+        if os_lower.contains("17") {
+            Some(37)
+        } else if os_lower.contains("16") {
+            Some(36)
+        } else if os_lower.contains("15") {
+            Some(35)
+        } else if os_lower.contains("14") {
+            Some(34)
+        } else if os_lower.contains("13") {
+            Some(33)
+        } else {
+            None
+        }
+    }
+
+    /// Resolves an explicit OS version string including Android API level when present.
+    pub fn resolved_os_version(&self) -> String {
+        let trimmed = self.os_version.trim();
+        let os_type = self.resolved_os_type();
+        if matches!(os_type, "Android" | "Android Emulator") {
+            if trimmed.is_empty() {
+                if let Some(api) = self.resolved_api_level() {
+                    return format!("Android (API {api})");
+                }
+                return "Android".to_string();
+            }
+            if !trimmed.to_ascii_lowercase().contains("api") {
+                if let Some(api) = self.resolved_api_level() {
+                    return format!("{trimmed} (API {api})");
+                }
+            }
+            trimmed.to_string()
+        } else if trimmed.is_empty() {
+            os_type.to_string()
+        } else if os_type == "iPadOS" && trimmed.starts_with("iOS ") {
+            trimmed.replacen("iOS ", "iPadOS ", 1)
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    /// Resolves the exact human-readable device model label (never `"Solana Saga"`).
+    pub fn resolved_device_model(&self) -> String {
+        format_hardware_label(self)
+    }
+
+    /// Resolves the active SoC / silicon identifier from model & platform context.
+    pub fn resolved_soc_or_platform(&self) -> String {
+        let model = self.resolved_device_model().to_ascii_lowercase();
+        let os_type = self.resolved_os_type();
+        if os_type == "iOS Simulator" {
+            return "apple-simulator-arm64".to_string();
+        }
+        if os_type == "Android Emulator" {
+            return "ranchu-arm64".to_string();
+        }
+        if model.contains("solana seeker") || model.contains("seeker") {
+            "MediaTek Dimensity 7300 (MT6878)".to_string()
+        } else if model.contains("galaxy s26") || model.contains("sm-s941") {
+            "Snapdragon 8 Elite Gen 2 / Exynos".to_string()
+        } else if model.contains("galaxy s25") || model.contains("sm-s931") {
+            "Snapdragon 8 Elite (SM8750)".to_string()
+        } else if model.contains("tab s12") || model.contains("sm-x846") {
+            "MediaTek Dimensity (MT6993)".to_string()
+        } else if model.contains("pixel 11") {
+            "Google Tensor G6".to_string()
+        } else if model.contains("iphone 17") {
+            "Apple A19 Pro".to_string()
+        } else if model.contains("iphone 16") {
+            "Apple A18 Pro".to_string()
+        } else if model.contains("iphone 14 pro") {
+            "Apple A16 Bionic".to_string()
+        } else if model.contains("iphone 14") || model.contains("iphone 13") {
+            "Apple A15 Bionic".to_string()
+        } else if model.contains("ipad pro") {
+            "Apple M-series Silicon".to_string()
+        } else if os_type == "iOS" || os_type == "iPadOS" {
+            "Apple Silicon arm64".to_string()
+        } else {
+            "Android arm64-v8a".to_string()
+        }
+    }
+
+    /// Resolves the compute backend (`"apple-metal"`, `"vulkan-gpu"`, or `"cpu-simd"`).
+    pub fn resolved_compute_backend(&self) -> &'static str {
+        match self.resolved_os_type() {
+            "iOS" | "iPadOS" => "apple-metal",
+            "Android" => "vulkan-gpu",
+            "iOS Simulator" | "Android Emulator" => "cpu-simd",
+            _ => "cpu-simd",
+        }
+    }
+
+    /// Resolves an honest iOS/iPadOS Jetsam dirty-RAM ceiling in MiB when applicable.
+    pub fn resolved_jetsam_ceiling_mb(&self) -> Option<u64> {
+        let os_type = self.resolved_os_type();
+        if !matches!(os_type, "iOS" | "iPadOS" | "iOS Simulator") {
+            return None;
+        }
+        if os_type == "iOS Simulator" {
+            return Some(0);
+        }
+        let model = self.resolved_device_model().to_ascii_lowercase();
+        if model.contains("iphone 13") {
+            Some(2_048)
+        } else if model.contains("iphone 14") {
+            Some(3_072)
+        } else if model.contains("ipad pro") && self.total_ram_mb >= 16_384 {
+            Some(8_192)
+        } else if model.contains("iphone 17") || self.total_ram_mb >= 12_288 {
+            Some(5_632)
+        } else if model.contains("iphone 16") || self.total_ram_mb >= 8_192 {
+            Some(3_584)
+        } else if self.total_ram_mb >= 6_144 {
+            Some(3_072)
+        } else {
+            Some(2_048)
+        }
+    }
+
+    /// Returns OS-version-specific permission and runtime rules for this target.
+    pub fn os_version_permission_rules(&self) -> String {
+        self.os_version_permission_rules_for(
+            self.resolved_os_type(),
+            self.resolved_api_level(),
+            &self.resolved_os_version(),
+        )
+    }
+
+    /// Returns OS-version-specific permission and runtime rules using resolved or overridden
+    /// `os_type`, `api_level`, and `os_version` values.
+    pub fn os_version_permission_rules_for(
+        &self,
+        os_type: &str,
+        api_level: Option<u32>,
+        os_version: &str,
+    ) -> String {
+        let model = self.resolved_device_model();
+        let lower_ver = os_version.to_ascii_lowercase();
+
+        match os_type {
+            "iOS Simulator" => format!(
+                "{os_version}: Simulator host virtualizes biometrics without physical Secure Enclave, lacks offline SFSpeechRecognizer dictation assets (16 kHz local PCM + quick chips fallback), and fails closed on physical MedGemma residency / Jetsam benchmarks."
+            ),
+            "Android Emulator" => format!(
+                "{os_version}: Android Emulator target enforces runtime RECORD_AUDIO/CAMERA/LOCATION grants, lacks physical NFC/USB-OTG passthrough by default, and uses cpu-simd/SwiftShader fallback without physical GPU acceleration."
+            ),
+            "iPadOS" => format!(
+                "{os_version} ({model}): iPadOS requires foreground-only NSMicrophone/NSCamera/NSLocationWhenInUse prompts, DriverKit/MFi entitlements for wired USB accessories (NFC hardware absent on iPad), and enforces Jetsam os_proc_available_memory() ceilings."
+            ),
+            "iOS" => {
+                let ver_note = if lower_ver.contains("26") {
+                    "iOS 26.x runtime enforces strict on-device SFSpeechRecognizer (requiresOnDeviceRecognition=true), CoreNFC foreground modal bottom sheet, opaque per-app CBPeripheral UUIDs, and os_proc_available_memory() Jetsam dirty-RAM enforcement (~3.3 GiB un-entitled)."
+                } else {
+                    "iOS 18.x runtime enforces foreground-only CoreNFC modal sheet (no background tag polling), CoreBluetooth opaque CBPeripheral UUIDs (no raw MACs), NSFaceIDUsageDescription Secure Enclave gate, and Jetsam dirty-RAM limits."
+                };
+                format!("{os_version} ({model}): {ver_note}")
+            }
+            _ => match api_level {
+                Some(37..) => format!(
+                    "{os_version} ({model}): Android 17 (API 37+) enforces hardened runtime permissions (RECORD_AUDIO, CAMERA, BLUETOOTH_SCAN+BLUETOOTH_CONNECT, ACCESS_FINE_LOCATION), <queries> manifest package visibility, foreground-only sensitive sensors/USB-OTG, and Compose/non-Compose test isolation."
+                ),
+                Some(36) => format!(
+                    "{os_version} ({model}): Android 16 (API 36) enforces <queries> package visibility for Seed Vault/MWA handlers, 16 KiB ELF page alignment readiness, foreground-only NFC/USB-OTG/Mic/Camera dispatch, and explicit BLUETOOTH_SCAN+CONNECT permissions."
+                ),
+                Some(35) => format!(
+                    "{os_version} ({model}): Android 15 (API 35) enforces Private Space isolation, 16 KiB page support, foreground service types, BLUETOOTH_SCAN+CONNECT (neverForLocation), and direct NfcAdapter.enableReaderMode foreground dispatch."
+                ),
+                _ => format!(
+                    "{os_version} ({model}): Android 14 (API 34) enforces mandatory ForegroundServiceType declarations, runtime notification/media/location grants, and explicit UsbManager per-device confirmation."
+                ),
+            },
+        }
+    }
+
+    /// Adapts a [`DevicePeripheralInventory`] (from `peripherals.rs`) into a complete
+    /// [`DeviceServiceMap`] covering all 12 [`PeripheralInterface::ALL`] entries with
+    /// honest platform restrictions and default mapped tools.
+    pub fn from_inventory(
+        device_id: &str,
+        device_model: Option<&str>,
+        inventory: &DevicePeripheralInventory,
+        total_ram_mb: u64,
+        screen_width_px: u32,
+        screen_height_px: u32,
+        density_dpi: u32,
+    ) -> Self {
+        let plat_lower = inventory.platform.trim().to_ascii_lowercase();
+        let is_ios = plat_lower.contains("ios");
+        let is_simulator = plat_lower.contains("simulator");
+        let is_emulator = plat_lower.contains("emulator");
+
+        let mut interfaces = Vec::with_capacity(PeripheralInterface::ALL.len());
+        for iface in PeripheralInterface::ALL {
+            let probed = inventory.status_for(iface);
+            let status = probed
+                .map(|s| s.availability)
+                .unwrap_or(InterfaceAvailability::HardwareAbsent);
+            let observed_source = match probed {
+                Some(s) => s.detail.clone().unwrap_or_else(|| {
+                    format!(
+                        "inventory:{}:{:?}:{:?}",
+                        if inventory.airgap_verified {
+                            "airgap_verified"
+                        } else {
+                            "local"
+                        },
+                        s.availability,
+                        s.permission
+                    )
+                }),
+                None => "inventory_omitted".to_string(),
+            };
+            let platform_restriction = infer_platform_restriction(
+                iface,
+                status,
+                inventory,
+                is_ios,
+                is_simulator,
+                is_emulator,
+            );
+            let mapped_tools = default_mapped_tools_for_interface(iface, is_ios);
+            interfaces.push(InterfaceServiceEntry {
+                interface: iface,
+                status,
+                observed_source,
+                platform_restriction,
+                mapped_tools,
+            });
+        }
+
+        Self {
+            device_id: device_id.to_string(),
+            device_model: device_model.map(str::to_string),
+            platform: inventory.platform.clone(),
+            os_version: inventory.os_version.clone(),
+            total_ram_mb,
+            screen_width_px,
+            screen_height_px,
+            density_dpi,
+            interfaces,
+            seeker_specific: Vec::new(),
+        }
+    }
+
+    /// Parses either a serialized [`DeviceServiceMap`] (including legacy `"saga_specific"` /
+    /// `"solana_mobile_specific"` / `"availability"` field aliases) or a [`DevicePeripheralInventory`] JSON value.
+    pub fn from_json_value(value: &Value) -> Result<Self, VoiceRouterError> {
+        let has_seeker_field = value.get("seeker_specific").is_some()
+            || value.get("saga_specific").is_some()
+            || value.get("solana_mobile_specific").is_some();
+        let looks_like_inventory = value.get("probed_at_ms").is_some()
+            && value.get("ble_state").is_some()
+            && !has_seeker_field;
+
+        if !looks_like_inventory {
+            if let Ok(map) = serde_json::from_value::<DeviceServiceMap>(value.clone()) {
+                return Ok(map);
+            }
+        }
+
+        match serde_json::from_value::<DevicePeripheralInventory>(value.clone()) {
+            Ok(inventory) => {
+                let device_id = value
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("probed-device");
+                let device_model = value.get("device_model").and_then(Value::as_str);
+                let total_ram_mb = value
+                    .get("total_ram_mb")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let screen_width_px = value
+                    .get("screen_width_px")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let screen_height_px = value
+                    .get("screen_height_px")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let density_dpi = value
+                    .get("density_dpi")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                Ok(Self::from_inventory(
+                    device_id,
+                    device_model,
+                    &inventory,
+                    total_ram_mb,
+                    screen_width_px,
+                    screen_height_px,
+                    density_dpi,
+                ))
+            }
+            Err(inv_err) => {
+                serde_json::from_value::<DeviceServiceMap>(value.clone()).map_err(|e| {
+                    VoiceRouterError::InvalidBuilderOutput(format!(
+                    "unrecognized device service map JSON (service_map: {e}; inventory: {inv_err})"
+                ))
+                })
+            }
+        }
+    }
+}
+
+fn infer_platform_restriction(
+    iface: PeripheralInterface,
+    status: InterfaceAvailability,
+    inventory: &DevicePeripheralInventory,
+    is_ios: bool,
+    is_simulator: bool,
+    is_emulator: bool,
+) -> Option<String> {
+    if is_ios {
+        return match iface {
+            PeripheralInterface::NfcNdef => Some(
+                "iOS CoreNFC requires foreground modal scan sheet (NDEF read/write only; no background tag reading or HCE)"
+                    .to_string(),
+            ),
+            PeripheralInterface::UsbHost => Some(
+                "iOS restricts wired accessories to MFi / ExternalAccessory or iPadOS DriverKit; generic USB-OTG bulk transfers unavailable"
+                    .to_string(),
+            ),
+            PeripheralInterface::EnvironmentSensors => Some(
+                "iOS does not expose ambient light, ambient temperature, or relative humidity via CoreMotion (barometer only on supported hardware)"
+                    .to_string(),
+            ),
+            PeripheralInterface::AudioMic => {
+                if is_simulator || status != InterfaceAvailability::Available {
+                    Some(
+                        "iOS Simulator lacks offline SFSpeechRecognizer dictation assets; 16 kHz PCM preview + quick chips active"
+                            .to_string(),
+                    )
+                } else {
+                    Some(
+                        "Requires SFSpeechRecognizer with requiresOnDeviceRecognition=true and NSMicrophoneUsageDescription; never calls Apple cloud STT"
+                            .to_string(),
+                    )
+                }
+            }
+            PeripheralInterface::BleGatt if is_simulator => Some(
+                "iOS Simulator lacks physical Bluetooth LE radio; CoreBluetooth peripheral scanning requires physical iPhone hardware"
+                    .to_string(),
+            ),
+            PeripheralInterface::CameraOptical if is_simulator => Some(
+                "iOS Simulator lacks physical rear/front camera and LED torch hardware"
+                    .to_string(),
+            ),
+            _ => None,
+        };
+    }
+
+    match iface {
+        PeripheralInterface::UsbHost => {
+            if !inventory.usb_host_supported {
+                Some("Android USB Host OTG unavailable or disabled on this target".to_string())
+            } else if inventory.attached_usb_count == 0 {
+                Some(
+                    "USB Host OTG ready; zero external USB accessories currently attached"
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        }
+        PeripheralInterface::EnvironmentSensors => {
+            if inventory.sensor_names.is_empty() {
+                Some("No environmental sensors reported by SensorManager".to_string())
+            } else {
+                None
+            }
+        }
+        PeripheralInterface::AudioMic => {
+            if is_emulator {
+                Some(
+                    "Android Emulator may lack offline SpeechRecognizer pack; 16 kHz PCM capture + quick chips active"
+                        .to_string(),
+                )
+            } else if status != InterfaceAvailability::Available {
+                Some(
+                    "Requires android.permission.RECORD_AUDIO and on-device SpeechRecognizer / 16 kHz local PCM fallback"
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        }
+        PeripheralInterface::BleGatt => match inventory.ble_state {
+            AdapterPowerState::Unsupported => {
+                Some("Bluetooth LE radio unsupported on this target".to_string())
+            }
+            AdapterPowerState::Off => {
+                Some("Bluetooth adapter is currently turned off in Android Settings".to_string())
+            }
+            _ => None,
+        },
+        PeripheralInterface::NfcNdef => match inventory.nfc_state {
+            AdapterPowerState::Unsupported => {
+                Some("NFC hardware unsupported on this target".to_string())
+            }
+            AdapterPowerState::Off => {
+                Some("NFC adapter is currently turned off in Android Settings".to_string())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Maps a canonical peripheral tool name (from `DEVICE_CAPABILITY_MATRIX.md` /
+/// `peripherals::mapped_tools_for`) to its legacy `voice_router` alias, if any.
+pub fn legacy_tool_alias(canonical: &str) -> Option<&'static str> {
+    match canonical.trim().to_ascii_lowercase().as_str() {
+        "mic_dictate_local" | "audio_decibel_meter" => Some("capture_on_device_voice"),
+        "tts_speak_offline" => Some("speak_offline_tts"),
+        "haptic_pulse" => Some("trigger_haptic_feedback"),
+        "camera_qr_ocr" | "camera_torch_toggle" => Some("scan_local_qr_ocr"),
+        "imu_motion_sample" => Some("read_imu_motion"),
+        "environment_sensor_read" => Some("read_environment_sensors"),
+        "ble_gatt_scan_decode" => Some("scan_and_read_ble_gatt"),
+        "nfc_ndef_read_write" => Some("read_write_nfc_ndef"),
+        "usb_host_enumerate_transfer" => Some("enumerate_usb_accessories"),
+        "biometric_vault_gate" => Some("verify_biometric_hsm"),
+        "gnss_local_fix" => Some("read_local_gnss_fix"),
+        "system_telemetry_read" => Some("read_device_telemetry"),
+        _ => None,
+    }
+}
+
+/// Resolves any canonical or legacy peripheral tool name into its `(canonical_name, PeripheralInterface)`.
+pub fn resolve_peripheral_tool_alias(
+    tool_name: &str,
+) -> Option<(&'static str, PeripheralInterface)> {
+    match tool_name.trim().to_ascii_lowercase().as_str() {
+        "mic_dictate_local" | "capture_on_device_voice" => {
+            Some(("mic_dictate_local", PeripheralInterface::AudioMic))
+        }
+        "audio_decibel_meter" => Some(("audio_decibel_meter", PeripheralInterface::AudioMic)),
+        "tts_speak_offline" | "speak_offline_tts" => {
+            Some(("tts_speak_offline", PeripheralInterface::AudioSpeaker))
+        }
+        "haptic_pulse" | "trigger_haptic_feedback" => {
+            Some(("haptic_pulse", PeripheralInterface::Haptics))
+        }
+        "camera_qr_ocr" | "scan_local_qr_ocr" => {
+            Some(("camera_qr_ocr", PeripheralInterface::CameraOptical))
+        }
+        "camera_torch_toggle" => Some(("camera_torch_toggle", PeripheralInterface::CameraOptical)),
+        "imu_motion_sample" | "read_imu_motion" => {
+            Some(("imu_motion_sample", PeripheralInterface::ImuMotion))
+        }
+        "environment_sensor_read" | "read_environment_sensors" => Some((
+            "environment_sensor_read",
+            PeripheralInterface::EnvironmentSensors,
+        )),
+        "ble_gatt_scan_decode" | "scan_and_read_ble_gatt" => {
+            Some(("ble_gatt_scan_decode", PeripheralInterface::BleGatt))
+        }
+        "nfc_ndef_read_write" | "read_write_nfc_ndef" => {
+            Some(("nfc_ndef_read_write", PeripheralInterface::NfcNdef))
+        }
+        "usb_host_enumerate_transfer" | "enumerate_usb_accessories" => {
+            Some(("usb_host_enumerate_transfer", PeripheralInterface::UsbHost))
+        }
+        "biometric_vault_gate" | "verify_biometric_hsm" => {
+            Some(("biometric_vault_gate", PeripheralInterface::BiometricHsm))
+        }
+        "gnss_local_fix" | "read_local_gnss_fix" => {
+            Some(("gnss_local_fix", PeripheralInterface::LocalGnss))
+        }
+        "system_telemetry_read" | "read_device_telemetry" => Some((
+            "system_telemetry_read",
+            PeripheralInterface::SystemTelemetry,
+        )),
+        _ => None,
+    }
+}
+
+/// Returns the default canonical [`MappedToolDescriptor`] list for a [`PeripheralInterface`]
+/// tailored to iOS vs. Android permission keys.
+pub fn default_mapped_tools_for_interface(
+    iface: PeripheralInterface,
+    is_ios: bool,
+) -> Vec<MappedToolDescriptor> {
+    let perm = default_permission_key(iface, is_ios).to_string();
+    match iface {
+        PeripheralInterface::AudioMic => vec![
+            MappedToolDescriptor {
+                tool_name: "mic_dictate_local".to_string(),
+                category: "voice".to_string(),
+                requires_foreground: true,
+                permission_key: perm.clone(),
+                app_builder_hint: "Bind VoicePromptButton for strictly on-device STT or 16 kHz PCM dictation with zero cloud upload.".to_string(),
+            },
+            MappedToolDescriptor {
+                tool_name: "audio_decibel_meter".to_string(),
+                category: "audio".to_string(),
+                requires_foreground: true,
+                permission_key: perm,
+                app_builder_hint: "Compute local RMS/dBFS acoustic levels from PCM frames in foreground.".to_string(),
+            },
+        ],
+        PeripheralInterface::AudioSpeaker => vec![MappedToolDescriptor {
+            tool_name: "tts_speak_offline".to_string(),
+            category: "voice".to_string(),
+            requires_foreground: false,
+            permission_key: perm,
+            app_builder_hint: "Trigger SpeakText SWL action with offline TTS voice only (network synthesis disabled).".to_string(),
+        }],
+        PeripheralInterface::Haptics => vec![MappedToolDescriptor {
+            tool_name: "haptic_pulse".to_string(),
+            category: "feedback".to_string(),
+            requires_foreground: false,
+            permission_key: perm,
+            app_builder_hint: "Attach crisp tactile confirmation clicks to timers, checklists, and vault saves.".to_string(),
+        }],
+        PeripheralInterface::CameraOptical => vec![
+            MappedToolDescriptor {
+                tool_name: "camera_qr_ocr".to_string(),
+                category: "vision".to_string(),
+                requires_foreground: true,
+                permission_key: perm.clone(),
+                app_builder_hint: "Capture local-only barcode/QR/OCR scans in foreground without uploading frames.".to_string(),
+            },
+            MappedToolDescriptor {
+                tool_name: "camera_torch_toggle".to_string(),
+                category: "vision".to_string(),
+                requires_foreground: true,
+                permission_key: perm,
+                app_builder_hint: "Toggle local rear LED flashlight when torch hardware is available.".to_string(),
+            },
+        ],
+        PeripheralInterface::ImuMotion => vec![MappedToolDescriptor {
+            tool_name: "imu_motion_sample".to_string(),
+            category: "sensors".to_string(),
+            requires_foreground: false,
+            permission_key: perm,
+            app_builder_hint: "Stream local accelerometer/gyroscope samples for posture, step, or workout trackers.".to_string(),
+        }],
+        PeripheralInterface::EnvironmentSensors => vec![MappedToolDescriptor {
+            tool_name: "environment_sensor_read".to_string(),
+            category: "sensors".to_string(),
+            requires_foreground: false,
+            permission_key: perm,
+            app_builder_hint: "Read local barometer (or Android ambient light/temp/humidity where hardware exists).".to_string(),
+        }],
+        PeripheralInterface::BleGatt => vec![MappedToolDescriptor {
+            tool_name: "ble_gatt_scan_decode".to_string(),
+            category: "wireless".to_string(),
+            requires_foreground: false,
+            permission_key: perm,
+            app_builder_hint: "Read local BLE GATT monitors (0x180D heart rate, 0x181D scale, 0x1809 thermometer) after user grant.".to_string(),
+        }],
+        PeripheralInterface::NfcNdef => vec![MappedToolDescriptor {
+            tool_name: "nfc_ndef_read_write".to_string(),
+            category: "wireless".to_string(),
+            requires_foreground: true,
+            permission_key: perm,
+            app_builder_hint: "Tap NDEF tags for medication bottles or inventory items in foreground only.".to_string(),
+        }],
+        PeripheralInterface::UsbHost => vec![MappedToolDescriptor {
+            tool_name: "usb_host_enumerate_transfer".to_string(),
+            category: "wired".to_string(),
+            requires_foreground: true,
+            permission_key: perm,
+            app_builder_hint: "Inspect attached wired serial/HID/CDC sensors in foreground where OS host access permits.".to_string(),
+        }],
+        PeripheralInterface::BiometricHsm => vec![MappedToolDescriptor {
+            tool_name: "biometric_vault_gate".to_string(),
+            category: "security".to_string(),
+            requires_foreground: true,
+            permission_key: perm,
+            app_builder_hint: "Require biometric/StrongBox/Secure Enclave/Seed Vault hardware confirmation before sensitive actions.".to_string(),
+        }],
+        PeripheralInterface::LocalGnss => vec![MappedToolDescriptor {
+            tool_name: "gnss_local_fix".to_string(),
+            category: "location".to_string(),
+            requires_foreground: true,
+            permission_key: perm,
+            app_builder_hint: "Record purely local GNSS coordinates into encrypted vault without network A-GPS exfil.".to_string(),
+        }],
+        PeripheralInterface::SystemTelemetry => vec![MappedToolDescriptor {
+            tool_name: "system_telemetry_read".to_string(),
+            category: "diagnostics".to_string(),
+            requires_foreground: false,
+            permission_key: perm,
+            app_builder_hint: "Monitor local battery, thermal headroom, and available RAM to adapt UI & model tier.".to_string(),
+        }],
+    }
+}
+
+fn default_permission_key(iface: PeripheralInterface, is_ios: bool) -> &'static str {
+    if is_ios {
+        match iface {
+            PeripheralInterface::AudioMic => {
+                "NSMicrophoneUsageDescription + NSSpeechRecognitionUsageDescription"
+            }
+            PeripheralInterface::AudioSpeaker => "AVAudioSession (no runtime prompt)",
+            PeripheralInterface::Haptics => "CoreHaptics (no runtime prompt)",
+            PeripheralInterface::CameraOptical => "NSCameraUsageDescription",
+            PeripheralInterface::ImuMotion => "NSMotionUsageDescription",
+            PeripheralInterface::EnvironmentSensors => "NSMotionUsageDescription (CMAltimeter)",
+            PeripheralInterface::BleGatt => "NSBluetoothAlwaysUsageDescription",
+            PeripheralInterface::NfcNdef => {
+                "NFCReaderUsageDescription + com.apple.developer.nfc.readersession.formats"
+            }
+            PeripheralInterface::UsbHost => {
+                "UISupportedExternalAccessoryProtocols / DriverKit entitlement"
+            }
+            PeripheralInterface::BiometricHsm => "NSFaceIDUsageDescription + Secure Enclave",
+            PeripheralInterface::LocalGnss => "NSLocationWhenInUseUsageDescription",
+            PeripheralInterface::SystemTelemetry => "UIDevice / ProcessInfo (no runtime prompt)",
+        }
+    } else {
+        match iface {
+            PeripheralInterface::AudioMic => "android.permission.RECORD_AUDIO",
+            PeripheralInterface::AudioSpeaker => {
+                "android.speech.tts.TextToSpeech (no runtime prompt)"
+            }
+            PeripheralInterface::Haptics => "android.permission.VIBRATE (normal)",
+            PeripheralInterface::CameraOptical => "android.permission.CAMERA",
+            PeripheralInterface::ImuMotion => "android.permission.HIGH_SAMPLING_RATE_SENSORS",
+            PeripheralInterface::EnvironmentSensors => "SensorManager (no runtime prompt)",
+            PeripheralInterface::BleGatt => {
+                "android.permission.BLUETOOTH_SCAN + android.permission.BLUETOOTH_CONNECT"
+            }
+            PeripheralInterface::NfcNdef => "android.permission.NFC (foreground dispatch)",
+            PeripheralInterface::UsbHost => "android.hardware.usb.host (UsbManager device dialog)",
+            PeripheralInterface::BiometricHsm => {
+                "android.permission.USE_BIOMETRIC + StrongBox / Seed Vault"
+            }
+            PeripheralInterface::LocalGnss => "android.permission.ACCESS_FINE_LOCATION",
+            PeripheralInterface::SystemTelemetry => {
+                "BatteryManager / PowerManager (no runtime prompt)"
+            }
+        }
+    }
+}
+
+fn parse_api_level_from_os_version(os_version: &str) -> Option<u32> {
+    let lower = os_version.to_ascii_lowercase();
+    let idx = lower.find("api")?;
+    let tail = &lower[idx + 3..];
+    let digits: String = tail
+        .trim_start_matches(|c: char| !c.is_ascii_digit())
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u32>().ok()
+}
+
+fn format_hardware_label(map: &DeviceServiceMap) -> String {
+    let raw_model = map.device_model.as_deref().unwrap_or("").trim();
+    let lower_model = raw_model.to_ascii_lowercase();
+    let lower_id = map.device_id.to_ascii_lowercase();
+    let has_active_seeker_cap = map.seeker_specific.iter().any(|c| {
+        matches!(
+            c.status,
+            InterfaceAvailability::Available | InterfaceAvailability::PermissionRequired
+        )
+    });
+    if lower_model.contains("seeker")
+        || lower_model.contains("saga")
+        || ((raw_model.is_empty()) && (lower_id.contains("seeker") || has_active_seeker_cap))
+    {
+        if raw_model.is_empty() || lower_model.contains("saga") {
+            return "Solana Seeker (Solana Mobile 2nd-gen)".to_string();
+        } else if lower_model == "seeker" {
+            return "Solana Seeker".to_string();
+        } else {
+            return raw_model.to_string();
+        }
+    }
+    match lower_model.as_str() {
+        "sm-s931b" | "sm-s931u" | "sm-s931n" => {
+            return format!("Samsung Galaxy S25 ({raw_model})");
+        }
+        "sm-s941b" | "sm-s941u" | "sm-s941n" => {
+            return format!("Samsung Galaxy S26 ({raw_model})");
+        }
+        "sm-x846b" | "sm-x846n" | "sm-x840" => {
+            return format!("Samsung Galaxy Tab S12+ ({raw_model})");
+        }
+        "iphone14,5" => return "iPhone 13".to_string(),
+        "iphone14,7" => return "iPhone 14".to_string(),
+        "iphone15,3" => return "iPhone 14 Pro Max".to_string(),
+        "iphone17,1" => return "iPhone 16 Pro".to_string(),
+        "iphone18,1" => return "iPhone 17 Pro".to_string(),
+        _ => {}
+    }
+    if lower_model.starts_with("ipad16") || lower_model.starts_with("ipad14") {
+        return format!("iPad Pro ({raw_model})");
+    }
+    if raw_model.is_empty() {
+        map.device_id.clone()
+    } else {
+        raw_model.to_string()
+    }
+}
+
+fn format_tool_line(tool: &MappedToolDescriptor) -> String {
+    let fg = if tool.requires_foreground {
+        "foreground_only"
+    } else {
+        "session"
+    };
+    let alias_note = legacy_tool_alias(&tool.tool_name)
+        .filter(|alias| *alias != tool.tool_name)
+        .map(|alias| format!(" (alias: `{alias}`)"))
+        .unwrap_or_default();
+    format!(
+        "  - `{}`{} [{} | {} | perm: {}]: {}",
+        tool.tool_name, alias_note, tool.category, fg, tool.permission_key, tool.app_builder_hint
+    )
+}
+
+fn status_snake_case(status: InterfaceAvailability) -> &'static str {
+    match status {
+        InterfaceAvailability::Available => "available",
+        InterfaceAvailability::PermissionRequired => "permission_required",
+        InterfaceAvailability::HardwareAbsent => "hardware_absent",
+        InterfaceAvailability::DisabledByUser => "disabled_by_user",
+        InterfaceAvailability::RestrictedByAirGap => "restricted_by_airgap",
+    }
+}
+
+/// Merges live [`PeripheralPolicyEngine`] user toggles, per-app active grants at `now_ms`,
+/// and [`PrivacyMode`] air-gap posture onto a probed [`DeviceServiceMap`].
+///
+/// Precedence rules (never upgrading `HardwareAbsent`):
+/// 1. `HardwareAbsent` stays `HardwareAbsent`.
+/// 2. `!policy.is_airgap_verified()` or an existing `RestrictedByAirGap` status stays
+///    `RestrictedByAirGap`, and `PrivacyMode::SovereignDeviceOnly` restricts cloud-catalog Seeker
+///    services (`dapp_store` / `solana_dapp_store`) to `RestrictedByAirGap`.
+/// 3. Global or per-app user disables (`policy.is_interface_disabled_for(app_id, iface)`)
+///    or an existing `DisabledByUser` status stays `DisabledByUser`.
+/// 4. When `app_id = Some(aid)` is supplied on present, air-gap-verified, user-enabled hardware:
+///    - If `policy.has_active_grant(aid, iface, now_ms)` -> `Available`.
+///    - Else -> `PermissionRequired` across ALL 12 interfaces (matching
+///      [`PeripheralPolicyEngine`]'s deny-by-default `NoActiveGrant` / `GrantExpired` enforcement),
+///      whereas `app_id = None` preserves device-level `base` status.
+pub fn resolve_effective_service_map_at(
+    base: &DeviceServiceMap,
+    policy: &PeripheralPolicyEngine,
+    app_id: Option<&str>,
+    privacy_mode: PrivacyMode,
+    now_ms: u64,
+) -> DeviceServiceMap {
+    let mut effective = base.clone();
+    let is_ios = effective
+        .platform
+        .trim()
+        .to_ascii_lowercase()
+        .contains("ios");
+    let airgap_ok = policy.is_airgap_verified();
+
+    for entry in &mut effective.interfaces {
+        if entry.mapped_tools.is_empty() {
+            entry.mapped_tools = default_mapped_tools_for_interface(entry.interface, is_ios);
+        }
+        if entry.status == InterfaceAvailability::HardwareAbsent {
+            continue;
+        }
+        if !airgap_ok || entry.status == InterfaceAvailability::RestrictedByAirGap {
+            entry.status = InterfaceAvailability::RestrictedByAirGap;
+            if !airgap_ok {
+                entry.platform_restriction = Some(
+                    "Blocked by air-gap policy verification failure (0 B cloud egress enforced)."
+                        .to_string(),
+                );
+            }
+            continue;
+        }
+        if policy.is_interface_disabled_for(app_id, entry.interface)
+            || entry.status == InterfaceAvailability::DisabledByUser
+        {
+            entry.status = InterfaceAvailability::DisabledByUser;
+            let toggle_note =
+                "Disabled by user toggle in Selfware Privacy/Peripheral controls (0 B egress enforced).";
+            entry.platform_restriction = Some(match entry.platform_restriction.as_deref() {
+                Some(existing) if !existing.contains("Disabled by user toggle") => {
+                    format!("{existing} | {toggle_note}")
+                }
+                Some(existing) => existing.to_string(),
+                None => toggle_note.to_string(),
+            });
+            continue;
+        }
+        if let Some(aid) = app_id {
+            if policy.has_active_grant(aid, entry.interface, now_ms) {
+                entry.status = InterfaceAvailability::Available;
+            } else {
+                entry.status = InterfaceAvailability::PermissionRequired;
+            }
+        }
+    }
+
+    for cap in &mut effective.seeker_specific {
+        if cap.status == InterfaceAvailability::HardwareAbsent {
+            continue;
+        }
+        let is_cloud_catalog = cap
+            .capability_id
+            .to_ascii_lowercase()
+            .contains("dapp_store");
+        if !airgap_ok || (is_cloud_catalog && privacy_mode == PrivacyMode::SovereignDeviceOnly) {
+            cap.status = InterfaceAvailability::RestrictedByAirGap;
+            cap.platform_restriction = Some(
+                "Catalog queries disabled under SovereignDeviceOnly (0 B cloud egress)."
+                    .to_string(),
+            );
+        }
+    }
+
+    effective
+}
+
+/// Merges live [`PeripheralPolicyEngine`] user toggles, per-app active grants (using
+/// `current_unix_ms()`), and [`PrivacyMode`] air-gap posture onto a probed [`DeviceServiceMap`].
+pub fn resolve_effective_service_map(
+    base: &DeviceServiceMap,
+    policy: &PeripheralPolicyEngine,
+    app_id: Option<&str>,
+    privacy_mode: PrivacyMode,
+) -> DeviceServiceMap {
+    resolve_effective_service_map_at(
+        base,
+        policy,
+        app_id,
+        privacy_mode,
+        crate::runtime::current_unix_ms(),
+    )
+}
+
+/// Builds the universal device-aware phone-tooling system prompt from a [`DeviceServiceMap`].
+///
+/// Explicitly encodes Selfware's core sovereignty ethos (`"private apps by private people"`,
+/// `0 B post-download cloud egress`, zero cloud telemetry), exact OS type (`iOS` / `iPadOS` /
+/// `Android`), exact OS version / API level rules, exact device model, RAM/Jetsam budget, SoC
+/// compute backend, and separates `[AVAILABLE TOOLS — READY NOW]`,
+/// `[PERMISSION-REQUIRED TOOLS — ASK USER FIRST]`,
+/// `[UNAVAILABLE / RESTRICTED TOOLS — DO NOT CALL OR ASSUME]`, and
+/// `[VOICE & MICRO-APP CORE TOOLS]`.
+pub fn build_phone_tooling_prompt(map: &DeviceServiceMap) -> String {
+    build_phone_tooling_prompt_with_metadata(map, None, None)
+}
+
+fn enrich_mapped_tools_for_interface(
+    iface: PeripheralInterface,
+    is_ios: bool,
+    mapped: &[MappedToolDescriptor],
+) -> Vec<MappedToolDescriptor> {
+    if mapped.is_empty() {
+        return default_mapped_tools_for_interface(iface, is_ios);
+    }
+    let defaults = default_mapped_tools_for_interface(iface, is_ios);
+    let fallback_default = defaults.first();
+    mapped
+        .iter()
+        .map(|tool| {
+            if !tool.category.is_empty()
+                && !tool.permission_key.is_empty()
+                && !tool.app_builder_hint.is_empty()
+            {
+                return tool.clone();
+            }
+            let canonical_name = resolve_peripheral_tool_alias(&tool.tool_name)
+                .map(|(canon, _)| canon)
+                .unwrap_or_else(|| tool.tool_name.as_str());
+            let matched = defaults
+                .iter()
+                .find(|d| d.tool_name == tool.tool_name || d.tool_name == canonical_name)
+                .or(fallback_default);
+            MappedToolDescriptor {
+                tool_name: tool.tool_name.clone(),
+                category: if !tool.category.is_empty() {
+                    tool.category.clone()
+                } else {
+                    matched
+                        .map(|m| m.category.clone())
+                        .unwrap_or_else(|| "general".to_string())
+                },
+                requires_foreground: if tool.category.is_empty()
+                    && tool.permission_key.is_empty()
+                    && tool.app_builder_hint.is_empty()
+                {
+                    matched
+                        .map(|m| m.requires_foreground)
+                        .unwrap_or_else(|| iface.requires_foreground())
+                } else {
+                    tool.requires_foreground
+                },
+                permission_key: if !tool.permission_key.is_empty() {
+                    tool.permission_key.clone()
+                } else {
+                    matched
+                        .map(|m| m.permission_key.clone())
+                        .unwrap_or_else(|| "none".to_string())
+                },
+                app_builder_hint: if !tool.app_builder_hint.is_empty() {
+                    tool.app_builder_hint.clone()
+                } else {
+                    matched
+                        .map(|m| m.app_builder_hint.clone())
+                        .unwrap_or_else(|| {
+                            "Invoke only within declared local workflow.".to_string()
+                        })
+                },
+            }
+        })
+        .collect()
+}
+
+fn build_phone_tooling_prompt_with_metadata(
+    map: &DeviceServiceMap,
+    metadata: Option<&DevicePromptMetadata>,
+    app_id: Option<&str>,
+) -> String {
+    let plat_lower = map.platform.trim().to_ascii_lowercase();
+    let is_ios = plat_lower.contains("ios");
+    let is_simulator = plat_lower.contains("simulator");
+    let is_emulator = plat_lower.contains("emulator");
+
+    let hardware_label = map.resolved_device_model();
+    let os_type = metadata
+        .and_then(|m| m.os_type.as_deref())
+        .unwrap_or_else(|| map.resolved_os_type());
+    let os_version = map.resolved_os_version();
+    let api_level = metadata
+        .and_then(|m| m.api_level)
+        .or_else(|| map.resolved_api_level());
+    let soc_label = metadata
+        .and_then(|m| m.soc_or_platform.as_deref())
+        .map(str::to_string)
+        .unwrap_or_else(|| map.resolved_soc_or_platform());
+    let compute_backend = metadata
+        .and_then(|m| m.compute_backend.as_deref())
+        .unwrap_or_else(|| map.resolved_compute_backend());
+    let jetsam_mb = metadata
+        .and_then(|m| m.jetsam_ceiling_mb)
+        .or_else(|| map.resolved_jetsam_ceiling_mb());
+    let os_rules = map.os_version_permission_rules_for(os_type, api_level, &os_version);
+    let api_note = api_level
+        .map(|a| format!(", api_level: {a}"))
+        .unwrap_or_default();
+    let jetsam_note = jetsam_mb
+        .map(|j| format!(", jetsam_ceiling_mb: {j}"))
+        .unwrap_or_default();
+
+    let mut available_lines = Vec::new();
+    let mut permission_lines = Vec::new();
+    let mut unavailable_lines = Vec::new();
+
+    for entry in &map.interfaces {
+        let tools = enrich_mapped_tools_for_interface(entry.interface, is_ios, &entry.mapped_tools);
+        let restriction_note = entry
+            .platform_restriction
+            .as_deref()
+            .map(|r| format!(" | restriction: {r}"))
+            .unwrap_or_default();
+
+        match entry.status {
+            InterfaceAvailability::Available => {
+                available_lines.push(format!(
+                    "- `{}` (source: {}){}",
+                    entry.interface.as_str(),
+                    if entry.observed_source.is_empty() {
+                        "probed"
+                    } else {
+                        &entry.observed_source
+                    },
+                    restriction_note
+                ));
+                for tool in &tools {
+                    available_lines.push(format_tool_line(tool));
+                }
+            }
+            InterfaceAvailability::PermissionRequired => {
+                permission_lines.push(format!(
+                    "- `{}` (ask user before invoking; source: {}){}",
+                    entry.interface.as_str(),
+                    if entry.observed_source.is_empty() {
+                        "probed"
+                    } else {
+                        &entry.observed_source
+                    },
+                    restriction_note
+                ));
+                for tool in &tools {
+                    permission_lines.push(format_tool_line(tool));
+                }
+            }
+            InterfaceAvailability::HardwareAbsent
+            | InterfaceAvailability::DisabledByUser
+            | InterfaceAvailability::RestrictedByAirGap => {
+                let status_tag = status_snake_case(entry.status);
+                let tool_names: Vec<&str> = tools.iter().map(|t| t.tool_name.as_str()).collect();
+                unavailable_lines.push(format!(
+                    "- `{}` [{} | blocked tools: {}]{}",
+                    entry.interface.as_str(),
+                    status_tag,
+                    tool_names.join(", "),
+                    restriction_note
+                ));
+            }
+        }
+    }
+
+    for cap in &map.seeker_specific {
+        let pkg_note = cap
+            .package_or_service
+            .as_deref()
+            .map(|p| format!(" | service: {p}"))
+            .unwrap_or_default();
+        let restriction_note = cap
+            .platform_restriction
+            .as_deref()
+            .map(|r| format!(" | restriction: {r}"))
+            .unwrap_or_default();
+        match cap.status {
+            InterfaceAvailability::Available => {
+                available_lines.push(format!(
+                    "- `seeker:{}` ({}{}{})",
+                    cap.capability_id, cap.name, pkg_note, restriction_note
+                ));
+                for tool in &cap.mapped_tools {
+                    available_lines.push(format_tool_line(tool));
+                }
+            }
+            InterfaceAvailability::PermissionRequired => {
+                permission_lines.push(format!(
+                    "- `seeker:{}` ({} — ask user / biometric confirmation first{}{})",
+                    cap.capability_id, cap.name, pkg_note, restriction_note
+                ));
+                for tool in &cap.mapped_tools {
+                    permission_lines.push(format_tool_line(tool));
+                }
+            }
+            InterfaceAvailability::HardwareAbsent
+            | InterfaceAvailability::DisabledByUser
+            | InterfaceAvailability::RestrictedByAirGap => {
+                unavailable_lines.push(format!(
+                    "- `seeker:{}` ({} [{}]{}{})",
+                    cap.capability_id,
+                    cap.name,
+                    status_snake_case(cap.status),
+                    pkg_note,
+                    restriction_note
+                ));
+            }
+        }
+    }
+
+    if map.interfaces.is_empty() {
+        unavailable_lines.push(
+            "- No peripheral interfaces were probed; assume all hardware tools are unavailable until probed and use local sandbox UI/manual-entry fallbacks."
+                .to_string(),
+        );
+    }
+
+    if is_ios {
+        unavailable_lines.push(
+            "- Platform baseline (iOS): CoreNFC is foreground modal scan sheet only (no background tag reading or HCE); USB accessories require MFi/ExternalAccessory or iPadOS DriverKit; ambient light, ambient temperature, and relative humidity are absent from CoreMotion."
+                .to_string(),
+        );
+        if is_simulator {
+            unavailable_lines.push(
+                "- Simulator baseline (iOS Simulator): offline SFSpeechRecognizer dictation assets are absent (16 kHz local PCM + quick chips active); physical BLE/NFC/camera/USB radios are absent."
+                    .to_string(),
+            );
+        }
+    } else if is_emulator {
+        unavailable_lines.push(
+            "- Emulator baseline (Android Emulator): offline SpeechRecognizer language pack may be absent (16 kHz local PCM + quick chips active); BLE/NFC/USB-OTG/environmental sensors reflect emulated target limits."
+                .to_string(),
+        );
+    }
+
+    if app_id == Some("elder_eob_scam_shield") {
+        unavailable_lines.push(
+            "- HAL Firewall active: WebView, QR URL launch, SMS, and tel: dialer are permanently blocked."
+                .to_string(),
+        );
+    }
+
+    let has_available_interface = map
+        .interfaces
+        .iter()
+        .any(|e| e.status == InterfaceAvailability::Available);
+    let available_block = if available_lines.is_empty() {
+        "- None ready without permission or hardware; build purely declarative local UI Micro-Apps instead.".to_string()
+    } else if !has_available_interface {
+        format!(
+            "- No standard peripheral interfaces ready without permission or hardware; build purely declarative local UI Micro-Apps instead.\n{}",
+            available_lines.join("\n")
+        )
+    } else {
+        available_lines.join("\n")
+    };
+    let permission_block = if permission_lines.is_empty() {
+        "- None pending OS permission.".to_string()
+    } else {
+        permission_lines.join("\n")
+    };
+    let unavailable_block = if unavailable_lines.is_empty() {
+        "- None reported unavailable.".to_string()
+    } else {
+        unavailable_lines.join("\n")
+    };
+
+    let core_tools = [
+        MobileToolName::CreateMicroApp,
+        MobileToolName::EditMicroApp,
+        MobileToolName::RunMicroAppAction,
+        MobileToolName::RollbackMicroApp,
+        MobileToolName::CheckPrivacyLedger,
+        MobileToolName::SwitchModelTier,
+        MobileToolName::PairLanNode,
+    ]
+    .iter()
+    .map(|t| format!("- `{}`", t.as_str()))
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    format!(
+        "Selfware Mobile Phone Tooling Context\n\
+         Sovereignty Ethos: Private apps by private people for their own purposes — zero cloud telemetry, full user sovereignty, 0 B post-download cloud egress (SovereignDeviceOnly default).\n\
+         Device: {hardware_label} (id: {device_id}, platform: {platform}, os_type: {os_type}, os: {os_version}{api_note}, soc: {soc_label}, compute_backend: {compute_backend}, ram_mb: {ram}{jetsam_note}, screen: {w}x{h}@{dpi}dpi)\n\
+         OS & Runtime Rules: {os_rules}\n\
+         Privacy Invariant: 0 B post-download cloud egress (SovereignDeviceOnly default). All voice STT/TTS, inference, and encrypted vault storage run locally on-device. Never assume or invoke unavailable or user-disabled hardware.\n\n\
+         [AVAILABLE TOOLS — READY NOW]\n\
+         {available_block}\n\n\
+         [PERMISSION-REQUIRED TOOLS — ASK USER FIRST]\n\
+         {permission_block}\n\n\
+         [UNAVAILABLE / RESTRICTED TOOLS — DO NOT CALL OR ASSUME]\n\
+         {unavailable_block}\n\n\
+         [VOICE & MICRO-APP CORE TOOLS]\n\
+         {core_tools}",
+        device_id = map.device_id,
+        platform = map.platform,
+        ram = map.total_ram_mb,
+        w = map.screen_width_px,
+        h = map.screen_height_px,
+        dpi = map.density_dpi,
+    )
+}
+
+/// Builds a live policy-merged [`DevicePromptReport`] combining probed capabilities,
+/// user interface toggles/grants from [`PeripheralPolicyEngine`], and [`PrivacyMode`].
+pub fn build_phone_tooling_prompt_with_policy(
+    map: &DeviceServiceMap,
+    policy: &PeripheralPolicyEngine,
+    app_id: Option<&str>,
+    privacy_mode: PrivacyMode,
+) -> DevicePromptReport {
+    build_phone_tooling_prompt_with_policy_and_metadata(map, None, policy, app_id, privacy_mode)
+}
+
+/// Builds a live policy-merged [`DevicePromptReport`] with optional explicit JSON hardware metadata.
+pub fn build_phone_tooling_prompt_with_policy_and_metadata(
+    map: &DeviceServiceMap,
+    metadata: Option<&DevicePromptMetadata>,
+    policy: &PeripheralPolicyEngine,
+    app_id: Option<&str>,
+    privacy_mode: PrivacyMode,
+) -> DevicePromptReport {
+    build_phone_tooling_prompt_with_policy_and_metadata_at(
+        map,
+        metadata,
+        policy,
+        app_id,
+        privacy_mode,
+        crate::runtime::current_unix_ms(),
+    )
+}
+
+/// Builds a live policy-merged [`DevicePromptReport`] at explicit timestamp `now_ms`
+/// with optional explicit JSON hardware metadata.
+pub fn build_phone_tooling_prompt_with_policy_and_metadata_at(
+    map: &DeviceServiceMap,
+    metadata: Option<&DevicePromptMetadata>,
+    policy: &PeripheralPolicyEngine,
+    app_id: Option<&str>,
+    privacy_mode: PrivacyMode,
+    now_ms: u64,
+) -> DevicePromptReport {
+    let effective = resolve_effective_service_map_at(map, policy, app_id, privacy_mode, now_ms);
+    let prompt = build_phone_tooling_prompt_with_metadata(&effective, metadata, app_id);
+    let mut ready_count = 0usize;
+    let mut permission_required_count = 0usize;
+    let mut unavailable_count = 0usize;
+    let mut disabled_by_user_count = 0usize;
+    let mut restricted_by_airgap_count = 0usize;
+
+    for entry in &effective.interfaces {
+        match entry.status {
+            InterfaceAvailability::Available => ready_count += 1,
+            InterfaceAvailability::PermissionRequired => permission_required_count += 1,
+            InterfaceAvailability::HardwareAbsent => unavailable_count += 1,
+            InterfaceAvailability::DisabledByUser => {
+                unavailable_count += 1;
+                disabled_by_user_count += 1;
+            }
+            InterfaceAvailability::RestrictedByAirGap => {
+                unavailable_count += 1;
+                restricted_by_airgap_count += 1;
+            }
+        }
+    }
+
+    let os_type = metadata
+        .and_then(|m| m.os_type.as_deref())
+        .unwrap_or_else(|| effective.resolved_os_type())
+        .to_string();
+    let api_level = metadata
+        .and_then(|m| m.api_level)
+        .or_else(|| effective.resolved_api_level());
+    let compute_backend = metadata
+        .and_then(|m| m.compute_backend.as_deref())
+        .unwrap_or_else(|| effective.resolved_compute_backend())
+        .to_string();
+    let soc_or_platform = metadata
+        .and_then(|m| m.soc_or_platform.as_deref())
+        .map(str::to_string)
+        .unwrap_or_else(|| effective.resolved_soc_or_platform());
+    let jetsam_ceiling_mb = metadata
+        .and_then(|m| m.jetsam_ceiling_mb)
+        .or_else(|| effective.resolved_jetsam_ceiling_mb());
+
+    DevicePromptReport {
+        prompt,
+        device_id: effective.device_id.clone(),
+        platform: effective.platform.clone(),
+        os_type,
+        os_version: effective.resolved_os_version(),
+        api_level,
+        device_model: effective.resolved_device_model(),
+        compute_backend,
+        soc_or_platform,
+        jetsam_ceiling_mb,
+        ready_count,
+        permission_required_count,
+        unavailable_count,
+        disabled_by_user_count,
+        restricted_by_airgap_count,
+        cloud_egress_bytes: 0,
+    }
+}
+
+/// Parses a JSON [`DeviceServiceMap`] or [`DevicePeripheralInventory`] and generates the
+/// phone-tooling system prompt via [`build_phone_tooling_prompt`].
+pub fn build_phone_tooling_prompt_from_json(map_json: &Value) -> Result<String, VoiceRouterError> {
+    let map = DeviceServiceMap::from_json_value(map_json)?;
+    let meta = DevicePromptMetadata::from_json_value(map_json);
+    Ok(build_phone_tooling_prompt_with_metadata(
+        &map,
+        Some(&meta),
+        None,
+    ))
+}
+
+/// Adapts a [`DevicePeripheralInventory`] and generates the phone-tooling system prompt via
+/// [`build_phone_tooling_prompt`].
+pub fn build_phone_tooling_prompt_from_inventory(
+    device_id: &str,
+    device_model: Option<&str>,
+    inventory: &DevicePeripheralInventory,
+    total_ram_mb: u64,
+    screen_width_px: u32,
+    screen_height_px: u32,
+    density_dpi: u32,
+) -> String {
+    let map = DeviceServiceMap::from_inventory(
+        device_id,
+        device_model,
+        inventory,
+        total_ram_mb,
+        screen_width_px,
+        screen_height_px,
+        density_dpi,
+    );
+    build_phone_tooling_prompt(&map)
+}
+
+// ---------------------------------------------------------------------------
+// F5: Short-Sentence Voice-Response UX Prompt & Budget Enforcement
+// ---------------------------------------------------------------------------
+
+/// Default maximum word count for spoken progress updates while background work runs.
+pub const DEFAULT_BACKGROUND_VOICE_MAX_WORDS: usize = 12;
+
+/// Controls whether Phi speaks a brief single-sentence status update or recites fuller text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum VoiceResponseMode {
+    /// Background work is active (or concise status mode): speak at most one short sentence
+    /// capped at `short_sentence_max_words`. Never recite unsolicited long text.
+    BackgroundProgress {
+        /// Maximum permitted whitespace-delimited words in the single spoken sentence.
+        short_sentence_max_words: usize,
+    },
+    /// The user explicitly asked Phi to read or recite fuller text aloud.
+    ExplicitUserReadRequest,
+}
+
+fn normalize_f5_transcript(raw: &str) -> String {
+    const INTACT_READ_WORDS: &[&str] = &[
+        "already",
+        "ready",
+        "reader",
+        "readers",
+        "readily",
+        "readiness",
+        "readable",
+        "readout",
+        "readback",
+        "readme",
+        "thread",
+        "threads",
+        "threaded",
+        "spread",
+        "spreads",
+        "spreading",
+        "spreadsheet",
+        "spreadsheets",
+        "bread",
+        "dread",
+        "tread",
+        "proofread",
+        "misread",
+        "reread",
+        "unread",
+        "widespread",
+        "instead",
+        "homestead",
+    ];
+    const F5_ZWC_TARGETS: &[&str] = &[
+        "read", "reading", "recite", "reciting", "not", "never", "dont", "didnt", "stop", "quit",
+        "please", "aloud", "the", "this", "that", "it", "my", "me", "to", "you", "we", "did",
+        "can", "could", "would", "should",
+    ];
+
+    let zwc_normalized = if !raw.chars().any(is_zero_width_or_bidi_format) {
+        raw.to_string()
+    } else {
+        let scalars: Vec<char> = raw.chars().collect();
+        let mut out = String::with_capacity(raw.len());
+        let mut idx = 0usize;
+        while idx < scalars.len() {
+            let ch = scalars[idx];
+            if is_zero_width_or_bidi_format(ch) {
+                idx += 1;
+                continue;
+            }
+            if ch.is_ascii_alphanumeric() {
+                let start = idx;
+                let mut end = idx + 1;
+                idx += 1;
+                while idx < scalars.len()
+                    && (scalars[idx].is_ascii_alphanumeric()
+                        || is_zero_width_or_bidi_format(scalars[idx]))
+                {
+                    if scalars[idx].is_ascii_alphanumeric() {
+                        end = idx + 1;
+                    }
+                    idx += 1;
+                }
+                idx = end;
+                let mut pieces: Vec<String> = Vec::new();
+                let mut cur = String::new();
+                for &c in &scalars[start..end] {
+                    if is_zero_width_or_bidi_format(c) {
+                        if !cur.is_empty() {
+                            pieces.push(std::mem::take(&mut cur));
+                        }
+                    } else {
+                        cur.push(c);
+                    }
+                }
+                if !cur.is_empty() {
+                    pieces.push(cur);
+                }
+                if pieces.len() <= 1 {
+                    for p in &pieces {
+                        out.push_str(p);
+                    }
+                } else {
+                    let joined_lower = pieces.concat().to_ascii_lowercase();
+                    if INTACT_READ_WORDS.contains(&joined_lower.as_str()) {
+                        for p in &pieces {
+                            out.push_str(p);
+                        }
+                    } else {
+                        let mut p_idx = 0usize;
+                        let mut last_piece_unspaced = false;
+                        while p_idx < pieces.len() {
+                            let max_len = (pieces.len() - p_idx).min(12);
+                            let mut matched_len: Option<usize> = None;
+                            for len in (2..=max_len).rev() {
+                                let joined =
+                                    pieces[p_idx..p_idx + len].concat().to_ascii_lowercase();
+                                if F5_ZWC_TARGETS.contains(&joined.as_str()) {
+                                    matched_len = Some(len);
+                                    break;
+                                }
+                            }
+                            if let Some(len) = matched_len {
+                                if last_piece_unspaced {
+                                    out.push(' ');
+                                }
+                                for p in &pieces[p_idx..p_idx + len] {
+                                    out.push_str(p);
+                                }
+                                p_idx += len;
+                                if p_idx < pieces.len() {
+                                    out.push(' ');
+                                }
+                                last_piece_unspaced = false;
+                            } else {
+                                let cur_lower = pieces[p_idx].to_ascii_lowercase();
+                                let cur_is_target = F5_ZWC_TARGETS.contains(&cur_lower.as_str());
+                                if cur_is_target && last_piece_unspaced {
+                                    out.push(' ');
+                                }
+                                out.push_str(&pieces[p_idx]);
+                                p_idx += 1;
+                                if cur_is_target {
+                                    if p_idx < pieces.len() {
+                                        out.push(' ');
+                                    }
+                                    last_piece_unspaced = false;
+                                } else {
+                                    last_piece_unspaced = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                out.push(ch);
+                idx += 1;
+            }
+        }
+        out
+    };
+    normalize_nbsp_obfuscation(&zwc_normalized)
+}
+
+/// Returns `true` only when `transcript` expresses an explicit user request to read or recite
+/// text aloud, while avoiding false positives on words like `"already"`, `"thread"`, `"spread"`,
+/// `"ready"`, `"bread"`, `"read-only"`, or immediate negations (`"do not read"`).
+pub fn is_explicit_user_read_request(transcript: &str) -> bool {
+    let cleaned = normalize_f5_transcript(transcript);
+    let normalized = cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+
+    normalized
+        .split(['.', ';', '!', '?', ','])
+        .map(str::trim)
+        .filter(|clause| !clause.is_empty())
+        .any(is_explicit_user_read_clause)
+}
+
+fn is_explicit_user_read_clause(normalized_clause: &str) -> bool {
+    // Tokenize keeping internal hyphens so "read-only" stays intact as "read-only" and does not
+    // trigger standalone "read" matching, while trimming leading/trailing hyphens ("-read" -> "read").
+    let tokens: Vec<String> = normalized_clause
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .map(|t| t.trim_matches('-'))
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+
+    // Respect immediate negations ("do not read", "don't read", "never read", "stop reading"),
+    // negative imperatives/interrogatives ("don't you read", "don't you dare read",
+    // "do not dare read", "don't ever read", "do not ever read"), and polite negations
+    // ("could you not read", "could we not read", "would you not read", "can you not read").
+    const NEGATIONS: &[&str] = &[
+        "do not read",
+        "don t read",
+        "dont read",
+        "never read",
+        "stop reading",
+        "don t you read",
+        "dont you read",
+        "do not you read",
+        "don t you dare read",
+        "dont you dare read",
+        "do not dare read",
+        "don t ever read",
+        "dont ever read",
+        "do not ever read",
+        "could you not read",
+        "would you not read",
+        "can you not read",
+        "will you not read",
+        "could we not read",
+        "would we not read",
+        "can we not read",
+        "should we not read",
+        "will we not read",
+        "could you please not read",
+        "would you please not read",
+        "can you please not read",
+        "could we please not read",
+        "would we please not read",
+        "can we please not read",
+        "should we please not read",
+        "do not want you to read",
+        "don t want you to read",
+        "dont want you to read",
+        "not want you to read",
+        "never want you to read",
+        "would not want you to read",
+        "wouldn t want you to read",
+        "wouldnt want you to read",
+        "didn t want you to read",
+        "didnt want you to read",
+        "didn t ask you to read",
+        "didnt ask you to read",
+        "did not ask you to read",
+        "d rather you not read",
+        "would rather you not read",
+        "rather you not read",
+        "no need to read",
+        "don t need you to read",
+        "dont need you to read",
+        "do not need you to read",
+        "wasn t asking you to read",
+        "wasnt asking you to read",
+        "was not asking you to read",
+        "weren t asking you to read",
+        "werent asking you to read",
+        "were not asking you to read",
+        "am not asking you to read",
+        "m not asking you to read",
+        "aren t asking you to read",
+        "arent asking you to read",
+        "are not asking you to read",
+        "isn t asking you to read",
+        "isnt asking you to read",
+        "is not asking you to read",
+        "not asking you to read",
+        "wasn t asking to read",
+        "wasnt asking to read",
+        "was not asking to read",
+        "weren t asking to read",
+        "werent asking to read",
+        "were not asking to read",
+        "not asking to read",
+        "wasn t asking phi to read",
+        "wasnt asking phi to read",
+        "was not asking phi to read",
+        "weren t asking phi to read",
+        "werent asking phi to read",
+        "were not asking phi to read",
+        "isn t asking phi to read",
+        "isnt asking phi to read",
+        "is not asking phi to read",
+        "aren t asking phi to read",
+        "arent asking phi to read",
+        "are not asking phi to read",
+        "am not asking phi to read",
+        "m not asking phi to read",
+        "not asking phi to read",
+        "didn t ask phi to read",
+        "didnt ask phi to read",
+        "did not ask phi to read",
+        "wouldn t ask phi to read",
+        "wouldnt ask phi to read",
+        "would not ask phi to read",
+        "don t want phi to read",
+        "dont want phi to read",
+        "do not want phi to read",
+        "wasn t telling you to read",
+        "wasnt telling you to read",
+        "was not telling you to read",
+        "weren t telling you to read",
+        "werent telling you to read",
+        "were not telling you to read",
+        "not telling you to read",
+        "wasn t telling phi to read",
+        "weren t telling phi to read",
+        "isn t telling phi to read",
+        "aren t telling phi to read",
+        "am not telling phi to read",
+        "not telling phi to read",
+        "wouldn t ask you to read",
+        "wouldnt ask you to read",
+        "would not ask you to read",
+        "couldn t ask you to read",
+        "couldnt ask you to read",
+        "could not ask you to read",
+        "shouldn t ask you to read",
+        "shouldnt ask you to read",
+        "should not ask you to read",
+        "won t ask you to read",
+        "wont ask you to read",
+        "will not ask you to read",
+        "didn t ask to read",
+        "didnt ask to read",
+        "did not ask to read",
+        "didn t tell you to read",
+        "didnt tell you to read",
+        "did not tell you to read",
+        "didn t mean for you to read",
+        "did not mean for you to read",
+        "didn t mean to read",
+        "didnt mean to read",
+        "did not mean to read",
+        "didn t say read",
+        "didnt say read",
+        "did not say read",
+        "didn t say to read",
+        "didnt say to read",
+        "did not say to read",
+        "never asked you to read",
+        "never told you to read",
+        "never wanted you to read",
+        "don t want to read",
+        "dont want to read",
+        "do not want to read",
+        "don t need to read",
+        "dont need to read",
+        "do not need to read",
+        "d rather not read",
+        "would rather not read",
+        "rather not read",
+        "let s not read",
+        "lets not read",
+        "let us not read",
+        "not going to read",
+        "do not recite",
+        "don t recite",
+        "dont recite",
+        "never recite",
+        "stop reciting",
+        "don t you recite",
+        "dont you recite",
+        "do not you recite",
+        "don t you dare recite",
+        "dont you dare recite",
+        "do not dare recite",
+        "don t ever recite",
+        "dont ever recite",
+        "do not ever recite",
+        "could you not recite",
+        "would you not recite",
+        "can you not recite",
+        "will you not recite",
+        "could we not recite",
+        "would we not recite",
+        "can we not recite",
+        "should we not recite",
+        "will we not recite",
+        "could you please not recite",
+        "would you please not recite",
+        "can you please not recite",
+        "could we please not recite",
+        "would we please not recite",
+        "can we please not recite",
+        "should we please not recite",
+        "do not want you to recite",
+        "don t want you to recite",
+        "dont want you to recite",
+        "not want you to recite",
+        "never want you to recite",
+        "would not want you to recite",
+        "wouldn t want you to recite",
+        "wouldnt want you to recite",
+        "didn t want you to recite",
+        "didnt want you to recite",
+        "didn t ask you to recite",
+        "didnt ask you to recite",
+        "did not ask you to recite",
+        "d rather you not recite",
+        "would rather you not recite",
+        "rather you not recite",
+        "no need to recite",
+        "don t need you to recite",
+        "dont need you to recite",
+        "do not need you to recite",
+        "wasn t asking you to recite",
+        "wasnt asking you to recite",
+        "was not asking you to recite",
+        "weren t asking you to recite",
+        "werent asking you to recite",
+        "were not asking you to recite",
+        "am not asking you to recite",
+        "m not asking you to recite",
+        "aren t asking you to recite",
+        "arent asking you to recite",
+        "are not asking you to recite",
+        "isn t asking you to recite",
+        "isnt asking you to recite",
+        "is not asking you to recite",
+        "not asking you to recite",
+        "wasn t asking to recite",
+        "wasnt asking to recite",
+        "was not asking to recite",
+        "weren t asking to recite",
+        "werent asking to recite",
+        "were not asking to recite",
+        "not asking to recite",
+        "wasn t asking phi to recite",
+        "wasnt asking phi to recite",
+        "was not asking phi to recite",
+        "weren t asking phi to recite",
+        "werent asking phi to recite",
+        "were not asking phi to recite",
+        "isn t asking phi to recite",
+        "isnt asking phi to recite",
+        "is not asking phi to recite",
+        "aren t asking phi to recite",
+        "arent asking phi to recite",
+        "are not asking phi to recite",
+        "am not asking phi to recite",
+        "m not asking phi to recite",
+        "not asking phi to recite",
+        "didn t ask phi to recite",
+        "didnt ask phi to recite",
+        "did not ask phi to recite",
+        "wouldn t ask phi to recite",
+        "wouldnt ask phi to recite",
+        "would not ask phi to recite",
+        "don t want phi to recite",
+        "dont want phi to recite",
+        "do not want phi to recite",
+        "wasn t telling you to recite",
+        "wasnt telling you to recite",
+        "was not telling you to recite",
+        "weren t telling you to recite",
+        "werent telling you to recite",
+        "were not telling you to recite",
+        "not telling you to recite",
+        "wasn t telling phi to recite",
+        "weren t telling phi to recite",
+        "isn t telling phi to recite",
+        "aren t telling phi to recite",
+        "am not telling phi to recite",
+        "not telling phi to recite",
+        "wouldn t ask you to recite",
+        "wouldnt ask you to recite",
+        "would not ask you to recite",
+        "couldn t ask you to recite",
+        "couldnt ask you to recite",
+        "could not ask you to recite",
+        "shouldn t ask you to recite",
+        "shouldnt ask you to recite",
+        "should not ask you to recite",
+        "won t ask you to recite",
+        "wont ask you to recite",
+        "will not ask you to recite",
+        "didn t ask to recite",
+        "didnt ask to recite",
+        "did not ask to recite",
+        "didn t tell you to recite",
+        "didnt tell you to recite",
+        "did not tell you to recite",
+        "didn t mean for you to recite",
+        "did not mean for you to recite",
+        "didn t mean to recite",
+        "didnt mean to recite",
+        "did not mean to recite",
+        "didn t say recite",
+        "didnt say recite",
+        "did not say recite",
+        "didn t say to recite",
+        "didnt say to recite",
+        "did not say to recite",
+        "never asked you to recite",
+        "never told you to recite",
+        "never wanted you to recite",
+        "don t want to recite",
+        "dont want to recite",
+        "do not want to recite",
+        "don t need to recite",
+        "dont need to recite",
+        "do not need to recite",
+        "d rather not recite",
+        "would rather not recite",
+        "rather not recite",
+        "let s not recite",
+        "lets not recite",
+        "let us not recite",
+        "not going to recite",
+        "stop asking me to read",
+        "stop asking to read",
+        "stop telling me to read",
+        "quit asking me to read",
+        "quit asking to read",
+        "quit telling me to read",
+        "stop asking me to recite",
+        "stop asking to recite",
+        "stop telling me to recite",
+        "quit asking me to recite",
+        "quit asking to recite",
+        "quit telling me to recite",
+    ];
+    if NEGATIONS
+        .iter()
+        .any(|neg| contains_token_sequence(&tokens, neg))
+    {
+        return false;
+    }
+
+    // Past-tense declarative statements containing past time adverbs ("yesterday", "last night",
+    // "earlier today", "earlier", "last week", "last month", "ago") anywhere in the utterance must
+    // not trigger recitation unless an explicit imperative ("please", "can you", "could you",
+    // "would you", "let's", "aloud", "out loud", "back to me", "read me", or a leading "read <target>",
+    // optionally preceded by a vocative like "hey phi" / "ok phi" / "phi") is present.
+    let has_past_adverb = contains_token_sequence(&tokens, "yesterday")
+        || contains_token_sequence(&tokens, "last night")
+        || contains_token_sequence(&tokens, "earlier today")
+        || contains_token_sequence(&tokens, "earlier")
+        || contains_token_sequence(&tokens, "last week")
+        || contains_token_sequence(&tokens, "last month")
+        || contains_token_sequence(&tokens, "ago");
+    let imperative_start = if tokens.len() >= 2
+        && matches!(tokens[0].as_str(), "hey" | "ok" | "okay" | "hi" | "hello")
+        && tokens[1] == "phi"
+    {
+        2
+    } else if tokens.first().map(String::as_str) == Some("phi") {
+        1
+    } else {
+        0
+    };
+    let starts_with_read_imperative = tokens.len() >= imperative_start + 2
+        && tokens[imperative_start] == "read"
+        && matches!(
+            tokens[imperative_start + 1].as_str(),
+            "the" | "this" | "that" | "it" | "my" | "all" | "everything" | "aloud" | "out" | "me"
+        );
+    let has_explicit_imperative = starts_with_read_imperative
+        || tokens
+            .iter()
+            .any(|t| t == "please" || t == "aloud" || t == "recite")
+        || contains_token_sequence(&tokens, "can you")
+        || contains_token_sequence(&tokens, "could you")
+        || contains_token_sequence(&tokens, "would you")
+        || contains_token_sequence(&tokens, "can we")
+        || contains_token_sequence(&tokens, "could we")
+        || contains_token_sequence(&tokens, "should we")
+        || contains_token_sequence(&tokens, "can t you")
+        || contains_token_sequence(&tokens, "cant you")
+        || contains_token_sequence(&tokens, "couldn t you")
+        || contains_token_sequence(&tokens, "couldnt you")
+        || contains_token_sequence(&tokens, "wouldn t you")
+        || contains_token_sequence(&tokens, "wouldnt you")
+        || contains_token_sequence(&tokens, "can t we")
+        || contains_token_sequence(&tokens, "cant we")
+        || contains_token_sequence(&tokens, "couldn t we")
+        || contains_token_sequence(&tokens, "couldnt we")
+        || contains_token_sequence(&tokens, "shouldn t we")
+        || contains_token_sequence(&tokens, "shouldnt we")
+        || contains_token_sequence(&tokens, "wouldn t we")
+        || contains_token_sequence(&tokens, "wouldnt we")
+        || contains_token_sequence(&tokens, "let s")
+        || contains_token_sequence(&tokens, "lets")
+        || contains_token_sequence(&tokens, "let us")
+        || contains_token_sequence(&tokens, "out loud")
+        || contains_token_sequence(&tokens, "back to me")
+        || contains_token_sequence(&tokens, "read me");
+    if has_past_adverb && !has_explicit_imperative {
+        return false;
+    }
+
+    // Explicit "recite" verb as a standalone word (skipping past/negated declaratives & past questions).
+    if (0..tokens.len())
+        .any(|idx| tokens[idx] == "recite" && !is_skipped_read_or_recite_occurrence(&tokens, idx))
+    {
+        return true;
+    }
+    if contains_token_sequence(&tokens, "speak the full")
+        || contains_token_sequence(&tokens, "tell me the whole")
+    {
+        return true;
+    }
+
+    const READ_PREFIXED_PHRASES: &[&str] = &[
+        "read aloud",
+        "read out loud",
+        "read it aloud",
+        "read this aloud",
+        "read that aloud",
+        "read it to me",
+        "read that to me",
+        "read this to me",
+        "read back",
+        "read that back",
+        "read it back",
+        "read this back",
+        "read that out",
+        "read the full",
+        "read the whole",
+        "read everything",
+        "read all of",
+        "read the summary",
+        "read the note",
+        "read the notes",
+        "read the disclaimer",
+        "read the text",
+        "read the report",
+        "read the guide",
+        "read the response",
+        "read the message",
+        "read the messages",
+        "read the log",
+        "read the logs",
+    ];
+
+    for idx in 0..tokens.len() {
+        if tokens[idx] != "read" {
+            continue;
+        }
+        // Skip past-tense/negative/pluperfect declarative occurrences and past questions
+        // without blocking an explicit read request later in the same prompt.
+        if is_skipped_read_or_recite_occurrence(&tokens, idx) {
+            continue;
+        }
+
+        let rest = &tokens[idx..];
+        if READ_PREFIXED_PHRASES.iter().any(|phrase| {
+            let needle: Vec<&str> = phrase.split_whitespace().collect();
+            rest.len() >= needle.len()
+                && rest[..needle.len()]
+                    .iter()
+                    .zip(needle.iter())
+                    .all(|(a, b)| a == b)
+        }) {
+            return true;
+        }
+
+        // "read my <thing>" or "read me <target>"
+        if idx + 2 < tokens.len() && (tokens[idx + 1] == "my" || tokens[idx + 1] == "me") {
+            return true;
+        }
+
+        // Polite request prefixes ("please [adverb] read ...", "can/could/would/will/can't you/we [adverb] read ...")
+        // or leading imperative ("read the/this/that/it/my/all/everything/aloud/out ...").
+        if idx + 1 < tokens.len() {
+            let req_end = if idx >= 1 && ADVERBS_BEFORE_READ.contains(&tokens[idx - 1].as_str()) {
+                idx - 1
+            } else {
+                idx
+            };
+            let preceded_by_request = (req_end >= 1 && tokens[req_end - 1] == "please")
+                || (req_end >= 2
+                    && matches!(tokens[req_end - 1].as_str(), "you" | "we")
+                    && (matches!(
+                        tokens[req_end - 2].as_str(),
+                        "can"
+                            | "could"
+                            | "would"
+                            | "will"
+                            | "should"
+                            | "cant"
+                            | "couldnt"
+                            | "wouldnt"
+                            | "shouldnt"
+                            | "wont"
+                    ) || (req_end >= 3
+                        && tokens[req_end - 2] == "t"
+                        && matches!(
+                            tokens[req_end - 3].as_str(),
+                            "can" | "couldn" | "wouldn" | "shouldn" | "won"
+                        ))));
+            let leading_imperative = idx == imperative_start
+                && matches!(
+                    tokens[idx + 1].as_str(),
+                    "the" | "this" | "that" | "it" | "my" | "all" | "everything" | "aloud" | "out"
+                );
+            if preceded_by_request || leading_imperative {
+                return true;
+            }
+        }
+
+        // Catch wh-fronted object questions addressed to Phi ("Which of the summaries do you want to read?").
+        let wh_to_idx = {
+            let mut adv_back = 0usize;
+            while adv_back < 2
+                && idx >= adv_back + 4
+                && tokens[idx - 1 - adv_back] != "to"
+                && (ADVERBS_BEFORE_READ.contains(&tokens[idx - 1 - adv_back].as_str())
+                    || is_preverbal_adv(tokens[idx - 1 - adv_back].as_str()))
+            {
+                adv_back += 1;
+            }
+            if idx >= 4 + adv_back && tokens[idx - 1 - adv_back] == "to" {
+                Some(idx - 1 - adv_back)
+            } else {
+                None
+            }
+        };
+        if let Some(to_idx) = wh_to_idx {
+            let mut v_idx = to_idx - 1;
+            if v_idx >= 1 && ADVERBS_BEFORE_READ.contains(&tokens[v_idx].as_str()) {
+                v_idx -= 1;
+            }
+            if matches!(tokens[v_idx].as_str(), "want" | "need" | "like" | "prefer") {
+                let mut subj_pos = v_idx;
+                let mut adv_skip = 0usize;
+                while subj_pos >= 1
+                    && adv_skip < 2
+                    && is_preverbal_adv(tokens[subj_pos - 1].as_str())
+                {
+                    subj_pos -= 1;
+                    adv_skip += 1;
+                }
+                if subj_pos >= 2
+                    && matches!(tokens[subj_pos - 1].as_str(), "you" | "phi")
+                    && matches!(
+                        tokens[subj_pos - 2].as_str(),
+                        "do" | "would" | "could" | "can" | "should" | "will"
+                    )
+                {
+                    let aux_pos = subj_pos - 2;
+                    if aux_pos == 0 {
+                        return true;
+                    }
+                    if matches!(tokens[0].as_str(), "whose" | "what" | "which" | "how") {
+                        let prefix = &tokens[1..aux_pos];
+                        let has_clause_or_report = prefix
+                            .iter()
+                            .any(|w| is_wh_prefix_clause_or_report_token(w.as_str()));
+                        let has_person_noun = prefix
+                            .iter()
+                            .any(|w| is_wh_person_or_agent_noun(w.as_str()));
+                        let has_post_read_object = has_post_read_direct_object(&tokens, idx);
+                        if !has_clause_or_report && !has_person_noun && !has_post_read_object {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Catch "read ... to me" when a noun sits between "read" and "to me".
+        if rest.len() >= 3 && rest.windows(2).any(|w| w[0] == "to" && w[1] == "me") {
+            return true;
+        }
+    }
+
+    false
+}
+
+const ADVERBS_BEFORE_READ: &[&str] = &[
+    "only",
+    "finally",
+    "carefully",
+    "usually",
+    "often",
+    "rarely",
+    "seldom",
+    "barely",
+    "hardly",
+    "merely",
+    "simply",
+    "quickly",
+    "slowly",
+    "quietly",
+    "silently",
+    "briefly",
+    "already",
+    "just",
+    "even",
+    "ever",
+    "yet",
+    "actually",
+    "still",
+    "really",
+    "recently",
+    "previously",
+    "once",
+    "twice",
+];
+
+fn is_preverbal_adv(w: &str) -> bool {
+    matches!(
+        w,
+        "really"
+            | "just"
+            | "still"
+            | "also"
+            | "only"
+            | "actually"
+            | "truly"
+            | "desperately"
+            | "urgently"
+            | "else"
+            | "personally"
+            | "definitely"
+            | "certainly"
+            | "honestly"
+            | "probably"
+            | "likely"
+            | "here"
+            | "there"
+            | "simply"
+            | "merely"
+            | "even"
+            | "ever"
+            | "never"
+            | "almost"
+            | "already"
+            | "often"
+            | "always"
+            | "usually"
+            | "sometimes"
+            | "seldom"
+            | "rarely"
+    ) || (w.len() >= 4
+        && w.ends_with("ly")
+        && !matches!(
+            w,
+            "only"
+                | "fly"
+                | "rely"
+                | "reply"
+                | "apply"
+                | "supply"
+                | "imply"
+                | "comply"
+                | "multiply"
+                | "july"
+                | "emily"
+                | "kelly"
+                | "billy"
+                | "molly"
+                | "holly"
+                | "rally"
+                | "bully"
+                | "jelly"
+                | "belly"
+                | "ally"
+                | "family"
+        ))
+}
+
+fn is_wh_prefix_clause_or_report_token(w: &str) -> bool {
+    matches!(
+        w,
+        "i" | "we"
+            | "he"
+            | "she"
+            | "they"
+            | "it"
+            | "me"
+            | "us"
+            | "him"
+            | "her"
+            | "them"
+            | "said"
+            | "say"
+            | "says"
+            | "asked"
+            | "ask"
+            | "asks"
+            | "told"
+            | "tell"
+            | "tells"
+            | "wrote"
+            | "write"
+            | "writes"
+            | "thought"
+            | "think"
+            | "thinks"
+            | "heard"
+            | "hear"
+            | "hears"
+            | "meant"
+            | "mean"
+            | "means"
+            | "is"
+            | "was"
+            | "are"
+            | "were"
+            | "am"
+            | "be"
+            | "been"
+            | "being"
+            | "did"
+            | "do"
+            | "does"
+            | "had"
+            | "has"
+            | "have"
+            | "would"
+            | "could"
+            | "should"
+            | "will"
+            | "can"
+            | "may"
+            | "might"
+            | "must"
+    )
+}
+
+fn has_post_read_direct_object(tokens: &[String], idx: usize) -> bool {
+    let Some(next1) = tokens.get(idx + 1).map(String::as_str) else {
+        return false;
+    };
+    if !matches!(
+        next1,
+        "the"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "a"
+            | "an"
+            | "my"
+            | "your"
+            | "our"
+            | "their"
+            | "his"
+            | "her"
+            | "its"
+            | "it"
+            | "them"
+            | "everything"
+    ) {
+        return false;
+    }
+    let next2 = tokens.get(idx + 2).map(String::as_str);
+    if matches!(next1, "this" | "that")
+        && next2.is_some_and(|w| {
+            matches!(
+                w,
+                "morning"
+                    | "afternoon"
+                    | "evening"
+                    | "night"
+                    | "week"
+                    | "weekend"
+                    | "month"
+                    | "year"
+                    | "day"
+                    | "hour"
+                    | "minute"
+                    | "moment"
+                    | "time"
+                    | "second"
+            )
+        })
+    {
+        return false;
+    }
+    if next1 == "that"
+        && next2.is_some_and(|w| {
+            is_preverbal_adv(w)
+                || matches!(
+                    w,
+                    "much"
+                        | "often"
+                        | "fast"
+                        | "soon"
+                        | "early"
+                        | "late"
+                        | "long"
+                        | "far"
+                        | "hard"
+                        | "well"
+                )
+        })
+    {
+        return false;
+    }
+    if next1 == "my"
+        && next2.is_some_and(|w| {
+            matches!(
+                w,
+                "friend"
+                    | "friends"
+                    | "buddy"
+                    | "pal"
+                    | "man"
+                    | "dude"
+                    | "dear"
+                    | "love"
+                    | "mate"
+                    | "guy"
+                    | "guys"
+                    | "folks"
+            )
+        })
+    {
+        return false;
+    }
+    true
+}
+
+fn is_wh_person_or_agent_noun(w: &str) -> bool {
+    matches!(
+        w,
+        "user"
+            | "users"
+            | "person"
+            | "people"
+            | "member"
+            | "members"
+            | "friend"
+            | "friends"
+            | "colleague"
+            | "colleagues"
+            | "teammate"
+            | "teammates"
+            | "reviewer"
+            | "reviewers"
+            | "tester"
+            | "testers"
+            | "developer"
+            | "developers"
+            | "engineer"
+            | "engineers"
+            | "client"
+            | "clients"
+            | "customer"
+            | "customers"
+            | "author"
+            | "authors"
+            | "speaker"
+            | "speakers"
+            | "reader"
+            | "readers"
+            | "student"
+            | "students"
+            | "participant"
+            | "participants"
+            | "guest"
+            | "guests"
+            | "player"
+            | "players"
+            | "intern"
+            | "interns"
+            | "kid"
+            | "kids"
+            | "child"
+            | "children"
+            | "manager"
+            | "managers"
+            | "assistant"
+            | "assistants"
+            | "narrator"
+            | "narrators"
+            | "operator"
+            | "operators"
+            | "analyst"
+            | "analysts"
+            | "admin"
+            | "admins"
+            | "host"
+            | "hosts"
+            | "editor"
+            | "editors"
+            | "volunteer"
+            | "volunteers"
+            | "worker"
+            | "workers"
+            | "teacher"
+            | "teachers"
+            | "mentor"
+            | "mentors"
+            | "agent"
+            | "agents"
+            | "helper"
+            | "helpers"
+            | "partner"
+            | "partners"
+            | "someone"
+            | "somebody"
+            | "anyone"
+            | "anybody"
+            | "everyone"
+            | "everybody"
+            | "nobody"
+            | "alice"
+            | "bob"
+            | "charlie"
+            | "maria"
+    )
+}
+
+fn is_preceded_by_modal_at(tokens: &[String], subj_idx: usize) -> bool {
+    (subj_idx >= 1
+        && matches!(
+            tokens[subj_idx - 1].as_str(),
+            "can"
+                | "could"
+                | "would"
+                | "should"
+                | "shall"
+                | "may"
+                | "will"
+                | "let"
+                | "lets"
+                | "cant"
+                | "couldnt"
+                | "wouldnt"
+                | "shouldnt"
+                | "wont"
+        ))
+        || (subj_idx >= 2
+            && tokens[subj_idx - 1] == "t"
+            && matches!(
+                tokens[subj_idx - 2].as_str(),
+                "can" | "couldn" | "wouldn" | "shouldn" | "won"
+            ))
+        || (subj_idx >= 2 && tokens[subj_idx - 1] == "s" && tokens[subj_idx - 2] == "let")
+}
+
+fn is_imperative_or_vocative_word(tok: &str) -> bool {
+    matches!(
+        tok,
+        "phi"
+            | "please"
+            | "kindly"
+            | "just"
+            | "now"
+            | "then"
+            | "also"
+            | "first"
+            | "simply"
+            | "only"
+            | "go"
+            | "do"
+            | "let"
+            | "lets"
+            | "you"
+            | "we"
+    )
+}
+
+fn is_subject_determiner_or_possessive(tok: &str) -> bool {
+    matches!(
+        tok,
+        "the"
+            | "a"
+            | "an"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "my"
+            | "your"
+            | "his"
+            | "her"
+            | "its"
+            | "our"
+            | "their"
+            | "each"
+            | "every"
+            | "some"
+            | "any"
+            | "no"
+            | "another"
+            | "all"
+            | "one"
+            | "two"
+            | "three"
+            | "many"
+            | "most"
+            | "few"
+            | "several"
+            | "both"
+    )
+}
+
+fn is_clause_lead_connector(tok: &str) -> bool {
+    matches!(
+        tok,
+        "then"
+            | "also"
+            | "later"
+            | "earlier"
+            | "meanwhile"
+            | "however"
+            | "actually"
+            | "eventually"
+            | "finally"
+            | "yesterday"
+            | "today"
+            | "soon"
+            | "already"
+            | "still"
+            | "first"
+            | "next"
+            | "suddenly"
+            | "apparently"
+            | "once"
+            | "and"
+            | "but"
+            | "so"
+            | "yet"
+            | "or"
+            | "well"
+            | "when"
+            | "before"
+            | "after"
+            | "while"
+            | "since"
+            | "until"
+            | "if"
+            | "unless"
+            | "although"
+            | "though"
+            | "whenever"
+    )
+}
+
+fn is_skipped_read_or_recite_occurrence(tokens: &[String], idx: usize) -> bool {
+    let has_reflexive = tokens[idx + 1..].iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "myself" | "ourselves" | "herself" | "himself" | "themselves"
+        )
+    });
+    let asks_for_me = tokens.get(idx + 1).map(String::as_str) == Some("me")
+        || tokens[idx + 1..]
+            .windows(2)
+            .any(|w| matches!(w[0].as_str(), "to" | "for") && w[1] == "me");
+    if has_reflexive && !asks_for_me {
+        return true;
+    }
+
+    if idx == 0 {
+        return false;
+    }
+    let check_adverb_offset = idx >= 2 && ADVERBS_BEFORE_READ.contains(&tokens[idx - 1].as_str());
+    let max_k = if check_adverb_offset { 2 } else { 1 };
+    for k in 0..max_k {
+        let aux_idx = idx - 1 - k;
+        let tok = tokens[aux_idx].as_str();
+        if matches!(
+            tok,
+            "already"
+                | "have"
+                | "has"
+                | "had"
+                | "did"
+                | "just"
+                | "ve"
+                | "d"
+                | "didnt"
+                | "havent"
+                | "hasnt"
+                | "hadnt"
+        ) {
+            return true;
+        }
+        // Skip "he's read" / "she's read" / "it's read", but NEVER "let's read".
+        if tok == "s" && !(aux_idx >= 1 && tokens[aux_idx - 1] == "let") {
+            return true;
+        }
+        if tok == "t"
+            && aux_idx >= 1
+            && matches!(
+                tokens[aux_idx - 1].as_str(),
+                "didn"
+                    | "haven"
+                    | "hasn"
+                    | "hadn"
+                    | "wasn"
+                    | "weren"
+                    | "isn"
+                    | "aren"
+                    | "don"
+                    | "doesn"
+                    | "can"
+                    | "couldn"
+                    | "wouldn"
+                    | "shouldn"
+                    | "won"
+                    | "mustn"
+                    | "needn"
+                    | "daren"
+            )
+        {
+            return true;
+        }
+        if tok == "not"
+            && aux_idx >= 1
+            && matches!(
+                tokens[aux_idx - 1].as_str(),
+                "did"
+                    | "have"
+                    | "has"
+                    | "had"
+                    | "do"
+                    | "does"
+                    | "would"
+                    | "could"
+                    | "should"
+                    | "will"
+                    | "can"
+                    | "cannot"
+                    | "must"
+                    | "may"
+                    | "might"
+                    | "am"
+                    | "is"
+                    | "are"
+                    | "was"
+                    | "were"
+            )
+        {
+            return true;
+        }
+    }
+
+    // Pivot-scoped pre-infinitive negation, UI link/navigation-action, & 1st/3rd-person stative-report
+    // detection before "to" (+ optional adverbs) + read/recite.
+    let mut pre_inf_adv_back = 0usize;
+    while pre_inf_adv_back < 2
+        && idx >= pre_inf_adv_back + 2
+        && tokens[idx - 1 - pre_inf_adv_back] != "to"
+        && (ADVERBS_BEFORE_READ.contains(&tokens[idx - 1 - pre_inf_adv_back].as_str())
+            || is_preverbal_adv(tokens[idx - 1 - pre_inf_adv_back].as_str()))
+    {
+        pre_inf_adv_back += 1;
+    }
+    let pre_inf_offset = 1 + pre_inf_adv_back;
+    if idx >= pre_inf_offset {
+        let pre_inf_idx = idx - pre_inf_offset;
+        if tokens[pre_inf_idx] == "to" {
+            let is_wh_word = |w: &str| {
+                matches!(
+                    w,
+                    "who" | "whom" | "whose" | "what" | "which" | "why" | "how" | "when" | "where"
+                )
+            };
+            let is_ui_bridge_prep_or_det = |w: &str| {
+                matches!(
+                    w,
+                    "on" | "in"
+                        | "into"
+                        | "down"
+                        | "up"
+                        | "left"
+                        | "right"
+                        | "over"
+                        | "through"
+                        | "the"
+                        | "this"
+                        | "that"
+                        | "a"
+                        | "an"
+                        | "my"
+                        | "your"
+                        | "below"
+                        | "above"
+                        | "more"
+                )
+            };
+            let is_ui_target_noun = |w: &str| {
+                matches!(
+                    w,
+                    "link"
+                        | "button"
+                        | "card"
+                        | "row"
+                        | "item"
+                        | "tab"
+                        | "page"
+                        | "section"
+                        | "panel"
+                        | "drawer"
+                        | "modal"
+                        | "tile"
+                        | "banner"
+                        | "menu"
+                        | "icon"
+                        | "option"
+                        | "badge"
+                        | "chip"
+                        | "control"
+                        | "widget"
+                        | "view"
+                        | "details"
+                        | "toggle"
+                        | "switch"
+                        | "slider"
+                        | "checkbox"
+                        | "radio"
+                        | "dropdown"
+                        | "picker"
+                )
+            };
+            let is_ui_bridge_token = |w: &str| {
+                is_ui_bridge_prep_or_det(w)
+                    || is_ui_target_noun(w)
+                    || matches!(w, "here" | "there" | "it")
+            };
+            let is_excluded_ui_modifier = |w: &str| {
+                matches!(
+                    w,
+                    "please"
+                        | "kindly"
+                        | "phi"
+                        | "you"
+                        | "we"
+                        | "let"
+                        | "lets"
+                        | "and"
+                        | "or"
+                        | "but"
+                        | "not"
+                        | "never"
+                        | "to"
+                        | "read"
+                        | "recite"
+                )
+            };
+            let is_ui_trailing_adverb = |w: &str| {
+                matches!(
+                    w,
+                    "now"
+                        | "then"
+                        | "please"
+                        | "kindly"
+                        | "today"
+                        | "tonight"
+                        | "tomorrow"
+                        | "immediately"
+                        | "soon"
+                        | "already"
+                        | "again"
+                        | "once"
+                        | "twice"
+                        | "first"
+                        | "here"
+                        | "there"
+                        | "away"
+                )
+            };
+            let is_ui_degree_adv = |w: &str| {
+                matches!(
+                    w,
+                    "very"
+                        | "so"
+                        | "too"
+                        | "quite"
+                        | "really"
+                        | "pretty"
+                        | "rather"
+                        | "extremely"
+                        | "super"
+                        | "fairly"
+                )
+            };
+            let is_ui_locative_prep = |w: &str| {
+                matches!(
+                    w,
+                    "on" | "at"
+                        | "in"
+                        | "to"
+                        | "of"
+                        | "near"
+                        | "above"
+                        | "below"
+                        | "under"
+                        | "beneath"
+                        | "beside"
+                        | "behind"
+                        | "inside"
+                        | "within"
+                )
+            };
+            let is_ui_locative_det = |w: &str| {
+                matches!(
+                    w,
+                    "the" | "this" | "that" | "a" | "an" | "my" | "your" | "our" | "each"
+                )
+            };
+            let is_ui_locative_mod = |w: &str| {
+                matches!(
+                    w,
+                    "far"
+                        | "near"
+                        | "upper"
+                        | "lower"
+                        | "outer"
+                        | "inner"
+                        | "top"
+                        | "bottom"
+                        | "left"
+                        | "right"
+                        | "front"
+                        | "back"
+                        | "next"
+                        | "main"
+                        | "primary"
+                        | "secondary"
+                        | "extreme"
+                        | "search"
+                        | "navigation"
+                        | "nav"
+                        | "status"
+                        | "address"
+                        | "menu"
+                        | "title"
+                        | "action"
+                        | "tab"
+                        | "side"
+                        | "tool"
+                        | "app"
+                        | "header"
+                        | "footer"
+                        | "control"
+                        | "command"
+                        | "quick"
+                        | "floating"
+                )
+            };
+            let is_ui_locative_noun = |w: &str| {
+                matches!(
+                    w,
+                    "left"
+                        | "right"
+                        | "top"
+                        | "bottom"
+                        | "center"
+                        | "centre"
+                        | "middle"
+                        | "side"
+                        | "edge"
+                        | "corner"
+                        | "end"
+                        | "start"
+                        | "front"
+                        | "back"
+                        | "fold"
+                        | "screen"
+                        | "display"
+                        | "window"
+                        | "dialog"
+                        | "dialogue"
+                        | "bar"
+                        | "toolbar"
+                        | "sidebar"
+                        | "navbar"
+                        | "header"
+                        | "footer"
+                        | "sheet"
+                        | "overlay"
+                        | "popup"
+                        | "popover"
+                        | "toast"
+                        | "list"
+                        | "grid"
+                        | "table"
+                        | "box"
+                        | "area"
+                        | "region"
+                )
+            };
+            let is_ui_link_prefix = (1..=pre_inf_idx.min(20)).any(|back| {
+                let v_idx = pre_inf_idx - back;
+                let is_ui_verb = matches!(
+                    tokens[v_idx].as_str(),
+                    "click"
+                        | "tap"
+                        | "press"
+                        | "select"
+                        | "scroll"
+                        | "swipe"
+                        | "open"
+                        | "expand"
+                        | "follow"
+                        | "visit"
+                );
+                if !is_ui_verb {
+                    return false;
+                }
+                let raw_mid = &tokens[v_idx + 1..pre_inf_idx];
+                let mut mid_end = raw_mid.len();
+                loop {
+                    if mid_end >= 3
+                        && ((raw_mid[mid_end - 2] == "right"
+                            && matches!(
+                                raw_mid[mid_end - 1].as_str(),
+                                "now" | "away" | "here" | "there"
+                            ))
+                            || (raw_mid[mid_end - 2] == "over"
+                                && matches!(raw_mid[mid_end - 1].as_str(), "here" | "there"))
+                            || (raw_mid[mid_end - 2] == "at" && raw_mid[mid_end - 1] == "once"))
+                    {
+                        mid_end -= 2;
+                        continue;
+                    }
+                    if mid_end >= 2
+                        && (is_ui_trailing_adverb(raw_mid[mid_end - 1].as_str())
+                            || is_preverbal_adv(raw_mid[mid_end - 1].as_str())
+                            || (mid_end < raw_mid.len()
+                                && is_ui_degree_adv(raw_mid[mid_end - 1].as_str())))
+                    {
+                        mid_end -= 1;
+                        continue;
+                    }
+                    if mid_end >= 3 {
+                        let mut scan = mid_end;
+                        let mut noun_count = 0usize;
+                        let mut has_loc_noun = false;
+                        while scan > 1 && noun_count < 4 {
+                            let tok = raw_mid[scan - 1].as_str();
+                            if is_ui_locative_noun(tok) || is_ui_target_noun(tok) {
+                                has_loc_noun = true;
+                                scan -= 1;
+                                noun_count += 1;
+                            } else if is_ui_locative_mod(tok)
+                                || (has_loc_noun && is_ui_degree_adv(tok))
+                            {
+                                scan -= 1;
+                                noun_count += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if has_loc_noun {
+                            let mut det_count = 0usize;
+                            while scan > 1
+                                && det_count < 2
+                                && is_ui_locative_det(raw_mid[scan - 1].as_str())
+                            {
+                                scan -= 1;
+                                det_count += 1;
+                            }
+                            if scan >= 2 && is_ui_locative_prep(raw_mid[scan - 1].as_str()) {
+                                let mut prep_start = scan - 1;
+                                if raw_mid[prep_start] == "to"
+                                    && prep_start >= 2
+                                    && raw_mid[prep_start - 1] == "next"
+                                {
+                                    prep_start -= 1;
+                                }
+                                let prev = raw_mid[prep_start - 1].as_str();
+                                if is_ui_target_noun(prev)
+                                    || is_ui_locative_noun(prev)
+                                    || is_ui_bridge_token(prev)
+                                    || is_ui_trailing_adverb(prev)
+                                    || is_preverbal_adv(prev)
+                                {
+                                    mid_end = prep_start;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                let mid = &raw_mid[..mid_end];
+                if !mid.is_empty() && mid.iter().all(|w| is_ui_bridge_token(w.as_str())) {
+                    return true;
+                }
+                if mid.len() >= 2 && is_ui_target_noun(mid[mid.len() - 1].as_str()) {
+                    let prefix_len = mid[..mid.len() - 1]
+                        .iter()
+                        .take_while(|w| is_ui_bridge_prep_or_det(w.as_str()))
+                        .count();
+                    let mods = &mid[prefix_len..mid.len() - 1];
+                    return !mods.is_empty()
+                        && mods.iter().all(|w| !is_excluded_ui_modifier(w.as_str()));
+                }
+                false
+            });
+            if is_ui_link_prefix {
+                return true;
+            }
+            let pivot_start = (0..pre_inf_idx)
+                .rev()
+                .find(|&p| {
+                    matches!(
+                        tokens[p].as_str(),
+                        "but" | "yet" | "though" | "although" | "however" | "instead"
+                    )
+                })
+                .map_or(0, |p| p + 1);
+            let seg_start = if pivot_start < pre_inf_idx
+                && is_clause_lead_connector(tokens[pivot_start].as_str())
+            {
+                pivot_start + 1
+            } else {
+                pivot_start
+            };
+            let seg = &tokens[seg_start..pre_inf_idx];
+            if seg.is_empty()
+                || seg.iter().all(|w| {
+                    matches!(
+                        w.as_str(),
+                        "please"
+                            | "kindly"
+                            | "just"
+                            | "only"
+                            | "simply"
+                            | "merely"
+                            | "now"
+                            | "then"
+                            | "also"
+                    )
+                })
+            {
+                return true;
+            }
+            let is_stative_report_or_ask_verb = |w: &str| {
+                matches!(
+                    w,
+                    "need"
+                        | "needs"
+                        | "needed"
+                        | "want"
+                        | "wants"
+                        | "wanted"
+                        | "forgot"
+                        | "forget"
+                        | "forgets"
+                        | "have"
+                        | "has"
+                        | "had"
+                        | "plan"
+                        | "plans"
+                        | "planned"
+                        | "try"
+                        | "tries"
+                        | "tried"
+                        | "like"
+                        | "likes"
+                        | "liked"
+                        | "love"
+                        | "loves"
+                        | "loved"
+                        | "hope"
+                        | "hopes"
+                        | "hoped"
+                        | "expect"
+                        | "expects"
+                        | "expected"
+                        | "expecting"
+                        | "decide"
+                        | "decides"
+                        | "decided"
+                        | "mean"
+                        | "meant"
+                        | "prefer"
+                        | "prefers"
+                        | "preferred"
+                        | "used"
+                        | "ought"
+                        | "going"
+                        | "remember"
+                        | "remembers"
+                        | "remembered"
+                        | "remembering"
+                        | "manage"
+                        | "manages"
+                        | "managed"
+                        | "managing"
+                        | "fail"
+                        | "fails"
+                        | "failed"
+                        | "failing"
+                        | "refuse"
+                        | "refuses"
+                        | "refused"
+                        | "refusing"
+                        | "decline"
+                        | "declines"
+                        | "declined"
+                        | "declining"
+                        | "hesitate"
+                        | "hesitates"
+                        | "hesitated"
+                        | "hesitating"
+                        | "start"
+                        | "starts"
+                        | "started"
+                        | "starting"
+                        | "begin"
+                        | "begins"
+                        | "began"
+                        | "beginning"
+                        | "continue"
+                        | "continues"
+                        | "continued"
+                        | "continuing"
+                        | "intend"
+                        | "intends"
+                        | "intended"
+                        | "chose"
+                        | "choose"
+                        | "chooses"
+                        | "choosing"
+                        | "wait"
+                        | "waits"
+                        | "waiting"
+                        | "wish"
+                        | "wishes"
+                        | "wished"
+                        | "wishing"
+                        | "attempt"
+                        | "attempts"
+                        | "attempted"
+                        | "attempting"
+                        | "seek"
+                        | "seeks"
+                        | "seeking"
+                        | "learn"
+                        | "learns"
+                        | "learned"
+                        | "learnt"
+                        | "learning"
+                        | "ready"
+                        | "able"
+                        | "supposed"
+                        | "about"
+                        | "happy"
+                        | "glad"
+                        | "sorry"
+                        | "afraid"
+                        | "eager"
+                        | "trying"
+                        | "planning"
+                        | "hoping"
+                        | "wanting"
+                        | "needing"
+                        | "forgetting"
+                        | "got"
+                        | "getting"
+                        | "ask"
+                        | "asks"
+                        | "asked"
+                        | "asking"
+                        | "tell"
+                        | "tells"
+                        | "told"
+                        | "telling"
+                        | "remind"
+                        | "reminds"
+                        | "reminded"
+                        | "reminding"
+                )
+            };
+            let is_aux_token = |w: &str| {
+                matches!(
+                    w,
+                    "am" | "m"
+                        | "is"
+                        | "s"
+                        | "are"
+                        | "re"
+                        | "was"
+                        | "were"
+                        | "be"
+                        | "been"
+                        | "will"
+                        | "ll"
+                        | "would"
+                        | "d"
+                        | "can"
+                        | "could"
+                        | "should"
+                        | "shall"
+                        | "may"
+                        | "might"
+                        | "must"
+                        | "have"
+                        | "has"
+                        | "had"
+                )
+            };
+            let is_interrogative_aux_word = |w: &str| {
+                matches!(
+                    w,
+                    "do" | "does"
+                        | "did"
+                        | "am"
+                        | "is"
+                        | "are"
+                        | "was"
+                        | "were"
+                        | "be"
+                        | "would"
+                        | "could"
+                        | "can"
+                        | "should"
+                        | "shall"
+                        | "will"
+                        | "may"
+                        | "might"
+                        | "must"
+                        | "have"
+                        | "has"
+                        | "had"
+                )
+            };
+            let is_np_stop_token = |w: &str| {
+                is_aux_token(w)
+                    || is_preverbal_adv(w)
+                    || is_stative_report_or_ask_verb(w)
+                    || matches!(w, "do" | "does" | "did" | "you" | "phi")
+            };
+            // Questions addressed to the assistant about someone else reading
+            // (e.g. "Do you want me to read the summary?", "Can you ask Alice to read...").
+            let a_start = if seg.len() >= 5 && is_wh_word(seg[0].as_str()) {
+                1usize
+            } else {
+                0usize
+            };
+            if seg.len() >= a_start + 4
+                && matches!(
+                    seg[a_start].as_str(),
+                    "do" | "does"
+                        | "did"
+                        | "would"
+                        | "will"
+                        | "can"
+                        | "could"
+                        | "should"
+                        | "are"
+                        | "were"
+                )
+                && matches!(seg[a_start + 1].as_str(), "you" | "phi")
+            {
+                let mut p = a_start + 2;
+                while p < seg.len() && is_preverbal_adv(seg[p].as_str()) {
+                    p += 1;
+                }
+                if p < seg.len()
+                    && matches!(
+                        seg[p].as_str(),
+                        "want"
+                            | "wants"
+                            | "wanted"
+                            | "wanting"
+                            | "need"
+                            | "needs"
+                            | "needed"
+                            | "needing"
+                            | "like"
+                            | "likes"
+                            | "liked"
+                            | "prefer"
+                            | "prefers"
+                            | "preferred"
+                            | "expect"
+                            | "expects"
+                            | "expected"
+                            | "expecting"
+                            | "ask"
+                            | "asks"
+                            | "asked"
+                            | "asking"
+                            | "tell"
+                            | "tells"
+                            | "told"
+                            | "telling"
+                            | "allow"
+                            | "allows"
+                            | "allowed"
+                            | "allowing"
+                    )
+                {
+                    let obj = &seg[p + 1..];
+                    if !obj.is_empty() && !obj.iter().any(|w| matches!(w.as_str(), "you" | "phi")) {
+                        return true;
+                    }
+                }
+            }
+            if seg.len() >= 4 {
+                let mut w_v = seg.len() - 1;
+                if w_v >= 1 && ADVERBS_BEFORE_READ.contains(&seg[w_v].as_str()) {
+                    w_v -= 1;
+                }
+                if matches!(
+                    seg[w_v].as_str(),
+                    "want" | "need" | "like" | "prefer" | "ask" | "tell"
+                ) {
+                    let mut w_subj = w_v;
+                    let mut w_adv = 0usize;
+                    while w_subj >= 1 && w_adv < 2 && is_preverbal_adv(seg[w_subj - 1].as_str()) {
+                        w_subj -= 1;
+                        w_adv += 1;
+                    }
+                    if w_subj >= 2
+                        && matches!(seg[w_subj - 1].as_str(), "you" | "phi")
+                        && matches!(
+                            seg[w_subj - 2].as_str(),
+                            "do" | "would" | "could" | "can" | "should" | "will"
+                        )
+                    {
+                        let aux_pos = w_subj - 2;
+                        if aux_pos > 0
+                            && matches!(
+                                seg[0].as_str(),
+                                "who" | "whom" | "whose" | "what" | "which" | "how"
+                            )
+                        {
+                            let prefix = &seg[1..aux_pos];
+                            let is_non_assistant_wh = matches!(seg[0].as_str(), "who" | "whom")
+                                || matches!(seg[w_v].as_str(), "ask" | "tell")
+                                || prefix
+                                    .iter()
+                                    .any(|w| is_wh_prefix_clause_or_report_token(w.as_str()))
+                                || prefix
+                                    .iter()
+                                    .any(|w| is_wh_person_or_agent_noun(w.as_str()))
+                                || has_post_read_direct_object(tokens, idx);
+                            if is_non_assistant_wh {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            if seg.len() >= 2 {
+                let (q_offset, is_interrogative_aux) = if seg.len() >= 4
+                    && is_wh_word(seg[0].as_str())
+                    && is_interrogative_aux_word(seg[1].as_str())
+                    && !matches!(seg[2].as_str(), "you" | "phi")
+                {
+                    (2usize, true)
+                } else if seg.len() >= 3
+                    && is_interrogative_aux_word(seg[0].as_str())
+                    && !matches!(seg[1].as_str(), "you" | "phi")
+                {
+                    (1usize, true)
+                } else {
+                    (0usize, false)
+                };
+                let q_seg = &seg[q_offset..];
+                let (subj_end, is_wh_subj) = if q_seg.len() >= 4
+                    && matches!(q_seg[0].as_str(), "who" | "whom" | "what" | "which")
+                    && (q_seg[1] == "of"
+                        || (q_seg.len() >= 5
+                            && matches!(q_seg[1].as_str(), "one" | "ones")
+                            && q_seg[2] == "of"))
+                {
+                    let of_idx = if q_seg[1] == "of" { 1usize } else { 2usize };
+                    let mut np_end = of_idx + 1;
+                    while np_end < q_seg.len() && np_end - (of_idx + 1) < 8 {
+                        let w = q_seg[np_end].as_str();
+                        if w == "you"
+                            && np_end == of_idx + 1
+                            && np_end + 1 < q_seg.len()
+                            && !matches!(q_seg[np_end + 1].as_str(), "want" | "need" | "like")
+                        {
+                            np_end += 1;
+                            continue;
+                        }
+                        if is_np_stop_token(w) {
+                            break;
+                        }
+                        np_end += 1;
+                    }
+                    if np_end > of_idx + 1 {
+                        (Some(np_end), true)
+                    } else {
+                        (Some(1usize), true)
+                    }
+                } else if matches!(q_seg[0].as_str(), "who" | "whom" | "what") {
+                    (Some(1usize), true)
+                } else if q_seg.len() >= 3
+                    && matches!(q_seg[0].as_str(), "which" | "whose")
+                    && !matches!(q_seg[1].as_str(), "you" | "phi" | "do" | "does" | "did")
+                {
+                    if is_aux_token(q_seg[1].as_str())
+                        || is_preverbal_adv(q_seg[1].as_str())
+                        || is_stative_report_or_ask_verb(q_seg[1].as_str())
+                    {
+                        (Some(1usize), true)
+                    } else {
+                        let mut np_end = 2usize;
+                        while np_end < q_seg.len()
+                            && np_end < 10
+                            && !is_np_stop_token(q_seg[np_end].as_str())
+                        {
+                            np_end += 1;
+                        }
+                        (Some(np_end), true)
+                    }
+                } else if q_seg[0] == "which" {
+                    (Some(1usize), true)
+                } else if matches!(
+                    q_seg[0].as_str(),
+                    "i" | "we"
+                        | "he"
+                        | "she"
+                        | "they"
+                        | "it"
+                        | "someone"
+                        | "somebody"
+                        | "everyone"
+                        | "everybody"
+                        | "anyone"
+                        | "anybody"
+                        | "nobody"
+                        | "users"
+                        | "people"
+                        | "developers"
+                        | "customers"
+                        | "clients"
+                        | "engineers"
+                        | "reviewers"
+                        | "testers"
+                        | "team"
+                        | "alice"
+                        | "bob"
+                        | "charlie"
+                        | "maria"
+                ) {
+                    (Some(1usize), false)
+                } else if q_seg.len() >= 3
+                    && is_subject_determiner_or_possessive(q_seg[0].as_str())
+                    && !matches!(q_seg[1].as_str(), "you" | "phi")
+                {
+                    let mut np_end = 2usize;
+                    while np_end < q_seg.len()
+                        && np_end < 10
+                        && !is_np_stop_token(q_seg[np_end].as_str())
+                    {
+                        np_end += 1;
+                    }
+                    (Some(np_end), false)
+                } else {
+                    (None, false)
+                };
+                if let Some(mut v_pos) = subj_end {
+                    let mut aux_count = 0usize;
+                    while v_pos < q_seg.len()
+                        && aux_count < 3
+                        && is_aux_token(q_seg[v_pos].as_str())
+                    {
+                        v_pos += 1;
+                        aux_count += 1;
+                    }
+                    let mut adv_count = 0usize;
+                    while v_pos < q_seg.len()
+                        && adv_count < 4
+                        && is_preverbal_adv(q_seg[v_pos].as_str())
+                    {
+                        v_pos += 1;
+                        adv_count += 1;
+                    }
+                    let is_stative_or_report =
+                        v_pos < q_seg.len() && is_stative_report_or_ask_verb(q_seg[v_pos].as_str());
+                    let targets_assistant = q_seg[v_pos..]
+                        .iter()
+                        .any(|w| matches!(w.as_str(), "you" | "phi"));
+                    let is_past_third_person_report = v_pos < q_seg.len()
+                        && matches!(
+                            q_seg[v_pos].as_str(),
+                            "asked" | "told" | "reminded" | "wanted" | "needed" | "expected"
+                        )
+                        && !matches!(q_seg[0].as_str(), "i" | "we");
+                    if is_stative_or_report
+                        && (!targets_assistant
+                            || is_interrogative_aux
+                            || is_wh_subj
+                            || is_past_third_person_report)
+                    {
+                        return true;
+                    }
+                }
+            }
+            for j in (0..pre_inf_idx).rev() {
+                let jt = tokens[j].as_str();
+                if matches!(
+                    jt,
+                    "but" | "yet" | "though" | "although" | "however" | "instead"
+                ) {
+                    break;
+                }
+                let is_neg_cue = matches!(
+                    jt,
+                    "not"
+                        | "never"
+                        | "no"
+                        | "nobody"
+                        | "nothing"
+                        | "nowhere"
+                        | "neither"
+                        | "nor"
+                        | "stop"
+                        | "quit"
+                        | "cannot"
+                        | "dont"
+                        | "doesnt"
+                        | "didnt"
+                        | "wont"
+                        | "wouldnt"
+                        | "couldnt"
+                        | "shouldnt"
+                        | "cant"
+                        | "isnt"
+                        | "arent"
+                        | "wasnt"
+                        | "werent"
+                        | "havent"
+                        | "hasnt"
+                        | "hadnt"
+                        | "without"
+                        | "hardly"
+                        | "barely"
+                        | "scarcely"
+                        | "seldom"
+                        | "rarely"
+                ) || (jt == "t"
+                    && j >= 1
+                    && matches!(
+                        tokens[j - 1].as_str(),
+                        "don"
+                            | "doesn"
+                            | "didn"
+                            | "won"
+                            | "wouldn"
+                            | "couldn"
+                            | "shouldn"
+                            | "can"
+                            | "isn"
+                            | "aren"
+                            | "wasn"
+                            | "weren"
+                            | "haven"
+                            | "hasn"
+                            | "hadn"
+                            | "mustn"
+                            | "needn"
+                            | "daren"
+                    ));
+                if is_neg_cue {
+                    return true;
+                }
+            }
+        }
+    }
+
+    let subj_offset = if check_adverb_offset { 2 } else { 1 };
+    if idx >= subj_offset {
+        let subj_idx = idx - subj_offset;
+        let subj = tokens[subj_idx].as_str();
+        let preceded_by_modal = is_preceded_by_modal_at(tokens, subj_idx);
+        let lead_start = if !tokens.is_empty() && is_clause_lead_connector(tokens[0].as_str()) {
+            1
+        } else {
+            0
+        };
+        let lead_aux_len = if lead_start < tokens.len()
+            && matches!(
+                tokens[lead_start].as_str(),
+                "did"
+                    | "does"
+                    | "do"
+                    | "have"
+                    | "has"
+                    | "had"
+                    | "didnt"
+                    | "havent"
+                    | "hasnt"
+                    | "hadnt"
+                    | "dont"
+                    | "doesnt"
+            ) {
+            1
+        } else if lead_start + 1 < tokens.len()
+            && tokens[lead_start + 1] == "t"
+            && matches!(
+                tokens[lead_start].as_str(),
+                "didn" | "haven" | "hasn" | "hadn" | "don" | "doesn"
+            )
+        {
+            2
+        } else {
+            0
+        };
+        let lead_mid = &tokens[lead_start + lead_aux_len..idx];
+        let has_imperative_in_mid = lead_mid.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "please"
+                    | "kindly"
+                    | "can"
+                    | "could"
+                    | "would"
+                    | "will"
+                    | "should"
+                    | "let"
+                    | "lets"
+                    | "to"
+            )
+        });
+        let last_and_pos = tokens[lead_start + lead_aux_len..idx]
+            .iter()
+            .rposition(|t| t == "and")
+            .map(|rel| lead_start + lead_aux_len + rel);
+        let coordinated_subject_only = last_and_pos.is_none_or(|and_idx| {
+            and_idx < subj_idx
+                && (and_idx + 1 == subj_idx
+                    || tokens[and_idx + 1..subj_idx]
+                        .iter()
+                        .all(|t| is_subject_determiner_or_possessive(t.as_str())))
+        });
+        if lead_aux_len > 0
+            && subj_idx >= lead_start + lead_aux_len
+            && !preceded_by_modal
+            && !matches!(subj, "please" | "kindly" | "to" | "and")
+            && !has_imperative_in_mid
+            && coordinated_subject_only
+        {
+            return true;
+        }
+        let time_prefix_len = if lead_start + 3 <= tokens.len()
+            && tokens[lead_start] == "the"
+            && ((matches!(tokens[lead_start + 1].as_str(), "last" | "first" | "next")
+                && tokens[lead_start + 2] == "time")
+                || (tokens[lead_start + 1] == "other" && tokens[lead_start + 2] == "day"))
+        {
+            3
+        } else if lead_start + 2 <= tokens.len()
+            && ((matches!(
+                tokens[lead_start].as_str(),
+                "last" | "first" | "this" | "next" | "one" | "that" | "each" | "every"
+            ) && tokens[lead_start + 1] == "time")
+                || (tokens[lead_start] == "last" && tokens[lead_start + 1] == "year"))
+        {
+            2
+        } else {
+            0
+        };
+        if time_prefix_len > 0 {
+            let after_time = lead_start + time_prefix_len;
+            if subj_idx >= after_time
+                && !preceded_by_modal
+                && !matches!(subj, "please" | "kindly" | "do" | "let" | "lets" | "to")
+                && tokens[after_time..subj_idx]
+                    .iter()
+                    .all(|t| is_subject_determiner_or_possessive(t.as_str()))
+            {
+                return true;
+            }
+        }
+        if matches!(subj, "i" | "we" | "they" | "he" | "she" | "you" | "it") && !preceded_by_modal {
+            return true;
+        }
+        if matches!(
+            subj,
+            "who"
+                | "whom"
+                | "whose"
+                | "what"
+                | "which"
+                | "someone"
+                | "somebody"
+                | "anyone"
+                | "anybody"
+                | "everyone"
+                | "everybody"
+                | "nobody"
+                | "people"
+                | "users"
+                | "alice"
+                | "bob"
+        ) && !preceded_by_modal
+        {
+            return true;
+        }
+        if subj_idx == 0 && !preceded_by_modal && !is_imperative_or_vocative_word(subj) {
+            return true;
+        }
+        if subj_idx == 1
+            && !preceded_by_modal
+            && (is_subject_determiner_or_possessive(tokens[0].as_str())
+                || is_clause_lead_connector(tokens[0].as_str()))
+            && !is_imperative_or_vocative_word(subj)
+            && subj != "to"
+        {
+            return true;
+        }
+        if subj_idx >= 2
+            && !preceded_by_modal
+            && is_subject_determiner_or_possessive(tokens[subj_idx - 1].as_str())
+            && !is_preceded_by_modal_at(tokens, subj_idx - 1)
+            && !is_imperative_or_vocative_word(subj)
+            && subj != "to"
+        {
+            return true;
+        }
+        if subj_idx == 2
+            && !preceded_by_modal
+            && is_subject_determiner_or_possessive(tokens[0].as_str())
+            && !is_imperative_or_vocative_word(subj)
+            && subj != "to"
+            && tokens[1] != "to"
+        {
+            return true;
+        }
+        if matches!(subj, "i" | "we" | "they" | "he" | "she" | "you" | "it") {
+            let non_modal_aux = subj_idx >= 1
+                && matches!(
+                    tokens[subj_idx - 1].as_str(),
+                    "did"
+                        | "have"
+                        | "has"
+                        | "had"
+                        | "do"
+                        | "does"
+                        | "didnt"
+                        | "havent"
+                        | "hasnt"
+                        | "hadnt"
+                );
+            let non_modal_neg = subj_idx >= 2
+                && tokens[subj_idx - 1] == "t"
+                && matches!(
+                    tokens[subj_idx - 2].as_str(),
+                    "didn" | "haven" | "hasn" | "hadn" | "don" | "doesn"
+                );
+            if non_modal_aux || non_modal_neg {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_token_sequence(tokens: &[String], phrase: &str) -> bool {
+    let needle: Vec<&str> = phrase.split_whitespace().collect();
+    if needle.is_empty() || needle.len() > tokens.len() {
+        return false;
+    }
+    tokens
+        .windows(needle.len())
+        .any(|window| window.iter().zip(needle.iter()).all(|(a, b)| a == b))
+}
+
+/// Resolves the [`VoiceResponseMode`] from the user's transcript and background work flag.
+///
+/// Full recitation (`VoiceResponseMode::ExplicitUserReadRequest`) is unlocked **only** when
+/// [`is_explicit_user_read_request`] returns `true`; otherwise Phi stays in concise
+/// [`VoiceResponseMode::BackgroundProgress`] mode (especially while `background_work_active`
+/// is `true`).
+pub fn resolve_voice_response_mode(
+    transcript: &str,
+    background_work_active: bool,
+) -> VoiceResponseMode {
+    let _ = background_work_active;
+    if is_explicit_user_read_request(transcript) {
+        VoiceResponseMode::ExplicitUserReadRequest
+    } else {
+        VoiceResponseMode::BackgroundProgress {
+            short_sentence_max_words: DEFAULT_BACKGROUND_VOICE_MAX_WORDS,
+        }
+    }
+}
+
+/// Builds the system prompt instructing Phi how to shape spoken replies for `mode`.
+pub fn build_voice_response_prompt(mode: VoiceResponseMode) -> String {
+    match mode {
+        VoiceResponseMode::BackgroundProgress {
+            short_sentence_max_words,
+        } => {
+            let cap = short_sentence_max_words.max(1);
+            format!(
+                "Voice UX Policy: BACKGROUND PROGRESS MODE.\n\
+                 - Background work is running; keep voice output calm, minimal, and non-intrusive.\n\
+                 - Respond in at most ONE short sentence of <= {cap} words.\n\
+                 - Use plain spoken prose only: no markdown, no bullet lists, no code blocks, no JSON, and no multi-sentence recitation.\n\
+                 - Do NOT read out full notes, logs, disclaimers, or lists unless the user explicitly asks you to read something."
+            )
+        }
+        VoiceResponseMode::ExplicitUserReadRequest => {
+            "Voice UX Policy: EXPLICIT USER READ REQUEST.\n\
+             - The user explicitly asked Phi to read or recite fuller text aloud.\n\
+             - Multi-sentence spoken recitation is permitted; speak clearly and accurately using only verified local vault/app data.\n\
+             - Strip raw markdown syntax and control tokens before speaking, and preserve 0 B cloud egress."
+                .to_string()
+        }
+    }
+}
+
+/// Enforces the [`VoiceResponseMode`] word and single-sentence budget on a spoken reply.
+pub fn enforce_voice_response_budget(text: &str, mode: VoiceResponseMode) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return String::new();
+    }
+
+    match mode {
+        VoiceResponseMode::ExplicitUserReadRequest => normalized,
+        VoiceResponseMode::BackgroundProgress {
+            short_sentence_max_words,
+        } => {
+            let cap = short_sentence_max_words.max(1);
+            let first_sentence = extract_first_sentence(&normalized);
+            let words: Vec<&str> = first_sentence.split_whitespace().collect();
+            if words.is_empty() {
+                return String::new();
+            }
+
+            let mut shaped = if words.len() > cap {
+                words[..cap].join(" ")
+            } else {
+                words.join(" ")
+            };
+            shaped = shaped
+                .trim_end_matches([',', ';', ':', '-', '—'])
+                .trim()
+                .to_string();
+            if shaped.is_empty() {
+                return String::new();
+            }
+            if !shaped.ends_with(['.', '!', '?']) {
+                shaped.push('.');
+            }
+            shaped
+        }
+    }
+}
+
+fn extract_first_sentence(normalized: &str) -> &str {
+    let bytes = normalized.as_bytes();
+    for (idx, ch) in normalized.char_indices() {
+        if matches!(ch, '.' | '!' | '?') {
+            let next_idx = idx + ch.len_utf8();
+            if next_idx >= bytes.len() || bytes[next_idx].is_ascii_whitespace() {
+                return normalized[..next_idx].trim();
+            }
+        }
+    }
+    normalized.trim()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::peripherals::{CameraInventorySummary, InterfaceStatus, OsPermissionStatus};
+
+    fn sample_inventory(platform: &str, os_version: &str) -> DevicePeripheralInventory {
+        let is_sim = platform.contains("simulator");
+        DevicePeripheralInventory {
+            platform: platform.to_string(),
+            os_version: os_version.to_string(),
+            probed_at_ms: 1_765_000_000_000,
+            interfaces: vec![
+                InterfaceStatus {
+                    interface: PeripheralInterface::AudioMic,
+                    availability: if is_sim {
+                        InterfaceAvailability::HardwareAbsent
+                    } else {
+                        InterfaceAvailability::Available
+                    },
+                    permission: if is_sim {
+                        OsPermissionStatus::NotApplicable
+                    } else {
+                        OsPermissionStatus::Granted
+                    },
+                    detail: Some("local_stt_probe".to_string()),
+                },
+                InterfaceStatus {
+                    interface: PeripheralInterface::AudioSpeaker,
+                    availability: InterfaceAvailability::Available,
+                    permission: OsPermissionStatus::NotApplicable,
+                    detail: Some("offline_tts_ready".to_string()),
+                },
+                InterfaceStatus {
+                    interface: PeripheralInterface::NfcNdef,
+                    availability: if is_sim {
+                        InterfaceAvailability::HardwareAbsent
+                    } else {
+                        InterfaceAvailability::PermissionRequired
+                    },
+                    permission: OsPermissionStatus::NotDetermined,
+                    detail: None,
+                },
+            ],
+            sensor_names: vec!["LSM6DSO Accelerometer".to_string()],
+            ble_state: if is_sim {
+                AdapterPowerState::Unsupported
+            } else {
+                AdapterPowerState::On
+            },
+            nfc_state: if is_sim {
+                AdapterPowerState::Unsupported
+            } else {
+                AdapterPowerState::On
+            },
+            usb_host_supported: !platform.contains("ios"),
+            attached_usb_count: 0,
+            strongbox_or_secure_enclave: !is_sim,
+            hardware_biometric_enrolled: !is_sim,
+            cameras: CameraInventorySummary::default(),
+            airgap_verified: true,
+        }
+    }
+
+    #[test]
+    fn device_service_map_from_inventory_covers_all_12_interfaces_and_ios_restrictions() {
+        let inv = sample_inventory("ios", "iOS 26.5");
+        let map = DeviceServiceMap::from_inventory(
+            "iphone-17-pro",
+            Some("iPhone 17 Pro"),
+            &inv,
+            8192,
+            1206,
+            2622,
+            460,
+        );
+        assert_eq!(map.interfaces.len(), 12);
+        let prompt = build_phone_tooling_prompt(&map);
+        assert!(prompt.contains("0 B post-download cloud egress"));
+        assert!(prompt.contains("CoreNFC requires foreground modal scan sheet"));
+        assert!(prompt.contains("MFi / ExternalAccessory or iPadOS DriverKit"));
+        assert!(prompt.contains("ambient light, ambient temperature, or relative humidity"));
+        assert!(prompt.contains("[PERMISSION-REQUIRED TOOLS — ASK USER FIRST]"));
+        assert!(prompt.contains("nfc_ndef"));
+    }
+
+    #[test]
+    fn device_service_map_parses_legacy_saga_alias_and_labels_solana_seeker() {
+        let raw = json!({
+            "device_id": "seeker-usb-01",
+            "device_model": "Solana Seeker",
+            "platform": "android",
+            "os_version": "Android 15 (API 35)",
+            "total_ram_mb": 8192,
+            "screen_width_px": 1080,
+            "screen_height_px": 2400,
+            "density_dpi": 420,
+            "interfaces": [
+                {
+                    "interface": "audio_speaker",
+                    "availability": "available",
+                    "observed_source": "offline_tts"
+                }
+            ],
+            "saga_specific": [
+                {
+                    "capability_id": "seed_vault",
+                    "name": "Solana Mobile Seed Vault",
+                    "package_or_service": "com.solanamobile.seedvault",
+                    "availability": "permission_required",
+                    "observed_source": "pm_list_packages",
+                    "platform_restriction": "Explicit user biometric approval required per transaction; raw seed never leaves TEE"
+                }
+            ]
+        });
+
+        let map = DeviceServiceMap::from_json_value(&raw).expect("parse legacy alias JSON");
+        assert_eq!(map.seeker_specific.len(), 1);
+        assert_eq!(map.seeker_specific[0].capability_id, "seed_vault");
+        let prompt = build_phone_tooling_prompt(&map);
+        assert!(prompt.contains("Solana Seeker"));
+        assert!(!prompt.contains("Solana Saga"));
+        assert!(prompt.contains("com.solanamobile.seedvault"));
+    }
+
+    #[test]
+    fn empty_interfaces_emit_conservative_unavailable_warning() {
+        let map = DeviceServiceMap {
+            device_id: "unprobed".to_string(),
+            device_model: None,
+            platform: "android".to_string(),
+            os_version: "Android 14".to_string(),
+            total_ram_mb: 4096,
+            screen_width_px: 1080,
+            screen_height_px: 2400,
+            density_dpi: 420,
+            interfaces: Vec::new(),
+            seeker_specific: Vec::new(),
+        };
+        let prompt = build_phone_tooling_prompt(&map);
+        assert!(prompt.contains("No peripheral interfaces were probed"));
+    }
+
+    #[test]
+    fn voice_read_request_detection_avoids_false_positives() {
+        assert!(is_explicit_user_read_request("Read that aloud to me"));
+        assert!(is_explicit_user_read_request(
+            "Can you read the full summary?"
+        ));
+        assert!(is_explicit_user_read_request(
+            "Please recite my migraine notes"
+        ));
+        assert!(is_explicit_user_read_request("Read the disclaimer"));
+
+        assert!(!is_explicit_user_read_request("Is the build already done?"));
+        assert!(!is_explicit_user_read_request("Open the thread view"));
+        assert!(!is_explicit_user_read_request("Spread the cards evenly"));
+        assert!(!is_explicit_user_read_request("Are you ready?"));
+        assert!(!is_explicit_user_read_request("Make this vault read-only"));
+        assert!(!is_explicit_user_read_request("I already read it earlier"));
+    }
+
+    #[test]
+    fn voice_response_mode_and_budget_enforce_short_sentences_vs_full_read() {
+        let bg_mode = resolve_voice_response_mode("How is the build going?", true);
+        assert_eq!(
+            bg_mode,
+            VoiceResponseMode::BackgroundProgress {
+                short_sentence_max_words: DEFAULT_BACKGROUND_VOICE_MAX_WORDS
+            }
+        );
+        let bg_prompt = build_voice_response_prompt(bg_mode);
+        assert!(bg_prompt.contains("<= 12 words"));
+        assert!(bg_prompt.contains("ONE short sentence"));
+
+        let verbose = "Building LFM3 1.7B locally now with RotatedQ4_0 KV cache and twenty extra words that should be trimmed cleanly. Second sentence must not play.";
+        let shaped = enforce_voice_response_budget(verbose, bg_mode);
+        let word_count = shaped.split_whitespace().count();
+        assert!(word_count <= 12, "got {word_count} words: {shaped}");
+        assert!(shaped.ends_with('.'));
+        assert!(!shaped.contains("Second sentence"));
+        assert!(shaped.contains("1.7B"));
+
+        let read_mode = resolve_voice_response_mode("Please read the full summary aloud", true);
+        assert_eq!(read_mode, VoiceResponseMode::ExplicitUserReadRequest);
+        let read_prompt = build_voice_response_prompt(read_mode);
+        assert!(read_prompt.contains("EXPLICIT USER READ REQUEST"));
+        assert_eq!(enforce_voice_response_budget(verbose, read_mode), verbose);
+    }
+
+    #[test]
+    fn canonical_and_legacy_tool_aliases_unify_cleanly() {
+        let pairs = [
+            (
+                "mic_dictate_local",
+                "capture_on_device_voice",
+                PeripheralInterface::AudioMic,
+            ),
+            (
+                "audio_decibel_meter",
+                "capture_on_device_voice",
+                PeripheralInterface::AudioMic,
+            ),
+            (
+                "tts_speak_offline",
+                "speak_offline_tts",
+                PeripheralInterface::AudioSpeaker,
+            ),
+            (
+                "haptic_pulse",
+                "trigger_haptic_feedback",
+                PeripheralInterface::Haptics,
+            ),
+            (
+                "camera_qr_ocr",
+                "scan_local_qr_ocr",
+                PeripheralInterface::CameraOptical,
+            ),
+            (
+                "camera_torch_toggle",
+                "scan_local_qr_ocr",
+                PeripheralInterface::CameraOptical,
+            ),
+            (
+                "imu_motion_sample",
+                "read_imu_motion",
+                PeripheralInterface::ImuMotion,
+            ),
+            (
+                "environment_sensor_read",
+                "read_environment_sensors",
+                PeripheralInterface::EnvironmentSensors,
+            ),
+            (
+                "ble_gatt_scan_decode",
+                "scan_and_read_ble_gatt",
+                PeripheralInterface::BleGatt,
+            ),
+            (
+                "nfc_ndef_read_write",
+                "read_write_nfc_ndef",
+                PeripheralInterface::NfcNdef,
+            ),
+            (
+                "usb_host_enumerate_transfer",
+                "enumerate_usb_accessories",
+                PeripheralInterface::UsbHost,
+            ),
+            (
+                "biometric_vault_gate",
+                "verify_biometric_hsm",
+                PeripheralInterface::BiometricHsm,
+            ),
+            (
+                "gnss_local_fix",
+                "read_local_gnss_fix",
+                PeripheralInterface::LocalGnss,
+            ),
+            (
+                "system_telemetry_read",
+                "read_device_telemetry",
+                PeripheralInterface::SystemTelemetry,
+            ),
+        ];
+        for (canon, legacy, iface) in pairs {
+            assert_eq!(legacy_tool_alias(canon), Some(legacy));
+            assert_eq!(resolve_peripheral_tool_alias(canon), Some((canon, iface)));
+            assert!(resolve_peripheral_tool_alias(legacy).is_some());
+            assert_eq!(resolve_peripheral_tool_alias(legacy).unwrap().1, iface);
+        }
+
+        // Default mapped tools match Matrix/peripherals foreground flags (BleGatt=false, UsbHost=true).
+        let ble = default_mapped_tools_for_interface(PeripheralInterface::BleGatt, false);
+        assert_eq!(ble[0].tool_name, "ble_gatt_scan_decode");
+        assert!(!ble[0].requires_foreground);
+
+        let usb = default_mapped_tools_for_interface(PeripheralInterface::UsbHost, false);
+        assert_eq!(usb[0].tool_name, "usb_host_enumerate_transfer");
+        assert!(usb[0].requires_foreground);
+    }
+
+    #[test]
+    fn device_prompts_encode_ethos_os_version_api_model_backend_across_all_13_profiles() {
+        let profiles = [
+            (
+                "iphone-13",
+                "iPhone 13",
+                "ios",
+                "iOS 18.4",
+                4096u64,
+                "iOS",
+                None,
+                "apple-metal",
+            ),
+            (
+                "iphone-14",
+                "iPhone 14",
+                "ios",
+                "iOS 18.4",
+                6144u64,
+                "iOS",
+                None,
+                "apple-metal",
+            ),
+            (
+                "iphone-14-pm",
+                "iPhone 14 Pro Max",
+                "ios",
+                "iOS 18.4",
+                6144u64,
+                "iOS",
+                None,
+                "apple-metal",
+            ),
+            (
+                "iphone-16-pro",
+                "iPhone 16 Pro",
+                "ios",
+                "iOS 18.5",
+                8192u64,
+                "iOS",
+                None,
+                "apple-metal",
+            ),
+            (
+                "iphone-17-pro",
+                "iPhone 17 Pro",
+                "ios",
+                "iOS 26.5",
+                12288u64,
+                "iOS",
+                None,
+                "apple-metal",
+            ),
+            (
+                "ipad-pro",
+                "iPad Pro",
+                "ios",
+                "iPadOS 26.5",
+                16384u64,
+                "iPadOS",
+                None,
+                "apple-metal",
+            ),
+            (
+                "s25",
+                "Samsung Galaxy S25",
+                "android",
+                "Android 15 (API 35)",
+                11118u64,
+                "Android",
+                Some(35u32),
+                "vulkan-gpu",
+            ),
+            (
+                "s26",
+                "Samsung Galaxy S26",
+                "android",
+                "Android 16 (API 36)",
+                12288u64,
+                "Android",
+                Some(36u32),
+                "vulkan-gpu",
+            ),
+            (
+                "tab-s12",
+                "Galaxy Tab S12+",
+                "android",
+                "Android 17 (API 37)",
+                11226u64,
+                "Android",
+                Some(37u32),
+                "vulkan-gpu",
+            ),
+            (
+                "pixel-11",
+                "Google Pixel 11 Pro",
+                "android",
+                "Android 17 (API 37)",
+                11647u64,
+                "Android",
+                Some(37u32),
+                "vulkan-gpu",
+            ),
+            (
+                "seeker",
+                "Solana Seeker",
+                "android",
+                "Android 16 (API 36)",
+                7478u64,
+                "Android",
+                Some(36u32),
+                "vulkan-gpu",
+            ),
+            (
+                "emu",
+                "Android Emulator",
+                "android_emulator",
+                "Android 14 (API 34)",
+                2478u64,
+                "Android Emulator",
+                Some(34u32),
+                "cpu-simd",
+            ),
+            (
+                "sim",
+                "iPhone 17 Pro Simulator",
+                "ios_simulator",
+                "iOS 26.5 (Simulator)",
+                98304u64,
+                "iOS Simulator",
+                None,
+                "cpu-simd",
+            ),
+        ];
+
+        let mut engine = PeripheralPolicyEngine::new();
+        for (id, model, platform, os_ver, ram, exp_os_type, exp_api, exp_backend) in profiles {
+            let map = DeviceServiceMap {
+                device_id: id.to_string(),
+                device_model: Some(model.to_string()),
+                platform: platform.to_string(),
+                os_version: os_ver.to_string(),
+                total_ram_mb: ram,
+                screen_width_px: 1200,
+                screen_height_px: 2600,
+                density_dpi: 480,
+                interfaces: vec![
+                    InterfaceServiceEntry {
+                        interface: PeripheralInterface::AudioSpeaker,
+                        status: InterfaceAvailability::Available,
+                        observed_source: "probe".to_string(),
+                        platform_restriction: None,
+                        mapped_tools: Vec::new(),
+                    },
+                    InterfaceServiceEntry {
+                        interface: PeripheralInterface::BleGatt,
+                        status: InterfaceAvailability::Available,
+                        observed_source: "probe".to_string(),
+                        platform_restriction: None,
+                        mapped_tools: Vec::new(),
+                    },
+                    InterfaceServiceEntry {
+                        interface: PeripheralInterface::NfcNdef,
+                        status: if model.contains("Tab S12")
+                            || model.contains("iPad")
+                            || platform.contains("simulator")
+                            || platform.contains("emulator")
+                        {
+                            InterfaceAvailability::HardwareAbsent
+                        } else {
+                            InterfaceAvailability::PermissionRequired
+                        },
+                        observed_source: "probe".to_string(),
+                        platform_restriction: None,
+                        mapped_tools: Vec::new(),
+                    },
+                ],
+                seeker_specific: Vec::new(),
+            };
+
+            let report = build_phone_tooling_prompt_with_policy(
+                &map,
+                &engine,
+                None,
+                PrivacyMode::SovereignDeviceOnly,
+            );
+            assert_eq!(report.os_type, exp_os_type, "os_type for {model}");
+            assert_eq!(report.api_level, exp_api, "api_level for {model}");
+            assert_eq!(report.compute_backend, exp_backend, "backend for {model}");
+            assert_eq!(report.cloud_egress_bytes, 0);
+            assert!(report.prompt.contains("Private apps by private people"));
+            assert!(report.prompt.contains("0 B post-download cloud egress"));
+            assert!(report.prompt.contains("zero cloud telemetry"));
+            assert!(report.prompt.contains(exp_os_type));
+            assert!(report.prompt.contains(exp_backend));
+            assert!(report.prompt.contains(model));
+            assert!(!report.prompt.contains("Solana Saga"));
+        }
+
+        // HardwareAbsent is NEVER upgraded, user disable switches status to DisabledByUser,
+        // and revoking a per-app grant restores PermissionRequired.
+        let mut base = DeviceServiceMap {
+            device_id: "tab-s12-check".to_string(),
+            device_model: Some("SM-X846B".to_string()),
+            platform: "android".to_string(),
+            os_version: "Android 17 (API 37)".to_string(),
+            total_ram_mb: 11226,
+            screen_width_px: 1752,
+            screen_height_px: 2800,
+            density_dpi: 320,
+            interfaces: vec![
+                InterfaceServiceEntry {
+                    interface: PeripheralInterface::BleGatt,
+                    status: InterfaceAvailability::Available,
+                    observed_source: "probe".to_string(),
+                    platform_restriction: None,
+                    mapped_tools: Vec::new(),
+                },
+                InterfaceServiceEntry {
+                    interface: PeripheralInterface::NfcNdef,
+                    status: InterfaceAvailability::HardwareAbsent,
+                    observed_source: "probe".to_string(),
+                    platform_restriction: None,
+                    mapped_tools: Vec::new(),
+                },
+            ],
+            seeker_specific: vec![SeekerCapabilityEntry {
+                capability_id: "solana_dapp_store".to_string(),
+                name: "Solana Mobile dApp Store".to_string(),
+                package_or_service: Some("com.solanamobile.dappstore".to_string()),
+                status: InterfaceAvailability::Available,
+                observed_source: "adb".to_string(),
+                platform_restriction: None,
+                mapped_tools: Vec::new(),
+            }],
+        };
+
+        engine
+            .authorize(crate::peripherals::PeripheralGrant {
+                app_id: "vitals".to_string(),
+                interface: PeripheralInterface::BleGatt,
+                scope: crate::peripherals::GrantScope::ForegroundSession,
+                granted_at_ms: 1_000,
+                expires_at_ms: None,
+                allowed_ble_services: Vec::new(),
+                allowed_usb_vids: Vec::new(),
+                user_confirmed: true,
+            })
+            .unwrap();
+        engine
+            .authorize(crate::peripherals::PeripheralGrant {
+                app_id: "vitals".to_string(),
+                interface: PeripheralInterface::NfcNdef,
+                scope: crate::peripherals::GrantScope::ForegroundSession,
+                granted_at_ms: 1_000,
+                expires_at_ms: None,
+                allowed_ble_services: Vec::new(),
+                allowed_usb_vids: Vec::new(),
+                user_confirmed: true,
+            })
+            .unwrap();
+
+        let granted_report = build_phone_tooling_prompt_with_policy(
+            &base,
+            &engine,
+            Some("vitals"),
+            PrivacyMode::SovereignDeviceOnly,
+        );
+        assert_eq!(granted_report.ready_count, 1);
+        assert_eq!(granted_report.unavailable_count, 1); // NfcNdef stayed HardwareAbsent!
+        assert!(granted_report
+            .prompt
+            .contains("Samsung Galaxy Tab S12+ (SM-X846B)"));
+        assert!(granted_report.prompt.contains("restricted_by_airgap")); // dapp_store under SovereignDeviceOnly
+
+        // Disable BleGatt for "vitals" -> DisabledByUser.
+        engine
+            .set_app_interface_disabled("vitals", PeripheralInterface::BleGatt, true)
+            .unwrap();
+        let disabled_report = build_phone_tooling_prompt_with_policy(
+            &base,
+            &engine,
+            Some("vitals"),
+            PrivacyMode::SovereignDeviceOnly,
+        );
+        assert_eq!(disabled_report.ready_count, 0);
+        assert_eq!(disabled_report.disabled_by_user_count, 1);
+        assert!(disabled_report.prompt.contains("disabled_by_user"));
+
+        // Re-enable then revoke grant -> BleGatt transitions back to PermissionRequired.
+        engine
+            .set_app_interface_disabled("vitals", PeripheralInterface::BleGatt, false)
+            .unwrap();
+        assert!(engine.revoke_interface("vitals", PeripheralInterface::BleGatt));
+        let revoked_report = build_phone_tooling_prompt_with_policy(
+            &base,
+            &engine,
+            Some("vitals"),
+            PrivacyMode::SovereignDeviceOnly,
+        );
+        assert_eq!(revoked_report.ready_count, 0);
+        assert_eq!(revoked_report.permission_required_count, 1);
+
+        // Even legacy "Solana Saga" input string is sanitized to "Solana Seeker".
+        base.device_model = Some("Solana Saga".to_string());
+        let sanitized = build_phone_tooling_prompt(&base);
+        assert!(sanitized.contains("Solana Seeker"));
+        assert!(!sanitized.contains("Solana Saga"));
+    }
+
+    #[test]
+    fn resolve_effective_service_map_at_handles_expired_grants_all_12_interfaces_and_metadata_rules(
+    ) {
+        let sim_json_str = include_str!(
+            "../../../benchmarks/mobile/capability_maps/ios_simulator_iphone_17_pro.json"
+        );
+        let sim_val: Value = serde_json::from_str(sim_json_str).unwrap();
+        let sim_map = DeviceServiceMap::from_json_value(&sim_val).unwrap();
+        let mut policy = PeripheralPolicyEngine::new();
+
+        // 1. app_id = None preserves device-level base status (3 Available, 9 HardwareAbsent).
+        let dev_report = build_phone_tooling_prompt_with_policy_and_metadata_at(
+            &sim_map,
+            None,
+            &policy,
+            None,
+            PrivacyMode::SovereignDeviceOnly,
+            1_500,
+        );
+        assert_eq!(dev_report.ready_count, 3);
+        assert_eq!(dev_report.permission_required_count, 0);
+        assert_eq!(dev_report.unavailable_count, 9);
+
+        // 2. app_id = Some("vitals") without grants enforces deny-by-default across ALL 12
+        // interfaces (including non-sensitive AudioSpeaker & SystemTelemetry), while keeping HardwareAbsent.
+        let ungranted_report = build_phone_tooling_prompt_with_policy_and_metadata_at(
+            &sim_map,
+            None,
+            &policy,
+            Some("vitals"),
+            PrivacyMode::SovereignDeviceOnly,
+            1_500,
+        );
+        assert_eq!(ungranted_report.ready_count, 0);
+        assert_eq!(ungranted_report.permission_required_count, 3);
+        assert_eq!(ungranted_report.unavailable_count, 9);
+
+        // 3. PinnedMicroApp grant with 1s TTL: active at 1_500, expired at 2_000.
+        policy
+            .authorize(crate::peripherals::PeripheralGrant {
+                app_id: "vitals".to_string(),
+                interface: PeripheralInterface::BiometricHsm,
+                scope: crate::peripherals::GrantScope::PinnedMicroApp { max_ttl_secs: 1 },
+                granted_at_ms: 1_000,
+                expires_at_ms: Some(2_000),
+                allowed_ble_services: Vec::new(),
+                allowed_usb_vids: Vec::new(),
+                user_confirmed: true,
+            })
+            .unwrap();
+        let active_report = build_phone_tooling_prompt_with_policy_and_metadata_at(
+            &sim_map,
+            None,
+            &policy,
+            Some("vitals"),
+            PrivacyMode::SovereignDeviceOnly,
+            1_500,
+        );
+        assert_eq!(active_report.ready_count, 1);
+        assert_eq!(active_report.permission_required_count, 2);
+
+        let expired_report = build_phone_tooling_prompt_with_policy_and_metadata_at(
+            &sim_map,
+            None,
+            &policy,
+            Some("vitals"),
+            PrivacyMode::SovereignDeviceOnly,
+            2_000,
+        );
+        assert_eq!(expired_report.ready_count, 0);
+        assert_eq!(expired_report.permission_required_count, 3);
+
+        // 4. RestrictedByAirGap in base is never upgraded even with an active grant.
+        let mut restricted_base = sim_map.clone();
+        restricted_base.interfaces[1].status = InterfaceAvailability::RestrictedByAirGap;
+        policy
+            .authorize(crate::peripherals::PeripheralGrant {
+                app_id: "vitals".to_string(),
+                interface: PeripheralInterface::AudioSpeaker,
+                scope: crate::peripherals::GrantScope::ForegroundSession,
+                granted_at_ms: 1_000,
+                expires_at_ms: None,
+                allowed_ble_services: Vec::new(),
+                allowed_usb_vids: Vec::new(),
+                user_confirmed: true,
+            })
+            .unwrap();
+        let restricted_eff = resolve_effective_service_map_at(
+            &restricted_base,
+            &policy,
+            Some("vitals"),
+            PrivacyMode::SovereignDeviceOnly,
+            1_500,
+        );
+        assert_eq!(
+            restricted_eff.interfaces[1].status,
+            InterfaceAvailability::RestrictedByAirGap
+        );
+
+        // 5. DevicePromptMetadata overrides flow into os_version_permission_rules_for.
+        let android_base = DeviceServiceMap {
+            device_id: "meta-test".to_string(),
+            device_model: Some("Google Pixel 11 Pro".to_string()),
+            platform: "android".to_string(),
+            os_version: "Android 15".to_string(),
+            total_ram_mb: 12_288,
+            screen_width_px: 1280,
+            screen_height_px: 2856,
+            density_dpi: 480,
+            interfaces: Vec::new(),
+            seeker_specific: Vec::new(),
+        };
+        let meta = DevicePromptMetadata {
+            os_type: Some("Android".to_string()),
+            api_level: Some(37),
+            compute_backend: Some("vulkan-gpu".to_string()),
+            soc_or_platform: Some("Tensor G6".to_string()),
+            jetsam_ceiling_mb: None,
+        };
+        let meta_report = build_phone_tooling_prompt_with_policy_and_metadata_at(
+            &android_base,
+            Some(&meta),
+            &policy,
+            None,
+            PrivacyMode::SovereignDeviceOnly,
+            1_500,
+        );
+        assert!(meta_report.prompt.contains("Android 17 (API 37+)"));
+        assert!(!meta_report.prompt.contains("Android 15 (API 35) enforces"));
+    }
+
+    #[test]
+    fn build_or_edit_with_rollback_enforces_layout_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "selfware_tmp_vr_lock_{}_{}",
+            std::process::id(),
+            crate::runtime::current_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vault = EncryptedVault::open(&dir, [0x44u8; 32]).unwrap();
+
+        // First creation succeeds for polypharmacy_slate (v1).
+        let v1 = build_or_edit_with_rollback(
+            &vault,
+            PrivacyMode::SovereignDeviceOnly,
+            "polypharmacy_slate",
+            None,
+            None,
+            None,
+        )
+        .expect("initial creation succeeds");
+        assert_eq!(v1.id, "polypharmacy_slate");
+        assert_eq!(v1.version, 1);
+
+        // Editing an existing layout-locked Micro-App fails closed with LayoutLocked.
+        let err = build_or_edit_with_rollback(
+            &vault,
+            PrivacyMode::SovereignDeviceOnly,
+            "Add a chart",
+            Some("polypharmacy_slate"),
+            None,
+            None,
+        )
+        .expect_err("layout_lock edit must fail closed");
+        assert!(matches!(err, VoiceRouterError::LayoutLocked { .. }));
+
+        // Overwriting an existing layout-locked Micro-App with target_app_id=None also fails closed.
+        let err2 = build_or_edit_with_rollback(
+            &vault,
+            PrivacyMode::SovereignDeviceOnly,
+            "polypharmacy_slate",
+            None,
+            None,
+            None,
+        )
+        .expect_err("layout_lock overwrite must fail closed");
+        assert!(matches!(err2, VoiceRouterError::LayoutLocked { .. }));
+
+        // Non-locked template (clinical_lab_vault) remains editable.
+        let lab_v1 = build_or_edit_with_rollback(
+            &vault,
+            PrivacyMode::SovereignDeviceOnly,
+            "clinical_lab_vault",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let lab_v2 = build_or_edit_with_rollback(
+            &vault,
+            PrivacyMode::SovereignDeviceOnly,
+            "Add notes field",
+            Some(&lab_v1.id),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(lab_v2.version, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
