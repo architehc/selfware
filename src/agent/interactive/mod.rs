@@ -939,6 +939,26 @@ impl Agent {
                     continue;
                 }
 
+                if input == "/guide" || input.starts_with("/guide ") {
+                    let sub = input.strip_prefix("/guide").map(str::trim).unwrap_or("");
+                    if let Some(slug_arg) = crate::cli::guide_cmd::parse_guide_use_subcommand(sub) {
+                        println!("🦊 Activating `{slug_arg}` via pure-Rust engine…");
+                        match crate::cli::guide_cmd::guide_use_model_for_agent(self, &slug_arg)
+                            .await
+                        {
+                            Ok((_, summary)) => println!("{summary}"),
+                            Err(e) => println!("⚠️ {e}"),
+                        }
+                    } else {
+                        let active = self.config().model.clone();
+                        println!(
+                            "{}",
+                            crate::cli::guide_cmd::guide_slash_text(sub, Some(&active)).await
+                        );
+                    }
+                    continue;
+                }
+
                 if input == "/mobile" || input.starts_with("/mobile ") {
                     let sub = input.strip_prefix("/mobile").map(str::trim).unwrap_or("");
                     println!("{}", crate::cli::mobile_cmd::mobile_slash_text(sub).await);
@@ -3504,6 +3524,26 @@ impl Agent {
                 }
                 if input == "/mcp" {
                     println!("{}", crate::cli::mcp_servers_text(self.config()));
+                    continue;
+                }
+
+                if input == "/guide" || input.starts_with("/guide ") {
+                    let sub = input.strip_prefix("/guide").map(str::trim).unwrap_or("");
+                    if let Some(slug_arg) = crate::cli::guide_cmd::parse_guide_use_subcommand(sub) {
+                        println!("🦊 Activating `{slug_arg}` via pure-Rust engine…");
+                        match crate::cli::guide_cmd::guide_use_model_for_agent(self, &slug_arg)
+                            .await
+                        {
+                            Ok((_, summary)) => println!("{summary}"),
+                            Err(e) => println!("⚠️ {e}"),
+                        }
+                    } else {
+                        let active = self.config().model.clone();
+                        println!(
+                            "{}",
+                            crate::cli::guide_cmd::guide_slash_text(sub, Some(&active)).await
+                        );
+                    }
                     continue;
                 }
 

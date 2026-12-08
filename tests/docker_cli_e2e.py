@@ -820,6 +820,8 @@ class E2ESuiteRunner:
             ["engine", "status", "--json"],
             ["models", "list", "--json"],
             ["models", "fit", "--json"],
+            ["guide", "--models", "--json"],
+            ["guide", "--disk", "--json"],
         ):
             sub_proc = self._run_cmd(sub_args)
             if sub_proc.returncode != 0:

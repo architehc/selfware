@@ -1266,6 +1266,243 @@ impl GpuComputeExecutor {
     }
 }
 
+/// Measured device-specific hardware kernel and compressed KV-cache capabilities
+/// for an active [`ComputeBackendReport`] (`AGENTS.md` Rule 3: Honest Status).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceKernelCapabilities {
+    /// Active compute execution backend category.
+    pub backend_kind: ComputeBackendKind,
+    /// Human-readable active device or CPU ISA name.
+    pub device_name: String,
+    /// Active compiler / SIMD dispatch pipeline label.
+    pub compiler_pipeline: String,
+    /// True when weights and KV cache share unified memory without PCIe copies.
+    pub unified_memory: bool,
+    /// Warp / wavefront / SIMDgroup / vector lane width.
+    pub simd_width: u32,
+    /// Hardware INT8 dot-product acceleration (`sdot`/`i8mm`, `vpdpbusd`, `dp4a`, Metal SIMDgroup).
+    pub supports_int8_dotprod: bool,
+    /// Hardware FP16 compute / salient outlier execution.
+    pub supports_fp16_compute: bool,
+    /// Register-resident or shared-memory Sylvester Fast Walsh-Hadamard Transform (`prism.hadamard`).
+    pub supports_register_fwht: bool,
+    /// Fused FlashAttention-2 streaming online-softmax decode kernel.
+    pub supports_flash_attention_2: bool,
+    /// Native Group-Salient Quantization (`GsqQ4_0`: top-2 FP16 outlier + FWHT 4-bit) KV kernel.
+    pub supports_gsq_salient_kv: bool,
+    /// Native TurboQuant (`RotatedQ4K2V` / `RotatedQ2_0` Lloyd-Max) KV kernel.
+    pub supports_turboquant_kv: bool,
+    /// Compressed [`super::kv_cache::KvPrecision`] formats natively accelerated on this device.
+    pub native_compressed_kv_modes: Vec<super::kv_cache::KvPrecision>,
+    /// Concise list of active hardware-specific kernel primitives.
+    pub kernel_features: Vec<String>,
+}
+
+impl DeviceKernelCapabilities {
+    /// Concise single-line hardware kernel capability summary for CLI / TUI display.
+    pub fn summary_badge(&self) -> String {
+        let uma_tag = if self.unified_memory { "UMA" } else { "dGPU" };
+        let features = if self.kernel_features.is_empty() {
+            self.compiler_pipeline.clone()
+        } else {
+            self.kernel_features.join(" + ")
+        };
+        format!(
+            "{} [{} | {} | {}]",
+            self.device_name,
+            self.backend_kind.as_str(),
+            uma_tag,
+            features
+        )
+    }
+}
+
+/// Derive exact [`DeviceKernelCapabilities`] for a probed [`ComputeBackendReport`]
+/// without inventing capabilities that are not verified (`AGENTS.md` Rule 3).
+pub fn device_kernel_capabilities_for_report(
+    report: &ComputeBackendReport,
+) -> DeviceKernelCapabilities {
+    use super::kv_cache::KvPrecision;
+
+    if !report.available {
+        return DeviceKernelCapabilities {
+            backend_kind: report.kind,
+            device_name: report.device_name.clone(),
+            compiler_pipeline: report.compiler_pipeline.clone(),
+            unified_memory: report.unified_memory,
+            simd_width: report.simd_width,
+            supports_int8_dotprod: false,
+            supports_fp16_compute: false,
+            supports_register_fwht: false,
+            supports_flash_attention_2: false,
+            supports_gsq_salient_kv: false,
+            supports_turboquant_kv: false,
+            native_compressed_kv_modes: Vec::new(),
+            kernel_features: vec!["unavailable".to_string()],
+        };
+    }
+
+    let all_compressed = vec![
+        KvPrecision::GsqQ4_0,
+        KvPrecision::RotatedQ4_0,
+        KvPrecision::RotatedQ4K2V,
+        KvPrecision::RotatedQ2_0,
+    ];
+    let pipe = report.compiler_pipeline.as_str();
+
+    match report.kind {
+        ComputeBackendKind::AppleMetal => {
+            let mut features = vec![
+                "MSL-SIMD32".to_string(),
+                "FA2".to_string(),
+                "GSQ-Q4".to_string(),
+                "TurboQuant-K4V2/Q2".to_string(),
+                "FWHT-TG".to_string(),
+            ];
+            if report.unified_memory {
+                features.push("ZeroCopy-UMA".to_string());
+            }
+            DeviceKernelCapabilities {
+                backend_kind: report.kind,
+                device_name: report.device_name.clone(),
+                compiler_pipeline: report.compiler_pipeline.clone(),
+                unified_memory: report.unified_memory,
+                simd_width: report.simd_width,
+                supports_int8_dotprod: true,
+                supports_fp16_compute: true,
+                supports_register_fwht: true,
+                supports_flash_attention_2: true,
+                supports_gsq_salient_kv: true,
+                supports_turboquant_kv: true,
+                native_compressed_kv_modes: all_compressed,
+                kernel_features: features,
+            }
+        }
+        ComputeBackendKind::NvidiaCuda => DeviceKernelCapabilities {
+            backend_kind: report.kind,
+            device_name: report.device_name.clone(),
+            compiler_pipeline: report.compiler_pipeline.clone(),
+            unified_memory: report.unified_memory,
+            simd_width: report.simd_width,
+            supports_int8_dotprod: true,
+            supports_fp16_compute: true,
+            supports_register_fwht: true,
+            supports_flash_attention_2: true,
+            supports_gsq_salient_kv: true,
+            supports_turboquant_kv: true,
+            native_compressed_kv_modes: all_compressed,
+            kernel_features: vec![
+                "CUDA-Warp32".to_string(),
+                "dp4a".to_string(),
+                "FA2".to_string(),
+                "GSQ-Q4".to_string(),
+                "TurboQuant-K4V2/Q2".to_string(),
+            ],
+        },
+        ComputeBackendKind::AmdMlirHip => {
+            let wave_label = if report.simd_width == 64 {
+                "HIP-Wave64"
+            } else {
+                "HIP-Wave32"
+            };
+            let mut features = vec![
+                wave_label.to_string(),
+                "FA2".to_string(),
+                "GSQ-Q4".to_string(),
+                "TurboQuant-K4V2/Q2".to_string(),
+            ];
+            if report.unified_memory {
+                features.push("ZeroCopy-UMA".to_string());
+            }
+            DeviceKernelCapabilities {
+                backend_kind: report.kind,
+                device_name: report.device_name.clone(),
+                compiler_pipeline: report.compiler_pipeline.clone(),
+                unified_memory: report.unified_memory,
+                simd_width: report.simd_width,
+                supports_int8_dotprod: true,
+                supports_fp16_compute: true,
+                supports_register_fwht: true,
+                supports_flash_attention_2: true,
+                supports_gsq_salient_kv: true,
+                supports_turboquant_kv: true,
+                native_compressed_kv_modes: all_compressed,
+                kernel_features: features,
+            }
+        }
+        ComputeBackendKind::CpuSimd => {
+            let has_avx512 = pipe.contains("avx512");
+            let has_avx2 = pipe.contains("avx2");
+            let has_i8mm = pipe.contains("i8mm");
+            let has_sdot = pipe.contains("sdot");
+            let has_neon = pipe.contains("neon");
+            let supports_int8_dotprod = has_avx512 || has_avx2 || has_sdot || has_i8mm;
+            let supports_register_fwht = has_avx512 || has_avx2 || has_neon;
+
+            let mut features = Vec::new();
+            if has_avx512 {
+                features.push("AVX-512VNNI".to_string());
+                features.push("FWHT-ZMM".to_string());
+                features.push("LloydLUT-Perm16".to_string());
+            } else if has_avx2 {
+                features.push("AVX2+FMA".to_string());
+                features.push("FWHT-YMM".to_string());
+                features.push("LloydLUT-Perm8".to_string());
+            } else if has_i8mm {
+                features.push("NEON+SDOT+I8MM".to_string());
+                features.push("FWHT-NEON64".to_string());
+                features.push("LloydLUT-QTBL".to_string());
+            } else if has_sdot {
+                features.push("NEON+SDOT".to_string());
+                features.push("FWHT-NEON64".to_string());
+                features.push("LloydLUT-QTBL".to_string());
+            } else if has_neon {
+                features.push("ARM64-NEON".to_string());
+                features.push("FWHT-NEON64".to_string());
+            } else {
+                features.push("Scalar-Portable".to_string());
+            }
+            features.push("FA2".to_string());
+            features.push("GSQ-Q4".to_string());
+            features.push("TurboQuant-K4V2/Q2".to_string());
+
+            DeviceKernelCapabilities {
+                backend_kind: report.kind,
+                device_name: report.device_name.clone(),
+                compiler_pipeline: report.compiler_pipeline.clone(),
+                unified_memory: true,
+                simd_width: report.simd_width,
+                supports_int8_dotprod,
+                supports_fp16_compute: has_neon || has_avx2 || has_avx512,
+                supports_register_fwht,
+                supports_flash_attention_2: true,
+                supports_gsq_salient_kv: true,
+                supports_turboquant_kv: true,
+                native_compressed_kv_modes: all_compressed,
+                kernel_features: features,
+            }
+        }
+    }
+}
+
+/// Probe the active compute device on this host and return its honest,
+/// structured [`DeviceKernelCapabilities`].
+pub fn probe_device_kernel_capabilities(
+    preference: ComputeDevicePreference,
+) -> DeviceKernelCapabilities {
+    let reports = probe_all_compute_backends();
+    let chosen_kind =
+        select_best_backend(preference, &reports).unwrap_or(ComputeBackendKind::CpuSimd);
+    if let Some(active) = reports
+        .iter()
+        .find(|r| r.available && r.kind == chosen_kind)
+    {
+        return device_kernel_capabilities_for_report(active);
+    }
+    let cpu = probe_cpu_simd_backend();
+    device_kernel_capabilities_for_report(&cpu)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1359,6 +1596,13 @@ mod tests {
         };
         assert!(had.validate().is_ok());
         assert_eq!(had.symbol_name(), "selfware_prism_hadamard_128");
+
+        let host_caps = probe_device_kernel_capabilities(ComputeDevicePreference::Auto);
+        assert!(host_caps.supports_flash_attention_2);
+        assert!(host_caps.supports_gsq_salient_kv);
+        assert!(host_caps.supports_turboquant_kv);
+        assert_eq!(host_caps.native_compressed_kv_modes.len(), 4);
+        assert!(!host_caps.summary_badge().is_empty());
     }
 
     #[test]

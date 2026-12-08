@@ -222,6 +222,11 @@ pub static COMMANDS: &[CommandEntry] = &[
         category: CommandCategory::Tools,
     },
     CommandEntry {
+        name: "/guide",
+        description: "Interactive small-model picker, 4 GiB disk guard, live activation & chat tour",
+        category: CommandCategory::Session,
+    },
+    CommandEntry {
         name: "/mobile",
         description: "Probe ADB/Seeker devices, mobile capability fleet, prompt, or USB align",
         category: CommandCategory::Tools,

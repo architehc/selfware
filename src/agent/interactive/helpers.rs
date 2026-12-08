@@ -67,6 +67,7 @@ pub(crate) fn repl_help_rows() -> Vec<String> {
                 "/dream              Memory consolidation",
                 "/clear              Clear the conversation",
                 "/tools              List available tools",
+                "/guide [cmd]        Quality small-model picker, disk guard & interactive tour",
                 "/mobile [cmd]       ADB/Seeker probe, device fleet, prompt, or align",
                 "/skills             List discovered skills (/<name> runs one)",
                 "/last               Last tool execution",

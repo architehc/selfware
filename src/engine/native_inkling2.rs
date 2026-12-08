@@ -69,15 +69,16 @@ use super::k_quants::{
     Q8_0Activation,
 };
 use super::kv_cache::{
-    measured_available_ram_mb_for_auto_kv, resolve_auto_kv_plan_with_provenance, KvCache,
-    KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint, PagedKvLayer, ShortConvState,
+    fwht_normalized_inplace_simd, measured_available_ram_mb_for_auto_kv,
+    resolve_auto_kv_plan_with_provenance, KvCache, KvCacheStats, KvLayerSpec, KvPrecision,
+    KvPrefixCheckpoint, PagedKvLayer, ShortConvState,
 };
 use super::moe_residency::{ExpertKey, MoeResidencyPlanner, ResidencyTelemetry};
 use super::native_gemma3::{NativeGenOptions, NativeGenResult};
 use super::native_server::{NativeCausalModel, NativeChatMessage, NativeStreamResult};
 use super::quant_kernels::{
-    detect_cpu_isa, dot_f32_slice, fwht_normalized_inplace, rms_norm_inplace, rms_norm_into,
-    rms_norm_unweighted_inplace, rms_norm_unweighted_into, scale_f32_slice, CpuIsa,
+    detect_cpu_isa, dot_f32_slice, rms_norm_inplace, rms_norm_into, rms_norm_unweighted_inplace,
+    rms_norm_unweighted_into, scale_f32_slice, CpuIsa,
 };
 use super::EngineKind;
 
@@ -6080,7 +6081,7 @@ fn inkling2_flash_attention_head(
         let run_rotated = |q_rot: &mut [f32], out_rot: &mut [f32]| -> Result<()> {
             q_rot.fill(0.0);
             q_rot[..head_dim].copy_from_slice(q_head);
-            fwht_normalized_inplace(q_rot, rot_block_size)?;
+            fwht_normalized_inplace_simd(q_rot, rot_block_size, isa)?;
             out_rot.fill(0.0);
 
             for past in valid_range {
@@ -6118,7 +6119,7 @@ fn inkling2_flash_attention_head(
 
             if l_sum > 0.0 {
                 scale_f32_slice(out_rot, 1.0 / l_sum, isa);
-                fwht_normalized_inplace(out_rot, rot_block_size)?;
+                fwht_normalized_inplace_simd(out_rot, rot_block_size, isa)?;
                 out_head.copy_from_slice(&out_rot[..head_dim]);
             } else {
                 out_head.fill(0.0);
@@ -8795,7 +8796,10 @@ mod tests {
             KvPrecision::F32,
             KvPrecision::F16,
             KvPrecision::Q8_0,
+            KvPrecision::GsqQ4_0,
             KvPrecision::RotatedQ4_0,
+            KvPrecision::RotatedQ4K2V,
+            KvPrecision::RotatedQ2_0,
         ] {
             for &(head_dim, window_opt, total_tokens) in &[
                 (32usize, None, 20usize),

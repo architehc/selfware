@@ -2167,48 +2167,47 @@ fn test_max_tool_result_tokens_scales_with_context() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn test_large_file_read_preserved_on_200k_context_and_spill_inspection_never_respills() {
     let dir = tempfile::tempdir().unwrap();
-    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path().to_path_buf());
+    crate::tools::workspace_root::scope(root, async {
+        // 1. On a 262k context window, a ~60k-token file_read fits max_tool_result_tokens (131k)
+        //    and is NOT destroyed into a 150-line spill preview.
+        let mut big_cfg = test_config("http://127.0.0.1:1/v1".to_string());
+        big_cfg.context_length = 262_144;
+        let mut big_agent = Agent::new(big_cfg).await.unwrap();
+        big_agent.max_context_tokens = 250_000;
+        let big_content = (1..=3_000)
+            .map(|i| format!("pub fn fn_{i}() -> usize {{ {i} + 1000 }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let big_json = serde_json::json!({
+            "path": "src/big.rs",
+            "content": big_content,
+            "total_lines": 3_000
+        })
+        .to_string();
+        let tokens = crate::token_count::estimate_content_tokens(&big_json);
+        assert!(tokens > 50_000 && tokens < max_tool_result_tokens(250_000));
+        big_agent
+            .push_tool_result_message(
+                true,
+                "c_big",
+                "file_read",
+                r#"{"path":"src/big.rs"}"#,
+                true,
+                &big_json,
+            )
+            .await;
+        let stored_big = big_agent.messages.last().unwrap().content.text_all();
+        assert!(
+            !stored_big.contains("[SUMMARY —"),
+            "200k+ context must not spill a ~{tokens}-token file_read: {stored_big:.200}"
+        );
 
-    // 1. On a 262k context window, a ~60k-token file_read fits max_tool_result_tokens (131k)
-    //    and is NOT destroyed into a 150-line spill preview.
-    let mut big_cfg = test_config("http://127.0.0.1:1/v1".to_string());
-    big_cfg.context_length = 262_144;
-    let mut big_agent = Agent::new(big_cfg).await.unwrap();
-    big_agent.max_context_tokens = 250_000;
-    let big_content = (1..=3_000)
-        .map(|i| format!("pub fn fn_{i}() -> usize {{ {i} + 1000 }}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let big_json = serde_json::json!({
-        "path": "src/big.rs",
-        "content": big_content,
-        "total_lines": 3_000
-    })
-    .to_string();
-    let tokens = crate::token_count::estimate_content_tokens(&big_json);
-    assert!(tokens > 50_000 && tokens < max_tool_result_tokens(250_000));
-    big_agent
-        .push_tool_result_message(
-            true,
-            "c_big",
-            "file_read",
-            r#"{"path":"src/big.rs"}"#,
-            true,
-            &big_json,
-        )
-        .await;
-    let stored_big = big_agent.messages.last().unwrap().content.text_all();
-    assert!(
-        !stored_big.contains("[SUMMARY —"),
-        "200k+ context must not spill a ~{tokens}-token file_read: {stored_big:.200}"
-    );
-
-    // 2. Inspecting `.selfware/tool_results/*.json` via file_read never triggers a second spill
-    //    and paginates single-line spilled JSON cleanly.
-    let raw_spill = serde_json::json!({
+        // 2. Inspecting `.selfware/tool_results/*.json` via file_read never triggers a second spill
+        //    and paginates single-line spilled JSON cleanly.
+        let raw_spill = serde_json::json!({
         "stdout": (1..=1_500)
             .map(|i| format!("build line {i}: compiling crate module_{i} with extra padding text"))
             .collect::<Vec<_>>()
@@ -2217,87 +2216,89 @@ async fn test_large_file_read_preserved_on_200k_context_and_spill_inspection_nev
         "exit_code": 1
     })
     .to_string();
-    let summary = summarize_and_spill("shell_exec", "orig_call", &raw_spill, 40_000).await;
-    assert!(summary.contains(".selfware/tool_results/"));
+        let summary = summarize_and_spill("shell_exec", "orig_call", &raw_spill, 40_000).await;
+        assert!(summary.contains(".selfware/tool_results/"));
 
-    let spill_dir = dir.path().join(TOOL_RESULTS_DIR);
-    let entries: Vec<_> = std::fs::read_dir(&spill_dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    assert_eq!(entries.len(), 1, "expected exactly 1 spill file initially");
-    let spill_rel = format!(
-        ".selfware/tool_results/{}",
-        entries[0].file_name().unwrap().to_string_lossy()
-    );
+        let spill_dir = dir.path().join(TOOL_RESULTS_DIR);
+        let entries: Vec<_> = std::fs::read_dir(&spill_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 1, "expected exactly 1 spill file initially");
+        let spill_rel = format!(
+            ".selfware/tool_results/{}",
+            entries[0].file_name().unwrap().to_string_lossy()
+        );
 
-    let mut small_cfg = test_config("http://127.0.0.1:1/v1".to_string());
-    small_cfg.context_length = 16_384;
-    let mut small_agent = Agent::new(small_cfg).await.unwrap();
-    small_agent.max_context_tokens = 16_384;
+        let mut small_cfg = test_config("http://127.0.0.1:1/v1".to_string());
+        small_cfg.context_length = 16_384;
+        let mut small_agent = Agent::new(small_cfg).await.unwrap();
+        small_agent.max_context_tokens = 16_384;
 
-    // Simulate file_read returning the single-line spill JSON (over 8,192-token budget).
-    let read_result = serde_json::json!({
-        "path": spill_rel,
-        "content": raw_spill,
-        "total_lines": 1
+        // Simulate file_read returning the single-line spill JSON (over 8,192-token budget).
+        let read_result = serde_json::json!({
+            "path": spill_rel,
+            "content": raw_spill,
+            "total_lines": 1
+        })
+        .to_string();
+        small_agent
+            .push_tool_result_message(
+                true,
+                "c_inspect_1",
+                "file_read",
+                &serde_json::json!({"path": spill_rel}).to_string(),
+                true,
+                &read_result,
+            )
+            .await;
+        let stored_inspect = small_agent.messages.last().unwrap().content.text_all();
+        assert!(
+            !stored_inspect.contains("[SUMMARY —"),
+            "reading .selfware/tool_results/ must NOT re-spill"
+        );
+        let parsed_inspect: serde_json::Value = serde_json::from_str(&stored_inspect).unwrap();
+        assert_eq!(parsed_inspect["spill_inspection"], true);
+        assert!(parsed_inspect["content"]
+            .as_str()
+            .unwrap()
+            .contains("FINAL_BUILD_ERROR"));
+
+        // Simulate ranged inspection `[2, 5]` where FileRead hit EOF on line 1 (`content: ""`).
+        let ranged_result = serde_json::json!({
+            "path": spill_rel,
+            "content": "",
+            "total_lines": 1
+        })
+        .to_string();
+        small_agent
+            .push_tool_result_message(
+                true,
+                "c_inspect_2",
+                "file_read",
+                &serde_json::json!({"path": spill_rel, "line_range": [2, 5]}).to_string(),
+                true,
+                &ranged_result,
+            )
+            .await;
+        let stored_ranged = small_agent.messages.last().unwrap().content.text_all();
+        let parsed_ranged: serde_json::Value = serde_json::from_str(&stored_ranged).unwrap();
+        assert!(
+            !parsed_ranged["content"].as_str().unwrap().is_empty(),
+            "ranged inspection of single-line spill JSON must return formatted lines"
+        );
+
+        let entries_after: Vec<_> = std::fs::read_dir(&spill_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(
+            entries_after.len(),
+            1,
+            "no new spill files may be written when inspecting .selfware/tool_results/"
+        );
     })
-    .to_string();
-    small_agent
-        .push_tool_result_message(
-            true,
-            "c_inspect_1",
-            "file_read",
-            &serde_json::json!({"path": spill_rel}).to_string(),
-            true,
-            &read_result,
-        )
-        .await;
-    let stored_inspect = small_agent.messages.last().unwrap().content.text_all();
-    assert!(
-        !stored_inspect.contains("[SUMMARY —"),
-        "reading .selfware/tool_results/ must NOT re-spill"
-    );
-    let parsed_inspect: serde_json::Value = serde_json::from_str(&stored_inspect).unwrap();
-    assert_eq!(parsed_inspect["spill_inspection"], true);
-    assert!(parsed_inspect["content"]
-        .as_str()
-        .unwrap()
-        .contains("FINAL_BUILD_ERROR"));
-
-    // Simulate ranged inspection `[2, 5]` where FileRead hit EOF on line 1 (`content: ""`).
-    let ranged_result = serde_json::json!({
-        "path": spill_rel,
-        "content": "",
-        "total_lines": 1
-    })
-    .to_string();
-    small_agent
-        .push_tool_result_message(
-            true,
-            "c_inspect_2",
-            "file_read",
-            &serde_json::json!({"path": spill_rel, "line_range": [2, 5]}).to_string(),
-            true,
-            &ranged_result,
-        )
-        .await;
-    let stored_ranged = small_agent.messages.last().unwrap().content.text_all();
-    let parsed_ranged: serde_json::Value = serde_json::from_str(&stored_ranged).unwrap();
-    assert!(
-        !parsed_ranged["content"].as_str().unwrap().is_empty(),
-        "ranged inspection of single-line spill JSON must return formatted lines"
-    );
-
-    let entries_after: Vec<_> = std::fs::read_dir(&spill_dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    assert_eq!(
-        entries_after.len(),
-        1,
-        "no new spill files may be written when inspecting .selfware/tool_results/"
-    );
+    .await;
 }
 
 // =========================================================================

@@ -5,6 +5,7 @@
 pub(crate) mod args;
 mod bench_cmd;
 pub(crate) mod engine_cmd;
+pub(crate) mod guide_cmd;
 pub(crate) mod headless;
 #[cfg(feature = "self-improvement")]
 mod improve_cmd;
@@ -230,6 +231,7 @@ fn should_skip_calibration(cli: &Cli, config: &Config) -> bool {
                 | Commands::Engine { .. }
                 | Commands::Models { .. }
                 | Commands::Mobile { .. }
+                | Commands::Guide { .. }
         )
     );
     if is_diagnostic {
@@ -1001,6 +1003,33 @@ pub async fn run() -> Result<()> {
     if let Some(Commands::Mobile { command }) = &cli.command {
         return mobile_cmd::run_mobile_command(command).await;
     }
+    if let Some(Commands::Guide {
+        models,
+        tour,
+        disk,
+        clean,
+        use_model,
+        yes,
+        json,
+    }) = &cli.command
+    {
+        let active_model = guide_cmd::peek_configured_model_id(cli.config.as_deref());
+        let opts = guide_cmd::GuideCliOptions {
+            models_only: *models,
+            tour_only: *tour,
+            disk_only: *disk,
+            clean_target: clean.clone(),
+            use_model: use_model.clone(),
+            yes: *yes,
+            json: *json
+                || matches!(
+                    cli.output_format,
+                    HeadlessOutputFormat::Json | HeadlessOutputFormat::StreamJson
+                ),
+            config_path: cli.config.as_ref().map(std::path::PathBuf::from),
+        };
+        return guide_cmd::run_guide_cli(opts, active_model.as_deref()).await;
+    }
 
     // Recovery must remain reachable even when the selected configuration
     // cannot be parsed or trusted. Load it only for the diagnostic branch.
@@ -1118,6 +1147,7 @@ pub async fn run() -> Result<()> {
             cli.command,
             Some(
                 Commands::Boot { .. }
+                    | Commands::Guide { .. }
                     | Commands::Init { .. }
                     | Commands::Config { .. }
                     | Commands::Trust { .. }
@@ -2845,6 +2875,33 @@ pub(crate) async fn run_live_agent_tui_input_loop(
                     }
                     if input == "/mcp" {
                         log_line(mcp_servers_text(agent.config()));
+                        continue;
+                    }
+                    if input == "/guide" || input.starts_with("/guide ") {
+                        let sub = input.strip_prefix("/guide").map(str::trim).unwrap_or("");
+                        if let Some(slug_arg) = guide_cmd::parse_guide_use_subcommand(sub) {
+                            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
+                                message: format!(
+                                    "🦊 Activating `{slug_arg}` via pure-Rust engine…"
+                                ),
+                            });
+                            match guide_cmd::guide_use_model_for_agent(agent, &slug_arg).await {
+                                Ok((outcome, summary)) => {
+                                    if let Ok(mut state) = bridge_shared_state.lock() {
+                                        state.model = outcome.entry.model_id.to_string();
+                                        state.connected = true;
+                                    }
+                                    let _ = bridge_event_tx
+                                        .send(crate::ui::tui::TuiEvent::RunOutcome { summary });
+                                }
+                                Err(e) => {
+                                    log_line(format!("⚠️ {e}"));
+                                }
+                            }
+                        } else {
+                            let active = agent.config().model.clone();
+                            log_line(guide_cmd::guide_slash_text(sub, Some(&active)).await);
+                        }
                         continue;
                     }
                     if input == "/mobile" || input.starts_with("/mobile ") {
@@ -4950,10 +5007,36 @@ max_recovery_attempts = 3
             template,
             scaffold,
             with_boot_assistant,
+            guide,
         } => {
-            tokio::task::spawn_blocking(move || init_wizard::run_init_wizard(template, scaffold))
+            if guide {
+                let active = Some(config.model.as_str());
+                guide_cmd::run_guide_cli(
+                    guide_cmd::GuideCliOptions {
+                        config_path: config_path.as_ref().map(std::path::PathBuf::from),
+                        ..Default::default()
+                    },
+                    active,
+                )
+                .await?;
+            } else {
+                let launch_guide = tokio::task::spawn_blocking(move || {
+                    init_wizard::run_init_wizard_or_guide(template, scaffold)
+                })
                 .await
                 .map_err(|e| anyhow::anyhow!("Task panicked: {}", e))??;
+                if launch_guide {
+                    let active = Some(config.model.as_str());
+                    guide_cmd::run_guide_cli(
+                        guide_cmd::GuideCliOptions {
+                            config_path: config_path.as_ref().map(std::path::PathBuf::from),
+                            ..Default::default()
+                        },
+                        active,
+                    )
+                    .await?;
+                }
+            }
             if with_boot_assistant {
                 // Fetch the tiny Q&A model now so `selfware boot --chat` works
                 // offline later. A download failure must not fail `init` —
@@ -5136,8 +5219,13 @@ max_recovery_attempts = 3
         Commands::Tasks { .. } | Commands::Task { .. } | Commands::Agents { .. } => {
             unreachable!("lifecycle views are handled before Config::load");
         }
-        Commands::Engine { .. } | Commands::Models { .. } | Commands::Mobile { .. } => {
-            unreachable!("engine, models, and mobile commands are handled before Config::load");
+        Commands::Engine { .. }
+        | Commands::Models { .. }
+        | Commands::Mobile { .. }
+        | Commands::Guide { .. } => {
+            unreachable!(
+                "engine, models, mobile, and guide commands are handled before Config::load"
+            );
         }
 
         Commands::Skill { command } => {

@@ -60,6 +60,7 @@ pub const BONSAI_27B_MODEL_ID: &str = "ternary-bonsai-2.5-27b-ptq1";
 pub const BONSAI_CTX_16K: usize = 16_384;
 pub const BONSAI_CTX_32K: usize = 32_768;
 pub const BONSAI_CTX_64K: usize = 65_536;
+pub const BONSAI_CTX_128K: usize = 131_072;
 
 /// ISTA-DASLab Inkling-2-Mini GSQ-RCO (`ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF` `Q2_K_XL`) —
 /// 9.12 GiB looped sparse MoE (24->48 layers, 128E/8A, 3.00 bpw across 15 upstream GGUF
@@ -3043,9 +3044,121 @@ where
     cfg
 }
 
+/// Recommend the optimal sub-byte compressed [`crate::engine::KvPrecision`]
+/// (`GsqQ4_0` Group-Salient Quantization or `TurboQuant` `RotatedQ4K2V` /
+/// `RotatedQ2_0`) for a curated local model at `ctx_size`.
+pub fn recommended_compressed_kv_for_model(
+    model_id: &str,
+    ctx_size: usize,
+) -> crate::engine::KvPrecision {
+    use crate::engine::KvPrecision;
+
+    let lower = model_id.trim().to_ascii_lowercase();
+    if lower == "boot-assistant"
+        || lower.contains("boot-assistant")
+        || lower.contains("functiongemma")
+    {
+        KvPrecision::RotatedQ4K2V
+    } else if lower.starts_with("lfm3") && lower.contains("slq") {
+        if ctx_size >= LFM3_CTX_256K {
+            KvPrecision::RotatedQ4K2V
+        } else {
+            KvPrecision::GsqQ4_0
+        }
+    } else if lower.starts_with("lfm3") {
+        if ctx_size >= LFM3_CTX_256K {
+            KvPrecision::RotatedQ2_0
+        } else {
+            KvPrecision::RotatedQ4K2V
+        }
+    } else if lower.contains("bonsai") || lower.contains("ptq1") {
+        if ctx_size > BONSAI_CTX_32K {
+            KvPrecision::RotatedQ4K2V
+        } else {
+            KvPrecision::GsqQ4_0
+        }
+    } else if lower.contains("inkling") {
+        if ctx_size > INKLING_CTX_64K {
+            KvPrecision::RotatedQ4K2V
+        } else {
+            KvPrecision::GsqQ4_0
+        }
+    } else {
+        KvPrecision::GsqQ4_0
+    }
+}
+
+/// Resolve the adaptive expanded context window and compressed
+/// [`crate::engine::KvPrecision`] unlocked by `GSQ-Q4` / `TurboQuant` for
+/// `spec` given measured `usable_ram_mb` (always staying within each model's
+/// verified GGUF `n_ctx_train` ceiling).
+pub fn adaptive_compressed_context_for_spec(
+    spec: &BootModelSpec,
+    usable_ram_mb: u64,
+    ram_measured: bool,
+) -> (usize, crate::engine::KvPrecision) {
+    use crate::engine::KvPrecision;
+
+    if !ram_measured {
+        let base_ctx = resolve_boot_model_context(Some(spec.id), None);
+        return (
+            base_ctx,
+            recommended_compressed_kv_for_model(spec.id, base_ctx),
+        );
+    }
+
+    match spec.id {
+        "boot-assistant" => (FUNCTIONGEMMA_CTX_32K, KvPrecision::RotatedQ4K2V),
+        "lfm3-1.7b-gsq-1gb" => {
+            if usable_ram_mb >= 2_040 {
+                (LFM3_CTX_256K, KvPrecision::RotatedQ2_0)
+            } else if usable_ram_mb >= 1_720 {
+                (LFM3_CTX_128K, KvPrecision::RotatedQ4K2V)
+            } else {
+                (LFM3_CTX_64K, KvPrecision::RotatedQ4K2V)
+            }
+        }
+        "lfm3-1.7b-gsq-slq" => {
+            if usable_ram_mb >= 2_610 {
+                (LFM3_CTX_256K, KvPrecision::RotatedQ4K2V)
+            } else if usable_ram_mb >= 2_280 {
+                (LFM3_CTX_128K, KvPrecision::GsqQ4_0)
+            } else {
+                (LFM3_CTX_64K, KvPrecision::GsqQ4_0)
+            }
+        }
+        BONSAI_27B_MODEL_ID => {
+            if usable_ram_mb >= 8_400 {
+                (BONSAI_CTX_128K, KvPrecision::RotatedQ4K2V)
+            } else if usable_ram_mb >= 7_700 {
+                (BONSAI_CTX_64K, KvPrecision::RotatedQ4K2V)
+            } else {
+                (BONSAI_CTX_32K, KvPrecision::GsqQ4_0)
+            }
+        }
+        INKLING_2_MINI_MODEL_ID => {
+            if usable_ram_mb >= 11_600 {
+                (INKLING_CTX_128K, KvPrecision::RotatedQ4K2V)
+            } else if usable_ram_mb >= 11_450 {
+                (INKLING_CTX_64K, KvPrecision::GsqQ4_0)
+            } else {
+                (INKLING_CTX_32K, KvPrecision::GsqQ4_0)
+            }
+        }
+        _ => {
+            let base_ctx = resolve_boot_model_context(Some(spec.id), None);
+            (
+                base_ctx,
+                recommended_compressed_kv_for_model(spec.id, base_ctx),
+            )
+        }
+    }
+}
+
 /// Resolve an optional explicit [`crate::engine::KvPrecision`] override from
-/// `SELFWARE_KV_PRECISION` (`auto` -> `None`, `q4_rot`/`q4_0` -> `RotatedQ4_0`,
-/// `q8_0` -> `Q8_0`, `f16` -> `F16`, `f32` -> `F32`).
+/// `SELFWARE_KV_PRECISION` (`auto` -> `None`, `gsq` -> `GsqQ4_0`,
+/// `turboquant`/`q4k2v` -> `RotatedQ4K2V`, `q2_rot` -> `RotatedQ2_0`,
+/// `q4_rot`/`q4_0` -> `RotatedQ4_0`, `q8_0` -> `Q8_0`, `f16` -> `F16`, `f32` -> `F32`).
 pub(crate) fn resolve_kv_precision_override_from<F>(lookup: F) -> Option<crate::engine::KvPrecision>
 where
     F: Fn(&str) -> Option<String>,
@@ -3127,7 +3240,14 @@ pub(crate) async fn spawn_native_boot_server_with_provenance(
 ) -> Result<String> {
     shutdown_native_boot_server_async().await;
     let path_owned = model_path.to_path_buf();
-    let kv_override = resolve_kv_precision_override_from(|k| std::env::var(k).ok());
+    let kv_override = match std::env::var("SELFWARE_KV_PRECISION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => resolve_kv_precision_override_from(|_| Some(raw.clone())),
+        None => Some(recommended_compressed_kv_for_model(alias, effective_ctx)),
+    };
     let server_config = resolve_native_boot_server_config_from(|k| std::env::var(k).ok());
     let engine = tokio::task::spawn_blocking(move || -> Result<Box<dyn crate::engine::NativeCausalModel>> {
         let pf = crate::engine::inspect_gguf_file(&path_owned)?;

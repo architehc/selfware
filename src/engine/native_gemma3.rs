@@ -40,7 +40,7 @@ use super::gguf_loader::{
     RopeTableCache, SamplingScratch, SplitMix64, DEFAULT_ROPE_CACHE_MAX_POS,
 };
 use super::gguf_preflight::GgmlType;
-use super::gpu_metal::{kv_q4_rot_head_bytes, MetalBuffer, MetalComputeBackend, MetalWeightRegion};
+use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{
     dequantize_row, matvec_batch_q8_0, matvec_batch_q8_0_with_acts, matvec_rows_q8_0,
@@ -2308,16 +2308,20 @@ fn metal_range_within_single_chunk(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Gemma3MetalKvPrecision {
     F16,
+    GsqQ4_0,
     RotatedQ4_0,
+    RotatedQ4K2V,
+    RotatedQ2_0,
 }
 
 impl Gemma3MetalKvPrecision {
     #[inline]
     fn from_kv_precision(precision: KvPrecision) -> Self {
         match precision {
-            KvPrecision::RotatedQ4_0 | KvPrecision::RotatedQ4K2V | KvPrecision::RotatedQ2_0 => {
-                Self::RotatedQ4_0
-            }
+            KvPrecision::GsqQ4_0 => Self::GsqQ4_0,
+            KvPrecision::RotatedQ4_0 => Self::RotatedQ4_0,
+            KvPrecision::RotatedQ4K2V => Self::RotatedQ4K2V,
+            KvPrecision::RotatedQ2_0 => Self::RotatedQ2_0,
             KvPrecision::F32 | KvPrecision::F16 | KvPrecision::Q8_0 => Self::F16,
         }
     }
@@ -2326,28 +2330,29 @@ impl Gemma3MetalKvPrecision {
     fn as_kv_precision(self) -> KvPrecision {
         match self {
             Self::F16 => KvPrecision::F16,
+            Self::GsqQ4_0 => KvPrecision::GsqQ4_0,
             Self::RotatedQ4_0 => KvPrecision::RotatedQ4_0,
+            Self::RotatedQ4K2V => KvPrecision::RotatedQ4K2V,
+            Self::RotatedQ2_0 => KvPrecision::RotatedQ2_0,
         }
     }
 
     #[inline]
-    fn use_q4_rot(self) -> bool {
-        matches!(self, Self::RotatedQ4_0)
+    fn is_compressed(self) -> bool {
+        !matches!(self, Self::F16)
     }
 
     #[inline]
-    fn bytes_per_head(self, head_dim: usize) -> usize {
-        match self {
-            Self::F16 => head_dim.saturating_mul(std::mem::size_of::<u16>()),
-            Self::RotatedQ4_0 => kv_q4_rot_head_bytes(head_dim),
-        }
+    fn kv_head_bytes(self, head_dim: usize) -> (usize, usize) {
+        self.as_kv_precision().kv_head_byte_sizes(head_dim)
     }
 }
 
 struct Gemma3MetalLayerKv {
     is_global: bool,
     kv_capacity: usize,
-    buf_bytes: usize,
+    k_buf_bytes: usize,
+    v_buf_bytes: usize,
     k_cache: Option<MetalBuffer>,
     v_cache: Option<MetalBuffer>,
 }
@@ -2577,7 +2582,7 @@ impl Gemma3MetalDecodeState {
 
         // 3. Measured per-layer GPU KV capacity & working-set check (AGENTS.md Rule 4).
         let kv_precision = Gemma3MetalKvPrecision::from_kv_precision(chosen_precision);
-        let bytes_per_head = kv_precision.bytes_per_head(config.head_dim_k);
+        let (k_head_bytes, v_head_bytes) = kv_precision.kv_head_bytes(config.head_dim_k);
         let info = metal.device_info();
         let mut gpu_layers = Vec::with_capacity(config.n_layers);
         let mut total_kv_bytes = 0u64;
@@ -2589,24 +2594,33 @@ impl Gemma3MetalDecodeState {
             } else {
                 config.sliding_window.min(config.max_context)
             };
-            let buf_bytes = kv_capacity
+            let k_buf_bytes = kv_capacity
                 .checked_mul(config.n_head_kv)
-                .and_then(|n| n.checked_mul(bytes_per_head))
-                .ok_or_else(|| anyhow::anyhow!("Gemma3 GPU KV buffer byte size overflow"))?;
-            if info.max_buffer_length > 0 && (buf_bytes as u64) > info.max_buffer_length {
+                .and_then(|n| n.checked_mul(k_head_bytes))
+                .ok_or_else(|| anyhow::anyhow!("Gemma3 GPU K buffer byte size overflow"))?;
+            let v_buf_bytes = kv_capacity
+                .checked_mul(config.n_head_kv)
+                .and_then(|n| n.checked_mul(v_head_bytes))
+                .ok_or_else(|| anyhow::anyhow!("Gemma3 GPU V buffer byte size overflow"))?;
+            let max_buf_bytes = k_buf_bytes.max(v_buf_bytes);
+            if info.max_buffer_length > 0 && (max_buf_bytes as u64) > info.max_buffer_length {
                 tracing::debug!(
                     layer = l,
-                    buf_bytes,
+                    k_buf_bytes,
+                    v_buf_bytes,
                     max_buffer_length = info.max_buffer_length,
                     "Gemma3 Metal single-CB disabled: per-layer GPU KV buffer exceeds maxBufferLength"
                 );
                 return Ok(None);
             }
-            total_kv_bytes = total_kv_bytes.saturating_add((buf_bytes as u64).saturating_mul(2));
+            total_kv_bytes = total_kv_bytes
+                .saturating_add(k_buf_bytes as u64)
+                .saturating_add(v_buf_bytes as u64);
             gpu_layers.push(Gemma3MetalLayerKv {
                 is_global,
                 kv_capacity,
-                buf_bytes,
+                k_buf_bytes,
+                v_buf_bytes,
                 k_cache: None,
                 v_cache: None,
             });
@@ -2676,8 +2690,11 @@ impl Gemma3MetalDecodeState {
                 layer.k_cache = Some(match self.kv_precision {
                     Gemma3MetalKvPrecision::F16 => metal
                         .alloc_shared_f16(layer.kv_capacity * self.n_head_kv * self.head_dim)?,
-                    Gemma3MetalKvPrecision::RotatedQ4_0 => {
-                        metal.alloc_shared_bytes(layer.buf_bytes)?
+                    Gemma3MetalKvPrecision::GsqQ4_0
+                    | Gemma3MetalKvPrecision::RotatedQ4_0
+                    | Gemma3MetalKvPrecision::RotatedQ4K2V
+                    | Gemma3MetalKvPrecision::RotatedQ2_0 => {
+                        metal.alloc_shared_bytes(layer.k_buf_bytes)?
                     }
                 });
             }
@@ -2685,8 +2702,11 @@ impl Gemma3MetalDecodeState {
                 layer.v_cache = Some(match self.kv_precision {
                     Gemma3MetalKvPrecision::F16 => metal
                         .alloc_shared_f16(layer.kv_capacity * self.n_head_kv * self.head_dim)?,
-                    Gemma3MetalKvPrecision::RotatedQ4_0 => {
-                        metal.alloc_shared_bytes(layer.buf_bytes)?
+                    Gemma3MetalKvPrecision::GsqQ4_0
+                    | Gemma3MetalKvPrecision::RotatedQ4_0
+                    | Gemma3MetalKvPrecision::RotatedQ4K2V
+                    | Gemma3MetalKvPrecision::RotatedQ2_0 => {
+                        metal.alloc_shared_bytes(layer.v_buf_bytes)?
                     }
                 });
             }
@@ -2859,7 +2879,8 @@ impl Gemma3MetalDecodeState {
 
     fn kv_stats(&self, config: &Gemma3Config) -> KvCacheStats {
         let precision = self.kv_precision.as_kv_precision();
-        let bytes_per_head = self.kv_precision.bytes_per_head(config.head_dim_k);
+        let (k_head_bytes, v_head_bytes) = self.kv_precision.kv_head_bytes(config.head_dim_k);
+        let pair_head_bytes = k_head_bytes.saturating_add(v_head_bytes);
         let mut allocated_bytes = 0usize;
         let mut logical_f32_bytes = 0usize;
         let mut swa_saved_bytes = 0usize;
@@ -2890,9 +2911,8 @@ impl Gemma3MetalDecodeState {
             if !layer.is_global {
                 let evicted = self.gpu_seq_len.saturating_sub(layer.kv_capacity);
                 let saved = evicted
-                    .saturating_mul(2)
                     .saturating_mul(config.n_head_kv)
-                    .saturating_mul(bytes_per_head);
+                    .saturating_mul(pair_head_bytes);
                 swa_saved_bytes = swa_saved_bytes.saturating_add(saved);
             }
         }
@@ -4053,7 +4073,8 @@ impl NativeGemma3Engine {
         let rms_eps = self.config.rms_eps;
         let attn_scale = 1.0f32 / self.config.query_pre_attn_scalar.sqrt();
         let attn_cap = self.config.attn_logit_softcapping;
-        let use_q4_rot = md.kv_precision.use_q4_rot();
+        let kv_prec = md.kv_precision.as_kv_precision();
+        let is_compressed = md.kv_precision.is_compressed();
 
         // 1. Dequantize token embedding directly into shared UMA `md.x` + Gemma 3 sqrt(n_embd) scale.
         let tok_idx = token_id as usize;
@@ -4135,7 +4156,8 @@ impl NativeGemma3Engine {
             } else {
                 (self.config.rope_freq_base_local, 1.0f32)
             };
-            batch.encode_gemma3_qkv_prep_and_kv_write(
+            batch.encode_gemma3_qkv_prep_and_kv_write_precision(
+                kv_prec,
                 &md.q,
                 0,
                 &md.k,
@@ -4161,18 +4183,18 @@ impl NativeGemma3Engine {
                 gpu_layer.kv_capacity,
                 rms_eps,
                 false,
-                use_q4_rot,
             )?;
             batch.memory_barrier()?;
 
-            // 2d. GPU FlashAttention-2 decode (F16 or 4-bit RotatedQ4_0).
+            // 2d. GPU FlashAttention-2 decode (F16 or GSQ / TurboQuant compressed KV).
             let start_pos = if gpu_layer.is_global {
                 0
             } else {
                 end_pos.saturating_sub(gpu_layer.kv_capacity)
             };
-            if use_q4_rot {
-                batch.encode_flash_attn_decode_q4_rot(
+            if is_compressed {
+                batch.encode_flash_attn_decode_compressed(
+                    kv_prec,
                     &md.q,
                     0,
                     k_cache,
@@ -4419,7 +4441,8 @@ impl NativeGemma3Engine {
         let rms_eps = self.config.rms_eps;
         let attn_scale = 1.0f32 / self.config.query_pre_attn_scalar.sqrt();
         let attn_cap = self.config.attn_logit_softcapping;
-        let use_q4_rot = md.kv_precision.use_q4_rot();
+        let kv_prec = md.kv_precision.as_kv_precision();
+        let is_compressed = md.kv_precision.is_compressed();
         let f32_bytes = std::mem::size_of::<f32>();
 
         // 1. Dequantize all B token embeddings directly into UMA `pf.x` + sqrt(n_embd) scale.
@@ -4526,7 +4549,8 @@ impl NativeGemma3Engine {
             if can_batch_kv {
                 for t in 0..batch_size {
                     let pos = start_pos + t;
-                    batch.encode_gemma3_qkv_prep_and_kv_write(
+                    batch.encode_gemma3_qkv_prep_and_kv_write_precision(
+                        kv_prec,
                         &pf.q,
                         t * q_dim * f32_bytes,
                         &pf.k,
@@ -4552,7 +4576,6 @@ impl NativeGemma3Engine {
                         gpu_layer.kv_capacity,
                         rms_eps,
                         false,
-                        use_q4_rot,
                     )?;
                 }
                 batch.memory_barrier()?;
@@ -4564,8 +4587,9 @@ impl NativeGemma3Engine {
                     } else {
                         end_pos.saturating_sub(gpu_layer.kv_capacity)
                     };
-                    if use_q4_rot {
-                        batch.encode_flash_attn_decode_q4_rot(
+                    if is_compressed {
+                        batch.encode_flash_attn_decode_compressed(
+                            kv_prec,
                             &pf.q,
                             t * q_dim * f32_bytes,
                             k_cache,
@@ -4612,7 +4636,8 @@ impl NativeGemma3Engine {
                     let pos = start_pos + t;
                     let end_pos = pos + 1;
                     let attn_start = end_pos.saturating_sub(gpu_layer.kv_capacity);
-                    batch.encode_gemma3_qkv_prep_and_kv_write(
+                    batch.encode_gemma3_qkv_prep_and_kv_write_precision(
+                        kv_prec,
                         &pf.q,
                         t * q_dim * f32_bytes,
                         &pf.k,
@@ -4638,11 +4663,11 @@ impl NativeGemma3Engine {
                         gpu_layer.kv_capacity,
                         rms_eps,
                         false,
-                        use_q4_rot,
                     )?;
                     batch.memory_barrier()?;
-                    if use_q4_rot {
-                        batch.encode_flash_attn_decode_q4_rot(
+                    if is_compressed {
+                        batch.encode_flash_attn_decode_compressed(
+                            kv_prec,
                             &pf.q,
                             t * q_dim * f32_bytes,
                             k_cache,

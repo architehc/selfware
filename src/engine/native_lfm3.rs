@@ -48,7 +48,7 @@ use super::gguf_loader::{
     DEFAULT_ROPE_CACHE_MAX_POS,
 };
 use super::gguf_preflight::GgmlType;
-use super::gpu_metal::{kv_q4_rot_head_bytes, MetalBuffer, MetalComputeBackend, MetalWeightRegion};
+use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{
     dequantize_row, matvec_batch_q8_0, matvec_batch_q8_0_with_acts, matvec_rows_q8_0,
@@ -2572,9 +2572,18 @@ fn metal_range_within_single_chunk(
 enum Lfm3MetalKvPrecision {
     /// IEEE 754 `half` (`F16`, 2 bytes / element) with FlashAttention-2 decode.
     F16,
+    /// Group-Salient Quantization (`GsqQ4_0`, `42 B / 64`, ~3.05× smaller than
+    /// `F16`) preserving top-2 FP16 outlier channels per 64 dims + FWHT `Q4_0`.
+    GsqQ4_0,
     /// True 4-bit Sylvester-FWHT `RotatedQ4_0` (`18 B / 32`, ~3.56× smaller
     /// than `F16`) with direct 4-bit GPU FlashAttention-2 decode.
     RotatedQ4_0,
+    /// TurboQuant asymmetric 4-bit Key / 2-bit Lloyd-Max Value (`RotatedQ4K2V`,
+    /// ~4.74× smaller than `F16`).
+    RotatedQ4K2V,
+    /// TurboQuant extreme 2-bit Sylvester-FWHT Lloyd-Max (`RotatedQ2_0`,
+    /// ~7.11× smaller than `F16`).
+    RotatedQ2_0,
 }
 
 impl Lfm3MetalKvPrecision {
@@ -2582,23 +2591,29 @@ impl Lfm3MetalKvPrecision {
     /// decode.
     ///
     /// - Hardware-adaptive auto mode (`requested == None`): activates
-    ///   single-CB Metal automatically (`RotatedQ4_0` on tight-RAM plans,
-    ///   `F16` otherwise) and reports the live GPU precision honestly via
+    ///   single-CB Metal automatically (`GsqQ4_0` / `RotatedQ4_0` /
+    ///   `RotatedQ4K2V` / `RotatedQ2_0` on compressed plans, `F16` otherwise)
+    ///   and reports the live GPU precision honestly via
     ///   [`NativeLfm3Engine::kv_stats`].
     /// - Explicit `F16` / `F32`: activates single-CB Metal `F16`.
-    /// - Explicit `RotatedQ4_0`: activates single-CB Metal 4-bit `RotatedQ4_0`.
+    /// - Explicit `GsqQ4_0` / `RotatedQ4_0` / `RotatedQ4K2V` / `RotatedQ2_0`:
+    ///   activates single-CB Metal compressed KV directly on GPU.
     /// - Explicit `Q8_0`: keeps the per-op Metal + CPU `Q8_0` `KvCache` path
     ///   so `kv_stats().precision` remains exact `Q8_0` (`AGENTS.md` Rule 3).
     #[inline]
     fn resolve(requested: Option<KvPrecision>, chosen: KvPrecision) -> Option<Self> {
         match requested {
-            Some(KvPrecision::Q8_0 | KvPrecision::RotatedQ4K2V | KvPrecision::RotatedQ2_0) => None,
+            Some(KvPrecision::Q8_0) => None,
+            Some(KvPrecision::GsqQ4_0) => Some(Self::GsqQ4_0),
             Some(KvPrecision::RotatedQ4_0) => Some(Self::RotatedQ4_0),
+            Some(KvPrecision::RotatedQ4K2V) => Some(Self::RotatedQ4K2V),
+            Some(KvPrecision::RotatedQ2_0) => Some(Self::RotatedQ2_0),
             Some(KvPrecision::F16 | KvPrecision::F32) => Some(Self::F16),
             None => Some(match chosen {
-                KvPrecision::RotatedQ4_0 | KvPrecision::RotatedQ4K2V | KvPrecision::RotatedQ2_0 => {
-                    Self::RotatedQ4_0
-                }
+                KvPrecision::GsqQ4_0 => Self::GsqQ4_0,
+                KvPrecision::RotatedQ4_0 => Self::RotatedQ4_0,
+                KvPrecision::RotatedQ4K2V => Self::RotatedQ4K2V,
+                KvPrecision::RotatedQ2_0 => Self::RotatedQ2_0,
                 KvPrecision::F32 | KvPrecision::F16 | KvPrecision::Q8_0 => Self::F16,
             }),
         }
@@ -2608,21 +2623,21 @@ impl Lfm3MetalKvPrecision {
     fn as_kv_precision(self) -> KvPrecision {
         match self {
             Self::F16 => KvPrecision::F16,
+            Self::GsqQ4_0 => KvPrecision::GsqQ4_0,
             Self::RotatedQ4_0 => KvPrecision::RotatedQ4_0,
+            Self::RotatedQ4K2V => KvPrecision::RotatedQ4K2V,
+            Self::RotatedQ2_0 => KvPrecision::RotatedQ2_0,
         }
     }
 
     #[inline]
-    fn use_q4_rot(self) -> bool {
-        matches!(self, Self::RotatedQ4_0)
+    fn is_compressed(self) -> bool {
+        !matches!(self, Self::F16)
     }
 
     #[inline]
-    fn bytes_per_head(self, head_dim: usize) -> usize {
-        match self {
-            Self::F16 => head_dim.saturating_mul(std::mem::size_of::<u16>()),
-            Self::RotatedQ4_0 => kv_q4_rot_head_bytes(head_dim),
-        }
+    fn kv_head_bytes(self, head_dim: usize) -> (usize, usize) {
+        self.as_kv_precision().kv_head_byte_sizes(head_dim)
     }
 }
 
@@ -2635,7 +2650,8 @@ struct Lfm3MetalAttnLayer {
     n_head_kv: usize,
     is_swa: bool,
     kv_capacity: usize,
-    buf_bytes: usize,
+    k_buf_bytes: usize,
+    v_buf_bytes: usize,
     k_cache: Option<MetalBuffer>,
     v_cache: Option<MetalBuffer>,
     custom_inv_freq: Option<MetalBuffer>,
@@ -2882,7 +2898,7 @@ impl Lfm3MetalDecodeState {
         }
 
         // 3. Measured GPU working-set budget check (AGENTS.md Rule 4).
-        let bytes_per_head = kv_precision.bytes_per_head(config.head_dim_k);
+        let (k_head_bytes, v_head_bytes) = kv_precision.kv_head_bytes(config.head_dim_k);
         let info = metal.device_info();
         let d_conv = config.shortconv_l_cache - 1;
         let sc_state_elems = d_conv
@@ -2905,21 +2921,29 @@ impl Lfm3MetalDecodeState {
                     } else {
                         config.max_context
                     };
-                    let buf_bytes = kv_capacity
+                    let k_buf_bytes = kv_capacity
                         .checked_mul(attn.n_head_kv)
-                        .and_then(|n| n.checked_mul(bytes_per_head))
-                        .ok_or_else(|| anyhow::anyhow!("LFM3 GPU KV buffer byte size overflow"))?;
-                    if info.max_buffer_length > 0 && (buf_bytes as u64) > info.max_buffer_length {
+                        .and_then(|n| n.checked_mul(k_head_bytes))
+                        .ok_or_else(|| anyhow::anyhow!("LFM3 GPU K buffer byte size overflow"))?;
+                    let v_buf_bytes = kv_capacity
+                        .checked_mul(attn.n_head_kv)
+                        .and_then(|n| n.checked_mul(v_head_bytes))
+                        .ok_or_else(|| anyhow::anyhow!("LFM3 GPU V buffer byte size overflow"))?;
+                    let max_buf_bytes = k_buf_bytes.max(v_buf_bytes);
+                    if info.max_buffer_length > 0 && (max_buf_bytes as u64) > info.max_buffer_length
+                    {
                         tracing::debug!(
                             layer = l,
-                            buf_bytes,
+                            k_buf_bytes,
+                            v_buf_bytes,
                             max_buffer_length = info.max_buffer_length,
                             "LFM3 Metal single-CB disabled: per-layer GPU KV buffer exceeds maxBufferLength"
                         );
                         return Ok(None);
                     }
-                    total_kv_bytes =
-                        total_kv_bytes.saturating_add((buf_bytes as u64).saturating_mul(2));
+                    total_kv_bytes = total_kv_bytes
+                        .saturating_add(k_buf_bytes as u64)
+                        .saturating_add(v_buf_bytes as u64);
                 }
             }
         }
@@ -2971,7 +2995,8 @@ impl Lfm3MetalDecodeState {
                     } else {
                         config.max_context
                     };
-                    let buf_bytes = kv_capacity * attn.n_head_kv * bytes_per_head;
+                    let k_buf_bytes = kv_capacity * attn.n_head_kv * k_head_bytes;
+                    let v_buf_bytes = kv_capacity * attn.n_head_kv * v_head_bytes;
                     let custom_inv_freq = match &attn.custom_inv_freq {
                         Some(inv) => {
                             let inv_f32: Vec<f32> = inv.iter().map(|&v| v as f32).collect();
@@ -2983,7 +3008,8 @@ impl Lfm3MetalDecodeState {
                         n_head_kv: attn.n_head_kv,
                         is_swa: attn.is_swa,
                         kv_capacity,
-                        buf_bytes,
+                        k_buf_bytes,
+                        v_buf_bytes,
                         k_cache: None,
                         v_cache: None,
                         custom_inv_freq,
@@ -3055,8 +3081,11 @@ impl Lfm3MetalDecodeState {
                     attn.k_cache = Some(match self.kv_precision {
                         Lfm3MetalKvPrecision::F16 => metal
                             .alloc_shared_f16(attn.kv_capacity * attn.n_head_kv * self.head_dim)?,
-                        Lfm3MetalKvPrecision::RotatedQ4_0 => {
-                            metal.alloc_shared_bytes(attn.buf_bytes)?
+                        Lfm3MetalKvPrecision::GsqQ4_0
+                        | Lfm3MetalKvPrecision::RotatedQ4_0
+                        | Lfm3MetalKvPrecision::RotatedQ4K2V
+                        | Lfm3MetalKvPrecision::RotatedQ2_0 => {
+                            metal.alloc_shared_bytes(attn.k_buf_bytes)?
                         }
                     });
                 }
@@ -3064,8 +3093,11 @@ impl Lfm3MetalDecodeState {
                     attn.v_cache = Some(match self.kv_precision {
                         Lfm3MetalKvPrecision::F16 => metal
                             .alloc_shared_f16(attn.kv_capacity * attn.n_head_kv * self.head_dim)?,
-                        Lfm3MetalKvPrecision::RotatedQ4_0 => {
-                            metal.alloc_shared_bytes(attn.buf_bytes)?
+                        Lfm3MetalKvPrecision::GsqQ4_0
+                        | Lfm3MetalKvPrecision::RotatedQ4_0
+                        | Lfm3MetalKvPrecision::RotatedQ4K2V
+                        | Lfm3MetalKvPrecision::RotatedQ2_0 => {
+                            metal.alloc_shared_bytes(attn.v_buf_bytes)?
                         }
                     });
                 }
@@ -3315,7 +3347,8 @@ impl Lfm3MetalDecodeState {
 
     fn kv_stats(&self, config: &Lfm3Config) -> KvCacheStats {
         let precision = self.kv_precision.as_kv_precision();
-        let bytes_per_head = self.kv_precision.bytes_per_head(config.head_dim_k);
+        let (k_head_bytes, v_head_bytes) = self.kv_precision.kv_head_bytes(config.head_dim_k);
+        let pair_head_bytes = k_head_bytes.saturating_add(v_head_bytes);
         let mut kv_allocated_bytes = 0usize;
         let mut logical_kv_f32_bytes = 0usize;
         let mut swa_saved_bytes = 0usize;
@@ -3347,9 +3380,8 @@ impl Lfm3MetalDecodeState {
                 if attn.is_swa {
                     let evicted = self.gpu_seq_len.saturating_sub(attn.kv_capacity);
                     let saved = evicted
-                        .saturating_mul(2)
                         .saturating_mul(attn.n_head_kv)
-                        .saturating_mul(bytes_per_head);
+                        .saturating_mul(pair_head_bytes);
                     swa_saved_bytes = swa_saved_bytes.saturating_add(saved);
                 }
             }
@@ -4747,7 +4779,8 @@ impl NativeLfm3Engine {
         let d_conv = l_cache - 1;
         let rms_eps = self.config.rms_eps;
         let attn_scale = 1.0f32 / (head_dim_k as f32).sqrt();
-        let use_q4_rot = md.kv_precision.use_q4_rot();
+        let kv_prec = md.kv_precision.as_kv_precision();
+        let is_compressed = md.kv_precision.is_compressed();
 
         // 1. Dequantize token embedding directly into shared UMA `md.x` (LFM3 does NOT scale by sqrt(n_embd)).
         let tok_idx = token_id as usize;
@@ -4890,7 +4923,8 @@ impl NativeLfm3Engine {
                     } else {
                         &md.inv_freq_full
                     };
-                    batch.encode_lfm3_qkv_prep_and_kv_write(
+                    batch.encode_lfm3_qkv_prep_and_kv_write_precision(
+                        kv_prec,
                         &md.q,
                         0,
                         &md.k,
@@ -4915,18 +4949,18 @@ impl NativeLfm3Engine {
                         pos,
                         gpu_attn.kv_capacity,
                         rms_eps,
-                        use_q4_rot,
                     )?;
                     batch.memory_barrier()?;
 
-                    // GPU FlashAttention-2 decode (F16 or 4-bit RotatedQ4_0).
+                    // GPU FlashAttention-2 decode (F16 or GSQ / TurboQuant compressed KV).
                     let start_pos = if gpu_attn.is_swa {
                         end_pos.saturating_sub(gpu_attn.kv_capacity)
                     } else {
                         0
                     };
-                    if use_q4_rot {
-                        batch.encode_flash_attn_decode_q4_rot(
+                    if is_compressed {
+                        batch.encode_flash_attn_decode_compressed(
+                            kv_prec,
                             &md.q,
                             0,
                             k_cache,
@@ -5191,7 +5225,8 @@ impl NativeLfm3Engine {
         let d_conv = l_cache - 1;
         let rms_eps = self.config.rms_eps;
         let attn_scale = 1.0f32 / (head_dim_k as f32).sqrt();
-        let use_q4_rot = md.kv_precision.use_q4_rot();
+        let kv_prec = md.kv_precision.as_kv_precision();
+        let is_compressed = md.kv_precision.is_compressed();
         let f32_bytes = std::mem::size_of::<f32>();
 
         // 1. Dequantize all B token embeddings directly into UMA `pf.x[..B * n_embd]`.
@@ -5360,7 +5395,8 @@ impl NativeLfm3Engine {
                     if can_batch_kv {
                         for t in 0..batch_size {
                             let pos = start_pos + t;
-                            batch.encode_lfm3_qkv_prep_and_kv_write(
+                            batch.encode_lfm3_qkv_prep_and_kv_write_precision(
+                                kv_prec,
                                 &pf.q,
                                 t * q_dim * f32_bytes,
                                 &pf.k,
@@ -5385,7 +5421,6 @@ impl NativeLfm3Engine {
                                 pos,
                                 gpu_attn.kv_capacity,
                                 rms_eps,
-                                use_q4_rot,
                             )?;
                         }
                         batch.memory_barrier()?;
@@ -5397,8 +5432,9 @@ impl NativeLfm3Engine {
                             } else {
                                 0
                             };
-                            if use_q4_rot {
-                                batch.encode_flash_attn_decode_q4_rot(
+                            if is_compressed {
+                                batch.encode_flash_attn_decode_compressed(
+                                    kv_prec,
                                     &pf.q,
                                     t * q_dim * f32_bytes,
                                     k_cache,
@@ -5445,7 +5481,8 @@ impl NativeLfm3Engine {
                             let pos = start_pos + t;
                             let end_pos = pos + 1;
                             let attn_start = end_pos.saturating_sub(gpu_attn.kv_capacity);
-                            batch.encode_lfm3_qkv_prep_and_kv_write(
+                            batch.encode_lfm3_qkv_prep_and_kv_write_precision(
+                                kv_prec,
                                 &pf.q,
                                 t * q_dim * f32_bytes,
                                 &pf.k,
@@ -5470,11 +5507,11 @@ impl NativeLfm3Engine {
                                 pos,
                                 gpu_attn.kv_capacity,
                                 rms_eps,
-                                use_q4_rot,
                             )?;
                             batch.memory_barrier()?;
-                            if use_q4_rot {
-                                batch.encode_flash_attn_decode_q4_rot(
+                            if is_compressed {
+                                batch.encode_flash_attn_decode_compressed(
+                                    kv_prec,
                                     &pf.q,
                                     t * q_dim * f32_bytes,
                                     k_cache,
@@ -9055,6 +9092,22 @@ mod tests {
                 .map(Lfm3MetalKvPrecision::as_kv_precision),
             Some(KvPrecision::RotatedQ4_0)
         );
+        for prec in [
+            KvPrecision::GsqQ4_0,
+            KvPrecision::RotatedQ4K2V,
+            KvPrecision::RotatedQ2_0,
+        ] {
+            assert_eq!(
+                Lfm3MetalKvPrecision::resolve(Some(prec), prec)
+                    .map(Lfm3MetalKvPrecision::as_kv_precision),
+                Some(prec)
+            );
+            assert_eq!(
+                Lfm3MetalKvPrecision::resolve(None, prec)
+                    .map(Lfm3MetalKvPrecision::as_kv_precision),
+                Some(prec)
+            );
+        }
 
         // Verify micro-LFM3 (head_dim=8):
         // 1. CPU F16 vs Metal single-CB F16 match token-for-token.

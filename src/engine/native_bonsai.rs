@@ -48,9 +48,9 @@ use super::gguf_loader::{
     IncrementalTokenState, RopeTableCache, SamplingScratch, SplitMix64, DEFAULT_ROPE_CACHE_MAX_POS,
 };
 use super::gguf_preflight::GgmlType;
-use super::gpu_metal::{
-    kv_q4_rot_head_bytes, MetalBatchEncoder, MetalBuffer, MetalComputeBackend, MetalWeightRegion,
-};
+#[cfg(test)]
+use super::gpu_metal::kv_q4_rot_head_bytes;
+use super::gpu_metal::{MetalBatchEncoder, MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{dequantize_row, matvec_batch_q8_0, matvec_parallel, row_byte_size};
 use super::kv_cache::{
@@ -1165,17 +1165,27 @@ impl BonsaiMetalPrefillScratch {
 enum BonsaiMetalKvPrecision {
     /// IEEE 754 `half` (`F16`, 2 bytes / element) with FlashAttention-2 decode.
     F16,
+    /// Group-Salient Quantization (`GsqQ4_0`, `42 B / 64`, ~3.05x smaller than
+    /// `F16`) preserving top-2 FP16 outlier channels per 64 dims + FWHT `Q4_0`.
+    GsqQ4_0,
     /// True 4-bit Sylvester-FWHT `RotatedQ4_0` (`18 B / 32`, ~3.56x smaller
     /// than `F16`) with direct 4-bit GPU FlashAttention-2 decode.
     RotatedQ4_0,
+    /// TurboQuant asymmetric 4-bit Key / 2-bit Lloyd-Max Value (`RotatedQ4K2V`,
+    /// ~4.74x smaller than `F16`).
+    RotatedQ4K2V,
+    /// TurboQuant extreme 2-bit Sylvester-FWHT Lloyd-Max (`RotatedQ2_0`,
+    /// ~7.11x smaller than `F16`).
+    RotatedQ2_0,
 }
 
 impl BonsaiMetalKvPrecision {
     fn from_kv_precision(precision: KvPrecision) -> Self {
         match precision {
-            KvPrecision::RotatedQ4_0 | KvPrecision::RotatedQ4K2V | KvPrecision::RotatedQ2_0 => {
-                Self::RotatedQ4_0
-            }
+            KvPrecision::GsqQ4_0 => Self::GsqQ4_0,
+            KvPrecision::RotatedQ4_0 => Self::RotatedQ4_0,
+            KvPrecision::RotatedQ4K2V => Self::RotatedQ4K2V,
+            KvPrecision::RotatedQ2_0 => Self::RotatedQ2_0,
             KvPrecision::F32 | KvPrecision::F16 | KvPrecision::Q8_0 => Self::F16,
         }
     }
@@ -1183,7 +1193,10 @@ impl BonsaiMetalKvPrecision {
     fn as_kv_precision(self) -> KvPrecision {
         match self {
             Self::F16 => KvPrecision::F16,
+            Self::GsqQ4_0 => KvPrecision::GsqQ4_0,
             Self::RotatedQ4_0 => KvPrecision::RotatedQ4_0,
+            Self::RotatedQ4K2V => KvPrecision::RotatedQ4K2V,
+            Self::RotatedQ2_0 => KvPrecision::RotatedQ2_0,
         }
     }
 }
@@ -1223,8 +1236,10 @@ struct BonsaiMetalDecodeState {
     gdn_state_bytes: usize,
     kv_precision: BonsaiMetalKvPrecision,
     kv_buf_elems_per_layer: usize,
-    kv_buf_bytes_per_layer: usize,
-    kv_bytes_per_token_per_layer: usize,
+    k_buf_bytes_per_layer: usize,
+    v_buf_bytes_per_layer: usize,
+    k_bytes_per_token_per_layer: usize,
+    v_bytes_per_token_per_layer: usize,
     num_full_attn_layers: usize,
 }
 
@@ -1374,32 +1389,36 @@ impl BonsaiMetalDecodeState {
             .checked_mul(config.n_head_kv)
             .and_then(|n| n.checked_mul(config.head_dim_k))
             .ok_or_else(|| anyhow::anyhow!("Bonsai GPU KV buffer element count overflow"))?;
-        let kv_bytes_per_token_per_layer = match kv_precision {
-            BonsaiMetalKvPrecision::F16 => config
-                .n_head_kv
-                .checked_mul(config.head_dim_k)
-                .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
-                .ok_or_else(|| anyhow::anyhow!("Bonsai GPU F16 KV per-token byte size overflow"))?,
-            BonsaiMetalKvPrecision::RotatedQ4_0 => config
-                .n_head_kv
-                .checked_mul(kv_q4_rot_head_bytes(config.head_dim_k))
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Bonsai GPU RotatedQ4_0 KV per-token byte size overflow")
-                })?,
-        };
-        let kv_buf_bytes_per_layer = config
+        let (k_head_bytes, v_head_bytes) = kv_precision
+            .as_kv_precision()
+            .kv_head_byte_sizes(config.head_dim_k);
+        let k_bytes_per_token_per_layer = config
+            .n_head_kv
+            .checked_mul(k_head_bytes)
+            .ok_or_else(|| anyhow::anyhow!("Bonsai GPU K per-token byte size overflow"))?;
+        let v_bytes_per_token_per_layer = config
+            .n_head_kv
+            .checked_mul(v_head_bytes)
+            .ok_or_else(|| anyhow::anyhow!("Bonsai GPU V per-token byte size overflow"))?;
+        let k_buf_bytes_per_layer = config
             .max_context
-            .checked_mul(kv_bytes_per_token_per_layer)
-            .ok_or_else(|| anyhow::anyhow!("Bonsai GPU KV buffer byte size overflow"))?;
+            .checked_mul(k_bytes_per_token_per_layer)
+            .ok_or_else(|| anyhow::anyhow!("Bonsai GPU K buffer byte size overflow"))?;
+        let v_buf_bytes_per_layer = config
+            .max_context
+            .checked_mul(v_bytes_per_token_per_layer)
+            .ok_or_else(|| anyhow::anyhow!("Bonsai GPU V buffer byte size overflow"))?;
+        let max_kv_buf_bytes = k_buf_bytes_per_layer.max(v_buf_bytes_per_layer);
 
         let info = metal.device_info();
         if num_full_attn_layers > 0
             && info.max_buffer_length > 0
-            && (kv_buf_bytes_per_layer as u64) > info.max_buffer_length
+            && (max_kv_buf_bytes as u64) > info.max_buffer_length
         {
             tracing::debug!(
                 kv_precision = %kv_precision.as_kv_precision(),
-                kv_buf_bytes_per_layer,
+                k_buf_bytes_per_layer,
+                v_buf_bytes_per_layer,
                 max_buffer_length = info.max_buffer_length,
                 "Bonsai Metal single-CB disabled: per-layer GPU KV cache exceeds maxBufferLength"
             );
@@ -1421,9 +1440,9 @@ impl BonsaiMetalDecodeState {
             .saturating_mul(std::mem::size_of::<f32>() as u64);
         let total_gdn_bytes =
             (config.num_recurrent_layers() as u64).saturating_mul(gdn_bytes_per_layer);
-        let total_kv_bytes = (num_full_attn_layers as u64)
-            .saturating_mul(2)
-            .saturating_mul(kv_buf_bytes_per_layer as u64);
+        let total_kv_bytes = (num_full_attn_layers as u64).saturating_mul(
+            (k_buf_bytes_per_layer as u64).saturating_add(v_buf_bytes_per_layer as u64),
+        );
         let total_decode_state_bytes = total_gdn_bytes.saturating_add(total_kv_bytes);
 
         let Some(max_state_budget) = metal_single_cb_state_budget_bytes(
@@ -1566,8 +1585,10 @@ impl BonsaiMetalDecodeState {
             gdn_state_bytes,
             kv_precision,
             kv_buf_elems_per_layer,
-            kv_buf_bytes_per_layer,
-            kv_bytes_per_token_per_layer,
+            k_buf_bytes_per_layer,
+            v_buf_bytes_per_layer,
+            k_bytes_per_token_per_layer,
+            v_bytes_per_token_per_layer,
             num_full_attn_layers,
         }))
     }
@@ -1580,8 +1601,11 @@ impl BonsaiMetalDecodeState {
                         BonsaiMetalKvPrecision::F16 => {
                             metal.alloc_shared_f16(self.kv_buf_elems_per_layer)?
                         }
-                        BonsaiMetalKvPrecision::RotatedQ4_0 => {
-                            metal.alloc_shared_bytes(self.kv_buf_bytes_per_layer)?
+                        BonsaiMetalKvPrecision::GsqQ4_0
+                        | BonsaiMetalKvPrecision::RotatedQ4_0
+                        | BonsaiMetalKvPrecision::RotatedQ4K2V
+                        | BonsaiMetalKvPrecision::RotatedQ2_0 => {
+                            metal.alloc_shared_bytes(self.k_buf_bytes_per_layer)?
                         }
                     });
                 }
@@ -1590,8 +1614,11 @@ impl BonsaiMetalDecodeState {
                         BonsaiMetalKvPrecision::F16 => {
                             metal.alloc_shared_f16(self.kv_buf_elems_per_layer)?
                         }
-                        BonsaiMetalKvPrecision::RotatedQ4_0 => {
-                            metal.alloc_shared_bytes(self.kv_buf_bytes_per_layer)?
+                        BonsaiMetalKvPrecision::GsqQ4_0
+                        | BonsaiMetalKvPrecision::RotatedQ4_0
+                        | BonsaiMetalKvPrecision::RotatedQ4K2V
+                        | BonsaiMetalKvPrecision::RotatedQ2_0 => {
+                            metal.alloc_shared_bytes(self.v_buf_bytes_per_layer)?
                         }
                     });
                 }
@@ -1670,10 +1697,14 @@ impl BonsaiMetalDecodeState {
             ckpt.seq_len,
             self.gpu_seq_len
         );
-        let min_kv_bytes = ckpt
+        let min_k_bytes = ckpt
             .seq_len
-            .checked_mul(self.kv_bytes_per_token_per_layer)
-            .ok_or_else(|| anyhow::anyhow!("Metal checkpoint KV byte length overflow"))?;
+            .checked_mul(self.k_bytes_per_token_per_layer)
+            .ok_or_else(|| anyhow::anyhow!("Metal checkpoint K byte length overflow"))?;
+        let min_v_bytes = ckpt
+            .seq_len
+            .checked_mul(self.v_bytes_per_token_per_layer)
+            .ok_or_else(|| anyhow::anyhow!("Metal checkpoint V byte length overflow"))?;
         let mut gdn_idx = 0usize;
         for layer in &self.layers {
             match layer {
@@ -1704,12 +1735,13 @@ impl BonsaiMetalDecodeState {
                             )
                         })?;
                         ensure!(
-                            k_buf.byte_len() >= min_kv_bytes && v_buf.byte_len() >= min_kv_bytes,
-                            "cannot restore Metal prefix checkpoint: GPU {} KV buffers ({} / {} B) smaller than required {} B",
+                            k_buf.byte_len() >= min_k_bytes && v_buf.byte_len() >= min_v_bytes,
+                            "cannot restore Metal prefix checkpoint: GPU {} KV buffers ({} / {} B) smaller than required ({} / {} B)",
                             self.kv_precision.as_kv_precision(),
                             k_buf.byte_len(),
                             v_buf.byte_len(),
-                            min_kv_bytes
+                            min_k_bytes,
+                            min_v_bytes
                         );
                     }
                 }
@@ -2927,8 +2959,12 @@ impl NativeBonsaiEngine {
                                 true,
                             )?;
                         }
-                        BonsaiMetalKvPrecision::RotatedQ4_0 => {
-                            batch.encode_bonsai_full_attn_step_q4_rot(
+                        BonsaiMetalKvPrecision::GsqQ4_0
+                        | BonsaiMetalKvPrecision::RotatedQ4_0
+                        | BonsaiMetalKvPrecision::RotatedQ4K2V
+                        | BonsaiMetalKvPrecision::RotatedQ2_0 => {
+                            batch.encode_bonsai_full_attn_step_compressed(
+                                md.kv_precision.as_kv_precision(),
                                 q_full_buf,
                                 0,
                                 k_buf,
@@ -3513,9 +3549,14 @@ impl NativeBonsaiEngine {
                                 )?;
                             }
                         }
-                        BonsaiMetalKvPrecision::RotatedQ4_0 => {
+                        BonsaiMetalKvPrecision::GsqQ4_0
+                        | BonsaiMetalKvPrecision::RotatedQ4_0
+                        | BonsaiMetalKvPrecision::RotatedQ4K2V
+                        | BonsaiMetalKvPrecision::RotatedQ2_0 => {
+                            let prec = md.kv_precision.as_kv_precision();
                             for t in 0..batch_len {
-                                batch.encode_bonsai_qkv_prep_and_kv_write_q4_rot(
+                                batch.encode_bonsai_qkv_prep_and_kv_write_compressed(
+                                    prec,
                                     q_full_buf,
                                     t * q_full_out * f32_bytes,
                                     k_buf,
@@ -3543,10 +3584,11 @@ impl NativeBonsaiEngine {
                             }
                             batch.memory_barrier()?;
 
-                            // 2d. Stage 2: True 4-bit GPU FlashAttention-2 + sigmoid(q_gate) for
+                            // 2d. Stage 2: Compressed GPU FlashAttention-2 + sigmoid(q_gate) for
                             //     all B tokens CONCURRENTLY over `0..(pos0 + t + 1)`.
                             for t in 0..batch_len {
-                                batch.encode_flash_attn_decode_q4_rot(
+                                batch.encode_flash_attn_decode_compressed(
+                                    prec,
                                     q_full_buf,
                                     t * q_full_out * f32_bytes,
                                     k_cache,

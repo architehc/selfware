@@ -89,8 +89,9 @@ pub mod strata_client;
 use serde::{Deserialize, Serialize};
 
 pub use compute_backend::{
-    probe_all_compute_backends, probe_cpu_simd_backend, select_best_backend, AmdWeightBacking,
-    ComputeBackendKind, ComputeBackendReport, ComputeDevicePreference, GpuComputeExecutor,
+    device_kernel_capabilities_for_report, probe_all_compute_backends, probe_cpu_simd_backend,
+    probe_device_kernel_capabilities, select_best_backend, AmdWeightBacking, ComputeBackendKind,
+    ComputeBackendReport, ComputeDevicePreference, DeviceKernelCapabilities, GpuComputeExecutor,
     GpuMatvecJob, KernelIrOp,
 };
 pub use gguf_loader::{
@@ -136,9 +137,10 @@ pub use k_quants::{
 };
 pub use kv_cache::{
     checkpoint_bytes, measure_kv_bytes, measure_recurrent_state_bytes, recommend_kv_precision,
-    resolve_auto_kv_plan, AutoKvSelection, GatedDeltaNetState, KvCache, KvCacheBudgetPlan,
-    KvCacheStats, KvLayerSpec, KvPage, KvPrecision, KvPrefixCheckpoint, LayerCacheKind,
-    PagedKvLayer, ShortConvState, DEFAULT_KV_PAGE_TOKENS,
+    resolve_auto_kv_plan, resolve_compressed_auto_kv_plan_with_provenance, AutoKvSelection,
+    GatedDeltaNetState, KvCache, KvCacheBudgetPlan, KvCacheStats, KvLayerSpec, KvPage, KvPrecision,
+    KvPrefixCheckpoint, LayerCacheKind, PagedKvLayer, ShortConvState, BYTES_GSQ_Q4,
+    BYTES_GSQ_Q4_SALIENT, DEFAULT_KV_PAGE_TOKENS, QK_GSQ_Q4,
 };
 pub use moe_residency::{
     ExpertKey, MoeResidencyPlanner, ResidencyMove, ResidencyTelemetry, ResidencyTier,

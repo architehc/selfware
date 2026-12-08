@@ -3717,7 +3717,361 @@ __global__ void rope_neox_f32(
     base[i + half_rot] = x0 * s + x1 * c;
 }
 
-// ---- FlashAttention-2 Online-Softmax & 4-Bit RotatedQ4_0 GPU KV Kernels ----
+// ---- FlashAttention-2 Online-Softmax, GSQ-Q4 & TurboQuant Compressed GPU KV Kernels ----
+
+__device__ __forceinline__ float selfware_dequant_q2_0_lloyd_elem(
+    const u8* blk18,
+    u32 sub32,
+    u32 lane32
+) {
+    float d = selfware_f16_to_f32(selfware_load_u16_le(blk18));
+    u32 idx = sub32 * 32u + lane32;
+    u32 q = (u32)((blk18[2u + (idx >> 2)] >> ((idx & 3u) * 2u)) & 3u);
+    float c = (q == 0u) ? -1.5104f : ((q == 1u) ? -0.4528f : ((q == 2u) ? 0.4528f : 1.5104f));
+    return d * c;
+}
+
+__device__ __forceinline__ u64 selfware_compressed_kv_head_bytes(
+    u32 padded_dim,
+    u32 kv_mode,
+    u32 is_key
+) {
+    if (kv_mode == 3u) {
+        return (u64)(padded_dim >> 6) * 42u;
+    }
+    if (kv_mode == 2u || (kv_mode == 1u && is_key == 0u)) {
+        return (u64)(padded_dim >> 6) * 18u;
+    }
+    return (u64)(padded_dim >> 5) * 18u;
+}
+
+__global__ void selfware_kv_write_compressed(
+    const float* __restrict__ k_cur,
+    const float* __restrict__ v_cur,
+    u8* __restrict__ k_cache_q4,
+    u8* __restrict__ v_cache_q4,
+    u32 n_head_kv,
+    u32 head_dim,
+    u32 padded_head_dim,
+    u32 rot_block_size,
+    u32 pos,
+    u32 kv_capacity,
+    u32 kv_mode
+) {
+    __shared__ float smem[512];
+    u32 blk = blockIdx.x;
+    u32 tid = threadIdx.x;
+    u32 bdim = blockDim.x;
+    if (blk >= 2u * n_head_kv || padded_head_dim > 512u || kv_capacity == 0u) return;
+
+    u32 is_key = (blk < n_head_kv) ? 1u : 0u;
+    u32 kh = is_key ? blk : (blk - n_head_kv);
+    u32 slot = pos % kv_capacity;
+    u64 head_bytes = selfware_compressed_kv_head_bytes(padded_head_dim, kv_mode, is_key);
+    u64 dst_off = ((u64)slot * (u64)n_head_kv + (u64)kh) * head_bytes;
+
+    const float* src = (is_key ? k_cur : v_cur) + (u64)kh * (u64)head_dim;
+    u8* dst = (is_key ? k_cache_q4 : v_cache_q4) + dst_off;
+
+    for (u32 d = tid; d < padded_head_dim; d += bdim) {
+        smem[d] = (d < head_dim) ? src[d] : 0.0f;
+    }
+    __syncthreads();
+
+    u32 n_q4_blocks = padded_head_dim >> 5;
+    u32 n_groups = padded_head_dim >> 6;
+    if (kv_mode == 3u) {
+        u8* trailer_base = dst + (u64)n_q4_blocks * 18u;
+        for (u32 g = tid; g < n_groups; g += bdim) {
+            float* grp = smem + g * 64u;
+            u32 idx0 = 0u, idx1 = 1u;
+            float val0 = grp[0], val1 = grp[1];
+            float abs0 = fabsf(val0), abs1 = fabsf(val1);
+            if (abs1 > abs0) {
+                idx0 = 1u; val0 = grp[1]; abs0 = abs1;
+                idx1 = 0u; val1 = grp[0]; abs1 = fabsf(val1);
+            }
+            for (u32 i = 2u; i < 64u; ++i) {
+                float v = grp[i];
+                float a = fabsf(v);
+                if (a > abs0) {
+                    idx1 = idx0; val1 = val0; abs1 = abs0;
+                    idx0 = i;    val0 = v;    abs0 = a;
+                } else if (a > abs1) {
+                    idx1 = i;    val1 = v;    abs1 = a;
+                }
+            }
+            u16 h0 = selfware_f32_to_f16(val0);
+            u16 h1 = selfware_f32_to_f16(val1);
+            grp[idx0] -= selfware_f16_to_f32(h0);
+            grp[idx1] -= selfware_f16_to_f32(h1);
+            u8* tr = trailer_base + (u64)g * 6u;
+            tr[0] = (u8)idx0;
+            tr[1] = (u8)idx1;
+            tr[2] = (u8)(h0 & 0xFFu);
+            tr[3] = (u8)(h0 >> 8);
+            tr[4] = (u8)(h1 & 0xFFu);
+            tr[5] = (u8)(h1 >> 8);
+        }
+        __syncthreads();
+    }
+
+    selfware_smem_fwht_inplace(smem, padded_head_dim, rot_block_size, tid, bdim);
+
+    u32 use_q2 = (kv_mode == 2u || (kv_mode == 1u && is_key == 0u)) ? 1u : 0u;
+    if (use_q2 != 0u) {
+        for (u32 g = tid; g < n_groups; g += bdim) {
+            const float* sb = smem + g * 64u;
+            float sum_sq = 0.0f;
+            float amax = 0.0f;
+            for (u32 k = 0u; k < 64u; ++k) {
+                float v = sb[k];
+                sum_sq = fmaf(v, v, sum_sq);
+                amax = fmaxf(amax, fabsf(v));
+            }
+            float rms = sqrtf(sum_sq * 0.015625f);
+            float d = fmaxf(rms, amax * 0.56f);
+            u8* blk_out = dst + (u64)g * 18u;
+            u16 d_bits = selfware_f32_to_f16(d);
+            blk_out[0] = (u8)(d_bits & 0xFFu);
+            blk_out[1] = (u8)(d_bits >> 8);
+            float d_f32 = selfware_f16_to_f32(d_bits);
+            float inv_d = (d_f32 > 1.0e-20f) ? (1.0f / d_f32) : 0.0f;
+            for (u32 j = 0u; j < 16u; ++j) {
+                u8 packed = 0u;
+                if (inv_d > 0.0f) {
+                    for (u32 s = 0u; s < 4u; ++s) {
+                        float z = sb[j * 4u + s] * inv_d;
+                        u8 q = (z < 0.0f) ? ((z < -0.9816f) ? 0u : 1u) : ((z < 0.9816f) ? 2u : 3u);
+                        packed |= (u8)(q << (2u * s));
+                    }
+                } else {
+                    packed = 0xAAu;
+                }
+                blk_out[2u + j] = packed;
+            }
+        }
+    } else {
+        for (u32 b = tid; b < n_q4_blocks; b += bdim) {
+            const float* sb = smem + b * 32u;
+            float amax = 0.0f;
+            float max_signed = 0.0f;
+            for (u32 k = 0u; k < 32u; ++k) {
+                float v = sb[k];
+                float av = fabsf(v);
+                if (av > amax) {
+                    amax = av;
+                    max_signed = v;
+                }
+            }
+            float d = (amax > 0.0f) ? (max_signed * -0.125f) : 0.0f;
+            float inv_d = (d != 0.0f) ? (1.0f / d) : 0.0f;
+            u8* blk_out = dst + (u64)b * 18u;
+            u16 d_bits = selfware_f32_to_f16(d);
+            blk_out[0] = (u8)(d_bits & 0xFFu);
+            blk_out[1] = (u8)(d_bits >> 8);
+            for (u32 j = 0u; j < 16u; ++j) {
+                i32 q0 = (i32)floorf(sb[j] * inv_d + 8.5f);
+                i32 q1 = (i32)floorf(sb[j + 16u] * inv_d + 8.5f);
+                q0 = q0 < 0 ? 0 : (q0 > 15 ? 15 : q0);
+                q1 = q1 < 0 ? 0 : (q1 > 15 ? 15 : q1);
+                blk_out[2u + j] = (u8)(q0 | (q1 << 4));
+            }
+        }
+    }
+}
+
+__global__ void selfware_flash_attn_decode_compressed(
+    const float* __restrict__ q,
+    const u8* __restrict__ k_cache_q4,
+    const u8* __restrict__ v_cache_q4,
+    float* __restrict__ attn_out,
+    u32 n_head,
+    u32 n_head_kv,
+    u32 head_dim,
+    u32 padded_head_dim,
+    u32 rot_block_size,
+    u32 start_pos,
+    u32 end_pos,
+    u32 kv_capacity,
+    float scale,
+    float logit_softcap,
+    u32 has_gate,
+    u32 kv_mode
+) {
+    __shared__ float smem_o[8 * 512];
+    __shared__ float smem_m[8];
+    __shared__ float smem_l[8];
+
+    u32 h = blockIdx.x;
+    u32 tid = threadIdx.x;
+    u32 bdim = blockDim.x;
+    u32 n_warps = bdim >> 5;
+    if (h >= n_head || padded_head_dim > 512u || kv_capacity == 0u || start_pos >= end_pos || n_warps == 0u || n_warps > 8u) {
+        return;
+    }
+
+    u32 lane = tid & 31u;
+    u32 warp_id = tid >> 5;
+    u32 gqa_group = n_head / n_head_kv;
+    u32 kv_h = h / gqa_group;
+    u64 q_stride = (has_gate != 0u) ? ((u64)head_dim * 2u) : (u64)head_dim;
+    const float* q_h = q + (u64)h * q_stride;
+    const float* gate_h = q_h + head_dim;
+
+    u32 n_blocks = padded_head_dim >> 5;
+    u32 n_groups = padded_head_dim >> 6;
+    u64 k_head_bytes = selfware_compressed_kv_head_bytes(padded_head_dim, kv_mode, 1u);
+    u64 v_head_bytes = selfware_compressed_kv_head_bytes(padded_head_dim, kv_mode, 0u);
+    u64 gsq_bulk_bytes = (u64)n_blocks * 18u;
+
+    for (u32 d = tid; d < padded_head_dim; d += bdim) {
+        smem_o[d] = (d < head_dim) ? q_h[d] : 0.0f;
+    }
+    __syncthreads();
+    selfware_smem_fwht_inplace(smem_o, padded_head_dim, rot_block_size, tid, bdim);
+
+    float q_reg[16];
+    float o_reg[16];
+    float o_sal_reg[16];
+    for (u32 b = 0u; b < 16u; ++b) {
+        q_reg[b] = (b < n_blocks) ? smem_o[b * 32u + lane] : 0.0f;
+        o_reg[b] = 0.0f;
+        o_sal_reg[b] = 0.0f;
+    }
+    __syncthreads();
+
+    float m_sg = -3.402823466e+38f;
+    float l_sg = 0.0f;
+    float inv_cap = (logit_softcap > 0.0f) ? (1.0f / logit_softcap) : 0.0f;
+
+    for (u32 t = start_pos + warp_id; t < end_pos; t += n_warps) {
+        u32 slot = t % kv_capacity;
+        const u8* kt = k_cache_q4 + ((u64)slot * (u64)n_head_kv + (u64)kv_h) * k_head_bytes;
+        float dot_p = 0.0f;
+        if (kv_mode == 2u) {
+            for (u32 b = 0u; b < n_blocks; ++b) {
+                dot_p = fmaf(q_reg[b], selfware_dequant_q2_0_lloyd_elem(kt + (u64)(b >> 1) * 18u, b & 1u, lane), dot_p);
+            }
+        } else {
+            for (u32 b = 0u; b < n_blocks; ++b) {
+                dot_p = fmaf(q_reg[b], selfware_dequant_q4_0_elem(kt + (u64)b * 18u, lane), dot_p);
+            }
+            if (kv_mode == 3u && lane < n_groups) {
+                const u8* tr = kt + gsq_bulk_bytes + (u64)lane * 6u;
+                u32 idx0 = lane * 64u + ((u32)tr[0] & 63u);
+                u32 idx1 = lane * 64u + ((u32)tr[1] & 63u);
+                float q0_u = (idx0 < head_dim) ? q_h[idx0] : 0.0f;
+                float q1_u = (idx1 < head_dim) ? q_h[idx1] : 0.0f;
+                dot_p = fmaf(q0_u, selfware_f16_to_f32(selfware_load_u16_le(tr + 2u)),
+                        fmaf(q1_u, selfware_f16_to_f32(selfware_load_u16_le(tr + 4u)), dot_p));
+            }
+        }
+        float score = selfware_warp_sum(dot_p) * scale;
+        score = __shfl_sync(0xFFFFFFFFu, score, 0);
+        if (logit_softcap > 0.0f) {
+            float x = fminf(fmaxf(score * inv_cap, -15.0f), 15.0f);
+            score = logit_softcap * tanhf(x);
+        }
+        float m_new = fmaxf(m_sg, score);
+        float alpha = (l_sg > 0.0f) ? expf(m_sg - m_new) : 0.0f;
+        float w = expf(score - m_new);
+        l_sg = fmaf(l_sg, alpha, w);
+        m_sg = m_new;
+
+        const u8* vt = v_cache_q4 + ((u64)slot * (u64)n_head_kv + (u64)kv_h) * v_head_bytes;
+        if (kv_mode == 1u || kv_mode == 2u) {
+            for (u32 b = 0u; b < n_blocks; ++b) {
+                o_reg[b] = fmaf(o_reg[b], alpha, w * selfware_dequant_q2_0_lloyd_elem(vt + (u64)(b >> 1) * 18u, b & 1u, lane));
+            }
+        } else {
+            for (u32 b = 0u; b < n_blocks; ++b) {
+                o_reg[b] = fmaf(o_reg[b], alpha, w * selfware_dequant_q4_0_elem(vt + (u64)b * 18u, lane));
+            }
+            if (kv_mode == 3u) {
+                for (u32 g = 0u; g < n_groups; ++g) {
+                    const u8* tr = vt + gsq_bulk_bytes + (u64)g * 6u;
+                    u32 i0 = (u32)tr[0] & 63u;
+                    u32 i1 = (u32)tr[1] & 63u;
+                    float s0 = selfware_f16_to_f32(selfware_load_u16_le(tr + 2u));
+                    float s1 = selfware_f16_to_f32(selfware_load_u16_le(tr + 4u));
+                    float add_e = ((i0 == lane) ? (w * s0) : 0.0f) + ((i1 == lane) ? (w * s1) : 0.0f);
+                    float add_o = ((i0 == (lane + 32u)) ? (w * s0) : 0.0f) + ((i1 == (lane + 32u)) ? (w * s1) : 0.0f);
+                    o_sal_reg[2u * g] = fmaf(o_sal_reg[2u * g], alpha, add_e);
+                    o_sal_reg[2u * g + 1u] = fmaf(o_sal_reg[2u * g + 1u], alpha, add_o);
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        smem_m[warp_id] = m_sg;
+        smem_l[warp_id] = l_sg;
+    }
+    __syncthreads();
+
+    float m_global = smem_m[0];
+    for (u32 s = 1u; s < n_warps; ++s) m_global = fmaxf(m_global, smem_m[s]);
+    float w_sg = (l_sg > 0.0f) ? expf(m_sg - m_global) : 0.0f;
+    if (lane == 0u) {
+        smem_l[warp_id] = l_sg * w_sg;
+    }
+    float* dst_o = smem_o + warp_id * padded_head_dim;
+    for (u32 b = 0u; b < n_blocks; ++b) {
+        dst_o[b * 32u + lane] = o_reg[b] * w_sg;
+    }
+    __syncthreads();
+
+    float l_global = 0.0f;
+    for (u32 s = 0u; s < n_warps; ++s) l_global += smem_l[s];
+    float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+
+    for (u32 d = tid; d < padded_head_dim; d += bdim) {
+        float acc = 0.0f;
+        for (u32 s = 0u; s < n_warps; ++s) {
+            acc += smem_o[s * padded_head_dim + d];
+        }
+        smem_o[d] = acc * inv_l;
+    }
+    __syncthreads();
+
+    selfware_smem_fwht_inplace(smem_o, padded_head_dim, rot_block_size, tid, bdim);
+
+    float* out_h = attn_out + (u64)h * (u64)head_dim;
+    if (kv_mode == 3u) {
+        for (u32 d = tid; d < head_dim; d += bdim) {
+            out_h[d] = smem_o[d];
+        }
+        __syncthreads();
+        for (u32 b = 0u; b < n_blocks; ++b) {
+            dst_o[b * 32u + lane] = o_sal_reg[b] * w_sg;
+        }
+        __syncthreads();
+        for (u32 d = tid; d < head_dim; d += bdim) {
+            float sal_acc = 0.0f;
+            for (u32 s = 0u; s < n_warps; ++s) {
+                sal_acc += smem_o[s * padded_head_dim + d];
+            }
+            float val = out_h[d] + sal_acc * inv_l;
+            if (has_gate != 0u) {
+                float g = gate_h[d];
+                float sig = (g >= -80.0f) ? (1.0f / (1.0f + expf(-g))) : 0.0f;
+                val *= sig;
+            }
+            out_h[d] = val;
+        }
+    } else {
+        for (u32 d = tid; d < head_dim; d += bdim) {
+            float val = smem_o[d];
+            if (has_gate != 0u) {
+                float g = gate_h[d];
+                float sig = (g >= -80.0f) ? (1.0f / (1.0f + expf(-g))) : 0.0f;
+                val *= sig;
+            }
+            out_h[d] = val;
+        }
+    }
+}
 
 __global__ void selfware_kv_write_q4_rot(
     const float* __restrict__ k_cur,
@@ -5943,15 +6297,19 @@ mod tests {
     #[test]
     fn cuda_flash_attn_and_q4_rot_kv_kernels_present_and_match_invariants() {
         for sym in [
+            "selfware_kv_write_compressed",
+            "selfware_flash_attn_decode_compressed",
             "selfware_kv_write_q4_rot",
             "selfware_flash_attn_decode_f16",
             "selfware_flash_attn_decode_q4_rot",
         ] {
             assert!(
                 CUDA_QUANT_KERNELS_CU.contains(&format!("__global__ void {sym}(")),
-                "CUDA_QUANT_KERNELS_CU missing FlashAttention/Q4_0 kernel `{sym}`"
+                "CUDA_QUANT_KERNELS_CU missing FlashAttention/compressed-KV kernel `{sym}`"
             );
         }
+        assert!(CUDA_QUANT_KERNELS_CU.contains("selfware_dequant_q2_0_lloyd_elem"));
+        assert!(CUDA_QUANT_KERNELS_CU.contains("42u"));
         assert!(!CUDA_QUANT_KERNELS_CU.contains("#include"));
 
         let kv_src = CUDA_QUANT_KERNELS_CU

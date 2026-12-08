@@ -180,17 +180,20 @@ async fn git_diff_delivers_added_lines_verbatim() {
 #[tokio::test]
 async fn spill_file_and_summary_keep_code_verbatim() {
     let dir = tempfile::TempDir::new().unwrap();
-    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
-    let raw = serde_json::json!({"content": FIXTURE.repeat(50)}).to_string();
-    let summary = summarize_and_spill("file_read", "c1", &raw, 99_999).await;
-    assert!(!summary.contains("REDACTED"), "{summary}");
-    let spilled = std::fs::read_dir(dir.path().join(TOOL_RESULTS_DIR))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    assert_eq!(std::fs::read_to_string(spilled).unwrap(), raw);
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path().to_path_buf());
+    crate::tools::workspace_root::scope(root, async {
+        let raw = serde_json::json!({"content": FIXTURE.repeat(50)}).to_string();
+        let summary = summarize_and_spill("file_read", "c1", &raw, 99_999).await;
+        assert!(!summary.contains("REDACTED"), "{summary}");
+        let spilled = std::fs::read_dir(dir.path().join(TOOL_RESULTS_DIR))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(std::fs::read_to_string(spilled).unwrap(), raw);
+    })
+    .await;
 }
 
 #[test]

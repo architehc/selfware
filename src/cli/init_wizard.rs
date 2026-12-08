@@ -19,13 +19,22 @@ macro_rules! wizard_print {
     };
 }
 
+#[allow(dead_code)]
 pub(crate) fn run_init_wizard(template: Option<String>, scaffold: bool) -> Result<()> {
+    let _ = run_init_wizard_or_guide(template, scaffold)?;
+    Ok(())
+}
+
+/// Run the synchronous `init` wizard; returns `Ok(true)` if the user selected
+/// `[0]` to hand off into the async pure-Rust small-model interactive guide.
+pub(crate) fn run_init_wizard_or_guide(template: Option<String>, scaffold: bool) -> Result<bool> {
     use std::io::{self, BufRead, IsTerminal, Write};
     use std::path::PathBuf;
 
     // If a template is provided, skip the interactive wizard
     if let Some(ref tmpl) = template {
-        return write_template_config(tmpl);
+        write_template_config(tmpl)?;
+        return Ok(false);
     }
 
     // The wizard reads every answer from stdin; without a terminal each
@@ -41,7 +50,7 @@ pub(crate) fn run_init_wizard(template: Option<String>, scaffold: bool) -> Resul
             .unwrap_or_else(|_| PathBuf::from("."))
             .join("selfware.toml");
         if !confirm_overwrite_if_exists(&config_path)? {
-            return Ok(());
+            return Ok(false);
         }
         overwrite_confirmed = true;
         run_scaffold_interview()?;
@@ -72,15 +81,19 @@ pub(crate) fn run_init_wizard(template: Option<String>, scaffold: bool) -> Resul
     wizard_print!();
 
     // Step 1: Endpoint
-    wizard_print!("Step 1/4: API Endpoint");
+    wizard_print!("Step 1/4: API Endpoint & Small Models");
     wizard_print!("  Where should Selfware connect?");
-    wizard_print!("  [1] Local (http://127.0.0.1:1234/v1) - LM Studio, Ollama, vLLM");
+    wizard_print!("  [0] Guided Small-Model Setup & Interactive Tour (pure-Rust local GGUF engine — zero external install)");
+    wizard_print!("  [1] Local Server (http://127.0.0.1:1234/v1) - LM Studio, Ollama, vLLM");
     wizard_print!("  [2] OpenAI-compatible API (https://api.openai.com/v1)");
     wizard_print!("  [3] Custom endpoint");
     print!("  > ");
     io::stdout().flush()?;
     let mut choice = String::new();
     io::stdin().lock().read_line(&mut choice)?;
+    if matches!(choice.trim(), "0" | "g" | "guide") {
+        return Ok(true);
+    }
     let endpoint = match choice.trim() {
         "2" => "https://api.openai.com/v1".to_string(),
         "3" => {
@@ -187,7 +200,8 @@ pub(crate) fn run_init_wizard(template: Option<String>, scaffold: bool) -> Resul
     wizard_print!();
 
     // Write config
-    write_config_file_with_confirm(&endpoint, &model, mode, &allowed_paths, overwrite_confirmed)
+    write_config_file_with_confirm(&endpoint, &model, mode, &allowed_paths, overwrite_confirmed)?;
+    Ok(false)
 }
 
 /// Refuse to run the interactive wizard without a terminal on stdin: every

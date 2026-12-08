@@ -286,6 +286,35 @@ pub(crate) enum Commands {
         /// `selfware boot --chat` works offline afterwards
         #[arg(long)]
         with_boot_assistant: bool,
+        /// Launch the interactive hardware-ranked small-model guide & feature tour
+        #[arg(long)]
+        guide: bool,
+    },
+
+    /// Interactive enablement guide & curated pure-Rust small-model picker
+    #[command(display_order = 9)]
+    Guide {
+        /// Show the hardware-ranked small-model catalog and disk headroom scorecard
+        #[arg(long)]
+        models: bool,
+        /// Run the interactive 4-lesson `selfware chat` enablement tour
+        #[arg(long)]
+        tour: bool,
+        /// Inspect cached `.gguf` model disk usage and protected free-disk reserve
+        #[arg(long)]
+        disk: bool,
+        /// Reclaim disk space from cached `.gguf` models (`unused`, `all`, or a model slug)
+        #[arg(long, value_name = "TARGET")]
+        clean: Option<String>,
+        /// Download/verify, start pure-Rust engine, verify live round-trip, and save config for `<gemma|lfm3|slq|bonsai|inkling>`
+        #[arg(long = "use", value_name = "SLUG")]
+        use_model: Option<String>,
+        /// Skip interactive overwrite confirmations
+        #[arg(long)]
+        yes: bool,
+        /// Emit machine-readable JSON output (for `--models`, `--disk`, `--clean`, or `--use`)
+        #[arg(long)]
+        json: bool,
     },
 
     /// Start an interactive chat session
@@ -877,9 +906,29 @@ pub(crate) enum Commands {
 /// KV-cache precision mode for `selfware engine run --kv` and `selfware engine serve --kv`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum EngineKvMode {
-    /// Hardware-adaptive precision (Q8_0 when RAM is plentiful, RotatedQ4_0 on low-RAM hosts)
+    /// Hardware-adaptive precision (compressed GSQ / TurboQuant or Q8_0 / RotatedQ4_0 based on RAM)
     #[default]
     Auto,
+    /// Group-Salient Quantized 4-bit KV cache (`42 B / 64 elems`, ~3.05x smaller than F16 with exact FP16 top-2 salient channels)
+    #[value(name = "gsq", alias = "gsq_q4_0", alias = "gsq-q4-0")]
+    Gsq,
+    /// TurboQuant asymmetric 4-bit FWHT Keys + 2-bit Gaussian Lloyd-Max Values (~4.74x smaller than F16)
+    #[value(
+        name = "turboquant",
+        alias = "tq",
+        alias = "q4k2v",
+        alias = "k4v2",
+        alias = "rotated_q4k2v"
+    )]
+    TurboQuant,
+    /// TurboQuant symmetric 2-bit FWHT Gaussian Lloyd-Max KV cache (`2.25 bpw`, ~7.11x smaller than F16)
+    #[value(
+        name = "q2_rot",
+        alias = "turboquant2",
+        alias = "tq2",
+        alias = "rotated_q2_0"
+    )]
+    Q2Rot,
     /// 8-bit block-quantized KV cache (~3.76x smaller than F32)
     #[value(name = "q8_0")]
     Q8_0,
@@ -898,6 +947,9 @@ impl EngineKvMode {
     pub(crate) fn to_kv_precision(self) -> Option<crate::engine::KvPrecision> {
         match self {
             Self::Auto => None,
+            Self::Gsq => Some(crate::engine::KvPrecision::GsqQ4_0),
+            Self::TurboQuant => Some(crate::engine::KvPrecision::RotatedQ4K2V),
+            Self::Q2Rot => Some(crate::engine::KvPrecision::RotatedQ2_0),
             Self::Q8_0 => Some(crate::engine::KvPrecision::Q8_0),
             Self::Q4Rot => Some(crate::engine::KvPrecision::RotatedQ4_0),
             Self::F16 => Some(crate::engine::KvPrecision::F16),
