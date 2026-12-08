@@ -180,21 +180,37 @@ public final class FloatingPhiOrbController: ObservableObject {
         scheduleIdleTimersIfEnabled()
     }
 
+    private func effectivePosition(in effectiveViewport: ViewportMetrics?) -> OrbPosition {
+        guard let targetViewport = effectiveViewport, targetViewport != viewport else {
+            return position
+        }
+        let rawX = (position.edge == .trailing) ? targetViewport.width : 0.0
+        return OrbSnapGeometry.snapToSafeEdge(
+            rawX: rawX,
+            rawY: position.y,
+            viewport: targetViewport,
+            orbDiameter: orbDiameter,
+            edgeMargin: edgeMargin
+        )
+    }
+
     /// Returns the live rendered center point of the orb, accounting for dragging and edge-tucking.
-    public func displayedCenter() -> CGPoint {
+    public func displayedCenter(in effectiveViewport: ViewportMetrics? = nil) -> CGPoint {
         if isDragging, let live = liveDragCenter {
             return live
         }
+        let resolvedViewport = effectiveViewport ?? viewport
+        let resolvedPosition = effectivePosition(in: effectiveViewport)
         if activityState == .edgeTucked {
             let tuckedX = OrbSnapGeometry.tuckedCenterX(
-                pos: position,
+                pos: resolvedPosition,
                 orbDiameter: orbDiameter,
-                viewport: viewport,
+                viewport: resolvedViewport,
                 edgeMargin: edgeMargin
             )
-            return CGPoint(x: tuckedX, y: position.y)
+            return CGPoint(x: tuckedX, y: resolvedPosition.y)
         }
-        return CGPoint(x: position.x, y: position.y)
+        return CGPoint(x: resolvedPosition.x, y: resolvedPosition.y)
     }
 
     /// Visual opacity reflecting AssistiveTouch idle auto-dimming & edge-tucking.
@@ -213,10 +229,12 @@ public final class FloatingPhiOrbController: ObservableObject {
     }
 
     /// Computes safe-area-clamped, non-overlapping coordinates for all 6 canonical radial actions.
-    public func radialTargets() -> [RadialRingTarget] {
-        OrbSnapGeometry.clampRadialRingPositions(
-            orb: position,
-            viewport: viewport,
+    public func radialTargets(in effectiveViewport: ViewportMetrics? = nil) -> [RadialRingTarget] {
+        let resolvedViewport = effectiveViewport ?? viewport
+        let resolvedPosition = effectivePosition(in: effectiveViewport)
+        return OrbSnapGeometry.clampRadialRingPositions(
+            orb: resolvedPosition,
+            viewport: resolvedViewport,
             ringRadius: ringRadius,
             targetDiameter: radialTargetDiameter,
             edgeMargin: edgeMargin,
@@ -263,6 +281,7 @@ public struct FloatingPhiOrbView: View {
     public let streamingTokenCount: Int
     public let thermalThrottled: Bool
     public let canUndo: Bool
+    public let viewportOverride: ViewportMetrics?
     public let onSelectAction: (RadialCommandAction) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -281,6 +300,7 @@ public struct FloatingPhiOrbView: View {
         thermalThrottled: Bool,
         canUndo: Bool,
         reduceMotion: Bool? = nil,
+        viewportOverride: ViewportMetrics? = nil,
         onSelectAction: @escaping (RadialCommandAction) -> Void
     ) {
         self.controller = controller
@@ -294,6 +314,7 @@ public struct FloatingPhiOrbView: View {
         self.thermalThrottled = thermalThrottled
         self.canUndo = canUndo
         self.reduceMotionOverride = reduceMotion
+        self.viewportOverride = viewportOverride
         self.onSelectAction = onSelectAction
     }
 
@@ -325,8 +346,9 @@ public struct FloatingPhiOrbView: View {
     }
 
     public var body: some View {
-        let targets = controller.radialTargets()
-        let orbCenter = controller.displayedCenter()
+        let activeViewport = viewportOverride ?? controller.viewport
+        let targets = controller.radialTargets(in: activeViewport)
+        let orbCenter = controller.displayedCenter(in: activeViewport)
         let isRingOpen = controller.activityState == .ringOpen
 
         ZStack(alignment: .topLeading) {
@@ -359,8 +381,8 @@ public struct FloatingPhiOrbView: View {
                 .position(x: orbCenter.x, y: orbCenter.y)
         }
         .frame(
-            width: max(1, CGFloat(controller.viewport.width)),
-            height: max(1, CGFloat(controller.viewport.height)),
+            width: max(1, CGFloat(activeViewport.width)),
+            height: max(1, CGFloat(activeViewport.height)),
             alignment: .topLeading
         )
         .coordinateSpace(name: "SubstrateOrbOverlaySpace")

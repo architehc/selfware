@@ -1645,6 +1645,7 @@ public struct SubstrateRootView: View {
                         thermalThrottled: coordinator.isThermalThrottled,
                         canUndo: coordinator.activeApp?.canRollback ?? false,
                         reduceMotion: calmMode ? true : nil,
+                        viewportOverride: viewport,
                         onSelectAction: { action in
                             markHeroInteracted()
                             handleRadialCommand(action)
@@ -1659,7 +1660,7 @@ public struct SubstrateRootView: View {
                         let orbCopy = coordinator.currentPersonaCopy(screen: .orbCompact)
                         let placement = PhiCompactOrbHintLayout.resolvePlacement(
                             viewport: viewport,
-                            orbCenter: orbController.displayedCenter(),
+                            orbCenter: orbController.displayedCenter(in: viewport),
                             orbDiameter: orbController.orbDiameter,
                             radialTargets: []
                         )

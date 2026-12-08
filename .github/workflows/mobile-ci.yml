@@ -60,6 +60,15 @@ jobs:
       - name: Run Clippy on selfware-mobile
         run: cargo clippy -p selfware-mobile --all-targets -- -D warnings
 
+      - name: Install Pillow for store-asset PNG verification tests
+        run: |
+          set -euo pipefail
+          if ! python3 -c "import PIL" >/dev/null 2>&1; then
+            python3 -m pip install --user --break-system-packages pillow 2>/dev/null \
+              || python3 -m pip install --user pillow
+          fi
+          python3 -c "from PIL import Image; print('Pillow OK:', Image.__file__)"
+
       - name: Run unit tests on selfware-mobile
         run: cargo test -p selfware-mobile --verbose
 

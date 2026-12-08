@@ -293,6 +293,10 @@ def compose_with_sips_fallback(
     theme: str = "dark",
 ) -> None:
     """Fallback composer when Pillow is absent: uses macOS `sips` if present, else stdlib PNG."""
+    if input_path is not None:
+        if not input_path.is_file():
+            raise FileNotFoundError(f"input screenshot not found: {input_path}")
+        inspect_png_header(input_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     pal = get_theme_palette(theme)
     pad_r, pad_g, pad_b = pal["canvas"]
