@@ -1,0 +1,14 @@
+# Workspace-local Cargo defaults to prevent multi-hundred-GiB `target/` bloat.
+# Environment variables (e.g. `CARGO_PROFILE_DEV_DEBUG` in CI) still override these.
+
+[build]
+# Disabling incremental caches prevents `target/debug/incremental` from growing
+# to 70+ GiB across default / no-default-features / all-features test passes.
+incremental = false
+
+[profile.dev]
+# Retains full file:line stack traces while shrinking debug/test binaries by ~75%.
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"

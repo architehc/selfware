@@ -23,11 +23,23 @@ echo "  Dockerfile: $DOCKERFILE"
 echo "  Image:      $IMAGE_NAME"
 echo ""
 
-# Collect extra docker build args (e.g., --no-cache)
+# Collect extra docker build args (e.g., --no-cache) and --keep-image
+KEEP_IMAGE="${SELFWARE_KEEP_VALIDATION_IMAGE:-0}"
 BUILD_ARGS=()
 for arg in "$@"; do
-    BUILD_ARGS+=("$arg")
+    if [[ "$arg" == "--keep-image" ]]; then
+        KEEP_IMAGE=1
+    else
+        BUILD_ARGS+=("$arg")
+    fi
 done
+
+cleanup_image() {
+    if [[ "$KEEP_IMAGE" -eq 0 ]]; then
+        docker image rm -f "$IMAGE_NAME" >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup_image EXIT
 
 # Build
 echo "--- Building validation image ---"

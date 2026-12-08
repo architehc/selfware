@@ -57,6 +57,11 @@ echo "Creating isolated worktree at ${WORKTREE_DIR}..."
 
 export CARGO_TARGET_DIR="${SW_PARITY_TARGET_DIR:-${SCRATCH_DIR}/target}"
 export CARGO_TERM_COLOR=never
+# Mirror .github/workflows/ci.yml env defaults so compiling ~25 test targets
+# never bloats SW_PARITY_TARGET_DIR or SCRATCH_DIR with full DWARF + incremental caches.
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
+export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 # Emulate the CI runner's git default branch for every git the tests spawn.
 export GIT_CONFIG_COUNT=1
 export GIT_CONFIG_KEY_0=init.defaultBranch
