@@ -438,6 +438,18 @@ object SelfwareCoreJni {
     @JvmStatic
     external fun nativePqShredIdentityJson(handle: Long): String?
 
+    /** Maps to `sw_mobile_build_capability_prompt_json(...)`. */
+    @JvmStatic
+    external fun nativeBuildCapabilityPromptJson(
+        handle: Long,
+        deviceServiceMapJsonOrNull: String?,
+        appIdOrNull: String?
+    ): String?
+
+    /** Maps to `sw_mobile_set_kv_precision_json(...)`. */
+    @JvmStatic
+    external fun nativeSetKvPrecisionJson(handle: Long, precisionStrUtf8: String): String?
+
     /** Maps to `sw_mobile_destroy(SwMobileHandle* handle)`. */
     @JvmStatic
     external fun nativeDestroy(handle: Long)
@@ -1400,6 +1412,36 @@ class SelfwareSubstrateClient(
         }
         obj
     }
+
+    /** Build capability-tiered Router/Builder/Clinical prompts tailored to the live device profile. */
+    fun buildCapabilityPromptJson(
+        deviceServiceMapJson: String? = null,
+        appId: String? = null
+    ): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeBuildCapabilityPromptJson(h, deviceServiceMapJson, appId)
+            ?: error("sw_mobile_build_capability_prompt_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Typed capability-tiered prompt budget tailored to live OS-measured RAM, thermal, and GPU tier. */
+    fun buildCapabilityPrompt(
+        deviceServiceMapJson: String? = null,
+        appId: String? = null
+    ): CapabilityPromptBudget =
+        SelfwareJsonParser.parseCapabilityPromptBudget(
+            buildCapabilityPromptJson(deviceServiceMapJson, appId).toString()
+        )
+
+    /** Set or reset the active mobile builder KV-cache quantization precision (`"auto"`, `"turboquant_k3v2"`, `"rotated_q4_0"`, etc.). */
+    fun setKvPrecisionJson(precision: String): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeSetKvPrecisionJson(h, precision)
+            ?: error("sw_mobile_set_kv_precision_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Typed runtime KV-cache precision override (`Auto`, `TurboQuantK3V2`, `RotatedQ4_0`, etc.). */
+    fun setKvPrecision(precision: String): SetKvPrecisionResponse =
+        SelfwareJsonParser.parseSetKvPrecisionResponse(setKvPrecisionJson(precision).toString())
 
     override fun close() {
         lock.withLock {

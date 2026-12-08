@@ -3632,16 +3632,43 @@ fn detect_android_pcore_threads_from_sources(
     apply_mobile_thermal_thread_cap(avail, thermal)
 }
 
+/// Query Apple Silicon Performance-core count (`hw.perflevel0.physicalcpu`)
+/// via `sysctlbyname` on macOS and iOS so CPU worker pools avoid slow E-cores.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn detect_apple_pcore_count() -> Option<usize> {
+    let mut val: u32 = 0;
+    let mut size = std::mem::size_of::<u32>();
+    // SAFETY: NUL-terminated static sysctl name and matching `u32` buffer.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.perflevel0.physicalcpu".as_ptr(),
+            (&mut val as *mut u32).cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && val > 0 {
+        Some(val as usize)
+    } else {
+        None
+    }
+}
+
 /// Detect the recommended mobile Performance-core thread count for parallel
 /// quantized matvec execution under the given [`MobileThermalLevel`](crate::engine::hardware_probe::MobileThermalLevel).
 ///
-/// On Android, inspects `/sys/devices/system/cpu/cpu*/cpu_capacity` (falling
-/// back to `cpufreq/cpuinfo_max_freq`) together with `/proc/cpuinfo` CPU part
-/// IDs, delegates to [`parse_android_pcore_count_with_cpu_parts`], and clamps
-/// to [`std::thread::available_parallelism`] so worker threads never
-/// oversubscribe Android's cgroup cpuset. On other platforms, uses
-/// [`std::thread::available_parallelism`] clamped to `1..=8` with the same
-/// thermal throttling curve.
+/// - On Android, inspects `/sys/devices/system/cpu/cpu*/cpu_capacity` (falling
+///   back to `cpufreq/cpuinfo_max_freq`) together with `/proc/cpuinfo` CPU part
+///   IDs, delegates to [`parse_android_pcore_count_with_cpu_parts`], and clamps
+///   to [`std::thread::available_parallelism`] so worker threads never
+///   oversubscribe Android's cgroup cpuset.
+/// - On iOS and macOS (Apple Silicon), queries `sysctlbyname("hw.perflevel0.physicalcpu")`
+///   so CPU-SIMD matvecs stay exclusively on Performance cores (avoiding E-core
+///   straggler barriers on A15/A18 Pro/A19 Pro/M-series SoCs), with the same
+///   thermal throttling curve.
+/// - On other platforms, uses [`std::thread::available_parallelism`] clamped to
+///   `1..=8` with the same thermal throttling curve.
 pub fn detect_mobile_pcore_threads(
     thermal: crate::engine::hardware_probe::MobileThermalLevel,
 ) -> usize {
@@ -3659,7 +3686,14 @@ pub fn detect_mobile_pcore_threads(
             thermal,
         )
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let pcores = detect_apple_pcore_count()
+            .map(|p| p.clamp(1, avail))
+            .unwrap_or(avail);
+        apply_mobile_thermal_thread_cap(pcores, thermal)
+    }
+    #[cfg(not(any(target_os = "android", target_os = "macos", target_os = "ios")))]
     {
         apply_mobile_thermal_thread_cap(avail, thermal)
     }

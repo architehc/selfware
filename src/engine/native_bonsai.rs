@@ -32,7 +32,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
-use std::thread;
 use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -1164,9 +1163,10 @@ enum BonsaiMetalKvPrecision {
 impl BonsaiMetalKvPrecision {
     fn from_kv_precision(precision: KvPrecision) -> Self {
         match precision {
-            KvPrecision::RotatedQ4_0 | KvPrecision::RotatedQ4K2V | KvPrecision::RotatedQ2_0 => {
-                Self::RotatedQ4_0
-            }
+            KvPrecision::RotatedQ4_0
+            | KvPrecision::RotatedQ4K2V
+            | KvPrecision::TurboQuantK3V2
+            | KvPrecision::RotatedQ2_0 => Self::RotatedQ4_0,
             KvPrecision::F32 | KvPrecision::F16 | KvPrecision::Q8_0 => Self::F16,
         }
     }
@@ -5768,15 +5768,15 @@ fn resolve_bonsai_thread_count(cfg: &BonsaiConfig) -> usize {
     if cfg.vocab_size < 1024 && cfg.n_embd <= 256 {
         return 1;
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
     {
         super::k_quants::detect_mobile_pcore_threads(
             super::hardware_probe::MobileThermalLevel::Nominal,
         )
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
     {
-        thread::available_parallelism()
+        std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
             .clamp(1, 12)

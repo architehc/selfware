@@ -862,6 +862,32 @@ char *sw_mobile_pq_open_backup_json(
  */
 char *sw_mobile_pq_shred_identity_json(SwMobileHandle *handle);
 
+/**
+ * Build capability-tiered Router (`FunctionGemma-270M`), Builder (`LFM3-1.7B`), and
+ * Clinical (`MedGemma-2-E4B`) prompts + measured token/widget budgets tailored to the
+ * host device's live RAM, thermal pressure, KV precision, and optional probed
+ * `DeviceServiceMap` JSON (`0 B` cloud egress).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_build_capability_prompt_json(
+    SwMobileHandle *handle,
+    const char *device_service_map_json_or_null,
+    const char *app_id_or_null
+);
+
+/**
+ * Set or reset the active mobile builder KV-cache quantization precision (`"auto"`,
+ * `"rotated_q4_0"`, `"rotated_q4k2v"`, `"turboquant_k3v2"` / `"turboquant"`,
+ * `"rotated_q2_0"`, `"q8_0"`, `"f16"`, `"f32"`).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_set_kv_precision_json(
+    SwMobileHandle *handle,
+    const char *precision_str_utf8
+);
+
 #ifdef __cplusplus
 }
 #endif

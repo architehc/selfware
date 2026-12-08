@@ -192,19 +192,21 @@ pub use social_airlock::{
 };
 pub use vault::{EncryptedVault, MicroAppDataStore, StoredBundleEnvelope, VaultError, WipeReceipt};
 pub use voice_router::{
-    build_or_edit_with_rollback, build_phone_tooling_prompt,
+    build_capability_tiered_prompt, build_or_edit_with_rollback, build_phone_tooling_prompt,
     build_phone_tooling_prompt_with_policy, build_phone_tooling_prompt_with_policy_and_metadata,
-    build_phone_tooling_prompt_with_policy_and_metadata_at, estimate_prompt_tokens,
-    extract_accent_hex, extract_first_json_object, functiongemma_tool_request_payload,
-    legacy_tool_alias, parse_and_validate_builder_output, parse_functiongemma_tool_call,
-    plan_mobile_runtime, probe_host_device_profile, resolve_effective_service_map,
-    resolve_effective_service_map_at, resolve_peripheral_tool_alias,
+    build_phone_tooling_prompt_with_policy_and_metadata_at, classify_device_capability_tier,
+    estimate_prompt_tokens, extract_accent_hex, extract_first_json_object,
+    functiongemma_tool_request_payload, legacy_tool_alias, mobile_kv_precision_label,
+    parse_and_validate_builder_output, parse_functiongemma_tool_call, plan_mobile_runtime,
+    probe_host_device_profile, recommend_mobile_builder_kv_precision,
+    resolve_effective_service_map, resolve_effective_service_map_at, resolve_peripheral_tool_alias,
     route_voice_intent_deterministic, route_voice_intent_deterministic_with_active,
-    synthesize_micro_app, ComputeBackend, DevicePromptMetadata, DevicePromptReport,
-    MobileDeviceProfile, MobilePlatform, MobileRuntimePlan, MobileToolName, ModelTier,
-    RoutedVoiceCommand, ThermalState, VoiceRouterError, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT,
-    FUNCTIONGEMMA_MOBILE_TOOLS, MAX_COMPACT_BUILDER_PROMPT_TOKENS, MOBILE_KV_PRECISION,
-    TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID,
+    synthesize_micro_app, CapabilityPromptBudget, ComputeBackend, DeviceCapabilityTier,
+    DevicePromptMetadata, DevicePromptReport, MobileDeviceProfile, MobilePlatform,
+    MobileRuntimePlan, MobileToolName, ModelTier, RoutedVoiceCommand, ThermalState,
+    VoiceRouterError, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT, FUNCTIONGEMMA_MOBILE_TOOLS,
+    MAX_COMPACT_BUILDER_PROMPT_TOKENS, MOBILE_KV_PRECISION, TIER1_ROUTER_MODEL_ID,
+    TIER2_BUILDER_MODEL_ID,
 };
 pub use workspace_scm::{
     normalize_virtual_path, validate_branch_name, validate_workspace_id, BranchOrRollbackOutcome,
@@ -835,7 +837,7 @@ mod tests {
         ));
         assert_eq!(p4.recommended_tier, ModelTier::Tier1RouterOnly);
         assert_eq!(p4.backend, ComputeBackend::VulkanCompute);
-        assert_eq!(p4.kv_precision, "RotatedQ4_0");
+        assert_eq!(p4.kv_precision, "TurboQuantK3V2");
         assert!(p4.builder_model_id.is_none());
 
         let p6 = plan_mobile_runtime(&make_profile(
@@ -846,6 +848,7 @@ mod tests {
         ));
         assert_eq!(p6.recommended_tier, ModelTier::Tier2Builder1Gb);
         assert_eq!(p6.backend, ComputeBackend::MetalSingleCb);
+        assert_eq!(p6.kv_precision, "TurboQuantK3V2");
         assert_eq!(p6.max_context_tokens, 8_192);
 
         let p8 = plan_mobile_runtime(&make_profile(
@@ -855,6 +858,7 @@ mod tests {
             MobilePlatform::Ios,
         ));
         assert_eq!(p8.recommended_tier, ModelTier::Tier2Builder1Gb);
+        assert_eq!(p8.kv_precision, "RotatedQ4_0");
         assert_eq!(p8.max_context_tokens, 32_768);
 
         let p16 = plan_mobile_runtime(&make_profile(
@@ -864,6 +868,7 @@ mod tests {
             MobilePlatform::Android,
         ));
         assert_eq!(p16.recommended_tier, ModelTier::Tier2BuilderSlq1_6Gb);
+        assert_eq!(p16.kv_precision, "RotatedQ4_0");
         assert_eq!(p16.max_context_tokens, 65_536);
 
         let p16_serious = plan_mobile_runtime(&make_profile(
@@ -873,6 +878,7 @@ mod tests {
             MobilePlatform::Ios,
         ));
         assert_eq!(p16_serious.max_context_tokens, 32_768);
+        assert_eq!(p16_serious.kv_precision, "TurboQuantK3V2");
         assert!(p16_serious.worker_threads <= 2);
 
         let p16_critical = plan_mobile_runtime(&make_profile(
@@ -4850,5 +4856,133 @@ mod tests {
             ffi::sw_mobile_destroy(h1);
             ffi::sw_mobile_destroy(h2);
         }
+    }
+
+    #[test]
+    fn capability_tiered_prompts_and_turboquant_kv_ffi_roundtrip() {
+        let mk = |total_mb: u64, avail_mb: u64, thermal: ThermalState, low_power: bool| {
+            MobileDeviceProfile {
+                platform: MobilePlatform::Android,
+                total_ram_mb: total_mb,
+                available_ram_mb: avail_mb,
+                performance_cores: 4,
+                efficiency_cores: 4,
+                has_metal: false,
+                has_vulkan: false,
+                thermal_state: thermal,
+                low_power_mode: low_power,
+                privacy_mode: PrivacyMode::SovereignDeviceOnly,
+            }
+        };
+
+        // Tier 0: 4 GB phone / emulator
+        let t0 = build_capability_tiered_prompt(
+            None,
+            &mk(4_096, 1_400, ThermalState::Nominal, false),
+            None,
+        );
+        assert_eq!(t0.tier, DeviceCapabilityTier::Tier0Constrained4Gb);
+        assert_eq!(t0.kv_precision, "TurboQuantK3V2");
+        assert_eq!(t0.max_builder_tokens, 256);
+        assert_eq!(t0.max_widgets, 6);
+        assert!(!t0.allow_chained_workflows);
+        assert!(!t0.allow_medgemma_clinical);
+        assert!(t0.clinical_system_prompt.is_none());
+        assert!(t0.prompt_token_estimate_builder < 250);
+
+        // Tier 1: 8 GB phone (e.g. Solana Seeker) -> SingleResidentSwap clinical + TurboQuantK3V2 on tight avail
+        let t1 = build_capability_tiered_prompt(
+            None,
+            &mk(7_660, 4_200, ThermalState::Nominal, false),
+            Some("water_log"),
+        );
+        assert_eq!(t1.tier, DeviceCapabilityTier::Tier1Balanced8Gb);
+        assert_eq!(t1.max_builder_tokens, 640);
+        assert_eq!(t1.max_widgets, 14);
+        assert!(t1.allow_chained_workflows);
+        assert!(t1.allow_medgemma_clinical);
+        assert!(t1
+            .clinical_system_prompt
+            .as_deref()
+            .is_some_and(|s| s.contains("SingleResidentSwap") && s.contains("TurboQuantK3V2")));
+        assert!(t1
+            .builder_system_prompt
+            .contains("Active app_id=water_log."));
+
+        // Tier 2: 12 GB+ flagship (Nominal) vs Serious thermal throttling
+        let t2 = build_capability_tiered_prompt(
+            None,
+            &mk(12_288, 6_400, ThermalState::Nominal, false),
+            None,
+        );
+        assert_eq!(t2.tier, DeviceCapabilityTier::Tier2Flagship12GbPlus);
+        assert_eq!(t2.kv_precision, "RotatedQ4_0");
+        assert_eq!(t2.max_builder_tokens, 1_280);
+        assert_eq!(t2.max_widgets, 32);
+        assert!(t2.allow_medgemma_clinical);
+        assert!(t2
+            .clinical_system_prompt
+            .as_deref()
+            .is_some_and(|s| s.contains("FullResident")));
+
+        let t2_hot = build_capability_tiered_prompt(
+            None,
+            &mk(12_288, 6_400, ThermalState::Serious, false),
+            None,
+        );
+        assert_eq!(t2_hot.tier, DeviceCapabilityTier::Tier1Balanced8Gb);
+        assert!(t2_hot.thermal_throttled);
+        assert_eq!(t2_hot.kv_precision, "TurboQuantK3V2");
+        assert!(t2_hot.max_builder_tokens < t2.max_builder_tokens);
+
+        // C-ABI round-trip for sw_mobile_build_capability_prompt_json & sw_mobile_set_kv_precision_json.
+        let tmp = TestTempDir::new("cap_prompt_ffi");
+        let vault_cstr = CString::new(tmp.path().to_str().unwrap()).unwrap();
+        let device_key = [0x42u8; 32];
+        let handle = unsafe {
+            ffi::sw_mobile_init(
+                vault_cstr.as_ptr(),
+                device_key.as_ptr(),
+                device_key.len(),
+                0,
+            )
+        };
+        assert!(!handle.is_null());
+
+        let set_tq = CString::new("turboquant_k3v2").unwrap();
+        let resp_tq =
+            take_c_json(unsafe { ffi::sw_mobile_set_kv_precision_json(handle, set_tq.as_ptr()) });
+        assert_eq!(resp_tq["ok"], true);
+        assert_eq!(resp_tq["kv_precision"], "TurboQuantK3V2");
+        assert_eq!(resp_tq["override_active"], true);
+        assert!(resp_tq["compression_vs_f16"].as_f64().unwrap() > 5.5);
+
+        let set_auto = CString::new("auto").unwrap();
+        let resp_auto =
+            take_c_json(unsafe { ffi::sw_mobile_set_kv_precision_json(handle, set_auto.as_ptr()) });
+        assert_eq!(resp_auto["ok"], true);
+        assert_eq!(resp_auto["override_active"], false);
+
+        let bad_kv = CString::new("int3_bogus").unwrap();
+        let resp_bad =
+            take_c_json(unsafe { ffi::sw_mobile_set_kv_precision_json(handle, bad_kv.as_ptr()) });
+        assert_eq!(resp_bad["ok"], false);
+
+        let app_c = CString::new("med_tracker").unwrap();
+        let cap_resp = take_c_json(unsafe {
+            ffi::sw_mobile_build_capability_prompt_json(handle, std::ptr::null(), app_c.as_ptr())
+        });
+        assert_eq!(cap_resp["ok"], true);
+        assert_eq!(cap_resp["cloud_egress_bytes"], 0);
+        assert!(cap_resp["capability_prompt"]["router_system_prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Active app_id=med_tracker."));
+        assert!(cap_resp["capability_prompt"]["builder_system_prompt"]
+            .as_str()
+            .unwrap()
+            .contains("0 B cloud egress"));
+
+        unsafe { ffi::sw_mobile_destroy(handle) };
     }
 }

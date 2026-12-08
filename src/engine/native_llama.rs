@@ -29,7 +29,6 @@
 
 use std::ops::Range;
 use std::path::Path;
-use std::thread;
 use std::time::Instant;
 
 use anyhow::{ensure, Context, Result};
@@ -3270,15 +3269,15 @@ fn resolve_native_thread_count(cfg: &LlamaConfig) -> usize {
     if cfg.vocab_size < 1024 && cfg.n_embd < 128 {
         return 1;
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
     {
         super::k_quants::detect_mobile_pcore_threads(
             super::hardware_probe::MobileThermalLevel::Nominal,
         )
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
     {
-        thread::available_parallelism()
+        std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
             .clamp(1, 12)

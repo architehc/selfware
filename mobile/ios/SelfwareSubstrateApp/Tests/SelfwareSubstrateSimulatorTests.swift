@@ -1324,4 +1324,92 @@ final class SelfwareSubstrateSimulatorTests: XCTestCase {
         XCTAssertTrue(shred.ram_zeroized)
         XCTAssertEqual(shred.cloud_bytes_sent, 0)
     }
+
+    func testSimulatorLiveTurboQuantKvSwitchingHardwareProbeAndCapabilityPrompts() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory
+            .appendingPathComponent("selfware-sim-tq-\(UUID().uuidString)", isDirectory: true)
+        let modelsDir = dir.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = dir.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        let testKeychain = SelfwareKeychainVaultKey(
+            service: "design.selfware.substrate.sim-tq.\(UUID().uuidString)",
+            account: "sim-tq-key"
+        )
+        let client = try SelfwareSubstrateClient(
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            keychain: testKeychain,
+            privacyMode: .sovereignDeviceOnly,
+            maxContext: 4096,
+            kvPrecision: .rotatedQ4_0
+        )
+        defer { client.destroy() }
+
+        // 1. Live iOS Simulator hardware probe must decode nested Rust hardware + available RAM.
+        let probe = try client.probeDevice()
+        XCTAssertGreaterThan(probe.totalRamBytes, 512 * 1024 * 1024)
+        XCTAssertGreaterThan(probe.availableRamBytes, 0)
+        XCTAssertLessThanOrEqual(probe.availableRamBytes, probe.totalRamBytes)
+        let hw = try XCTUnwrap(probe.hardware)
+        XCTAssertGreaterThanOrEqual(hw.perfCpuCores, 1)
+        XCTAssertLessThanOrEqual(hw.perfCpuCores, hw.cpuCores)
+        XCTAssertGreaterThanOrEqual(hw.pageSizeBytes, 4096)
+        XCTAssertFalse(hw.cpuIsa.isEmpty)
+
+        // 2. Live C-ABI TurboQuantK3V2 + QJL KV precision switch on iOS XCFramework slice.
+        let tq = try client.setKvPrecision(.turboQuantK3V2)
+        XCTAssertTrue(tq.ok)
+        XCTAssertEqual(tq.kvPrecision, .turboQuantK3V2)
+        XCTAssertEqual(tq.kvPrecisionCli, "turboquant_k3v2")
+        XCTAssertTrue(tq.overrideActive)
+        XCTAssertGreaterThan(tq.compressionVsF16, 5.5)
+        XCTAssertGreaterThan(tq.compressionVsF32, 11.0)
+        XCTAssertEqual(tq.cloudEgressBytes, 0)
+
+        let probeAfterTq = try client.probeDevice()
+        XCTAssertEqual(probeAfterTq.recommendedKvPrecision, .turboQuantK3V2)
+
+        let autoReset = try client.setKvPrecision(.auto)
+        XCTAssertTrue(autoReset.ok)
+        XCTAssertFalse(autoReset.overrideActive)
+        XCTAssertThrowsError(try client.setKvPrecisionJson("invalid_precision"))
+
+        // 3. Live capability-tiered iOS prompt generation with iOS peripheral restrictions.
+        let iosSimMap = """
+        {
+          "device_id": "iphone-17-pro-sim",
+          "device_model": "iPhone 17 Pro",
+          "platform": "ios_simulator",
+          "os_version": "26.5",
+          "total_ram_mb": 11721,
+          "screen_width_px": 1206,
+          "screen_height_px": 2622,
+          "density_dpi": 460,
+          "interfaces": [
+            {"interface": "nfc_ndef", "status": "hardware_absent", "observed_source": "Simulator", "platform_restriction": "CoreNFC foreground modal sheet only on physical iPhone", "mapped_tools": []},
+            {"interface": "usb_host", "status": "hardware_absent", "observed_source": "Simulator", "platform_restriction": "No generic USB-OTG on iOS", "mapped_tools": []}
+          ],
+          "seeker_specific": []
+        }
+        """
+        let budget = try client.buildCapabilityPrompt(
+            deviceServiceMapJson: iosSimMap,
+            appId: "sim_bp_log"
+        )
+        XCTAssertEqual(budget.cloudEgressBytes, 0)
+        XCTAssertGreaterThan(budget.maxContextTokens, 0)
+        XCTAssertGreaterThan(budget.maxBuilderTokens, 0)
+        XCTAssertGreaterThan(budget.maxWidgets, 0)
+        XCTAssertTrue(budget.routerSystemPrompt.contains("0 B cloud egress"))
+        XCTAssertTrue(budget.routerSystemPrompt.contains("Active app_id=sim_bp_log."))
+        XCTAssertTrue(budget.builderSystemPrompt.contains("CoreNFC"))
+
+        // 4. Verify 0 B cloud egress invariant after full probe + KV switch + prompt build.
+        let ledger = try client.privacyLedger()
+        XCTAssertEqual(ledger.cloudBytesSent, 0)
+    }
 }

@@ -577,4 +577,86 @@ class HardwareProbeInstrumentedTest {
         }
         Log.i("SelfwareDeviceServiceMap", "SELFWARE_ANDROID_MAP_END")
     }
+
+    @Test
+    fun turboQuantKvSwitchingMeasuredHardwareProbeAndCapabilityPrompts() {
+        assertTrue(
+            "Native libselfware_mobile.so + libselfware_mobile_jni.so must load on arm64-v8a: ${SelfwareCoreJni.loadError}",
+            SelfwareCoreJni.isLoaded
+        )
+
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val tempRoot = File(context.cacheDir, "selfware-turboquant-e2e-${UUID.randomUUID()}").apply { mkdirs() }
+        val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
+        val ephemKey = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+        val handle = SelfwareCoreJni.nativeInit(vaultDir.absolutePath, ephemKey, 0.toByte())
+        ephemKey.fill(0)
+        assertTrue("nativeInit must succeed", handle != 0L)
+
+        try {
+            // 1. Live OS-measured Android hardware probe (/proc/meminfo, perf cores, ISA)
+            val probeRaw = requireNotNull(SelfwareCoreJni.nativeProbeDeviceJson(handle))
+            val probe = SelfwareJsonParser.parseDeviceProbeReport(probeRaw)
+            Log.i(
+                "SelfwareTurboQuantProbe",
+                "totalMb=${probe.totalRamBytes / (1024 * 1024)} availMb=${probe.availableRamBytes / (1024 * 1024)} " +
+                    "source=${probe.ramMeasurementSource} pcores=${probe.perfCpuCores} isa=${probe.cpuIsa} " +
+                    "kv=${probe.recommendedKvPrecision} ctx=${probe.recommendedMaxContext}"
+            )
+            assertTrue("Measured total RAM must be > 0", probe.totalRamBytes > 0L)
+            assertTrue("Measured available RAM must be > 0", probe.availableRamBytes > 0L)
+            assertTrue(
+                "Android probe must measure real /proc/meminfo RAM, got: ${probe.ramMeasurementSource}",
+                probe.ramMeasurementSource.contains("meminfo", ignoreCase = true) ||
+                    probe.ramMeasurementSource.contains("sysconf", ignoreCase = true)
+            )
+            assertTrue("Expected positive perfCpuCores", probe.perfCpuCores > 0)
+
+            // 2. Live TurboQuantK3V2 -> RotatedQ4_0 -> Auto switching + invalid rejection
+            val setTq = SelfwareJsonParser.parseSetKvPrecisionResponse(
+                requireNotNull(SelfwareCoreJni.nativeSetKvPrecisionJson(handle, "turboquant_k3v2"))
+            )
+            assertTrue("setKvPrecision(turboquant_k3v2) must succeed", setTq.ok)
+            assertEquals(design.selfware.substrate.bridge.KvPrecision.TURBOQUANT_K3V2, setTq.kvPrecision)
+            assertEquals("turboquant_k3v2", setTq.kvPrecisionCli)
+            assertTrue("overrideActive must be true for manual TurboQuant", setTq.overrideActive)
+            assertTrue("TurboQuant compression vs F16 must exceed 5.5x", setTq.compressionVsF16 > 5.5)
+
+            val setQ4 = SelfwareJsonParser.parseSetKvPrecisionResponse(
+                requireNotNull(SelfwareCoreJni.nativeSetKvPrecisionJson(handle, "rotated_q4_0"))
+            )
+            assertTrue("setKvPrecision(rotated_q4_0) must succeed", setQ4.ok)
+            assertEquals(design.selfware.substrate.bridge.KvPrecision.ROTATED_Q4_0, setQ4.kvPrecision)
+            assertTrue("RotatedQ4_0 compression vs F16 must exceed 3.5x", setQ4.compressionVsF16 > 3.5)
+
+            val setAuto = SelfwareJsonParser.parseSetKvPrecisionResponse(
+                requireNotNull(SelfwareCoreJni.nativeSetKvPrecisionJson(handle, "auto"))
+            )
+            assertTrue("setKvPrecision(auto) must succeed", setAuto.ok)
+            assertFalse("overrideActive must be false after auto reset", setAuto.overrideActive)
+
+            val setInvalid = SelfwareJsonParser.parseSetKvPrecisionResponse(
+                requireNotNull(SelfwareCoreJni.nativeSetKvPrecisionJson(handle, "nonexistent_quant"))
+            )
+            assertFalse("Invalid KV precision must return ok=false", setInvalid.ok)
+
+            // 3. Capability-tiered prompt matrix reflects live Android RAM & restrictions
+            val promptRaw = requireNotNull(SelfwareCoreJni.nativeBuildCapabilityPromptJson(handle, null, null))
+            val budget = SelfwareJsonParser.parseCapabilityPromptBudget(promptRaw)
+            Log.i(
+                "SelfwareTurboQuantProbe",
+                "tier=${budget.tier} maxCtx=${budget.maxContextTokens} maxBuilder=${budget.maxBuilderTokens} " +
+                    "widgets=${budget.maxWidgets} kv=${budget.kvPrecision} backend=${budget.computeBackend}"
+            )
+            assertTrue("Tier must be non-blank", budget.tier.isNotBlank())
+            assertTrue("Router prompt must be populated", budget.routerSystemPrompt.length > 40)
+            assertTrue("Builder prompt must be populated", budget.builderSystemPrompt.length > 40)
+            assertTrue("maxContextTokens must be >= 512", budget.maxContextTokens >= 512)
+            assertTrue("maxWidgets must be in 4..32", budget.maxWidgets in 4..32)
+            assertEquals(0L, budget.cloudEgressBytes)
+        } finally {
+            SelfwareCoreJni.nativeDestroy(handle)
+            tempRoot.deleteRecursively()
+        }
+    }
 }

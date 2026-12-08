@@ -821,6 +821,15 @@ pub(crate) enum EngineKvMode {
     /// Walsh-Hadamard rotated 4-bit KV cache (~7.11x smaller than F32)
     #[value(name = "q4_rot")]
     Q4Rot,
+    /// Asymmetric rotated 4-bit Key / 2-bit Lloyd-Max Value KV cache (~4.74x smaller than F16)
+    #[value(name = "q4k2v")]
+    Q4K2V,
+    /// Google Research TurboQuant+QJL KV cache (3.5-bit unbiased QJL Keys / 2.25-bit Values; ~5.57x smaller than F16)
+    #[value(name = "turboquant")]
+    TurboQuant,
+    /// Symmetric rotated 2-bit Gaussian Lloyd-Max KV cache (~7.11x smaller than F16)
+    #[value(name = "q2_rot")]
+    Q2Rot,
     /// IEEE-754 half-precision KV cache (2.0x smaller than F32)
     #[value(name = "f16")]
     F16,
@@ -835,6 +844,9 @@ impl EngineKvMode {
             Self::Auto => None,
             Self::Q8_0 => Some(crate::engine::KvPrecision::Q8_0),
             Self::Q4Rot => Some(crate::engine::KvPrecision::RotatedQ4_0),
+            Self::Q4K2V => Some(crate::engine::KvPrecision::RotatedQ4K2V),
+            Self::TurboQuant => Some(crate::engine::KvPrecision::TurboQuantK3V2),
+            Self::Q2Rot => Some(crate::engine::KvPrecision::RotatedQ2_0),
             Self::F16 => Some(crate::engine::KvPrecision::F16),
             Self::F32 => Some(crate::engine::KvPrecision::F32),
         }

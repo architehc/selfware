@@ -76,10 +76,13 @@ enum class PrivacyMode(val wireValue: Byte, val label: String) {
 
 /** Matches `SelfwareMobileConfig.kv_precision` in `selfware_mobile.h`. */
 enum class KvPrecision(val wireValue: Byte, val label: String) {
-    AUTO(0, "Auto (RotatedQ4_0 Preferred)"),
+    AUTO(0, "Auto (Adaptive TurboQuant / RotatedQ4_0)"),
     ROTATED_Q4_0(1, "RotatedQ4_0 (4-bit FWHT)"),
     Q8_0(2, "Q8_0 (8-bit)"),
-    F16(3, "F16 (16-bit)");
+    F16(3, "F16 (16-bit)"),
+    ROTATED_Q4K2V(4, "RotatedQ4K2V (4-bit K / 2-bit V)"),
+    TURBOQUANT_K3V2(5, "TurboQuantK3V2 (3.5-bit QJL K / 2.25-bit V)"),
+    ROTATED_Q2_0(6, "RotatedQ2_0 (2.25-bit FWHT)");
 
     companion object {
         fun fromWire(value: Int): KvPrecision =
@@ -92,6 +95,9 @@ enum class KvPrecision(val wireValue: Byte, val label: String) {
                 "rotatedq4_0", "rotated_q4_0", "q4_0" -> ROTATED_Q4_0
                 "q8_0", "q8" -> Q8_0
                 "f16", "fp16" -> F16
+                "rotatedq4k2v", "rotated_q4k2v", "q4k2v", "k4v2" -> ROTATED_Q4K2V
+                "turboquantk3v2", "turboquant_k3v2", "turboquant", "tq32", "k3v2" -> TURBOQUANT_K3V2
+                "rotatedq2_0", "rotated_q2_0", "q2_0", "q2_rot" -> ROTATED_Q2_0
                 else -> ROTATED_Q4_0
             }
             else -> ROTATED_Q4_0
@@ -474,7 +480,46 @@ data class DeviceProbeReport(
     val deviceTier: String,
     val recommendedKvPrecision: KvPrecision,
     val recommendedMaxContext: Int,
-    val gpuBackend: String
+    val gpuBackend: String,
+    val perfCpuCores: Int = 0,
+    val cpuIsa: String = "unknown",
+    val gpuName: String? = null,
+    val gpuUnifiedMemory: Boolean = false,
+    val ramMeasurementSource: String = "unknown"
+)
+
+/** Response from `sw_mobile_build_capability_prompt_json` (1:1 with Rust `CapabilityPromptBudget` & iOS Swift). */
+data class CapabilityPromptBudget(
+    val tier: String,
+    val tierLabel: String,
+    val kvPrecision: KvPrecision,
+    val maxContextTokens: Int,
+    val maxRouterTokens: Int,
+    val maxBuilderTokens: Int,
+    val maxWidgets: Int,
+    val allowChainedWorkflows: Boolean,
+    val allowMedgemmaClinical: Boolean,
+    val thermalThrottled: Boolean,
+    val lowPowerMode: Boolean,
+    val computeBackend: String,
+    val routerSystemPrompt: String,
+    val builderSystemPrompt: String,
+    val clinicalSystemPrompt: String? = null,
+    val promptTokenEstimateRouter: Int = 0,
+    val promptTokenEstimateBuilder: Int = 0,
+    val cloudEgressBytes: Long = 0L
+)
+
+/** Response from `sw_mobile_set_kv_precision_json` (1:1 with Rust FFI & iOS Swift). */
+data class SetKvPrecisionResponse(
+    val ok: Boolean,
+    val kvPrecision: KvPrecision,
+    val kvPrecisionCli: String,
+    val overrideActive: Boolean,
+    val compressionVsF16: Double,
+    val compressionVsF32: Double,
+    val cloudEgressBytes: Long = 0L,
+    val error: String? = null
 )
 
 /** Response from `sw_mobile_load_models`. */
@@ -2029,14 +2074,19 @@ object SelfwareJsonParser {
 
     fun parseDeviceProbeReport(json: String): DeviceProbeReport {
         val obj = JSONObject(json)
+        val hardware = obj.optJSONObject("hardware")
         val profile = obj.optJSONObject("profile")
         val plan = obj.optJSONObject("plan")
         val totalRamBytes = obj.firstLong("total_ram_bytes", "totalRamBytes", defaultValue = -1L)
             .takeIf { it >= 0L }
+            ?: hardware?.firstLong("ram_total_mb", "ramTotalMb", defaultValue = -1L)
+                ?.takeIf { it > 0L }?.times(1024L * 1024L)
             ?: profile?.firstLong("total_ram_mb", "totalRamMb", defaultValue = 0L)?.times(1024L * 1024L)
             ?: 0L
         val availableRamBytes = obj.firstLong("available_ram_bytes", "availableRamBytes", defaultValue = -1L)
             .takeIf { it >= 0L }
+            ?: hardware?.firstLong("ram_available_mb", "ramAvailableMb", defaultValue = -1L)
+                ?.takeIf { it > 0L }?.times(1024L * 1024L)
             ?: profile?.firstLong("available_ram_mb", "availableRamMb", defaultValue = 0L)?.times(1024L * 1024L)
             ?: 0L
         val deviceTier = obj.firstString("jetsam_tier", "device_tier", "deviceTier")
@@ -2050,6 +2100,7 @@ object SelfwareJsonParser {
             ?: plan?.firstNullableInt("max_context_tokens", "maxContextTokens")
             ?: 4096
         val gpuBackend = obj.firstString("gpu_backend", "gpuBackend")
+            ?: hardware?.firstNonBlankString("gpu_backend", "gpuBackend")
             ?: plan?.firstString("backend")
             ?: "Vulkan/CPU"
         return DeviceProbeReport(
@@ -2058,7 +2109,55 @@ object SelfwareJsonParser {
             deviceTier = deviceTier,
             recommendedKvPrecision = KvPrecision.fromJsonAny(recommendedKv),
             recommendedMaxContext = maxContext,
-            gpuBackend = gpuBackend
+            gpuBackend = gpuBackend,
+            perfCpuCores = hardware?.firstInt("perf_cpu_cores", "perfCpuCores", defaultValue = 0) ?: 0,
+            cpuIsa = hardware?.firstNonBlankString("cpu_isa", "cpuIsa") ?: "unknown",
+            gpuName = hardware?.firstNonBlankString("gpu_name", "gpuName"),
+            gpuUnifiedMemory = hardware?.firstBool("gpu_unified_memory", "gpuUnifiedMemory", defaultValue = false) ?: false,
+            ramMeasurementSource = hardware?.firstNonBlankString("ram_measurement_source", "ramMeasurementSource") ?: "unknown"
+        )
+    }
+
+    fun parseCapabilityPromptBudget(json: String): CapabilityPromptBudget {
+        val root = JSONObject(json)
+        val src = root.optJSONObject("capability_prompt") ?: root
+        return CapabilityPromptBudget(
+            tier = src.firstNonBlankString("tier") ?: "tier1_balanced_8gb",
+            tierLabel = src.firstNonBlankString("tier_label", "tierLabel") ?: "tier1_balanced_8gb",
+            kvPrecision = KvPrecision.fromJsonAny(
+                src.firstNonNullAny("kv_precision", "kvPrecision")
+            ),
+            maxContextTokens = src.firstInt("max_context_tokens", "maxContextTokens", defaultValue = 2048),
+            maxRouterTokens = src.firstInt("max_router_tokens", "maxRouterTokens", defaultValue = 192),
+            maxBuilderTokens = src.firstInt("max_builder_tokens", "maxBuilderTokens", defaultValue = 640),
+            maxWidgets = src.firstInt("max_widgets", "maxWidgets", defaultValue = 14),
+            allowChainedWorkflows = src.firstBool("allow_chained_workflows", "allowChainedWorkflows", defaultValue = true),
+            allowMedgemmaClinical = src.firstBool("allow_medgemma_clinical", "allowMedgemmaClinical", defaultValue = false),
+            thermalThrottled = src.firstBool("thermal_throttled", "thermalThrottled", defaultValue = false),
+            lowPowerMode = src.firstBool("low_power_mode", "lowPowerMode", defaultValue = false),
+            computeBackend = src.firstNonBlankString("compute_backend", "computeBackend") ?: "cpu-simd",
+            routerSystemPrompt = src.optString("router_system_prompt", ""),
+            builderSystemPrompt = src.optString("builder_system_prompt", ""),
+            clinicalSystemPrompt = src.firstNonBlankString("clinical_system_prompt", "clinicalSystemPrompt"),
+            promptTokenEstimateRouter = src.firstInt("prompt_token_estimate_router", defaultValue = 0),
+            promptTokenEstimateBuilder = src.firstInt("prompt_token_estimate_builder", defaultValue = 0),
+            cloudEgressBytes = src.firstLong("cloud_egress_bytes", "cloudEgressBytes", defaultValue = 0L)
+        )
+    }
+
+    fun parseSetKvPrecisionResponse(json: String): SetKvPrecisionResponse {
+        val root = JSONObject(json)
+        val rawKv = root.firstNonNullAny("kv_precision", "kvPrecision", "kv_precision_cli")
+        val cli = root.firstNonBlankString("kv_precision_cli", "kvPrecisionCli", "kv_precision") ?: "rotated_q4_0"
+        return SetKvPrecisionResponse(
+            ok = root.optBoolean("ok", false),
+            kvPrecision = KvPrecision.fromJsonAny(rawKv),
+            kvPrecisionCli = cli,
+            overrideActive = root.firstBool("override_active", "overrideActive", defaultValue = false),
+            compressionVsF16 = root.firstDouble("compression_vs_f16", "compressionVsF16", defaultValue = 1.0),
+            compressionVsF32 = root.firstDouble("compression_vs_f32", "compressionVsF32", defaultValue = 2.0),
+            cloudEgressBytes = root.firstLong("cloud_egress_bytes", "cloudEgressBytes", defaultValue = 0L),
+            error = root.firstNonBlankString("error")
         )
     }
 

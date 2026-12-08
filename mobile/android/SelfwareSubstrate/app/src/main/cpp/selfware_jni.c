@@ -1929,6 +1929,52 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePqShredIdentityJson(
     );
 }
 
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBuildCapabilityPromptJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring device_service_map_json_or_null,
+    jstring app_id_or_null
+) {
+    (void)clazz;
+    char *map_c = device_service_map_json_or_null != NULL
+        ? jstring_dup_utf8(env, device_service_map_json_or_null)
+        : NULL;
+    char *app_c = app_id_or_null != NULL
+        ? jstring_dup_utf8(env, app_id_or_null)
+        : NULL;
+    char *raw = sw_mobile_build_capability_prompt_json(
+        handle_from_jlong(handle),
+        map_c,
+        app_c
+    );
+    if (map_c != NULL) {
+        zeroize_and_free_cstr(map_c);
+    }
+    if (app_c != NULL) {
+        zeroize_and_free_cstr(app_c);
+    }
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSetKvPrecisionJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring precision_str_utf8
+) {
+    (void)clazz;
+    char *prec_c = jstring_dup_utf8(env, precision_str_utf8);
+    if (prec_c == NULL) {
+        return NULL;
+    }
+    char *raw = sw_mobile_set_kv_precision_json(handle_from_jlong(handle), prec_c);
+    zeroize_and_free_cstr(prec_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
 JNIEXPORT void JNICALL
 Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDestroy(
     JNIEnv *env,

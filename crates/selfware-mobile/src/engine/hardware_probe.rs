@@ -34,14 +34,40 @@ pub enum MobileThermalLevel {
 pub struct HardwareProfile {
     /// Total physical RAM in MiB.
     pub ram_total_mb: u64,
-    /// Available RAM headroom in MiB (iOS Jetsam / host estimate).
+    /// Available RAM headroom in MiB (iOS Jetsam, Android/Linux `/proc/meminfo`,
+    /// or macOS Mach `host_statistics64(HOST_VM_INFO64)`).
     pub ram_available_mb: u64,
-    /// Whether `ram_available_mb` was measured directly from the OS (`true` on iOS Jetsam).
+    /// Whether `ram_available_mb` was measured directly from the OS (`true` on
+    /// iOS Jetsam, Android/Linux `/proc/meminfo`, and macOS Mach VM).
     pub ram_available_measured: bool,
     /// Logical CPU core count.
     pub cpu_cores: usize,
     /// Active mobile thermal level.
     pub thermal_level: MobileThermalLevel,
+    /// Measured Performance-core count (big/P-cores on Android/iOS/macOS).
+    #[serde(default)]
+    pub perf_cpu_cores: usize,
+    /// Detected CPU SIMD ISA label (e.g. `aarch64-sme2`, `aarch64-neon-i8mm`, `aarch64-neon-dotprod`).
+    #[serde(default)]
+    pub cpu_isa: String,
+    /// Measured ARM64 SME/SME2 streaming vector length in bytes (`0` if unsupported).
+    #[serde(default)]
+    pub sme_svl_bytes: usize,
+    /// OS virtual memory page size in bytes (e.g. `16384` on Apple Silicon / Android 15+, `4096` otherwise).
+    #[serde(default)]
+    pub page_size_bytes: usize,
+    /// Measured GPU compute backend (`"apple-metal"`, `"vulkan-gpu"`, or `"cpu-simd"`).
+    #[serde(default)]
+    pub gpu_backend: String,
+    /// Real GPU device name reported by Metal/Vulkan driver, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_name: Option<String>,
+    /// Whether the detected GPU shares unified memory with the CPU.
+    #[serde(default)]
+    pub gpu_unified_memory: bool,
+    /// Provenance tag identifying how `ram_available_mb` was obtained (`AGENTS.md` Rule 3 & 4).
+    #[serde(default)]
+    pub ram_measurement_source: String,
 }
 
 /// Query live iOS Jetsam per-process available memory headroom in MiB via
@@ -69,11 +95,20 @@ pub fn ios_available_memory_mb() -> Option<u64> {
     }
 }
 
-/// Probe host RAM and CPU capabilities without `sysinfo` or desktop dependencies.
+/// Probe host RAM, CPU P-cores/ISA/SME2, page size, and GPU capabilities without
+/// `sysinfo` or desktop dependencies (`AGENTS.md` Rules 3 & 4: measured, not estimated).
 pub fn probe_hardware() -> HardwareProfile {
     let cpu_cores = std::thread::available_parallelism()
         .map(usize::from)
-        .unwrap_or(4);
+        .unwrap_or(4)
+        .max(1);
+    let perf_cpu_cores =
+        super::quant_kernels::detect_mobile_pcore_threads(MobileThermalLevel::Nominal)
+            .clamp(1, cpu_cores);
+    let cpu_isa = super::quant_kernels::detect_cpu_isa().label().to_string();
+    let sme_svl_bytes = super::quant_kernels::arm64_sme_svl_bytes();
+    let page_size_bytes = detect_page_size_bytes();
+    let (gpu_backend, gpu_name, gpu_unified_memory) = detect_gpu_capability();
     let ram_total_mb = detect_total_ram_mb().unwrap_or(8_192);
 
     if let Some(ios_avail) = ios_available_memory_mb() {
@@ -83,11 +118,26 @@ pub fn probe_hardware() -> HardwareProfile {
             ram_available_measured: true,
             cpu_cores,
             thermal_level: MobileThermalLevel::Nominal,
+            perf_cpu_cores,
+            cpu_isa,
+            sme_svl_bytes,
+            page_size_bytes,
+            gpu_backend,
+            gpu_name,
+            gpu_unified_memory,
+            ram_measurement_source: "ios_jetsam_os_proc_available_memory".to_string(),
         };
     }
 
-    let ram_available_mb = detect_available_ram_mb().unwrap_or((ram_total_mb * 55) / 100);
-    let ram_available_measured = detect_available_ram_mb().is_some();
+    let (ram_available_mb, ram_available_measured, ram_measurement_source) =
+        match detect_available_ram_mb() {
+            Some((avail_mb, source)) => (avail_mb.min(ram_total_mb), true, source.to_string()),
+            None => (
+                (ram_total_mb * 55) / 100,
+                false,
+                "fallback_55pct_estimate".to_string(),
+            ),
+        };
 
     HardwareProfile {
         ram_total_mb,
@@ -95,7 +145,61 @@ pub fn probe_hardware() -> HardwareProfile {
         ram_available_measured,
         cpu_cores,
         thermal_level: MobileThermalLevel::Nominal,
+        perf_cpu_cores,
+        cpu_isa,
+        sme_svl_bytes,
+        page_size_bytes,
+        gpu_backend,
+        gpu_name,
+        gpu_unified_memory,
+        ram_measurement_source,
     }
+}
+
+fn detect_page_size_bytes() -> usize {
+    #[cfg(unix)]
+    {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is a thread-safe POSIX query.
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if ps > 0 {
+            ps as usize
+        } else {
+            4096
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        4096
+    }
+}
+
+fn detect_gpu_capability() -> (String, Option<String>, bool) {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        if let Ok(metal) = super::gpu_metal::MetalComputeBackend::try_new() {
+            let info = metal.device_info();
+            return (
+                "apple-metal".to_string(),
+                Some(info.name.clone()),
+                info.has_unified_memory,
+            );
+        }
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+    {
+        if let super::gpu_vulkan::VulkanProbeStatus::Available(devs) =
+            super::gpu_vulkan::VulkanComputeBackend::probe()
+        {
+            if let Some(dev) = devs.iter().find(|d| d.supports_selfware_compute(false)) {
+                return (
+                    "vulkan-gpu".to_string(),
+                    Some(dev.name.clone()),
+                    dev.unified_memory,
+                );
+            }
+        }
+    }
+    ("cpu-simd".to_string(), None, false)
 }
 
 /// Maximum physical device RAM (MiB) at or below which MedGemma 2 4B (E4B)
@@ -221,6 +325,11 @@ pub fn assess_medgemma_e4b_capability(
         } else {
             base_ctx
         };
+        let kv_precision = if thermal == MobileThermalLevel::Serious {
+            KvPrecision::TurboQuantK3V2
+        } else {
+            KvPrecision::RotatedQ4_0
+        };
         return MedGemmaE4bCapability {
             supported: true,
             tier: MedGemmaE4bResidencyTier::FullResident,
@@ -228,11 +337,11 @@ pub fn assess_medgemma_e4b_capability(
             available_ram_mb,
             ram_available_measured,
             recommended_context,
-            kv_precision: KvPrecision::RotatedQ4_0,
+            kv_precision,
             allow_multimodal_encoders: thermal != MobileThermalLevel::Serious,
             requires_single_resident_swap: false,
             reason: format!(
-                "MedGemma 2 E4B FullResident ready (total={total_ram_mb} MiB, avail={available_ram_mb} MiB, ctx={recommended_context})"
+                "MedGemma 2 E4B FullResident ready (total={total_ram_mb} MiB, avail={available_ram_mb} MiB, ctx={recommended_context}, kv={kv_precision})"
             ),
         };
     }
@@ -254,11 +363,13 @@ pub fn assess_medgemma_e4b_capability(
         available_ram_mb,
         ram_available_measured,
         recommended_context,
-        kv_precision: KvPrecision::RotatedQ4_0,
+        // Use TurboQuant+QJL (`TurboQuantK3V2`, 5.57x vs F16, 36% smaller than RotatedQ4_0)
+        // in SingleResidentSwap mode to keep 8 GB phones safely below LMKD/Jetsam ceilings.
+        kv_precision: KvPrecision::TurboQuantK3V2,
         allow_multimodal_encoders: false,
         requires_single_resident_swap: true,
         reason: format!(
-            "MedGemma 2 E4B SingleResidentSwap ready (total={total_ram_mb} MiB, avail={available_ram_mb} MiB, ctx={recommended_context}; evicts sibling resident engines)"
+            "MedGemma 2 E4B SingleResidentSwap ready (total={total_ram_mb} MiB, avail={available_ram_mb} MiB, ctx={recommended_context}, kv=turboquant_k3v2; evicts sibling resident engines)"
         ),
     }
 }
@@ -321,11 +432,22 @@ pub fn mobile_recommended_context_and_kv(
         MobileThermalLevel::Serious | MobileThermalLevel::Critical => (base_ctx / 2).max(2_048),
     };
 
-    let kv = if available_ram_mb <= 16_384
+    let is_router_270m = model_id.to_ascii_lowercase().contains("270m");
+    let kv = if is_router_270m {
+        // FunctionGemma-270M single-KV-head MQA stays on 8-bit Q8_0 (~5-11 MiB total)
+        // to avoid 4-bit MQA quantization drift.
+        KvPrecision::Q8_0
+    } else if available_ram_mb <= 4_096
         || matches!(
             thermal,
             MobileThermalLevel::Serious | MobileThermalLevel::Critical
-        ) {
+        )
+        || (spec_weight_mb > 0 && available_ram_mb < spec_weight_mb.saturating_add(2_048))
+    {
+        // Tight mobile headroom / thermal throttling: TurboQuant+QJL (`5.57x` vs F16,
+        // `36%` smaller than `RotatedQ4_0`) with unbiased QJL keys.
+        KvPrecision::TurboQuantK3V2
+    } else if available_ram_mb <= 16_384 {
         KvPrecision::RotatedQ4_0
     } else {
         let headroom_mb = available_ram_mb.saturating_sub(spec_weight_mb);
@@ -383,19 +505,88 @@ fn detect_total_ram_mb() -> Option<u64> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn detect_available_ram_mb() -> Option<u64> {
+fn detect_available_ram_mb() -> Option<(u64, &'static str)> {
     let content = std::fs::read_to_string("/proc/meminfo").ok()?;
     for line in content.lines() {
         if let Some(rest) = line.strip_prefix("MemAvailable:") {
             let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb / 1024);
+            return Some((kb / 1024, "linux_android_proc_meminfo"));
         }
     }
     None
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn detect_available_ram_mb() -> Option<u64> {
+#[cfg(target_os = "macos")]
+fn detect_available_ram_mb() -> Option<(u64, &'static str)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct MachVmStatistics64Rev1 {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+        total_uncompressed_pages_in_compressor: u64,
+    }
+    const HOST_VM_INFO64: i32 = 4;
+    extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics64(
+            host_priv: u32,
+            flavor: i32,
+            host_info_out: *mut i32,
+            host_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+    let mut stats = MachVmStatistics64Rev1::default();
+    let mut count =
+        (std::mem::size_of::<MachVmStatistics64Rev1>() / std::mem::size_of::<u32>()) as u32;
+    // SAFETY: `MachVmStatistics64Rev1` matches Apple's ABI-frozen `HOST_VM_INFO64_REV1_COUNT`
+    // (38 `natural_t` words) in `<mach/vm_statistics.h>`.
+    let kr = unsafe {
+        host_statistics64(
+            mach_host_self(),
+            HOST_VM_INFO64,
+            (&mut stats as *mut MachVmStatistics64Rev1).cast::<i32>(),
+            &mut count,
+        )
+    };
+    if kr != 0 {
+        return None;
+    }
+    let page_size = detect_page_size_bytes() as u64;
+    // Free + inactive + purgeable pages represent reclaimable memory headroom on macOS.
+    let avail_pages = u64::from(stats.free_count)
+        .saturating_add(u64::from(stats.inactive_count))
+        .saturating_add(u64::from(stats.purgeable_count));
+    let avail_mb = avail_pages.saturating_mul(page_size) / (1024 * 1024);
+    if avail_mb > 0 {
+        Some((avail_mb, "macos_mach_vm_statistics64"))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn detect_available_ram_mb() -> Option<(u64, &'static str)> {
     None
 }
 
@@ -410,6 +601,14 @@ mod tests {
             ram_available_measured: true,
             cpu_cores: 8,
             thermal_level: thermal,
+            perf_cpu_cores: 4,
+            cpu_isa: "aarch64-neon-dotprod".to_string(),
+            sme_svl_bytes: 0,
+            page_size_bytes: 16_384,
+            gpu_backend: "cpu-simd".to_string(),
+            gpu_name: None,
+            gpu_unified_memory: false,
+            ram_measurement_source: "test_fixture".to_string(),
         }
     }
 
@@ -450,7 +649,7 @@ mod tests {
 
     #[test]
     fn medgemma_e4b_tiers_8gb_swap_and_12gb_16gb_full_resident() {
-        // 8 GB phone (7.48 GiB physical, 4.2 GiB available) -> SingleResidentSwap
+        // 8 GB phone (7.48 GiB physical, 4.2 GiB available) -> SingleResidentSwap + TurboQuantK3V2
         let cap_8g =
             probe_medgemma_e4b_capability(&profile(7_660, 4_300, MobileThermalLevel::Nominal));
         assert!(cap_8g.supported);
@@ -458,7 +657,7 @@ mod tests {
         assert!(cap_8g.requires_single_resident_swap);
         assert!(!cap_8g.allow_multimodal_encoders);
         assert_eq!(cap_8g.recommended_context, 8_192);
-        assert_eq!(cap_8g.kv_precision, KvPrecision::RotatedQ4_0);
+        assert_eq!(cap_8g.kv_precision, KvPrecision::TurboQuantK3V2);
 
         // 12 GB phone with >= 5.5 GiB headroom -> FullResident
         let cap_12g =
@@ -508,5 +707,61 @@ mod tests {
             u64::MAX - MEDGEMMA_E4B_SAFETY_RESERVE_BYTES + 1,
             &real_ram
         ));
+    }
+
+    #[test]
+    fn live_probe_hardware_measures_real_os_ram_pcores_and_turboquant_tiers() {
+        let hw = probe_hardware();
+        assert!(hw.ram_total_mb >= 512, "expected real total RAM >= 512 MiB");
+        assert!(
+            hw.ram_available_mb > 0 && hw.ram_available_mb <= hw.ram_total_mb,
+            "available RAM ({}) must be in (0, {}]",
+            hw.ram_available_mb,
+            hw.ram_total_mb
+        );
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+        {
+            assert!(
+                hw.ram_available_measured,
+                "expected direct OS available RAM measurement (source={})",
+                hw.ram_measurement_source
+            );
+            assert_ne!(hw.ram_measurement_source, "fallback_55pct_estimate");
+        }
+        assert!(hw.perf_cpu_cores >= 1 && hw.perf_cpu_cores <= hw.cpu_cores);
+        assert!(hw.page_size_bytes >= 4096 && hw.page_size_bytes.is_power_of_two());
+        assert!(!hw.cpu_isa.is_empty());
+
+        // Constrained 4 GB / thermal-throttled mobile picks TurboQuantK3V2 for LFM3 builder,
+        // while FunctionGemma 270M single-head MQA stays on Q8_0.
+        let (ctx_4g, kv_4g) = mobile_recommended_context_and_kv(
+            2_400,
+            "lfm3-1.7b-gsq-1gb",
+            MobileThermalLevel::Nominal,
+        );
+        assert_eq!(ctx_4g, 8_192);
+        assert_eq!(kv_4g, KvPrecision::TurboQuantK3V2);
+
+        let (ctx_8g_serious, kv_8g_serious) = mobile_recommended_context_and_kv(
+            6_000,
+            "lfm3-1.7b-gsq-1gb",
+            MobileThermalLevel::Serious,
+        );
+        assert_eq!(ctx_8g_serious, 8_192);
+        assert_eq!(kv_8g_serious, KvPrecision::TurboQuantK3V2);
+
+        let (_, kv_12g) = mobile_recommended_context_and_kv(
+            6_400,
+            "lfm3-1.7b-gsq-1gb",
+            MobileThermalLevel::Nominal,
+        );
+        assert_eq!(kv_12g, KvPrecision::RotatedQ4_0);
+
+        let (_, kv_router) = mobile_recommended_context_and_kv(
+            2_000,
+            "functiongemma-270m-it-ud-q6k-xl",
+            MobileThermalLevel::Nominal,
+        );
+        assert_eq!(kv_router, KvPrecision::Q8_0);
     }
 }

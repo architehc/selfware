@@ -237,22 +237,22 @@ fun ModelManagerScreen(
         totalRamGiB >= 11.2 -> Triple(
             "12–16 GB Flagship",
             HonestStatusLevel.VERIFIED,
-            "Co-resident FunctionGemma 270M + LFM3-1.7B GSQ-RCO with 4-bit RotatedQ4_0 KV (8k–16k ctx)."
+            "Co-resident FunctionGemma 270M + LFM3-1.7B GSQ-RCO + FullResident MedGemma 2 E4B with RotatedQ4_0 / TurboQuantK3V2 KV (16k–64k ctx)."
         )
         totalRamGiB >= 7.2 -> Triple(
             "8 GB Android",
             HonestStatusLevel.VERIFIED,
-            "Co-resident FunctionGemma 270M + LFM3-1.7B GSQ-RCO with 4-bit RotatedQ4_0 KV (8k ctx)."
+            "Co-resident FunctionGemma 270M + LFM3-1.7B GSQ-RCO; MedGemma 2 E4B SingleResidentSwap with TurboQuantK3V2+QJL KV (5.57× F16, 8k ctx)."
         )
         totalRamGiB >= 5.2 -> Triple(
             "6 GB Android",
             HonestStatusLevel.INFO,
-            "FunctionGemma 270M + LFM3-1.7B GSQ-RCO with 4-bit RotatedQ4_0 KV (4k ctx)."
+            "FunctionGemma 270M + LFM3-1.7B GSQ-RCO with TurboQuantK3V2+QJL KV (5.57× F16, 8k ctx)."
         )
         else -> Triple(
             "4 GB Android (Tight RAM)",
             HonestStatusLevel.PARTIAL,
-            "Single-resident LFM3-1.7B swap with 4-bit RotatedQ4_0 KV (2k ctx) + aggressive onTrimMemory eviction."
+            "Single-resident LFM3-1.7B swap with TurboQuantK3V2+QJL KV (5.57× F16, 4k ctx) + aggressive onTrimMemory eviction."
         )
     }
 

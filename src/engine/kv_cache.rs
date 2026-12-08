@@ -51,14 +51,93 @@ pub const LLOYD_MAX_Q2_CENTROIDS: [f32; 4] =
 /// 2-bit Gaussian Lloyd-Max quantization (`-0.9815988, 0.0, +0.9815988`).
 pub const LLOYD_MAX_Q2_BOUNDARY: f32 = 0.981_598_8;
 
+/// Encoded byte size of a single 64-element TurboQuant+QJL Key block
+/// (`2 B` `f16` RMS scale + `16 B` split-plane 2-bit Gaussian Lloyd-Max codes +
+/// `2 B` `f16` residual L2 norm `gamma` + `8 B` 1-bit QJL signs of `H_64 D_2 r`).
+pub const BYTES_TURBOQUANT_K3_0: usize = BYTES_Q2_0 + 2 + (QK_Q2_0 / 8);
+
+/// Unbiased 1-bit QJL inner-product scale factor `sqrt(pi / 2) / sqrt(64)` for
+/// 64-element normalized-FWHT residual sign projections.
+pub const TURBOQUANT_QJL_SCALE_64: f32 = 0.156_664_27;
+
 /// Maximum padded head dimension handled on the stack during zero-allocation
 /// FWHT rotation or partial-block quantization (`512 * 4 = 2 KiB`).
 const STACK_HEAD_SCRATCH_CAP: usize = 512;
 
 /// Maximum normalized Sylvester FWHT rotation block size applied to a head
 /// vector in rotated KV precisions ([`KvPrecision::RotatedQ4_0`],
-/// [`KvPrecision::RotatedQ4K2V`], [`KvPrecision::RotatedQ2_0`]).
+/// [`KvPrecision::RotatedQ4K2V`], [`KvPrecision::TurboQuantK3V2`],
+/// [`KvPrecision::RotatedQ2_0`]).
 const MAX_ROTATION_BLOCK_SIZE: usize = 256;
+
+const TURBOQUANT_D1_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+const TURBOQUANT_D2_SEED: u64 = 0xD2B7_4407_B1CE_6E93;
+
+#[inline]
+const fn splitmix64_sign_mask(seed: u64, idx: usize) -> u32 {
+    let mut z = seed.wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    if (z & 1) != 0 {
+        0x8000_0000
+    } else {
+        0
+    }
+}
+
+const TURBOQUANT_D1_SIGN_MASKS: [u32; STACK_HEAD_SCRATCH_CAP] = {
+    let mut masks = [0u32; STACK_HEAD_SCRATCH_CAP];
+    let mut i = 0;
+    while i < STACK_HEAD_SCRATCH_CAP {
+        masks[i] = splitmix64_sign_mask(TURBOQUANT_D1_SEED, i);
+        i += 1;
+    }
+    masks
+};
+
+const TURBOQUANT_D2_SIGN_MASKS: [u32; QK_Q2_0] = {
+    let mut masks = [0u32; QK_Q2_0];
+    let mut i = 0;
+    while i < QK_Q2_0 {
+        masks[i] = splitmix64_sign_mask(TURBOQUANT_D2_SEED, i);
+        i += 1;
+    }
+    masks
+};
+
+/// Apply deterministic Rademacher sign flips `D_1` (`±1`) in-place via exact
+/// IEEE-754 sign-bit XOR (`D_1^2 = I`, zero rounding error).
+#[inline]
+pub fn apply_turboquant_rademacher_d1_inplace(buf: &mut [f32]) {
+    let table_len = buf.len().min(TURBOQUANT_D1_SIGN_MASKS.len());
+    for (v, &mask) in buf[..table_len]
+        .iter_mut()
+        .zip(TURBOQUANT_D1_SIGN_MASKS[..table_len].iter())
+    {
+        *v = f32::from_bits(v.to_bits() ^ mask);
+    }
+    for (offset, v) in buf[table_len..].iter_mut().enumerate() {
+        let mask = splitmix64_sign_mask(TURBOQUANT_D1_SEED, table_len + offset);
+        *v = f32::from_bits(v.to_bits() ^ mask);
+    }
+}
+
+#[inline]
+fn apply_turboquant_rademacher_d2_block_inplace(blk: &mut [f32; QK_Q2_0]) {
+    for (v, &mask) in blk.iter_mut().zip(TURBOQUANT_D2_SIGN_MASKS.iter()) {
+        *v = f32::from_bits(v.to_bits() ^ mask);
+    }
+}
+
+#[inline]
+fn apply_turboquant_rademacher_d2_tiled_inplace(buf: &mut [f32]) {
+    for chunk in buf.chunks_exact_mut(QK_Q2_0) {
+        for (v, &mask) in chunk.iter_mut().zip(TURBOQUANT_D2_SIGN_MASKS.iter()) {
+            *v = f32::from_bits(v.to_bits() ^ mask);
+        }
+    }
+}
 
 /// Minimum OS + runtime compute scratchpad headroom reserved by
 /// [`recommend_kv_precision`] (256 MiB).
@@ -92,6 +171,15 @@ pub enum KvPrecision {
     /// averaging `0.421875 B/elem` (`4.74x` smaller than `F16`, `9.48x` smaller
     /// than `F32`) while preserving full 4-bit attention-score fidelity on keys.
     RotatedQ4K2V,
+    /// True Google Research TurboQuant (`TurboQuantProd`): deterministic
+    /// Rademacher sign-flipped Sylvester FWHT (`H D_1`) with 2-bit Gaussian
+    /// Lloyd-Max + **1-bit QJL unbiased residual projection** Keys
+    /// (`28 B / 64 elems = 3.50 bpw = 0.4375 B/elem`) paired with 2-bit
+    /// randomized-sign Lloyd-Max Values (`18 B / 64 elems = 2.25 bpw =
+    /// 0.28125 B/elem`), averaging `2.875 bpw = 0.359375 B/elem` (**`5.57x`
+    /// smaller than `F16`**, **`11.13x` smaller than `F32`**, **`22.3x` on
+    /// hybrid LFM3**) with zero inner-product bias on attention logits.
+    TurboQuantK3V2,
     /// Symmetric 2-bit TurboQuant/FWHT Gaussian Lloyd-Max `Q2_0`
     /// (`18 B / 64 elems = 0.28125 B/elem = 2.25 bpw`; `7.11x` smaller than
     /// `F16`, `14.22x` smaller than `F32`, up to `28.4x` total on hybrid LFM3).
@@ -107,6 +195,7 @@ impl KvPrecision {
             Self::Q8_0 => "q8_0",
             Self::RotatedQ4_0 => "rotated_q4_0",
             Self::RotatedQ4K2V => "rotated_q4k2v",
+            Self::TurboQuantK3V2 => "turboquant_k3v2",
             Self::RotatedQ2_0 => "rotated_q2_0",
         }
     }
@@ -114,7 +203,8 @@ impl KvPrecision {
     /// Parse a user-supplied CLI or config string into a [`KvPrecision`].
     ///
     /// Accepts `"f32"`, `"f16"`, `"q8_0"`, `"q4_0"`, `"q4_rot"`,
-    /// `"rotated_q4"`, `"rotated_q4k2v"` / `"k4v2"`, and `"rotated_q2_0"` /
+    /// `"rotated_q4"`, `"rotated_q4k2v"` / `"k4v2"`, `"turboquant"` /
+    /// `"turboquant_k3v2"` / `"tq32"` / `"q3k2v"`, and `"rotated_q2_0"` /
     /// `"q2_rot"` / `"q2_0"` / `"turboquant2"` (case-insensitive, surrounding
     /// whitespace ignored).
     pub fn from_cli_str(raw: &str) -> Option<Self> {
@@ -126,6 +216,9 @@ impl KvPrecision {
             | "rotated-q4-0" => Some(Self::RotatedQ4_0),
             "rotated_q4k2v" | "rotated-q4k2v" | "q4k2v" | "k4v2" | "k4_v2" | "k4-v2"
             | "turboquant_k4v2" | "turboquant42" => Some(Self::RotatedQ4K2V),
+            "turboquant" | "turboquant_k3v2" | "turboquant-k3v2" | "turboquant_prod"
+            | "turboquant-prod" | "tq32" | "tq_k3v2" | "q3k2v" | "k3v2" | "k3_v2" | "k3-v2"
+            | "qjl" | "qjl_k3v2" => Some(Self::TurboQuantK3V2),
             "rotated_q2_0" | "rotated-q2-0" | "rotated_q2" | "rotated-q2" | "q2_rot" | "q2-rot"
             | "q2_0" | "q2" | "turboquant2" | "turboquant_2" => Some(Self::RotatedQ2_0),
             _ => None,
@@ -134,7 +227,7 @@ impl KvPrecision {
 
     /// Average storage footprint in bytes per logical KV element (averaged
     /// across Keys and Values for asymmetric precisions like
-    /// [`Self::RotatedQ4K2V`]).
+    /// [`Self::RotatedQ4K2V`] and [`Self::TurboQuantK3V2`]).
     pub fn bytes_per_element(self) -> f32 {
         match self {
             Self::F32 => 4.0,
@@ -145,16 +238,21 @@ impl KvPrecision {
                 0.5 * ((BYTES_Q4_0 as f32) / (QK_Q4_0 as f32)
                     + (BYTES_Q2_0 as f32) / (QK_Q2_0 as f32))
             }
+            Self::TurboQuantK3V2 => {
+                0.5 * ((BYTES_TURBOQUANT_K3_0 as f32) / (QK_Q2_0 as f32)
+                    + (BYTES_Q2_0 as f32) / (QK_Q2_0 as f32))
+            }
             Self::RotatedQ2_0 => (BYTES_Q2_0 as f32) / (QK_Q2_0 as f32),
         }
     }
 
     /// Returns `true` for Sylvester FWHT-rotated precisions
-    /// ([`Self::RotatedQ4_0`], [`Self::RotatedQ4K2V`], [`Self::RotatedQ2_0`]).
+    /// ([`Self::RotatedQ4_0`], [`Self::RotatedQ4K2V`],
+    /// [`Self::TurboQuantK3V2`], [`Self::RotatedQ2_0`]).
     pub fn is_rotated(self) -> bool {
         matches!(
             self,
-            Self::RotatedQ4_0 | Self::RotatedQ4K2V | Self::RotatedQ2_0
+            Self::RotatedQ4_0 | Self::RotatedQ4K2V | Self::TurboQuantK3V2 | Self::RotatedQ2_0
         )
     }
 
@@ -165,7 +263,7 @@ impl KvPrecision {
             Self::F32 | Self::F16 => head_dim,
             Self::Q8_0 => head_dim.div_ceil(QK_Q8_0).saturating_mul(QK_Q8_0),
             Self::RotatedQ4_0 => head_dim.div_ceil(QK_Q4_0).saturating_mul(QK_Q4_0),
-            Self::RotatedQ4K2V | Self::RotatedQ2_0 => {
+            Self::RotatedQ4K2V | Self::TurboQuantK3V2 | Self::RotatedQ2_0 => {
                 head_dim.div_ceil(QK_Q2_0).saturating_mul(QK_Q2_0)
             }
         }
@@ -184,6 +282,9 @@ impl KvPrecision {
             Self::RotatedQ4K2V => {
                 (self.padded_head_dim(head_dim) / QK_Q4_0).saturating_mul(BYTES_Q4_0)
             }
+            Self::TurboQuantK3V2 => head_dim
+                .div_ceil(QK_Q2_0)
+                .saturating_mul(BYTES_TURBOQUANT_K3_0),
             Self::RotatedQ2_0 => head_dim.div_ceil(QK_Q2_0).saturating_mul(BYTES_Q2_0),
         }
     }
@@ -198,7 +299,7 @@ impl KvPrecision {
             Self::F16 => head_dim.saturating_mul(2),
             Self::Q8_0 => head_dim.div_ceil(QK_Q8_0).saturating_mul(BYTES_Q8_0),
             Self::RotatedQ4_0 => head_dim.div_ceil(QK_Q4_0).saturating_mul(BYTES_Q4_0),
-            Self::RotatedQ4K2V | Self::RotatedQ2_0 => {
+            Self::RotatedQ4K2V | Self::TurboQuantK3V2 | Self::RotatedQ2_0 => {
                 head_dim.div_ceil(QK_Q2_0).saturating_mul(BYTES_Q2_0)
             }
         }
@@ -212,14 +313,15 @@ impl KvPrecision {
     }
 
     /// Exact encoded byte size of a single K or V head vector of length
-    /// `head_dim` (for asymmetric [`Self::RotatedQ4K2V`], returns the exact
-    /// average `(k_bytes + v_bytes) / 2`).
+    /// `head_dim` (for asymmetric [`Self::RotatedQ4K2V`] and
+    /// [`Self::TurboQuantK3V2`], returns the exact average
+    /// `(k_bytes + v_bytes) / 2`).
     pub fn bytes_per_head_vec(&self, head_dim: usize) -> usize {
         if head_dim == 0 {
             return 0;
         }
         match self {
-            Self::RotatedQ4K2V => self.bytes_per_kv_head_pair(head_dim) / 2,
+            Self::RotatedQ4K2V | Self::TurboQuantK3V2 => self.bytes_per_kv_head_pair(head_dim) / 2,
             _ => self.k_bytes_per_head_vec(head_dim),
         }
     }
@@ -271,11 +373,11 @@ impl KvPrecision {
     /// Precision-aware normalized Sylvester FWHT block size for `head_dim`.
     ///
     /// Guarantees a power of two in `[32, 256]` (for `RotatedQ4_0`) or
-    /// `[64, 256]` (for `RotatedQ4K2V` / `RotatedQ2_0`) that evenly divides
-    /// `self.padded_head_dim(head_dim)`.
+    /// `[64, 256]` (for `RotatedQ4K2V` / `TurboQuantK3V2` / `RotatedQ2_0`)
+    /// that evenly divides `self.padded_head_dim(head_dim)`.
     pub fn rotation_block_size_for(self, head_dim: usize) -> usize {
         match self {
-            Self::RotatedQ4K2V | Self::RotatedQ2_0 => {
+            Self::RotatedQ4K2V | Self::TurboQuantK3V2 | Self::RotatedQ2_0 => {
                 let padded = self.padded_head_dim(head_dim);
                 if padded == 0 {
                     return QK_Q2_0;
@@ -300,7 +402,7 @@ impl KvPrecision {
                     self.padded_head_dim(head_dim)
                 }
             }
-            Self::RotatedQ4_0 | Self::RotatedQ4K2V | Self::RotatedQ2_0 => {
+            Self::RotatedQ4_0 | Self::RotatedQ4K2V | Self::TurboQuantK3V2 | Self::RotatedQ2_0 => {
                 self.padded_head_dim(head_dim)
             }
         }
@@ -829,6 +931,7 @@ impl KvPage {
             KvPrecision::Q8_0
             | KvPrecision::RotatedQ4_0
             | KvPrecision::RotatedQ4K2V
+            | KvPrecision::TurboQuantK3V2
             | KvPrecision::RotatedQ2_0 => {
                 let k_bph = precision.k_bytes_per_head_vec(head_dim);
                 let v_bph = precision.v_bytes_per_head_vec(head_dim);
@@ -1213,6 +1316,22 @@ impl PagedKvLayer {
                             &mut v[v_range],
                         )?;
                     }
+                    KvPrecision::TurboQuantK3V2 => {
+                        encode_turboquant_k3_into(
+                            src_k,
+                            padded_dim,
+                            rot_block,
+                            &mut self.large_encode_scratch,
+                            &mut k[k_range],
+                        )?;
+                        encode_turboquant_v2_into(
+                            src_v,
+                            padded_dim,
+                            rot_block,
+                            &mut self.large_encode_scratch,
+                            &mut v[v_range],
+                        )?;
+                    }
                     KvPrecision::RotatedQ2_0 => {
                         encode_rotated_q2_0_into(
                             src_k,
@@ -1343,6 +1462,27 @@ impl PagedKvLayer {
                         );
                     }
                 }
+                KvPrecision::TurboQuantK3V2 => {
+                    let packed = &k[range];
+                    if scratch.len() >= self.padded_head_dim {
+                        let buf = &mut scratch[..self.padded_head_dim];
+                        decode_turboquant_k3_padded(packed, self.rot_block_size, buf)?;
+                        Ok(dot_f32_slice(q_head, &buf[..self.head_dim], isa))
+                    } else if scratch.len() >= self.head_dim
+                        && self.padded_head_dim <= STACK_HEAD_SCRATCH_CAP
+                    {
+                        let mut stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+                        let buf = &mut stack[..self.padded_head_dim];
+                        decode_turboquant_k3_padded(packed, self.rot_block_size, buf)?;
+                        Ok(dot_f32_slice(q_head, &buf[..self.head_dim], isa))
+                    } else {
+                        bail!(
+                            "scratch length {} is smaller than padded_head_dim {} for TurboQuantK3V2 dot_q_k_head",
+                            scratch.len(),
+                            self.padded_head_dim
+                        );
+                    }
+                }
                 KvPrecision::RotatedQ2_0 => {
                     let packed = &k[range];
                     if scratch.len() >= self.padded_head_dim {
@@ -1448,6 +1588,31 @@ impl PagedKvLayer {
                         );
                     }
                 }
+                KvPrecision::TurboQuantK3V2 => {
+                    let packed = &v[range];
+                    if scratch.len() >= self.padded_head_dim {
+                        let buf = &mut scratch[..self.padded_head_dim];
+                        decode_turboquant_v2_padded(packed, self.rot_block_size, buf)?;
+                        for (o, &val) in out.iter_mut().zip(buf[..self.head_dim].iter()) {
+                            *o += weight * val;
+                        }
+                        Ok(())
+                    } else if self.padded_head_dim <= STACK_HEAD_SCRATCH_CAP {
+                        let mut stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+                        let buf = &mut stack[..self.padded_head_dim];
+                        decode_turboquant_v2_padded(packed, self.rot_block_size, buf)?;
+                        for (o, &val) in out.iter_mut().zip(buf[..self.head_dim].iter()) {
+                            *o += weight * val;
+                        }
+                        Ok(())
+                    } else {
+                        bail!(
+                            "scratch length {} is smaller than padded_head_dim {} for TurboQuantK3V2 axpy_v_head",
+                            scratch.len(),
+                            self.padded_head_dim
+                        );
+                    }
+                }
                 KvPrecision::RotatedQ4K2V | KvPrecision::RotatedQ2_0 => {
                     let packed = &v[range];
                     if scratch.len() >= self.padded_head_dim {
@@ -1512,6 +1677,9 @@ impl PagedKvLayer {
             (KvPageData::Bytes { k, .. }, KvPrecision::RotatedQ4_0 | KvPrecision::RotatedQ4K2V) => {
                 vec_dot_q4_0_f32(&k[range], q_rot_padded, isa)
             }
+            (KvPageData::Bytes { k, .. }, KvPrecision::TurboQuantK3V2) => {
+                vec_dot_turboquant_k3_from_q1_f32(&k[range], q_rot_padded, isa)
+            }
             (KvPageData::Bytes { k, .. }, KvPrecision::RotatedQ2_0) => {
                 vec_dot_q2_0_lloyd_f32(&k[range], q_rot_padded, isa)
             }
@@ -1551,9 +1719,10 @@ impl PagedKvLayer {
             (KvPageData::Bytes { v, .. }, KvPrecision::RotatedQ4_0) => {
                 axpy_q4_0_f32(&v[range], weight, out_rot_padded, isa)
             }
-            (KvPageData::Bytes { v, .. }, KvPrecision::RotatedQ4K2V | KvPrecision::RotatedQ2_0) => {
-                axpy_q2_0_lloyd_f32(&v[range], weight, out_rot_padded, isa)
-            }
+            (
+                KvPageData::Bytes { v, .. },
+                KvPrecision::RotatedQ4K2V | KvPrecision::TurboQuantK3V2 | KvPrecision::RotatedQ2_0,
+            ) => axpy_q2_0_lloyd_f32(&v[range], weight, out_rot_padded, isa),
             _ => unreachable!("typed page storage matches precision"),
         }
     }
@@ -1656,6 +1825,16 @@ impl PagedKvLayer {
                 isa,
             ),
             KvPrecision::RotatedQ4K2V => self.flash_attention_rotated_q4k2v(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                scratch,
+                isa,
+            ),
+            KvPrecision::TurboQuantK3V2 => self.flash_attention_turboquant_k3v2(
                 valid_range,
                 kv_head,
                 q_head,
@@ -2853,6 +3032,289 @@ impl PagedKvLayer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_turboquant_k3v2(
+        &self,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_head: &[f32],
+        scale: f32,
+        softcap: Option<f32>,
+        out_head: &mut [f32],
+        scratch: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        let padded = self.padded_head_dim;
+        if padded <= STACK_HEAD_SCRATCH_CAP {
+            let mut q1_stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+            let mut q2_stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+            let mut o_stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+            self.flash_attention_turboquant_k3v2_with_bufs(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                &mut q1_stack[..padded],
+                &mut q2_stack[..padded],
+                &mut o_stack[..padded],
+                isa,
+            )
+        } else if scratch.len() >= 3 * padded {
+            let (q1_rot, rest) = scratch.split_at_mut(padded);
+            let (q2_rot, rest) = rest.split_at_mut(padded);
+            let out_rot = &mut rest[..padded];
+            self.flash_attention_turboquant_k3v2_with_bufs(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                q1_rot,
+                q2_rot,
+                out_rot,
+                isa,
+            )
+        } else {
+            let mut heap = vec![0.0f32; 3 * padded];
+            let (q1_rot, rest) = heap.split_at_mut(padded);
+            let (q2_rot, out_rot) = rest.split_at_mut(padded);
+            self.flash_attention_turboquant_k3v2_with_bufs(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                q1_rot,
+                q2_rot,
+                out_rot,
+                isa,
+            )
+        }
+    }
+
+    /// `O(1)`-FWHT streaming FlashAttention-2 in TurboQuant+QJL space:
+    /// computes `q_1 = H D_1 q` and `q_2 = H_64 D_2 q_1` **once** before the
+    /// token loop, scores Keys with unbiased 2-bit Gaussian Lloyd-Max + 1-bit
+    /// QJL residual projection (4-token-tiled ARM64 NEON `sdot`), accumulates
+    /// 2-bit Values in `R_1` space via NEON `vqtbl1q_u8`, and inverts
+    /// `R_1^{-1} = D_1 H` once at the end.
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_turboquant_k3v2_with_bufs(
+        &self,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_head: &[f32],
+        scale: f32,
+        softcap: Option<f32>,
+        out_head: &mut [f32],
+        q1_rot: &mut [f32],
+        q2_rot: &mut [f32],
+        out_rot: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        // Rotate padded query ONCE before the sequence loop (O(1) FWHT).
+        q1_rot[..self.head_dim].copy_from_slice(q_head);
+        q1_rot[self.head_dim..].fill(0.0);
+        out_rot.fill(0.0);
+        apply_turboquant_rademacher_d1_inplace(q1_rot);
+        fwht_normalized_inplace_simd(q1_rot, self.rot_block_size, isa)?;
+
+        q2_rot.copy_from_slice(q1_rot);
+        apply_turboquant_rademacher_d2_tiled_inplace(q2_rot);
+        fwht_normalized_inplace_simd(q2_rot, QK_Q2_0, isa)?;
+
+        let mut m_max = f32::NEG_INFINITY;
+        let mut l_sum = 0.0f32;
+        let mut cur = valid_range.start;
+        let end = valid_range.end;
+
+        #[cfg(target_arch = "aarch64")]
+        let use_neon_sdot = matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && q1_rot.len() <= STACK_HEAD_SCRATCH_CAP
+            && std::arch::is_aarch64_feature_detected!("neon")
+            && std::arch::is_aarch64_feature_detected!("dotprod");
+
+        #[cfg(target_arch = "aarch64")]
+        if use_neon_sdot {
+            let q1_quant = QueryQ15Block64::from_f32_slice(q1_rot);
+            let q2_quant = QueryQ15Block64::from_f32_slice(q2_rot);
+            let n_blocks = q1_quant.n_blocks;
+
+            while cur < end {
+                let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+                let KvPageData::Bytes { k, v } = &page.data else {
+                    unreachable!("typed page storage matches precision");
+                };
+                let k_head_stride = page.k_head_stride;
+                let v_head_stride = page.v_head_stride;
+                let k_tok_stride = page.n_kv_heads * k_head_stride;
+                let v_tok_stride = page.n_kv_heads * v_head_stride;
+                let mut k_off = (tok_in_page * page.n_kv_heads + kv_head) * k_head_stride;
+                let mut v_off = (tok_in_page * page.n_kv_heads + kv_head) * v_head_stride;
+                let k_base = k.as_ptr();
+                let v_base = v.as_ptr();
+
+                let mut t = 0usize;
+                while t + 4 <= run_len {
+                    // SAFETY: bounds verified by `locate_page_run` and `t + 4 <= run_len`.
+                    let dots = unsafe {
+                        if t + 8 <= run_len {
+                            let pf = k_off + 4 * k_tok_stride;
+                            prefetch_l1(k_base.add(pf));
+                            prefetch_l1(k_base.add(pf + k_tok_stride));
+                            prefetch_l1(k_base.add(pf + 2 * k_tok_stride));
+                            prefetch_l1(k_base.add(pf + 3 * k_tok_stride));
+                        }
+                        let k_ptrs = [
+                            k_base.add(k_off),
+                            k_base.add(k_off + k_tok_stride),
+                            k_base.add(k_off + 2 * k_tok_stride),
+                            k_base.add(k_off + 3 * k_tok_stride),
+                        ];
+                        dot4_turboquant_k3_q15_neon_dotprod(k_ptrs, &q1_quant, &q2_quant)
+                    };
+
+                    let s = [
+                        apply_logit_softcap(dots[0] * scale, softcap),
+                        apply_logit_softcap(dots[1] * scale, softcap),
+                        apply_logit_softcap(dots[2] * scale, softcap),
+                        apply_logit_softcap(dots[3] * scale, softcap),
+                    ];
+                    if let Some((alpha, w)) = online_softmax_step4(s, &mut m_max, &mut l_sum) {
+                        // SAFETY: `v_off + 3 * v_tok_stride + v_head_stride <= v.len()` and
+                        // `out_rot.len() == n_blocks * QK_Q2_0`.
+                        unsafe {
+                            if t + 8 <= run_len {
+                                let pf = v_off + 4 * v_tok_stride;
+                                prefetch_l1(v_base.add(pf));
+                                prefetch_l1(v_base.add(pf + v_tok_stride));
+                                prefetch_l1(v_base.add(pf + 2 * v_tok_stride));
+                                prefetch_l1(v_base.add(pf + 3 * v_tok_stride));
+                            }
+                            let v_ptrs = [
+                                v_base.add(v_off),
+                                v_base.add(v_off + v_tok_stride),
+                                v_base.add(v_off + 2 * v_tok_stride),
+                                v_base.add(v_off + 3 * v_tok_stride),
+                            ];
+                            axpy4_q2_0_lloyd_f32_neon(v_ptrs, alpha, w, out_rot, n_blocks);
+                        }
+                    }
+
+                    k_off += 4 * k_tok_stride;
+                    v_off += 4 * v_tok_stride;
+                    t += 4;
+                }
+
+                while t < run_len {
+                    // SAFETY: `t < run_len` implies `k_off + k_head_stride <= k.len()`.
+                    let dot = unsafe {
+                        dot1_turboquant_k3_q15_neon_dotprod(k_base.add(k_off), &q1_quant, &q2_quant)
+                    };
+                    let s = apply_logit_softcap(dot * scale, softcap);
+                    if s > m_max {
+                        if l_sum > 0.0 {
+                            let alpha = (m_max - s).exp();
+                            if alpha == 0.0 {
+                                out_rot.fill(0.0);
+                            } else {
+                                scale_f32_slice(out_rot, alpha, isa);
+                            }
+                            l_sum = l_sum * alpha + 1.0;
+                        } else {
+                            l_sum = 1.0;
+                        }
+                        m_max = s;
+                        axpy_q2_0_lloyd_f32(&v[v_off..v_off + v_head_stride], 1.0, out_rot, isa)?;
+                    } else if s.is_finite() || m_max.is_finite() {
+                        let w = (s - m_max).exp();
+                        if w > 0.0 {
+                            l_sum += w;
+                            axpy_q2_0_lloyd_f32(&v[v_off..v_off + v_head_stride], w, out_rot, isa)?;
+                        }
+                    }
+                    k_off += k_tok_stride;
+                    v_off += v_tok_stride;
+                    t += 1;
+                }
+                cur += run_len;
+            }
+
+            if l_sum > 0.0 {
+                scale_f32_slice(out_rot, 1.0 / l_sum, isa);
+                fwht_normalized_inplace_simd(out_rot, self.rot_block_size, isa)?;
+                apply_turboquant_rademacher_d1_inplace(out_rot);
+                out_head.copy_from_slice(&out_rot[..self.head_dim]);
+            } else {
+                out_head.fill(0.0);
+            }
+            return Ok(());
+        }
+
+        while cur < end {
+            let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+            let KvPageData::Bytes { k, v } = &page.data else {
+                unreachable!("typed page storage matches precision");
+            };
+            let k_head_stride = page.k_head_stride;
+            let v_head_stride = page.v_head_stride;
+            let k_tok_stride = page.n_kv_heads * k_head_stride;
+            let v_tok_stride = page.n_kv_heads * v_head_stride;
+            let mut k_off = (tok_in_page * page.n_kv_heads + kv_head) * k_head_stride;
+            let mut v_off = (tok_in_page * page.n_kv_heads + kv_head) * v_head_stride;
+
+            for _ in 0..run_len {
+                let dot = vec_dot_turboquant_k3_f32(
+                    &k[k_off..k_off + k_head_stride],
+                    q1_rot,
+                    q2_rot,
+                    isa,
+                )?;
+                let s = apply_logit_softcap(dot * scale, softcap);
+                if s > m_max {
+                    if l_sum > 0.0 {
+                        let alpha = (m_max - s).exp();
+                        if alpha == 0.0 {
+                            out_rot.fill(0.0);
+                        } else {
+                            scale_f32_slice(out_rot, alpha, isa);
+                        }
+                        l_sum = l_sum * alpha + 1.0;
+                    } else {
+                        l_sum = 1.0;
+                    }
+                    m_max = s;
+                    axpy_q2_0_lloyd_f32(&v[v_off..v_off + v_head_stride], 1.0, out_rot, isa)?;
+                } else if s.is_finite() || m_max.is_finite() {
+                    let w = (s - m_max).exp();
+                    if w > 0.0 {
+                        l_sum += w;
+                        axpy_q2_0_lloyd_f32(&v[v_off..v_off + v_head_stride], w, out_rot, isa)?;
+                    }
+                }
+                k_off += k_tok_stride;
+                v_off += v_tok_stride;
+            }
+            cur += run_len;
+        }
+
+        if l_sum > 0.0 {
+            scale_f32_slice(out_rot, 1.0 / l_sum, isa);
+            fwht_normalized_inplace_simd(out_rot, self.rot_block_size, isa)?;
+            apply_turboquant_rademacher_d1_inplace(out_rot);
+            out_head.copy_from_slice(&out_rot[..self.head_dim]);
+        } else {
+            out_head.fill(0.0);
+        }
+        Ok(())
+    }
+
     #[inline]
     fn locate_page_run(&self, cur: usize, end: usize) -> Result<(&KvPage, usize, usize)> {
         let slot = self.physical_slot(cur);
@@ -3073,6 +3535,34 @@ impl PagedKvLayer {
                                 decode_rotated_q4_0_padded(src, self.rot_block_size, &mut tmp)?;
                             } else {
                                 decode_rotated_q2_0_padded(src, self.rot_block_size, &mut tmp)?;
+                            }
+                            dst.copy_from_slice(&tmp[..self.head_dim]);
+                            Ok(())
+                        }
+                    }
+                    KvPrecision::TurboQuantK3V2 => {
+                        if self.head_dim == self.padded_head_dim {
+                            if is_key {
+                                decode_turboquant_k3_padded(src, self.rot_block_size, dst)
+                            } else {
+                                decode_turboquant_v2_padded(src, self.rot_block_size, dst)
+                            }
+                        } else if self.padded_head_dim <= STACK_HEAD_SCRATCH_CAP {
+                            let mut stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+                            let buf = &mut stack[..self.padded_head_dim];
+                            if is_key {
+                                decode_turboquant_k3_padded(src, self.rot_block_size, buf)?;
+                            } else {
+                                decode_turboquant_v2_padded(src, self.rot_block_size, buf)?;
+                            }
+                            dst.copy_from_slice(&buf[..self.head_dim]);
+                            Ok(())
+                        } else {
+                            let mut tmp = vec![0.0f32; self.padded_head_dim];
+                            if is_key {
+                                decode_turboquant_k3_padded(src, self.rot_block_size, &mut tmp)?;
+                            } else {
+                                decode_turboquant_v2_padded(src, self.rot_block_size, &mut tmp)?;
                             }
                             dst.copy_from_slice(&tmp[..self.head_dim]);
                             Ok(())
@@ -3652,6 +4142,194 @@ fn axpy_q2_0_lloyd_f32_scalar(q2_bytes: &[u8], weight: f32, out: &mut [f32], ful
 }
 
 // ============================================================================
+// TurboQuant + QJL 3.5-Bit Unbiased Key Codec (28 B / 64 elems)
+// ============================================================================
+
+/// Quantize 64 `R_1`-rotated (`H D_1 k`) `f32` Key coordinates into a 28-byte
+/// Google Research TurboQuant (`TurboQuantProd`) block:
+/// - `block[0..2]`: `f16` RMS scale `sigma`
+/// - `block[2..18]`: `16 B` split-plane 2-bit Gaussian Lloyd-Max codes
+/// - `block[18..20]`: `f16` residual L2 norm `gamma = ||r||_2`
+/// - `block[20..28]`: `8 B` packed 1-bit QJL signs of `H_64 D_2 r`
+pub fn quantize_turboquant_k3_block(src: &[f32; QK_Q2_0]) -> [u8; BYTES_TURBOQUANT_K3_0] {
+    let mut block = [0u8; BYTES_TURBOQUANT_K3_0];
+    let q2 = quantize_rotated_q2_0_block(src);
+    block[..BYTES_Q2_0].copy_from_slice(&q2);
+
+    let mut mse = [0.0f32; QK_Q2_0];
+    dequantize_rotated_q2_0_block(&q2, &mut mse);
+
+    let mut residual = [0.0f32; QK_Q2_0];
+    let mut sum_sq = 0.0f32;
+    for i in 0..QK_Q2_0 {
+        let r = src[i] - mse[i];
+        residual[i] = r;
+        sum_sq += r * r;
+    }
+
+    let gamma = sum_sq.sqrt();
+    let gamma_f16 = f32_to_f16(gamma);
+    let gamma_dec = f16_to_f32(gamma_f16);
+    if gamma_dec == 0.0 || !gamma_dec.is_finite() {
+        return block;
+    }
+
+    let g_bytes = gamma_f16.to_le_bytes();
+    block[18] = g_bytes[0];
+    block[19] = g_bytes[1];
+
+    apply_turboquant_rademacher_d2_block_inplace(&mut residual);
+    let _ = fwht_normalized_inplace_auto(&mut residual, QK_Q2_0);
+
+    for byte_idx in 0..8 {
+        let mut bits = 0u8;
+        let base = byte_idx * 8;
+        for bit in 0..8 {
+            if residual[base + bit] >= 0.0 {
+                bits |= 1u8 << bit;
+            }
+        }
+        block[20 + byte_idx] = bits;
+    }
+    block
+}
+
+/// Dequantize a 28-byte TurboQuant+QJL Key block into 64 `R_1`-rotated `f32`
+/// coordinates (`k_mse + (sqrt(pi/2)/8) * gamma * D_2 H_64 z`).
+pub fn dequantize_turboquant_k3_block(
+    block: &[u8; BYTES_TURBOQUANT_K3_0],
+    out: &mut [f32; QK_Q2_0],
+) {
+    let q2: &[u8; BYTES_Q2_0] = block[..BYTES_Q2_0]
+        .try_into()
+        .expect("exact Q2_0 prefix in TurboQuantK3 block");
+    dequantize_rotated_q2_0_block(q2, out);
+
+    let gamma = f16_to_f32(u16::from_le_bytes([block[18], block[19]]));
+    if gamma == 0.0 || !gamma.is_finite() {
+        return;
+    }
+
+    let mut r_hat = [0.0f32; QK_Q2_0];
+    for byte_idx in 0..8 {
+        let bits = block[20 + byte_idx];
+        let base = byte_idx * 8;
+        for bit in 0..8 {
+            r_hat[base + bit] = if ((bits >> bit) & 1) != 0 { 1.0 } else { -1.0 };
+        }
+    }
+    let _ = fwht_normalized_inplace_auto(&mut r_hat, QK_Q2_0);
+    apply_turboquant_rademacher_d2_block_inplace(&mut r_hat);
+
+    let scale = TURBOQUANT_QJL_SCALE_64 * gamma;
+    for i in 0..QK_Q2_0 {
+        out[i] += scale * r_hat[i];
+    }
+}
+
+/// Unbiased TurboQuant+QJL dot product between packed 28-byte Key blocks and
+/// pre-rotated query pair `(q1 = H D_1 q, q2 = H_64 D_2 q1)`.
+pub fn vec_dot_turboquant_k3_f32(
+    k_bytes: &[u8],
+    q1: &[f32],
+    q2: &[f32],
+    isa: CpuIsa,
+) -> Result<f32> {
+    ensure!(
+        k_bytes.len().is_multiple_of(BYTES_TURBOQUANT_K3_0),
+        "TurboQuantK3V2 buffer length {} is not a multiple of {BYTES_TURBOQUANT_K3_0}",
+        k_bytes.len()
+    );
+    let n_blocks = k_bytes.len() / BYTES_TURBOQUANT_K3_0;
+    ensure!(
+        q1.len() == n_blocks * QK_Q2_0 && q2.len() == n_blocks * QK_Q2_0,
+        "query lengths ({}, {}) do not match {} TurboQuantK3V2 blocks ({})",
+        q1.len(),
+        q2.len(),
+        n_blocks,
+        n_blocks * QK_Q2_0
+    );
+    #[cfg(target_arch = "aarch64")]
+    {
+        if matches!(
+            isa,
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
+        ) && std::arch::is_aarch64_feature_detected!("neon")
+        {
+            // SAFETY: NEON checked above and slice lengths verified for `n_blocks`.
+            return Ok(unsafe { vec_dot_turboquant_k3_f32_neon(k_bytes, q1, q2, n_blocks) });
+        }
+    }
+    let _ = isa;
+    Ok(vec_dot_turboquant_k3_f32_scalar(k_bytes, q1, q2, n_blocks))
+}
+
+fn vec_dot_turboquant_k3_from_q1_f32(k_bytes: &[u8], q1: &[f32], isa: CpuIsa) -> Result<f32> {
+    let padded = q1.len();
+    if padded <= STACK_HEAD_SCRATCH_CAP {
+        let mut q2_stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+        let q2 = &mut q2_stack[..padded];
+        q2.copy_from_slice(q1);
+        apply_turboquant_rademacher_d2_tiled_inplace(q2);
+        fwht_normalized_inplace_simd(q2, QK_Q2_0, isa)?;
+        vec_dot_turboquant_k3_f32(k_bytes, q1, q2, isa)
+    } else {
+        let mut q2 = q1.to_vec();
+        apply_turboquant_rademacher_d2_tiled_inplace(&mut q2);
+        fwht_normalized_inplace_simd(&mut q2, QK_Q2_0, isa)?;
+        vec_dot_turboquant_k3_f32(k_bytes, q1, &q2, isa)
+    }
+}
+
+#[inline]
+fn vec_dot_turboquant_k3_f32_scalar(
+    k_bytes: &[u8],
+    q1: &[f32],
+    q2: &[f32],
+    n_blocks: usize,
+) -> f32 {
+    let mut total = 0.0f32;
+    for b in 0..n_blocks {
+        let blk = &k_bytes[b * BYTES_TURBOQUANT_K3_0..(b + 1) * BYTES_TURBOQUANT_K3_0];
+        let act1 = &q1[b * QK_Q2_0..(b + 1) * QK_Q2_0];
+        let act2 = &q2[b * QK_Q2_0..(b + 1) * QK_Q2_0];
+
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let mut mse_sum = 0.0f32;
+        for j in 0..16 {
+            let byte = blk[2 + j];
+            mse_sum += LLOYD_MAX_Q2_CENTROIDS[(byte & 0x03) as usize] * act1[j]
+                + LLOYD_MAX_Q2_CENTROIDS[((byte >> 2) & 0x03) as usize] * act1[j + 16]
+                + LLOYD_MAX_Q2_CENTROIDS[((byte >> 4) & 0x03) as usize] * act1[j + 32]
+                + LLOYD_MAX_Q2_CENTROIDS[(byte >> 6) as usize] * act1[j + 48];
+        }
+        total += mse_sum * d;
+
+        let gamma = f16_to_f32(u16::from_le_bytes([blk[18], blk[19]]));
+        if gamma != 0.0 && gamma.is_finite() {
+            let mut qjl_sum = 0.0f32;
+            for byte_idx in 0..8 {
+                let bits = blk[20 + byte_idx];
+                let base = byte_idx * 8;
+                for bit in 0..8 {
+                    let v = act2[base + bit];
+                    if ((bits >> bit) & 1) != 0 {
+                        qjl_sum += v;
+                    } else {
+                        qjl_sum -= v;
+                    }
+                }
+            }
+            total += qjl_sum * (TURBOQUANT_QJL_SCALE_64 * gamma);
+        }
+    }
+    total
+}
+
+// ============================================================================
 // Self-Contained ARM64 NEON `sdot` & `vqtbl1q_u8` LUT Kernels
 // ============================================================================
 
@@ -4035,6 +4713,368 @@ impl QueryQ15Block64 {
 const LLOYD_HI_SIGN_LUT: [i8; 16] = [-1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 #[cfg(target_arch = "aarch64")]
 const LLOYD_LO_SIGN_LUT: [i8; 16] = [0, -1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+#[cfg(target_arch = "aarch64")]
+const QJL_DUP_0: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
+#[cfg(target_arch = "aarch64")]
+const QJL_DUP_1: [u8; 16] = [2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3];
+#[cfg(target_arch = "aarch64")]
+const QJL_DUP_2: [u8; 16] = [4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5];
+#[cfg(target_arch = "aarch64")]
+const QJL_DUP_3: [u8; 16] = [6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7];
+#[cfg(target_arch = "aarch64")]
+const QJL_BIT_MASK: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn vec_dot_turboquant_k3_f32_neon(
+    k_bytes: &[u8],
+    q1: &[f32],
+    q2: &[f32],
+    n_blocks: usize,
+) -> f32 {
+    use std::arch::aarch64::*;
+    let centroids = vld1q_f32(LLOYD_MAX_Q2_CENTROIDS.as_ptr());
+    let lut_u8 = vreinterpretq_u8_f32(centroids);
+    let d0 = vld1q_u8(DUP4_IDX_0.as_ptr());
+    let d1 = vld1q_u8(DUP4_IDX_1.as_ptr());
+    let d2 = vld1q_u8(DUP4_IDX_2.as_ptr());
+    let d3 = vld1q_u8(DUP4_IDX_3.as_ptr());
+    let lane_off = vld1q_u8(F32_LANE_OFF.as_ptr());
+    let mask_03 = vdupq_n_u8(0x03);
+
+    let qjl_dups = [
+        vld1q_u8(QJL_DUP_0.as_ptr()),
+        vld1q_u8(QJL_DUP_1.as_ptr()),
+        vld1q_u8(QJL_DUP_2.as_ptr()),
+        vld1q_u8(QJL_DUP_3.as_ptr()),
+    ];
+    let bit_mask = vld1q_u8(QJL_BIT_MASK.as_ptr());
+    let sign_bit = vdupq_n_u32(0x8000_0000);
+    let z_zero = vdup_n_u8(0);
+
+    let mut vtotal = vdupq_n_f32(0.0);
+    let mut w_ptr = k_bytes.as_ptr();
+    let mut a1_ptr = q1.as_ptr();
+    let mut a2_ptr = q2.as_ptr();
+
+    for _ in 0..n_blocks {
+        let d = neon_f16_to_f32(u16::from_le_bytes([*w_ptr, *w_ptr.add(1)]));
+        let raw = vld1q_u8(w_ptr.add(2));
+        let planes = [
+            vshlq_n_u8::<2>(vandq_u8(raw, mask_03)),
+            vshlq_n_u8::<2>(vandq_u8(vshrq_n_u8::<2>(raw), mask_03)),
+            vshlq_n_u8::<2>(vandq_u8(vshrq_n_u8::<4>(raw), mask_03)),
+            vshlq_n_u8::<2>(vshrq_n_u8::<6>(raw)),
+        ];
+
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut acc2 = vdupq_n_f32(0.0);
+        let mut acc3 = vdupq_n_f32(0.0);
+
+        for (p, &c_x4) in planes.iter().enumerate() {
+            let ap = a1_ptr.add(p * 16);
+            let f0 =
+                vreinterpretq_f32_u8(vqtbl1q_u8(lut_u8, vorrq_u8(vqtbl1q_u8(c_x4, d0), lane_off)));
+            let f1 =
+                vreinterpretq_f32_u8(vqtbl1q_u8(lut_u8, vorrq_u8(vqtbl1q_u8(c_x4, d1), lane_off)));
+            let f2 =
+                vreinterpretq_f32_u8(vqtbl1q_u8(lut_u8, vorrq_u8(vqtbl1q_u8(c_x4, d2), lane_off)));
+            let f3 =
+                vreinterpretq_f32_u8(vqtbl1q_u8(lut_u8, vorrq_u8(vqtbl1q_u8(c_x4, d3), lane_off)));
+            acc0 = vfmaq_f32(acc0, f0, vld1q_f32(ap));
+            acc1 = vfmaq_f32(acc1, f1, vld1q_f32(ap.add(4)));
+            acc2 = vfmaq_f32(acc2, f2, vld1q_f32(ap.add(8)));
+            acc3 = vfmaq_f32(acc3, f3, vld1q_f32(ap.add(12)));
+        }
+
+        let mse_vec = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+        vtotal = vfmaq_f32(vtotal, mse_vec, vdupq_n_f32(d));
+
+        let gamma = neon_f16_to_f32(u16::from_le_bytes([*w_ptr.add(18), *w_ptr.add(19)]));
+        if gamma != 0.0 && gamma.is_finite() {
+            let z16 = vcombine_u8(vld1_u8(w_ptr.add(20)), z_zero);
+            let mut qacc0 = vdupq_n_f32(0.0);
+            let mut qacc1 = vdupq_n_f32(0.0);
+            let mut qacc2 = vdupq_n_f32(0.0);
+            let mut qacc3 = vdupq_n_f32(0.0);
+            for (p, &qdup) in qjl_dups.iter().enumerate() {
+                let ap = a2_ptr.add(p * 16);
+                // Invert test: 0xFF where bit==0 (negate f32 via sign-bit XOR).
+                let neg_mask = vmvnq_u8(vtstq_u8(vqtbl1q_u8(z16, qdup), bit_mask));
+                let m0 = vandq_u32(vreinterpretq_u32_u8(vqtbl1q_u8(neg_mask, d0)), sign_bit);
+                let m1 = vandq_u32(vreinterpretq_u32_u8(vqtbl1q_u8(neg_mask, d1)), sign_bit);
+                let m2 = vandq_u32(vreinterpretq_u32_u8(vqtbl1q_u8(neg_mask, d2)), sign_bit);
+                let m3 = vandq_u32(vreinterpretq_u32_u8(vqtbl1q_u8(neg_mask, d3)), sign_bit);
+                qacc0 = vaddq_f32(
+                    qacc0,
+                    vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(vld1q_f32(ap)), m0)),
+                );
+                qacc1 = vaddq_f32(
+                    qacc1,
+                    vreinterpretq_f32_u32(veorq_u32(
+                        vreinterpretq_u32_f32(vld1q_f32(ap.add(4))),
+                        m1,
+                    )),
+                );
+                qacc2 = vaddq_f32(
+                    qacc2,
+                    vreinterpretq_f32_u32(veorq_u32(
+                        vreinterpretq_u32_f32(vld1q_f32(ap.add(8))),
+                        m2,
+                    )),
+                );
+                qacc3 = vaddq_f32(
+                    qacc3,
+                    vreinterpretq_f32_u32(veorq_u32(
+                        vreinterpretq_u32_f32(vld1q_f32(ap.add(12))),
+                        m3,
+                    )),
+                );
+            }
+            let qjl_vec = vaddq_f32(vaddq_f32(qacc0, qacc1), vaddq_f32(qacc2, qacc3));
+            vtotal = vfmaq_f32(
+                vtotal,
+                qjl_vec,
+                vdupq_n_f32(TURBOQUANT_QJL_SCALE_64 * gamma),
+            );
+        }
+
+        w_ptr = w_ptr.add(BYTES_TURBOQUANT_K3_0);
+        a1_ptr = a1_ptr.add(QK_Q2_0);
+        a2_ptr = a2_ptr.add(QK_Q2_0);
+    }
+    vaddvq_f32(vtotal)
+}
+
+/// 4-token-unrolled ARM64 NEON `sdot` Q·K kernel for packed TurboQuant+QJL
+/// 28-byte Key blocks (2-bit Gaussian Lloyd-Max MSE + 1-bit unbiased QJL
+/// residual projection).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot4_turboquant_k3_q15_neon_dotprod(
+    k_ptrs: [*const u8; 4],
+    q1: &QueryQ15Block64,
+    q2: &QueryQ15Block64,
+) -> [f32; 4] {
+    use std::arch::aarch64::*;
+    let mask_03 = vdupq_n_u8(0x03);
+    let lut_hi = vld1q_s8(LLOYD_HI_SIGN_LUT.as_ptr());
+    let lut_lo = vld1q_s8(LLOYD_LO_SIGN_LUT.as_ptr());
+    let qjl_dups = [
+        vld1q_u8(QJL_DUP_0.as_ptr()),
+        vld1q_u8(QJL_DUP_1.as_ptr()),
+        vld1q_u8(QJL_DUP_2.as_ptr()),
+        vld1q_u8(QJL_DUP_3.as_ptr()),
+    ];
+    let bit_mask = vld1q_u8(QJL_BIT_MASK.as_ptr());
+    let plus1 = vdupq_n_s8(1);
+    let minus1 = vdupq_n_s8(-1);
+    let z_zero = vdup_n_u8(0);
+    let zero = vdupq_n_s32(0);
+    let c_hi = vdupq_n_f32(LLOYD_MAX_Q2_CENTROIDS[3]);
+    let c_lo = vdupq_n_f32(LLOYD_MAX_Q2_CENTROIDS[2]);
+    let mut vtotal = vdupq_n_f32(0.0);
+
+    let q1h_base = q1.q_hi.as_ptr();
+    let q1l_base = q1.q_lo.as_ptr();
+    let q2h_base = q2.q_hi.as_ptr();
+    let q2l_base = q2.q_lo.as_ptr();
+
+    for b in 0..q1.n_blocks {
+        let q_off = b * QK_Q2_0;
+        let x1h = [
+            vld1q_s8(q1h_base.add(q_off)),
+            vld1q_s8(q1h_base.add(q_off + 16)),
+            vld1q_s8(q1h_base.add(q_off + 32)),
+            vld1q_s8(q1h_base.add(q_off + 48)),
+        ];
+        let x1l = [
+            vld1q_s8(q1l_base.add(q_off)),
+            vld1q_s8(q1l_base.add(q_off + 16)),
+            vld1q_s8(q1l_base.add(q_off + 32)),
+            vld1q_s8(q1l_base.add(q_off + 48)),
+        ];
+        let x2h = [
+            vld1q_s8(q2h_base.add(q_off)),
+            vld1q_s8(q2h_base.add(q_off + 16)),
+            vld1q_s8(q2h_base.add(q_off + 32)),
+            vld1q_s8(q2h_base.add(q_off + 48)),
+        ];
+        let x2l = [
+            vld1q_s8(q2l_base.add(q_off)),
+            vld1q_s8(q2l_base.add(q_off + 16)),
+            vld1q_s8(q2l_base.add(q_off + 32)),
+            vld1q_s8(q2l_base.add(q_off + 48)),
+        ];
+
+        let boff = b * BYTES_TURBOQUANT_K3_0;
+        let mut d_k_bits = [0u16; 4];
+        let mut gamma_k_bits = [0u16; 4];
+        let mut acc_h_qh = [zero; 4];
+        let mut acc_h_ql = [zero; 4];
+        let mut acc_l_qh = [zero; 4];
+        let mut acc_l_ql = [zero; 4];
+        let mut acc_q_qh = [zero; 4];
+        let mut acc_q_ql = [zero; 4];
+
+        for t in 0..4 {
+            let kp = k_ptrs[t].add(boff);
+            d_k_bits[t] = u16::from_le_bytes([*kp, *kp.add(1)]);
+            gamma_k_bits[t] = u16::from_le_bytes([*kp.add(18), *kp.add(19)]);
+
+            let raw = vld1q_u8(kp.add(2));
+            let planes = [
+                vandq_u8(raw, mask_03),
+                vandq_u8(vshrq_n_u8::<2>(raw), mask_03),
+                vandq_u8(vshrq_n_u8::<4>(raw), mask_03),
+                vshrq_n_u8::<6>(raw),
+            ];
+            let z16 = vcombine_u8(vld1_u8(kp.add(20)), z_zero);
+
+            let mut ah_qh = zero;
+            let mut ah_ql = zero;
+            let mut al_qh = zero;
+            let mut al_ql = zero;
+            let mut aq_qh = zero;
+            let mut aq_ql = zero;
+
+            for p in 0..4 {
+                let wh = vqtbl1q_s8(lut_hi, planes[p]);
+                let wl = vqtbl1q_s8(lut_lo, planes[p]);
+                ah_qh = neon_sdot_s32(ah_qh, wh, x1h[p]);
+                ah_ql = neon_sdot_s32(ah_ql, wh, x1l[p]);
+                al_qh = neon_sdot_s32(al_qh, wl, x1h[p]);
+                al_ql = neon_sdot_s32(al_ql, wl, x1l[p]);
+
+                let qjl_signs = vbslq_s8(
+                    vtstq_u8(vqtbl1q_u8(z16, qjl_dups[p]), bit_mask),
+                    plus1,
+                    minus1,
+                );
+                aq_qh = neon_sdot_s32(aq_qh, qjl_signs, x2h[p]);
+                aq_ql = neon_sdot_s32(aq_ql, qjl_signs, x2l[p]);
+            }
+
+            acc_h_qh[t] = ah_qh;
+            acc_h_ql[t] = ah_ql;
+            acc_l_qh[t] = al_qh;
+            acc_l_ql[t] = al_ql;
+            acc_q_qh[t] = aq_qh;
+            acc_q_ql[t] = aq_ql;
+        }
+
+        let sh_qh = neon_hsum_4x_s32(acc_h_qh[0], acc_h_qh[1], acc_h_qh[2], acc_h_qh[3]);
+        let sh_ql = neon_hsum_4x_s32(acc_h_ql[0], acc_h_ql[1], acc_h_ql[2], acc_h_ql[3]);
+        let sl_qh = neon_hsum_4x_s32(acc_l_qh[0], acc_l_qh[1], acc_l_qh[2], acc_l_qh[3]);
+        let sl_ql = neon_hsum_4x_s32(acc_l_ql[0], acc_l_ql[1], acc_l_ql[2], acc_l_ql[3]);
+
+        let sum_h = vcvtq_f32_s32(vaddq_s32(vshlq_n_s32::<8>(sh_qh), sh_ql));
+        let sum_l = vcvtq_f32_s32(vaddq_s32(vshlq_n_s32::<8>(sl_qh), sl_ql));
+        let mse_dot = vfmaq_f32(vmulq_f32(sum_h, c_hi), sum_l, c_lo);
+        let vd_k = neon_f16x4_to_f32x4(d_k_bits);
+        let vmse_scale = vmulq_n_f32(vd_k, *q1.scales_lo.get_unchecked(b));
+        vtotal = vfmaq_f32(vtotal, mse_dot, vmse_scale);
+
+        let sq_qh = neon_hsum_4x_s32(acc_q_qh[0], acc_q_qh[1], acc_q_qh[2], acc_q_qh[3]);
+        let sq_ql = neon_hsum_4x_s32(acc_q_ql[0], acc_q_ql[1], acc_q_ql[2], acc_q_ql[3]);
+        let sum_q = vcvtq_f32_s32(vaddq_s32(vshlq_n_s32::<8>(sq_qh), sq_ql));
+        let vgamma_k = neon_f16x4_to_f32x4(gamma_k_bits);
+        let vqjl_scale = vmulq_n_f32(
+            vgamma_k,
+            TURBOQUANT_QJL_SCALE_64 * *q2.scales_lo.get_unchecked(b),
+        );
+        vtotal = vfmaq_f32(vtotal, sum_q, vqjl_scale);
+    }
+
+    let mut out = [0.0f32; 4];
+    vst1q_f32(out.as_mut_ptr(), vtotal);
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot1_turboquant_k3_q15_neon_dotprod(
+    k_ptr: *const u8,
+    q1: &QueryQ15Block64,
+    q2: &QueryQ15Block64,
+) -> f32 {
+    use std::arch::aarch64::*;
+    let mask_03 = vdupq_n_u8(0x03);
+    let lut_hi = vld1q_s8(LLOYD_HI_SIGN_LUT.as_ptr());
+    let lut_lo = vld1q_s8(LLOYD_LO_SIGN_LUT.as_ptr());
+    let qjl_dups = [
+        vld1q_u8(QJL_DUP_0.as_ptr()),
+        vld1q_u8(QJL_DUP_1.as_ptr()),
+        vld1q_u8(QJL_DUP_2.as_ptr()),
+        vld1q_u8(QJL_DUP_3.as_ptr()),
+    ];
+    let bit_mask = vld1q_u8(QJL_BIT_MASK.as_ptr());
+    let plus1 = vdupq_n_s8(1);
+    let minus1 = vdupq_n_s8(-1);
+    let z_zero = vdup_n_u8(0);
+    let zero = vdupq_n_s32(0);
+    let c_hi = LLOYD_MAX_Q2_CENTROIDS[3];
+    let c_lo = LLOYD_MAX_Q2_CENTROIDS[2];
+    let mut total = 0.0f32;
+
+    let q1h_base = q1.q_hi.as_ptr();
+    let q1l_base = q1.q_lo.as_ptr();
+    let q2h_base = q2.q_hi.as_ptr();
+    let q2l_base = q2.q_lo.as_ptr();
+
+    for b in 0..q1.n_blocks {
+        let q_off = b * QK_Q2_0;
+        let kp = k_ptr.add(b * BYTES_TURBOQUANT_K3_0);
+        let d_k = neon_f16_to_f32(u16::from_le_bytes([*kp, *kp.add(1)]));
+        let gamma_k = neon_f16_to_f32(u16::from_le_bytes([*kp.add(18), *kp.add(19)]));
+
+        let raw = vld1q_u8(kp.add(2));
+        let planes = [
+            vandq_u8(raw, mask_03),
+            vandq_u8(vshrq_n_u8::<2>(raw), mask_03),
+            vandq_u8(vshrq_n_u8::<4>(raw), mask_03),
+            vshrq_n_u8::<6>(raw),
+        ];
+        let z16 = vcombine_u8(vld1_u8(kp.add(20)), z_zero);
+
+        let mut ah_qh = zero;
+        let mut ah_ql = zero;
+        let mut al_qh = zero;
+        let mut al_ql = zero;
+        let mut aq_qh = zero;
+        let mut aq_ql = zero;
+        for (p, &cp) in planes.iter().enumerate() {
+            let x1h = vld1q_s8(q1h_base.add(q_off + p * 16));
+            let x1l = vld1q_s8(q1l_base.add(q_off + p * 16));
+            let wh = vqtbl1q_s8(lut_hi, cp);
+            let wl = vqtbl1q_s8(lut_lo, cp);
+            ah_qh = neon_sdot_s32(ah_qh, wh, x1h);
+            ah_ql = neon_sdot_s32(ah_ql, wh, x1l);
+            al_qh = neon_sdot_s32(al_qh, wl, x1h);
+            al_ql = neon_sdot_s32(al_ql, wl, x1l);
+
+            let x2h = vld1q_s8(q2h_base.add(q_off + p * 16));
+            let x2l = vld1q_s8(q2l_base.add(q_off + p * 16));
+            let qjl_signs = vbslq_s8(
+                vtstq_u8(vqtbl1q_u8(z16, qjl_dups[p]), bit_mask),
+                plus1,
+                minus1,
+            );
+            aq_qh = neon_sdot_s32(aq_qh, qjl_signs, x2h);
+            aq_ql = neon_sdot_s32(aq_ql, qjl_signs, x2l);
+        }
+        let sum_h = ((vaddvq_s32(ah_qh) << 8) + vaddvq_s32(ah_ql)) as f32;
+        let sum_l = ((vaddvq_s32(al_qh) << 8) + vaddvq_s32(al_ql)) as f32;
+        total += (sum_h * c_hi + sum_l * c_lo) * (d_k * *q1.scales_lo.get_unchecked(b));
+
+        if gamma_k != 0.0 && gamma_k.is_finite() {
+            let sum_q = ((vaddvq_s32(aq_qh) << 8) + vaddvq_s32(aq_ql)) as f32;
+            total += sum_q * (TURBOQUANT_QJL_SCALE_64 * gamma_k * *q2.scales_lo.get_unchecked(b));
+        }
+    }
+    total
+}
 
 /// 4-token-unrolled ARM64 NEON `sdot` Q·K kernel for packed Gaussian Lloyd-Max
 /// `Q2_0` keys (`C = c_hi * [-1,0,0,+1] + c_lo * [0,-1,+1,0]`, zero centroid
@@ -4511,6 +5551,131 @@ fn decode_rotated_q2_0_padded(
         dequantize_rotated_q2_0_block(blk, chunk);
     }
     fwht_normalized_inplace_auto(out_padded, rot_block_size)
+}
+
+fn encode_turboquant_k3_into(
+    src: &[f32],
+    padded_dim: usize,
+    rot_block_size: usize,
+    large_scratch: &mut [f32],
+    dst: &mut [u8],
+) -> Result<()> {
+    let mut stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+    let buf: &mut [f32] = if padded_dim <= STACK_HEAD_SCRATCH_CAP {
+        &mut stack[..padded_dim]
+    } else {
+        ensure!(
+            large_scratch.len() >= padded_dim,
+            "internal TurboQuantK3V2 encode scratch ({}) smaller than padded_dim ({padded_dim})",
+            large_scratch.len()
+        );
+        &mut large_scratch[..padded_dim]
+    };
+
+    buf[..src.len()].copy_from_slice(src);
+    buf[src.len()..].fill(0.0);
+    apply_turboquant_rademacher_d1_inplace(buf);
+    fwht_normalized_inplace_auto(buf, rot_block_size)?;
+
+    let n_blocks = padded_dim / QK_Q2_0;
+    for b in 0..n_blocks {
+        let chunk: &[f32; QK_Q2_0] = buf[b * QK_Q2_0..(b + 1) * QK_Q2_0]
+            .try_into()
+            .expect("exact TurboQuantK3 rotated chunk");
+        let blk = quantize_turboquant_k3_block(chunk);
+        dst[b * BYTES_TURBOQUANT_K3_0..(b + 1) * BYTES_TURBOQUANT_K3_0].copy_from_slice(&blk);
+    }
+    Ok(())
+}
+
+fn encode_turboquant_v2_into(
+    src: &[f32],
+    padded_dim: usize,
+    rot_block_size: usize,
+    large_scratch: &mut [f32],
+    dst: &mut [u8],
+) -> Result<()> {
+    let mut stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+    let buf: &mut [f32] = if padded_dim <= STACK_HEAD_SCRATCH_CAP {
+        &mut stack[..padded_dim]
+    } else {
+        ensure!(
+            large_scratch.len() >= padded_dim,
+            "internal TurboQuantK3V2 V encode scratch ({}) smaller than padded_dim ({padded_dim})",
+            large_scratch.len()
+        );
+        &mut large_scratch[..padded_dim]
+    };
+
+    buf[..src.len()].copy_from_slice(src);
+    buf[src.len()..].fill(0.0);
+    apply_turboquant_rademacher_d1_inplace(buf);
+    fwht_normalized_inplace_auto(buf, rot_block_size)?;
+
+    let n_blocks = padded_dim / QK_Q2_0;
+    for b in 0..n_blocks {
+        let chunk: &[f32; QK_Q2_0] = buf[b * QK_Q2_0..(b + 1) * QK_Q2_0]
+            .try_into()
+            .expect("exact TurboQuantV2 rotated chunk");
+        let blk = quantize_rotated_q2_0_block(chunk);
+        dst[b * BYTES_Q2_0..(b + 1) * BYTES_Q2_0].copy_from_slice(&blk);
+    }
+    Ok(())
+}
+
+fn decode_turboquant_k3_padded(
+    packed: &[u8],
+    rot_block_size: usize,
+    out_padded: &mut [f32],
+) -> Result<()> {
+    let n_blocks = packed.len() / BYTES_TURBOQUANT_K3_0;
+    ensure!(
+        out_padded.len() == n_blocks * QK_Q2_0,
+        "TurboQuantK3V2 K decode buffer length {} does not match {} blocks ({})",
+        out_padded.len(),
+        n_blocks,
+        n_blocks * QK_Q2_0
+    );
+    for b in 0..n_blocks {
+        let blk: &[u8; BYTES_TURBOQUANT_K3_0] = packed
+            [b * BYTES_TURBOQUANT_K3_0..(b + 1) * BYTES_TURBOQUANT_K3_0]
+            .try_into()
+            .expect("exact TurboQuantK3 block");
+        let chunk: &mut [f32; QK_Q2_0] = (&mut out_padded[b * QK_Q2_0..(b + 1) * QK_Q2_0])
+            .try_into()
+            .expect("exact TurboQuantK3 output chunk");
+        dequantize_turboquant_k3_block(blk, chunk);
+    }
+    fwht_normalized_inplace_auto(out_padded, rot_block_size)?;
+    apply_turboquant_rademacher_d1_inplace(out_padded);
+    Ok(())
+}
+
+fn decode_turboquant_v2_padded(
+    packed: &[u8],
+    rot_block_size: usize,
+    out_padded: &mut [f32],
+) -> Result<()> {
+    let n_blocks = packed.len() / BYTES_Q2_0;
+    ensure!(
+        out_padded.len() == n_blocks * QK_Q2_0,
+        "TurboQuantK3V2 V decode buffer length {} does not match {} blocks ({})",
+        out_padded.len(),
+        n_blocks,
+        n_blocks * QK_Q2_0
+    );
+    for b in 0..n_blocks {
+        let blk: &[u8; BYTES_Q2_0] = packed[b * BYTES_Q2_0..(b + 1) * BYTES_Q2_0]
+            .try_into()
+            .expect("exact TurboQuantV2 block");
+        let chunk: &mut [f32; QK_Q2_0] = (&mut out_padded[b * QK_Q2_0..(b + 1) * QK_Q2_0])
+            .try_into()
+            .expect("exact TurboQuantV2 output chunk");
+        dequantize_rotated_q2_0_block(blk, chunk);
+    }
+    fwht_normalized_inplace_auto(out_padded, rot_block_size)?;
+    apply_turboquant_rademacher_d1_inplace(out_padded);
+    Ok(())
 }
 
 // ============================================================================
@@ -5532,6 +6697,10 @@ pub struct KvCacheBudgetPlan {
     #[serde(default)]
     pub rotated_q4k2v_kv_bytes: u64,
     /// Exact worst-case KV bytes at `requested_context` in
+    /// [`KvPrecision::TurboQuantK3V2`].
+    #[serde(default)]
+    pub turboquant_k3v2_kv_bytes: u64,
+    /// Exact worst-case KV bytes at `requested_context` in
     /// [`KvPrecision::RotatedQ2_0`].
     #[serde(default)]
     pub rotated_q2_0_kv_bytes: u64,
@@ -5573,11 +6742,14 @@ pub fn measure_recurrent_state_bytes(layer_specs: &[KvLayerSpec]) -> u64 {
 /// 3. [`KvPrecision::RotatedQ4_0`] if `weights + recurrent + q4_rot_kv <= usable_ram`.
 /// 4. [`KvPrecision::RotatedQ4K2V`] if `weights + recurrent + q4k2v_kv <= usable_ram`
 ///    (preserves full `requested_ctx` with 4-bit key fidelity and 2-bit values).
-/// 5. [`KvPrecision::RotatedQ2_0`] if `weights + recurrent + q2_rot_kv <= usable_ram`
+/// 5. [`KvPrecision::TurboQuantK3V2`] if `weights + recurrent + tq_k3v2_kv <= usable_ram`
+///    (unbiased 2-bit Lloyd-Max + 1-bit QJL keys and 2-bit values, 5.57x smaller than F16).
+/// 6. [`KvPrecision::RotatedQ2_0`] if `weights + recurrent + q2_rot_kv <= usable_ram`
 ///    (preserves ultra-long `requested_ctx` on tight 4 GB mobile budgets).
-/// 6. Otherwise solves for the largest safe `effective_context <= requested_ctx`
+/// 7. Otherwise solves for the largest safe `effective_context <= requested_ctx`
 ///    that fits without OOM (preferring `RotatedQ4_0` when at least one page
-///    fits, stepping down to `RotatedQ4K2V` / `RotatedQ2_0` on extreme budgets).
+///    fits, stepping down to `RotatedQ4K2V` / `TurboQuantK3V2` / `RotatedQ2_0`
+///    on extreme budgets).
 pub fn recommend_kv_precision(
     available_ram_mb: u64,
     weight_bytes: u64,
@@ -5602,6 +6774,8 @@ pub fn recommend_kv_precision(
         measure_kv_bytes(layer_specs, KvPrecision::RotatedQ4_0, requested_ctx);
     let rotated_q4k2v_kv_bytes =
         measure_kv_bytes(layer_specs, KvPrecision::RotatedQ4K2V, requested_ctx);
+    let turboquant_k3v2_kv_bytes =
+        measure_kv_bytes(layer_specs, KvPrecision::TurboQuantK3V2, requested_ctx);
     let rotated_q2_0_kv_bytes =
         measure_kv_bytes(layer_specs, KvPrecision::RotatedQ2_0, requested_ctx);
 
@@ -5626,6 +6800,7 @@ pub fn recommend_kv_precision(
             q8_0_kv_bytes,
             rotated_q4_0_kv_bytes,
             rotated_q4k2v_kv_bytes,
+            turboquant_k3v2_kv_bytes,
             rotated_q2_0_kv_bytes,
             planned_kv_bytes: f16_kv_bytes,
             reason: format!(
@@ -5653,6 +6828,7 @@ pub fn recommend_kv_precision(
             q8_0_kv_bytes,
             rotated_q4_0_kv_bytes,
             rotated_q4k2v_kv_bytes,
+            turboquant_k3v2_kv_bytes,
             rotated_q2_0_kv_bytes,
             planned_kv_bytes: q8_0_kv_bytes,
             reason: format!(
@@ -5680,6 +6856,7 @@ pub fn recommend_kv_precision(
             q8_0_kv_bytes,
             rotated_q4_0_kv_bytes,
             rotated_q4k2v_kv_bytes,
+            turboquant_k3v2_kv_bytes,
             rotated_q2_0_kv_bytes,
             planned_kv_bytes: rotated_q4_0_kv_bytes,
             reason: format!(
@@ -5707,11 +6884,40 @@ pub fn recommend_kv_precision(
             q8_0_kv_bytes,
             rotated_q4_0_kv_bytes,
             rotated_q4k2v_kv_bytes,
+            turboquant_k3v2_kv_bytes,
             rotated_q2_0_kv_bytes,
             planned_kv_bytes: rotated_q4k2v_kv_bytes,
             reason: format!(
                 "Selected RotatedQ4K2V KV ({} MiB vs {} MiB RotatedQ4_0 / {} MiB F16) to preserve full ctx={requested_ctx} with 4-bit key fidelity",
                 bytes_to_mib_ceil(rotated_q4k2v_kv_bytes),
+                bytes_to_mib_ceil(rotated_q4_0_kv_bytes),
+                bytes_to_mib_ceil(f16_kv_bytes),
+            ),
+        };
+    }
+
+    if fits_precision(turboquant_k3v2_kv_bytes) {
+        return KvCacheBudgetPlan {
+            recommended_precision: KvPrecision::TurboQuantK3V2,
+            requested_context: requested_ctx,
+            effective_context: requested_ctx,
+            context_capped: false,
+            fits_in_ram: true,
+            available_ram_bytes,
+            os_headroom_bytes,
+            weight_bytes,
+            recurrent_state_bytes,
+            kv_budget_bytes,
+            f16_kv_bytes,
+            q8_0_kv_bytes,
+            rotated_q4_0_kv_bytes,
+            rotated_q4k2v_kv_bytes,
+            turboquant_k3v2_kv_bytes,
+            rotated_q2_0_kv_bytes,
+            planned_kv_bytes: turboquant_k3v2_kv_bytes,
+            reason: format!(
+                "Selected TurboQuantK3V2+QJL KV ({} MiB vs {} MiB RotatedQ4_0 / {} MiB F16) to preserve full ctx={requested_ctx} with unbiased QJL keys",
+                bytes_to_mib_ceil(turboquant_k3v2_kv_bytes),
                 bytes_to_mib_ceil(rotated_q4_0_kv_bytes),
                 bytes_to_mib_ceil(f16_kv_bytes),
             ),
@@ -5734,6 +6940,7 @@ pub fn recommend_kv_precision(
             q8_0_kv_bytes,
             rotated_q4_0_kv_bytes,
             rotated_q4k2v_kv_bytes,
+            turboquant_k3v2_kv_bytes,
             rotated_q2_0_kv_bytes,
             planned_kv_bytes: rotated_q2_0_kv_bytes,
             reason: format!(
@@ -5763,6 +6970,7 @@ pub fn recommend_kv_precision(
             q8_0_kv_bytes,
             rotated_q4_0_kv_bytes,
             rotated_q4k2v_kv_bytes,
+            turboquant_k3v2_kv_bytes,
             rotated_q2_0_kv_bytes,
             planned_kv_bytes: 0,
             reason: format!(
@@ -5778,7 +6986,8 @@ pub fn recommend_kv_precision(
     // Binary search for the largest context length in 0..=requested_ctx where
     // KV + fixed recurrent state fits inside kv_budget_bytes. Prefer
     // RotatedQ4_0 when at least one page fits; step down to RotatedQ4K2V /
-    // RotatedQ2_0 when memory is too tight for even a single RotatedQ4_0 page.
+    // TurboQuantK3V2 / RotatedQ2_0 when memory is too tight for even a single
+    // RotatedQ4_0 page.
     let kv_only_budget = kv_budget_bytes.saturating_sub(recurrent_state_bytes);
     let max_ctx_for = |prec: KvPrecision| -> usize {
         let mut lo = 0usize;
@@ -5808,11 +7017,16 @@ pub fn recommend_kv_precision(
             if q4k2v_ctx >= DEFAULT_KV_PAGE_TOKENS {
                 (KvPrecision::RotatedQ4K2V, q4k2v_ctx)
             } else {
-                let q2_ctx = max_ctx_for(KvPrecision::RotatedQ2_0);
-                if q2_ctx > q4_ctx {
-                    (KvPrecision::RotatedQ2_0, q2_ctx)
+                let tq_ctx = max_ctx_for(KvPrecision::TurboQuantK3V2);
+                if tq_ctx >= DEFAULT_KV_PAGE_TOKENS {
+                    (KvPrecision::TurboQuantK3V2, tq_ctx)
                 } else {
-                    (KvPrecision::RotatedQ4_0, q4_ctx)
+                    let q2_ctx = max_ctx_for(KvPrecision::RotatedQ2_0);
+                    if q2_ctx > q4_ctx {
+                        (KvPrecision::RotatedQ2_0, q2_ctx)
+                    } else {
+                        (KvPrecision::RotatedQ4_0, q4_ctx)
+                    }
                 }
             }
         }
@@ -5835,6 +7049,7 @@ pub fn recommend_kv_precision(
         q8_0_kv_bytes,
         rotated_q4_0_kv_bytes,
         rotated_q4k2v_kv_bytes,
+        turboquant_k3v2_kv_bytes,
         rotated_q2_0_kv_bytes,
         planned_kv_bytes,
         reason: format!(
@@ -5857,8 +7072,8 @@ fn bytes_to_mib_ceil(bytes: u64) -> u64 {
 pub struct AutoKvSelection {
     /// Selected KV storage precision (`Q8_0` when RAM is ample, `RotatedQ4_0`
     /// under tight RAM or demand-paged mmap streaming, stepping down to
-    /// `RotatedQ4K2V` / `RotatedQ2_0` on ultra-long contexts or tight 4 GB
-    /// mobile budgets).
+    /// `RotatedQ4K2V` / `TurboQuantK3V2` / `RotatedQ2_0` on ultra-long contexts
+    /// or tight 4 GB mobile budgets).
     pub precision: KvPrecision,
     /// Effective context limit (`<= requested_ctx`), safely capped to prevent
     /// OOM.
@@ -5887,6 +7102,7 @@ pub fn resolve_auto_kv_plan(
             KvPrecision::F16 | KvPrecision::Q8_0 | KvPrecision::F32 => KvPrecision::Q8_0,
             KvPrecision::RotatedQ4_0 => KvPrecision::RotatedQ4_0,
             KvPrecision::RotatedQ4K2V => KvPrecision::RotatedQ4K2V,
+            KvPrecision::TurboQuantK3V2 => KvPrecision::TurboQuantK3V2,
             KvPrecision::RotatedQ2_0 => KvPrecision::RotatedQ2_0,
         };
         return Ok(AutoKvSelection {
@@ -5918,6 +7134,7 @@ pub fn resolve_auto_kv_plan(
 
     let precision = match streaming_plan.recommended_precision {
         KvPrecision::RotatedQ2_0 => KvPrecision::RotatedQ2_0,
+        KvPrecision::TurboQuantK3V2 => KvPrecision::TurboQuantK3V2,
         KvPrecision::RotatedQ4K2V => KvPrecision::RotatedQ4K2V,
         _ => KvPrecision::RotatedQ4_0,
     };
@@ -7441,6 +8658,7 @@ mod tests {
             KvPrecision::Q8_0,
             KvPrecision::RotatedQ4_0,
             KvPrecision::RotatedQ4K2V,
+            KvPrecision::TurboQuantK3V2,
             KvPrecision::RotatedQ2_0,
         ];
 
@@ -7739,5 +8957,245 @@ mod tests {
             assert_eq!(cache.seq_len(), 1);
             assert!(cache.stats().pages_allocated > 0);
         }
+    }
+
+    #[test]
+    fn turboquant_k3v2_metadata_unbiased_qjl_neon_parity_and_zeroize() {
+        // 1. Metadata, exact wire sizing, and CLI aliases.
+        assert_eq!(BYTES_TURBOQUANT_K3_0, 28);
+        assert_eq!(KvPrecision::TurboQuantK3V2.as_str(), "turboquant_k3v2");
+        for alias in [
+            "turboquant",
+            "turboquant_k3v2",
+            "turboquant-k3v2",
+            "turboquant_prod",
+            "tq32",
+            "q3k2v",
+            "k3v2",
+            "qjl",
+        ] {
+            assert_eq!(
+                KvPrecision::from_cli_str(alias),
+                Some(KvPrecision::TurboQuantK3V2),
+                "alias `{alias}` should parse to TurboQuantK3V2"
+            );
+        }
+        assert!(KvPrecision::TurboQuantK3V2.is_rotated());
+        assert_eq!(KvPrecision::TurboQuantK3V2.k_bytes_per_head_vec(128), 56);
+        assert_eq!(KvPrecision::TurboQuantK3V2.v_bytes_per_head_vec(128), 36);
+        assert_eq!(KvPrecision::TurboQuantK3V2.bytes_per_kv_head_pair(128), 92);
+        assert_eq!(KvPrecision::TurboQuantK3V2.bytes_per_head_vec(128), 46);
+        assert!(
+            (KvPrecision::TurboQuantK3V2.compression_vs_f16(128) - (512.0 / 92.0)).abs() < 1e-4
+        );
+        assert!(
+            (KvPrecision::TurboQuantK3V2.compression_vs_f32(128) - (1024.0 / 92.0)).abs() < 1e-4
+        );
+        assert_eq!(KvPrecision::TurboQuantK3V2.k_bytes_per_head_vec(256), 112);
+        assert_eq!(KvPrecision::TurboQuantK3V2.v_bytes_per_head_vec(256), 72);
+
+        // 2. Unbiased QJL inner-product accuracy vs RotatedQ2_0 on structured outlier keys.
+        let head_dim = 128usize;
+        let n_kv_heads = 2usize;
+        let seq_len = 135usize; // exercises 4-token tiles + 3-token scalar tail across 3 pages
+        let specs = vec![KvLayerSpec::full_attention(0, n_kv_heads, head_dim)];
+        let mut cache_f32 = KvCache::new(specs.clone(), 256, KvPrecision::F32).unwrap();
+        let mut cache_q2 = KvCache::new(specs.clone(), 256, KvPrecision::RotatedQ2_0).unwrap();
+        let mut cache_tq = KvCache::new(specs.clone(), 256, KvPrecision::TurboQuantK3V2).unwrap();
+
+        let mut q_head = synthetic_vec(head_dim, 99);
+        q_head[3] *= 3.0;
+
+        for t in 0..seq_len {
+            let mut k = synthetic_vec(n_kv_heads * head_dim, t * 5 + 3);
+            let mut v = synthetic_vec(n_kv_heads * head_dim, t * 7 + 11);
+            // Inject realistic Transformer RoPE / sink channel outliers plus
+            // peaked needle keys aligned with `q_head` and smooth value signals.
+            for h in 0..n_kv_heads {
+                k[h * head_dim + 3] *= 6.0;
+                k[h * head_dim + 19] *= 4.5;
+                v[h * head_dim + 5] *= 4.0;
+                if t == 17 || t == 83 || t == 131 {
+                    for j in 0..head_dim {
+                        k[h * head_dim + j] += 0.85 * q_head[j];
+                        v[h * head_dim + j] += ((j as f32) * 0.19).cos() * 1.2;
+                    }
+                }
+            }
+            cache_f32.append_kv(0, t, &k, &v).unwrap();
+            cache_q2.append_kv(0, t, &k, &v).unwrap();
+            cache_tq.append_kv(0, t, &k, &v).unwrap();
+        }
+
+        let isa = detect_cpu_isa();
+        let mut scratch = vec![0.0f32; cache_tq.required_scratch_len()];
+
+        // Measure inner-product MSE and bias across all 135 tokens (comparing against F32).
+        let mut q2_sq_err = 0.0f64;
+        let mut tq_sq_err = 0.0f64;
+        let mut tq_bias = 0.0f64;
+        let mut q1 = q_head.clone();
+        apply_turboquant_rademacher_d1_inplace(&mut q1);
+        fwht_normalized_inplace(
+            &mut q1,
+            KvPrecision::TurboQuantK3V2.rotation_block_size_for(head_dim),
+        )
+        .unwrap();
+
+        for t in 0..seq_len {
+            let dot_ref = cache_f32
+                .attention_layer(0)
+                .unwrap()
+                .dot_q_k_head(t, 1, &q_head, &mut scratch, CpuIsa::Scalar)
+                .unwrap();
+            let dot_q2 = cache_q2
+                .attention_layer(0)
+                .unwrap()
+                .dot_q_k_head(t, 1, &q_head, &mut scratch, CpuIsa::Scalar)
+                .unwrap();
+            let dot_tq_decoded = cache_tq
+                .attention_layer(0)
+                .unwrap()
+                .dot_q_k_head(t, 1, &q_head, &mut scratch, CpuIsa::Scalar)
+                .unwrap();
+            let dot_tq_direct = cache_tq
+                .attention_layer(0)
+                .unwrap()
+                .dot_q_k_rotated_head(t, 1, &q1, isa)
+                .unwrap();
+            // Algebraic identity: <q, decode(k)> == <q1, k_mse> + scale * gamma * <q2, z>.
+            assert!(
+                (dot_tq_decoded - dot_tq_direct).abs() < 1e-4,
+                "pos={t}: decoded={dot_tq_decoded} vs direct={dot_tq_direct}"
+            );
+            let e_q2 = (dot_q2 - dot_ref) as f64;
+            let e_tq = (dot_tq_direct - dot_ref) as f64;
+            q2_sq_err += e_q2 * e_q2;
+            tq_sq_err += e_tq * e_tq;
+            tq_bias += e_tq;
+        }
+        let mse_q2 = q2_sq_err / seq_len as f64;
+        let mse_tq = tq_sq_err / seq_len as f64;
+        let mean_bias_tq = (tq_bias / seq_len as f64).abs();
+        assert!(
+            mse_tq < mse_q2,
+            "TurboQuantK3V2 QJL MSE ({mse_tq:.4}) must strictly beat RotatedQ2_0 MSE ({mse_q2:.4})"
+        );
+        assert!(
+            mean_bias_tq < 0.75,
+            "TurboQuantK3V2 QJL mean inner-product bias too high: {mean_bias_tq:.4}"
+        );
+
+        // 3. FlashAttention-2 Scalar vs active SIMD/NEON sdot parity + cosine vs F32.
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let mut out_f32 = vec![0.0f32; head_dim];
+        let mut out_q2 = vec![0.0f32; head_dim];
+        let mut out_scalar = vec![0.0f32; head_dim];
+        let mut out_simd = vec![0.0f32; head_dim];
+        let mut out_two_pass = vec![0.0f32; head_dim];
+
+        cache_f32
+            .attention_layer(0)
+            .unwrap()
+            .flash_attention_head(
+                0..seq_len,
+                1,
+                &q_head,
+                scale,
+                Some(50.0),
+                &mut out_f32,
+                &mut scratch,
+                CpuIsa::Scalar,
+            )
+            .unwrap();
+        cache_q2
+            .attention_layer(0)
+            .unwrap()
+            .flash_attention_head(
+                0..seq_len,
+                1,
+                &q_head,
+                scale,
+                Some(50.0),
+                &mut out_q2,
+                &mut scratch,
+                isa,
+            )
+            .unwrap();
+        let tq_layer = cache_tq.attention_layer(0).unwrap();
+        tq_layer
+            .flash_attention_head(
+                0..seq_len,
+                1,
+                &q_head,
+                scale,
+                Some(50.0),
+                &mut out_scalar,
+                &mut scratch,
+                CpuIsa::Scalar,
+            )
+            .unwrap();
+        tq_layer
+            .flash_attention_head(
+                0..seq_len,
+                1,
+                &q_head,
+                scale,
+                Some(50.0),
+                &mut out_simd,
+                &mut scratch,
+                isa,
+            )
+            .unwrap();
+        reference_two_pass_attention_head(
+            tq_layer,
+            0..seq_len,
+            1,
+            &q_head,
+            scale,
+            Some(50.0),
+            &mut out_two_pass,
+            &mut scratch,
+            CpuIsa::Scalar,
+        )
+        .unwrap();
+
+        let simd_max_diff = out_scalar
+            .iter()
+            .zip(out_simd.iter())
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            simd_max_diff < 5e-4,
+            "TurboQuantK3V2 FlashAttention SIMD vs Scalar max_diff={simd_max_diff}"
+        );
+        let two_pass_diff = out_two_pass
+            .iter()
+            .zip(out_scalar.iter())
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            two_pass_diff < 1e-4,
+            "TurboQuantK3V2 FlashAttention vs two-pass max_diff={two_pass_diff}"
+        );
+        let cos_q2 = cosine_similarity(&out_f32, &out_q2);
+        let cos_vs_f32 = cosine_similarity(&out_f32, &out_simd);
+        assert!(
+            cos_vs_f32 > 0.88,
+            "TurboQuantK3V2 FlashAttention cosine vs F32 too low: {cos_vs_f32:.4} (q2={cos_q2:.4})"
+        );
+        assert!(
+            cos_vs_f32 > cos_q2 + 0.10,
+            "TurboQuantK3V2 FlashAttention cosine ({cos_vs_f32:.4}) must beat RotatedQ2_0 ({cos_q2:.4}) by > 0.10"
+        );
+
+        // 4. Checkpoint restore + cryptographic zeroize_and_clear round-trip.
+        let ckpt = cache_tq.capture_prefix_checkpoint_with_hash(0xCAFE_BABE_0917);
+        assert_eq!(ckpt.precision(), KvPrecision::TurboQuantK3V2);
+        cache_tq.restore_prefix_checkpoint(&ckpt).unwrap();
+        assert_eq!(cache_tq.seq_len(), seq_len);
+
+        cache_tq.zeroize_and_clear();
+        assert_eq!(cache_tq.seq_len(), 0);
+        assert_eq!(cache_tq.stats().pages_allocated, 0);
+        assert_eq!(cache_tq.stats().allocated_bytes, 0);
     }
 }

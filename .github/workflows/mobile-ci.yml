@@ -363,6 +363,8 @@ jobs:
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeOnLifecycleEvent \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSocialPrepareShareJson \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePqIdentityGetOrCreateJson \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBuildCapabilityPromptJson \
+            Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSetKvPrecisionJson \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDestroy
           do
             nm -D --defined-only "$JNI_SO" | grep -q "$sym"

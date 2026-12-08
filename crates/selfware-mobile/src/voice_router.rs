@@ -1544,8 +1544,49 @@ pub struct MobileRuntimePlan {
     pub medgemma_e4b_reason: String,
 }
 
-/// Plan optimal mobile model tier, 4-bit `RotatedQ4_0` KV context cap, P-core thread count,
-/// and GPU backend for 4 GB / 6 GB / 8 GB / 16 GB phones.
+/// Recommend the optimal mobile KV-cache quantization precision for a given
+/// [`MobileDeviceProfile`] (`AGENTS.md` Rule 4: RAM- and thermal-aware).
+///
+/// - Constrained RAM (`<= 6 GiB` total or `< 3.5 GiB` available), `low_power_mode`,
+///   or `Serious`/`Critical` thermal pressure -> [`crate::engine::KvPrecision::TurboQuantK3V2`]
+///   (`5.57x` smaller than `F16`, `36%` smaller than `RotatedQ4_0`, unbiased QJL keys).
+/// - Comfortable `8 GB+` / flagship phones under `Nominal`/`Fair` thermals ->
+///   [`crate::engine::KvPrecision::RotatedQ4_0`] (`3.56x` smaller than `F16`, native
+///   single-command-buffer Apple Metal GPU FlashAttention-2 support).
+pub fn recommend_mobile_builder_kv_precision(
+    profile: &MobileDeviceProfile,
+) -> crate::engine::KvPrecision {
+    if profile.total_ram_mb <= 6_144
+        || profile.available_ram_mb < 3_584
+        || profile.low_power_mode
+        || matches!(
+            profile.thermal_state,
+            ThermalState::Serious | ThermalState::Critical
+        )
+    {
+        crate::engine::KvPrecision::TurboQuantK3V2
+    } else {
+        crate::engine::KvPrecision::RotatedQ4_0
+    }
+}
+
+/// Format a [`crate::engine::KvPrecision`] into the canonical mobile JSON label
+/// (`"RotatedQ4_0"`, `"TurboQuantK3V2"`, `"RotatedQ4K2V"`, `"RotatedQ2_0"`, `"Q8_0"`, `"F16"`, `"F32"`).
+pub fn mobile_kv_precision_label(precision: crate::engine::KvPrecision) -> &'static str {
+    match precision {
+        crate::engine::KvPrecision::F32 => "F32",
+        crate::engine::KvPrecision::F16 => "F16",
+        crate::engine::KvPrecision::Q8_0 => "Q8_0",
+        crate::engine::KvPrecision::RotatedQ4_0 => "RotatedQ4_0",
+        crate::engine::KvPrecision::RotatedQ4K2V => "RotatedQ4K2V",
+        crate::engine::KvPrecision::TurboQuantK3V2 => "TurboQuantK3V2",
+        crate::engine::KvPrecision::RotatedQ2_0 => "RotatedQ2_0",
+    }
+}
+
+/// Plan optimal mobile model tier, adaptive KV precision (`TurboQuantK3V2` on
+/// constrained/thermally-throttled phones, `RotatedQ4_0` on comfortable 8–16 GB+
+/// flagships), context cap, P-core thread count, and GPU backend.
 pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
     let backend = match profile.platform {
         MobilePlatform::Ios | MobilePlatform::MacOsSimulator if profile.has_metal => {
@@ -1633,8 +1674,11 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
         " 100% sovereign on-device execution."
     };
 
+    let chosen_kv = recommend_mobile_builder_kv_precision(profile);
+    let chosen_kv_label = mobile_kv_precision_label(chosen_kv);
+
     let notes = format!(
-        "tier={tier:?}, backend={backend:?}, kv={MOBILE_KV_PRECISION}, ctx={max_ctx}, p_threads={worker_threads}, thermal={:?}.{lan_note}",
+        "tier={tier:?}, backend={backend:?}, kv={chosen_kv_label}, ctx={max_ctx}, p_threads={worker_threads}, thermal={:?}.{lan_note}",
         profile.thermal_state
     );
 
@@ -1647,7 +1691,7 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
     let medgemma_cap = crate::engine::assess_medgemma_e4b_capability(
         profile.total_ram_mb,
         profile.available_ram_mb,
-        false,
+        true,
         thermal_level,
     );
 
@@ -1659,7 +1703,7 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
         builder_quant,
         builder_size_bytes: builder_size,
         recommended_tier: tier,
-        kv_precision: MOBILE_KV_PRECISION.to_string(),
+        kv_precision: chosen_kv_label.to_string(),
         max_context_tokens: max_ctx,
         backend,
         worker_threads,
@@ -1672,31 +1716,29 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
     }
 }
 
-/// Probe current host device CPU/RAM capabilities safely without external crates.
+/// Probe current host device CPU, OS-measured RAM, and real Metal/Vulkan GPU
+/// capabilities safely without external crates (`AGENTS.md` Rules 3 & 4).
 pub fn probe_host_device_profile(privacy_mode: PrivacyMode) -> MobileDeviceProfile {
-    let total_cores = std::thread::available_parallelism()
-        .map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX))
-        .unwrap_or(4)
-        .max(1);
-    let detected_pcores = u32::try_from(crate::engine::quant_kernels::detect_mobile_pcore_threads(
-        crate::engine::hardware_probe::MobileThermalLevel::Nominal,
-    ))
-    .unwrap_or(total_cores);
-    let performance_cores = detected_pcores.clamp(1, total_cores);
+    let hw = crate::engine::probe_hardware();
+    let total_cores = u32::try_from(hw.cpu_cores).unwrap_or(u32::MAX).max(1);
+    let performance_cores = u32::try_from(hw.perf_cpu_cores)
+        .unwrap_or(total_cores)
+        .clamp(1, total_cores);
     let efficiency_cores = total_cores.saturating_sub(performance_cores);
-    let total_ram_mb = detect_total_ram_mb().unwrap_or(8_192);
-    // Conservative available RAM estimate (~55% of total physical RAM on mobile sandboxes).
-    let available_ram_mb = (total_ram_mb * 55) / 100;
+    let total_ram_mb = hw.ram_total_mb;
+    let available_ram_mb = hw.ram_available_mb;
 
-    let (platform, has_metal, has_vulkan) = if cfg!(target_os = "ios") {
-        (MobilePlatform::Ios, true, false)
+    let platform = if cfg!(target_os = "ios") {
+        MobilePlatform::Ios
     } else if cfg!(target_os = "android") {
-        (MobilePlatform::Android, false, true)
+        MobilePlatform::Android
     } else if cfg!(target_os = "macos") {
-        (MobilePlatform::MacOsSimulator, true, false)
+        MobilePlatform::MacOsSimulator
     } else {
-        (MobilePlatform::LinuxHost, false, false)
+        MobilePlatform::LinuxHost
     };
+    let has_metal = hw.gpu_backend == "apple-metal";
+    let has_vulkan = hw.gpu_backend == "vulkan-gpu";
 
     MobileDeviceProfile {
         platform,
@@ -1710,47 +1752,6 @@ pub fn probe_host_device_profile(privacy_mode: PrivacyMode) -> MobileDeviceProfi
         low_power_mode: false,
         privacy_mode,
     }
-}
-
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-fn detect_total_ram_mb() -> Option<u64> {
-    let mut mem_bytes: u64 = 0;
-    let mut size = std::mem::size_of::<u64>();
-    let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
-    // SAFETY: `mib` has 2 valid `c_int` entries and `mem_bytes` matches `size`.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            2,
-            (&mut mem_bytes as *mut u64).cast::<libc::c_void>(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc == 0 && mem_bytes > 0 {
-        Some(mem_bytes / (1024 * 1024))
-    } else {
-        None
-    }
-}
-
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
-fn detect_total_ram_mb() -> Option<u64> {
-    // SAFETY: `sysconf` is thread-safe for `_SC_PHYS_PAGES` and `_SC_PAGESIZE`.
-    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if pages > 0 && page_size > 0 {
-        let bytes = (pages as u64).saturating_mul(page_size as u64);
-        Some(bytes / (1024 * 1024))
-    } else {
-        None
-    }
-}
-
-#[cfg(not(unix))]
-fn detect_total_ram_mb() -> Option<u64> {
-    None
 }
 
 fn build_symptom_medication_tracker(prompt: &str, lower: &str, model_id: &str) -> MicroAppBundle {
@@ -5598,6 +5599,290 @@ pub fn build_phone_tooling_prompt_with_policy_and_metadata_at(
         unavailable_count,
         disabled_by_user_count,
         restricted_by_airgap_count,
+        cloud_egress_bytes: 0,
+    }
+}
+
+/// Hardware capability tier governing prompt verbosity, output token ceilings,
+/// UI widget complexity, KV precision, and clinical MedGemma availability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceCapabilityTier {
+    /// `<= 4 GiB` total RAM, `< 2,048 MiB` available RAM, or `Critical` thermal
+    /// (e.g. iPhone 13 4 GB, Android Emulator 2.5 GB, budget 4 GB Android).
+    /// Ultra-compact single-line schema prompts, `TurboQuantK3V2` KV, `<= 6` widgets.
+    Tier0Constrained4Gb,
+    /// `6–10 GiB` total RAM, `2,048..5,632 MiB` available RAM, or `Serious` thermal
+    /// (e.g. iPhone 14 6 GB, iPhone 16 Pro 8 GB, Solana Seeker 8 GB, iPhone 17 Pro under Jetsam).
+    /// Balanced single/dual-resident prompts, `TurboQuantK3V2`/`RotatedQ4_0` KV, `<= 14` widgets.
+    Tier1Balanced8Gb,
+    /// `> 10 GiB` total RAM with `>= 5,632 MiB` available RAM under `Nominal`/`Fair` thermals
+    /// (e.g. Galaxy S25/S26 12 GB, Galaxy Tab S12+ 12 GB, Pixel 11 Pro 12 GB, Apple Silicon macOS).
+    /// Rich multi-view / chart / clinical / Seeker Seed Vault prompts, `<= 32` widgets.
+    Tier2Flagship12GbPlus,
+}
+
+impl DeviceCapabilityTier {
+    /// Canonical human-readable tier label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tier0Constrained4Gb => "tier0_constrained_4gb",
+            Self::Tier1Balanced8Gb => "tier1_balanced_8gb",
+            Self::Tier2Flagship12GbPlus => "tier2_flagship_12gb_plus",
+        }
+    }
+}
+
+/// Capability-tiered prompt matrix and measured runtime budget for Router
+/// (`FunctionGemma-270M`), Builder (`LFM3-1.7B`), and Clinical (`MedGemma-2-E4B`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityPromptBudget {
+    /// Classified hardware capability tier.
+    pub tier: DeviceCapabilityTier,
+    /// Canonical tier label string.
+    pub tier_label: String,
+    /// Recommended KV-cache quantization label (`TurboQuantK3V2` or `RotatedQ4_0`).
+    pub kv_precision: String,
+    /// Safe context window ceiling in tokens.
+    pub max_context_tokens: usize,
+    /// Output token budget for Tier 1 FunctionGemma router tool calls.
+    pub max_router_tokens: usize,
+    /// Output token budget for Tier 2 LFM3 Micro-App JSON synthesis.
+    pub max_builder_tokens: usize,
+    /// Maximum UI widgets allowed in synthesized `ui_tree` for this tier.
+    pub max_widgets: usize,
+    /// Whether multi-step chained SWL actions (e.g. Append -> Compute -> Speak) are permitted.
+    pub allow_chained_workflows: bool,
+    /// Whether local MedGemma 2 E4B clinical inference is supported on this profile.
+    pub allow_medgemma_clinical: bool,
+    /// Whether thermal pressure (`Serious` or `Critical`) is actively throttling budgets.
+    pub thermal_throttled: bool,
+    /// Whether OS Low Power Mode is active.
+    pub low_power_mode: bool,
+    /// Active compute backend label (`metal_single_cb`, `vulkan_compute`, `cpu_arm64_neon`, etc.).
+    pub compute_backend: String,
+    /// Ready-to-use system prompt tuned for FunctionGemma-270M router on this tier.
+    pub router_system_prompt: String,
+    /// Ready-to-use system prompt tuned for LFM3-1.7B Micro-App builder on this tier.
+    pub builder_system_prompt: String,
+    /// Ready-to-use non-diagnostic clinical system prompt for MedGemma 2 E4B (when supported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clinical_system_prompt: Option<String>,
+    /// Measured token estimate for `router_system_prompt`.
+    pub prompt_token_estimate_router: usize,
+    /// Measured token estimate for `builder_system_prompt`.
+    pub prompt_token_estimate_builder: usize,
+    /// Strict air-gap egress invariant (`0` bytes).
+    pub cloud_egress_bytes: u64,
+}
+
+/// Deterministically classify a [`MobileDeviceProfile`] into a [`DeviceCapabilityTier`].
+pub fn classify_device_capability_tier(profile: &MobileDeviceProfile) -> DeviceCapabilityTier {
+    if profile.thermal_state == ThermalState::Critical
+        || profile.total_ram_mb <= 4_096
+        || profile.available_ram_mb < 2_048
+    {
+        return DeviceCapabilityTier::Tier0Constrained4Gb;
+    }
+    if profile.thermal_state == ThermalState::Serious
+        || profile.low_power_mode
+        || profile.total_ram_mb <= 10_240
+        || profile.available_ram_mb < crate::engine::MEDGEMMA_E4B_FULL_MIN_AVAILABLE_RAM_MB
+    {
+        return DeviceCapabilityTier::Tier1Balanced8Gb;
+    }
+    DeviceCapabilityTier::Tier2Flagship12GbPlus
+}
+
+/// Build capability-tiered Router, Builder, and Clinical prompts tailored to a device's
+/// measured RAM, Jetsam/LMK headroom, compute backend, thermal state, and optional probed
+/// [`DeviceServiceMap`].
+pub fn build_capability_tiered_prompt(
+    map: Option<&DeviceServiceMap>,
+    profile: &MobileDeviceProfile,
+    app_id: Option<&str>,
+) -> CapabilityPromptBudget {
+    let tier = classify_device_capability_tier(profile);
+    let plan = plan_mobile_runtime(profile);
+    let thermal_throttled = matches!(
+        profile.thermal_state,
+        ThermalState::Serious | ThermalState::Critical
+    );
+    let backend_label = match plan.backend {
+        ComputeBackend::MetalSingleCb => "apple-metal",
+        ComputeBackend::VulkanCompute => "vulkan-gpu",
+        ComputeBackend::CpuArm64Neon => "cpu-arm64-neon",
+        ComputeBackend::CpuSimdFallback => "cpu-simd",
+    };
+
+    let (max_router_tokens, mut max_builder_tokens, mut max_widgets, allow_chained_workflows) =
+        match tier {
+            DeviceCapabilityTier::Tier0Constrained4Gb => (128usize, 256usize, 6usize, false),
+            DeviceCapabilityTier::Tier1Balanced8Gb => (192usize, 640usize, 14usize, true),
+            DeviceCapabilityTier::Tier2Flagship12GbPlus => (192usize, 1_280usize, 32usize, true),
+        };
+    if thermal_throttled || profile.low_power_mode {
+        max_builder_tokens = (max_builder_tokens * 3 / 4).max(192);
+        max_widgets = (max_widgets * 3 / 4).max(4);
+    }
+
+    let kv_label = plan.kv_precision.clone();
+    let app_scope = app_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|id| format!(" Active app_id={id}."))
+        .unwrap_or_default();
+
+    let thermal_clause = match profile.thermal_state {
+        ThermalState::Nominal | ThermalState::Fair => {
+            if profile.low_power_mode {
+                " Low Power Mode active: keep completions terse and avoid heavy multi-pass generation."
+            } else {
+                ""
+            }
+        }
+        ThermalState::Serious => {
+            " Thermal state Serious: halve visual complexity, keep JSON minified, and finish under token cap."
+        }
+        ThermalState::Critical => {
+            " Thermal state Critical: router-only mode, emit one immediate tool call and zero verbose prose."
+        }
+    };
+
+    let hardware_header = format!(
+        "Device tier={} ({} MiB RAM, {} MiB avail, {}P/{}E cores, backend={}, kv={}, ctx={}).{}",
+        tier.label(),
+        profile.total_ram_mb,
+        profile.available_ram_mb,
+        profile.performance_cores,
+        profile.efficiency_cores,
+        backend_label,
+        kv_label,
+        plan.max_context_tokens,
+        thermal_clause,
+    );
+
+    let router_system_prompt = match tier {
+        DeviceCapabilityTier::Tier0Constrained4Gb => format!(
+            "You are a model that can do function calling with the following functions.\n\
+             Route every user request to exactly one declared tool (use create_micro_app for any new tracker, log, timer, or personal app; never refuse). \
+             Selfware Mobile Router (FunctionGemma-270M, 0 B cloud egress). {hardware_header}{app_scope} Max {max_router_tokens} tokens."
+        ),
+        DeviceCapabilityTier::Tier1Balanced8Gb | DeviceCapabilityTier::Tier2Flagship12GbPlus => {
+            let mut prompt = format!(
+                "You are a model that can do function calling with the following functions.\n\
+                 Route every user voice command to exactly one declared tool (use create_micro_app for any new tracker, log, checklist, or personal app; edit_micro_app to modify an active app; check_privacy_ledger for privacy/egress checks; never refuse).\n\
+                 Selfware Mobile Router (FunctionGemma-270M IT, Q8_0 KV, 0 B cloud egress). {hardware_header}{app_scope} Max {max_router_tokens} tokens."
+            );
+            if let Some(service_map) = map {
+                let avail_count = service_map
+                    .interfaces
+                    .iter()
+                    .filter(|e| e.status == InterfaceAvailability::Available)
+                    .count();
+                let perm_count = service_map
+                    .interfaces
+                    .iter()
+                    .filter(|e| e.status == InterfaceAvailability::PermissionRequired)
+                    .count();
+                prompt.push_str(&format!(
+                    "\nProbed hardware: model={}, os={}, ready_interfaces={avail_count}, permission_gated={perm_count}. Never invoke unavailable peripherals.",
+                    service_map.resolved_device_model(),
+                    service_map.resolved_os_version(),
+                ));
+            }
+            prompt
+        }
+    };
+
+    let builder_system_prompt = match tier {
+        DeviceCapabilityTier::Tier0Constrained4Gb => format!(
+            "Selfware Micro-App Builder (compact Tier 0, 0 B cloud egress, local-only).\n\
+             {hardware_header}{app_scope}\n\
+             Output ONLY one minified single-line MicroAppBundle JSON object (<= {max_builder_tokens} tokens, <= {max_widgets} UI widgets).\n\
+             Required keys: id, title, version, description, accent_hex, swl_workflow(name,triggers,actions,guardrails), ui_tree, created_by_model, kv_precision=\"{kv_label}\".\n\
+             Keep to 1 Metric + 1 Form (<= 2 inputs) + 1 primary Button. Always include ForbidNetworkEgress and RequireLocalStorageOnly."
+        ),
+        DeviceCapabilityTier::Tier1Balanced8Gb => {
+            let mut p = format!(
+                "You are Selfware Mobile Builder (LFM3-1.7B GSQ-RCO, {kv_label} KV, 100% sovereign on-device, 0 B cloud egress).\n\
+                 {hardware_header}{app_scope}\n\
+                 Output ONLY one valid minified MicroAppBundle JSON object (<= {max_builder_tokens} tokens, <= {max_widgets} UI widgets).\n\
+                 Allowed widgets: VStack, HStack, Text, Metric, ProgressBar, Chart, Form, TextInput, Slider, Toggle, Button, List, Card, Badge, Divider, Tabs, Table.\n\
+                 Chained SWL actions allowed (AppendRecord -> ComputeSummary -> SpeakText). Always enforce ForbidNetworkEgress + RequireLocalStorageOnly."
+            );
+            if let Some(service_map) = map {
+                let tooling = build_phone_tooling_prompt_with_metadata(service_map, None, app_id);
+                // Keep Tier 1 prompt crisp by appending hardware/tool availability lines.
+                let compact_tooling: String = tooling
+                    .lines()
+                    .take(28)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                p.push_str("\n\n");
+                p.push_str(&compact_tooling);
+            }
+            p
+        }
+        DeviceCapabilityTier::Tier2Flagship12GbPlus => {
+            let mut p = format!(
+                "You are Selfware Mobile Flagship Builder (LFM3-1.7B GSQ-RCO / SLQ, {kv_label} KV, 100% sovereign on-device, 0 B cloud egress).\n\
+                 {hardware_header}{app_scope}\n\
+                 Output ONLY one valid minified MicroAppBundle JSON object (<= {max_builder_tokens} tokens, <= {max_widgets} UI widgets).\n\
+                 Full design freedom: multi-tab views, sparkline/bar Charts, Tables, chained SWL workflows, local JSON/CSV export, and optional ambient_curve backdrops.\n\
+                 Always enforce ForbidNetworkEgress + RequireLocalStorageOnly and ask explicit user permission before invoking PermissionRequired hardware peripherals."
+            );
+            if let Some(service_map) = map {
+                let tooling = build_phone_tooling_prompt_with_metadata(service_map, None, app_id);
+                p.push_str("\n\n");
+                p.push_str(&tooling);
+            }
+            p
+        }
+    };
+
+    let clinical_system_prompt = if plan.medgemma_e4b_supported {
+        let mode_note = match plan.medgemma_e4b_residency_tier {
+            crate::engine::MedGemmaE4bResidencyTier::SingleResidentSwap => {
+                "SingleResidentSwap mode (TurboQuantK3V2 KV, text-only clinical synthesis; sibling router/builder evicted)."
+            }
+            crate::engine::MedGemmaE4bResidencyTier::FullResident => {
+                "FullResident mode (co-resident with multimodal clinical encoders when thermal is Nominal/Fair)."
+            }
+            _ => "Standby.",
+        };
+        Some(format!(
+            "You are MedGemma 2 E4B running 100% locally inside Selfware Health Air-Gap (0 B cloud egress, ephemeral zeroize-on-burn).\n\
+             {hardware_header} MedGemma tier={:?}, max_ctx={}. {mode_note}\n\
+             Provide non-diagnostic clinical triage education only. Never diagnose or prescribe; flag red-flag emergency symptoms immediately (call local emergency services). \
+             Be concise, structured (Summary, Key Questions for Clinician, Red Flags), and verify units/ranges explicitly.",
+            plan.medgemma_e4b_residency_tier, plan.medgemma_e4b_max_context
+        ))
+    } else {
+        None
+    };
+
+    let prompt_token_estimate_router = estimate_prompt_tokens(&router_system_prompt);
+    let prompt_token_estimate_builder = estimate_prompt_tokens(&builder_system_prompt);
+
+    CapabilityPromptBudget {
+        tier,
+        tier_label: tier.label().to_string(),
+        kv_precision: kv_label,
+        max_context_tokens: plan.max_context_tokens,
+        max_router_tokens,
+        max_builder_tokens,
+        max_widgets,
+        allow_chained_workflows,
+        allow_medgemma_clinical: plan.medgemma_e4b_supported,
+        thermal_throttled,
+        low_power_mode: profile.low_power_mode,
+        compute_backend: backend_label.to_string(),
+        router_system_prompt,
+        builder_system_prompt,
+        clinical_system_prompt,
+        prompt_token_estimate_router,
+        prompt_token_estimate_builder,
         cloud_egress_bytes: 0,
     }
 }

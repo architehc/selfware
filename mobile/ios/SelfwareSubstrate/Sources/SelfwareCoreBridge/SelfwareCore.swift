@@ -21,23 +21,32 @@ public enum PrivacyMode: UInt8, Codable, CaseIterable, Sendable, Equatable {
     }
 }
 
-/// Mobile KV-cache quantization mode (default `RotatedQ4_0`, 4-bit normalized Sylvester FWHT).
+/// Mobile KV-cache quantization mode (default adaptive `RotatedQ4_0` / `TurboQuantK3V2`).
 public enum KvPrecision: UInt8, Codable, CaseIterable, Sendable, Equatable {
     case auto = 0
     case rotatedQ4_0 = 1
     case q8_0 = 2
     case f16 = 3
+    case rotatedQ4K2V = 4
+    case turboQuantK3V2 = 5
+    case rotatedQ2_0 = 6
 
     public var label: String {
         switch self {
         case .auto:
-            return "Auto (RotatedQ4_0 Preferred)"
+            return "Auto (Adaptive TurboQuant / RotatedQ4_0)"
         case .rotatedQ4_0:
             return "RotatedQ4_0 (4-bit FWHT)"
         case .q8_0:
             return "Q8_0 (8-bit)"
         case .f16:
             return "F16 (16-bit)"
+        case .rotatedQ4K2V:
+            return "RotatedQ4K2V (4-bit K / 2-bit V)"
+        case .turboQuantK3V2:
+            return "TurboQuantK3V2 (3.5-bit QJL K / 2.25-bit V)"
+        case .rotatedQ2_0:
+            return "RotatedQ2_0 (2.25-bit FWHT)"
         }
     }
 
@@ -53,6 +62,9 @@ public enum KvPrecision: UInt8, Codable, CaseIterable, Sendable, Equatable {
             case "rotatedq4_0", "rotated_q4_0", "q4_0": self = .rotatedQ4_0
             case "q8_0", "q8": self = .q8_0
             case "f16", "fp16": self = .f16
+            case "rotatedq4k2v", "rotated_q4k2v", "q4k2v", "k4v2": self = .rotatedQ4K2V
+            case "turboquantk3v2", "turboquant_k3v2", "turboquant", "tq32", "k3v2": self = .turboQuantK3V2
+            case "rotatedq2_0", "rotated_q2_0", "q2_0", "q2_rot": self = .rotatedQ2_0
             default: self = .rotatedQ4_0
             }
             return
@@ -2909,6 +2921,137 @@ public struct VoiceIntentResult: Codable, Equatable, Sendable {
     }
 }
 
+/// Measured hardware capability snapshot reported by Rust `probe_hardware()` inside
+/// `sw_mobile_probe_device_json` (`AGENTS.md` Rules 3 & 4: OS-measured, not estimated).
+public struct MeasuredHardwareCapability: Codable, Equatable, Sendable {
+    public let ramTotalMb: UInt64
+    public let ramAvailableMb: UInt64
+    public let ramAvailableMeasured: Bool
+    public let ramMeasurementSource: String
+    public let cpuCores: Int
+    public let perfCpuCores: Int
+    public let cpuIsa: String
+    public let smeSvlBytes: Int
+    public let pageSizeBytes: Int
+    public let gpuBackend: String
+    public let gpuName: String?
+    public let gpuUnifiedMemory: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case ramTotalMb = "ram_total_mb"
+        case ramAvailableMb = "ram_available_mb"
+        case ramAvailableMeasured = "ram_available_measured"
+        case ramMeasurementSource = "ram_measurement_source"
+        case cpuCores = "cpu_cores"
+        case perfCpuCores = "perf_cpu_cores"
+        case cpuIsa = "cpu_isa"
+        case smeSvlBytes = "sme_svl_bytes"
+        case pageSizeBytes = "page_size_bytes"
+        case gpuBackend = "gpu_backend"
+        case gpuName = "gpu_name"
+        case gpuUnifiedMemory = "gpu_unified_memory"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ramTotalMb = (try? c.decode(UInt64.self, forKey: .ramTotalMb)) ?? 0
+        self.ramAvailableMb = (try? c.decode(UInt64.self, forKey: .ramAvailableMb)) ?? 0
+        self.ramAvailableMeasured = (try? c.decode(Bool.self, forKey: .ramAvailableMeasured)) ?? false
+        self.ramMeasurementSource = (try? c.decode(String.self, forKey: .ramMeasurementSource)) ?? "unknown"
+        self.cpuCores = (try? c.decode(Int.self, forKey: .cpuCores)) ?? 1
+        self.perfCpuCores = (try? c.decode(Int.self, forKey: .perfCpuCores)) ?? 1
+        self.cpuIsa = (try? c.decode(String.self, forKey: .cpuIsa)) ?? "unknown"
+        self.smeSvlBytes = (try? c.decode(Int.self, forKey: .smeSvlBytes)) ?? 0
+        self.pageSizeBytes = (try? c.decode(Int.self, forKey: .pageSizeBytes)) ?? 4096
+        self.gpuBackend = (try? c.decode(String.self, forKey: .gpuBackend)) ?? "cpu-simd"
+        self.gpuName = try? c.decodeIfPresent(String.self, forKey: .gpuName)
+        self.gpuUnifiedMemory = (try? c.decode(Bool.self, forKey: .gpuUnifiedMemory)) ?? false
+    }
+}
+
+/// Capability-tiered Router, Builder, and Clinical system prompt bundle returned by
+/// `sw_mobile_build_capability_prompt_json` (`0 B` cloud egress).
+public struct CapabilityPromptBudget: Codable, Equatable, Sendable {
+    public let tier: String
+    public let tierLabel: String
+    public let kvPrecision: KvPrecision
+    public let maxContextTokens: Int
+    public let maxRouterTokens: Int
+    public let maxBuilderTokens: Int
+    public let maxWidgets: Int
+    public let allowChainedWorkflows: Bool
+    public let allowMedgemmaClinical: Bool
+    public let thermalThrottled: Bool
+    public let lowPowerMode: Bool
+    public let computeBackend: String
+    public let routerSystemPrompt: String
+    public let builderSystemPrompt: String
+    public let clinicalSystemPrompt: String?
+    public let promptTokenEstimateRouter: Int
+    public let promptTokenEstimateBuilder: Int
+    public let cloudEgressBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case tier
+        case tierLabel = "tier_label"
+        case kvPrecision = "kv_precision"
+        case maxContextTokens = "max_context_tokens"
+        case maxRouterTokens = "max_router_tokens"
+        case maxBuilderTokens = "max_builder_tokens"
+        case maxWidgets = "max_widgets"
+        case allowChainedWorkflows = "allow_chained_workflows"
+        case allowMedgemmaClinical = "allow_medgemma_clinical"
+        case thermalThrottled = "thermal_throttled"
+        case lowPowerMode = "low_power_mode"
+        case computeBackend = "compute_backend"
+        case routerSystemPrompt = "router_system_prompt"
+        case builderSystemPrompt = "builder_system_prompt"
+        case clinicalSystemPrompt = "clinical_system_prompt"
+        case promptTokenEstimateRouter = "prompt_token_estimate_router"
+        case promptTokenEstimateBuilder = "prompt_token_estimate_builder"
+        case cloudEgressBytes = "cloud_egress_bytes"
+    }
+}
+
+private struct RustCapabilityPromptEnvelope: Decodable {
+    let ok: Bool
+    let capability_prompt: CapabilityPromptBudget
+    let cloud_egress_bytes: UInt64?
+}
+
+/// Result returned by `sw_mobile_set_kv_precision_json`.
+public struct SetKvPrecisionResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let kvPrecision: KvPrecision
+    public let kvPrecisionCli: String
+    public let overrideActive: Bool
+    public let compressionVsF16: Double
+    public let compressionVsF32: Double
+    public let cloudEgressBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case kvPrecision = "kv_precision"
+        case kvPrecisionCli = "kv_precision_cli"
+        case overrideActive = "override_active"
+        case compressionVsF16 = "compression_vs_f16"
+        case compressionVsF32 = "compression_vs_f32"
+        case cloudEgressBytes = "cloud_egress_bytes"
+    }
+}
+
+private struct RustNestedProfile: Decodable {
+    let total_ram_mb: UInt64?
+    let available_ram_mb: UInt64?
+}
+
+private struct RustNestedPlan: Decodable {
+    let recommended_tier: String?
+    let kv_precision: KvPrecision?
+    let max_context_tokens: UInt32?
+    let backend: String?
+}
+
 public struct DeviceProbeReport: Codable, Equatable, Sendable {
     public let totalRamBytes: UInt64
     public let availableRamBytes: UInt64
@@ -2916,6 +3059,7 @@ public struct DeviceProbeReport: Codable, Equatable, Sendable {
     public let recommendedKvPrecision: KvPrecision
     public let recommendedMaxContext: UInt32
     public let gpuBackend: String
+    public let hardware: MeasuredHardwareCapability?
 
     public init(
         totalRamBytes: UInt64,
@@ -2923,7 +3067,8 @@ public struct DeviceProbeReport: Codable, Equatable, Sendable {
         jetsamTier: String,
         recommendedKvPrecision: KvPrecision,
         recommendedMaxContext: UInt32,
-        gpuBackend: String
+        gpuBackend: String,
+        hardware: MeasuredHardwareCapability? = nil
     ) {
         self.totalRamBytes = totalRamBytes
         self.availableRamBytes = availableRamBytes
@@ -2931,6 +3076,7 @@ public struct DeviceProbeReport: Codable, Equatable, Sendable {
         self.recommendedKvPrecision = recommendedKvPrecision
         self.recommendedMaxContext = recommendedMaxContext
         self.gpuBackend = gpuBackend
+        self.hardware = hardware
     }
 
     enum CodingKeys: String, CodingKey {
@@ -2940,34 +3086,49 @@ public struct DeviceProbeReport: Codable, Equatable, Sendable {
         case recommendedKvPrecision, recommended_kv_precision
         case recommendedMaxContext, recommended_max_context
         case gpuBackend, gpu_backend
+        case profile, plan, hardware
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let nestedProfile = try? c.decodeIfPresent(RustNestedProfile.self, forKey: .profile)
+        let nestedPlan = try? c.decodeIfPresent(RustNestedPlan.self, forKey: .plan)
+        let nestedHardware = try? c.decodeIfPresent(MeasuredHardwareCapability.self, forKey: .hardware)
+
+        self.hardware = nestedHardware
         self.totalRamBytes =
             (try? c.decode(UInt64.self, forKey: .totalRamBytes))
             ?? (try? c.decode(UInt64.self, forKey: .total_ram_bytes))
+            ?? nestedHardware.map { $0.ramTotalMb * 1024 * 1024 }
+            ?? nestedProfile?.total_ram_mb.map { $0 * 1024 * 1024 }
             ?? ProcessInfo.processInfo.physicalMemory
         self.availableRamBytes =
             (try? c.decode(UInt64.self, forKey: .availableRamBytes))
             ?? (try? c.decode(UInt64.self, forKey: .available_ram_bytes))
+            ?? nestedHardware.map { $0.ramAvailableMb * 1024 * 1024 }
+            ?? nestedProfile?.available_ram_mb.map { $0 * 1024 * 1024 }
             ?? 0
         self.jetsamTier =
             (try? c.decode(String.self, forKey: .jetsamTier))
             ?? (try? c.decode(String.self, forKey: .jetsam_tier))
+            ?? nestedPlan?.recommended_tier
             ?? "mobile"
         self.recommendedKvPrecision =
             (try? c.decode(KvPrecision.self, forKey: .recommendedKvPrecision))
             ?? (try? c.decode(KvPrecision.self, forKey: .recommended_kv_precision))
+            ?? nestedPlan?.kv_precision
             ?? .rotatedQ4_0
         self.recommendedMaxContext =
             (try? c.decode(UInt32.self, forKey: .recommendedMaxContext))
             ?? (try? c.decode(UInt32.self, forKey: .recommended_max_context))
+            ?? nestedPlan?.max_context_tokens
             ?? 4096
         self.gpuBackend =
             (try? c.decode(String.self, forKey: .gpuBackend))
             ?? (try? c.decode(String.self, forKey: .gpu_backend))
-            ?? "Metal"
+            ?? nestedHardware?.gpuBackend
+            ?? nestedPlan?.backend
+            ?? "apple-metal"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -2978,6 +3139,7 @@ public struct DeviceProbeReport: Codable, Equatable, Sendable {
         try c.encode(recommendedKvPrecision.rawValue, forKey: .recommended_kv_precision)
         try c.encode(recommendedMaxContext, forKey: .recommended_max_context)
         try c.encode(gpuBackend, forKey: .gpu_backend)
+        try c.encodeIfPresent(hardware, forKey: .hardware)
     }
 }
 
@@ -7336,6 +7498,88 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             sw_mobile_free_string(ownedPtr)
         }
         return String(cString: ownedPtr)
+    }
+
+    /// Build capability-tiered Router (`FunctionGemma-270M`), Builder (`LFM3-1.7B`), and
+    /// Clinical (`MedGemma-2-E4B`) prompts + measured token/widget budgets tailored to the
+    /// host device (`0 B` cloud egress).
+    public func buildCapabilityPromptJson(
+        deviceServiceMapJson: String? = nil,
+        appId: String? = nil
+    ) throws -> String {
+        let raw = try invokeStringOperation("sw_mobile_build_capability_prompt_json") { h in
+            if let mapJson = deviceServiceMapJson, let app = appId {
+                return mapJson.withCString { mapPtr in
+                    app.withCString { appPtr in
+                        sw_mobile_build_capability_prompt_json(h, mapPtr, appPtr)
+                    }
+                }
+            } else if let mapJson = deviceServiceMapJson {
+                return mapJson.withCString { mapPtr in
+                    sw_mobile_build_capability_prompt_json(h, mapPtr, nil)
+                }
+            } else if let app = appId {
+                return app.withCString { appPtr in
+                    sw_mobile_build_capability_prompt_json(h, nil, appPtr)
+                }
+            } else {
+                return sw_mobile_build_capability_prompt_json(h, nil, nil)
+            }
+        }
+        try checkFfiError(raw)
+        return raw
+    }
+
+    /// Set or reset the active mobile builder KV-cache quantization precision (`"auto"`,
+    /// `"rotated_q4_0"`, `"rotated_q4k2v"`, `"turboquant_k3v2"` / `"turboquant"`,
+    /// `"rotated_q2_0"`, `"q8_0"`, `"f16"`, `"f32"`).
+    public func setKvPrecisionJson(_ precision: String) throws -> String {
+        let raw = try invokeStringOperation("sw_mobile_set_kv_precision_json") { h in
+            precision.withCString { precPtr in
+                sw_mobile_set_kv_precision_json(h, precPtr)
+            }
+        }
+        try checkFfiError(raw)
+        return raw
+    }
+
+    /// Typed capability-tiered prompt bundle (`Router`, `Builder`, and optional `Clinical`)
+    /// sized to the device's live OS-measured RAM, Jetsam headroom, and thermal state.
+    public func buildCapabilityPrompt(
+        deviceServiceMapJson: String? = nil,
+        appId: String? = nil
+    ) throws -> CapabilityPromptBudget {
+        let raw = try buildCapabilityPromptJson(
+            deviceServiceMapJson: deviceServiceMapJson,
+            appId: appId
+        )
+        let envelope = try decode(
+            RustCapabilityPromptEnvelope.self,
+            from: raw,
+            operation: "sw_mobile_build_capability_prompt_json"
+        )
+        return envelope.capability_prompt
+    }
+
+    /// Typed KV-cache precision update (`TurboQuantK3V2`, `RotatedQ4_0`, `RotatedQ4K2V`,
+    /// `RotatedQ2_0`, `Q8_0`, `F16`, or `.auto`).
+    public func setKvPrecision(_ precision: KvPrecision) throws -> SetKvPrecisionResponse {
+        let cliName: String
+        switch precision {
+        case .auto: cliName = "auto"
+        case .rotatedQ4_0: cliName = "rotated_q4_0"
+        case .q8_0: cliName = "q8_0"
+        case .f16: cliName = "f16"
+        case .rotatedQ4K2V: cliName = "rotated_q4k2v"
+        case .turboQuantK3V2: cliName = "turboquant_k3v2"
+        case .rotatedQ2_0: cliName = "rotated_q2_0"
+        }
+        let raw = try setKvPrecisionJson(cliName)
+        return try decode(
+            SetKvPrecisionResponse.self,
+            from: raw,
+            operation: "sw_mobile_set_kv_precision_json"
+        )
     }
 
     internal func checkFfiError(_ json: String) throws {

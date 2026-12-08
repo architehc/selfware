@@ -370,10 +370,12 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
             jetsam_mb,
             state.runtime_plan.max_context_tokens,
         );
+        let hardware = crate::engine::probe_hardware();
         Ok(json!({
             "ok": true,
             "profile": state.device_profile,
             "plan": state.runtime_plan,
+            "hardware": hardware,
             "neural": neural_runtime_status_json(&state.neural),
             "cpu_accel": cpu_accel,
             "vulkan_gpu": vulkan_gpu,
@@ -4631,6 +4633,104 @@ fn read_optional_c_str<'a>(ptr: *const c_char) -> Result<Option<&'a str>, String
     } else {
         Ok(Some(s))
     }
+}
+
+/// Build capability-tiered Router (`FunctionGemma-270M`), Builder (`LFM3-1.7B`), and
+/// Clinical (`MedGemma-2-E4B`) prompts + measured token/widget budgets tailored to the
+/// host device's live RAM, thermal pressure, KV precision, and optional probed
+/// `DeviceServiceMap` JSON (`0 B` cloud egress).
+///
+/// # Safety
+/// `handle` must be a valid handle from [`sw_mobile_init`]. Optional C-string parameters
+/// must be `NULL` or valid NUL-terminated UTF-8 strings. Free the returned pointer with
+/// [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_build_capability_prompt_json(
+    handle: *mut SwMobileHandle,
+    device_service_map_json_or_null: *const c_char,
+    app_id_or_null: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let map_opt = if device_service_map_json_or_null.is_null() {
+            None
+        } else {
+            let raw = read_c_str(device_service_map_json_or_null)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let parsed: Value = serde_json::from_str(trimmed)
+                    .map_err(|e| format!("invalid device_service_map_json: {e}"))?;
+                let map = crate::voice_router::DeviceServiceMap::from_json_value(&parsed)
+                    .map_err(|e| format!("invalid DeviceServiceMap: {e}"))?;
+                Some(map)
+            }
+        };
+        let app_id_opt = if app_id_or_null.is_null() {
+            None
+        } else {
+            let raw = read_c_str(app_id_or_null)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let budget = crate::voice_router::build_capability_tiered_prompt(
+            map_opt.as_ref(),
+            &state.device_profile,
+            app_id_opt.as_deref(),
+        );
+        Ok(json!({
+            "ok": true,
+            "capability_prompt": budget,
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Set or reset the active mobile builder KV-cache quantization precision (`"auto"`,
+/// `"rotated_q4_0"`, `"rotated_q4k2v"`, `"turboquant_k3v2"` / `"turboquant"`,
+/// `"rotated_q2_0"`, `"q8_0"`, `"f16"`, `"f32"`).
+///
+/// # Safety
+/// `handle` must be a valid handle from [`sw_mobile_init`]. `precision_str_utf8` must be
+/// a valid NUL-terminated UTF-8 C string. Free the returned pointer with
+/// [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_set_kv_precision_json(
+    handle: *mut SwMobileHandle,
+    precision_str_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let raw = read_c_str(precision_str_utf8)?;
+        let trimmed = raw.trim();
+        let override_prec = if trimmed.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            let parsed = crate::engine::KvPrecision::from_cli_str(trimmed).ok_or_else(|| {
+                format!(
+                    "unsupported kv precision '{trimmed}' (expected auto, rotated_q4_0, rotated_q4k2v, turboquant_k3v2, rotated_q2_0, q8_0, f16, f32)"
+                )
+            })?;
+            Some(parsed)
+        };
+        let active_label = state.neural.set_kv_precision_override(override_prec);
+        let active_prec = state.neural.active_builder_kv_precision();
+        state.runtime_plan.kv_precision = active_label.to_string();
+        Ok(json!({
+            "ok": true,
+            "kv_precision": active_label,
+            "kv_precision_cli": active_prec.as_str(),
+            "override_active": override_prec.is_some(),
+            "compression_vs_f16": active_prec.compression_vs_f16(128),
+            "compression_vs_f32": active_prec.compression_vs_f32(128),
+            "cloud_egress_bytes": 0,
+        }))
+    })
 }
 
 fn json_ffi_boundary<F>(f: F) -> *mut c_char

@@ -464,6 +464,27 @@ pub fn kv_q4_rot_head_bytes(head_dim: usize) -> usize {
     head_dim.div_ceil(32).saturating_mul(18)
 }
 
+/// Exact packed byte stride per Key head vector for 3.5-bit TurboQuant+QJL
+/// (`KvPrecision::TurboQuantK3V2` Key: `head_dim.div_ceil(64) * 28` bytes).
+#[inline]
+pub fn kv_turboquant_k3_head_bytes(head_dim: usize) -> usize {
+    if head_dim == 0 {
+        return 0;
+    }
+    head_dim.div_ceil(64).saturating_mul(28)
+}
+
+/// Exact packed byte stride per Value head vector for 2.25-bit rotated
+/// Lloyd-Max (`KvPrecision::TurboQuantK3V2` Value / `RotatedQ2_0`:
+/// `head_dim.div_ceil(64) * 18` bytes).
+#[inline]
+pub fn kv_q2_rot_head_bytes(head_dim: usize) -> usize {
+    if head_dim == 0 {
+        return 0;
+    }
+    head_dim.div_ceil(64).saturating_mul(18)
+}
+
 /// Compute exact row byte length for any quantization type supported by Metal.
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
 pub(crate) fn metal_row_byte_size(qtype: GgmlType, in_cols: usize) -> Result<usize> {
@@ -877,6 +898,29 @@ fn validate_kv_write_q4_rot(
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
+fn validate_kv_write_turboquant_k3v2(
+    n_head_kv: usize,
+    head_dim: usize,
+    kv_capacity: usize,
+) -> Result<(usize, usize)> {
+    ensure!(
+        n_head_kv > 0,
+        "Metal kv_write_turboquant_k3v2 requires n_head_kv > 0"
+    );
+    ensure!(
+        head_dim > 0 && head_dim <= 512,
+        "Metal kv_write_turboquant_k3v2 requires head_dim in 1..=512 (got {head_dim})"
+    );
+    ensure!(
+        kv_capacity > 0,
+        "Metal kv_write_turboquant_k3v2 requires kv_capacity > 0"
+    );
+    let padded_head_dim = head_dim.div_ceil(64) * 64;
+    let rot_block_size = crate::engine::kv_cache::KvPrecision::rotation_block_size(head_dim);
+    Ok((padded_head_dim, rot_block_size))
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 #[allow(clippy::too_many_arguments)]
 fn validate_gemma3_qkv_prep(
     n_head: usize,
@@ -1037,10 +1081,11 @@ mod imp {
 
     use super::{
         align_threadgroup_mem_16, enter_command_buffer_scope, is_gpu_backgrounded,
-        kv_q4_rot_head_bytes, validate_bonsai_full_attn, validate_dense_scalar_qtype,
-        validate_f16_buf_slice, validate_f32_buf_slice, validate_flash_attn_decode,
-        validate_gate_mul, validate_gdn_conv1d, validate_gdn_recurrent, validate_gemma3_qkv_prep,
-        validate_hadamard, validate_kv_write_q4_rot, validate_lfm3_head_gate,
+        kv_q2_rot_head_bytes, kv_q4_rot_head_bytes, kv_turboquant_k3_head_bytes,
+        validate_bonsai_full_attn, validate_dense_scalar_qtype, validate_f16_buf_slice,
+        validate_f32_buf_slice, validate_flash_attn_decode, validate_gate_mul, validate_gdn_conv1d,
+        validate_gdn_recurrent, validate_gemma3_qkv_prep, validate_hadamard,
+        validate_kv_write_q4_rot, validate_kv_write_turboquant_k3v2, validate_lfm3_head_gate,
         validate_lfm3_qkv_prep, validate_lfm3_shortconv, validate_matvec_geometry,
         validate_moe_weighted_sum, validate_multi_token_geometry, validate_rmsnorm,
         validate_situ_glu_batch, validate_u8_buf_slice, MetalDeviceInfo, MetalLifecycleError,
@@ -4658,6 +4703,184 @@ mod imp {
             Ok(())
         }
 
+        /// Encode FlashAttention-2 single-token decode reading 3.5-bit TurboQuant+QJL
+        /// Keys (`28 B / 64 elems`) and 2.25-bit randomized-FWHT Lloyd-Max Values
+        /// (`18 B / 64 elems`), achieving `5.57x` KV compression vs `F16` on Apple Metal.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_flash_attn_decode_turboquant_k3v2(
+            &mut self,
+            q: &MetalBuffer,
+            q_byte_offset: usize,
+            k_cache_tq: &MetalBuffer,
+            k_cache_tq_byte_offset: usize,
+            v_cache_q2: &MetalBuffer,
+            v_cache_q2_byte_offset: usize,
+            attn_out: &MetalBuffer,
+            attn_out_byte_offset: usize,
+            n_head: usize,
+            n_head_kv: usize,
+            head_dim: usize,
+            start_pos: usize,
+            end_pos: usize,
+            kv_capacity: usize,
+            scale: f32,
+            logit_softcap: f32,
+            has_gate: bool,
+        ) -> Result<()> {
+            validate_flash_attn_decode(
+                n_head,
+                n_head_kv,
+                head_dim,
+                start_pos,
+                end_pos,
+                kv_capacity,
+                scale,
+                logit_softcap,
+                "flash_attn_decode_turboquant_k3v2",
+            )?;
+            let (padded_head_dim, rot_block_size) =
+                validate_kv_write_turboquant_k3v2(n_head_kv, head_dim, kv_capacity)?;
+            let out_elems = n_head
+                .checked_mul(head_dim)
+                .ok_or_else(|| anyhow!("flash_attn_decode_turboquant_k3v2 out size overflow"))?;
+            let q_elems = if has_gate {
+                out_elems.checked_mul(2).ok_or_else(|| {
+                    anyhow!("flash_attn_decode_turboquant_k3v2 q_full size overflow")
+                })?
+            } else {
+                out_elems
+            };
+            let min_slots = end_pos.min(kv_capacity);
+            let k_head_bytes = kv_turboquant_k3_head_bytes(head_dim);
+            let v_head_bytes = kv_q2_rot_head_bytes(head_dim);
+            let k_kv_bytes = min_slots
+                .checked_mul(n_head_kv)
+                .and_then(|n| n.checked_mul(k_head_bytes))
+                .ok_or_else(|| {
+                    anyhow!("flash_attn_decode_turboquant_k3v2 k_cache size overflow")
+                })?;
+            let v_kv_bytes = min_slots
+                .checked_mul(n_head_kv)
+                .and_then(|n| n.checked_mul(v_head_bytes))
+                .ok_or_else(|| {
+                    anyhow!("flash_attn_decode_turboquant_k3v2 v_cache size overflow")
+                })?;
+
+            validate_f32_buf_slice(
+                q.byte_len(),
+                q_byte_offset,
+                q_elems,
+                "flash_attn_decode_turboquant_k3v2 q",
+            )?;
+            validate_u8_buf_slice(
+                k_cache_tq.byte_len(),
+                k_cache_tq_byte_offset,
+                k_kv_bytes,
+                "flash_attn_decode_turboquant_k3v2 k_cache_tq",
+            )?;
+            validate_u8_buf_slice(
+                v_cache_q2.byte_len(),
+                v_cache_q2_byte_offset,
+                v_kv_bytes,
+                "flash_attn_decode_turboquant_k3v2 v_cache_q2",
+            )?;
+            validate_f32_buf_slice(
+                attn_out.byte_len(),
+                attn_out_byte_offset,
+                out_elems,
+                "flash_attn_decode_turboquant_k3v2 attn_out",
+            )?;
+
+            let enc = self
+                .encoder
+                .as_ref()
+                .ok_or_else(|| anyhow!("MetalBatchEncoder already finalized"))?
+                .as_ptr();
+            let params = FlashAttnDecodeParams {
+                n_head: u32::try_from(n_head).context("n_head exceeds u32::MAX")?,
+                n_head_kv: u32::try_from(n_head_kv).context("n_head_kv exceeds u32::MAX")?,
+                head_dim: u32::try_from(head_dim).context("head_dim exceeds u32::MAX")?,
+                padded_head_dim: u32::try_from(padded_head_dim)
+                    .context("padded_head_dim exceeds u32::MAX")?,
+                rot_block_size: u32::try_from(rot_block_size)
+                    .context("rot_block_size exceeds u32::MAX")?,
+                start_pos: u32::try_from(start_pos).context("start_pos exceeds u32::MAX")?,
+                end_pos: u32::try_from(end_pos).context("end_pos exceeds u32::MAX")?,
+                kv_capacity: u32::try_from(kv_capacity).context("kv_capacity exceeds u32::MAX")?,
+                scale,
+                logit_softcap,
+                inv_logit_softcap: if logit_softcap > 0.0 {
+                    1.0f32 / logit_softcap
+                } else {
+                    0.0
+                },
+                has_gate: u32::from(has_gate),
+            };
+            let tg_mem_bytes = align_threadgroup_mem_16(
+                (8 * padded_head_dim + 16) * std::mem::size_of::<f32>(),
+                self.backend.max_tg_mem_bytes,
+                "flash_attn_decode_turboquant_k3v2",
+            )?;
+            let grid = MtlSize {
+                width: n_head,
+                height: 1,
+                depth: 1,
+            };
+            let tg = MtlSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            };
+            let sels = &self.backend.sels;
+            // SAFETY: Retained Metal handles, validated bounds, dynamic TG memory <= device limit.
+            unsafe {
+                msg_void_1id(
+                    enc,
+                    sels.set_compute_pipeline_state,
+                    self.backend.pso_flash_attn_decode_turboquant_k3v2.as_ptr(),
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    q.as_mtl_ptr(),
+                    q_byte_offset,
+                    0,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    k_cache_tq.as_mtl_ptr(),
+                    k_cache_tq_byte_offset,
+                    1,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    v_cache_q2.as_mtl_ptr(),
+                    v_cache_q2_byte_offset,
+                    2,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    attn_out.as_mtl_ptr(),
+                    attn_out_byte_offset,
+                    3,
+                );
+                msg_void_bytes_len_idx(
+                    enc,
+                    sels.set_bytes_length_at_index,
+                    (&params as *const FlashAttnDecodeParams).cast::<c_void>(),
+                    std::mem::size_of::<FlashAttnDecodeParams>(),
+                    4,
+                );
+                msg_void_usize_usize(enc, sels.set_tg_mem_length_at_index, tg_mem_bytes, 0);
+                msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
+            }
+            self.dispatches += 1;
+            Ok(())
+        }
+
         /// Encode the complete Bonsai-27B single-token Full Attention step
         /// backed by 4-bit `RotatedQ4_0` GPU KV cache
         /// (`encode_bonsai_qkv_prep_and_kv_write_q4_rot` -> `memory_barrier` ->
@@ -5370,6 +5593,219 @@ mod imp {
             Ok(())
         }
 
+        /// Encode LFM3 per-head Q/K RMSNorm + NeoX RoPE fused with direct
+        /// `TurboQuantK3V2` GPU KV write (`28 B / 64` unbiased QJL Keys +
+        /// `18 B / 64` 2-bit randomized-FWHT Lloyd-Max Values).
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_lfm3_qkv_prep_and_kv_write_turboquant_k3v2(
+            &mut self,
+            q: &MetalBuffer,
+            q_byte_offset: usize,
+            k: &MetalBuffer,
+            k_byte_offset: usize,
+            v: &MetalBuffer,
+            v_byte_offset: usize,
+            weights_region: &MetalWeightRegion,
+            q_norm_byte_offset: usize,
+            q_norm_qtype: GgmlType,
+            k_norm_byte_offset: usize,
+            k_norm_qtype: GgmlType,
+            inv_freq: &MetalBuffer,
+            inv_freq_byte_offset: usize,
+            k_cache_tq: &MetalBuffer,
+            k_cache_tq_byte_offset: usize,
+            v_cache_q2: &MetalBuffer,
+            v_cache_q2_byte_offset: usize,
+            n_head: usize,
+            n_head_kv: usize,
+            head_dim: usize,
+            rope_dim: usize,
+            pos: usize,
+            kv_capacity: usize,
+            rms_eps: f32,
+        ) -> Result<()> {
+            validate_lfm3_qkv_prep(n_head, n_head_kv, head_dim, rope_dim, kv_capacity, rms_eps)?;
+            let (q_norm_type, q_norm_elem_bytes) =
+                validate_dense_scalar_qtype(q_norm_qtype, "lfm3_qkv_prep_tq q_norm")?;
+            let (k_norm_type, k_norm_elem_bytes) =
+                validate_dense_scalar_qtype(k_norm_qtype, "lfm3_qkv_prep_tq k_norm")?;
+
+            let q_elems = n_head
+                .checked_mul(head_dim)
+                .ok_or_else(|| anyhow!("lfm3_qkv_prep_tq q size overflow"))?;
+            let kv_elems = n_head_kv
+                .checked_mul(head_dim)
+                .ok_or_else(|| anyhow!("lfm3_qkv_prep_tq kv size overflow"))?;
+            let half_rope = rope_dim / 2;
+            validate_f32_buf_slice(q.byte_len(), q_byte_offset, q_elems, "lfm3_qkv_prep_tq q")?;
+            validate_f32_buf_slice(k.byte_len(), k_byte_offset, kv_elems, "lfm3_qkv_prep_tq k")?;
+            validate_f32_buf_slice(v.byte_len(), v_byte_offset, kv_elems, "lfm3_qkv_prep_tq v")?;
+            validate_f32_buf_slice(
+                inv_freq.byte_len(),
+                inv_freq_byte_offset,
+                half_rope,
+                "lfm3_qkv_prep_tq inv_freq",
+            )?;
+
+            let slot = pos % kv_capacity;
+            let (padded_head_dim, rot_block_size) =
+                validate_kv_write_turboquant_k3v2(n_head_kv, head_dim, kv_capacity)?;
+            let k_head_bytes = kv_turboquant_k3_head_bytes(head_dim);
+            let v_head_bytes = kv_q2_rot_head_bytes(head_dim);
+            let min_k_bytes = slot
+                .checked_add(1)
+                .and_then(|s| s.checked_mul(n_head_kv))
+                .and_then(|n| n.checked_mul(k_head_bytes))
+                .ok_or_else(|| anyhow!("lfm3_qkv_prep_tq k_cache size overflow"))?;
+            let min_v_bytes = slot
+                .checked_add(1)
+                .and_then(|s| s.checked_mul(n_head_kv))
+                .and_then(|n| n.checked_mul(v_head_bytes))
+                .ok_or_else(|| anyhow!("lfm3_qkv_prep_tq v_cache size overflow"))?;
+            validate_u8_buf_slice(
+                k_cache_tq.byte_len(),
+                k_cache_tq_byte_offset,
+                min_k_bytes,
+                "lfm3_qkv_prep_tq k_cache_tq",
+            )?;
+            validate_u8_buf_slice(
+                v_cache_q2.byte_len(),
+                v_cache_q2_byte_offset,
+                min_v_bytes,
+                "lfm3_qkv_prep_tq v_cache_q2",
+            )?;
+
+            let (qn_buf, qn_local_off) = weights_region.resolve_slice(
+                q_norm_byte_offset,
+                head_dim
+                    .checked_mul(q_norm_elem_bytes)
+                    .ok_or_else(|| anyhow!("lfm3_qkv_prep_tq q_norm size overflow"))?,
+            )?;
+            let (kn_buf, kn_local_off) = weights_region.resolve_slice(
+                k_norm_byte_offset,
+                head_dim
+                    .checked_mul(k_norm_elem_bytes)
+                    .ok_or_else(|| anyhow!("lfm3_qkv_prep_tq k_norm size overflow"))?,
+            )?;
+
+            let enc = self
+                .encoder
+                .as_ref()
+                .ok_or_else(|| anyhow!("MetalBatchEncoder already finalized"))?
+                .as_ptr();
+            let params = Lfm3QkvPrepParams {
+                q_norm_byte_offset: qn_local_off,
+                k_norm_byte_offset: kn_local_off,
+                n_head: u32::try_from(n_head).context("n_head exceeds u32::MAX")?,
+                n_head_kv: u32::try_from(n_head_kv).context("n_head_kv exceeds u32::MAX")?,
+                head_dim: u32::try_from(head_dim).context("head_dim exceeds u32::MAX")?,
+                padded_head_dim: u32::try_from(padded_head_dim)
+                    .context("padded_head_dim exceeds u32::MAX")?,
+                rot_block_size: u32::try_from(rot_block_size)
+                    .context("rot_block_size exceeds u32::MAX")?,
+                rope_dim: u32::try_from(rope_dim).context("rope_dim exceeds u32::MAX")?,
+                pos: u32::try_from(pos).context("pos exceeds u32::MAX")?,
+                kv_capacity: u32::try_from(kv_capacity).context("kv_capacity exceeds u32::MAX")?,
+                rms_eps,
+                q_norm_type,
+                k_norm_type,
+                _pad: 0,
+            };
+
+            let tg_threads = padded_head_dim.clamp(64, 256);
+            let tg_mem_bytes = align_threadgroup_mem_16(
+                (padded_head_dim + 16) * std::mem::size_of::<f32>(),
+                self.backend.max_tg_mem_bytes,
+                "lfm3_qkv_prep_turboquant_k3v2",
+            )?;
+            let grid = MtlSize {
+                width: n_head + 2 * n_head_kv,
+                height: 1,
+                depth: 1,
+            };
+            let tg = MtlSize {
+                width: tg_threads,
+                height: 1,
+                depth: 1,
+            };
+            let sels = &self.backend.sels;
+            // SAFETY: Retained Metal handles and validated bounds.
+            unsafe {
+                msg_void_1id(
+                    enc,
+                    sels.set_compute_pipeline_state,
+                    self.backend.pso_lfm3_qkv_prep_turboquant_k3v2.as_ptr(),
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    q.as_mtl_ptr(),
+                    q_byte_offset,
+                    0,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    k.as_mtl_ptr(),
+                    k_byte_offset,
+                    1,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    v.as_mtl_ptr(),
+                    v_byte_offset,
+                    2,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    qn_buf.as_mtl_ptr(),
+                    0,
+                    3,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    kn_buf.as_mtl_ptr(),
+                    0,
+                    4,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    k_cache_tq.as_mtl_ptr(),
+                    k_cache_tq_byte_offset,
+                    5,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    v_cache_q2.as_mtl_ptr(),
+                    v_cache_q2_byte_offset,
+                    6,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    inv_freq.as_mtl_ptr(),
+                    inv_freq_byte_offset,
+                    7,
+                );
+                msg_void_bytes_len_idx(
+                    enc,
+                    sels.set_bytes_length_at_index,
+                    (&params as *const Lfm3QkvPrepParams).cast::<c_void>(),
+                    std::mem::size_of::<Lfm3QkvPrepParams>(),
+                    8,
+                );
+                msg_void_usize_usize(enc, sels.set_tg_mem_length_at_index, tg_mem_bytes, 0);
+                msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
+            }
+            self.dispatches += 1;
+            Ok(())
+        }
+
         /// Encode LFM3 per-head scalar sigmoid attention output gate in-place:
         /// `attn_out[h * head_dim + d] *= sigmoid(gate[h])` for `h in 0..n_total_heads`.
         ///
@@ -5952,11 +6388,13 @@ mod imp {
         pso_flash_attn_decode_f16: OwnedObjc,
         pso_kv_write_q4_rot: OwnedObjc,
         pso_flash_attn_decode_q4_rot: OwnedObjc,
+        pso_flash_attn_decode_turboquant_k3v2: OwnedObjc,
         pso_gemma3_qkv_prep_f16: OwnedObjc,
         pso_gemma3_qkv_prep_q4_rot: OwnedObjc,
         pso_lfm3_shortconv_step: OwnedObjc,
         pso_lfm3_qkv_prep_f16: OwnedObjc,
         pso_lfm3_qkv_prep_q4_rot: OwnedObjc,
+        pso_lfm3_qkv_prep_turboquant_k3v2: OwnedObjc,
         pso_lfm3_head_sigmoid_gate: OwnedObjc,
         pso_situ_glu_batch: OwnedObjc,
         pso_moe_weighted_sum: OwnedObjc,
@@ -6245,6 +6683,17 @@ mod imp {
                 256,
                 true,
             )?;
+            let pso_flash_attn_decode_turboquant_k3v2 = build_pipeline(
+                device.as_ptr(),
+                library.as_ptr(),
+                "flash_attn_decode_turboquant_k3v2",
+            )?;
+            validate_pso_geometry(
+                &pso_flash_attn_decode_turboquant_k3v2,
+                "flash_attn_decode_turboquant_k3v2",
+                256,
+                true,
+            )?;
             let pso_gemma3_qkv_prep_f16 = build_pipeline(
                 device.as_ptr(),
                 library.as_ptr(),
@@ -6294,6 +6743,17 @@ mod imp {
             validate_pso_geometry(
                 &pso_lfm3_qkv_prep_q4_rot,
                 "lfm3_qkv_prep_kv_write_q4_rot",
+                256,
+                true,
+            )?;
+            let pso_lfm3_qkv_prep_turboquant_k3v2 = build_pipeline(
+                device.as_ptr(),
+                library.as_ptr(),
+                "lfm3_qkv_prep_kv_write_turboquant_k3v2",
+            )?;
+            validate_pso_geometry(
+                &pso_lfm3_qkv_prep_turboquant_k3v2,
+                "lfm3_qkv_prep_kv_write_turboquant_k3v2",
                 256,
                 true,
             )?;
@@ -6366,11 +6826,13 @@ mod imp {
                     pso_flash_attn_decode_f16,
                     pso_kv_write_q4_rot,
                     pso_flash_attn_decode_q4_rot,
+                    pso_flash_attn_decode_turboquant_k3v2,
                     pso_gemma3_qkv_prep_f16,
                     pso_gemma3_qkv_prep_q4_rot,
                     pso_lfm3_shortconv_step,
                     pso_lfm3_qkv_prep_f16,
                     pso_lfm3_qkv_prep_q4_rot,
+                    pso_lfm3_qkv_prep_turboquant_k3v2,
                     pso_lfm3_head_sigmoid_gate,
                     pso_situ_glu_batch,
                     pso_moe_weighted_sum,
@@ -10146,6 +10608,7 @@ kernel void bonsai_qkv_prep_kv_write_q4_rot_f32(
     }
 }
 
+
 kernel void gemma3_qkv_prep_kv_write_f16(
     device float* q_buf          [[buffer(0)]],
     device const float* k_buf    [[buffer(1)]],
@@ -10391,6 +10854,7 @@ kernel void gemma3_qkv_prep_kv_write_q4_rot(
         }
     }
 }
+
 
 // ============================================================================
 // 8b. LFM3 Hybrid Kernels (ShortConv, Partial/Factor RoPE QKV Prep, Head Gate)
@@ -10670,6 +11134,260 @@ kernel void lfm3_qkv_prep_kv_write_q4_rot(
 
         for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
             simd_quantize_q4_0_block(tg_vec + b * 32u, vc + ulong(b) * 18ul, lane);
+        }
+    }
+}
+
+// ============================================================================
+// 8c. TurboQuant + QJL 3.5-Bit K / 2.25-Bit V Metal Kernels (5.57x vs F16)
+// ============================================================================
+
+inline uint tq_splitmix64_sign_mask(ulong seed, uint idx) {
+    ulong z = seed + ulong(idx) * 0x9E3779B97F4A7C15ul;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+    z ^= (z >> 31);
+    return ((z & 1ul) != 0ul) ? 0x80000000u : 0u;
+}
+
+inline float tq_apply_d1(float x, uint idx) {
+    return as_type<float>(as_type<uint>(x) ^ tq_splitmix64_sign_mask(0x9E3779B97F4A7C15ul, idx));
+}
+
+inline float tq_apply_d2(float x, uint idx64) {
+    return as_type<float>(as_type<uint>(x) ^ tq_splitmix64_sign_mask(0xD2B74407B1CE6E93ul, idx64 & 63u));
+}
+
+inline uint tq_q2_code(float x, float t_lo, float t_hi) {
+    if (x < t_lo) return 0u;
+    if (x < 0.0f) return 1u;
+    if (x < t_hi) return 2u;
+    return 3u;
+}
+
+inline float tq_q2_centroid(uint code) {
+    const float lut[4] = { -1.5104176f, -0.45278004f, 0.45278004f, 1.5104176f };
+    return lut[code & 3u];
+}
+
+inline void simd_quantize_tq_q2_block(
+    threadgroup float* src64,
+    device uchar* dst18,
+    uint lane,
+    bool write_residual_d2,
+    device uchar* dst_gamma_opt
+) {
+    const float raw0 = src64[lane];
+    const float raw1 = src64[lane + 32u];
+    const float v0 = isfinite(raw0) ? raw0 : 0.0f;
+    const float v1 = isfinite(raw1) ? raw1 : 0.0f;
+    const float sum_sq = simd_sum(fma(v0, v0, v1 * v1));
+    const float sigma = sqrt(sum_sq * (1.0f / 64.0f));
+    const half d_h = isfinite(sigma) ? half(sigma) : half(0.0h);
+    const float d = float(d_h);
+
+    if (d == 0.0f || !isfinite(d)) {
+        if (lane < 18u) dst18[lane] = 0u;
+        if (write_residual_d2) {
+            if (lane < 2u) dst_gamma_opt[lane] = 0u;
+            src64[lane] = 0.0f;
+            src64[lane + 32u] = 0.0f;
+        }
+        return;
+    }
+
+    if (lane == 0u) {
+        const ushort d_bits = as_type<ushort>(d_h);
+        dst18[0] = uchar(d_bits & 0xFFu);
+        dst18[1] = uchar(d_bits >> 8);
+    }
+
+    const float t_hi = d * 0.9815988f;
+    const float t_lo = -t_hi;
+    if (lane < 16u) {
+        const float x0 = isfinite(src64[lane]) ? src64[lane] : 0.0f;
+        const float x1 = isfinite(src64[lane + 16u]) ? src64[lane + 16u] : 0.0f;
+        const float x2 = isfinite(src64[lane + 32u]) ? src64[lane + 32u] : 0.0f;
+        const float x3 = isfinite(src64[lane + 48u]) ? src64[lane + 48u] : 0.0f;
+        const uint c0 = tq_q2_code(x0, t_lo, t_hi);
+        const uint c1 = tq_q2_code(x1, t_lo, t_hi);
+        const uint c2 = tq_q2_code(x2, t_lo, t_hi);
+        const uint c3 = tq_q2_code(x3, t_lo, t_hi);
+        dst18[2u + lane] = uchar(c0 | (c1 << 2) | (c2 << 4) | (c3 << 6));
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (write_residual_d2) {
+        const float r0 = v0 - d * tq_q2_centroid(tq_q2_code(v0, t_lo, t_hi));
+        const float r1 = v1 - d * tq_q2_centroid(tq_q2_code(v1, t_lo, t_hi));
+        const float gamma = sqrt(simd_sum(fma(r0, r0, r1 * r1)));
+        const half g_h = isfinite(gamma) ? half(gamma) : half(0.0h);
+        const float g_dec = float(g_h);
+        if (lane == 0u) {
+            const ushort g_bits = (g_dec > 0.0f && isfinite(g_dec)) ? as_type<ushort>(g_h) : ushort(0u);
+            dst_gamma_opt[0] = uchar(g_bits & 0xFFu);
+            dst_gamma_opt[1] = uchar(g_bits >> 8);
+        }
+        src64[lane] = (g_dec > 0.0f) ? tq_apply_d2(r0, lane) : 0.0f;
+        src64[lane + 32u] = (g_dec > 0.0f) ? tq_apply_d2(r1, lane + 32u) : 0.0f;
+    }
+}
+
+kernel void lfm3_qkv_prep_kv_write_turboquant_k3v2(
+    device float* q_buf          [[buffer(0)]],
+    device const float* k_buf    [[buffer(1)]],
+    device const float* v_buf    [[buffer(2)]],
+    device const uchar* q_norm_w [[buffer(3)]],
+    device const uchar* k_norm_w [[buffer(4)]],
+    device uchar* k_cache_tq     [[buffer(5)]],
+    device uchar* v_cache_q2     [[buffer(6)]],
+    device const float* inv_freq [[buffer(7)]],
+    constant Lfm3QkvPrepParams& p [[buffer(8)]],
+    threadgroup float* tg_mem    [[threadgroup(0)]],
+    uint tg_id   [[threadgroup_position_in_grid]],
+    uint tid     [[thread_index_in_threadgroup]],
+    uint lane    [[thread_index_in_simdgroup]],
+    uint sg_id   [[simdgroup_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {
+    const uint n_sg = tg_size >> 5;
+    const uint half_rope = p.rope_dim >> 1;
+    const float pos_f = float(p.pos);
+    const uint n_blocks64 = p.padded_head_dim >> 6;
+    const ulong k_head_bytes = ulong(n_blocks64) * 28ul;
+    const ulong v_head_bytes = ulong(n_blocks64) * 18ul;
+    threadgroup float* tg_vec = tg_mem;
+    threadgroup float* tg_sg  = tg_mem + p.padded_head_dim;
+
+    if (tg_id < p.n_head) {
+        device float* q_h = q_buf + ulong(tg_id) * ulong(p.head_dim);
+        float local_sq = 0.0f;
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float v = q_h[d];
+            tg_vec[d] = v;
+            local_sq = fma(v, v, local_sq);
+        }
+        float s = simd_sum(local_sq);
+        if (lane == 0u) tg_sg[sg_id] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint k = 0u; k < n_sg; ++k) total += tg_sg[k];
+            tg_sg[0] = rsqrt(total / float(p.head_dim) + p.rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = tg_sg[0];
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float w = read_dense_scalar(q_norm_w, p.q_norm_byte_offset, d, p.q_norm_type);
+            tg_vec[d] = tg_vec[d] * inv_rms * w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = tid; j < half_rope; j += tg_size) {
+            float angle = pos_f * inv_freq[j];
+            float c;
+            float sn = sincos(angle, c);
+            float x0 = tg_vec[j];
+            float x1 = tg_vec[j + half_rope];
+            tg_vec[j] = x0 * c - x1 * sn;
+            tg_vec[j + half_rope] = x0 * sn + x1 * c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            q_h[d] = tg_vec[d];
+        }
+    } else if (tg_id < p.n_head + p.n_head_kv) {
+        const uint kh = tg_id - p.n_head;
+        const uint slot = p.pos % p.kv_capacity;
+        device const float* k_h = k_buf + ulong(kh) * ulong(p.head_dim);
+        device uchar* kc = k_cache_tq + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * k_head_bytes;
+
+        float local_sq = 0.0f;
+        for (uint d = tid; d < p.padded_head_dim; d += tg_size) {
+            float kv = (d < p.head_dim) ? k_h[d] : 0.0f;
+            tg_vec[d] = kv;
+            local_sq = fma(kv, kv, local_sq);
+        }
+        float s = simd_sum(local_sq);
+        if (lane == 0u) tg_sg[sg_id] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float total = 0.0f;
+            for (uint k = 0u; k < n_sg; ++k) total += tg_sg[k];
+            tg_sg[0] = rsqrt(total / float(p.head_dim) + p.rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_rms = tg_sg[0];
+
+        for (uint d = tid; d < p.head_dim; d += tg_size) {
+            float w = read_dense_scalar(k_norm_w, p.k_norm_byte_offset, d, p.k_norm_type);
+            tg_vec[d] = tg_vec[d] * inv_rms * w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = tid; j < half_rope; j += tg_size) {
+            float angle = pos_f * inv_freq[j];
+            float c;
+            float sn = sincos(angle, c);
+            float x0 = tg_vec[j];
+            float x1 = tg_vec[j + half_rope];
+            tg_vec[j] = x0 * c - x1 * sn;
+            tg_vec[j + half_rope] = x0 * sn + x1 * c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // TurboQuant R_1 = H_{rot} D_1
+        for (uint d = tid; d < p.padded_head_dim; d += tg_size) {
+            tg_vec[d] = tq_apply_d1(tg_vec[d], d);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, p.rot_block_size, tid, tg_size);
+
+        // Stage 1: 2-bit Gaussian Lloyd-Max + in-place D_2 * residual + gamma
+        for (uint b = sg_id; b < n_blocks64; b += n_sg) {
+            device uchar* dst_blk = kc + ulong(b) * 28ul;
+            simd_quantize_tq_q2_block(tg_vec + b * 64u, dst_blk, lane, true, dst_blk + 18ul);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Stage 2: 64-element QJL projection H_64 (D_2 r) + 1-bit sign pack
+        tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, 64u, tid, tg_size);
+
+        for (uint b = sg_id; b < n_blocks64; b += n_sg) {
+            device uchar* dst_blk = kc + ulong(b) * 28ul;
+            const ushort g_bits = ushort(dst_blk[18]) | (ushort(dst_blk[19]) << 8);
+            if (lane < 8u) {
+                uchar bits = 0u;
+                if (g_bits != 0u) {
+                    const uint base = b * 64u + lane * 8u;
+                    for (uint bit = 0u; bit < 8u; ++bit) {
+                        if (tg_vec[base + bit] >= 0.0f) {
+                            bits |= uchar(1u << bit);
+                        }
+                    }
+                }
+                dst_blk[20u + lane] = bits;
+            }
+        }
+    } else {
+        const uint kh = tg_id - p.n_head - p.n_head_kv;
+        if (kh >= p.n_head_kv) return;
+        const uint slot = p.pos % p.kv_capacity;
+        device const float* v_h = v_buf + ulong(kh) * ulong(p.head_dim);
+        device uchar* vc = v_cache_q2 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * v_head_bytes;
+
+        for (uint d = tid; d < p.padded_head_dim; d += tg_size) {
+            float vv = (d < p.head_dim) ? v_h[d] : 0.0f;
+            tg_vec[d] = tq_apply_d1(vv, d);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, p.rot_block_size, tid, tg_size);
+
+        for (uint b = sg_id; b < n_blocks64; b += n_sg) {
+            simd_quantize_tq_q2_block(tg_vec + b * 64u, vc + ulong(b) * 18ul, lane, false, nullptr);
         }
     }
 }
@@ -11145,6 +11863,222 @@ kernel void flash_attn_decode_q4_rot(
     device float* out_h = attn_out + ulong(h) * ulong(p.head_dim);
     for (uint d = tid; d < p.head_dim; d += 256u) {
         float val = tg_o[d];
+        if (p.has_gate != 0u) {
+            const float g = gate_h[d];
+            const float sig = (g >= -80.0f) ? (1.0f / (1.0f + exp(-g))) : 0.0f;
+            val *= sig;
+        }
+        out_h[d] = val;
+    }
+}
+
+inline float tq_k3_block_dot_lane(
+    device const uchar* k_blk,
+    float qr0,
+    float qr1,
+    float qq0,
+    float qq1,
+    uint q2_byte_idx,
+    uint q2_shift0,
+    uint q2_shift1,
+    uint qjl_byte0,
+    uint qjl_byte1,
+    uint qjl_bit
+) {
+    const float sigma = float(as_type<half>(ushort(ushort(k_blk[0]) | (ushort(k_blk[1]) << 8))));
+    const uchar q2_b = k_blk[q2_byte_idx];
+    const float c0 = tq_q2_centroid((q2_b >> q2_shift0) & 3u);
+    const float c1 = tq_q2_centroid((q2_b >> q2_shift1) & 3u);
+    const float mse_p = sigma * fma(qr0, c0, qr1 * c1);
+
+    const float gamma = float(as_type<half>(ushort(ushort(k_blk[18]) | (ushort(k_blk[19]) << 8))));
+    const float s0 = (((k_blk[qjl_byte0] >> qjl_bit) & 1u) != 0u) ? 1.0f : -1.0f;
+    const float s1 = (((k_blk[qjl_byte1] >> qjl_bit) & 1u) != 0u) ? 1.0f : -1.0f;
+    const float qjl_p = (gamma * 0.15666427f) * fma(qq0, s0, qq1 * s1);
+    return mse_p + qjl_p;
+}
+
+kernel void flash_attn_decode_turboquant_k3v2(
+    device const float* q             [[buffer(0)]],
+    device const uchar* k_cache_tq    [[buffer(1)]],
+    device const uchar* v_cache_q2    [[buffer(2)]],
+    device float* attn_out            [[buffer(3)]],
+    constant FlashAttnDecodeParams& p [[buffer(4)]],
+    threadgroup float* tg_mem         [[threadgroup(0)]],
+    uint h     [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    if (h >= p.n_head) return;
+    const uint gqa_group = p.n_head / p.n_head_kv;
+    const uint kv_h = h / gqa_group;
+    const ulong q_stride = (p.has_gate != 0u) ? (ulong(p.head_dim) * 2ul) : ulong(p.head_dim);
+    device const float* q_h = q + ulong(h) * q_stride;
+    device const float* gate_h = q_h + p.head_dim;
+
+    const uint n_blocks64 = p.padded_head_dim >> 6;
+    const ulong k_head_bytes = ulong(n_blocks64) * 28ul;
+    const ulong v_head_bytes = ulong(n_blocks64) * 18ul;
+    const uint q2_byte_idx = 2u + (lane & 15u);
+    const uint q2_shift0 = (lane >> 4) << 1;
+    const uint q2_shift1 = 4u + q2_shift0;
+    const uint qjl_byte0 = 20u + (lane >> 3);
+    const uint qjl_byte1 = 24u + (lane >> 3);
+    const uint qjl_bit = lane & 7u;
+
+    threadgroup float* tg_o = tg_mem;
+    threadgroup float* tg_qjl = tg_mem + p.padded_head_dim;
+    threadgroup float* tg_m = tg_mem + 8u * p.padded_head_dim;
+    threadgroup float* tg_l = tg_m + 8u;
+
+    // 1a. Compute q_rot = H_{rot} (D_1 q) in tg_o[0..padded_head_dim].
+    for (uint d = tid; d < p.padded_head_dim; d += 256u) {
+        float qv = (d < p.head_dim) ? q_h[d] : 0.0f;
+        tg_o[d] = tq_apply_d1(qv, d);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tg_fwht_normalized_inplace(tg_o, p.padded_head_dim, p.rot_block_size, tid, 256u);
+
+    // 1b. Compute q_qjl = H_64 (D_2 q_rot) in tg_qjl[0..padded_head_dim].
+    for (uint d = tid; d < p.padded_head_dim; d += 256u) {
+        tg_qjl[d] = tq_apply_d2(tg_o[d], d & 63u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tg_fwht_normalized_inplace(tg_qjl, p.padded_head_dim, 64u, tid, 256u);
+
+    float m_sg = -INFINITY;
+    float l_sg = 0.0f;
+
+    if (n_blocks64 == 1u) {
+        const float qr0 = tg_o[lane];
+        const float qr1 = tg_o[lane + 32u];
+        const float qq0 = tg_qjl[lane];
+        const float qq1 = tg_qjl[lane + 32u];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float o0 = 0.0f, o1 = 0.0f;
+        for (uint t = p.start_pos + sg_id; t < p.end_pos; t += 8u) {
+            const uint slot = t % p.kv_capacity;
+            const ulong slot_h = ulong(slot) * ulong(p.n_head_kv) + ulong(kv_h);
+            device const uchar* kt = k_cache_tq + slot_h * 28ul;
+            float dot_p = tq_k3_block_dot_lane(
+                kt, qr0, qr1, qq0, qq1,
+                q2_byte_idx, q2_shift0, q2_shift1, qjl_byte0, qjl_byte1, qjl_bit
+            );
+            float score = simd_sum(dot_p) * p.scale;
+            if (p.logit_softcap > 0.0f) {
+                score = p.logit_softcap * tanh(clamp(score * p.inv_logit_softcap, -15.0f, 15.0f));
+            }
+            const float m_new = max(m_sg, score);
+            const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+            const float w = exp(score - m_new);
+            l_sg = fma(l_sg, alpha, w);
+            m_sg = m_new;
+
+            device const uchar* vt = v_cache_q2 + slot_h * 18ul;
+            const float w_sv = w * float(as_type<half>(ushort(ushort(vt[0]) | (ushort(vt[1]) << 8))));
+            const uchar vb = vt[q2_byte_idx];
+            o0 = fma(o0, alpha, w_sv * tq_q2_centroid((vb >> q2_shift0) & 3u));
+            o1 = fma(o1, alpha, w_sv * tq_q2_centroid((vb >> q2_shift1) & 3u));
+        }
+
+        if (lane == 0u) {
+            tg_m[sg_id] = m_sg;
+            tg_l[sg_id] = l_sg;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float m_global = tg_m[0];
+        for (uint s = 1u; s < 8u; ++s) m_global = max(m_global, tg_m[s]);
+        const float w_sg = (l_sg > 0.0f) ? exp(m_sg - m_global) : 0.0f;
+        if (lane == 0u) tg_l[sg_id] = l_sg * w_sg;
+        threadgroup float* dst_o = tg_o + sg_id * 64u;
+        dst_o[lane]       = o0 * w_sg;
+        dst_o[lane + 32u] = o1 * w_sg;
+    } else {
+        float qr0_r[8], qr1_r[8], qq0_r[8], qq1_r[8], o0_r[8], o1_r[8];
+        for (uint b = 0u; b < n_blocks64; ++b) {
+            qr0_r[b] = tg_o[b * 64u + lane];
+            qr1_r[b] = tg_o[b * 64u + lane + 32u];
+            qq0_r[b] = tg_qjl[b * 64u + lane];
+            qq1_r[b] = tg_qjl[b * 64u + lane + 32u];
+            o0_r[b] = 0.0f;
+            o1_r[b] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint t = p.start_pos + sg_id; t < p.end_pos; t += 8u) {
+            const uint slot = t % p.kv_capacity;
+            const ulong slot_h = ulong(slot) * ulong(p.n_head_kv) + ulong(kv_h);
+            device const uchar* kt = k_cache_tq + slot_h * k_head_bytes;
+            float dot_p = 0.0f;
+            for (uint b = 0u; b < n_blocks64; ++b) {
+                dot_p += tq_k3_block_dot_lane(
+                    kt + ulong(b) * 28ul,
+                    qr0_r[b], qr1_r[b], qq0_r[b], qq1_r[b],
+                    q2_byte_idx, q2_shift0, q2_shift1, qjl_byte0, qjl_byte1, qjl_bit
+                );
+            }
+            float score = simd_sum(dot_p) * p.scale;
+            if (p.logit_softcap > 0.0f) {
+                score = p.logit_softcap * tanh(clamp(score * p.inv_logit_softcap, -15.0f, 15.0f));
+            }
+            const float m_new = max(m_sg, score);
+            const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+            const float w = exp(score - m_new);
+            l_sg = fma(l_sg, alpha, w);
+            m_sg = m_new;
+
+            device const uchar* vt = v_cache_q2 + slot_h * v_head_bytes;
+            for (uint b = 0u; b < n_blocks64; ++b) {
+                device const uchar* vb_ptr = vt + ulong(b) * 18ul;
+                const float w_sv = w * float(as_type<half>(ushort(ushort(vb_ptr[0]) | (ushort(vb_ptr[1]) << 8))));
+                const uchar vb = vb_ptr[q2_byte_idx];
+                o0_r[b] = fma(o0_r[b], alpha, w_sv * tq_q2_centroid((vb >> q2_shift0) & 3u));
+                o1_r[b] = fma(o1_r[b], alpha, w_sv * tq_q2_centroid((vb >> q2_shift1) & 3u));
+            }
+        }
+
+        if (lane == 0u) {
+            tg_m[sg_id] = m_sg;
+            tg_l[sg_id] = l_sg;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float m_global = tg_m[0];
+        for (uint s = 1u; s < 8u; ++s) m_global = max(m_global, tg_m[s]);
+        const float w_sg = (l_sg > 0.0f) ? exp(m_sg - m_global) : 0.0f;
+        if (lane == 0u) tg_l[sg_id] = l_sg * w_sg;
+        threadgroup float* dst_o = tg_o + sg_id * p.padded_head_dim;
+        for (uint b = 0u; b < n_blocks64; ++b) {
+            dst_o[b * 64u + lane]       = o0_r[b] * w_sg;
+            dst_o[b * 64u + lane + 32u] = o1_r[b] * w_sg;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. Reduce 8 simdgroups and normalize in rotated space into tg_o[0..padded_head_dim].
+    float l_global = 0.0f;
+    for (uint s = 0u; s < 8u; ++s) l_global += tg_l[s];
+    const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+    for (uint d = tid; d < p.padded_head_dim; d += 256u) {
+        float acc = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) {
+            acc += tg_o[s * p.padded_head_dim + d];
+        }
+        tg_o[d] = acc * inv_l;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. Inverse R_1^{-1} = D_1 H_{rot} on the merged output vector.
+    tg_fwht_normalized_inplace(tg_o, p.padded_head_dim, p.rot_block_size, tid, 256u);
+
+    // 4. Apply D_1 sign flip and write [0..head_dim] with optional sigmoid gate.
+    device float* out_h = attn_out + ulong(h) * ulong(p.head_dim);
+    for (uint d = tid; d < p.head_dim; d += 256u) {
+        float val = tq_apply_d1(tg_o[d], d);
         if (p.has_gate != 0u) {
             const float g = gate_h[d];
             const float sig = (g >= -80.0f) ? (1.0f / (1.0f + exp(-g))) : 0.0f;
@@ -12824,6 +13758,30 @@ mod imp {
         }
 
         #[allow(clippy::too_many_arguments)]
+        pub fn encode_flash_attn_decode_turboquant_k3v2(
+            &mut self,
+            _q: &MetalBuffer,
+            _q_byte_offset: usize,
+            _k_cache_tq: &MetalBuffer,
+            _k_cache_tq_byte_offset: usize,
+            _v_cache_q2: &MetalBuffer,
+            _v_cache_q2_byte_offset: usize,
+            _attn_out: &MetalBuffer,
+            _attn_out_byte_offset: usize,
+            _n_head: usize,
+            _n_head_kv: usize,
+            _head_dim: usize,
+            _start_pos: usize,
+            _end_pos: usize,
+            _kv_capacity: usize,
+            _scale: f32,
+            _logit_softcap: f32,
+            _has_gate: bool,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
         pub fn encode_bonsai_full_attn_step_q4_rot(
             &mut self,
             _q_full: &MetalBuffer,
@@ -12936,6 +13894,37 @@ mod imp {
             _kv_capacity: usize,
             _rms_eps: f32,
             _use_q4_rot: bool,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_lfm3_qkv_prep_and_kv_write_turboquant_k3v2(
+            &mut self,
+            _q: &MetalBuffer,
+            _q_byte_offset: usize,
+            _k: &MetalBuffer,
+            _k_byte_offset: usize,
+            _v: &MetalBuffer,
+            _v_byte_offset: usize,
+            _weights_region: &MetalWeightRegion,
+            _q_norm_byte_offset: usize,
+            _q_norm_qtype: GgmlType,
+            _k_norm_byte_offset: usize,
+            _k_norm_qtype: GgmlType,
+            _inv_freq: &MetalBuffer,
+            _inv_freq_byte_offset: usize,
+            _k_cache_tq: &MetalBuffer,
+            _k_cache_tq_byte_offset: usize,
+            _v_cache_q2: &MetalBuffer,
+            _v_cache_q2_byte_offset: usize,
+            _n_head: usize,
+            _n_head_kv: usize,
+            _head_dim: usize,
+            _rope_dim: usize,
+            _pos: usize,
+            _kv_capacity: usize,
+            _rms_eps: f32,
         ) -> Result<()> {
             bail!("{UNAVAILABLE_MSG}")
         }

@@ -1019,13 +1019,33 @@ impl GpuComputeExecutor {
             }
             // On <= 4.5 GiB Android devices (e.g. 3.4 GB Tab A9+), stay on CPU mmap
             // `single_resident_swap` in Auto mode to prevent LMK memory pressure.
+            // Furthermore, because Vulkan `upload_weight_region` copies weights into
+            // non-zero-copy `VkDeviceMemory` before `madvise(MADV_DONTNEED)` can reclaim
+            // clean mmap pages, require `MemAvailable >= 2 * model_bytes + 512 MiB` so
+            // mid-RAM Android phones (e.g. 8 GB Seeker / 12 GB Tab S12+ under load)
+            // never incur +1.5 GiB transient RSS bloat in Auto mode.
             #[cfg(target_os = "android")]
-            if let Some(total_kb) = read_android_mem_total_kb() {
-                if total_kb < 5_000_000 {
-                    bail!(
-                        "Vulkan auto-skip: Android host RAM ({} MiB) < 4883 MiB safety threshold (use --device vulkan to force)",
-                        total_kb / 1024
-                    );
+            {
+                if let Some(total_kb) = read_android_mem_total_kb() {
+                    if total_kb < 5_000_000 {
+                        bail!(
+                            "Vulkan auto-skip: Android host RAM ({} MiB) < 4883 MiB safety threshold (use --device vulkan to force)",
+                            total_kb / 1024
+                        );
+                    }
+                }
+                if let Some(avail_kb) = read_android_mem_available_kb() {
+                    let avail_bytes = avail_kb.saturating_mul(1024);
+                    let required_avail = (raw_bytes.len() as u64)
+                        .saturating_mul(2)
+                        .saturating_add(512 * 1024 * 1024);
+                    if avail_bytes < required_avail {
+                        bail!(
+                            "Vulkan auto-skip: Android MemAvailable ({} MiB) < 2x model + 512 MiB ({} MiB) required for non-zero-copy VkDeviceMemory upload (use --device vulkan to force)",
+                            avail_bytes / (1024 * 1024),
+                            required_avail / (1024 * 1024),
+                        );
+                    }
                 }
             }
         }
@@ -1594,10 +1614,10 @@ fn verify_vulkan_beats_cpu_decode(vk: &VulkanComputeBackend, device_name: &str) 
     let vk_us = t_vk.elapsed().as_secs_f64() * 1_000_000.0 / 4.0;
 
     let isa = detect_cpu_isa();
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 6);
+    let threads = super::quant_kernels::detect_mobile_pcore_threads(
+        super::hardware_probe::MobileThermalLevel::Nominal,
+    )
+    .clamp(1, 8);
     let mut cpu_out = vec![0.0f32; ROWS];
     let run_cpu = |dst: &mut [f32]| -> Result<()> {
         let chunk = ROWS.div_ceil(threads);
@@ -1639,14 +1659,20 @@ fn verify_vulkan_beats_cpu_decode(vk: &VulkanComputeBackend, device_name: &str) 
         cpu_us,
         cpu_isa = ?isa,
         threads,
-        "Measured 1024x1024 IQ4_XS T=1 decode: Vulkan vs CPU-SIMD"
+        "Measured 1024x1024 IQ4_XS T=1 decode: Vulkan vs CPU-SIMD (P-cores)"
     );
-    if vk_us > cpu_us {
+    // Require a real >= 15% decode win before selecting non-zero-copy Vulkan
+    // in Auto mode; marginal Mali/PowerVR GPUs that merely tie a single 1024x1024
+    // micro-benchmark regress 2-5x on multi-layer Transformer token decode due
+    // to per-layer command buffer submit latency.
+    const MIN_VULKAN_AUTO_SPEEDUP: f64 = 1.15;
+    if vk_us * MIN_VULKAN_AUTO_SPEEDUP > cpu_us {
         bail!(
-            "Vulkan auto-skip on {device_name}: measured 1024x1024 IQ4_XS T=1 decode {:.0}us vs CPU-SIMD ({threads}T) {:.0}us ({:.2}x slower — use --device vulkan to force)",
+            "Vulkan auto-skip on {device_name}: measured 1024x1024 IQ4_XS T=1 decode {:.0}us vs CPU-SIMD ({threads}P) {:.0}us ({:.2}x speedup < {:.2}x auto margin — use --device vulkan to force)",
             vk_us,
             cpu_us,
-            vk_us / cpu_us.max(1.0),
+            cpu_us / vk_us.max(1.0),
+            MIN_VULKAN_AUTO_SPEEDUP,
         );
     }
     Ok(())
@@ -1657,6 +1683,17 @@ fn read_android_mem_total_kb() -> Option<u64> {
     let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "android")]
+fn read_android_mem_available_kb() -> Option<u64> {
+    let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
             return rest.split_whitespace().next()?.parse::<u64>().ok();
         }
     }

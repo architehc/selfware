@@ -79,3 +79,31 @@ To prevent blind fallback to `localVoices.first` (e.g., robotic/novelty voices s
   4. `en-au-x-aua-local`, `en-au-x-auc-local`
   5. Highest-quality remaining non-novelty offline `en-GB` / `en-IE` / `en-US` voice.
   - **Android Prosody**: `speechRate = 1.05f` (final clause `1.02f`), opening pitch `1.06f`, mid-clause pause `60 ms`, warm landing pitch `0.98f`.
+
+---
+
+## 5. Capability-Tiered Device Prompt Matrix (`build_capability_tiered_prompt`)
+
+To keep first-token latency low and prevent RAM/thermal OOMs across 2.5 GB emulators through 12–16 GB+ flagships, `voice_router::build_capability_tiered_prompt` (exported via C-ABI `sw_mobile_build_capability_prompt_json`) classifies every device into three deterministic tiers using real OS-measured headroom (`os_proc_available_memory()` on iOS, `/proc/meminfo` `MemAvailable` on Android/Linux, Mach `host_statistics64(HOST_VM_INFO64)` on macOS):
+
+| Tier | Trigger Thresholds | Target Devices | KV Precision | Max Context | Router / Builder Output Cap | Max UI Widgets | Chained SWL / MedGemma E4B |
+|---|---|---|---|---|---|---|---|
+| **`tier0_constrained_4gb`** | `<= 4 GiB` RAM, `< 2,048 MiB` avail, or `Critical` thermal | iPhone 13 (4 GB), Android Emulator (2.5 GB), budget 4 GB Android | **`TurboQuantK3V2`** (`5.57x` vs F16) | `4,096` (`2,048` Critical) | `128` / `256` tok | `6` (`4` hot) | No / Blocked (fail-closed) |
+| **`tier1_balanced_8gb`** | `6–10 GiB` RAM, `2,048–5,631 MiB` avail, `Low Power`, or `Serious` thermal | iPhone 14 (6 GB), iPhone 16 Pro (8 GB), iPhone 17 Pro (`3.3 GiB` Jetsam), Solana Seeker (8 GB) | **`TurboQuantK3V2`** (`<=6 GB`/tight/hot) or **`RotatedQ4_0`** | `8,192–32,768` | `192` / `640` tok | `14` | Yes / `SingleResidentSwap` (`>= 7 GiB` total & `>= 3.5 GiB` avail) |
+| **`tier2_flagship_12gb_plus`** | `> 10 GiB` RAM AND `>= 5,632 MiB` avail under `Nominal`/`Fair` thermal | Galaxy S25/S26 (12 GB), Galaxy Tab S12+ (12 GB), Pixel 11 Pro (12 GB), Apple Silicon macOS | **`RotatedQ4_0`** (overrideable to `TurboQuantK3V2` via `sw_mobile_set_kv_precision_json`) | `32,768–65,536` | `192` / `1,280` tok | `32` | Yes / `FullResident` (`16K–32K` ctx, multimodal allowed) |
+
+### 5.1 Prompt Templates by Tier
+
+- **Tier 0 (`tier0_constrained_4gb`)**:
+  - *Router (`FunctionGemma-270M`, `Q8_0` KV)*: Ultra-terse tool-only directive (`< 80` prompt tokens) emitting strictly one `<start_function_call>call:NAME{...}<end_function_call>` with zero preamble.
+  - *Builder (`LFM3-1.7B` single-resident swap, `TurboQuantK3V2` KV)*: Compact single-line schema (`< 160` prompt tokens), capped to `1 Metric + 1 Form (<= 2 inputs) + 1 primary Button` (`<= 6` widgets, `<= 256` output tokens).
+  - *Clinical*: Disabled (fail-closed; never loads 4.8 GB weights under `<= 6 GB` RAM).
+- **Tier 1 (`tier1_balanced_8gb`)**:
+  - *Router*: Includes probed hardware ready/permission interface counts (`<= 192` output tokens).
+  - *Builder*: Balanced `<= 14` widgets, full widget palette + chained SWL actions (`AppendRecord -> ComputeSummary -> SpeakText`), top-28-line compact peripheral availability matrix.
+  - *Clinical (`MedGemma-2-E4B` on 8 GB `>= 3.5 GiB` avail)*: `SingleResidentSwap` with `TurboQuantK3V2` KV (36% less KV RAM than `RotatedQ4_0`), text-only non-diagnostic triage, automatic red-flag escalation + ephemeral zeroize-on-burn.
+- **Tier 2 (`tier2_flagship_12gb_plus`)**:
+  - *Router*: Full device capability + peripheral availability context.
+  - *Builder*: Full `build_phone_tooling_prompt` peripheral matrix (including Solana Seeker Seed Vault biometric signing gates or iOS CoreNFC modal rules), multi-tab layouts, `Chart`/`Table`, local JSON/CSV export, `ambient_curve` backdrops, up to `32` widgets / `1,280` output tokens.
+  - *Clinical (`MedGemma-2-E4B`)*: `FullResident` (`16K–32K` ctx, multimodal encoders permitted under `Nominal`/`Fair`, automatically steps down to `TurboQuantK3V2` + halved context + text-only under `Serious` thermal pressure).
+

@@ -133,11 +133,11 @@ public enum DeviceJetsamTier: String, Sendable, Equatable {
     public var jetsamBudgetSummary: String {
         switch self {
         case .ram4GB:
-            return "~1.8 GiB app ceiling · FunctionGemma 270M always resident; LFM3-1.7B single-resident with RotatedQ4_0 KV (2k ctx)."
+            return "~1.8 GiB Jetsam ceiling · FunctionGemma 270M always resident; LFM3-1.7B single-resident with TurboQuantK3V2+QJL KV (5.57× F16, 4k ctx)."
         case .ram6GB:
-            return "~3.0 GiB app ceiling · FunctionGemma 270M + LFM3-1.7B GSQ-RCO co-resident with 4-bit RotatedQ4_0 KV (4k ctx)."
+            return "~3.0 GiB Jetsam ceiling · FunctionGemma 270M + LFM3-1.7B GSQ-RCO co-resident with TurboQuantK3V2+QJL KV (5.57× F16, 8k ctx)."
         case .ram8GBPlus:
-            return "~4.5–5.5 GiB app ceiling · Full co-resident cohort with 4-bit RotatedQ4_0 KV (8k–16k ctx) + Metal prefill headroom."
+            return "~3.3–5.5 GiB Jetsam ceiling · Full co-resident cohort with RotatedQ4_0 / TurboQuantK3V2 KV (16k–32k ctx) + Apple Metal 42L GPU acceleration."
         }
     }
 

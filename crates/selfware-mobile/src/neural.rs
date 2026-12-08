@@ -37,7 +37,8 @@ use crate::privacy::{
     VerifiedModelBadge, MEDGEMMA_E4B_MODEL_ID,
 };
 use crate::voice_router::{
-    extract_first_json_object, parse_functiongemma_tool_call, plan_mobile_runtime,
+    extract_first_json_object, mobile_kv_precision_label, parse_functiongemma_tool_call,
+    plan_mobile_runtime, recommend_mobile_builder_kv_precision,
     route_voice_intent_deterministic_with_active, MobileDeviceProfile, MobileToolName,
     RoutedVoiceCommand, ThermalState, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT,
     FUNCTIONGEMMA_MOBILE_TOOLS, MOBILE_KV_PRECISION, TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID,
@@ -547,6 +548,8 @@ pub struct MobileNeuralRuntime {
     builder_path: Option<PathBuf>,
     builder_model_id: Option<String>,
     builder_max_context: usize,
+    builder_kv_precision: KvPrecision,
+    builder_kv_precision_override: Option<KvPrecision>,
     router_engine: Option<NativeGemma3Engine>,
     builder_engine: Option<NativeLfm3Engine>,
     health_path: Option<PathBuf>,
@@ -594,6 +597,8 @@ impl MobileNeuralRuntime {
             builder_path: None,
             builder_model_id: None,
             builder_max_context: 8_192,
+            builder_kv_precision: KvPrecision::RotatedQ4_0,
+            builder_kv_precision_override: None,
             router_engine: None,
             builder_engine: None,
             health_path: None,
@@ -644,6 +649,11 @@ impl MobileNeuralRuntime {
             builder_path: None,
             builder_model_id,
             builder_max_context,
+            builder_kv_precision: builder_engine
+                .as_ref()
+                .map(|e| NativeCausalModel::kv_stats(e).precision)
+                .unwrap_or(KvPrecision::RotatedQ4_0),
+            builder_kv_precision_override: None,
             router_engine,
             builder_engine,
             health_path: None,
@@ -709,6 +719,33 @@ impl MobileNeuralRuntime {
         }
     }
 
+    /// Active builder KV-cache precision (`builder_kv_precision_override` if explicitly set,
+    /// otherwise the RAM/thermal-adaptive precision computed from the host profile).
+    pub const fn active_builder_kv_precision(&self) -> KvPrecision {
+        match self.builder_kv_precision_override {
+            Some(prec) => prec,
+            None => self.builder_kv_precision,
+        }
+    }
+
+    /// Set or clear an explicit mobile builder KV-cache precision override (`None` = Auto).
+    ///
+    /// If the builder engine is currently loaded with a different KV precision, evicts it
+    /// cleanly (`advise_release_weight_pages()`) so the next synthesis reloads with the new
+    /// precision. Returns the active canonical precision label.
+    pub fn set_kv_precision_override(&mut self, precision: Option<KvPrecision>) -> &'static str {
+        let prev = self.active_builder_kv_precision();
+        self.builder_kv_precision_override = precision;
+        let next = self.active_builder_kv_precision();
+        if prev != next {
+            if let Some(builder) = self.builder_engine.take() {
+                let _ = builder.advise_release_weight_pages();
+            }
+            self.builder_grammar_vocab = None;
+        }
+        mobile_kv_precision_label(next)
+    }
+
     /// Update active privacy policy used during Micro-App validation.
     pub fn set_privacy_mode(&mut self, mode: PrivacyMode) {
         self.privacy_mode = mode;
@@ -772,6 +809,7 @@ impl MobileNeuralRuntime {
             ResidencyPolicy::DualResident
         };
         self.builder_max_context = plan.max_context_tokens.clamp(4_096, 32_768);
+        self.builder_kv_precision = recommend_mobile_builder_kv_precision(device);
         self.privacy_mode = ledger.privacy_mode;
 
         // Release any previously loaded engines before switching directories.
@@ -849,7 +887,7 @@ impl MobileNeuralRuntime {
             builder_loaded: self.builder_engine.is_some(),
             builder_model_id: self.builder_model_id.clone(),
             builder_backend,
-            kv_precision: MOBILE_KV_PRECISION.to_string(),
+            kv_precision: mobile_kv_precision_label(self.active_builder_kv_precision()).to_string(),
             builder_max_context: self.builder_max_context,
             verified_badges,
             warnings,
@@ -1457,9 +1495,26 @@ impl MobileNeuralRuntime {
         let hw_profile = HardwareProfile {
             ram_total_mb: device.total_ram_mb,
             ram_available_mb: device.available_ram_mb,
-            ram_available_measured: false,
-            cpu_cores: device.performance_cores.max(1) as usize,
+            ram_available_measured: true,
+            cpu_cores: device
+                .performance_cores
+                .saturating_add(device.efficiency_cores)
+                .max(1) as usize,
             thermal_level,
+            perf_cpu_cores: device.performance_cores.max(1) as usize,
+            cpu_isa: crate::engine::detect_cpu_isa().label().to_string(),
+            sme_svl_bytes: crate::engine::arm64_sme_svl_bytes(),
+            page_size_bytes: 16_384,
+            gpu_backend: if device.has_metal {
+                "apple-metal".to_string()
+            } else if device.has_vulkan {
+                "vulkan-gpu".to_string()
+            } else {
+                "cpu-simd".to_string()
+            },
+            gpu_name: None,
+            gpu_unified_memory: device.has_metal,
+            ram_measurement_source: "mobile_device_profile".to_string(),
         };
         if !medgemma_e4b_fits_budget(budget.total_bytes, &hw_profile) {
             return Err(NeuralError::BuilderUnavailable(format!(
@@ -1666,12 +1721,10 @@ impl MobileNeuralRuntime {
                 let _ = health.advise_release_weight_pages();
             }
         }
-        let engine = NativeLfm3Engine::load_with_kv(
-            &path,
-            self.builder_max_context,
-            Some(KvPrecision::RotatedQ4_0),
-        )
-        .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B load failed: {e}")))?;
+        let active_kv = self.active_builder_kv_precision();
+        let engine =
+            NativeLfm3Engine::load_with_kv(&path, self.builder_max_context, Some(active_kv))
+                .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B load failed: {e}")))?;
         let grammar_vocab = Arc::new(MicroAppGrammarVocab::from_tokenizer(engine.tokenizer()));
         self.builder_grammar_vocab = Some(grammar_vocab);
         self.builder_engine = Some(engine);
