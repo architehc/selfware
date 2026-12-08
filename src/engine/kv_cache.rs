@@ -2409,7 +2409,37 @@ impl PagedKvLayer {
             let tok_stride = page.n_kv_heads * head_stride;
             let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
 
-            for _ in 0..run_len {
+            let mut t = 0usize;
+            while t + 4 <= run_len {
+                let mut s = [0.0f32; 4];
+                for (lane, s_lane) in s.iter_mut().enumerate() {
+                    let k_tok = &k[off + lane * tok_stride..off + lane * tok_stride + head_stride];
+                    let bulk_dot = vec_dot_q4_0_f32(&k_tok[..bulk_bytes], q_rot, isa)?;
+                    let dot = bulk_dot + gsq_salient_dot(&k_tok[bulk_bytes..], q_pad, n_groups);
+                    *s_lane = apply_logit_softcap(dot * scale, softcap);
+                }
+                if let Some((alpha, w)) = online_softmax_step4(s, &mut m_max, &mut l_sum) {
+                    if alpha == 0.0 {
+                        out_rot.fill(0.0);
+                        out_sal.fill(0.0);
+                    } else if alpha != 1.0 {
+                        scale_f32_slice(out_rot, alpha, isa);
+                        scale_f32_slice(out_sal, alpha, isa);
+                    }
+                    for (lane, &wt) in w.iter().enumerate() {
+                        if wt > 0.0 {
+                            let v_tok =
+                                &v[off + lane * tok_stride..off + lane * tok_stride + head_stride];
+                            axpy_q4_0_f32(&v_tok[..bulk_bytes], wt, out_rot, isa)?;
+                            gsq_salient_axpy(&v_tok[bulk_bytes..], wt, out_sal, n_groups);
+                        }
+                    }
+                }
+                off += 4 * tok_stride;
+                t += 4;
+            }
+
+            while t < run_len {
                 let bulk_dot = vec_dot_q4_0_f32(&k[off..off + bulk_bytes], q_rot, isa)?;
                 let dot = bulk_dot
                     + gsq_salient_dot(&k[off + bulk_bytes..off + head_stride], q_pad, n_groups);
@@ -2450,6 +2480,7 @@ impl PagedKvLayer {
                     }
                 }
                 off += tok_stride;
+                t += 1;
             }
             cur += run_len;
         }
@@ -3511,7 +3542,6 @@ fn apply_logit_softcap(score: f32, softcap: Option<f32>) -> f32 {
 /// `s`, returning `Some((alpha, [w0, w1, w2, w3]))` when the output accumulator
 /// needs rescaling or non-zero value accumulation, or `None` when the tile can
 /// be skipped cleanly without touching `V` memory.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline]
 fn online_softmax_step4(s: [f32; 4], m_max: &mut f32, l_sum: &mut f32) -> Option<(f32, [f32; 4])> {
     let mut m_tile = f32::NEG_INFINITY;

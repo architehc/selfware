@@ -1645,7 +1645,26 @@ mod tests {
         disk_measured: bool,
         boot_dir: &Path,
     ) -> BootChatEnvironment {
+        synthetic_env_with_cores(
+            12,
+            ram_avail_mb,
+            ram_measured,
+            disk_avail_mb,
+            disk_measured,
+            boot_dir,
+        )
+    }
+
+    fn synthetic_env_with_cores(
+        cpu_cores: usize,
+        ram_avail_mb: u64,
+        ram_measured: bool,
+        disk_avail_mb: u64,
+        disk_measured: bool,
+        boot_dir: &Path,
+    ) -> BootChatEnvironment {
         let mut hw = crate::engine::hardware_probe::probe_hardware();
+        hw.cpu_cores = cpu_cores;
         hw.ram_total_mb = ram_avail_mb.max(4096);
         hw.ram_available_mb = ram_avail_mb;
         hw.ram_available_measured = ram_measured;
@@ -1828,5 +1847,19 @@ mod tests {
         let rendered = format_guide_catalog_text(&report, None);
         assert!(rendered.contains("Kernels:"));
         assert!(rendered.contains("vs F16"));
+
+        // On a 4-core CPU-only VM (e.g. GitHub Actions runner), LFM3/SLQ still expand to 256k,
+        // while 27B/Mini models honestly report `hardware_fits == false` without inflating context.
+        let env_4core = synthetic_env_with_cores(4, 16_384, true, 40_960, true, tmp.path());
+        let rep_4core = assess_guide_catalog(&env_4core);
+        let lfm3_4c = rep_4core.models.iter().find(|m| m.slug == "lfm3").unwrap();
+        let bonsai_4c = rep_4core
+            .models
+            .iter()
+            .find(|m| m.slug == "bonsai")
+            .unwrap();
+        assert_eq!(lfm3_4c.context_length, model::LFM3_CTX_256K);
+        assert!(!bonsai_4c.hardware_fits);
+        assert_eq!(bonsai_4c.context_length, model::BONSAI_CTX_32K);
     }
 }
