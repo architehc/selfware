@@ -111,9 +111,17 @@ fn energy_snapshot_and_neural_telemetry_enforce_zero_egress_and_peak_rss() {
     .sanitized();
 
     assert_eq!(tampered.cloud_egress_bytes, 0);
+    let rss_before = read_process_peak_rss_mb();
     let tel = NeuralTelemetry::deterministic_fallback("test-model", "weights absent".to_string());
+    let rss_after = read_process_peak_rss_mb();
     assert_eq!(tel.cloud_egress_bytes, 0);
-    assert_eq!(tel.peak_rss_mb, read_process_peak_rss_mb());
+    assert!(
+        rss_before <= tel.peak_rss_mb && tel.peak_rss_mb <= rss_after,
+        "expected peak RSS {:?} within monotonic window [{:?}, {:?}]",
+        tel.peak_rss_mb,
+        rss_before,
+        rss_after
+    );
 
     let encoded = serde_json::to_string(&tampered).expect("serialize snapshot");
     let decoded: EnergyThermalSnapshot =
