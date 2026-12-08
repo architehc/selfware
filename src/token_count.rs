@@ -93,8 +93,36 @@ static CONFIGURED_MODEL: RwLock<Option<String>> = RwLock::new(None);
 /// Record the model name from the already-loaded config so the tokenizer can
 /// pick a matching HF tokenizer. If the tokenizer was already initialized with
 /// a different model family's repo, this refreshes the active tokenizer and
-/// clears `TOKEN_CACHE`.
+/// clears all token count caches (`TOKEN_CACHE`, `TOOL_TOKEN_CACHE`, and
+/// `RAW_TOOL_TOKEN_CACHE`).
 pub fn set_configured_model(model: &str) {
+    #[cfg(test)]
+    if TEST_ISOLATED_CTX.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        if let Some(ctx) = borrow.as_mut() {
+            let changed = ctx.model.as_deref() != Some(model);
+            ctx.model = Some(model.to_string());
+            if changed {
+                ctx.token_cache.clear();
+                ctx.tokenizer.reset_retry_cooldown();
+            }
+            return true;
+        }
+        false
+    }) {
+        // Refresh outside `borrow_mut()` because `refresh_if_needed` reads `TEST_ISOLATED_CTX`.
+        TEST_ISOLATED_CTX.with(|cell| {
+            let tok = cell
+                .borrow()
+                .as_ref()
+                .map(|ctx| std::sync::Arc::clone(&ctx.tokenizer));
+            if let Some(tok) = tok {
+                tok.refresh_if_needed();
+            }
+        });
+        return;
+    }
+
     let changed = if let Ok(mut slot) = CONFIGURED_MODEL.write() {
         let changed = slot.as_deref() != Some(model);
         *slot = Some(model.to_string());
@@ -103,10 +131,10 @@ pub fn set_configured_model(model: &str) {
         false
     };
     if changed {
+        clear_all_token_caches();
         if let Some(active) = Lazy::get(&TOKENIZER) {
+            active.reset_retry_cooldown();
             active.refresh_if_needed();
-        } else if let Ok(mut cache) = TOKEN_CACHE.write() {
-            cache.clear();
         }
     }
 }
@@ -114,56 +142,156 @@ pub fn set_configured_model(model: &str) {
 /// Resolve the model whose tokenizer we should try to match.
 /// Precedence: `SELFWARE_MODEL` env var, then the registered config model.
 fn configured_model_name() -> Option<String> {
+    #[cfg(test)]
+    if let Some(isolated_model) =
+        TEST_ISOLATED_CTX.with(|cell| cell.borrow().as_ref().map(|c| c.model.clone()))
+    {
+        return isolated_model;
+    }
     std::env::var("SELFWARE_MODEL")
         .ok()
         .or_else(|| CONFIGURED_MODEL.read().ok().and_then(|slot| slot.clone()))
 }
 
+/// Identifies the actual tokenizer backend that produced a cached count so a
+/// fallback (`cl100k` / `heuristic`) is never cached under a desired HF repo key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TokenizerBackendKey {
+    Hf(&'static str),
+    Cl100k,
+    Heuristic,
+}
+
+const HF_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct ActiveTokenizerSlot {
+    desired_repo: Option<&'static str>,
+    state: std::sync::Arc<TokenizerState>,
+    last_failed_at: Option<std::time::Instant>,
+}
+
 struct ActiveTokenizer {
-    state: RwLock<(Option<&'static str>, std::sync::Arc<TokenizerState>)>,
+    state: RwLock<ActiveTokenizerSlot>,
+}
+
+fn hf_tokenizer_cached_or_mocked(repo: &str) -> bool {
+    #[cfg(test)]
+    if TEST_ISOLATED_CTX.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|ctx| ctx.hf_loader.is_some())
+    }) {
+        return true;
+    }
+    hf_hub::Cache::from_env()
+        .repo(hf_hub::Repo::model(repo.to_string()))
+        .get("tokenizer.json")
+        .is_some()
 }
 
 impl ActiveTokenizer {
     fn new() -> Self {
         let model = configured_model_name();
-        let repo = model.as_deref().and_then(hf_tokenizer_repo);
+        let desired_repo = model.as_deref().and_then(hf_tokenizer_repo);
         let state = std::sync::Arc::new(TokenizerState::for_model(model.as_deref()));
+        let last_failed_at = if desired_repo.is_some()
+            && !matches!(state.backend_key(), TokenizerBackendKey::Hf(_))
+        {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         Self {
-            state: RwLock::new((repo, state)),
+            state: RwLock::new(ActiveTokenizerSlot {
+                desired_repo,
+                state,
+                last_failed_at,
+            }),
         }
     }
 
-    fn current(&self) -> std::sync::Arc<TokenizerState> {
+    fn reset_retry_cooldown(&self) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.last_failed_at = None;
+        }
+    }
+
+    fn current_slot(
+        &self,
+    ) -> (
+        Option<&'static str>,
+        TokenizerBackendKey,
+        std::sync::Arc<TokenizerState>,
+    ) {
         let model = configured_model_name();
         let desired_repo = model.as_deref().and_then(hf_tokenizer_repo);
         if let Ok(guard) = self.state.read() {
-            if guard.0 == desired_repo {
-                return std::sync::Arc::clone(&guard.1);
+            let backend = guard.state.backend_key();
+            if guard.desired_repo == desired_repo {
+                match desired_repo {
+                    None => {
+                        return (None, backend, std::sync::Arc::clone(&guard.state));
+                    }
+                    Some(repo) if backend == TokenizerBackendKey::Hf(repo) => {
+                        return (Some(repo), backend, std::sync::Arc::clone(&guard.state));
+                    }
+                    Some(repo) => {
+                        let should_retry = hf_tokenizer_cached_or_mocked(repo)
+                            || guard
+                                .last_failed_at
+                                .is_none_or(|t| t.elapsed() >= HF_RETRY_COOLDOWN);
+                        if !should_retry {
+                            return (Some(repo), backend, std::sync::Arc::clone(&guard.state));
+                        }
+                    }
+                }
             }
         }
+
         let rebuilt = std::sync::Arc::new(TokenizerState::for_model(model.as_deref()));
+        let new_backend = rebuilt.backend_key();
+        let mut should_clear = false;
         if let Ok(mut guard) = self.state.write() {
-            guard.0 = desired_repo;
-            guard.1 = std::sync::Arc::clone(&rebuilt);
+            should_clear =
+                guard.state.backend_key() != new_backend || guard.desired_repo != desired_repo;
+            guard.desired_repo = desired_repo;
+            guard.state = std::sync::Arc::clone(&rebuilt);
+            guard.last_failed_at =
+                if desired_repo.is_some() && !matches!(new_backend, TokenizerBackendKey::Hf(_)) {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
         }
-        if let Ok(mut cache) = TOKEN_CACHE.write() {
-            cache.clear();
+        if should_clear {
+            clear_all_token_caches();
         }
-        rebuilt
+        (desired_repo, new_backend, rebuilt)
+    }
+
+    fn current_backend_and_state(&self) -> (TokenizerBackendKey, std::sync::Arc<TokenizerState>) {
+        let (_, backend, state) = self.current_slot();
+        (backend, state)
     }
 
     fn refresh_if_needed(&self) {
-        let _ = self.current();
+        let _ = self.current_slot();
     }
 
+    #[cfg(test)]
     fn count(&self, content: &str) -> usize {
-        self.current().count(content)
+        let (_, state) = self.current_backend_and_state();
+        state.count(content)
     }
 
     #[cfg(test)]
     fn active_repo(&self) -> Option<&'static str> {
-        let _ = self.current();
-        self.state.read().ok().and_then(|guard| guard.0)
+        self.current_slot().0
+    }
+
+    #[cfg(test)]
+    fn active_backend_key(&self) -> TokenizerBackendKey {
+        self.current_slot().1
     }
 }
 
@@ -173,9 +301,74 @@ impl ActiveTokenizer {
 // `SELFWARE_MODEL` switches the target HF tokenizer repo after first use.
 static TOKENIZER: Lazy<ActiveTokenizer> = Lazy::new(ActiveTokenizer::new);
 
-/// Thread-safe cache mapping (content hash, content byte length) -> token count.
-static TOKEN_CACHE: Lazy<RwLock<HashMap<(u64, usize), usize>>> =
-    Lazy::new(|| RwLock::new(HashMap::with_capacity(256)));
+type TokenCacheKey = (TokenizerBackendKey, u64, usize);
+type ToolTokenCacheEntry = (String, String, String, usize);
+/// Thread-safe cache mapping `(backend_key, content_hash, byte_len)` -> `(raw_tokens, calibrated_tokens)`.
+static TOKEN_CACHE: Lazy<RwLock<HashMap<TokenCacheKey, (usize, usize)>>> =
+    Lazy::new(|| RwLock::new(HashMap::with_capacity(MAX_CACHE_ENTRIES)));
+static TOOL_TOKEN_CACHE: Lazy<
+    std::sync::Mutex<HashMap<(TokenizerBackendKey, u64), ToolTokenCacheEntry>>,
+> = Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+static RAW_TOOL_TOKEN_CACHE: Lazy<
+    std::sync::Mutex<HashMap<(TokenizerBackendKey, u64), ToolTokenCacheEntry>>,
+> = Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn clear_all_token_caches() {
+    #[cfg(test)]
+    if TEST_ISOLATED_CTX.with(|cell| {
+        if let Some(ctx) = cell.borrow_mut().as_mut() {
+            ctx.token_cache.clear();
+            return true;
+        }
+        false
+    }) {
+        return;
+    }
+    if let Some(cache_lock) = Lazy::get(&TOKEN_CACHE) {
+        if let Ok(mut cache) = cache_lock.write() {
+            cache.clear();
+        }
+    }
+    if let Some(tool_lock) = Lazy::get(&TOOL_TOKEN_CACHE) {
+        if let Ok(mut cache) = tool_lock.lock() {
+            cache.clear();
+        }
+    }
+    if let Some(raw_tool_lock) = Lazy::get(&RAW_TOOL_TOKEN_CACHE) {
+        if let Ok(mut cache) = raw_tool_lock.lock() {
+            cache.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+type TestHfLoaderFn = std::sync::Arc<dyn Fn(&str) -> Result<Tokenizer, String> + Send + Sync>;
+
+#[cfg(test)]
+struct IsolatedTestTokenizerCtx {
+    model: Option<String>,
+    hf_loader: Option<TestHfLoaderFn>,
+    tokenizer: std::sync::Arc<ActiveTokenizer>,
+    token_cache: HashMap<TokenCacheKey, (usize, usize)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ISOLATED_CTX: std::cell::RefCell<Option<IsolatedTestTokenizerCtx>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+static CL100K_FALLBACK: Lazy<Option<std::sync::Arc<CoreBPE>>> = Lazy::new(|| match cl100k_base() {
+    Ok(bpe) => Some(std::sync::Arc::new(bpe)),
+    Err(e) => {
+        warn!(
+            "Failed to initialize tiktoken cl100k_base: {}. \
+             Using heuristic token estimate.",
+            e
+        );
+        None
+    }
+});
 
 /// Fetch (once, then from the HF cache) and load `repo`'s `tokenizer.json`.
 ///
@@ -184,6 +377,17 @@ static TOKEN_CACHE: Lazy<RwLock<HashMap<(u64, usize), usize>>> =
 /// "tokenizer.json [████] 6.71 MiB" bar over the welcome screen (UX field
 /// test, 0.9.2). Same download and cache, without the bar.
 fn load_hf_tokenizer_quietly(repo: &str) -> Result<Tokenizer, String> {
+    #[cfg(test)]
+    {
+        let loader = TEST_ISOLATED_CTX.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .and_then(|ctx| ctx.hf_loader.as_ref().map(std::sync::Arc::clone))
+        });
+        if let Some(loader) = loader {
+            return loader(repo);
+        }
+    }
     let cache = hf_hub::Cache::from_env();
     if let Some(cached_path) = cache
         .repo(hf_hub::Repo::model(repo.to_string()))
@@ -212,15 +416,23 @@ fn load_hf_tokenizer_quietly(repo: &str) -> Result<Tokenizer, String> {
 }
 
 enum TokenizerState {
-    /// HuggingFace tokenizer matched to the configured model family.
-    Hf(Box<Tokenizer>),
+    /// HuggingFace tokenizer matched to the configured model family (`(repo_id, tokenizer)`).
+    Hf(&'static str, Box<Tokenizer>),
     /// tiktoken cl100k_base — a reasonable generic approximation.
-    Tiktoken(CoreBPE),
+    Tiktoken(std::sync::Arc<CoreBPE>),
     /// Last-resort heuristic when no tokenizer can be loaded.
     Heuristic,
 }
 
 impl TokenizerState {
+    fn backend_key(&self) -> TokenizerBackendKey {
+        match self {
+            TokenizerState::Hf(repo, _) => TokenizerBackendKey::Hf(repo),
+            TokenizerState::Tiktoken(_) => TokenizerBackendKey::Cl100k,
+            TokenizerState::Heuristic => TokenizerBackendKey::Heuristic,
+        }
+    }
+
     /// Build a tokenizer state appropriate for the given model name.
     ///
     /// If `model` is `None` or we cannot determine a matching HF tokenizer
@@ -238,7 +450,7 @@ impl TokenizerState {
                 match load_hf_tokenizer_quietly(repo) {
                     Ok(tokenizer) => {
                         debug!("Loaded HF tokenizer '{}' for model '{}'", repo, model);
-                        return TokenizerState::Hf(Box::new(tokenizer));
+                        return TokenizerState::Hf(repo, Box::new(tokenizer));
                     }
                     Err(e) => {
                         debug!(
@@ -256,26 +468,19 @@ impl TokenizerState {
             }
         }
 
-        // Generic fallback: tiktoken cl100k_base
-        match cl100k_base() {
-            Ok(bpe) => {
+        // Generic fallback: shared tiktoken cl100k_base singleton
+        match CL100K_FALLBACK.as_ref() {
+            Some(bpe) => {
                 debug!("Using tiktoken cl100k_base tokenizer as fallback");
-                TokenizerState::Tiktoken(bpe)
+                TokenizerState::Tiktoken(std::sync::Arc::clone(bpe))
             }
-            Err(e) => {
-                warn!(
-                    "Failed to initialize tiktoken cl100k_base: {}. \
-                     Using heuristic token estimate.",
-                    e
-                );
-                TokenizerState::Heuristic
-            }
+            None => TokenizerState::Heuristic,
         }
     }
 
     fn count(&self, content: &str) -> usize {
         match self {
-            TokenizerState::Hf(t) => t
+            TokenizerState::Hf(_, t) => t
                 .encode(content, false)
                 .map(|e| e.get_tokens().len())
                 .unwrap_or_else(|_| heuristic_estimate(content)),
@@ -290,7 +495,14 @@ impl TokenizerState {
 /// cl100k).
 fn hf_tokenizer_repo(model: &str) -> Option<&'static str> {
     let lower = model.to_ascii_lowercase();
-    if lower.contains("qwen") {
+    if lower.contains("functiongemma")
+        || lower == "boot-assistant"
+        || lower.starts_with("boot-assistant")
+    {
+        Some("unsloth/functiongemma-270m-it")
+    } else if lower.contains("gemma") {
+        Some("unsloth/gemma-3-1b-it")
+    } else if lower.contains("qwen") {
         // All Qwen2.5 variants share the same tokenizer vocabulary.
         Some("Qwen/Qwen2.5-Coder-32B")
     } else if lower.contains("gpt-4") || lower.contains("gpt4") {
@@ -369,15 +581,182 @@ pub fn estimate_messages_tokens(messages: &[crate::api::types::Message]) -> usiz
 /// Estimate the token count of tool definitions sent via native function calling.
 /// vLLM/OpenAI count these as input tokens, so they must be included in budget calculations.
 pub fn estimate_tool_definitions_tokens(tools: &[crate::api::types::ToolDefinition]) -> usize {
+    let (backend_key, _) = TOKENIZER.current_backend_and_state();
     let mut total = 0;
     for tool in tools {
-        // Each tool definition has overhead + name + description + parameter schema
-        total += 10; // structural overhead (type, function wrapper)
-        total += estimate_tokens(&tool.function.name);
-        total += estimate_tokens(&tool.function.description);
-        // Parameter schema JSON — serialize and estimate
         let schema_str = serde_json::to_string(&tool.function.parameters).unwrap_or_default();
-        total += estimate_tokens(&schema_str);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        tool.function.name.hash(&mut hasher);
+        tool.function.description.hash(&mut hasher);
+        schema_str.hash(&mut hasher);
+        let key = (backend_key, hasher.finish());
+
+        if let Ok(cache) = TOOL_TOKEN_CACHE.lock() {
+            if let Some((n, d, s, cached)) = cache.get(&key) {
+                if n == &tool.function.name && d == &tool.function.description && s == &schema_str {
+                    total += *cached;
+                    continue;
+                }
+            }
+        }
+
+        // Each tool definition has overhead + name + description + parameter schema
+        let one = 10
+            + estimate_tokens(&tool.function.name)
+            + estimate_tokens(&tool.function.description)
+            + estimate_tokens(&schema_str);
+        if let Ok(mut cache) = TOOL_TOKEN_CACHE.lock() {
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            cache.insert(
+                key,
+                (
+                    tool.function.name.clone(),
+                    tool.function.description.clone(),
+                    schema_str,
+                    one,
+                ),
+            );
+        }
+        total += one;
+    }
+    total
+}
+
+#[inline]
+fn cached_raw_and_calibrated_tokens(content: &str) -> (usize, usize) {
+    #[cfg(test)]
+    {
+        let isolated_tok = TEST_ISOLATED_CTX.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|ctx| std::sync::Arc::clone(&ctx.tokenizer))
+        });
+        if let Some(isolated_tok) = isolated_tok {
+            let (backend_key, state) = isolated_tok.current_backend_and_state();
+            let hash = hash_content(content);
+            let len = content.len();
+            let key = (backend_key, hash, len);
+            if let Some(pair) = TEST_ISOLATED_CTX.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .and_then(|ctx| ctx.token_cache.get(&key).copied())
+            }) {
+                return pair;
+            }
+            let raw = state.count(content);
+            let calibrated = apply_code_calibration(raw, content);
+            let pair = (raw, calibrated);
+            TEST_ISOLATED_CTX.with(|cell| {
+                if let Some(ctx) = cell.borrow_mut().as_mut() {
+                    ctx.token_cache.insert(key, pair);
+                }
+            });
+            return pair;
+        }
+    }
+    let (backend_key, state) = TOKENIZER.current_backend_and_state();
+    let hash = hash_content(content);
+    let len = content.len();
+    let key = (backend_key, hash, len);
+
+    if let Ok(cache) = TOKEN_CACHE.read() {
+        if let Some(&pair) = cache.get(&key) {
+            return pair;
+        }
+    }
+
+    let raw = state.count(content);
+    let calibrated = apply_code_calibration(raw, content);
+    let pair = (raw, calibrated);
+
+    if let Ok(mut cache) = TOKEN_CACHE.write() {
+        if cache.len() >= MAX_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, pair);
+    }
+    pair
+}
+
+/// Estimate uncalibrated raw BPE tokens for a string without the `1.10x`
+/// code-calibration safety multiplier (used before `ContextOverflow` checks).
+#[inline]
+pub fn estimate_raw_content_tokens(content: &str) -> usize {
+    cached_raw_and_calibrated_tokens(content).0
+}
+
+/// Estimate uncalibrated raw BPE tokens for a single message.
+pub fn estimate_raw_message_tokens(msg: &crate::api::types::Message) -> usize {
+    let mut total = estimate_raw_content_tokens(&msg.content.text_all())
+        + 4
+        + msg.content.image_count() * DEFAULT_IMAGE_TOKEN_ESTIMATE;
+    if let Some(ref reasoning) = msg.reasoning_content {
+        total += estimate_raw_content_tokens(reasoning);
+    }
+    if let Some(ref name) = msg.name {
+        total += estimate_raw_content_tokens(name);
+    }
+    if let Some(ref tool_call_id) = msg.tool_call_id {
+        total += estimate_raw_content_tokens(tool_call_id);
+    }
+    if let Some(ref tool_calls) = msg.tool_calls {
+        for call in tool_calls {
+            total += 10;
+            total += estimate_raw_content_tokens(&call.id);
+            total += estimate_raw_content_tokens(&call.function.name);
+            total += estimate_raw_content_tokens(&call.function.arguments);
+        }
+    }
+    total
+}
+
+/// Estimate uncalibrated raw BPE tokens across a message slice.
+pub fn estimate_raw_messages_tokens(messages: &[crate::api::types::Message]) -> usize {
+    messages.iter().map(estimate_raw_message_tokens).sum()
+}
+
+/// Estimate uncalibrated raw BPE tokens across tool definitions.
+pub fn estimate_raw_tool_definitions_tokens(tools: &[crate::api::types::ToolDefinition]) -> usize {
+    let (backend_key, _) = TOKENIZER.current_backend_and_state();
+    let mut total = 0;
+    for tool in tools {
+        let schema_str = serde_json::to_string(&tool.function.parameters).unwrap_or_default();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        tool.function.name.hash(&mut hasher);
+        tool.function.description.hash(&mut hasher);
+        schema_str.hash(&mut hasher);
+        let key = (backend_key, hasher.finish());
+
+        if let Ok(cache) = RAW_TOOL_TOKEN_CACHE.lock() {
+            if let Some((n, d, s, cached)) = cache.get(&key) {
+                if n == &tool.function.name && d == &tool.function.description && s == &schema_str {
+                    total += *cached;
+                    continue;
+                }
+            }
+        }
+
+        let one = 10
+            + estimate_raw_content_tokens(&tool.function.name).max(1)
+            + estimate_raw_content_tokens(&tool.function.description).max(1)
+            + estimate_raw_content_tokens(&schema_str).max(1);
+        if let Ok(mut cache) = RAW_TOOL_TOKEN_CACHE.lock() {
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            cache.insert(
+                key,
+                (
+                    tool.function.name.clone(),
+                    tool.function.description.clone(),
+                    schema_str,
+                    one,
+                ),
+            );
+        }
+        total += one;
     }
     total
 }
@@ -390,29 +769,7 @@ pub fn estimate_tool_definitions_tokens(tools: &[crate::api::types::ToolDefiniti
 /// 350k context cap admitted ~385k actual server tokens).
 #[inline]
 pub fn estimate_content_tokens(content: &str) -> usize {
-    let key = (hash_content(content), content.len());
-
-    // Fast path: check the read-locked cache first.
-    if let Ok(cache) = TOKEN_CACHE.read() {
-        if let Some(&count) = cache.get(&key) {
-            return count;
-        }
-    }
-
-    // Cache miss — compute the token count (calibrated before caching, so
-    // the calibrated value — the only one callers ever see — is cached).
-    let count = apply_code_calibration(TOKENIZER.count(content), content);
-
-    // Store in cache (acquire write lock).
-    if let Ok(mut cache) = TOKEN_CACHE.write() {
-        // Simple eviction: clear when full rather than tracking LRU order.
-        if cache.len() >= MAX_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(key, count);
-    }
-
-    count
+    cached_raw_and_calibrated_tokens(content).1
 }
 
 /// Compute a fast 64-bit hash of the content string for cache keying.

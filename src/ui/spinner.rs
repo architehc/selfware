@@ -87,27 +87,37 @@ pub fn terminal_max_cols() -> usize {
 }
 
 /// Format and clamp a spinner line (`  {frame} {msg} ({elapsed:.1}s)`) so it
-/// never contains newlines and never exceeds `max_cols` visible characters.
+/// never contains newlines and never exceeds `max_cols` visible display columns.
 pub fn fit_spinner_line(frame: &str, msg: &str, elapsed_secs: f64, max_cols: usize) -> String {
-    let clean_msg = output::live::escape_controls_single_line(msg);
+    use unicode_width::UnicodeWidthStr;
+
+    let clean_msg =
+        crate::ui::components::frame_safe(&output::live::escape_controls_single_line(msg))
+            .into_owned();
     let prefix = format!("  {} ", frame);
     let suffix = format!(" ({:.1}s)", elapsed_secs);
-    let prefix_chars = output::live::strip_ansi(&prefix).chars().count();
-    let suffix_chars = suffix.chars().count();
-    let msg_chars = clean_msg.chars().count();
+    let prefix_cols = crate::ui::components::visible_width(&prefix);
+    let suffix_cols = UnicodeWidthStr::width(suffix.as_str());
+    let msg_cols = UnicodeWidthStr::width(clean_msg.as_str());
 
-    let budget = max_cols.max(prefix_chars + suffix_chars + 4);
-    let max_msg_chars = budget.saturating_sub(prefix_chars + suffix_chars);
+    if max_cols == 0 {
+        return String::new();
+    }
+    if max_cols <= prefix_cols + suffix_cols {
+        let raw = format!("{}{}{}", prefix, clean_msg, suffix);
+        return crate::ui::components::truncate_to_display_width(&raw, max_cols);
+    }
 
-    let fitted_msg = if msg_chars <= max_msg_chars {
+    let max_msg_cols = max_cols.saturating_sub(prefix_cols + suffix_cols);
+
+    let fitted_msg = if msg_cols <= max_msg_cols {
         clean_msg
-    } else if max_msg_chars <= 1 {
+    } else if max_msg_cols <= 1 {
         "…".to_string()
     } else {
-        let mut s: String = clean_msg.chars().take(max_msg_chars - 1).collect();
-        s = s.trim_end().to_string();
-        s.push('…');
-        s
+        let truncated =
+            crate::ui::components::truncate_to_display_width(&clean_msg, max_msg_cols - 1);
+        format!("{}…", truncated.trim_end())
     };
 
     format!("{}{}{}", prefix, fitted_msg, suffix)
@@ -155,7 +165,7 @@ impl TerminalSpinner {
             let mut tick: usize = 0;
 
             loop {
-                if stop.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Acquire) {
                     break;
                 }
 
@@ -169,6 +179,9 @@ impl TerminalSpinner {
                     let _lock = output::OUTPUT_LOCK
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
+                    if stop.load(Ordering::Acquire) || output::should_suppress_output() {
+                        break;
+                    }
                     print!("\r\x1b[2K{}", line);
                     io::stdout().flush().ok();
                 }
@@ -226,27 +239,22 @@ impl TerminalSpinner {
 
     /// Stop the spinner and print a final line with icon
     fn stop_with_icon(mut self, icon: &str, message: &str) {
-        self.stop_signal.store(true, Ordering::Relaxed);
+        let _lock = output::OUTPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.stop_signal.store(true, Ordering::Release);
 
         if let Some(handle) = self.handle.take() {
             handle.abort();
-            // Small sleep to let abort propagate
-            std::thread::sleep(std::time::Duration::from_millis(10));
         }
 
         if !output::should_suppress_output() && !output::is_compact() && io::stdout().is_terminal()
         {
             let elapsed = self.start_time.elapsed().as_secs_f64();
-            let _lock = output::OUTPUT_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let escaped = output::live::escape_controls_single_line(message);
+            let clean = crate::ui::components::frame_safe(&escaped);
             print!("\r\x1b[2K");
-            println!(
-                "  {} {} ({:.1}s)",
-                icon,
-                output::live::escape_controls_single_line(message),
-                elapsed
-            );
+            println!("  {} {} ({:.1}s)", icon, clean, elapsed);
             io::stdout().flush().ok();
         }
     }
@@ -259,16 +267,23 @@ impl TerminalSpinner {
 
 impl Drop for TerminalSpinner {
     fn drop(&mut self) {
-        self.stop_signal.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
+        let _lock = output::OUTPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let was_running = !self.stop_signal.swap(true, Ordering::AcqRel);
+        let had_handle = if let Some(handle) = self.handle.take() {
             handle.abort();
-        }
-        // Clear the spinner line on drop
-        if !output::should_suppress_output() && !output::is_compact() && io::stdout().is_terminal()
+            true
+        } else {
+            false
+        };
+        // Clear the spinner line on drop only when the spinner had not already
+        // been stopped cleanly via stop_with_icon.
+        if (was_running || had_handle)
+            && !output::should_suppress_output()
+            && !output::is_compact()
+            && io::stdout().is_terminal()
         {
-            let _lock = output::OUTPUT_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
             print!("\r\x1b[2K");
             io::stdout().flush().ok();
         }

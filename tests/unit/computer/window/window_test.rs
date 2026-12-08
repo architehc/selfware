@@ -143,15 +143,19 @@ fn window_policy_defaults_to_unrestricted() {
     assert!(wm.policy().is_none());
     assert!(WindowManager::new().policy().is_none());
 
-    // An empty [computer.window_policy] block restricts nothing and scales
-    // nothing.
+    // An empty [computer.window_policy] block restricts nothing, scales
+    // nothing, and verifies post-move/resize geometry by default.
     let cfg: crate::config::ComputerConfig = toml::from_str("[window_policy]\n").unwrap();
     let p = cfg.window_policy.unwrap();
     assert_eq!(p, WindowPolicy::default());
     assert_eq!(p.request_scale, 1);
     assert!(p.owned_title_prefix.is_none());
     assert!(p.visible_region.is_none());
-    assert!(!p.verify_after_move);
+    assert!(p.verify_after_move);
+
+    let opt_out: crate::config::ComputerConfig =
+        toml::from_str("[window_policy]\nverify_after_move = false\n").unwrap();
+    assert!(!opt_out.window_policy.unwrap().verify_after_move);
 }
 
 #[test]
@@ -189,6 +193,12 @@ fn wmctrl_lg_geometry_is_extracted_for_the_target_id() {
         Some((3844, 100, 800, 600))
     );
     assert_eq!(window_geometry_from_wmctrl_lg(listing, 0xdeadbeef), None);
+    // Also works on `wmctrl -l -G` output without `-p` (8 columns)
+    let no_pid_listing = b"0x04600003  0 1920 800 1200 800 workstation sw-1: study\n";
+    assert_eq!(
+        window_geometry_from_wmctrl_lg(no_pid_listing, 0x04600003),
+        Some((1920, 800, 1200, 800))
+    );
     // Malformed lines must not poison the scan for the target.
     let garbled =
         b"garbage\n0x1  1 2 3 4 5 6 host title\n0x04600003  0 1 100 800 900 600 host sw-1\n";
@@ -197,6 +207,42 @@ fn wmctrl_lg_geometry_is_extracted_for_the_target_id() {
         Some((100, 800, 900, 600))
     );
     assert_eq!(window_geometry_from_wmctrl_lg(b"", 1), None);
+}
+
+#[test]
+fn wmctrl_column_parser_preserves_title_when_hostname_matches_hex_or_coords() {
+    // Previously `line.find(hostname)` matched `"0"` at byte 0 of `"0x04600003"`
+    // or `"a"` inside `"0x0a00001"`, corrupting the parsed window title and breaking
+    // `owned_title_prefix = "sw-"`.
+    let line = "0x04600003  0 12345 1920 800 1200 900 0 sw-study-1: cargo test";
+    let parsed = parse_wmctrl_line_with_geom(line).expect("valid wmctrl -lGp line");
+    assert_eq!(parsed.0, 0x04600003);
+    assert_eq!(parsed.1, 1920);
+    assert_eq!(parsed.2, 800);
+    assert_eq!(parsed.3, 1200);
+    assert_eq!(parsed.4, 900);
+    assert_eq!(parsed.5, "0");
+    assert_eq!(parsed.6, "sw-study-1: cargo test");
+    assert!(window_title_owned(Some("sw-"), parsed.6));
+
+    let no_geom = "0x0a000001  0 999 a Firefox — Mozilla";
+    let parsed_no_geom = parse_wmctrl_line_no_geom(no_geom).expect("valid wmctrl -lp line");
+    assert_eq!(parsed_no_geom.0, 0x0a000001);
+    assert_eq!(parsed_no_geom.1, "a");
+    assert_eq!(parsed_no_geom.2, "Firefox — Mozilla");
+    assert!(!window_title_owned(Some("sw-"), parsed_no_geom.2));
+}
+
+#[test]
+fn rollback_wmctrl_e_arg_scales_position_and_preserves_size() {
+    assert_eq!(
+        rollback_wmctrl_e_arg((1920, 800, 1400, 900), 2),
+        "0,960,400,1400,900"
+    );
+    assert_eq!(
+        rollback_wmctrl_e_arg((1920, 800, 1400, 900), 1),
+        "0,1920,800,1400,900"
+    );
 }
 
 #[test]
@@ -263,13 +309,21 @@ fn test_window_manager_default() {
     let _ = format!("{:?}", "WindowManager created");
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn test_escape_applescript_string() {
-    assert_eq!(
-        escape_applescript_string(r#"App "Name"\Test"#),
-        r#"App \"Name\"\\Test"#
-    );
+fn test_macos_focus_args_pass_app_name_via_argv_without_source_interpolation() {
+    let malicious = "Evil\"; do shell script \"id";
+    let args = build_macos_focus_args(malicious);
+    let sep = args
+        .iter()
+        .position(|a| a == "--")
+        .expect("argv separator '--' present");
+    for script_arg in &args[..sep] {
+        assert!(
+            !script_arg.contains("do shell script"),
+            "app name must never be interpolated into AppleScript source: {args:?}"
+        );
+    }
+    assert_eq!(args[sep + 1], malicious);
 }
 
 #[test]
@@ -289,9 +343,33 @@ fn test_display_server_equality() {
 #[tokio::test]
 async fn test_list_windows_does_not_panic() {
     let wm = WindowManager::new();
-    // Should not panic regardless of platform or available tools
+    // Should not panic regardless of platform; unsupported/headless platforms return Err honestly.
     let result = wm.list_windows().await;
+    #[cfg(target_os = "macos")]
     assert!(result.is_ok());
+    #[cfg(target_os = "linux")]
+    {
+        if wm.display_server() == DisplayServer::Unknown {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unknown display server"),
+                "headless Linux without DISPLAY/WAYLAND_DISPLAY must fail closed"
+            );
+        } else if let Err(err) = result {
+            let msg = err.to_string();
+            assert!(
+                msg.contains("wmctrl") || msg.contains("xdotool") || msg.contains("Wayland"),
+                "Linux tool failure must name failed backend: {msg}"
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("not supported on this platform"));
 }
 
 #[tokio::test]
@@ -345,10 +423,27 @@ async fn test_is_available_does_not_panic() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_linux_list_windows_graceful() {
-    // Unit test for graceful degradation - should always succeed
+    // Headless Unknown display server must fail closed with an honest error, never silent Ok(vec![]).
+    let headless_wm = WindowManager {
+        display_server: DisplayServer::Unknown,
+        policy: None,
+    };
+    let headless_err = headless_wm
+        .list_windows()
+        .await
+        .expect_err("unknown display server must fail closed")
+        .to_string();
+    assert!(
+        headless_err.contains("unknown display server"),
+        "{headless_err}"
+    );
+
+    // Host detection must not panic; if headless or missing tools, errors honestly.
     let wm = WindowManager::new();
     let result = wm.list_windows().await;
-    assert!(result.is_ok());
+    if wm.display_server() == DisplayServer::Unknown {
+        assert!(result.is_err());
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -383,11 +478,12 @@ async fn test_linux_window_operations_graceful() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_linux_policy_gates_every_mutating_op() {
-    // One ownership gate for move, resize, minimize and close alike
-    // (AGENTS.md Rule 5): an unlisted/unowned window is refused by each.
+    // One ownership gate for focus, move, resize, minimize and close alike
+    // (AGENTS.md Rule 5 & Rule 6): an unlisted/unowned window is refused by each.
     let wm = WindowManager::with_policy(Some(rule6_policy()));
     let id = WindowId(0xdead_beef_u64);
     for result in [
+        wm.focus_window(&id).await,
         wm.move_window(&id, 1920, 800).await,
         wm.resize_window(&id, 800, 600).await,
         wm.minimize_window(&id).await,
@@ -432,14 +528,11 @@ mod macos {
 
     #[test]
     fn test_app_name_quoting_in_scripts() {
-        // Test that app names with quotes are properly escaped
-        let app_name = r#"My "App" Name"#;
-        let expected = r#"My \"App\" Name"#;
-        assert_eq!(app_name.replace('"', "\\\""), expected);
-
-        // Test normal app name (no change)
-        let app_name = "Safari";
-        assert_eq!(app_name.replace('"', "\\\""), "Safari");
+        let app_name = r#"My "App"; do shell script "id""#;
+        let args = build_macos_focus_args(app_name);
+        let sep = args.iter().position(|a| a == "--").unwrap();
+        assert!(args[..sep].iter().all(|s| !s.contains("My \"App\"")));
+        assert_eq!(args[sep + 1], app_name);
     }
 
     #[tokio::test]
@@ -556,4 +649,436 @@ async fn test_launch_app_rejects_invalid_and_nonexistent_app() {
         missing_err.contains("Failed to launch") || missing_err.contains("not found"),
         "{missing_err}"
     );
+}
+
+#[test]
+fn wmctrl_lg_numeric_hostname_does_not_shift_geometry_columns() {
+    // 8-column `wmctrl -l -G` output (no `-p`) with a numeric container/host ID `"12345"`:
+    // previously `parts.len() >= 8` misinterpreted `(y, w, h, hostname)` as `(x, y, w, h)`.
+    let lg_numeric_host = b"0x04600003  0 1920 800 1200 900 12345 sw-1\n";
+    assert_eq!(
+        window_geometry_from_wmctrl_lg(lg_numeric_host, 0x04600003),
+        Some((1920, 800, 1200, 900))
+    );
+
+    // 9-column `wmctrl -l -G -p` output with numeric hostname `"0"`:
+    let lgp_numeric_host = b"0x04600003  0 99999 1920 800 1200 900 0 sw-1\n";
+    assert_eq!(
+        window_geometry_from_wmctrl_lgp(lgp_numeric_host, 0x04600003),
+        Some((1920, 800, 1200, 900))
+    );
+    assert_eq!(
+        window_geometry_from_wmctrl_lg(lgp_numeric_host, 0x04600003),
+        Some((1920, 800, 1200, 900))
+    );
+}
+
+struct MockLinuxOps {
+    windows: std::sync::Mutex<Vec<WindowInfo>>,
+    maximized: std::sync::atomic::AtomicBool,
+    unmaximized_geom: (i32, i32, u32, u32),
+    verify_queue: std::sync::Mutex<std::collections::VecDeque<(i32, i32, u32, u32)>>,
+    wmctrl_e_calls: std::sync::Mutex<Vec<String>>,
+    restore_maximized_count: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl LinuxWindowOps for MockLinuxOps {
+    async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+        Ok(self.windows.lock().unwrap().clone())
+    }
+
+    async fn is_window_maximized(&self, _id: u64) -> bool {
+        self.maximized.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn clear_maximized(&self, _id: u64) {
+        self.maximized
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    async fn restore_maximized(&self, _id: u64) {
+        self.maximized
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.restore_maximized_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    async fn wmctrl_move_resize(&self, _id: u64, e_arg: &str) -> bool {
+        self.wmctrl_e_calls.lock().unwrap().push(e_arg.to_string());
+        true
+    }
+
+    async fn xdotool_move(&self, _id: u64, _x: i32, _y: i32) -> Result<()> {
+        Ok(())
+    }
+
+    async fn xdotool_resize(&self, _id: u64, _width: u32, _height: u32) -> Result<()> {
+        Ok(())
+    }
+
+    async fn verify_placement(&self, _id: u64) -> Result<Option<(i32, i32, u32, u32)>> {
+        let mut q = self.verify_queue.lock().unwrap();
+        if let Some(next) = q.pop_front() {
+            return Ok(Some(next));
+        }
+        Ok(Some(self.unmaximized_geom))
+    }
+
+    async fn focus_raw(&self, _id: u64) -> Result<()> {
+        Ok(())
+    }
+
+    async fn minimize_raw(&self, _id: u64) -> Result<()> {
+        Ok(())
+    }
+
+    async fn close_raw(&self, _id: u64) -> Result<()> {
+        Ok(())
+    }
+
+    async fn sleep_poll(&self) {}
+}
+
+#[tokio::test]
+async fn linux_ops_ownership_gates_focus_move_resize_minimize_and_close() {
+    let policy = rule6_policy();
+    let ops = MockLinuxOps {
+        windows: std::sync::Mutex::new(vec![
+            WindowInfo {
+                id: WindowId(0x10),
+                title: "Firefox".to_string(),
+                app_name: "firefox".to_string(),
+                x: 1920,
+                y: 800,
+                width: 1200,
+                height: 800,
+                is_focused: false,
+                is_minimized: false,
+            },
+            WindowInfo {
+                id: WindowId(0x20),
+                title: "sw-study-1".to_string(),
+                app_name: "gnome-terminal".to_string(),
+                x: 1920,
+                y: 800,
+                width: 1200,
+                height: 800,
+                is_focused: false,
+                is_minimized: false,
+            },
+        ]),
+        maximized: std::sync::atomic::AtomicBool::new(false),
+        unmaximized_geom: (1920, 800, 1200, 800),
+        verify_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        wmctrl_e_calls: std::sync::Mutex::new(Vec::new()),
+        restore_maximized_count: std::sync::atomic::AtomicUsize::new(0),
+    };
+
+    let unowned = WindowId(0x10);
+    for res in [
+        linux_focus_window_with_ops(Some(&policy), &ops, &unowned).await,
+        linux_move_window_with_ops(Some(&policy), &ops, &unowned, 1920, 800).await,
+        linux_resize_window_with_ops(Some(&policy), &ops, &unowned, 1000, 700).await,
+        linux_minimize_window_with_ops(Some(&policy), &ops, &unowned).await,
+        linux_close_window_with_ops(Some(&policy), &ops, &unowned).await,
+    ] {
+        assert!(res.is_err(), "unowned Firefox window must be rejected");
+    }
+
+    let owned = WindowId(0x20);
+    assert!(linux_focus_window_with_ops(Some(&policy), &ops, &owned)
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn linux_move_unmaximizes_fullscreen_window_scales_mutter_and_settles_past_stale_frame() {
+    let policy = rule6_policy();
+    // Window starts maximized at (0, 768) 7680x2160; once unmaximized it is 1600x1000.
+    // During post-move settlement:
+    // - poll 0..1: unmaximize probe settles on (400, 800, 1600, 1000)
+    // - poll 0 after move to (0, 768): stale out-of-region frame (0, 740, 1600, 1000) within 64px!
+    // - poll 1 after move: settled inside region at (0, 768, 1600, 1000)
+    let queue = std::collections::VecDeque::from([
+        (400, 800, 1600, 1000),
+        (400, 800, 1600, 1000),
+        (1920, 740, 1600, 1000),
+        (1920, 768, 1600, 1000),
+    ]);
+    let ops = MockLinuxOps {
+        windows: std::sync::Mutex::new(vec![WindowInfo {
+            id: WindowId(0x42),
+            title: "sw-worker-1".to_string(),
+            app_name: "kitty".to_string(),
+            x: 0,
+            y: 768,
+            width: 7680,
+            height: 2160,
+            is_focused: true,
+            is_minimized: false,
+        }]),
+        maximized: std::sync::atomic::AtomicBool::new(true),
+        unmaximized_geom: (0, 768, 1600, 1000),
+        verify_queue: std::sync::Mutex::new(queue),
+        wmctrl_e_calls: std::sync::Mutex::new(Vec::new()),
+        restore_maximized_count: std::sync::atomic::AtomicUsize::new(0),
+    };
+
+    linux_move_window_with_ops(Some(&policy), &ops, &WindowId(0x42), 1920, 768)
+        .await
+        .expect("maximized sw-* window must unmaximize, halve request_scale=2, and settle cleanly");
+
+    assert!(!ops.maximized.load(std::sync::atomic::Ordering::SeqCst));
+    let calls = ops.wmctrl_e_calls.lock().unwrap().clone();
+    assert_eq!(calls, vec!["0,960,384,-1,-1"]);
+}
+
+#[tokio::test]
+async fn linux_move_rolls_back_scaled_position_on_persistent_mutter_violation() {
+    let policy = rule6_policy();
+    // Mutter stubbornly reports y=0 (above visible y_min=768) across all settlement polls
+    let mut bad_polls = std::collections::VecDeque::new();
+    for _ in 0..8 {
+        bad_polls.push_back((1920, 0, 1400, 900));
+    }
+    let ops = MockLinuxOps {
+        windows: std::sync::Mutex::new(vec![WindowInfo {
+            id: WindowId(0x77),
+            title: "sw-study-2".to_string(),
+            app_name: "alacritty".to_string(),
+            x: 1920,
+            y: 800,
+            width: 1400,
+            height: 900,
+            is_focused: true,
+            is_minimized: false,
+        }]),
+        maximized: std::sync::atomic::AtomicBool::new(true),
+        unmaximized_geom: (1920, 0, 1400, 900),
+        verify_queue: std::sync::Mutex::new(bad_polls),
+        wmctrl_e_calls: std::sync::Mutex::new(Vec::new()),
+        restore_maximized_count: std::sync::atomic::AtomicUsize::new(0),
+    };
+
+    let err = linux_move_window_with_ops(Some(&policy), &ops, &WindowId(0x77), 2400, 900)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("restored prior position"), "{err}");
+
+    let calls = ops.wmctrl_e_calls.lock().unwrap().clone();
+    assert_eq!(
+        calls.last().map(String::as_str),
+        Some("0,960,400,1400,900"),
+        "rollback must halve (orig_x=1920, orig_y=800) to (960, 400) while keeping 1400x900"
+    );
+    assert_eq!(
+        ops.restore_maximized_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+#[tokio::test]
+async fn linux_move_and_resize_reject_stale_unchanged_geometry_and_roll_back() {
+    let policy = rule6_policy();
+    // 1. Stale in-region pre-move coordinates `(1920, 800, 1200, 800)` repeated across
+    //    all polls when moving to `(400, 900)` must NOT be accepted on poll_idx >= 1!
+    let mut stale_move_polls = std::collections::VecDeque::new();
+    for _ in 0..16 {
+        stale_move_polls.push_back((1920, 800, 1200, 800));
+    }
+    let move_ops = MockLinuxOps {
+        windows: std::sync::Mutex::new(vec![WindowInfo {
+            id: WindowId(0x88),
+            title: "sw-stale-move".to_string(),
+            app_name: "kitty".to_string(),
+            x: 1920,
+            y: 800,
+            width: 1200,
+            height: 800,
+            is_focused: true,
+            is_minimized: false,
+        }]),
+        maximized: std::sync::atomic::AtomicBool::new(false),
+        unmaximized_geom: (1920, 800, 1200, 800),
+        verify_queue: std::sync::Mutex::new(stale_move_polls),
+        wmctrl_e_calls: std::sync::Mutex::new(Vec::new()),
+        restore_maximized_count: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let move_err = linux_move_window_with_ops(Some(&policy), &move_ops, &WindowId(0x88), 400, 900)
+        .await
+        .expect_err("stale pre-move frame must fail verification and roll back");
+    assert!(move_err.to_string().contains("restored prior position"));
+    assert_eq!(
+        move_ops
+            .wmctrl_e_calls
+            .lock()
+            .unwrap()
+            .last()
+            .map(String::as_str),
+        Some("0,960,400,1200,800")
+    );
+
+    // 2. Stale pre-resize dimensions `(1200, 800)` when `800x600` was requested must
+    //    keep polling until deadline, fail, and roll back!
+    let mut stale_resize_polls = std::collections::VecDeque::new();
+    for _ in 0..8 {
+        stale_resize_polls.push_back((1920, 800, 1200, 800));
+    }
+    let resize_ops = MockLinuxOps {
+        windows: std::sync::Mutex::new(vec![WindowInfo {
+            id: WindowId(0x89),
+            title: "sw-stale-resize".to_string(),
+            app_name: "kitty".to_string(),
+            x: 1920,
+            y: 800,
+            width: 1200,
+            height: 800,
+            is_focused: true,
+            is_minimized: false,
+        }]),
+        maximized: std::sync::atomic::AtomicBool::new(false),
+        unmaximized_geom: (1920, 800, 1200, 800),
+        verify_queue: std::sync::Mutex::new(stale_resize_polls),
+        wmctrl_e_calls: std::sync::Mutex::new(Vec::new()),
+        restore_maximized_count: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let resize_err =
+        linux_resize_window_with_ops(Some(&policy), &resize_ops, &WindowId(0x89), 800, 600)
+            .await
+            .expect_err("unchanged size after resize must fail verification and roll back");
+    assert!(resize_err
+        .to_string()
+        .contains("did not reach requested size"));
+    assert_eq!(
+        resize_ops
+            .wmctrl_e_calls
+            .lock()
+            .unwrap()
+            .last()
+            .map(String::as_str),
+        Some("0,960,400,1200,800")
+    );
+}
+
+#[test]
+fn resolve_linux_window_listing_fails_closed_on_backend_or_display_errors_and_allows_empty_desktop()
+{
+    let x11_err = resolve_linux_window_listing(
+        DisplayServer::X11,
+        Some(Err(anyhow::anyhow!("wmctrl missing"))),
+        Some(Err(anyhow::anyhow!("xdotool missing"))),
+    )
+    .expect_err("X11 with both wmctrl and xdotool failing must fail closed")
+    .to_string();
+    assert!(
+        x11_err.contains("wmctrl") && x11_err.contains("xdotool"),
+        "{x11_err}"
+    );
+
+    let x11_fallback_empty = resolve_linux_window_listing(
+        DisplayServer::X11,
+        Some(Err(anyhow::anyhow!("wmctrl missing"))),
+        Some(Ok(Vec::new())),
+    )
+    .expect("real empty X11 desktop reported by xdotool must return Ok(empty)");
+    assert!(x11_fallback_empty.is_empty());
+
+    let wayland_err = resolve_linux_window_listing(
+        DisplayServer::Wayland,
+        Some(Err(anyhow::anyhow!("Cannot open display"))),
+        None,
+    )
+    .expect_err("Wayland wmctrl failure must fail closed")
+    .to_string();
+    assert!(
+        wayland_err.contains("Wayland") && wayland_err.contains("wmctrl"),
+        "{wayland_err}"
+    );
+
+    let unknown_err = resolve_linux_window_listing(DisplayServer::Unknown, None, None)
+        .expect_err("Unknown display server must fail closed")
+        .to_string();
+    assert!(
+        unknown_err.contains("unknown display server"),
+        "{unknown_err}"
+    );
+}
+
+#[tokio::test]
+async fn linux_move_waits_past_repeated_stale_maximized_polls_after_clear_maximized() {
+    let policy = rule6_policy();
+    // First two polls after `clear_maximized` still report the maximized 7680x2160 frame
+    // 25ms apart; polls 2..=3 report the restored 1600x1000 frame; post-move settles at (1920, 768).
+    let queue = std::collections::VecDeque::from([
+        (0, 768, 7680, 2160),
+        (0, 768, 7680, 2160),
+        (400, 800, 1600, 1000),
+        (400, 800, 1600, 1000),
+        (1920, 768, 1600, 1000),
+    ]);
+    let ops = MockLinuxOps {
+        windows: std::sync::Mutex::new(vec![WindowInfo {
+            id: WindowId(0x91),
+            title: "sw-unmax-slow".to_string(),
+            app_name: "kitty".to_string(),
+            x: 0,
+            y: 768,
+            width: 7680,
+            height: 2160,
+            is_focused: true,
+            is_minimized: false,
+        }]),
+        maximized: std::sync::atomic::AtomicBool::new(true),
+        unmaximized_geom: (1920, 768, 1600, 1000),
+        verify_queue: std::sync::Mutex::new(queue),
+        wmctrl_e_calls: std::sync::Mutex::new(Vec::new()),
+        restore_maximized_count: std::sync::atomic::AtomicUsize::new(0),
+    };
+
+    linux_move_window_with_ops(Some(&policy), &ops, &WindowId(0x91), 1920, 768)
+        .await
+        .expect("two stale maximized polls must not be treated as restored size");
+    assert_eq!(
+        ops.restore_maximized_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+#[tokio::test]
+async fn default_window_policy_and_none_policy_verify_move_and_resize_by_default() {
+    for policy_opt in [Some(WindowPolicy::default()), None] {
+        let mut stale_polls = std::collections::VecDeque::new();
+        for _ in 0..8 {
+            stale_polls.push_back((100, 100, 1200, 800));
+        }
+        let ops = MockLinuxOps {
+            windows: std::sync::Mutex::new(vec![WindowInfo {
+                id: WindowId(0x92),
+                title: "any-window".to_string(),
+                app_name: "xterm".to_string(),
+                x: 100,
+                y: 100,
+                width: 1200,
+                height: 800,
+                is_focused: true,
+                is_minimized: false,
+            }]),
+            maximized: std::sync::atomic::AtomicBool::new(false),
+            unmaximized_geom: (100, 100, 1200, 800),
+            verify_queue: std::sync::Mutex::new(stale_polls),
+            wmctrl_e_calls: std::sync::Mutex::new(Vec::new()),
+            restore_maximized_count: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let res =
+            linux_move_window_with_ops(policy_opt.as_ref(), &ops, &WindowId(0x92), 900, 500).await;
+        assert!(
+            res.is_err(),
+            "stale move must fail under default verification (policy={policy_opt:?})"
+        );
+    }
 }

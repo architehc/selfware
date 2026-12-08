@@ -55,7 +55,7 @@ pub struct Diagnostic {
 // ---------------------------------------------------------------------------
 
 /// Language identifier for LSP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Language {
     Rust,
     Python,
@@ -317,11 +317,26 @@ struct IndexingState {
     active_tokens: HashSet<String>,
     /// `experimental/serverStatus` said the server is not quiescent.
     server_busy: bool,
+    /// Number of `$/progress` streams that have completed (`end` received).
+    completed_progress_streams: usize,
+    /// `experimental/serverStatus` reported `quiescent: true` at least once.
+    quiescent_reported: bool,
+    /// Server processes `didOpen` synchronously in-band (e.g. `selfware` LSP).
+    synchronous_open_ack: bool,
 }
+
+type WorkspaceSymbolsParsed = (Vec<(SymbolInfo, Option<Location>)>, bool, Option<usize>);
 
 impl IndexingState {
     fn is_indexing(&self) -> bool {
         !self.active_tokens.is_empty() || self.server_busy
+    }
+
+    fn has_settled_signal(&self) -> bool {
+        !self.is_indexing()
+            && (self.synchronous_open_ack
+                || self.quiescent_reported
+                || self.completed_progress_streams > 0)
     }
 
     /// Apply a `$/progress` notification's params.
@@ -341,19 +356,36 @@ impl IndexingState {
             }
             Some("end") => {
                 self.active_tokens.remove(&token);
+                self.completed_progress_streams = self.completed_progress_streams.saturating_add(1);
             }
             _ => {}
         }
     }
 }
 
-/// Result of an LSP query plus whether the server was still indexing when it
-/// was produced. An EMPTY value with `still_indexing` is NOT a confirmed
-/// "nothing found" (Rule 3): the index may simply not cover it yet.
+/// Result of an LSP query plus indexing, open-verification, and truncation metadata.
+///
+/// An EMPTY value with `still_indexing` or `unverified_open` is NOT a confirmed
+/// "nothing found" (Rule 3): the server may not have indexed the document yet.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LspQueryOutcome<T> {
     pub value: T,
     pub still_indexing: bool,
+    pub truncated: bool,
+    pub total_matches: Option<usize>,
+    pub unverified_open: bool,
+}
+
+impl<T> LspQueryOutcome<T> {
+    pub fn new(value: T, still_indexing: bool) -> Self {
+        Self {
+            value,
+            still_indexing,
+            truncated: false,
+            total_matches: None,
+            unverified_open: false,
+        }
+    }
 }
 
 /// Run `query`; if it comes back empty while the server is indexing, wait (at
@@ -371,10 +403,7 @@ where
 {
     let first = query().await?;
     if !is_empty(&first) || !is_indexing() {
-        return Ok(LspQueryOutcome {
-            still_indexing: is_indexing(),
-            value: first,
-        });
+        return Ok(LspQueryOutcome::new(first, is_indexing()));
     }
     debug!("LSP query empty while the server is indexing; waiting up to {max_wait:?}");
     let deadline = tokio::time::Instant::now() + max_wait;
@@ -386,10 +415,7 @@ where
         tokio::time::sleep((deadline - now).min(Duration::from_millis(100))).await;
     }
     let second = query().await?;
-    Ok(LspQueryOutcome {
-        still_indexing: is_indexing(),
-        value: second,
-    })
+    Ok(LspQueryOutcome::new(second, is_indexing()))
 }
 
 // ---------------------------------------------------------------------------
@@ -701,10 +727,11 @@ impl LspServerConnection {
             } else if method == "experimental/serverStatus" {
                 if let Some(params) = msg.get("params") {
                     if let Some(quiescent) = params.get("quiescent").and_then(|q| q.as_bool()) {
-                        indexing
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .server_busy = !quiescent;
+                        let mut st = indexing.lock().unwrap_or_else(|p| p.into_inner());
+                        st.server_busy = !quiescent;
+                        if quiescent {
+                            st.quiescent_reported = true;
+                        }
                     }
                 }
             }
@@ -718,6 +745,23 @@ impl LspServerConnection {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .is_indexing()
+    }
+
+    /// Check whether the server has acknowledged opening/analyzing `uri` or
+    /// settled workspace indexing after opening.
+    async fn has_settled_open(&self, uri: &str) -> bool {
+        if self.is_indexing() {
+            return false;
+        }
+        let settled_signal = self
+            .indexing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .has_settled_signal();
+        if settled_signal {
+            return true;
+        }
+        self.diagnostics.lock().await.contains_key(uri)
     }
 
     /// The recorded fatal cause, if the connection is dead.
@@ -956,6 +1000,17 @@ impl LspServerConnection {
         });
 
         let result = self.request("initialize", params).await?;
+        if result
+            .get("serverInfo")
+            .and_then(|info| info.get("name"))
+            .and_then(Value::as_str)
+            == Some("selfware")
+        {
+            self.indexing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .synchronous_open_ack = true;
+        }
 
         // Send initialized notification
         self.notify("initialized", serde_json::json!({})).await?;
@@ -1528,18 +1583,19 @@ impl LspClient {
 
     /// Validate that a server-returned location resolves inside the workspace
     /// root, avoids private discovery trees, and passes the workspace path
-    /// safety gate.
-    fn filter_trusted_locations(&self, locations: Vec<Location>) -> Vec<Location> {
+    /// safety gate, returning `(trusted_locations, filtered_out_count)`.
+    fn filter_trusted_locations_counted(&self, locations: Vec<Location>) -> (Vec<Location>, usize) {
+        let input_len = locations.len();
         if locations.is_empty() {
-            return locations;
+            return (locations, 0);
         }
         let Ok(root_canon) = std::fs::canonicalize(&self.project_root) else {
-            return Vec::new();
+            return (Vec::new(), input_len);
         };
         if crate::safety::source_context::path_contains_private_discovery_state(&self.project_root)
             || crate::safety::source_context::path_contains_private_discovery_state(&root_canon)
         {
-            return Vec::new();
+            return (Vec::new(), input_len);
         }
 
         let safety = match &self.safety_config {
@@ -1569,7 +1625,7 @@ impl LspClient {
             crate::safety::path_validator::PathValidator::new(&safety, root_canon.clone());
         let checker = crate::safety::SafetyChecker::with_working_dir(&safety, root_canon.clone());
 
-        locations
+        let kept: Vec<Location> = locations
             .into_iter()
             .filter(|loc| {
                 let raw_path = Path::new(&loc.file);
@@ -1605,39 +1661,61 @@ impl LspClient {
                 validator.validate(&rel.to_string_lossy()).is_ok()
                     && validator.validate(&canon.to_string_lossy()).is_ok()
             })
-            .collect()
+            .collect();
+        let dropped = input_len.saturating_sub(kept.len());
+        (kept, dropped)
     }
 
-    /// Filter parsed LSP symbols using [`Self::filter_trusted_locations`] for any
-    /// entry carrying a `location` (such as `SymbolInformation` / `WorkspaceSymbol`).
-    /// When `require_location` is true (`workspace/symbol`), symbols lacking a valid
-    /// trusted location are dropped.
-    fn filter_trusted_symbols(
+    /// Validate that a server-returned location resolves inside the workspace
+    /// root, avoids private discovery trees, and passes the workspace path
+    /// safety gate.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn filter_trusted_locations(&self, locations: Vec<Location>) -> Vec<Location> {
+        self.filter_trusted_locations_counted(locations).0
+    }
+
+    fn filter_trusted_symbols_with_locations_counted(
         &self,
         items: Vec<(SymbolInfo, Option<Location>)>,
         require_location: bool,
-    ) -> Vec<SymbolInfo> {
-        items
+    ) -> (Vec<(SymbolInfo, Option<Location>)>, usize) {
+        let input_len = items.len();
+        let kept: Vec<(SymbolInfo, Option<Location>)> = items
             .into_iter()
             .filter_map(|(symbol, loc)| match loc {
                 Some(location) => {
-                    (!self.filter_trusted_locations(vec![location]).is_empty()).then_some(symbol)
+                    let mut accepted = self.filter_trusted_locations_counted(vec![location]).0;
+                    accepted.pop().map(|valid_loc| (symbol, Some(valid_loc)))
                 }
                 None if require_location => None,
-                None => Some(symbol),
+                None => Some((symbol, None)),
             })
-            .collect()
+            .collect();
+        let dropped = input_len.saturating_sub(kept.len());
+        (kept, dropped)
+    }
+
+    fn filter_trusted_symbols_counted(
+        &self,
+        items: Vec<(SymbolInfo, Option<Location>)>,
+        require_location: bool,
+    ) -> (Vec<SymbolInfo>, usize) {
+        let (kept, dropped) =
+            self.filter_trusted_symbols_with_locations_counted(items, require_location);
+        (kept.into_iter().map(|(sym, _)| sym).collect(), dropped)
     }
 
     /// Issue a position-based location request (`definition`, `references`,
-    /// `implementation`) with indexing settling.
-    async fn location_query(
+    /// `implementation`) with indexing settling, open-document verification,
+    /// and workspace trust filtering.
+    async fn verified_location_query(
         &self,
         conn: &Arc<LspServerConnection>,
+        uri: &str,
         method: &'static str,
         params: Value,
     ) -> Result<LspQueryOutcome<Vec<Location>>> {
-        let mut outcome = self
+        let initial = self
             .settled(conn, Vec::is_empty, || {
                 let conn = Arc::clone(conn);
                 let params = params.clone();
@@ -1647,14 +1725,28 @@ impl LspClient {
                 }
             })
             .await?;
-        outcome.value = self.filter_trusted_locations(outcome.value);
-        Ok(outcome)
+        let mut verified = self
+            .verify_open_outcome(conn, uri, initial, Vec::is_empty, || {
+                let conn = Arc::clone(conn);
+                let params = params.clone();
+                async move {
+                    let result = conn.request(method, params).await?;
+                    Self::parse_locations(&result)
+                }
+            })
+            .await?;
+        let (trusted, filtered_out) = self.filter_trusted_locations_counted(verified.value);
+        verified.value = trusted;
+        if filtered_out > 0 {
+            verified.truncated = true;
+        }
+        Ok(verified)
     }
 
     /// Go to the definition of the symbol at the given position.
     ///
-    /// `still_indexing` on an empty outcome means "not found YET", not a
-    /// confirmed absence.
+    /// `still_indexing` / `unverified_open` on an empty outcome means "not found YET",
+    /// not a confirmed absence.
     pub async fn goto_definition(
         &self,
         file: &str,
@@ -1664,7 +1756,6 @@ impl LspClient {
         let local_path = Self::uri_to_path(file);
         let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
-        let conn = self.connection_for(lang).await?;
 
         let content = crate::tools::file::read_to_string_capped_async(
             Path::new(&local_path),
@@ -1672,14 +1763,18 @@ impl LspClient {
         )
         .await
         .with_context(|| format!("Failed to read '{}' for LSP goto_definition", file))?;
+
+        let conn = self.connection_for(lang).await?;
+        let uri = Self::file_uri(&local_path);
         self.did_open(&local_path, &content).await?;
 
         let outcome = self
-            .location_query(
+            .verified_location_query(
                 &conn,
+                &uri,
                 "textDocument/definition",
                 serde_json::json!({
-                    "textDocument": { "uri": Self::file_uri(&local_path) },
+                    "textDocument": { "uri": uri.clone() },
                     "position": { "line": line, "character": col }
                 }),
             )
@@ -1690,10 +1785,55 @@ impl LspClient {
         outcome
     }
 
+    /// Settle an empty post-`didOpen` outcome against server open/indexing signals.
+    async fn verify_open_outcome<T, Q, Fut>(
+        &self,
+        conn: &Arc<LspServerConnection>,
+        uri: &str,
+        mut outcome: LspQueryOutcome<T>,
+        is_empty: impl Fn(&T) -> bool,
+        mut retry_query: Q,
+    ) -> Result<LspQueryOutcome<T>>
+    where
+        Q: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        if !is_empty(&outcome.value) || outcome.still_indexing || conn.has_settled_open(uri).await {
+            return Ok(outcome);
+        }
+
+        let grace = self.indexing_wait.min(Duration::from_millis(250));
+        let deadline = tokio::time::Instant::now() + grace;
+        let mut saw_activity = false;
+        while tokio::time::Instant::now() < deadline {
+            if conn.is_indexing() || conn.has_settled_open(uri).await {
+                saw_activity = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        if saw_activity {
+            let retried = self.settled(conn, &is_empty, &mut retry_query).await?;
+            outcome = retried;
+        }
+
+        if is_empty(&outcome.value) && !outcome.still_indexing && !conn.has_settled_open(uri).await
+        {
+            if conn.is_indexing() {
+                outcome.still_indexing = true;
+            } else {
+                outcome.unverified_open = true;
+            }
+        }
+
+        Ok(outcome)
+    }
+
     /// Find all references to the symbol at the given position.
     ///
-    /// `still_indexing` on an empty outcome means "0 references found SO
-    /// FAR", not a confirmed zero.
+    /// `still_indexing` / `unverified_open` on an empty outcome means "0
+    /// references found SO FAR", not a confirmed zero.
     pub async fn find_references(
         &self,
         file: &str,
@@ -1704,17 +1844,15 @@ impl LspClient {
         let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
         let conn = self.connection_for(lang).await?;
+        let uri = Self::file_uri(&local_path);
+        let params = serde_json::json!({
+            "textDocument": { "uri": uri.clone() },
+            "position": { "line": line, "character": col },
+            "context": { "includeDeclaration": true }
+        });
 
-        self.location_query(
-            &conn,
-            "textDocument/references",
-            serde_json::json!({
-                "textDocument": { "uri": Self::file_uri(&local_path) },
-                "position": { "line": line, "character": col },
-                "context": { "includeDeclaration": true }
-            }),
-        )
-        .await
+        self.verified_location_query(&conn, &uri, "textDocument/references", params)
+            .await
     }
 
     /// List all symbols in a document.
@@ -1723,23 +1861,44 @@ impl LspClient {
         let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
         let conn = self.connection_for(lang).await?;
+        let uri = Self::file_uri(&local_path);
         let params = serde_json::json!({
-            "textDocument": { "uri": Self::file_uri(&local_path) }
+            "textDocument": { "uri": uri.clone() }
         });
 
+        let is_doc_empty = |(items, truncated): &(Vec<(SymbolInfo, Option<Location>)>, bool)| {
+            items.is_empty() && !*truncated
+        };
         let outcome = self
-            .settled(&conn, Vec::is_empty, || {
+            .settled(&conn, is_doc_empty, || {
                 let conn = Arc::clone(&conn);
                 let params = params.clone();
                 async move {
                     let result = conn.request("textDocument/documentSymbol", params).await?;
-                    Self::parse_symbols_with_locations(&result)
+                    let (items, truncated, _) = Self::parse_workspace_symbols(&result)?;
+                    Ok((items, truncated))
                 }
             })
             .await?;
+        let verified = self
+            .verify_open_outcome(&conn, &uri, outcome, is_doc_empty, || {
+                let conn = Arc::clone(&conn);
+                let params = params.clone();
+                async move {
+                    let result = conn.request("textDocument/documentSymbol", params).await?;
+                    let (items, truncated, _) = Self::parse_workspace_symbols(&result)?;
+                    Ok((items, truncated))
+                }
+            })
+            .await?;
+        let (raw_items, server_truncated) = verified.value;
+        let (trusted, filtered_out) = self.filter_trusted_symbols_counted(raw_items, false);
         Ok(LspQueryOutcome {
-            value: self.filter_trusted_symbols(outcome.value, false),
-            still_indexing: outcome.still_indexing,
+            value: trusted,
+            still_indexing: verified.still_indexing,
+            truncated: verified.truncated || server_truncated || filtered_out > 0,
+            total_matches: verified.total_matches,
+            unverified_open: verified.unverified_open,
         })
     }
 
@@ -1754,12 +1913,23 @@ impl LspClient {
         let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
         let conn = self.connection_for(lang).await?;
+        let uri = Self::file_uri(&local_path);
         let params = serde_json::json!({
-            "textDocument": { "uri": Self::file_uri(&local_path) },
+            "textDocument": { "uri": uri.clone() },
             "position": { "line": line, "character": col }
         });
 
-        self.settled(&conn, Option::is_none, || {
+        let initial = self
+            .settled(&conn, Option::is_none, || {
+                let conn = Arc::clone(&conn);
+                let params = params.clone();
+                async move {
+                    let result = conn.request("textDocument/hover", params).await?;
+                    Ok(Self::parse_hover(&result))
+                }
+            })
+            .await?;
+        self.verify_open_outcome(&conn, &uri, initial, Option::is_none, || {
             let conn = Arc::clone(&conn);
             let params = params.clone();
             async move {
@@ -1814,65 +1984,236 @@ impl LspClient {
         Ok(diag_store.get(&uri).cloned().unwrap_or_default())
     }
 
-    /// `workspace/symbol` against one connection, with indexing settling.
-    async fn workspace_symbol_on(
+    /// Parse `workspace/symbol` results along with any server truncation metadata.
+    fn parse_workspace_symbols(value: &Value) -> Result<WorkspaceSymbolsParsed> {
+        if value.is_null() {
+            return Ok((vec![], false, None));
+        }
+
+        if let Some(obj) = value.as_object() {
+            let items_val = obj
+                .get("items")
+                .or_else(|| obj.get("symbols"))
+                .unwrap_or(&Value::Null);
+            let items = Self::parse_symbols_with_locations(items_val)?;
+            let truncated = obj
+                .get("truncated")
+                .or_else(|| obj.get("isIncomplete"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let total_matches = obj
+                .get("total_matches")
+                .or_else(|| obj.get("totalMatches"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            return Ok((items, truncated, total_matches));
+        }
+
+        let items = Self::parse_symbols_with_locations(value)?;
+        let mut truncated = false;
+        let mut total_matches = None;
+        if let Some(arr) = value.as_array() {
+            for entry in arr {
+                if let Some(data) = entry.get("data") {
+                    if data
+                        .get("truncated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        truncated = true;
+                    }
+                    if total_matches.is_none() {
+                        total_matches = data
+                            .get("total_matches")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as usize);
+                    }
+                }
+            }
+        }
+        Ok((items, truncated, total_matches))
+    }
+
+    /// `workspace/symbol` against one connection, preserving validated locations
+    /// for cross-server deduplication alongside trust-filter truncation.
+    async fn workspace_symbol_with_locations_on(
         &self,
         conn: &Arc<LspServerConnection>,
         query: &str,
-    ) -> Result<LspQueryOutcome<Vec<SymbolInfo>>> {
+    ) -> Result<LspQueryOutcome<Vec<(SymbolInfo, Option<Location>)>>> {
         let params = serde_json::json!({ "query": query });
         let outcome = self
-            .settled(conn, Vec::is_empty, || {
-                let conn = Arc::clone(conn);
-                let params = params.clone();
-                async move {
-                    let result = conn.request("workspace/symbol", params).await?;
-                    Self::parse_symbols_with_locations(&result)
-                }
-            })
+            .settled(
+                conn,
+                |(items, truncated, _): &WorkspaceSymbolsParsed| items.is_empty() && !*truncated,
+                || {
+                    let conn = Arc::clone(conn);
+                    let params = params.clone();
+                    async move {
+                        let result = conn.request("workspace/symbol", params).await?;
+                        Self::parse_workspace_symbols(&result)
+                    }
+                },
+            )
             .await?;
+        let (items, truncated, total_matches) = outcome.value;
+        let (trusted, filtered_out) =
+            self.filter_trusted_symbols_with_locations_counted(items, true);
         Ok(LspQueryOutcome {
-            value: self.filter_trusted_symbols(outcome.value, true),
+            value: trusted,
             still_indexing: outcome.still_indexing,
+            truncated: truncated || filtered_out > 0,
+            total_matches,
+            unverified_open: false,
         })
     }
 
-    /// Find workspace symbols matching a query string.
+    /// Find workspace symbols matching a query string across all active language
+    /// server connections (in deterministic `Language` order).
     pub async fn workspace_symbol(&self, query: &str) -> Result<LspQueryOutcome<Vec<SymbolInfo>>> {
-        // Try existing connections first.
-        let langs: Vec<Language> = {
+        let mut langs: Vec<Language> = {
             let conns = self.connections.lock().await;
-            conns.keys().cloned().collect()
+            conns.keys().copied().collect()
+        };
+        langs.sort();
+
+        let mut merged: Vec<SymbolInfo> = Vec::new();
+        let mut seen: HashSet<(String, String, String, u32, u32)> = HashSet::new();
+        let mut any_indexing = false;
+        let mut any_truncated = false;
+        let mut total_matches_sum = 0usize;
+        let mut saw_total_matches = false;
+        let mut missing_total_on_truncated = false;
+        let mut queried: HashSet<Language> = HashSet::new();
+        let mut succeeded_count = 0usize;
+        let mut had_error = false;
+        let mut first_error: Option<anyhow::Error> = None;
+
+        #[allow(clippy::too_many_arguments)]
+        fn record_outcome(
+            outcome: LspQueryOutcome<Vec<(SymbolInfo, Option<Location>)>>,
+            succeeded_count: &mut usize,
+            any_indexing: &mut bool,
+            any_truncated: &mut bool,
+            saw_total_matches: &mut bool,
+            total_matches_sum: &mut usize,
+            missing_total_on_truncated: &mut bool,
+            seen: &mut HashSet<(String, String, String, u32, u32)>,
+            merged: &mut Vec<SymbolInfo>,
+        ) {
+            *succeeded_count += 1;
+            *any_indexing |= outcome.still_indexing;
+            *any_truncated |= outcome.truncated;
+            match outcome.total_matches {
+                Some(n) => {
+                    *saw_total_matches = true;
+                    *total_matches_sum = total_matches_sum.saturating_add(n);
+                }
+                None => {
+                    if outcome.truncated {
+                        *missing_total_on_truncated = true;
+                    } else {
+                        *total_matches_sum = total_matches_sum.saturating_add(outcome.value.len());
+                    }
+                }
+            }
+            for (sym, loc) in outcome.value {
+                let file_key = loc.map(|l| l.file).unwrap_or_default();
+                let key = (
+                    file_key,
+                    sym.name.clone(),
+                    sym.kind.clone(),
+                    sym.line,
+                    sym.column,
+                );
+                if seen.insert(key) {
+                    merged.push(sym);
+                }
+            }
+        }
+
+        for lang in langs {
+            match self.connection_for(lang).await {
+                Ok(conn) => {
+                    queried.insert(lang);
+                    match self.workspace_symbol_with_locations_on(&conn, query).await {
+                        Ok(outcome) => record_outcome(
+                            outcome,
+                            &mut succeeded_count,
+                            &mut any_indexing,
+                            &mut any_truncated,
+                            &mut saw_total_matches,
+                            &mut total_matches_sum,
+                            &mut missing_total_on_truncated,
+                            &mut seen,
+                            &mut merged,
+                        ),
+                        Err(err) => {
+                            had_error = true;
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    had_error = true;
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+
+        if succeeded_count == 0 {
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+        } else if had_error {
+            any_truncated = true;
+        }
+
+        // If nothing matched yet, also probe the workspace's dominant language if not yet queried.
+        if merged.is_empty() && !any_truncated {
+            if let Some(lang) = detect_dominant_language(&self.project_root).await {
+                if !queried.contains(&lang) {
+                    match self.connection_for(lang).await {
+                        Ok(conn) => {
+                            match self.workspace_symbol_with_locations_on(&conn, query).await {
+                                Ok(outcome) => record_outcome(
+                                    outcome,
+                                    &mut succeeded_count,
+                                    &mut any_indexing,
+                                    &mut any_truncated,
+                                    &mut saw_total_matches,
+                                    &mut total_matches_sum,
+                                    &mut missing_total_on_truncated,
+                                    &mut seen,
+                                    &mut merged,
+                                ),
+                                Err(err) if succeeded_count == 0 => return Err(err),
+                                Err(_) => any_truncated = true,
+                            }
+                        }
+                        Err(err) if succeeded_count == 0 => return Err(err),
+                        Err(_) => any_truncated = true,
+                    }
+                }
+            }
+        }
+
+        let total_matches = if saw_total_matches && !missing_total_on_truncated && !had_error {
+            Some(total_matches_sum.max(merged.len()))
+        } else {
+            None
         };
 
-        let mut any_indexing = false;
-        let mut queried: HashSet<Language> = HashSet::new();
-        for lang in langs {
-            if let Ok(conn) = self.connection_for(lang).await {
-                queried.insert(lang);
-                let outcome = self.workspace_symbol_on(&conn, query).await?;
-                if !outcome.value.is_empty() {
-                    return Ok(outcome);
-                }
-                any_indexing |= outcome.still_indexing;
-            }
-        }
-
-        // Nothing yet — try (starting) a server for the dominant language.
-        if let Some(lang) = detect_dominant_language(&self.project_root).await {
-            if !queried.contains(&lang) {
-                let conn = self.connection_for(lang).await?;
-                let mut outcome = self.workspace_symbol_on(&conn, query).await?;
-                if outcome.value.is_empty() {
-                    outcome.still_indexing |= any_indexing;
-                }
-                return Ok(outcome);
-            }
-        }
-
         Ok(LspQueryOutcome {
-            value: vec![],
+            value: merged,
             still_indexing: any_indexing,
+            truncated: any_truncated,
+            total_matches,
+            unverified_open: false,
         })
     }
 
@@ -1886,7 +2227,6 @@ impl LspClient {
         let local_path = Self::uri_to_path(file);
         let lang = Language::from_path(&local_path)
             .ok_or_else(|| anyhow::anyhow!("Cannot detect language for: {}", file))?;
-        let conn = self.connection_for(lang).await?;
 
         let content = crate::tools::file::read_to_string_capped_async(
             Path::new(&local_path),
@@ -1894,14 +2234,18 @@ impl LspClient {
         )
         .await
         .with_context(|| format!("Failed to read '{}' for LSP goto_implementation", file))?;
+
+        let conn = self.connection_for(lang).await?;
+        let uri = Self::file_uri(&local_path);
         self.did_open(&local_path, &content).await?;
 
         let outcome = self
-            .location_query(
+            .verified_location_query(
                 &conn,
+                &uri,
                 "textDocument/implementation",
                 serde_json::json!({
-                    "textDocument": { "uri": Self::file_uri(&local_path) },
+                    "textDocument": { "uri": uri.clone() },
                     "position": { "line": line, "character": col }
                 }),
             )

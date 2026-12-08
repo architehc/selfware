@@ -47,6 +47,7 @@ pub mod knowledge;
 pub mod line_numbers;
 pub mod localize_issue;
 pub mod lsp_tools;
+pub mod mobile_tools;
 pub mod net_policy;
 pub mod package;
 pub mod page_controller;
@@ -58,6 +59,7 @@ pub mod pty_shell;
 pub mod screen_capture;
 pub mod search;
 pub mod shell_exec;
+pub mod subagent;
 pub mod task_focus;
 pub mod tool_search;
 pub mod vision;
@@ -91,6 +93,7 @@ pub use knowledge::{
     KnowledgeRelate, KnowledgeRemove, KnowledgeStats as KnowledgeStatsTool,
 };
 pub use localize_issue::LocalizeIssue;
+pub use mobile_tools::{MobileAppCompatAuditTool, MobileCapabilityMatrixTool};
 pub use package::{NpmInstall, NpmRun, NpmScripts, PipFreeze, PipInstall, PipList, YarnInstall};
 pub use page_controller::PageControlTool;
 pub use patch_apply::PatchApply;
@@ -99,6 +102,7 @@ pub use pty_shell::PtyShellTool;
 pub use screen_capture::ScreenCapture;
 pub use search::{GlobFind, SymbolSearch};
 pub use shell_exec::ShellExec;
+pub use subagent::SubagentTool;
 pub use task_focus::{classify_task, reorder_tools, TaskType};
 pub use tool_search::ToolSearchTool;
 pub use vision::{VisionAnalyze, VisionCompare};
@@ -110,10 +114,13 @@ pub struct PaginationInfo {
     pub offset: usize,
     /// Maximum characters returned in this page.
     pub limit: usize,
-    /// Total character count of the full output.
+    /// Total character count of the captured output buffer.
     pub total_chars: usize,
-    /// Whether more data is available beyond this page.
+    /// Whether more data is available beyond this page (or beyond the stream capture buffer).
     pub has_more: bool,
+    /// True if the underlying stream capture hit its byte ceiling before EOF.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capture_truncated: bool,
 }
 
 /// Truncate `output` at character boundaries, returning the page and pagination metadata.
@@ -132,6 +139,7 @@ pub fn truncate_with_pagination(
         limit,
         total_chars,
         has_more: consumed < total_chars,
+        capture_truncated: false,
     };
     (page, info)
 }
@@ -209,21 +217,250 @@ fn pattern_matches_sh_word(normalized: &str, pattern: &str) -> bool {
     false
 }
 
+/// Structured result of bounding a UTF-8 tool output string with head/tail preservation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TruncatedOutput {
+    /// Bounded UTF-8 output (either untouched or `head + marker + tail`).
+    pub text: String,
+    /// True if `output` exceeded the limit OR the upstream stream capture was truncated.
+    pub truncated: bool,
+    /// Total bytes of the original un-truncated stream (`max(output.len() as u64, upstream_total_bytes)`).
+    pub total_bytes: u64,
+    /// Total Unicode scalar values observed in `output`.
+    pub total_chars: usize,
+    /// Bytes omitted between the original stream and the kept head+tail slices.
+    pub omitted_bytes: u64,
+    /// Unicode scalar values omitted from `output` before inserting the marker.
+    pub omitted_chars: usize,
+}
+
+/// Bound `output` to `max_bytes` (`1/3` head + `2/3` tail on UTF-8 char boundaries) while
+/// preserving exact byte/char totals and upstream pipe-capture truncation honesty.
+pub fn truncate_output_meta(
+    output: &str,
+    max_bytes: usize,
+    upstream_total_bytes: u64,
+    upstream_truncated: bool,
+) -> TruncatedOutput {
+    let total_chars = output.chars().count();
+    let total_bytes = upstream_total_bytes.max(output.len() as u64);
+
+    if output.len() <= max_bytes {
+        if !upstream_truncated && total_bytes == output.len() as u64 {
+            return TruncatedOutput {
+                text: output.to_string(),
+                truncated: false,
+                total_bytes,
+                total_chars,
+                omitted_bytes: 0,
+                omitted_chars: 0,
+            };
+        }
+        let omitted_bytes = total_bytes.saturating_sub(output.len() as u64);
+        let text = if output.is_empty() {
+            format!("... [stream capture truncated, {total_bytes} total bytes] ...")
+        } else {
+            format!(
+                "{output}\n... [stream capture truncated at {} bytes, {total_bytes} total bytes] ...",
+                output.len()
+            )
+        };
+        return TruncatedOutput {
+            text,
+            truncated: true,
+            total_bytes,
+            total_chars,
+            omitted_bytes,
+            omitted_chars: 0,
+        };
+    }
+
+    if max_bytes == 0 {
+        return TruncatedOutput {
+            text: format!("... [truncated, {total_chars} total chars] ..."),
+            truncated: true,
+            total_bytes,
+            total_chars,
+            omitted_bytes: total_bytes,
+            omitted_chars: total_chars,
+        };
+    }
+
+    let head_len = max_bytes / 3;
+    let tail_len = max_bytes - head_len;
+
+    let mut head_end = head_len.min(output.len());
+    while head_end > 0 && !output.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+
+    let mut tail_start = output.len().saturating_sub(tail_len);
+    while tail_start < output.len() && !output.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start < head_end {
+        tail_start = head_end;
+    }
+
+    let kept_bytes = (head_end + (output.len() - tail_start)) as u64;
+    let kept_chars = output[..head_end].chars().count() + output[tail_start..].chars().count();
+    let omitted_bytes = total_bytes.saturating_sub(kept_bytes);
+    let omitted_chars = total_chars.saturating_sub(kept_chars);
+
+    let text = if upstream_truncated || total_bytes > output.len() as u64 {
+        format!(
+            "{}\n... [truncated, {} total chars ({} total bytes)] ...\n{}",
+            &output[..head_end],
+            total_chars,
+            total_bytes,
+            &output[tail_start..]
+        )
+    } else {
+        format!(
+            "{}\n... [truncated, {} total chars] ...\n{}",
+            &output[..head_end],
+            total_chars,
+            &output[tail_start..]
+        )
+    };
+
+    TruncatedOutput {
+        text,
+        truncated: true,
+        total_bytes,
+        total_chars,
+        omitted_bytes,
+        omitted_chars,
+    }
+}
+
+/// Bound compiler/test `output` to `max_chars` (`1/4` head + `3/4` tail snapped to nearby
+/// line boundaries) so both initial command context and trailing `failures:` / `error[E...]`
+/// summaries survive, with exact truncation metadata.
+pub fn truncate_chars_head_tail(
+    output: &str,
+    max_chars: usize,
+    upstream_total_bytes: u64,
+    upstream_truncated: bool,
+) -> TruncatedOutput {
+    let total_chars = output.chars().count();
+    let total_bytes = upstream_total_bytes.max(output.len() as u64);
+
+    if total_chars <= max_chars {
+        if !upstream_truncated && total_bytes == output.len() as u64 {
+            return TruncatedOutput {
+                text: output.to_string(),
+                truncated: false,
+                total_bytes,
+                total_chars,
+                omitted_bytes: 0,
+                omitted_chars: 0,
+            };
+        }
+        let omitted_bytes = total_bytes.saturating_sub(output.len() as u64);
+        let text = if output.is_empty() {
+            format!("... [stream capture truncated, {total_bytes} total bytes] ...")
+        } else {
+            format!(
+                "{output}\n... [stream capture truncated at {} bytes, {total_bytes} total bytes] ...",
+                output.len()
+            )
+        };
+        return TruncatedOutput {
+            text,
+            truncated: true,
+            total_bytes,
+            total_chars,
+            omitted_bytes,
+            omitted_chars: 0,
+        };
+    }
+
+    if max_chars == 0 {
+        return TruncatedOutput {
+            text: format!("... [truncated, {total_chars} total chars] ..."),
+            truncated: true,
+            total_bytes,
+            total_chars,
+            omitted_bytes: total_bytes,
+            omitted_chars: total_chars,
+        };
+    }
+
+    let head_chars_target = (max_chars / 4).max(1);
+    let tail_chars_target = max_chars.saturating_sub(head_chars_target);
+
+    let char_indices: Vec<usize> = output.char_indices().map(|(i, _)| i).collect();
+    let mut head_end = char_indices
+        .get(head_chars_target)
+        .copied()
+        .unwrap_or(output.len());
+    // Snap head_end back to a newline in the second half of head slice if present.
+    let head_floor = char_indices
+        .get(head_chars_target / 2)
+        .copied()
+        .unwrap_or(0);
+    if let Some(rel_nl) = output[head_floor..head_end].rfind('\n') {
+        head_end = head_floor + rel_nl;
+    }
+
+    let tail_char_idx = total_chars.saturating_sub(tail_chars_target);
+    let mut tail_start = char_indices
+        .get(tail_char_idx)
+        .copied()
+        .unwrap_or(output.len());
+    // Snap tail_start forward to just after a newline in the first quarter of tail slice if present.
+    let tail_ceil_idx = tail_char_idx.saturating_add(tail_chars_target / 4);
+    let tail_ceil = char_indices
+        .get(tail_ceil_idx)
+        .copied()
+        .unwrap_or(output.len());
+    if tail_start < tail_ceil {
+        if let Some(rel_nl) = output[tail_start..tail_ceil].find('\n') {
+            tail_start = tail_start + rel_nl + 1;
+        }
+    }
+    if tail_start < head_end {
+        tail_start = head_end;
+    }
+
+    let kept_bytes = (head_end + (output.len() - tail_start)) as u64;
+    let kept_chars = output[..head_end].chars().count() + output[tail_start..].chars().count();
+    let omitted_bytes = total_bytes.saturating_sub(kept_bytes);
+    let omitted_chars = total_chars.saturating_sub(kept_chars);
+
+    let text = if upstream_truncated || total_bytes > output.len() as u64 {
+        format!(
+            "{}\n... [truncated, {} omitted of {} chars ({} total bytes)] ...\n{}",
+            &output[..head_end],
+            omitted_chars,
+            total_chars,
+            total_bytes,
+            &output[tail_start..]
+        )
+    } else {
+        format!(
+            "{}\n... [truncated, {} omitted of {} chars] ...\n{}",
+            &output[..head_end],
+            omitted_chars,
+            total_chars,
+            &output[tail_start..]
+        )
+    };
+
+    TruncatedOutput {
+        text,
+        truncated: true,
+        total_bytes,
+        total_chars,
+        omitted_bytes,
+        omitted_chars,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn truncate_output(output: &str, max_len: usize) -> String {
-    if output.len() <= max_len {
-        return output.to_string();
-    }
-
-    let mut end = max_len;
-    while end > 0 && !output.is_char_boundary(end) {
-        end -= 1;
-    }
-
-    format!(
-        "{}... [truncated, {} total chars]",
-        &output[..end],
-        output.len()
-    )
+    truncate_output_meta(output, max_len, output.len() as u64, false).text
 }
 
 /// Validate tool arguments against the top-level JSON schema contract exposed to the model.
@@ -436,6 +673,19 @@ impl ToolRegistry {
     /// When `safety_config` is `Some`, all file/git tools are initialized with
     /// per-instance configs instead of relying on the deprecated global fallback.
     pub fn with_safety_config(safety_config: Option<&crate::config::SafetyConfig>) -> Self {
+        Self::with_configs(safety_config, None)
+    }
+
+    /// Create a registry with default tools using explicit safety and computer configs.
+    ///
+    /// When `computer_config` is `Some`, `computer_window` is initialized with
+    /// `ComputerWindowTool::from_config(computer_config)` so `[computer.window_policy]`
+    /// (`owned_title_prefix`, `visible_region`, `request_scale`, `verify_after_move`)
+    /// is enforced across CLI, TUI, workflows, SWL, and MCP alike.
+    pub fn with_configs(
+        safety_config: Option<&crate::config::SafetyConfig>,
+        computer_config: Option<&crate::config::ComputerConfig>,
+    ) -> Self {
         let tool_search_index = Arc::new(std::sync::RwLock::new(Vec::new()));
         let mut registry = Self {
             all_tools: HashMap::new(),
@@ -617,9 +867,11 @@ impl ToolRegistry {
         registry.register_deferred(computer::ComputerMouseTool);
         registry.register_deferred(computer::ComputerKeyboardTool);
         registry.register_deferred(computer::ComputerScreenTool);
-        // No [computer] config here; Agent::new re-registers it with
-        // config.computer so [computer.window_policy] applies.
-        registry.register_deferred(computer::ComputerWindowTool::default());
+        registry.register_deferred(if let Some(comp_cfg) = computer_config {
+            computer::ComputerWindowTool::from_config(comp_cfg)
+        } else {
+            computer::ComputerWindowTool::default()
+        });
 
         // Deferred: Issue localization
         registry.register_deferred(if let Some(cfg) = safety_config {
@@ -706,8 +958,64 @@ impl ToolRegistry {
         // Agent::new() with the actual `config.ui.allow_clarification` value.
         registry.register_deferred(clarify::ClarificationTool::default());
 
+        // Deferred: Supervised subagent orchestration & lifecycle tool.
+        // Agent::new / with_run_supervisor / with_subagent_depth re-register it
+        // with the live session RunSupervisor, Config, depth, and WorkspaceRoot.
+        registry.register_deferred(subagent::SubagentTool::default());
+
+        // Deferred: Read-only mobile phone capability matrix, BrowserStack receipt
+        // verifier, and cross-device Micro-App / Peripheral HAL compatibility auditor.
+        registry.register_deferred(mobile_tools::MobileCapabilityMatrixTool);
+        registry.register_deferred(mobile_tools::MobileAppCompatAuditTool);
+
         registry.rebuild_search_index();
         registry
+    }
+
+    /// Rebind the registered `subagent` tool with a live session supervisor,
+    /// config, recursion depth, and parent run ID, preserving its critical/activated state.
+    pub fn configure_subagent_tool(
+        &mut self,
+        supervisor: Arc<crate::supervision::RunSupervisor>,
+        config: crate::config::Config,
+        depth: usize,
+        max_depth: usize,
+        parent_id: Option<crate::supervision::RunId>,
+    ) {
+        let was_critical = self
+            .all_tools
+            .get("subagent")
+            .is_some_and(|info| info.is_critical);
+        let was_activated = self.activated_tools.contains("subagent");
+        let tool = subagent::SubagentTool::with_runtime(
+            supervisor,
+            config,
+            depth,
+            max_depth,
+            self.workspace_root.clone(),
+            parent_id,
+        );
+        if was_critical {
+            self.register_critical(tool);
+        } else {
+            self.register_deferred(tool);
+            if was_activated {
+                self.activated_tools.insert("subagent".to_string());
+            }
+        }
+        self.rebuild_search_index();
+    }
+
+    /// Promote a registered tool to critical (always included in initial tool schemas)
+    /// and activate it. Returns `false` if the tool is not registered.
+    pub fn promote_to_critical(&mut self, name: &str) -> bool {
+        let Some(info) = self.all_tools.get_mut(name) else {
+            return false;
+        };
+        info.is_critical = true;
+        self.activated_tools.insert(name.to_string());
+        self.rebuild_search_index();
+        true
     }
 
     /// Register a critical tool that's always available.
@@ -838,7 +1146,13 @@ impl ToolRegistry {
         let tool = self
             .get_activated(name)
             .ok_or_else(|| anyhow::anyhow!("Unknown or inactive tool: {}", name))?;
-        workspace_root::scope(self.workspace_root.clone(), tool.execute(args)).await
+        let effective_root =
+            if !self.workspace_root.is_explicit() && workspace_root::current().is_explicit() {
+                workspace_root::current()
+            } else {
+                self.workspace_root.clone()
+            };
+        workspace_root::scope(effective_root, tool.execute(args)).await
     }
 
     /// This registry's workspace root (see [`workspace_root`]).
@@ -861,7 +1175,13 @@ impl ToolRegistry {
         let tool = self
             .get(name)
             .ok_or_else(|| anyhow::anyhow!("Unknown tool: {}", name))?;
-        workspace_root::scope(self.workspace_root.clone(), tool.execute(args)).await
+        let effective_root =
+            if !self.workspace_root.is_explicit() && workspace_root::current().is_explicit() {
+                workspace_root::current()
+            } else {
+                self.workspace_root.clone()
+            };
+        workspace_root::scope(effective_root, tool.execute(args)).await
     }
 
     /// Build API-compatible tool definitions for all activated tools.
@@ -884,6 +1204,30 @@ impl ToolRegistry {
     pub fn critical_definitions(&self) -> Vec<crate::api::types::ToolDefinition> {
         self.list_critical()
             .into_iter()
+            .map(|tool| crate::api::types::ToolDefinition {
+                def_type: "function".to_string(),
+                function: crate::api::types::FunctionDefinition {
+                    name: tool.name().to_string(),
+                    description: tool.description().to_string(),
+                    parameters: tool.schema(),
+                },
+            })
+            .collect()
+    }
+
+    /// Build full (untruncated) API-compatible tool definitions for the specified
+    /// subset of registered tools, preserving the deterministic order of `allowed_names`.
+    ///
+    /// Unknown tool names are skipped and duplicate names are emitted once.
+    pub fn definitions_for(
+        &self,
+        allowed_names: &[&str],
+    ) -> Vec<crate::api::types::ToolDefinition> {
+        let mut seen = HashSet::with_capacity(allowed_names.len());
+        allowed_names
+            .iter()
+            .filter(|&&name| seen.insert(name))
+            .filter_map(|&name| self.get(name))
             .map(|tool| crate::api::types::ToolDefinition {
                 def_type: "function".to_string(),
                 function: crate::api::types::FunctionDefinition {

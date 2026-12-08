@@ -345,6 +345,10 @@ fn test_grep_search_result_serialization() {
         matches: vec![],
         total_matches: 0,
         file_count: 0,
+        skipped_large_files: 0,
+        unreadable_files: 0,
+        walk_errors: 0,
+        first_walk_error: None,
     };
     let json = serde_json::to_string(&result).unwrap();
     assert!(json.contains("total_matches"));
@@ -630,7 +634,9 @@ impl Clone for Widget {}
     assert_eq!(impl_syms.len(), 1, "{impl_res}");
     assert_eq!(impl_syms[0]["name"], "Widget");
     assert_eq!(impl_syms[0]["symbol_type"], "impl");
-    assert_eq!(impl_res["truncated"], false);
+    assert_eq!(impl_res["truncated"], true);
+    assert_eq!(impl_res["incomplete_corpus"], true);
+    assert_eq!(impl_res["skipped_large_files"], 1);
     assert_eq!(impl_res["total_matches"], 1);
     assert_eq!(impl_res["unreadable_files"], 1);
 
@@ -642,7 +648,9 @@ impl Clone for Widget {}
         .unwrap();
     assert_eq!(all_res["count"], 2, "{all_res}");
     assert_eq!(all_res["total_matches"], 2);
-    assert_eq!(all_res["truncated"], false);
+    assert_eq!(all_res["truncated"], true);
+    assert_eq!(all_res["incomplete_corpus"], true);
+    assert_eq!(all_res["skipped_large_files"], 1);
 
     // Capping `max_results: 1` sets `truncated: true` while keeping `total_matches: 2`.
     let capped = tool

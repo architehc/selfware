@@ -135,14 +135,33 @@ fn sticky_state_model_truncation() {
 fn render_top_pads_to_width() {
     let state = StickyState::new("normal", "m");
     let top = render_top(&state, 100);
-    assert_eq!(top.len(), 100, "should pad to exact width");
+    assert_eq!(
+        crate::ui::components::visible_width(&top),
+        100,
+        "should pad to exact display width"
+    );
 }
 
 #[test]
 fn render_bottom_pads_to_width() {
     let state = StickyState::new("normal", "m");
     let bottom = render_bottom(&state, 100);
-    assert_eq!(bottom.len(), 100, "should pad to exact width");
+    assert_eq!(
+        crate::ui::components::visible_width(&bottom),
+        100,
+        "should pad to exact display width"
+    );
+}
+
+#[test]
+fn render_top_wide_cjk_fits_exact_display_width() {
+    let state = StickyState::new("normal", "m");
+    state.set_activity("正在编译大型Rust模块并且验证终端宽度对齐情况测试中🚀");
+    let top_padded = render_top(&state, 100);
+    assert_eq!(crate::ui::components::visible_width(&top_padded), 100);
+
+    let top_truncated = render_top(&state, 35);
+    assert_eq!(crate::ui::components::visible_width(&top_truncated), 35);
 }
 
 #[test]

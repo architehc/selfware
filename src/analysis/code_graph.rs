@@ -313,6 +313,10 @@ pub struct CodeGraph {
     pub edges: Vec<GraphEdge>,
     /// Whether an explicit focus filter matched at least one node (defaults to `true` when unfiltered).
     pub focus_matched: bool,
+    /// Whether this graph is a truncated neighborhood / node-capped subgraph.
+    pub truncated: bool,
+    /// Number of reachable neighborhood nodes omitted by `max_nodes` or `neighborhood_depth`.
+    pub omitted_nodes: usize,
     /// Index: node name -> node ID
     name_index: HashMap<String, String>,
     /// Index: source node -> outgoing edges
@@ -335,6 +339,8 @@ impl CodeGraph {
             nodes: HashMap::new(),
             edges: Vec::new(),
             focus_matched: true,
+            truncated: false,
+            omitted_nodes: 0,
             name_index: HashMap::new(),
             outgoing: HashMap::new(),
             incoming: HashMap::new(),
@@ -479,54 +485,281 @@ impl CodeGraph {
         None
     }
 
-    /// Detect cycles in the graph
+    /// Default cap on enumerated elementary cycles before marking `cycles_partial = true`.
+    pub const DEFAULT_MAX_CYCLES: usize = 1_000;
+    /// Default cap on iterative circuit-search steps before marking `cycles_partial = true`.
+    pub const DEFAULT_MAX_CYCLE_STEPS: usize = 200_000;
+
+    /// Detect elementary cycles in the graph (iterative, bounded).
     pub fn find_cycles(&self) -> Vec<Vec<String>> {
-        let mut cycles = Vec::new();
-        let mut visited = HashSet::new();
-        let mut rec_stack = HashSet::new();
-
-        for node_id in self.nodes.keys() {
-            if !visited.contains(node_id) {
-                let mut path = Vec::new();
-                self.detect_cycle(
-                    node_id,
-                    &mut visited,
-                    &mut rec_stack,
-                    &mut path,
-                    &mut cycles,
-                );
-            }
-        }
-
-        cycles
+        self.find_cycles_with_completeness().0
     }
 
-    fn detect_cycle(
-        &self,
-        node_id: &str,
-        visited: &mut HashSet<String>,
-        rec_stack: &mut HashSet<String>,
-        path: &mut Vec<String>,
-        cycles: &mut Vec<Vec<String>>,
-    ) {
-        visited.insert(node_id.to_string());
-        rec_stack.insert(node_id.to_string());
-        path.push(node_id.to_string());
+    /// Detect elementary cycles in the graph using an iterative, stack-safe
+    /// Johnson's circuit-enumeration pass, returning `(cycles, cycles_partial)`.
+    pub fn find_cycles_with_completeness(&self) -> (Vec<Vec<String>>, bool) {
+        self.find_cycles_bounded(Self::DEFAULT_MAX_CYCLES, Self::DEFAULT_MAX_CYCLE_STEPS)
+    }
 
-        for edge in self.outgoing_edges(node_id) {
-            if !visited.contains(&edge.target) {
-                self.detect_cycle(&edge.target, visited, rec_stack, path, cycles);
-            } else if rec_stack.contains(&edge.target) {
-                // Found cycle
-                let cycle_start = path.iter().position(|x| x == &edge.target).unwrap();
-                let mut cycle: Vec<String> = path[cycle_start..].to_vec();
-                cycle.push(edge.target.clone());
-                cycles.push(cycle);
+    /// Iterative elementary-cycle enumeration bounded by `max_cycles` and `max_steps`.
+    ///
+    /// Returns `(cycles, cycles_partial)` where `cycles_partial` is `true` iff
+    /// either `max_cycles` or `max_steps` halted enumeration before completion.
+    pub fn find_cycles_bounded(
+        &self,
+        max_cycles: usize,
+        max_steps: usize,
+    ) -> (Vec<Vec<String>>, bool) {
+        let mut ids: Vec<String> = self.nodes.keys().cloned().collect();
+        ids.sort();
+        let n = ids.len();
+        if n == 0 {
+            return (Vec::new(), false);
+        }
+
+        let id_to_idx: HashMap<&str, usize> = ids
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| (id.as_str(), idx))
+            .collect();
+
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (src_idx, src_id) in ids.iter().enumerate() {
+            let mut targets: Vec<usize> = self
+                .outgoing_edges(src_id)
+                .into_iter()
+                .filter_map(|e| id_to_idx.get(e.target.as_str()).copied())
+                .collect();
+            targets.sort_unstable();
+            targets.dedup();
+            adj[src_idx] = targets;
+        }
+
+        let all_vertices: Vec<usize> = (0..n).collect();
+        let all_in_scope = vec![true; n];
+        let mut global_sccs = Self::iterative_tarjan_sccs(&all_vertices, &adj, &all_in_scope);
+        // Sort SCCs by their minimum vertex for deterministic output order.
+        for scc in &mut global_sccs {
+            scc.sort_unstable();
+        }
+        global_sccs.sort_by_key(|scc| scc[0]);
+
+        let mut cycles: Vec<Vec<String>> = Vec::new();
+        let mut cycles_partial = false;
+        let mut steps = 0usize;
+
+        let mut in_sub_scope = vec![false; n];
+        let mut in_active_scc = vec![false; n];
+        let mut blocked = vec![false; n];
+        let mut block_map: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+        struct CircuitFrame {
+            v: usize,
+            edge_pos: usize,
+            found_cycle: bool,
+        }
+
+        'outer: for global_scc in global_sccs {
+            let has_self_loop =
+                global_scc.len() == 1 && adj[global_scc[0]].binary_search(&global_scc[0]).is_ok();
+            if global_scc.len() < 2 && !has_self_loop {
+                continue;
+            }
+
+            for (pos, &s) in global_scc.iter().enumerate() {
+                let tail = &global_scc[pos..];
+                for &u in tail {
+                    in_sub_scope[u] = true;
+                }
+                let sub_sccs = Self::iterative_tarjan_sccs(tail, &adj, &in_sub_scope);
+                for &u in tail {
+                    in_sub_scope[u] = false;
+                }
+
+                let Some(active_scc) = sub_sccs.into_iter().find(|comp| comp.contains(&s)) else {
+                    continue;
+                };
+                let s_self_loop = active_scc.len() == 1 && adj[s].binary_search(&s).is_ok();
+                if active_scc.len() < 2 && !s_self_loop {
+                    continue;
+                }
+
+                for &u in &active_scc {
+                    in_active_scc[u] = true;
+                    blocked[u] = false;
+                    block_map[u].clear();
+                }
+
+                blocked[s] = true;
+                let mut path: Vec<usize> = vec![s];
+                let mut frames: Vec<CircuitFrame> = vec![CircuitFrame {
+                    v: s,
+                    edge_pos: 0,
+                    found_cycle: false,
+                }];
+
+                while let Some(top) = frames.last_mut() {
+                    steps = steps.saturating_add(1);
+                    if steps > max_steps {
+                        cycles_partial = true;
+                        for &u in &active_scc {
+                            in_active_scc[u] = false;
+                            blocked[u] = false;
+                            block_map[u].clear();
+                        }
+                        break 'outer;
+                    }
+
+                    let v = top.v;
+                    let mut next_neighbor = None;
+                    while top.edge_pos < adj[v].len() {
+                        let cand = adj[v][top.edge_pos];
+                        top.edge_pos += 1;
+                        if in_active_scc[cand] {
+                            next_neighbor = Some(cand);
+                            break;
+                        }
+                    }
+
+                    if let Some(w) = next_neighbor {
+                        if w == s {
+                            if cycles.len() >= max_cycles {
+                                cycles_partial = true;
+                                for &u in &active_scc {
+                                    in_active_scc[u] = false;
+                                    blocked[u] = false;
+                                    block_map[u].clear();
+                                }
+                                break 'outer;
+                            }
+                            let mut cycle: Vec<String> =
+                                path.iter().map(|&idx| ids[idx].clone()).collect();
+                            cycle.push(ids[s].clone());
+                            cycles.push(cycle);
+                            top.found_cycle = true;
+                        } else if !blocked[w] {
+                            blocked[w] = true;
+                            path.push(w);
+                            frames.push(CircuitFrame {
+                                v: w,
+                                edge_pos: 0,
+                                found_cycle: false,
+                            });
+                        }
+                    } else {
+                        let finished = frames.pop().expect("non-empty frame stack");
+                        path.pop();
+                        if finished.found_cycle {
+                            Self::unblock_iterative(finished.v, &mut blocked, &mut block_map);
+                            if let Some(parent) = frames.last_mut() {
+                                parent.found_cycle = true;
+                            }
+                        } else {
+                            for &w in &adj[finished.v] {
+                                if in_active_scc[w] && !block_map[w].contains(&finished.v) {
+                                    block_map[w].push(finished.v);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for &u in &active_scc {
+                    in_active_scc[u] = false;
+                    blocked[u] = false;
+                    block_map[u].clear();
+                }
             }
         }
 
-        path.pop();
-        rec_stack.remove(node_id);
+        (cycles, cycles_partial)
+    }
+
+    fn unblock_iterative(u: usize, blocked: &mut [bool], block_map: &mut [Vec<usize>]) {
+        let mut stack = vec![u];
+        while let Some(curr) = stack.pop() {
+            if blocked[curr] {
+                blocked[curr] = false;
+                for prev in std::mem::take(&mut block_map[curr]) {
+                    if blocked[prev] {
+                        stack.push(prev);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Iterative Tarjan's Strongly Connected Components over `vertices` restricted to `in_scope`.
+    fn iterative_tarjan_sccs(
+        vertices: &[usize],
+        adj: &[Vec<usize>],
+        in_scope: &[bool],
+    ) -> Vec<Vec<usize>> {
+        let total = adj.len();
+        let mut index_of = vec![usize::MAX; total];
+        let mut lowlink = vec![usize::MAX; total];
+        let mut on_stack = vec![false; total];
+        let mut scc_stack: Vec<usize> = Vec::new();
+        let mut dfs_stack: Vec<(usize, usize)> = Vec::new();
+        let mut next_index = 0usize;
+        let mut sccs: Vec<Vec<usize>> = Vec::new();
+
+        for &root in vertices {
+            if !in_scope[root] || index_of[root] != usize::MAX {
+                continue;
+            }
+            index_of[root] = next_index;
+            lowlink[root] = next_index;
+            next_index += 1;
+            scc_stack.push(root);
+            on_stack[root] = true;
+            dfs_stack.push((root, 0));
+
+            while let Some((v, edge_pos)) = dfs_stack.last_mut() {
+                let v = *v;
+                let mut pushed_child = false;
+                while *edge_pos < adj[v].len() {
+                    let w = adj[v][*edge_pos];
+                    *edge_pos += 1;
+                    if !in_scope[w] {
+                        continue;
+                    }
+                    if index_of[w] == usize::MAX {
+                        index_of[w] = next_index;
+                        lowlink[w] = next_index;
+                        next_index += 1;
+                        scc_stack.push(w);
+                        on_stack[w] = true;
+                        dfs_stack.push((w, 0));
+                        pushed_child = true;
+                        break;
+                    } else if on_stack[w] {
+                        lowlink[v] = lowlink[v].min(index_of[w]);
+                    }
+                }
+                if pushed_child {
+                    continue;
+                }
+
+                dfs_stack.pop();
+                if lowlink[v] == index_of[v] {
+                    let mut comp = Vec::new();
+                    while let Some(u) = scc_stack.pop() {
+                        on_stack[u] = false;
+                        comp.push(u);
+                        if u == v {
+                            break;
+                        }
+                    }
+                    sccs.push(comp);
+                }
+                if let Some(&(parent, _)) = dfs_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                }
+            }
+        }
+
+        sccs
     }
 
     /// Calculate metrics for a node
@@ -917,7 +1150,13 @@ impl GraphRenderer {
             .collect();
         write!(w, "{}", edges.join(",\n"))?;
 
-        writeln!(w, "\n  ]")?;
+        if graph.truncated {
+            writeln!(w, "\n  ],")?;
+            writeln!(w, "  \"truncated\": true,")?;
+            writeln!(w, "  \"omitted_nodes\": {}", graph.omitted_nodes)?;
+        } else {
+            writeln!(w, "\n  ]")?;
+        }
         writeln!(w, "}}")?;
         Ok(())
     }

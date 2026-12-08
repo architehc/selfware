@@ -30,38 +30,167 @@ use crate::engine::{
 
 /// Inspect `path`'s GGUF architecture and construct the matching pure-Rust
 /// in-process [`NativeCausalModel`] engine.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn open_native_model(
     path: &Path,
     ctx_size: usize,
     kv_precision: Option<KvPrecision>,
 ) -> Result<Box<dyn NativeCausalModel>> {
+    open_native_model_with_provenance(path, ctx_size, kv_precision, false)
+}
+
+pub(crate) fn open_native_model_with_provenance(
+    path: &Path,
+    ctx_size: usize,
+    kv_precision: Option<KvPrecision>,
+    context_explicit: bool,
+) -> Result<Box<dyn NativeCausalModel>> {
     let preflight = inspect_gguf_file(path)?;
     match preflight.architecture.trim().to_ascii_lowercase().as_str() {
-        "gemma3" => Ok(Box::new(NativeGemma3Engine::load_with_kv(
+        "gemma3" => Ok(Box::new(NativeGemma3Engine::load_with_kv_opts(
             path,
             ctx_size,
             kv_precision,
+            context_explicit,
         )?)),
-        "lfm3" => Ok(Box::new(NativeLfm3Engine::load_with_kv(
+        "lfm3" => Ok(Box::new(NativeLfm3Engine::load_with_kv_opts(
             path,
             ctx_size,
             kv_precision,
+            context_explicit,
         )?)),
-        "qwen35" => Ok(Box::new(NativeBonsaiEngine::load_with_kv(
+        "qwen35" => Ok(Box::new(NativeBonsaiEngine::load_with_kv_opts(
             path,
             ctx_size,
             kv_precision,
+            context_explicit,
         )?)),
-        "inkling2_loop" | "inkling2" => Ok(Box::new(NativeInkling2Engine::load_with_kv(
+        "inkling2_loop" | "inkling2" => Ok(Box::new(NativeInkling2Engine::load_with_kv_opts(
             path,
             ctx_size,
             kv_precision,
+            context_explicit,
         )?)),
+        "llama" | "qwen2" | "qwen3" | "mistral" => Ok(Box::new(
+            crate::engine::NativeLlamaEngine::load_with_kv_opts(
+                path,
+                ctx_size,
+                kv_precision,
+                context_explicit,
+            )?,
+        )),
         arch => bail!(
-            "pure-Rust in-process engine does not yet support GGUF architecture `{arch}` (file: {}); currently supported in-process architectures: gemma3, lfm3, qwen35, inkling2_loop",
+            "pure-Rust in-process engine does not yet support GGUF architecture `{arch}` (file: {}); currently supported in-process architectures: gemma3, lfm3, qwen35, inkling2_loop, llama, qwen2, qwen3, mistral",
             path.display()
         ),
     }
+}
+
+/// Resolve `(ctx_size, context_explicit)` for `selfware engine {run, serve, preflight}`:
+/// 1. Explicit CLI `--ctx-size` / `--ctx` (`Some(n)`) -> `(n, true)`
+/// 2. Explicit `context_length` in `selfware.toml` / `SELFWARE_CONTEXT_LENGTH`
+///    (`provenance_is_user_set(config, "context_length")`) -> `(config.context_length, true)`
+/// 3. Cohort model / GGUF native `context_length` (`preflight.context_length > 0`,
+///    or matching `BOOT_MODELS` spec default context) -> `(native_ctx, false)`
+/// 4. `fallback_default` (`4096` for `run`/`serve`, `32_768` for `preflight`) -> `(fallback_default, false)`
+pub(crate) fn resolve_engine_context_window(
+    cli_ctx: Option<usize>,
+    loaded_config: Option<&crate::config::Config>,
+    model_path: &Path,
+    gguf_context_length: Option<u32>,
+    fallback_default: usize,
+) -> (usize, bool) {
+    if let Some(explicit_cli) = cli_ctx.filter(|&c| c > 0) {
+        return (explicit_cli, true);
+    }
+    if let Some(cfg) = loaded_config {
+        if crate::config::unpack::provenance_is_user_set(cfg, "context_length")
+            && cfg.context_length > 0
+        {
+            return (cfg.context_length, true);
+        }
+    }
+    if let Some(gguf_ctx) = gguf_context_length.filter(|&c| c > 0) {
+        return (gguf_ctx as usize, false);
+    }
+    if let Some(file_name) = model_path.file_name().and_then(|s| s.to_str()) {
+        if let Some(spec) = BOOT_MODELS
+            .iter()
+            .find(|s| s.file_name.eq_ignore_ascii_case(file_name))
+        {
+            let cohort_ctx = resolve_boot_model_context(Some(spec.id), None);
+            if cohort_ctx > 0 {
+                return (cohort_ctx, false);
+            }
+        }
+    }
+    (fallback_default, false)
+}
+
+/// Best-effort config lookup for `engine {run, serve, preflight}` when `--ctx-size`
+/// was omitted. Never fails if `selfware.toml` is missing or broken (`engine`
+/// subcommands remain operational offline and during config recovery).
+fn load_optional_engine_config() -> Option<crate::config::Config> {
+    let mut cli_config_arg: Option<PathBuf> = None;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let mut i = 1;
+    while i < args.len() {
+        let s = args[i].to_string_lossy();
+        if s == "--config" || s == "-c" {
+            if i + 1 < args.len() {
+                cli_config_arg = Some(PathBuf::from(&args[i + 1]));
+            }
+            break;
+        } else if let Some(rest) = s.strip_prefix("--config=") {
+            cli_config_arg = Some(PathBuf::from(rest));
+            break;
+        }
+        i += 1;
+    }
+
+    let env_ctx_set = std::env::var("SELFWARE_CONTEXT_LENGTH")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let env_cfg = std::env::var("SELFWARE_CONFIG")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from);
+    let candidate_path = cli_config_arg.or(env_cfg);
+    let has_discoverable_file = candidate_path.as_ref().is_some_and(|p| p.is_file())
+        || Path::new("selfware.toml").is_file()
+        || Path::new(".selfware.toml").is_file()
+        || dirs::home_dir().is_some_and(|h| h.join(".config/selfware/config.toml").is_file());
+
+    if !has_discoverable_file && !env_ctx_set {
+        return None;
+    }
+
+    let prev = crate::config::config_line_suppressed();
+    crate::config::set_config_line_suppressed(true);
+    let loaded =
+        crate::config::Config::load(candidate_path.as_deref().and_then(|p| p.to_str())).ok();
+    crate::config::set_config_line_suppressed(prev);
+    if loaded.is_some() {
+        return loaded;
+    }
+
+    // Even if `selfware.toml` has a syntax error, honor an explicit `SELFWARE_CONTEXT_LENGTH`.
+    if let Ok(raw) = std::env::var("SELFWARE_CONTEXT_LENGTH") {
+        if let Ok(parsed) = raw.trim().parse::<usize>() {
+            if parsed > 0 {
+                let mut fallback = crate::config::Config {
+                    context_length: parsed,
+                    ..Default::default()
+                };
+                fallback.sources.set(
+                    "context_length",
+                    crate::config::ConfigSource::EnvVar("SELFWARE_CONTEXT_LENGTH".into()),
+                );
+                return Some(fallback);
+            }
+        }
+    }
+    None
 }
 
 async fn wait_for_serve_shutdown() {
@@ -122,11 +251,12 @@ where
 pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
     match cmd {
         EngineCommands::Probe { json: as_json } => {
-            let hw = probe_hardware();
-            let compute_backends = probe_all_compute_backends();
-            let selected_pure_rust =
-                select_best_backend(ComputeDevicePreference::Auto, &compute_backends)
-                    .unwrap_or(crate::engine::ComputeBackendKind::CpuSimd);
+            let report = crate::engine::hardware_probe::PcCapabilityReport::from_hardware_profile(
+                probe_hardware(),
+            );
+            let hw = report.hardware;
+            let compute_backends = report.compute_backends;
+            let selected_pure_rust = report.selected_compute_backend;
             if *as_json {
                 let payload = json!({
                     "hardware": hw,
@@ -212,13 +342,29 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
             json: as_json,
         } => {
             let pf = inspect_gguf_file(path)?;
+            let loaded_cfg = if ctx.is_none() {
+                load_optional_engine_config()
+            } else {
+                None
+            };
+            let (effective_ctx, _ctx_explicit) = resolve_engine_context_window(
+                *ctx,
+                loaded_cfg.as_ref(),
+                path,
+                Some(pf.context_length),
+                32_768,
+            );
             let swa_full = !pf.is_inkling2_loop();
-            let budget_f16 = pf.estimate_memory_budget(*ctx, KvCacheDtype::F16, 1, swa_full, 512);
-            let budget_q8 = pf.estimate_memory_budget(*ctx, KvCacheDtype::Q8_0, 1, swa_full, 512);
-            let budget_q4 = pf.estimate_memory_budget(*ctx, KvCacheDtype::Q4_0, 1, swa_full, 512);
+            let budget_f16 =
+                pf.estimate_memory_budget(effective_ctx, KvCacheDtype::F16, 1, swa_full, 512);
+            let budget_q8 =
+                pf.estimate_memory_budget(effective_ctx, KvCacheDtype::Q8_0, 1, swa_full, 512);
+            let budget_q4 =
+                pf.estimate_memory_budget(effective_ctx, KvCacheDtype::Q4_0, 1, swa_full, 512);
             if *as_json {
                 let payload = json!({
                     "preflight": pf,
+                    "effective_context": effective_ctx,
                     "requires_prism_runtime": pf.requires_prism_runtime(),
                     "uses_prism_hadamard": pf.uses_prism_hadamard(),
                     "logical_layers": pf.logical_layer_count(),
@@ -254,7 +400,7 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
                     pf.uses_prism_hadamard()
                 );
                 println!(
-                    "  Budget @{ctx} (np=1, swa_full={swa_full}, defaults_used={}): F16={} MiB | Q8_0={} MiB | Q4_0={} MiB (GPU VRAM Q8_0={} MiB)",
+                    "  Budget @{effective_ctx} (np=1, swa_full={swa_full}, defaults_used={}): F16={} MiB | Q8_0={} MiB | Q4_0={} MiB (GPU VRAM Q8_0={} MiB)",
                     budget_q8.defaults_used,
                     budget_f16.total_mib(),
                     budget_q8.total_mib(),
@@ -374,7 +520,25 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
                 let _ = select_best_backend(pref, &probed)?;
                 std::env::set_var("SELFWARE_ENGINE_DEVICE", pref.to_string());
             }
-            let mut engine = open_native_model(model, *ctx_size, kv.to_kv_precision())?;
+            let loaded_cfg = if ctx_size.is_none() {
+                load_optional_engine_config()
+            } else {
+                None
+            };
+            let gguf_ctx = inspect_gguf_file(model).ok().map(|pf| pf.context_length);
+            let (resolved_ctx, ctx_explicit) = resolve_engine_context_window(
+                *ctx_size,
+                loaded_cfg.as_ref(),
+                model,
+                gguf_ctx,
+                4096,
+            );
+            let mut engine = open_native_model_with_provenance(
+                model,
+                resolved_ctx,
+                kv.to_kv_precision(),
+                ctx_explicit,
+            )?;
             let cpu_isa = engine.cpu_isa();
             let compute_backend = engine.compute_backend();
             let opts = NativeGenOptions::default();
@@ -444,7 +608,25 @@ pub(crate) fn run_engine_command(cmd: &EngineCommands) -> Result<()> {
                 let _ = select_best_backend(pref, &probed)?;
                 std::env::set_var("SELFWARE_ENGINE_DEVICE", pref.to_string());
             }
-            let native_model = open_native_model(model, *ctx_size, kv.to_kv_precision())?;
+            let loaded_cfg = if ctx_size.is_none() {
+                load_optional_engine_config()
+            } else {
+                None
+            };
+            let gguf_ctx = inspect_gguf_file(model).ok().map(|pf| pf.context_length);
+            let (resolved_ctx, ctx_explicit) = resolve_engine_context_window(
+                *ctx_size,
+                loaded_cfg.as_ref(),
+                model,
+                gguf_ctx,
+                4096,
+            );
+            let native_model = open_native_model_with_provenance(
+                model,
+                resolved_ctx,
+                kv.to_kv_precision(),
+                ctx_explicit,
+            )?;
             let kv_stats = native_model.kv_stats();
             let max_ctx = native_model.max_context();
             let model_supports_prefix_cache = native_model.supports_prefix_cache();
@@ -686,7 +868,7 @@ fn evaluate_models_fit_cohort(
         };
         let fits_hw = hw.can_fit_cohort_model(spec.id, ctx);
         let memory_ok = (hw.ram_available_measured || has_discrete_gpu) && fits_hw;
-        let disk_ok = disk_measured && (downloaded || avail_disk_mb >= req_disk_mb);
+        let disk_ok = disk_measured && avail_disk_mb >= req_disk_mb;
         let ready = memory_ok && disk_ok;
         let fit_reason = describe_model_fit_reason(
             hw,
@@ -965,7 +1147,7 @@ pub(crate) fn run_models_command(cmd: &ModelsCommands) -> Result<()> {
             json: as_json,
         } => run_engine_command(&EngineCommands::Preflight {
             path: path.clone(),
-            ctx: 32_768,
+            ctx: None,
             json: *as_json,
         }),
     }
@@ -1017,6 +1199,19 @@ mod tests {
             assert_eq!(row["disk_measured"], json!(true));
             assert_eq!(row["disk_ok"], json!(true));
             assert_eq!(row["ready"], row["memory_ok"]);
+        }
+
+        // 4. Cached GGUF (`downloaded = true`, `req_disk_mb = 64`) on a measured disk with
+        //    only 32 MiB free (< 64 MiB runtime scratch floor) MUST report `disk_ok = false` and `ready = false`.
+        let rows_cached_low_scratch =
+            evaluate_models_fit_cohort(&live_unknown_mount, 32, true, |_| true);
+        for row in &rows_cached_low_scratch {
+            assert_eq!(row["downloaded"], json!(true));
+            assert_eq!(row["required_disk_mb"], json!(64));
+            assert_eq!(row["disk_measured"], json!(true));
+            assert_eq!(row["disk_ok"], json!(false));
+            assert_eq!(row["ready"], json!(false));
+            assert_ne!(row["fit_reason"], json!("Fits"));
         }
     }
 

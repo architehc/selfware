@@ -216,6 +216,12 @@ impl GraphIndex {
     /// surfacing for cleanup. Iterative Tarjan SCC — dependency chains can
     /// be deep enough to blow a recursive stack.
     pub fn dependency_cycles(&self, k: usize) -> Vec<Vec<String>> {
+        self.dependency_cycles_with_total(k).0
+    }
+
+    /// Up to `k` dependency cycles alongside the total cycle count discovered
+    /// before `k`-capping so callers can report `truncated` / `dropped` honestly.
+    pub fn dependency_cycles_with_total(&self, k: usize) -> (Vec<Vec<String>>, usize) {
         let mut index_of: HashMap<&str, usize> = HashMap::new();
         let mut lowlink: HashMap<&str, usize> = HashMap::new();
         let mut on_stack: HashSet<&str> = HashSet::new();
@@ -294,8 +300,9 @@ impl GraphIndex {
             }
         }
         cycles.sort();
+        let total = cycles.len();
         cycles.truncate(k);
-        cycles
+        (cycles, total)
     }
 
     /// One concrete cycle through an SCC: greedy walk over member successors
@@ -425,6 +432,18 @@ impl GraphIndex {
         exclude_prefix: Option<&str>,
         k: usize,
     ) -> Vec<&Node> {
+        self.hotspots_with_total(metric, layer, exclude_prefix, k).0
+    }
+
+    /// Top-`k` nodes by `metric` alongside the post-filter total before `k`-capping
+    /// so callers can report `truncated` / `dropped` honestly.
+    pub fn hotspots_with_total(
+        &self,
+        metric: Metric,
+        layer: Option<NodeLayer>,
+        exclude_prefix: Option<&str>,
+        k: usize,
+    ) -> (Vec<&Node>, usize) {
         let score = |node: &Node| -> f64 {
             match metric {
                 Metric::Tokens => node.tokens as f64,
@@ -462,8 +481,9 @@ impl GraphIndex {
                 .total_cmp(&score(left))
                 .then_with(|| left.id.cmp(&right.id))
         });
+        let total = nodes.len();
         nodes.truncate(k);
-        nodes
+        (nodes, total)
     }
 
     /// GraphRag-style lexical matching: nodes whose id or path contains at

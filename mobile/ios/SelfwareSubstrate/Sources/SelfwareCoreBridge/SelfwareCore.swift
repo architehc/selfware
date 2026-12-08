@@ -21,7 +21,7 @@ public enum PrivacyMode: UInt8, Codable, CaseIterable, Sendable, Equatable {
     }
 }
 
-/// Mobile KV-cache quantization mode (default adaptive `RotatedQ4_0` / `TurboQuantK3V2`).
+/// Mobile KV-cache quantization mode (default adaptive `RotatedQ4_0` / `TurboQuantK3V2`, plus `GsqQ4_0`).
 public enum KvPrecision: UInt8, Codable, CaseIterable, Sendable, Equatable {
     case auto = 0
     case rotatedQ4_0 = 1
@@ -30,6 +30,7 @@ public enum KvPrecision: UInt8, Codable, CaseIterable, Sendable, Equatable {
     case rotatedQ4K2V = 4
     case turboQuantK3V2 = 5
     case rotatedQ2_0 = 6
+    case gsqQ4_0 = 7
 
     public var label: String {
         switch self {
@@ -47,6 +48,8 @@ public enum KvPrecision: UInt8, Codable, CaseIterable, Sendable, Equatable {
             return "TurboQuantK3V2 (3.5-bit QJL K / 2.25-bit V)"
         case .rotatedQ2_0:
             return "RotatedQ2_0 (2.25-bit FWHT)"
+        case .gsqQ4_0:
+            return "GsqQ4_0 (3.05x GSQ 4-bit + FP16 salient)"
         }
     }
 
@@ -59,12 +62,13 @@ public enum KvPrecision: UInt8, Codable, CaseIterable, Sendable, Equatable {
         if let text = try? container.decode(String.self) {
             switch text.lowercased() {
             case "auto": self = .auto
+            case "gsqq4_0", "gsq_q4_0", "gsq-q4-0", "gsq": self = .gsqQ4_0
             case "rotatedq4_0", "rotated_q4_0", "q4_0": self = .rotatedQ4_0
             case "q8_0", "q8": self = .q8_0
             case "f16", "fp16": self = .f16
-            case "rotatedq4k2v", "rotated_q4k2v", "q4k2v", "k4v2": self = .rotatedQ4K2V
-            case "turboquantk3v2", "turboquant_k3v2", "turboquant", "tq32", "k3v2": self = .turboQuantK3V2
-            case "rotatedq2_0", "rotated_q2_0", "q2_0", "q2_rot": self = .rotatedQ2_0
+            case "rotatedq4k2v", "rotated_q4k2v", "q4k2v", "k4v2", "tq": self = .rotatedQ4K2V
+            case "turboquantk3v2", "turboquant_k3v2", "turboquant", "tq32", "k3v2", "qjl": self = .turboQuantK3V2
+            case "rotatedq2_0", "rotated_q2_0", "q2_0", "q2_rot", "tq2": self = .rotatedQ2_0
             default: self = .rotatedQ4_0
             }
             return
@@ -7573,6 +7577,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         case .rotatedQ4K2V: cliName = "rotated_q4k2v"
         case .turboQuantK3V2: cliName = "turboquant_k3v2"
         case .rotatedQ2_0: cliName = "rotated_q2_0"
+        case .gsqQ4_0: cliName = "gsq_q4_0"
         }
         let raw = try setKvPrecisionJson(cliName)
         return try decode(

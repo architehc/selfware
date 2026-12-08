@@ -10,12 +10,16 @@ import org.junit.Test
 class TurboQuantAndCapabilityUnitTest {
 
     @Test
-    fun kvPrecisionParsesAllSevenVariantsAndTurboQuantAliases() {
+    fun kvPrecisionParsesAllEightVariantsAndTurboQuantAndGsqAliases() {
         assertEquals(KvPrecision.AUTO, KvPrecision.fromJsonAny("auto"))
+        assertEquals(KvPrecision.GSQ_Q4_0, KvPrecision.fromJsonAny("gsq"))
+        assertEquals(KvPrecision.GSQ_Q4_0, KvPrecision.fromJsonAny("gsq_q4_0"))
+        assertEquals(KvPrecision.GSQ_Q4_0, KvPrecision.fromJsonAny(7))
         assertEquals(KvPrecision.ROTATED_Q4_0, KvPrecision.fromJsonAny("rotated_q4_0"))
         assertEquals(KvPrecision.Q8_0, KvPrecision.fromJsonAny("q8_0"))
         assertEquals(KvPrecision.F16, KvPrecision.fromJsonAny("f16"))
         assertEquals(KvPrecision.ROTATED_Q4K2V, KvPrecision.fromJsonAny("q4k2v"))
+        assertEquals(KvPrecision.ROTATED_Q4K2V, KvPrecision.fromJsonAny("tq"))
         assertEquals(KvPrecision.TURBOQUANT_K3V2, KvPrecision.fromJsonAny("turboquant"))
         assertEquals(KvPrecision.TURBOQUANT_K3V2, KvPrecision.fromJsonAny("turboquant_k3v2"))
         assertEquals(KvPrecision.TURBOQUANT_K3V2, KvPrecision.fromJsonAny("tq32"))

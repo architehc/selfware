@@ -2080,7 +2080,7 @@ pub(crate) static PAYLOAD_COMMAND_PATTERNS: LazyLock<Vec<(Regex, &'static str)>>
             // commands on everyday git invocations; the value is usually
             // quoted, so this lives in PAYLOAD.
             (
-                Regex::new(r"(?i)\bgit\s+config\b[^|\n]*(core\.(pager|editor|fsmonitor|sshcommand|askpass)|(diff|grep)\.external|interactive\.difffilter|alias\.!)\b")
+                Regex::new(r"(?i)\bgit\s+config\b[^|\n]*(core\.(pager|editor|fsmonitor(?:hook)?|hookspath|sshcommand|askpass)|(diff|grep)\.external|interactive\.difffilter|alias\.!)\b")
                     .expect("Invalid regex"),
                 "git config exec-key manipulation (command persistence)",
             ),

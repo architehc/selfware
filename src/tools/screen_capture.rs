@@ -17,7 +17,6 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use xcap::image;
 
 use super::Tool;
 
@@ -245,6 +244,20 @@ fn write_to_output_path(tool: &str, path: &str, png: &[u8]) -> Result<String> {
 /// - `inline: true`: additionally `base64_png` (which the agent loop attaches
 ///   as an image); above [`MAX_INLINE_PNG_BYTES`] the call errors, naming
 ///   where the capture was saved.
+fn validate_captured_image_dimensions(width: u32, height: u32) -> Result<()> {
+    if width == 0 || height == 0 {
+        anyhow::bail!("Screen capture dimensions must be non-zero");
+    }
+    if width > 32768 || height > 32768 {
+        anyhow::bail!(
+            "Screen capture dimensions too large: {}x{} (max 32768x32768)",
+            width,
+            height
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn shape_capture_output(
     tool: &str,
     target: &str,
@@ -254,6 +267,10 @@ pub(crate) fn shape_capture_output(
     opts: &CaptureOutputOptions,
     session_dir: &Path,
 ) -> Result<Value> {
+    validate_captured_image_dimensions(width, height)?;
+    if png.is_empty() {
+        anyhow::bail!("{tool}: screen capture returned an empty PNG image");
+    }
     let saved: String = match &opts.output_path {
         Some(path) => write_to_output_path(tool, path, png)?,
         None => write_to_session_dir(session_dir, tool, png)?
@@ -377,6 +394,7 @@ impl Tool for ScreenCapture {
         };
 
         let (img_width, img_height) = (image.width(), image.height());
+        validate_captured_image_dimensions(img_width, img_height)?;
 
         // Encode to PNG bytes
         let mut png_bytes = Vec::new();
@@ -384,6 +402,9 @@ impl Tool for ScreenCapture {
         image
             .write_to(&mut cursor, image::ImageFormat::Png)
             .context("Failed to encode screenshot as PNG")?;
+        if png_bytes.is_empty() {
+            anyhow::bail!("Screen capture produced an empty PNG image");
+        }
 
         let dir = screenshot_session_dir();
         run_blocking(|| {
@@ -400,32 +421,41 @@ impl Tool for ScreenCapture {
     }
 }
 
-/// Capture the primary monitor, with OS CLI fallbacks if `xcap` fails.
+/// Capture the primary monitor, with OS CLI fallbacks if `xcap` fails or is disabled.
 fn capture_screen() -> Result<image::RgbaImage> {
-    let xcap_attempt = (|| -> Result<image::RgbaImage> {
-        let monitors = xcap::Monitor::all().context("Failed to enumerate monitors")?;
-        let monitor = monitors
-            .into_iter()
-            .find(|m| m.is_primary())
-            .or_else(|| xcap::Monitor::all().ok().and_then(|m| m.into_iter().next()))
-            .context("No monitors found")?;
-        monitor
-            .capture_image()
-            .context("Failed to capture screen image")
-    })();
-    match xcap_attempt {
-        Ok(img) => Ok(img),
-        Err(xcap_err) => capture_screen_cli_fallback().map_err(|fallback_err| {
-            anyhow::anyhow!(
-                "Failed to capture screen via xcap ({xcap_err}) and OS CLI fallback ({fallback_err})"
-            )
-        }),
+    #[cfg(feature = "screen-capture")]
+    {
+        let xcap_attempt = (|| -> Result<image::RgbaImage> {
+            let monitors = xcap::Monitor::all().context("Failed to enumerate monitors")?;
+            let monitor = monitors
+                .into_iter()
+                .find(|m| m.is_primary())
+                .or_else(|| xcap::Monitor::all().ok().and_then(|m| m.into_iter().next()))
+                .context("No monitors found")?;
+            let img = monitor
+                .capture_image()
+                .context("Failed to capture screen image")?;
+            validate_captured_image_dimensions(img.width(), img.height())?;
+            Ok(img)
+        })();
+        match xcap_attempt {
+            Ok(img) => Ok(img),
+            Err(xcap_err) => capture_screen_cli_fallback().map_err(|fallback_err| {
+                anyhow::anyhow!(
+                    "Failed to capture screen via xcap ({xcap_err}) and OS CLI fallback ({fallback_err})"
+                )
+            }),
+        }
+    }
+    #[cfg(not(feature = "screen-capture"))]
+    {
+        capture_screen_cli_fallback()
     }
 }
 
-/// OS CLI fallback when `xcap` cannot access the display server directly
+/// OS CLI fallback when `xcap` is disabled or cannot access the display server directly
 /// (e.g. macOS `screencapture`, Linux `grim`/`scrot`/`import`, Windows PowerShell).
-fn capture_screen_cli_fallback() -> Result<image::RgbaImage> {
+pub(crate) fn capture_screen_cli_fallback() -> Result<image::RgbaImage> {
     let tmp = tempfile::Builder::new()
         .prefix("selfware-cap-")
         .suffix(".png")
@@ -505,39 +535,109 @@ fn capture_screen_cli_fallback() -> Result<image::RgbaImage> {
     }
 
     let bytes = std::fs::read(&tmp_path).context("Failed to read CLI screenshot output")?;
+    if bytes.is_empty() {
+        anyhow::bail!("CLI screenshot output was empty");
+    }
     let decoded = image::load_from_memory(&bytes)
         .context("Failed to decode CLI screenshot PNG")?
         .to_rgba8();
+    validate_captured_image_dimensions(decoded.width(), decoded.height())?;
     Ok(decoded)
 }
 
 /// Capture a window whose title contains `name_substr`.
 fn capture_window(name_substr: &str) -> Result<image::RgbaImage> {
-    let windows = xcap::Window::all().context("Failed to enumerate windows")?;
-    let needle = name_substr.to_lowercase();
-    let window = windows
-        .into_iter()
-        .find(|w| w.title().to_lowercase().contains(&needle))
-        .with_context(|| format!("No window found matching '{}'", name_substr))?;
-    window
-        .capture_image()
-        .context("Failed to capture window image")
+    #[cfg(feature = "screen-capture")]
+    {
+        let windows = xcap::Window::all().context("Failed to enumerate windows")?;
+        let needle = name_substr.to_lowercase();
+        let window = windows
+            .into_iter()
+            .find(|w| w.title().to_lowercase().contains(&needle))
+            .with_context(|| format!("No window found matching '{}'", name_substr))?;
+        let img = window
+            .capture_image()
+            .context("Failed to capture window image")?;
+        validate_captured_image_dimensions(img.width(), img.height())?;
+        Ok(img)
+    }
+    #[cfg(not(feature = "screen-capture"))]
+    {
+        let _ = name_substr;
+        anyhow::bail!(
+            "Window-title capture requires selfware built with `--features screen-capture`; use `target: \"screen\"` or `target: \"region\"`"
+        )
+    }
+}
+
+fn crop_region_from_image(
+    full: &image::RgbaImage,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<image::RgbaImage> {
+    validate_captured_image_dimensions(width, height)?;
+    if x < 0 || y < 0 {
+        anyhow::bail!("Screen region coordinates ({x}, {y}) must be non-negative");
+    }
+    let rx = x as u32;
+    let ry = y as u32;
+    if rx >= full.width() || ry >= full.height() {
+        anyhow::bail!(
+            "Screen region origin ({x}, {y}) is outside screen bounds {}x{}",
+            full.width(),
+            full.height()
+        );
+    }
+    let crop_w = width.min(full.width() - rx);
+    let crop_h = height.min(full.height() - ry);
+    let cropped = image::imageops::crop_imm(full, rx, ry, crop_w, crop_h).to_image();
+    validate_captured_image_dimensions(cropped.width(), cropped.height())?;
+    Ok(cropped)
 }
 
 /// Capture a region of the primary monitor.
 fn capture_region(x: i32, y: i32, width: u32, height: u32) -> Result<image::RgbaImage> {
     let full = capture_screen()?;
-    let cropped = image::imageops::crop_imm(
-        &full,
-        x.max(0) as u32,
-        y.max(0) as u32,
-        width.min(full.width()),
-        height.min(full.height()),
-    )
-    .to_image();
-    Ok(cropped)
+    crop_region_from_image(&full, x, y, width, height)
 }
 
 #[cfg(test)]
 #[path = "../../tests/unit/tools/screen_capture/screen_capture_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod s10_screen_capture_validation_tests {
+    use super::*;
+
+    #[test]
+    fn shape_capture_and_crop_reject_zero_or_empty_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = CaptureOutputOptions::default();
+        assert!(
+            shape_capture_output("screen_capture", "screen", b"", 640, 480, &opts, dir.path())
+                .unwrap_err()
+                .to_string()
+                .contains("empty PNG")
+        );
+        assert!(shape_capture_output(
+            "screen_capture",
+            "screen",
+            b"png",
+            0,
+            480,
+            &opts,
+            dir.path()
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("non-zero"));
+
+        let full = image::RgbaImage::new(100, 80);
+        assert!(crop_region_from_image(&full, -1, 0, 10, 10).is_err());
+        assert!(crop_region_from_image(&full, 100, 0, 10, 10).is_err());
+        let ok = crop_region_from_image(&full, 90, 70, 20, 20).unwrap();
+        assert_eq!((ok.width(), ok.height()), (10, 10));
+    }
+}

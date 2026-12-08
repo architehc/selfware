@@ -352,3 +352,186 @@ async fn test_remove_records_sanitizes_id_matching_store() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, "dream:session/2");
 }
+
+#[tokio::test]
+async fn test_colliding_sanitized_ids_do_not_overwrite_and_index_existing_indexes_all_or_errors() {
+    struct FailingEmbedder;
+    #[async_trait::async_trait]
+    impl EmbeddingProvider for FailingEmbedder {
+        async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            anyhow::bail!("simulated embedder outage")
+        }
+        async fn embed_batch(&self, _texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+            anyhow::bail!("simulated embedder outage")
+        }
+        fn dimension(&self) -> usize {
+            8
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Distinct IDs ("a/b" and "a_b") that share `sanitize_record_id == "a_b"` must BOTH survive
+    //    on disk without overwriting one another, and `remove_records(&["a_b"])` must keep `"a/b"`.
+    {
+        let store = LongTermStore::new(dir.path().to_path_buf());
+        let r_slash = make_record_with("a/b", "first record slash", vec![], vec![]);
+        let r_under = make_record_with("a_b", "second record underscore", vec![], vec![]);
+        let res = store.store(&[r_slash, r_under]).await.unwrap();
+        assert_eq!(res.stored, 2);
+        assert!(res.errors.is_empty(), "{:?}", res.errors);
+    }
+
+    let reloaded = LongTermStore::new(dir.path().to_path_buf());
+    let loaded = reloaded.load_all().unwrap();
+    assert_eq!(loaded.len(), 2);
+    let ids: HashSet<String> = loaded.into_iter().map(|r| r.id).collect();
+    assert!(ids.contains("a/b") && ids.contains("a_b"));
+
+    // Removing "a_b" must NOT delete "a/b" at `a_b.json`.
+    reloaded.remove_records(&["a_b".to_string()]);
+    let after_rm = reloaded.load_all().unwrap();
+    assert_eq!(after_rm.len(), 1);
+    assert_eq!(after_rm[0].id, "a/b");
+
+    // 2. Store > 256 records (270 records) and verify `index_existing` indexes ALL 271 records.
+    let mut batch = Vec::new();
+    for idx in 0..270 {
+        let mut r = make_record_with(
+            &format!("bulk_{idx:03}"),
+            if idx == 0 {
+                "oldest needle xylophone_sentinel"
+            } else {
+                "filler memory content"
+            },
+            vec![],
+            vec![],
+        );
+        r.sequence_order = idx;
+        batch.push(r);
+    }
+    reloaded.store(&batch).await.unwrap();
+
+    let fresh = LongTermStore::new(dir.path().to_path_buf());
+    let indexed = fresh.index_existing().await.unwrap();
+    assert_eq!(
+        indexed, 271,
+        "index_existing must index all persisted records (>256)"
+    );
+    let hits = fresh.retrieve("xylophone_sentinel", 1).await.unwrap();
+    assert_eq!(hits[0].id, "bulk_000");
+
+    // 3. Embedder failure during `index_existing` / `retrieve` surfaces `Err` instead of silent `Ok`.
+    let failing = LongTermStore::with_embedder(dir.path().to_path_buf(), Arc::new(FailingEmbedder));
+    assert!(failing.index_existing().await.is_err());
+    assert!(failing.retrieve("xylophone_sentinel", 1).await.is_err());
+}
+
+#[tokio::test]
+async fn test_partial_embed_failures_never_leave_trusted_partial_index_and_query_by_tag_is_strict()
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SelectiveEmbedder {
+        fail_target: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl EmbeddingProvider for SelectiveEmbedder {
+        async fn embed(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+            if self.fail_target.load(Ordering::Acquire) && text.contains("poison_embed_record") {
+                anyhow::bail!("simulated mid-batch embedder failure");
+            }
+            if text.contains("poison_embed_record") {
+                Ok(vec![0.0, 1.0, 0.0, 0.0])
+            } else {
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            }
+        }
+
+        async fn embed_batch(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.push(self.embed(t).await?);
+            }
+            Ok(out)
+        }
+
+        fn dimension(&self) -> usize {
+            4
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let embedder = Arc::new(SelectiveEmbedder {
+        fail_target: AtomicBool::new(true),
+    });
+
+    // 1. Mixed embed failure in `store`: first record embeds, second record fails to embed.
+    //    `retrieve` must NOT return a silent partial subset omitting the second record.
+    let store = LongTermStore::with_embedder(
+        dir.path().to_path_buf(),
+        Arc::clone(&embedder) as Arc<dyn EmbeddingProvider>,
+    );
+    let r1 = make_record_with("rec_001", "first clean record", vec![], vec![]);
+    let r2 = make_record_with("rec_002", "second poison_embed_record", vec![], vec![]);
+    let store_res = store.store(&[r1, r2]).await.unwrap();
+    assert_eq!(store_res.stored, 2);
+    assert_eq!(store_res.errors.len(), 1);
+    assert!(
+        store.retrieve("poison_embed_record", 2).await.is_err(),
+        "retrieve after partial store embed failure must fail rather than omit rec_002"
+    );
+
+    // 2. Fresh store calling `index_existing` where record 1 embeds and record 2 fails:
+    //    no partial map is published, and a second `retrieve` call also fails closed.
+    let reloaded = LongTermStore::with_embedder(
+        dir.path().to_path_buf(),
+        Arc::clone(&embedder) as Arc<dyn EmbeddingProvider>,
+    );
+    assert!(reloaded.index_existing().await.is_err());
+    assert!(
+        reloaded.retrieve("first clean record", 2).await.is_err(),
+        "second retrieve after failed index_existing must not trust a partial map"
+    );
+
+    // Once the embedder recovers, `retrieve` rebuilds the complete index and surfaces both.
+    embedder.fail_target.store(false, Ordering::Release);
+    let hits = reloaded.retrieve("poison_embed_record", 2).await.unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].id, "rec_002");
+
+    // 3. `query_by_tag` is unbounded (> MAX_LOADED_FILES = 512) and fails closed on corrupt JSON,
+    //    while `load_all_report` surfaces `truncated` and `skipped_errors`.
+    let tag_dir = tempfile::tempdir().unwrap();
+    let tag_store = LongTermStore::new(tag_dir.path().to_path_buf());
+    let mut many = Vec::new();
+    for idx in 0..(LongTermStore::MAX_LOADED_FILES + 8) {
+        let mut rec = make_record(&format!("tagged_{idx:04}"));
+        rec.sequence_order = idx as u64;
+        rec.tags = vec!["needle_tag".into()];
+        many.push(rec);
+    }
+    tag_store.store(&many).await.unwrap();
+
+    let report = tag_store.load_all_report().unwrap();
+    assert!(report.truncated);
+    assert_eq!(report.records.len(), LongTermStore::MAX_LOADED_FILES);
+    assert_eq!(report.skipped_errors, 0);
+
+    let all_tagged = tag_store.query_by_tag("needle_tag").unwrap();
+    assert_eq!(
+        all_tagged.len(),
+        LongTermStore::MAX_LOADED_FILES + 8,
+        "query_by_tag must not drop records past MAX_LOADED_FILES"
+    );
+
+    std::fs::write(tag_dir.path().join("zzz_corrupt.json"), "{invalid json").unwrap();
+    assert!(
+        tag_store.query_by_tag("needle_tag").is_err(),
+        "query_by_tag must fail closed when a persisted JSON record is corrupt"
+    );
+    let corrupt_report = tag_store.load_all_report().unwrap();
+    assert!(corrupt_report.truncated);
+    assert_eq!(corrupt_report.skipped_errors, 1);
+}

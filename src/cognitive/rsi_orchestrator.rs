@@ -759,8 +759,29 @@ impl RSIOrchestrator {
             SelfwareError::Internal(format!("Failed to canonicalize sandbox root: {}", e))
         })?;
 
+        struct StagedMergeFile {
+            rel_path: String,
+            destination: PathBuf,
+            new_bytes: Vec<u8>,
+            new_mode: u32,
+            original: Option<(Vec<u8>, u32)>,
+        }
+
+        // Deduplicate edited_files while preserving first-seen order so each
+        // destination's pre-merge snapshot is captured once from the clean workspace.
+        let mut unique_rel_paths = Vec::with_capacity(applied.edited_files.len());
+        let mut seen_rel_paths = std::collections::HashSet::new();
         for rel_path in &applied.edited_files {
-            let rel = Path::new(rel_path);
+            if seen_rel_paths.insert(rel_path.clone()) {
+                unique_rel_paths.push(rel_path.clone());
+            }
+        }
+
+        // Phase 1: Validate every path and snapshot all source + pre-existing destination
+        // bytes BEFORE touching any destination directory or file on disk.
+        let mut staged: Vec<StagedMergeFile> = Vec::with_capacity(unique_rel_paths.len());
+        for rel_path in unique_rel_paths {
+            let rel = Path::new(&rel_path);
             if rel.is_absolute()
                 || rel
                     .components()
@@ -827,7 +848,7 @@ impl RSIOrchestrator {
                 )));
             }
 
-            let destination = self.project_root.join(rel);
+            // Validate existing destination ancestors without mutating the workspace yet.
             let mut ancestor = self.project_root.clone();
             if let Some(rel_parent) = rel.parent() {
                 for comp in rel_parent.components() {
@@ -865,27 +886,7 @@ impl RSIOrchestrator {
                                 )));
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            std::fs::create_dir(&ancestor).map_err(|e| {
-                                SelfwareError::Internal(format!(
-                                    "Failed to create merge dir {}: {}",
-                                    ancestor.display(),
-                                    e
-                                ))
-                            })?;
-                            let canon_anc = ancestor.canonicalize().map_err(|e| {
-                                SelfwareError::Internal(format!(
-                                    "Failed to canonicalize created destination dir {}: {}",
-                                    rel_path, e
-                                ))
-                            })?;
-                            if !canon_anc.starts_with(&canonical_project_root) {
-                                return Err(SelfwareError::Internal(format!(
-                                    "Merge destination {} escapes project root",
-                                    rel_path
-                                )));
-                            }
-                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
                         Err(e) => {
                             return Err(SelfwareError::Internal(format!(
                                 "Failed to inspect merge destination ancestor {}: {}",
@@ -896,34 +897,180 @@ impl RSIOrchestrator {
                 }
             }
 
-            if let Ok(meta) = destination.symlink_metadata() {
-                if meta.file_type().is_symlink() || !meta.is_file() {
+            let destination = self.project_root.join(rel);
+            let original = match destination.symlink_metadata() {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(SelfwareError::Internal(format!(
+                            "Merge destination {} is not a regular file",
+                            rel_path
+                        )));
+                    }
+                    let orig_bytes = read_regular_file_nofollow(&destination).map_err(|e| {
+                        SelfwareError::Internal(format!(
+                            "Failed to snapshot pre-merge destination {}: {}",
+                            rel_path, e
+                        ))
+                    })?;
+                    #[cfg(unix)]
+                    let orig_mode = {
+                        use std::os::unix::fs::PermissionsExt;
+                        meta.permissions().mode() & 0o777
+                    };
+                    #[cfg(not(unix))]
+                    let orig_mode = 0o644;
+                    Some((orig_bytes, orig_mode))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
                     return Err(SelfwareError::Internal(format!(
-                        "Merge destination {} is not a regular file",
-                        rel_path
+                        "Failed to inspect merge destination {}: {}",
+                        rel_path, e
                     )));
                 }
-            }
+            };
 
-            let source_bytes = read_regular_file_nofollow(&source).map_err(|e| {
+            let new_bytes = read_regular_file_nofollow(&source).map_err(|e| {
                 SelfwareError::Internal(format!(
                     "Failed to read sandbox source {}: {}",
                     rel_path, e
                 ))
             })?;
             #[cfg(unix)]
-            let unix_mode = {
+            let new_mode = {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::symlink_metadata(&source)
                     .map(|m| m.permissions().mode() & 0o777)
                     .unwrap_or(0o644)
             };
             #[cfg(not(unix))]
-            let unix_mode = 0o644;
+            let new_mode = 0o644;
 
-            write_file_nofollow_atomic(&destination, &source_bytes, unix_mode).map_err(|e| {
-                SelfwareError::Internal(format!("Failed to merge sandbox file {}: {}", rel_path, e))
-            })?;
+            staged.push(StagedMergeFile {
+                rel_path,
+                destination,
+                new_bytes,
+                new_mode,
+                original,
+            });
+        }
+
+        // Phase 2: Apply staged writes transactionally; on any failure, restore
+        // all modified files and remove newly created files/directories.
+        let mut applied_count = 0usize;
+        let mut created_dirs: Vec<PathBuf> = Vec::new();
+        let mut merge_err: Option<String> = None;
+
+        'apply_loop: for entry in &staged {
+            let rel = Path::new(&entry.rel_path);
+            let mut ancestor = self.project_root.clone();
+            if let Some(rel_parent) = rel.parent() {
+                for comp in rel_parent.components() {
+                    let std::path::Component::Normal(seg) = comp else {
+                        merge_err = Some(format!(
+                            "Invalid merge path component in {}",
+                            entry.rel_path
+                        ));
+                        break 'apply_loop;
+                    };
+                    ancestor.push(seg);
+                    match std::fs::symlink_metadata(&ancestor) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() || !meta.is_dir() {
+                                merge_err = Some(format!(
+                                    "Merge destination ancestor {} is not a safe directory",
+                                    entry.rel_path
+                                ));
+                                break 'apply_loop;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            if let Err(create_err) = std::fs::create_dir(&ancestor) {
+                                merge_err = Some(format!(
+                                    "Failed to create merge dir {}: {}",
+                                    ancestor.display(),
+                                    create_err
+                                ));
+                                break 'apply_loop;
+                            }
+                            created_dirs.push(ancestor.clone());
+                            match ancestor.canonicalize() {
+                                Ok(canon_anc) if canon_anc.starts_with(&canonical_project_root) => {
+                                }
+                                Ok(_) => {
+                                    merge_err = Some(format!(
+                                        "Merge destination {} escapes project root",
+                                        entry.rel_path
+                                    ));
+                                    break 'apply_loop;
+                                }
+                                Err(canon_err) => {
+                                    merge_err = Some(format!(
+                                        "Failed to canonicalize created destination dir {}: {}",
+                                        entry.rel_path, canon_err
+                                    ));
+                                    break 'apply_loop;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            merge_err = Some(format!(
+                                "Failed to inspect merge destination ancestor {}: {}",
+                                entry.rel_path, e
+                            ));
+                            break 'apply_loop;
+                        }
+                    }
+                }
+            }
+
+            if let Err(e) =
+                write_file_nofollow_atomic(&entry.destination, &entry.new_bytes, entry.new_mode)
+            {
+                merge_err = Some(format!(
+                    "Failed to merge sandbox file {}: {}",
+                    entry.rel_path, e
+                ));
+                break;
+            }
+            applied_count += 1;
+        }
+
+        if let Some(err_msg) = merge_err {
+            warn!(
+                "merge_sandbox failed after {} file(s); rolling back workspace: {}",
+                applied_count, err_msg
+            );
+            let mut rollback_errors = Vec::new();
+            for entry in staged.iter().take(applied_count).rev() {
+                match &entry.original {
+                    Some((orig_bytes, orig_mode)) => {
+                        if let Err(rb_err) =
+                            write_file_nofollow_atomic(&entry.destination, orig_bytes, *orig_mode)
+                        {
+                            rollback_errors.push(format!("{}: {}", entry.rel_path, rb_err));
+                        }
+                    }
+                    None => {
+                        if let Err(rb_err) = std::fs::remove_file(&entry.destination) {
+                            if rb_err.kind() != std::io::ErrorKind::NotFound {
+                                rollback_errors.push(format!("{}: {}", entry.rel_path, rb_err));
+                            }
+                        }
+                    }
+                }
+            }
+            for dir in created_dirs.into_iter().rev() {
+                let _ = std::fs::remove_dir(&dir);
+            }
+            if rollback_errors.is_empty() {
+                return Err(SelfwareError::Internal(err_msg));
+            }
+            return Err(SelfwareError::Internal(format!(
+                "{} (rollback errors: {})",
+                err_msg,
+                rollback_errors.join("; ")
+            )));
         }
 
         sandbox.cleanup()?;

@@ -67,12 +67,19 @@ pub struct FunctionMetrics {
     pub name: String,
     /// Line number where function starts
     pub line_number: usize,
-    /// Cyclomatic complexity score
-    pub complexity: u32,
+    /// Cyclomatic complexity score (`None` when the function body span could not be resolved)
+    pub complexity: Option<u32>,
     /// Complexity level classification
     pub level: String,
     /// Improvement suggestion
     pub suggestion: String,
+    /// True when the function body span could not be resolved and complexity was not measured
+    #[serde(default)]
+    pub partial: bool,
+}
+
+fn default_complexity_measurement() -> String {
+    "lexical_branch_heuristic".to_string()
 }
 
 /// Overall file metrics report
@@ -80,6 +87,12 @@ pub struct FunctionMetrics {
 pub struct CodeMetricsReport {
     /// Path to analyzed file
     pub file: String,
+    /// Methodology used to compute complexity scores (`"lexical_branch_heuristic"`).
+    #[serde(default = "default_complexity_measurement")]
+    pub measurement: String,
+    /// True when one or more functions had unresolved body spans or declarations failed parsing
+    #[serde(default)]
+    pub partial: bool,
     /// Per-function metrics
     pub functions: Vec<FunctionMetrics>,
     /// Summary statistics
@@ -89,13 +102,19 @@ pub struct CodeMetricsReport {
 /// Summary statistics for the file
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricsSummary {
-    /// Total number of functions analyzed
+    /// Total number of measured functions analyzed
     pub total_functions: usize,
-    /// Average complexity across all functions
+    /// Number of functions whose body spans could not be resolved (excluded from averages/max)
+    #[serde(default)]
+    pub unmeasured_functions: usize,
+    /// True when one or more functions could not be measured
+    #[serde(default)]
+    pub partial: bool,
+    /// Average complexity across measured functions
     pub avg_complexity: f64,
-    /// Maximum complexity found
+    /// Maximum complexity found across measured functions
     pub max_complexity: u32,
-    /// Number of functions at each level
+    /// Number of measured functions at each level
     pub level_counts: std::collections::HashMap<String, usize>,
 }
 
@@ -120,30 +139,98 @@ impl CodeMetricsTool {
         }
     }
 
-    /// Calculate cyclomatic complexity for a function body
+    /// Calculate lexical branch-heuristic complexity for a function body
     ///
-    /// Uses simple heuristics:
+    /// Uses token-bounded lexical heuristics on comment/string-masked code:
     /// - Base complexity: 1
-    /// - +1 for each: if, else, match, loop, for, while, &&, ||, ?
+    /// - +1 for each case-sensitive Rust control-flow keyword (`if`, `else`,
+    ///   `match`, `loop`, `for`, `while`, `return`) on identifier boundaries
+    /// - +1 for each `&&`, `||`, `?`
     fn calculate_complexity(function_body: &str) -> u32 {
         let mut complexity: u32 = 1;
         let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
             function_body,
             crate::tools::introspect::parser::Language::Rust,
         );
-        let body_lower = masked.to_lowercase();
 
-        // Count decision points
-        complexity += body_lower.matches("if ").count() as u32;
-        complexity += body_lower.matches("else").count() as u32;
-        complexity += body_lower.matches("match ").count() as u32;
-        complexity += body_lower.matches("loop").count() as u32;
-        complexity += body_lower.matches("for ").count() as u32;
-        complexity += body_lower.matches("while ").count() as u32;
-        complexity += body_lower.matches(" && ").count() as u32;
-        complexity += body_lower.matches(" || ").count() as u32;
-        complexity += body_lower.matches('?').count() as u32;
-        complexity += body_lower.matches("return ").count() as u32;
+        let is_ident_char = |ch: char| ch == '_' || ch.is_alphanumeric();
+        let mut i = 0usize;
+        while i < masked.len() {
+            // Skip raw identifiers (`r#match`, `r#loop`, ...) so they never count as keywords.
+            if masked[i..].starts_with("r#") {
+                let prev_is_ident = masked[..i].chars().next_back().is_some_and(is_ident_char);
+                if !prev_is_ident {
+                    let mut end = i + 2;
+                    while let Some(ch) = masked[end..].chars().next() {
+                        if is_ident_char(ch) {
+                            end += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if end > i + 2 {
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+
+            let Some(ch) = masked[i..].chars().next() else {
+                break;
+            };
+
+            // Skip lifetimes / loop labels (`'label`).
+            if ch == '\'' {
+                let mut end = i + 1;
+                if masked[end..].starts_with("r#") {
+                    end += 2;
+                }
+                while let Some(next_ch) = masked[end..].chars().next() {
+                    if is_ident_char(next_ch) {
+                        end += next_ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                i = end;
+                continue;
+            }
+
+            if ch == '_' || ch.is_alphabetic() {
+                let start = i;
+                let mut end = i + ch.len_utf8();
+                while let Some(next_ch) = masked[end..].chars().next() {
+                    if is_ident_char(next_ch) {
+                        end += next_ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let ident = &masked[start..end];
+                if matches!(
+                    ident,
+                    "if" | "else" | "match" | "loop" | "for" | "while" | "return"
+                ) {
+                    complexity = complexity.saturating_add(1);
+                }
+                i = end;
+                continue;
+            }
+
+            if masked[i..].starts_with("&&") || masked[i..].starts_with("||") {
+                complexity = complexity.saturating_add(1);
+                i += 2;
+                continue;
+            }
+
+            if ch == '?' {
+                complexity = complexity.saturating_add(1);
+                i += 1;
+                continue;
+            }
+
+            i += ch.len_utf8();
+        }
 
         complexity
     }
@@ -156,9 +243,23 @@ impl CodeMetricsTool {
         FunctionMetrics {
             name: name.to_string(),
             line_number,
-            complexity,
+            complexity: Some(complexity),
             level: level.as_str().to_string(),
             suggestion: level.suggestion().to_string(),
+            partial: false,
+        }
+    }
+
+    /// Build a partial entry when a function's body span could not be resolved.
+    fn unmeasured_function(name: &str, line_number: usize) -> FunctionMetrics {
+        FunctionMetrics {
+            name: name.to_string(),
+            line_number,
+            complexity: None,
+            level: "unmeasured".to_string(),
+            suggestion: "Function body span could not be resolved; complexity was not measured."
+                .to_string(),
+            partial: true,
         }
     }
 }
@@ -217,44 +318,57 @@ impl Tool for CodeMetricsTool {
 
         for symbol in &parsed.symbols {
             if let crate::tools::introspect::parser::SymbolKind::Function = symbol.kind {
-                let start_idx = symbol.line_start.saturating_sub(1);
-                let end_line = symbol
-                    .line_end
-                    .unwrap_or(symbol.line_start)
-                    .max(symbol.line_start);
-                let end_idx = end_line.min(lines.len());
-                let body = if start_idx < end_idx {
-                    lines[start_idx..end_idx].join("\n")
-                } else {
-                    symbol.signature.clone()
-                };
+                let resolved_body = symbol.line_end.and_then(|end_line| {
+                    let start_idx = symbol.line_start.checked_sub(1)?;
+                    if end_line < symbol.line_start || end_line > lines.len() {
+                        return None;
+                    }
+                    let slice = lines[start_idx..end_line].join("\n");
+                    (!slice.trim().is_empty()).then_some(slice)
+                });
 
-                let metrics = Self::analyze_function(&symbol.name, &body, symbol.line_start);
+                let metrics = match resolved_body {
+                    Some(body) => Self::analyze_function(&symbol.name, &body, symbol.line_start),
+                    None => Self::unmeasured_function(&symbol.name, symbol.line_start),
+                };
                 functions.push(metrics);
             }
         }
 
-        // Calculate summary statistics
-        let total_functions = functions.len();
-        let total_complexity: u32 = functions.iter().map(|f| f.complexity).sum();
+        // Calculate summary statistics over measured functions only (never dilute
+        // averages with signature-only stand-ins).
+        let measured_functions: Vec<&FunctionMetrics> =
+            functions.iter().filter(|f| !f.partial).collect();
+        let unmeasured_functions = functions.iter().filter(|f| f.partial).count();
+        let partial = unmeasured_functions > 0 || parsed.partial;
+        let total_functions = measured_functions.len();
+        let total_complexity: u32 = measured_functions.iter().filter_map(|f| f.complexity).sum();
         let avg_complexity = if total_functions > 0 {
             total_complexity as f64 / total_functions as f64
         } else {
             0.0
         };
-        let max_complexity = functions.iter().map(|f| f.complexity).max().unwrap_or(0);
+        let max_complexity = measured_functions
+            .iter()
+            .filter_map(|f| f.complexity)
+            .max()
+            .unwrap_or(0);
 
-        // Count functions at each level
+        // Count measured functions at each level
         let mut level_counts = std::collections::HashMap::new();
-        for func in &functions {
+        for func in &measured_functions {
             *level_counts.entry(func.level.clone()).or_insert(0) += 1;
         }
 
         let report = CodeMetricsReport {
             file: file_path.to_string(),
+            measurement: default_complexity_measurement(),
+            partial,
             functions,
             summary: MetricsSummary {
                 total_functions,
+                unmeasured_functions,
+                partial,
                 avg_complexity,
                 max_complexity,
                 level_counts,

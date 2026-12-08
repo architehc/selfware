@@ -11,6 +11,10 @@ use super::{RecoveryAction, RecoveryStrategy, SelfHealingConfig, StateCheckpoint
 /// Callback invoked when [`RecoveryAction::Fallback`] executes.
 pub type FallbackHandler = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
+/// Callback invoked when [`RecoveryAction::ClearCache`] executes. Returns the
+/// number of evicted cache entries on success.
+pub type CacheClearHandler = Arc<dyn Fn(&str) -> Result<usize, String> + Send + Sync>;
+
 /// Recovery execution result
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoveryExecution {
@@ -20,13 +24,24 @@ pub struct RecoveryExecution {
     pub started_at: u64,
     /// Completed at
     pub completed_at: Option<u64>,
-    /// Success
+    /// True when all executor-side steps succeeded without error. When
+    /// [`Self::deferred_to_caller`] is also `true`, final recovery confirmation
+    /// (`learner`, `predictor`, `restores_performed`) is withheld until the caller
+    /// applies the deferred effect and invokes `confirm_recovery_outcome`.
     pub success: bool,
+    /// True when one or more actions returned [`ActionOutcome::DeferredToCaller`]
+    /// and require caller-side application + verification.
+    #[serde(default)]
+    pub deferred_to_caller: bool,
+    /// Pattern key tracked by `SelfHealingEngine::handle_error` when confirmation
+    /// is deferred to the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_pattern_key: Option<String>,
     /// Actions executed
     pub actions_executed: Vec<String>,
     /// Error if failed
     pub error: Option<String>,
-    /// Checkpoint payload recovered by `Restart` or `RestoreCheckpoint`, if any.
+    /// Checkpoint payload peeked by `Restart` or `RestoreCheckpoint`, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_checkpoint: Option<StateCheckpoint>,
     /// Fallback target applied by a registered fallback handler, if any.
@@ -45,9 +60,18 @@ struct RetryState {
     first_attempt_at: u64,
 }
 
-enum ActionOutcome {
+/// Structured outcome of a single executor recovery action.
+#[derive(Debug, Clone)]
+pub enum ActionOutcome {
+    /// Action was genuinely applied inside the executor.
     Applied,
-    Restored(StateCheckpoint),
+    /// Action was validated/peeked in the executor, but must be applied and
+    /// verified by the caller before recording recovery success.
+    DeferredToCaller {
+        action_name: String,
+        restored_checkpoint: Option<StateCheckpoint>,
+    },
+    /// Endpoint/profile fallback target validated by a registered [`FallbackHandler`].
     SwitchedFallback(String),
 }
 
@@ -61,6 +85,8 @@ pub struct RecoveryExecutor {
     retry_states: RwLock<HashMap<String, RetryState>>,
     /// Optional handler performing actual endpoint/profile fallback switches
     fallback_handler: RwLock<Option<FallbackHandler>>,
+    /// Optional handler performing actual cache eviction (never deleting checkpoints)
+    cache_clear_handler: RwLock<Option<CacheClearHandler>>,
     /// Statistics
     stats: ExecutorStats,
 }
@@ -71,6 +97,7 @@ pub struct ExecutorStats {
     pub executions: AtomicU64,
     pub successes: AtomicU64,
     pub failures: AtomicU64,
+    pub deferred: AtomicU64,
     pub retries_performed: AtomicU64,
     pub total_backoff_ms: AtomicU64,
 }
@@ -81,6 +108,7 @@ impl RecoveryExecutor {
             history: RwLock::new(VecDeque::with_capacity(100)),
             retry_states: RwLock::new(HashMap::new()),
             fallback_handler: RwLock::new(None),
+            cache_clear_handler: RwLock::new(None),
             config,
             stats: ExecutorStats::default(),
         }
@@ -101,6 +129,32 @@ impl RecoveryExecutor {
         F: Fn(&str) -> Result<(), String> + Send + Sync + 'static,
     {
         *self.fallback_handler.write() = Some(Arc::new(handler));
+    }
+
+    /// Builder: attach a handler that performs [`RecoveryAction::ClearCache`] eviction.
+    pub fn with_cache_clear_handler<F>(self, handler: F) -> Self
+    where
+        F: Fn(&str) -> Result<usize, String> + Send + Sync + 'static,
+    {
+        self.set_cache_clear_handler(handler);
+        self
+    }
+
+    /// Register or replace the handler that performs [`RecoveryAction::ClearCache`] eviction.
+    pub fn set_cache_clear_handler<F>(&self, handler: F)
+    where
+        F: Fn(&str) -> Result<usize, String> + Send + Sync + 'static,
+    {
+        *self.cache_clear_handler.write() = Some(Arc::new(handler));
+    }
+
+    /// Record final caller confirmation for a [`RecoveryExecution`] whose effect was deferred.
+    pub fn record_confirmed_outcome(&self, applied_ok: bool) {
+        if applied_ok {
+            self.stats.successes.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.stats.failures.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Execute a recovery strategy without external state access.
@@ -148,6 +202,8 @@ impl RecoveryExecutor {
                 started_at: now,
                 completed_at: Some(now),
                 success: false,
+                deferred_to_caller: false,
+                pending_pattern_key: None,
                 actions_executed: vec![],
                 error: Some("Self-healing is disabled".to_string()),
                 restored_checkpoint: None,
@@ -159,6 +215,7 @@ impl RecoveryExecutor {
 
         let mut actions_executed = Vec::new();
         let mut success = !strategy.actions.is_empty();
+        let mut deferred_to_caller = false;
         let mut error = if strategy.actions.is_empty() {
             Some("Recovery strategy contains no actions".to_string())
         } else {
@@ -189,8 +246,14 @@ impl RecoveryExecutor {
                 .await
             {
                 Ok(ActionOutcome::Applied) => {}
-                Ok(ActionOutcome::Restored(checkpoint)) => {
-                    restored_checkpoint = Some(checkpoint);
+                Ok(ActionOutcome::DeferredToCaller {
+                    restored_checkpoint: ckpt,
+                    ..
+                }) => {
+                    deferred_to_caller = true;
+                    if let Some(checkpoint) = ckpt {
+                        restored_checkpoint = Some(checkpoint);
+                    }
                 }
                 Ok(ActionOutcome::SwitchedFallback(target)) => {
                     fallback_target = Some(target);
@@ -203,22 +266,27 @@ impl RecoveryExecutor {
                 }
             }
 
-            debug!("Recovery action '{}' completed successfully", name);
+            debug!("Recovery action '{}' completed", name);
         }
 
         if success {
-            if restored_checkpoint.is_some() {
-                if let Some(mgr) = state_manager {
-                    mgr.record_restore();
-                }
+            if deferred_to_caller {
+                self.stats.deferred.fetch_add(1, Ordering::Relaxed);
+                info!(
+                    "Recovery strategy '{}' prepared ({} actions; awaiting caller confirmation)",
+                    strategy.name,
+                    actions_executed.len()
+                );
+            } else {
+                self.stats.successes.fetch_add(1, Ordering::Relaxed);
+                info!(
+                    "Recovery strategy '{}' completed successfully ({} actions)",
+                    strategy.name,
+                    actions_executed.len()
+                );
             }
-            self.stats.successes.fetch_add(1, Ordering::Relaxed);
-            info!(
-                "Recovery strategy '{}' completed successfully ({} actions)",
-                strategy.name,
-                actions_executed.len()
-            );
         } else {
+            deferred_to_caller = false;
             restored_checkpoint = None;
             fallback_target = None;
             self.stats.failures.fetch_add(1, Ordering::Relaxed);
@@ -234,6 +302,12 @@ impl RecoveryExecutor {
             started_at: now,
             completed_at: Some(completed_at),
             success,
+            deferred_to_caller,
+            pending_pattern_key: if deferred_to_caller {
+                pattern_key.map(str::to_string)
+            } else {
+                None
+            },
             actions_executed,
             error,
             restored_checkpoint,
@@ -282,10 +356,13 @@ impl RecoveryExecutor {
 
                 if let Some(checkpoint) = manager.peek(None) {
                     info!(
-                        "Component '{}' state restored from checkpoint '{}'",
+                        "Component '{}' checkpoint '{}' peeked (awaiting caller restore)",
                         component, checkpoint.id
                     );
-                    Ok(ActionOutcome::Restored(checkpoint))
+                    Ok(ActionOutcome::DeferredToCaller {
+                        action_name: "restart".to_string(),
+                        restored_checkpoint: Some(checkpoint),
+                    })
                 } else {
                     Err(format!(
                         "no checkpoint available to restart component '{}'",
@@ -314,22 +391,35 @@ impl RecoveryExecutor {
 
                 if let Some(checkpoint) = manager.peek(checkpoint_id.as_deref()) {
                     info!(
-                        "Restored checkpoint '{}' ({})",
+                        "Peeked checkpoint '{}' ({}) for caller restore",
                         checkpoint.id, checkpoint.description
                     );
-                    Ok(ActionOutcome::Restored(checkpoint))
+                    Ok(ActionOutcome::DeferredToCaller {
+                        action_name: "restore".to_string(),
+                        restored_checkpoint: Some(checkpoint),
+                    })
                 } else {
                     Err("no checkpoint available to restore".to_string())
                 }
             }
 
             RecoveryAction::ClearCache { scope } => {
-                let manager = state_manager.ok_or_else(|| {
-                    "state manager unavailable for clear-cache action".to_string()
+                if scope.trim().is_empty() {
+                    return Err("cache scope cannot be empty".to_string());
+                }
+
+                // Never delete recovery checkpoints from StateManager during ClearCache:
+                // require a real cache-eviction handler instead of wiping checkpoints.
+                let handler = self.cache_clear_handler.read().clone().ok_or_else(|| {
+                    format!(
+                        "no cache-clear handler registered to clear cache scope '{}'",
+                        scope
+                    )
                 })?;
 
                 info!("Recovery: clearing cache (scope: {})", scope);
-                manager.clear();
+                let evicted = handler(scope)?;
+                debug!("Cleared {} cache entries for scope '{}'", evicted, scope);
 
                 // Also clear retry states so the next recovery starts fresh
                 {
@@ -359,18 +449,28 @@ impl RecoveryExecutor {
                     return Err("custom action name cannot be empty".to_string());
                 }
 
-                info!("Recovery: executing custom action '{}'", name);
+                info!("Recovery: requesting custom action '{}'", name);
 
-                // Reserve Ok for custom actions the agent loop genuinely applies.
+                // Custom actions are only requested here; the caller must apply and
+                // confirm them before recording recovery success.
                 match name.as_str() {
                     "compress_context" => {
-                        info!("Custom action: context compression requested");
-                        Ok(ActionOutcome::Applied)
+                        info!("Custom action: context compression deferred to caller");
+                        Ok(ActionOutcome::DeferredToCaller {
+                            action_name: name.clone(),
+                            restored_checkpoint: None,
+                        })
                     }
                     "switch_parsing_mode" => {
                         let mode = params.get("mode").map(|s| s.as_str()).unwrap_or("xml");
-                        info!("Custom action: switch parsing mode to '{}'", mode);
-                        Ok(ActionOutcome::Applied)
+                        info!(
+                            "Custom action: switch parsing mode to '{}' deferred to caller",
+                            mode
+                        );
+                        Ok(ActionOutcome::DeferredToCaller {
+                            action_name: name.clone(),
+                            restored_checkpoint: None,
+                        })
                     }
                     _ => Err(format!("unsupported custom recovery action '{}'", name)),
                 }

@@ -74,6 +74,31 @@ pub(crate) struct Cli {
     #[arg(long, global = true, help_heading = "Mode & safety")]
     pub(crate) daemon: bool,
 
+    /// Run shell commands in an isolated container sandbox (--network none, --cap-drop ALL)
+    /// and auto-approve workspace-local destructive cleanup in YOLO/Daemon mode
+    #[arg(long, global = true, help_heading = "Mode & safety")]
+    pub(crate) sandbox: bool,
+
+    /// Container image for --sandbox (default: SELFWARE_SANDBOX_IMAGE or alpine:latest)
+    #[arg(
+        long,
+        value_name = "IMAGE",
+        global = true,
+        help_heading = "Mode & safety"
+    )]
+    pub(crate) sandbox_image: Option<String>,
+
+    /// In YOLO/Daemon mode, auto-approve workspace-confined destructive operations
+    /// (rm -rf ./target, git reset --hard, file_delete) for sandboxed/VM environments
+    /// while keeping forbidden-op, protected-path, and secret-read blocks enforced
+    #[arg(long, global = true, help_heading = "Mode & safety")]
+    pub(crate) allow_destructive: bool,
+
+    /// Never pause on interactive terminal or TUI prompts (ask_user or tool confirmations);
+    /// unapproved operations are skipped immediately with guidance so extra-long runs never stall
+    #[arg(long, global = true, help_heading = "Mode & safety")]
+    pub(crate) unattended: bool,
+
     /// Disable colored output
     #[arg(long, help_heading = "Output")]
     pub(crate) no_color: bool,
@@ -191,7 +216,7 @@ pub(crate) struct Cli {
     pub(crate) output_format: HeadlessOutputFormat,
 
     /// Configuration profile to apply (e.g. `architect`, `swarm-8`, `batch-16`,
-    /// `batch-32`, `visual`, `quick`).  Overrides `max_tokens` and
+    /// `batch-32`, `visual`, `quick`, `mobile`).  Overrides `max_tokens` and
     /// `temperature` from the profile's built-in defaults.
     #[arg(long, value_name = "NAME", global = true)]
     pub(crate) profile: Option<String>,
@@ -261,6 +286,35 @@ pub(crate) enum Commands {
         /// `selfware boot --chat` works offline afterwards
         #[arg(long)]
         with_boot_assistant: bool,
+        /// Launch the interactive hardware-ranked small-model guide & feature tour
+        #[arg(long)]
+        guide: bool,
+    },
+
+    /// Interactive enablement guide & curated pure-Rust small-model picker
+    #[command(display_order = 9)]
+    Guide {
+        /// Show the hardware-ranked small-model catalog and disk headroom scorecard
+        #[arg(long)]
+        models: bool,
+        /// Run the interactive 4-lesson `selfware chat` enablement tour
+        #[arg(long)]
+        tour: bool,
+        /// Inspect cached `.gguf` model disk usage and protected free-disk reserve
+        #[arg(long)]
+        disk: bool,
+        /// Reclaim disk space from cached `.gguf` models (`unused`, `all`, or a model slug)
+        #[arg(long, value_name = "TARGET")]
+        clean: Option<String>,
+        /// Download/verify, start pure-Rust engine, verify live round-trip, and save config for `<gemma|lfm3|slq|bonsai|inkling>`
+        #[arg(long = "use", value_name = "SLUG")]
+        use_model: Option<String>,
+        /// Skip interactive overwrite confirmations
+        #[arg(long)]
+        yes: bool,
+        /// Emit machine-readable JSON output (for `--models`, `--disk`, `--clean`, or `--use`)
+        #[arg(long)]
+        json: bool,
     },
 
     /// Start an interactive chat session
@@ -469,6 +523,38 @@ pub(crate) enum Commands {
         concurrency: usize,
     },
 
+    /// Multi-agent orchestrator with full supervised subagent lifecycle.
+    ///
+    /// Without a TASK, starts the interactive orchestrator REPL with M8 paste UX
+    /// and `/subagent` lifecycle commands. With a TASK, runs a headless
+    /// orchestration pass with tool-bearing subagents and exits.
+    #[command(alias = "orch", visible_alias = "swarm", display_order = 16)]
+    Orchestrate {
+        /// Task to orchestrate headlessly (omit to start the interactive orchestrator REPL)
+        task: Option<String>,
+        /// Comma-separated or repeated agent roles (e.g. architect,coder,tester,reviewer)
+        #[arg(long, value_delimiter = ',')]
+        roles: Vec<String>,
+        /// Maximum concurrent subagents (1-16)
+        #[arg(
+            short = 'n',
+            long,
+            default_value_t = DEFAULT_MULTI_CHAT_CONCURRENCY,
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=16)
+        )]
+        concurrency: usize,
+        /// Maximum subagent recursion depth (0-8)
+        #[arg(
+            long,
+            default_value_t = 2,
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(0..=8)
+        )]
+        max_depth: usize,
+        /// Timeout in seconds for orchestration/subagent runs
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+
     /// Run bounded, read-only artifact workers over a repository task
     #[command(display_order = 17)]
     ArtifactHarness {
@@ -479,19 +565,20 @@ pub(crate) enum Commands {
         #[arg(long, default_value = ".")]
         path: String,
 
-        /// Maximum analysis and typed message-reactivation rounds (1-3)
+        /// Maximum analysis and typed message-reactivation rounds (1-16)
         #[arg(
             long,
             default_value_t = 1,
-            value_parser = clap::value_parser!(u8).range(1..=3)
+            value_parser = clap::value_parser!(u8).range(1..=i64::from(crate::orchestration::primitives::MAX_ROUNDS))
         )]
         rounds: u8,
 
-        /// Maximum artifacts to activate per run (1-8)
+        /// Maximum artifacts to activate per run (1-256)
         #[arg(
             long,
             default_value_t = 4,
-            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=8)
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new()
+                .range(1..=(crate::orchestration::primitives::MAX_ARTIFACTS as u64))
         )]
         max_artifacts: usize,
 
@@ -807,29 +894,57 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: ModelsCommands,
     },
+
+    /// Map Solana Seeker & BrowserStack phone capabilities, run ADB tunnels, and build mobile agent prompts
+    #[command(display_order = 34)]
+    Mobile {
+        #[command(subcommand)]
+        command: MobileCommands,
+    },
 }
 
 /// KV-cache precision mode for `selfware engine run --kv` and `selfware engine serve --kv`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum EngineKvMode {
-    /// Hardware-adaptive precision (Q8_0 when RAM is plentiful, RotatedQ4_0 on low-RAM hosts)
+    /// Hardware-adaptive precision (compressed GSQ / TurboQuant or Q8_0 / RotatedQ4_0 based on RAM)
     #[default]
     Auto,
+    /// Group-Salient Quantized 4-bit KV cache (`42 B / 64 elems`, ~3.05x smaller than F16 with exact FP16 top-2 salient channels)
+    #[value(name = "gsq", alias = "gsq_q4_0", alias = "gsq-q4-0")]
+    Gsq,
+    /// Google Research TurboQuant+QJL KV cache (3.5-bit unbiased QJL Keys / 2.25-bit Values; ~5.57x smaller than F16)
+    #[value(
+        name = "turboquant",
+        alias = "turboquant_k3v2",
+        alias = "turboquant-k3v2",
+        alias = "tq32",
+        alias = "k3v2",
+        alias = "qjl"
+    )]
+    TurboQuant,
+    /// Asymmetric rotated 4-bit FWHT Keys + 2-bit Gaussian Lloyd-Max Values (~4.74x smaller than F16)
+    #[value(
+        name = "q4k2v",
+        alias = "tq",
+        alias = "k4v2",
+        alias = "rotated_q4k2v",
+        alias = "turboquant_k4v2"
+    )]
+    Q4K2V,
+    /// TurboQuant symmetric 2-bit FWHT Gaussian Lloyd-Max KV cache (`2.25 bpw`, ~7.11x smaller than F16)
+    #[value(
+        name = "q2_rot",
+        alias = "turboquant2",
+        alias = "tq2",
+        alias = "rotated_q2_0"
+    )]
+    Q2Rot,
     /// 8-bit block-quantized KV cache (~3.76x smaller than F32)
     #[value(name = "q8_0")]
     Q8_0,
     /// Walsh-Hadamard rotated 4-bit KV cache (~7.11x smaller than F32)
     #[value(name = "q4_rot")]
     Q4Rot,
-    /// Asymmetric rotated 4-bit Key / 2-bit Lloyd-Max Value KV cache (~4.74x smaller than F16)
-    #[value(name = "q4k2v")]
-    Q4K2V,
-    /// Google Research TurboQuant+QJL KV cache (3.5-bit unbiased QJL Keys / 2.25-bit Values; ~5.57x smaller than F16)
-    #[value(name = "turboquant")]
-    TurboQuant,
-    /// Symmetric rotated 2-bit Gaussian Lloyd-Max KV cache (~7.11x smaller than F16)
-    #[value(name = "q2_rot")]
-    Q2Rot,
     /// IEEE-754 half-precision KV cache (2.0x smaller than F32)
     #[value(name = "f16")]
     F16,
@@ -842,11 +957,12 @@ impl EngineKvMode {
     pub(crate) fn to_kv_precision(self) -> Option<crate::engine::KvPrecision> {
         match self {
             Self::Auto => None,
+            Self::Gsq => Some(crate::engine::KvPrecision::GsqQ4_0),
+            Self::TurboQuant => Some(crate::engine::KvPrecision::TurboQuantK3V2),
+            Self::Q4K2V => Some(crate::engine::KvPrecision::RotatedQ4K2V),
+            Self::Q2Rot => Some(crate::engine::KvPrecision::RotatedQ2_0),
             Self::Q8_0 => Some(crate::engine::KvPrecision::Q8_0),
             Self::Q4Rot => Some(crate::engine::KvPrecision::RotatedQ4_0),
-            Self::Q4K2V => Some(crate::engine::KvPrecision::RotatedQ4K2V),
-            Self::TurboQuant => Some(crate::engine::KvPrecision::TurboQuantK3V2),
-            Self::Q2Rot => Some(crate::engine::KvPrecision::RotatedQ2_0),
             Self::F16 => Some(crate::engine::KvPrecision::F16),
             Self::F32 => Some(crate::engine::KvPrecision::F32),
         }
@@ -951,9 +1067,9 @@ pub(crate) enum EngineCommands {
     Preflight {
         /// Path to the GGUF model file
         path: std::path::PathBuf,
-        /// Context window length to budget (default: 32768)
-        #[arg(long, default_value_t = 32_768)]
-        ctx: usize,
+        /// Optional context window length override (resolves: --ctx -> explicit selfware.toml context_length -> GGUF native context -> 32768)
+        #[arg(long)]
+        ctx: Option<usize>,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -992,9 +1108,9 @@ pub(crate) enum EngineCommands {
         /// Sampling temperature (`0.0` = deterministic greedy decoding)
         #[arg(long, default_value_t = 0.0)]
         temperature: f32,
-        /// Maximum KV-cache context window in tokens (default: 4096)
-        #[arg(long, default_value_t = 4096)]
-        ctx_size: usize,
+        /// Optional KV-cache context window override (resolves: --ctx-size -> explicit selfware.toml context_length -> model/GGUF native context -> 4096)
+        #[arg(long)]
+        ctx_size: Option<usize>,
         /// KV-cache precision mode: auto, q8_0, q4_rot, f16, or f32 (default: auto)
         #[arg(long, value_enum, default_value_t = EngineKvMode::Auto)]
         kv: EngineKvMode,
@@ -1016,9 +1132,9 @@ pub(crate) enum EngineCommands {
         /// TCP port to listen on (default: 8787)
         #[arg(long, default_value_t = 8787)]
         port: u16,
-        /// Maximum KV-cache context window in tokens (default: 4096)
-        #[arg(long, default_value_t = 4096)]
-        ctx_size: usize,
+        /// Optional KV-cache context window override (resolves: --ctx-size -> explicit selfware.toml context_length -> model/GGUF native context -> 4096)
+        #[arg(long)]
+        ctx_size: Option<usize>,
         /// KV-cache precision mode: auto, q8_0, q4_rot, f16, or f32 (default: auto)
         #[arg(long, value_enum, default_value_t = EngineKvMode::Auto)]
         kv: EngineKvMode,
@@ -1334,15 +1450,15 @@ pub(crate) enum McpCommands {
 
 #[derive(Subcommand, Clone, Debug)]
 pub(crate) enum WorkflowCommands {
-    /// Validate an SWL file
+    /// Validate an SWL or YAML workflow file
     Validate {
-        /// Path to the SWL file
+        /// Path to the workflow file (.swl, .yaml, or .yml)
         file: String,
     },
 
-    /// Run an SWL workflow
+    /// Run an SWL or YAML workflow
     Run {
-        /// Path to the SWL file
+        /// Path to the workflow file (.swl, .yaml, or .yml)
         file: String,
 
         /// Workflow name to run (defaults to first workflow in file)
@@ -1505,4 +1621,103 @@ pub(crate) enum StateOutputFormat {
     Json,
     /// Table format
     Table,
+}
+
+/// Subcommands of `selfware mobile`.
+#[derive(Subcommand, Clone, Debug)]
+pub(crate) enum MobileCommands {
+    /// List canonical Solana Seeker + BrowserStack iPhone/Android hardware & peripheral capabilities
+    Fleet {
+        /// Filter by device slug (repeatable, e.g. `--device solana_seeker --device iphone_16_pro`)
+        #[arg(long = "device")]
+        devices: Vec<String>,
+        /// Output wire-compatible `DevicePeripheralInventory` JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Passively probe an attached Android / Solana Seeker via read-only `adb`
+    ProbeAdb {
+        /// Optional ADB device serial
+        #[arg(long)]
+        serial: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Configure zero-slack USB `adb reverse` tunnels to `selfware engine serve` and `/phi/`
+    Tunnel {
+        /// Optional ADB device serial
+        #[arg(long)]
+        serial: Option<String>,
+        /// Host/device loopback TCP port for `selfware engine serve --prefix-cache`
+        #[arg(long, default_value_t = 8787)]
+        engine_port: u16,
+        /// Host/device loopback TCP port for `selfware self-evolve` (`/phi/`)
+        #[arg(long, default_value_t = 7777)]
+        phi_port: u16,
+        /// Print the `adb reverse` and host alignment commands without invoking `adb`
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Emit BrowserStack App Automate (`appium` 2.19.0 / Espresso / XCUITest) + Mobile Web capability plan
+    BrowserstackPlan {
+        /// BrowserStack project name
+        #[arg(long, default_value = "Selfware-Phi-Mobile-Capability-Matrix")]
+        project: String,
+    },
+    /// Construct the token-measured mobile tool, 12-interface HAL, and phone capability prompt
+    Prompt {
+        /// Filter target phones by slug (repeatable; defaults to full 10-phone fleet)
+        #[arg(long = "device")]
+        devices: Vec<String>,
+        /// Optional hard token ceiling (measured via `estimate_content_tokens`; fails closed if exceeded)
+        #[arg(long)]
+        max_tokens: Option<usize>,
+        /// Merge live read-only `adb` telemetry from an attached Solana Seeker / Android phone
+        #[arg(long)]
+        include_live_adb: bool,
+        /// Optional ADB device serial when `--include-live-adb` is set
+        #[arg(long)]
+        serial: Option<String>,
+        /// Output JSON envelope with `measured_tokens`, `fits`, and `prompt`
+        #[arg(long)]
+        json: bool,
+    },
+    /// Audit an agent-constructed Micro-App spec JSON (`-` for stdin) across Solana Seeker & BrowserStack phones
+    CheckApp {
+        /// Path to `MobileAppAuditSpec` JSON file, or `-` to read from stdin
+        spec_path: String,
+        /// Optional target phone slugs (repeatable; defaults to all 10 phones)
+        #[arg(long = "device")]
+        devices: Vec<String>,
+        /// Output machine-readable `MobileAppCompatReport` JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate BrowserStack App Automate / Mobile Web session receipts (`-` for stdin) and merge provenance
+    IngestBrowserstack {
+        /// Path to JSON array of `BrowserStackSessionReceipt` objects, or `-` for stdin
+        receipts_path: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Emit zero-slack native inference & stdio MCP config snippets for CLI, `neon`, and Solana Seeker
+    Align {
+        /// Host/device loopback TCP port for `selfware engine serve --prefix-cache`
+        #[arg(long, default_value_t = 8787)]
+        engine_port: u16,
+        /// Host/device loopback TCP port for `selfware self-evolve` (`/phi/`)
+        #[arg(long, default_value_t = 7777)]
+        phi_port: u16,
+        /// Optional path to local `.gguf` model file
+        #[arg(long)]
+        model_path: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }

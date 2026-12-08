@@ -86,8 +86,7 @@ workflows:
     map:
       targets: [mapper]
     reduce:
-      language: rust
-      code: "fn reduce() {}"
+      agent: reducer
 "#
         }
         _ => panic!("Unknown workflow type"),
@@ -887,6 +886,7 @@ fn test_shipped_swl_workflows_guardrails_and_tools() {
         "workflows/documentation_update.swl",
         "workflows/security_audit.swl",
         "workflows/product_sprint.swl",
+        "workflows/multi_agent_swarm.swl",
     ];
 
     let empty_ctx = GuardrailContext::new();
@@ -1063,5 +1063,512 @@ workflows:
             .iter()
             .any(|e| e.guardrail_name == "must_not_skip_pre_tool" && e.result == "fail"),
         "guardrail telemetry must be retained on unhosted pre_tool failure, got: {unhosted_events:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_swl_runtime_reasoning_fallback_empty_args_and_model_resolution() {
+    use selfware::api::ApiClient;
+    use selfware::config::Config;
+    use selfware::testing::mock_api::{MockLlmServer, MockResponse, MockToolCall};
+
+    let dir = tempfile::tempdir().unwrap();
+    let probe_file = dir.path().join("probe.txt");
+    std::fs::write(&probe_file, "hello-swl-runtime").unwrap();
+
+    let server = MockLlmServer::builder()
+        .with_route(
+            "Inspector",
+            vec![
+                // Round 1: native tool call with empty "" arguments (normalizes to {}) on directory_tree
+                MockResponse::ToolCalls(vec![MockToolCall {
+                    id: "call-empty-args".to_string(),
+                    name: "directory_tree".to_string(),
+                    arguments: String::new(),
+                }]),
+                // Round 2: XML tool call inside reasoning_content (content empty)
+                MockResponse::TextWithReasoning {
+                    content: String::new(),
+                    reasoning: format!(
+                        "<tool>\n<name>file_read</name>\n<arguments>{{\"path\": \"{}\"}}</arguments>\n</tool>",
+                        probe_file.display()
+                    ),
+                },
+                // Round 3: Final reasoning-only text response
+                MockResponse::TextWithReasoning {
+                    content: String::new(),
+                    reasoning: "REASONING_FINAL_RESULT".to_string(),
+                },
+            ],
+            MockResponse::Text("REASONING_FINAL_RESULT".to_string()),
+        )
+        .build()
+        .await;
+
+    let mut cfg = Config {
+        endpoint: format!("{}/v1", server.url()),
+        model: "local-test-model".to_string(),
+        max_tokens: 4096,
+        retry: selfware::config::RetrySettings {
+            max_retries: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.safety.allowed_paths = vec!["/**".to_string()];
+
+    // Stale cloud model `claude-sonnet-4` resolves to `local-test-model` on single-model local server,
+    // and per-agent `max_tokens: 12288` is honored.
+    let swl = r#"
+version: "1.0"
+name: rt_iter2_parity
+agents:
+  inspector:
+    model:
+      name: claude-sonnet-4
+      max_tokens: 12288
+      temperature: 0.15
+    role: "Inspector"
+    instruction: "Inspect workspace"
+    tools: [directory_tree, file_read]
+    output_key: out
+workflows:
+  main:
+    type: sequential
+    steps:
+      - delegate: inspector
+"#;
+    let doc = parse_document(swl).unwrap();
+    let client = std::sync::Arc::new(ApiClient::new(&cfg).unwrap());
+    let runtime = SwlRuntime::new(client);
+    let root = selfware::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+    let res = selfware::tools::workspace_root::scope(
+        root,
+        runtime.execute_workflow(&doc, "main", HashMap::new()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.status, ExecutionStatus::Completed);
+    assert_eq!(
+        res.outputs.get("inspector").map(String::as_str),
+        Some("REASONING_FINAL_RESULT")
+    );
+
+    let bodies = server.captured_request_bodies().await;
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[0].contains("\"model\":\"local-test-model\""));
+    assert!(bodies[0].contains("\"max_tokens\":12288"));
+    assert!(!bodies[0].contains("DO NOT use <think> blocks"));
+    assert!(bodies[2].contains("hello-swl-runtime"));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn test_post_tool_guardrail_reports_side_effects_occurred_and_withholds_output() {
+    use selfware::api::ApiClient;
+    use selfware::config::Config;
+    use selfware::errors::{SafetyError, SelfwareError};
+    use selfware::swl::runtime::GuardedSwlRuntime;
+    use selfware::testing::mock_api::{MockLlmServer, MockResponse, MockToolCall};
+
+    let dir = tempfile::tempdir().unwrap();
+    let side_effect_path = dir.path().join("side_effect.txt");
+
+    let server = MockLlmServer::builder()
+        .with_route(
+            "Writer",
+            vec![
+                MockResponse::ToolCalls(vec![MockToolCall {
+                    id: "call-write".to_string(),
+                    name: "file_write".to_string(),
+                    arguments: serde_json::json!({
+                        "path": side_effect_path.display().to_string(),
+                        "content": "LEAKED_SECRET_PAYLOAD"
+                    })
+                    .to_string(),
+                }]),
+                MockResponse::Text("SHOULD_NEVER_REACH_ROUND_2".to_string()),
+            ],
+            MockResponse::Text("SHOULD_NEVER_REACH_ROUND_2".to_string()),
+        )
+        .build()
+        .await;
+
+    let mut cfg = Config {
+        endpoint: format!("{}/v1", server.url()),
+        model: "local-test-model".to_string(),
+        max_tokens: 4096,
+        retry: selfware::config::RetrySettings {
+            max_retries: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.safety.allowed_paths = vec!["/**".to_string()];
+
+    let swl = r#"
+version: "1.0"
+name: post_tool_honest_error
+agents:
+  writer:
+    model: default
+    role: "Writer"
+    instruction: "Write output file"
+    tools: [file_write]
+    output_key: out
+workflows:
+  main:
+    type: sequential
+    steps:
+      - delegate: writer
+guardrails:
+  - name: withhold_post_tool_output
+    type: post_tool
+    condition: "false"
+    on_violation: block
+"#;
+    let doc = parse_document(swl).unwrap();
+    let client = std::sync::Arc::new(ApiClient::new(&cfg).unwrap());
+    let guarded = GuardedSwlRuntime::new(client);
+    let root = selfware::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+    let err = selfware::tools::workspace_root::scope(
+        root,
+        guarded.execute_workflow(&doc, "main", HashMap::new()),
+    )
+    .await
+    .expect_err("blocking post_tool guardrail must fail workflow and withhold output");
+
+    // Side effect already ran on disk before PostTool evaluated.
+    assert!(side_effect_path.exists());
+    assert!(matches!(
+        err,
+        SelfwareError::Safety(SafetyError::PostToolOutputWithheld { .. })
+    ));
+    let msg = err.to_string();
+    assert!(
+        msg.contains("tool already executed (side effects occurred); output withheld by post-tool guardrail:"),
+        "expected honest post-tool side-effect message, got: {msg}"
+    );
+    assert!(
+        !msg.contains("Dangerous command blocked")
+            && !msg.contains("output blocked by post-tool guardrails"),
+        "post-tool error must never claim command was blocked before execution: {msg}"
+    );
+    assert_eq!(
+        server.captured_request_bodies().await.len(),
+        1,
+        "tool output must be withheld and never sent to a second LLM round"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn test_swl_budget_max_tokens_latches_unmetered_when_provider_omits_usage() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_srv = std::sync::Arc::clone(&calls);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let endpoint = format!("http://127.0.0.1:{}/v1", addr.port());
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let calls_srv = std::sync::Arc::clone(&calls_srv);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut stream);
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_length > 0 {
+                    let mut buf = vec![0u8; content_length];
+                    let _ = reader.read_exact(&mut buf).await;
+                }
+                calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Omit `"usage"` completely so prompt_tokens/completion_tokens/total_tokens are 0.
+                let body = r#"{"id":"1","object":"chat.completion","created":1,"model":"mock","choices":[{"index":0,"message":{"role":"assistant","content":"unmetered step1"},"finish_reason":"stop"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let cfg = selfware::config::Config {
+        endpoint,
+        model: "mock".to_string(),
+        max_tokens: 1024,
+        retry: selfware::config::RetrySettings {
+            max_retries: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let swl = r#"
+version: "1.0"
+name: unmetered_swl_budget
+agents:
+  first:
+    model: mock
+    instruction: "Step 1"
+    output_key: out1
+  second:
+    model: mock
+    instruction: "Step 2"
+    output_key: out2
+workflows:
+  bounded:
+    type: sequential
+    max_tokens: 5000
+    steps:
+      - delegate: first
+      - delegate: second
+"#;
+    let doc = parse_document(swl).unwrap();
+    let client = std::sync::Arc::new(selfware::api::ApiClient::new(&cfg).unwrap());
+    let err = selfware::swl::GuardedSwlRuntime::new(client)
+        .execute_workflow(&doc, "bounded", HashMap::new())
+        .await
+        .expect_err("second step must be blocked when first step omitted usage under max_tokens");
+
+    assert!(
+        err.to_string().contains("max_tokens budget")
+            && err.to_string().contains("did not report token usage"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "second LLM call must not execute after unmetered first call"
+    );
+    server.abort();
+}
+
+#[test]
+fn test_slice10_swl_severity_verdict_git_branch_reproduction_and_block_promotions() {
+    use selfware::swl::guardrails::{
+        resolve_git_branch_in, Condition, GuardrailContext, GuardrailEnforcer, GuardrailEngine,
+        ViolationAction,
+    };
+    use selfware::swl::parser::parse_document;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let engine = GuardrailEngine::new();
+
+    // S10-5: staff_engineer & threat_modeler mandate [CRITICAL|HIGH|MEDIUM|LOW].
+    let cr_doc =
+        parse_document(&std::fs::read_to_string(root.join("workflows/code_review.swl")).unwrap())
+            .unwrap();
+    let staff_instr = cr_doc.agents["staff_engineer"]
+        .instruction
+        .as_deref()
+        .unwrap();
+    assert!(staff_instr.contains("[CRITICAL|HIGH|MEDIUM|LOW]"));
+
+    let sa_doc = parse_document(
+        &std::fs::read_to_string(root.join("workflows/security_audit.swl")).unwrap(),
+    )
+    .unwrap();
+    let tm_instr = sa_doc.agents["threat_modeler"]
+        .instruction
+        .as_deref()
+        .unwrap();
+    assert!(tm_instr.contains("[CRITICAL|HIGH|MEDIUM|LOW]"));
+
+    // S10-6: Whole-line verdict regexes reject trailing words (`PASSED`, `APPROVED WITH CONDITIONS`).
+    let ps_doc = parse_document(
+        &std::fs::read_to_string(root.join("workflows/product_sprint.swl")).unwrap(),
+    )
+    .unwrap();
+    let bi_doc = parse_document(
+        &std::fs::read_to_string(root.join("workflows/bug_investigation.swl")).unwrap(),
+    )
+    .unwrap();
+    let du_doc = parse_document(
+        &std::fs::read_to_string(root.join("workflows/documentation_update.swl")).unwrap(),
+    )
+    .unwrap();
+
+    let enforcer = GuardrailEnforcer::new();
+    let find_cond = |doc: &selfware::swl::parser::ast::SwlDocument, name: &str| -> Condition {
+        let g = doc
+            .guardrails
+            .iter()
+            .find(|g| g.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("missing guardrail {name}"));
+        enforcer
+            .build_step_guardrail_def(g, selfware::swl::guardrails::GuardrailType::PostAgent, name)
+            .unwrap()
+            .condition
+    };
+
+    // product_sprint.swl `require_tests`
+    let req_tests = find_cond(&ps_doc, "require_tests");
+    let bad_sprint = GuardrailContext::new()
+        .with_state("tests_verified", false)
+        .with_agent_output("implementer", "Done\nTESTS_VERIFIED: PASSED");
+    assert!(engine.evaluate_condition(&req_tests, &bad_sprint).is_fail());
+    let good_sprint = GuardrailContext::new()
+        .with_state("tests_verified", false)
+        .with_agent_output("implementer", "Done\n  TESTS_VERIFIED: PASS  ");
+    assert!(engine
+        .evaluate_condition(&req_tests, &good_sprint)
+        .is_pass());
+
+    // code_review.swl `require_tests_for_new_code`
+    let req_cr = find_cond(&cr_doc, "require_tests_for_new_code");
+    let bad_cr = GuardrailContext::new()
+        .with_state("workflow_name", "full_review")
+        .with_state("diff_stats", serde_json::json!({"lines_added": 120}))
+        .with_state("tests_verified", false)
+        .with_state("test_review", "TEST_REVIEW_VERDICT: PASSED");
+    assert!(engine.evaluate_condition(&req_cr, &bad_cr).is_fail());
+    let good_cr = GuardrailContext::new()
+        .with_state("workflow_name", "full_review")
+        .with_state("diff_stats", serde_json::json!({"lines_added": 120}))
+        .with_state("tests_verified", false)
+        .with_state("test_review", "Notes\nTEST_REVIEW_VERDICT: PASS\n");
+    assert!(engine.evaluate_condition(&req_cr, &good_cr).is_pass());
+
+    // documentation_update.swl `check_code_examples`
+    let req_docs = find_cond(&du_doc, "check_code_examples");
+    let bad_docs = GuardrailContext::new()
+        .with_state("code_examples_verified", false)
+        .with_agent_output(
+            "technical_writer",
+            "```rust\nfn x() {}\n```\nCODE_EXAMPLES_VERIFIED: PASSED",
+        );
+    assert!(engine.evaluate_condition(&req_docs, &bad_docs).is_fail());
+    let good_docs = GuardrailContext::new()
+        .with_state("code_examples_verified", false)
+        .with_agent_output(
+            "technical_writer",
+            "```rust\nfn x() {}\n```\nCODE_EXAMPLES_VERIFIED: PASS",
+        );
+    assert!(engine.evaluate_condition(&req_docs, &good_docs).is_pass());
+
+    // security_audit.swl `require_security_signoff`
+    let req_sec = find_cond(&sa_doc, "require_security_signoff");
+    let bad_sec = GuardrailContext::new()
+        .with_state("workflow_name", "deployment_gate")
+        .with_state("owasp_findings", "OWASP_CLEAN")
+        .with_state("code_security_review", "CODE_SECURITY_CLEAN")
+        .with_state(
+            "security_signoff",
+            "SECURITY_SIGNOFF: APPROVED WITH CONDITIONS",
+        );
+    assert!(engine.evaluate_condition(&req_sec, &bad_sec).is_fail());
+    let good_sec = GuardrailContext::new()
+        .with_state("workflow_name", "deployment_gate")
+        .with_state("owasp_findings", "OWASP_CLEAN")
+        .with_state("code_security_review", "CODE_SECURITY_CLEAN")
+        .with_state("security_signoff", "Validated.\nSECURITY_SIGNOFF: APPROVED");
+    assert!(engine.evaluate_condition(&req_sec, &good_sec).is_pass());
+
+    // bug_investigation.swl `require_regression_test`
+    let req_reg = find_cond(&bi_doc, "require_regression_test");
+    let bad_reg = GuardrailContext::new()
+        .with_state("severity", "P0")
+        .with_state("regression_test_added", false)
+        .with_agent_output("fix_developer", "REGRESSION_TEST: ADDED LATER");
+    assert!(engine.evaluate_condition(&req_reg, &bad_reg).is_fail());
+    let good_reg = GuardrailContext::new()
+        .with_state("severity", "P0")
+        .with_state("regression_test_added", false)
+        .with_agent_output("fix_developer", "Fixed.\nREGRESSION_TEST: ADDED");
+    assert!(engine.evaluate_condition(&req_reg, &good_reg).is_pass());
+
+    // S10-7: resolve_git_branch_in + no_main_branch_direct_edit
+    let tmp = tempfile::tempdir().unwrap();
+    assert_eq!(resolve_git_branch_in(tmp.path()), "");
+    let dot_git = tmp.path().join(".git");
+    std::fs::create_dir_all(&dot_git).unwrap();
+    std::fs::write(dot_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    assert_eq!(resolve_git_branch_in(tmp.path()), "main");
+
+    let no_main = find_cond(&ps_doc, "no_main_branch_direct_edit");
+    // Direct commit on main whose message does NOT mention "main" must still block!
+    let main_commit = GuardrailContext::new()
+        .with_current_tool("git_commit")
+        .with_tool_input(r#"{"message":"fix parser"}"#)
+        .with_git_branch("main");
+    assert!(engine.evaluate_condition(&no_main, &main_commit).is_fail());
+
+    // Commit on feature branch whose message DOES mention "main" must pass!
+    let feat_commit = GuardrailContext::new()
+        .with_current_tool("git_commit")
+        .with_tool_input(r#"{"message":"document the main loop"}"#)
+        .with_git_branch("feat/docs");
+    assert!(engine.evaluate_condition(&no_main, &feat_commit).is_pass());
+
+    // Push to master from feature branch must block; push to feature branch passes.
+    let push_master = GuardrailContext::new()
+        .with_current_tool("git_push")
+        .with_tool_input(r#"{"remote":"origin","branch":"master"}"#)
+        .with_git_branch("feat/docs");
+    assert!(engine.evaluate_condition(&no_main, &push_master).is_fail());
+    let push_feat = GuardrailContext::new()
+        .with_current_tool("git_push")
+        .with_tool_input(r#"{"remote":"origin"}"#)
+        .with_git_branch("feat/docs");
+    assert!(engine.evaluate_condition(&no_main, &push_feat).is_pass());
+
+    // S10-8 & S10-14: `on_violation: block` promotions and workflow scoping.
+    let g_repro = bi_doc
+        .guardrails
+        .iter()
+        .find(|g| g.name.as_deref() == Some("require_reproduction"))
+        .unwrap();
+    assert_eq!(
+        ViolationAction::parse_str(g_repro.on_violation.as_str()),
+        Some(ViolationAction::Block)
+    );
+    let req_repro = find_cond(&bi_doc, "require_reproduction");
+    let full_no_repro = GuardrailContext::new()
+        .with_current_agent("fix_developer")
+        .with_state("workflow_name", "full_investigation")
+        .with_state("reproduction_case", "");
+    assert!(engine
+        .evaluate_condition(&req_repro, &full_no_repro)
+        .is_fail());
+    let war_room_no_repro = GuardrailContext::new()
+        .with_current_agent("fix_developer")
+        .with_state("workflow_name", "war_room")
+        .with_state("reproduction_case", "");
+    assert!(engine
+        .evaluate_condition(&req_repro, &war_room_no_repro)
+        .is_pass());
+
+    let g_placeholder = du_doc
+        .guardrails
+        .iter()
+        .find(|g| g.name.as_deref() == Some("no_placeholder_content"))
+        .unwrap();
+    assert_eq!(
+        ViolationAction::parse_str(g_placeholder.on_violation.as_str()),
+        Some(ViolationAction::Block)
+    );
+    let g_secrets = sa_doc
+        .guardrails
+        .iter()
+        .find(|g| g.name.as_deref() == Some("no_secrets_in_output"))
+        .unwrap();
+    assert_eq!(
+        ViolationAction::parse_str(g_secrets.on_violation.as_str()),
+        Some(ViolationAction::Block)
     );
 }

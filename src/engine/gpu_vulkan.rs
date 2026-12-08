@@ -229,11 +229,13 @@ pub enum VulkanKernelKind {
     MatvecIq4XsT4,
     /// 4-token register-blocked weight-reuse prefill (`T=4`) for `IQ3_S`.
     MatvecIq3ST4,
+    /// `out[r] = dot(dequant_lloyd(KV_q2_0[r]), x)` (`18 B / 64` elems, TurboQuant 2-bit Lloyd-Max KV).
+    KvDotQ2_0Lloyd,
 }
 
 impl VulkanKernelKind {
     /// All compiled Vulkan compute pipelines emitted by [`spirv`].
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::SiluMulF32,
         Self::AddF32,
         Self::RmsNormF32,
@@ -253,6 +255,7 @@ impl VulkanKernelKind {
         Self::MatvecQ6KT4,
         Self::MatvecIq4XsT4,
         Self::MatvecIq3ST4,
+        Self::KvDotQ2_0Lloyd,
     ];
 
     /// Map a GGML quantization type to its `T=1` Vulkan SPIR-V matvec kernel, if implemented.
@@ -315,6 +318,7 @@ impl VulkanKernelKind {
             Self::MatvecQ6KT4 => spirv::emit_matvec_q6_k_spirv_opt(use_subgroups, 4),
             Self::MatvecIq4XsT4 => spirv::emit_matvec_iq4_xs_spirv_opt(use_subgroups, 4),
             Self::MatvecIq3ST4 => spirv::emit_matvec_iq3_s_spirv_opt(use_subgroups, 4),
+            Self::KvDotQ2_0Lloyd => spirv::emit_kv_dot_q2_0_lloyd_spirv(),
         }
     }
 }
@@ -820,6 +824,16 @@ pub mod spirv {
             let id = self.id();
             push_inst(&mut self.types_globals, OP_CONSTANT, &[f32_ty, id, bits]);
             self.f32_consts.insert((f32_ty, bits), id);
+            id
+        }
+
+        fn const_composite(&mut self, ty: u32, constituents: &[u32]) -> u32 {
+            let id = self.id();
+            let mut ops = Vec::with_capacity(2 + constituents.len());
+            ops.push(ty);
+            ops.push(id);
+            ops.extend_from_slice(constituents);
+            push_inst(&mut self.types_globals, OP_CONSTANT_COMPOSITE, &ops);
             id
         }
 
@@ -4191,6 +4205,247 @@ pub mod spirv {
         } else {
             b.entry_point(main_fn, &[wg_var, lid_var]);
         }
+        b.finish()
+    }
+
+    /// Emit `kv_dot_q2_0_lloyd` compute shader for TurboQuant 2-bit Gaussian
+    /// Lloyd-Max KV blocks (`18 B / 64` elems: `f16 d` + `16 × u8` crumbs mapped
+    /// via `[-1.5104, -0.4528, +0.4528, +1.5104]`).
+    pub fn emit_kv_dot_q2_0_lloyd_spirv() -> Vec<u32> {
+        let mut b = SpirvBuilder::new();
+        let glsl = b.import_glsl450();
+
+        let void_ty = b.type_void();
+        let bool_ty = b.type_bool();
+        let u32_ty = b.type_int(32, 0);
+        let f32_ty = b.type_float(32);
+        let vec2_ty = b.type_vec(f32_ty, 2);
+        let uvec3_ty = b.type_vec(u32_ty, 3);
+        let fn_ty = b.type_fn(void_ty);
+
+        let c0 = b.const_u32(u32_ty, 0);
+        let c1 = b.const_u32(u32_ty, 1);
+        let c2 = b.const_u32(u32_ty, 2);
+        let c3 = b.const_u32(u32_ty, 3);
+        let c4 = b.const_u32(u32_ty, 4);
+        let c6 = b.const_u32(u32_ty, 6);
+        let c8 = b.const_u32(u32_ty, 8);
+        let c16 = b.const_u32(u32_ty, 16);
+        let c18 = b.const_u32(u32_ty, 18);
+        let c64 = b.const_u32(u32_ty, LOCAL_SIZE_X);
+        let c255 = b.const_u32(u32_ty, 255);
+        let f0 = b.const_f32(f32_ty, 0.0);
+        let scope_wg = b.const_u32(u32_ty, SCOPE_WORKGROUP);
+        let sem_wg = b.const_u32(u32_ty, SEM_ACQ_REL_WORKGROUP);
+
+        const LLOYD_Q2_LUT: [f32; 4] = [-1.5104, -0.4528, 0.4528, 1.5104];
+        let lut_elems: Vec<u32> = LLOYD_Q2_LUT
+            .iter()
+            .map(|&v| b.const_f32(f32_ty, v))
+            .collect();
+        let lut_ty = b.type_array(f32_ty, c4);
+        let lut_const = b.const_composite(lut_ty, &lut_elems);
+        let ptr_lut_fn = b.type_ptr(SC_FUNCTION, lut_ty);
+        let ptr_f32_fn = b.type_ptr(SC_FUNCTION, f32_ty);
+        let ptr_u32_fn = b.type_ptr(SC_FUNCTION, u32_ty);
+
+        let arr_wg_ty = b.type_array(f32_ty, c64);
+        let ptr_arr_wg = b.type_ptr(SC_WORKGROUP, arr_wg_ty);
+        let ptr_f32_wg = b.type_ptr(SC_WORKGROUP, f32_ty);
+        let shared_var = b.global_var(ptr_arr_wg, SC_WORKGROUP);
+
+        let (w_var, ptr_u32_ssbo) = b.ssbo_binding(u32_ty, 0);
+        let (x_var, ptr_f32_ssbo) = b.ssbo_binding(f32_ty, 1);
+        let (out_var, _) = b.ssbo_binding(f32_ty, 2);
+        let (pc_var, ptr_u32_pc) = b.push_constant_u32s(u32_ty, 3);
+        let wg_var = b.builtin_uvec3(uvec3_ty, BUILTIN_WORKGROUP_ID);
+        let lid_var = b.builtin_uvec3(uvec3_ty, BUILTIN_LOCAL_INVOCATION_ID);
+
+        let main_fn = b.begin_main(void_ty, fn_ty);
+        let lut_var = b.local_var(ptr_lut_fn);
+        let blk_var = b.local_var(ptr_u32_fn);
+        let k_var = b.local_var(ptr_u32_fn);
+        let sum_var = b.local_var(ptr_f32_fn);
+        let bsum_var = b.local_var(ptr_f32_fn);
+        let stride_var = b.local_var(ptr_u32_fn);
+
+        b.store(lut_var, lut_const);
+
+        let wg_vec = b.load(uvec3_ty, wg_var);
+        let row = b.extract(u32_ty, wg_vec, 0);
+        let lid_vec = b.load(uvec3_ty, lid_var);
+        let tid = b.extract(u32_ty, lid_vec, 0);
+
+        let p0 = b.access_chain(ptr_u32_pc, pc_var, &[c0]);
+        let out_rows = b.load(u32_ty, p0);
+        let p1 = b.access_chain(ptr_u32_pc, pc_var, &[c1]);
+        let in_cols = b.load(u32_ty, p1);
+        let p2 = b.access_chain(ptr_u32_pc, pc_var, &[c2]);
+        let w_byte_off = b.load(u32_ty, p2);
+
+        let row_ok = b.op2(OP_ULESS_THAN, bool_ty, row, out_rows);
+        let ok_lbl = b.id();
+        let done_lbl = b.id();
+        b.selection_merge(done_lbl);
+        b.branch_cond(row_ok, ok_lbl, done_lbl);
+
+        b.label(ok_lbl);
+        let n_blocks = b.op2(OP_UDIV, u32_ty, in_cols, c64);
+        let row_blocks = b.op2(OP_IMUL, u32_ty, row, n_blocks);
+        let row_bytes = b.op2(OP_IMUL, u32_ty, row_blocks, c18);
+        let row_base = b.op2(OP_IADD, u32_ty, w_byte_off, row_bytes);
+
+        b.store(blk_var, tid);
+        b.store(sum_var, f0);
+
+        let b_hdr = b.id();
+        let b_body = b.id();
+        let b_cont = b.id();
+        let b_exit = b.id();
+        b.branch(b_hdr);
+        b.label(b_hdr);
+        let blk = b.load(u32_ty, blk_var);
+        let b_cond = b.op2(OP_ULESS_THAN, bool_ty, blk, n_blocks);
+        b.loop_merge(b_exit, b_cont);
+        b.branch_cond(b_cond, b_body, b_exit);
+
+        b.label(b_body);
+        let blk_bytes = b.op2(OP_IMUL, u32_ty, blk, c18);
+        let blk_off = b.op2(OP_IADD, u32_ty, row_base, blk_bytes);
+        let d_f32 = emit_load_f16_as_f32(
+            &mut b,
+            glsl,
+            w_var,
+            ptr_u32_ssbo,
+            u32_ty,
+            f32_ty,
+            vec2_ty,
+            c0,
+            c1,
+            c2,
+            c3,
+            c8,
+            c255,
+            blk_off,
+        );
+        let q_base = b.op2(OP_IADD, u32_ty, blk_off, c2);
+        let x_base = b.op2(OP_IMUL, u32_ty, blk, c64);
+
+        b.store(k_var, c0);
+        b.store(bsum_var, f0);
+        let k_hdr = b.id();
+        let k_body = b.id();
+        let k_cont = b.id();
+        let k_exit = b.id();
+        b.branch(k_hdr);
+        b.label(k_hdr);
+        let k = b.load(u32_ty, k_var);
+        let k_cond = b.op2(OP_ULESS_THAN, bool_ty, k, c16);
+        b.loop_merge(k_exit, k_cont);
+        b.branch_cond(k_cond, k_body, k_exit);
+
+        b.label(k_body);
+        let qb_off = b.op2(OP_IADD, u32_ty, q_base, k);
+        let packed = emit_load_u8(
+            &mut b,
+            w_var,
+            ptr_u32_ssbo,
+            u32_ty,
+            c0,
+            c2,
+            c3,
+            c8,
+            c255,
+            qb_off,
+        );
+        let k4 = b.op2(OP_IMUL, u32_ty, k, c4);
+        let x0_idx = b.op2(OP_IADD, u32_ty, x_base, k4);
+        let x1_idx = b.op2(OP_IADD, u32_ty, x0_idx, c1);
+        let x2_idx = b.op2(OP_IADD, u32_ty, x0_idx, c2);
+        let x3_idx = b.op2(OP_IADD, u32_ty, x0_idx, c3);
+
+        let q0 = b.op2(OP_BITWISE_AND, u32_ty, packed, c3);
+        let s1 = b.op2(OP_SHIFT_RIGHT_LOGICAL, u32_ty, packed, c2);
+        let q1 = b.op2(OP_BITWISE_AND, u32_ty, s1, c3);
+        let s2 = b.op2(OP_SHIFT_RIGHT_LOGICAL, u32_ty, packed, c4);
+        let q2 = b.op2(OP_BITWISE_AND, u32_ty, s2, c3);
+        let q3 = b.op2(OP_SHIFT_RIGHT_LOGICAL, u32_ty, packed, c6);
+
+        let l0 = b.access_chain(ptr_f32_fn, lut_var, &[q0]);
+        let l1 = b.access_chain(ptr_f32_fn, lut_var, &[q1]);
+        let l2 = b.access_chain(ptr_f32_fn, lut_var, &[q2]);
+        let l3 = b.access_chain(ptr_f32_fn, lut_var, &[q3]);
+        let c_0 = b.load(f32_ty, l0);
+        let c_1 = b.load(f32_ty, l1);
+        let c_2 = b.load(f32_ty, l2);
+        let c_3 = b.load(f32_ty, l3);
+
+        let xp0 = b.access_chain(ptr_f32_ssbo, x_var, &[c0, x0_idx]);
+        let xp1 = b.access_chain(ptr_f32_ssbo, x_var, &[c0, x1_idx]);
+        let xp2 = b.access_chain(ptr_f32_ssbo, x_var, &[c0, x2_idx]);
+        let xp3 = b.access_chain(ptr_f32_ssbo, x_var, &[c0, x3_idx]);
+        let xv0 = b.load(f32_ty, xp0);
+        let xv1 = b.load(f32_ty, xp1);
+        let xv2 = b.load(f32_ty, xp2);
+        let xv3 = b.load(f32_ty, xp3);
+
+        let p_0 = b.op2(OP_FMUL, f32_ty, c_0, xv0);
+        let p_1 = b.op2(OP_FMUL, f32_ty, c_1, xv1);
+        let p_2 = b.op2(OP_FMUL, f32_ty, c_2, xv2);
+        let p_3 = b.op2(OP_FMUL, f32_ty, c_3, xv3);
+        let p01 = b.op2(OP_FADD, f32_ty, p_0, p_1);
+        let p23 = b.op2(OP_FADD, f32_ty, p_2, p_3);
+        let p_all = b.op2(OP_FADD, f32_ty, p01, p23);
+        let bacc = b.load(f32_ty, bsum_var);
+        let bacc2 = b.op2(OP_FADD, f32_ty, bacc, p_all);
+        b.store(bsum_var, bacc2);
+        b.branch(k_cont);
+
+        b.label(k_cont);
+        let nk = b.op2(OP_IADD, u32_ty, k, c1);
+        b.store(k_var, nk);
+        b.branch(k_hdr);
+        b.label(k_exit);
+
+        let bsum = b.load(f32_ty, bsum_var);
+        let scaled = b.op2(OP_FMUL, f32_ty, d_f32, bsum);
+        let acc = b.load(f32_ty, sum_var);
+        let acc2 = b.op2(OP_FADD, f32_ty, acc, scaled);
+        b.store(sum_var, acc2);
+        b.branch(b_cont);
+
+        b.label(b_cont);
+        let nblk = b.op2(OP_IADD, u32_ty, blk, c64);
+        b.store(blk_var, nblk);
+        b.branch(b_hdr);
+        b.label(b_exit);
+
+        let local_sum = b.load(f32_ty, sum_var);
+        emit_workgroup_reduce_and_store(
+            &mut b,
+            tid,
+            c0,
+            c1,
+            &[row],
+            &[local_sum],
+            &[sum_var],
+            stride_var,
+            shared_var,
+            ptr_f32_wg,
+            out_var,
+            ptr_f32_ssbo,
+            None,
+            bool_ty,
+            u32_ty,
+            f32_ty,
+            scope_wg,
+            sem_wg,
+        );
+        b.branch(done_lbl);
+
+        b.label(done_lbl);
+        b.end_main();
+        b.entry_point(main_fn, &[wg_var, lid_var]);
         b.finish()
     }
 }
@@ -7783,7 +8038,7 @@ mod tests {
 
     #[test]
     fn all_ten_emitted_spirv_shaders_pass_structural_validation() {
-        assert_eq!(VulkanKernelKind::ALL.len(), 19);
+        assert_eq!(VulkanKernelKind::ALL.len(), 20);
         let spirv_val_bin = std::env::var("SPIRV_VAL")
             .ok()
             .filter(|p| !p.is_empty() && std::path::Path::new(p).is_file());

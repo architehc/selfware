@@ -449,6 +449,7 @@ async fn test_code_map_focus_obeys_workspace_path_policy() {
 async fn test_code_map_reports_truncated_when_depth_cuts_subdirectories() {
     let temp = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(temp.path().join("src/a/b/c")).expect("mkdir");
+    std::fs::create_dir_all(temp.path().join("src/empty_leaf")).expect("mkdir empty");
     std::fs::write(temp.path().join("src/top.rs"), "pub fn top() {}\n").expect("write");
     std::fs::write(temp.path().join("src/a/b/c/deep.rs"), "pub fn deep() {}\n").expect("write");
 
@@ -466,6 +467,14 @@ async fn test_code_map_reports_truncated_when_depth_cuts_subdirectories() {
         .as_object()
         .unwrap()
         .contains_key("src/a/b/c/deep.rs"));
+
+    let shallow_summary = crate::tools::workspace_root::scope(
+        root.clone(),
+        tool.execute(serde_json::json!({"depth": 1, "format": "summary"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shallow_summary["truncated"], true, "{shallow_summary}");
 
     let deep = crate::tools::workspace_root::scope(
         root,
@@ -604,5 +613,87 @@ async fn test_code_map_focus_blocks_whitespace_src_prefix_and_hard_link_bypasses
         .expect("hard-link focus returns empty not_found");
         assert_eq!(out["focus_found"], false, "{out}");
         assert!(out["nodes"].as_object().unwrap().is_empty(), "{out}");
+    }
+}
+
+#[tokio::test]
+async fn test_code_map_missing_src_outside_rs_and_unreadable_zero_tokens() {
+    let tool = CodeMapTool;
+    assert!(tool.description().contains("src/"));
+    assert!(tool.schema()["properties"]["focus"]["description"]
+        .as_str()
+        .is_some_and(|d| d.contains("src/")));
+
+    // 1. Missing default `src/` directory must report `focus_found: false, truncated: true`.
+    let no_src = tempfile::tempdir().expect("tempdir");
+    let no_src_root = crate::tools::workspace_root::WorkspaceRoot::fixed(no_src.path());
+    let missing_out = crate::tools::workspace_root::scope(
+        no_src_root,
+        tool.execute(serde_json::json!({"format": "json"})),
+    )
+    .await
+    .expect("missing src json");
+    assert_eq!(missing_out["focus_found"], false, "{missing_out}");
+    assert_eq!(missing_out["truncated"], true, "{missing_out}");
+    assert_eq!(missing_out["node_count"], 0, "{missing_out}");
+
+    // 2. Unfocused scan marks `truncated: true` when `.rs` files exist outside `src/`.
+    let with_tests = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(with_tests.path().join("src")).expect("mkdir src");
+    std::fs::create_dir_all(with_tests.path().join("tests")).expect("mkdir tests");
+    let lib_src = "pub fn answer() -> usize { 42 }\n";
+    std::fs::write(with_tests.path().join("src/lib.rs"), lib_src).expect("write lib");
+    std::fs::write(
+        with_tests.path().join("tests/smoke.rs"),
+        "#[test]\nfn ok() {}\n",
+    )
+    .expect("write test");
+
+    let with_tests_root = crate::tools::workspace_root::WorkspaceRoot::fixed(with_tests.path());
+    let outside_out = crate::tools::workspace_root::scope(
+        with_tests_root.clone(),
+        tool.execute(serde_json::json!({"format": "json"})),
+    )
+    .await
+    .expect("outside rs json");
+    assert_eq!(outside_out["focus_found"], true, "{outside_out}");
+    assert_eq!(outside_out["truncated"], true, "{outside_out}");
+    assert_eq!(outside_out["outside_src_omitted"], true, "{outside_out}");
+
+    // 3. Unreadable `.rs` files inside `src/` contribute 0 (not 500) to `token_estimate`
+    // and `total_token_estimate` while incrementing `unreadable_files` and setting `truncated`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = with_tests.path().join("src/locked.rs");
+        std::fs::write(&locked, "pub fn hidden() {}\n").expect("write locked");
+        let orig_perms = std::fs::metadata(&locked).unwrap().permissions();
+        let mut none_perms = orig_perms.clone();
+        none_perms.set_mode(0o000);
+        std::fs::set_permissions(&locked, none_perms).expect("chmod 000");
+
+        let is_still_unreadable = std::fs::read_to_string(&locked).is_err();
+        let locked_out = crate::tools::workspace_root::scope(
+            with_tests_root,
+            tool.execute(serde_json::json!({"format": "json"})),
+        )
+        .await
+        .expect("locked json");
+
+        let _ = std::fs::set_permissions(&locked, orig_perms);
+
+        if is_still_unreadable {
+            let expected_lib_tokens = crate::token_count::estimate_content_tokens(lib_src) as u64;
+            assert_eq!(
+                locked_out["nodes"]["src/locked.rs"]["token_estimate"], 0,
+                "unreadable file must contribute 0 tokens, not fallback 500: {locked_out}"
+            );
+            assert_eq!(
+                locked_out["total_token_estimate"], expected_lib_tokens,
+                "total_token_estimate must sum only measured files: {locked_out}"
+            );
+            assert_eq!(locked_out["unreadable_files"], 1, "{locked_out}");
+            assert_eq!(locked_out["truncated"], true, "{locked_out}");
+        }
     }
 }

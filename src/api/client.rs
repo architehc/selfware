@@ -23,8 +23,9 @@ fn estimate_tool_definitions_tokens_opt(tools: Option<&Vec<ToolDefinition>>) -> 
 use super::streaming::StreamingResponse;
 use super::types::*;
 use super::{
-    attach_tools_to_body, canonicalize_message_order, estimate_request_message_tokens,
-    merge_extra_body, prepare_request_messages, LlmClient, ThinkingMode,
+    attach_tools_to_body, canonicalize_message_order_with_options,
+    estimate_request_message_tokens_for, is_anthropic_endpoint_or_model, merge_extra_body,
+    prepare_request_messages_for, LlmClient, ThinkingMode,
 };
 
 /// Print a request body to stderr when the configured debug `requests`
@@ -166,11 +167,18 @@ pub struct SideCall {
     /// gateway wrapper below may start one additional invocation unless
     /// `retry_gateway_timeout` is disabled.
     pub max_attempts: u32,
-    /// Whether the wrapper may retry one typed gateway timeout with a smaller
-    /// output budget after the transport loop returns it.
+    /// Whether the wrapper may retry one typed gateway timeout after the
+    /// transport loop returns it (at the caller's exact `max_tokens`).
     pub retry_gateway_timeout: bool,
     /// Optional cap on raw streamed response bytes, including SSE framing.
     pub response_byte_limit: Option<usize>,
+    /// When `true`, allow `side_chat` / `ChatStream::collect` to return `Ok`
+    /// on prompt-floor collapse so ledger-reading callers (`artifact-harness`)
+    /// can downgrade status to `AnalysisPartial` instead of aborting.
+    pub degrade_on_prompt_floor_violation: bool,
+    /// When `true`, reject a side call whose explicit `max_tokens` cannot fit
+    /// in `context_length - input_tokens` instead of clamping down.
+    pub require_unclamped_max_tokens: bool,
 }
 
 impl SideCall {
@@ -194,6 +202,8 @@ impl SideCall {
             max_attempts: 2,
             retry_gateway_timeout: true,
             response_byte_limit: None,
+            degrade_on_prompt_floor_violation: false,
+            require_unclamped_max_tokens: false,
         }
     }
 
@@ -237,6 +247,26 @@ impl SideCall {
     /// Bound raw response bytes before the SSE parser or collector can grow.
     pub fn response_byte_limit(mut self, bytes: usize) -> Self {
         self.response_byte_limit = Some(bytes.max(1));
+        self
+    }
+
+    /// Retain `Ok(ChatResponse)` when provider-reported prompt tokens fall below
+    /// the armed prompt floor, leaving `prompt_floor_verified == Some(false)` in
+    /// the usage ledger for callers that downgrade status (e.g. `AnalysisPartial`).
+    pub fn degrade_on_prompt_floor_violation(mut self) -> Self {
+        self.degrade_on_prompt_floor_violation = true;
+        self
+    }
+
+    /// Alias for [`Self::degrade_on_prompt_floor_violation`].
+    pub fn allow_degraded_prompt_floor(self) -> Self {
+        self.degrade_on_prompt_floor_violation()
+    }
+
+    /// Fail closed with [`ApiError::ContextOverflow`] when the side call's
+    /// requested `max_tokens` exceeds the remaining context-window budget.
+    pub fn require_unclamped_max_tokens(mut self) -> Self {
+        self.require_unclamped_max_tokens = true;
         self
     }
 
@@ -461,13 +491,15 @@ pub(crate) fn apply_side_call_bounds(body: &mut serde_json::Value, max_tokens: u
 /// Per-request knobs for the streaming send loop. The main turn uses the
 /// session retry count and `agent.max_call_secs`; a side call uses its own
 /// short cap and explicit attempt budget, and returns a gateway timeout to
-/// the wrapper, which may make one reduced-budget retry when enabled.
+/// the wrapper, which may make one retry at the caller's `max_tokens` when enabled.
 #[derive(Debug, Clone, Copy)]
 struct StreamSendOpts {
     call_cap_secs: Option<u64>,
     max_attempts: u32,
     side_call: bool,
     response_byte_limit: Option<usize>,
+    degrade_on_prompt_floor_violation: bool,
+    requested_max_tokens: Option<usize>,
 }
 
 /// Typed cap error when a per-call timeout was actually the configured
@@ -534,6 +566,7 @@ fn convert_body_to_xml(
     body: &mut serde_json::Value,
     tools: &Option<Vec<ToolDefinition>>,
     context_limit: usize,
+    guard_assistant_prefill: bool,
 ) -> Result<()> {
     let tools = if tools.is_some() {
         tools.clone()
@@ -588,13 +621,18 @@ fn convert_body_to_xml(
             "Tool protocol: this provider uses XML tool calls. To invoke a tool, output <tool><name>TOOL_NAME</name><arguments>{{JSON_ARGUMENTS}}</arguments></tool>. Use the exact names and JSON parameter schemas below. Tool results arrive as user messages labeled Tool result.\nAvailable tools (JSON schemas):\n{tools_json}"
         )));
     }
-    canonicalize_message_order(&mut messages);
-    let input_tokens = estimate_messages_tokens(&messages);
-    if input_tokens.saturating_add(512) > context_limit {
-        return Err(ApiError::ContextOverflow(format!("XML tool protocol requires {input_tokens} input tokens plus 512 output tokens, exceeding context_length {context_limit}")).into());
-    }
-    let output = body["max_tokens"].as_u64().unwrap_or(512) as usize;
-    body["max_tokens"] = serde_json::json!(output.min(context_limit.saturating_sub(input_tokens)));
+    canonicalize_message_order_with_options(&mut messages, guard_assistant_prefill);
+    let (raw_input, cal_input) = estimate_raw_and_calibrated_input_tokens(&messages, None);
+    let requested_output = body["max_tokens"].as_u64().unwrap_or(512) as usize;
+    let budget = resolve_output_token_budget(
+        requested_output,
+        raw_input,
+        cal_input,
+        context_limit,
+        512,
+        "XML tool protocol",
+    )?;
+    body["max_tokens"] = serde_json::json!(budget.effective_max_tokens);
     body["messages"] = serde_json::to_value(messages)?;
     if let Some(object) = body.as_object_mut() {
         object.remove("tools");
@@ -602,6 +640,127 @@ fn convert_body_to_xml(
         object.remove("parallel_tool_calls");
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OutputTokenBudget {
+    pub requested_max_tokens: usize,
+    pub effective_max_tokens: usize,
+    pub clamped: bool,
+}
+
+/// Estimate `(raw_uncalibrated_tokens, calibrated_tokens)` for messages + tool
+/// definitions via direct uncalibrated BPE measurement (`AGENTS.md` Rule 4) so
+/// `resolve_output_token_budget` checks true raw counts before triggering
+/// `ApiError::ContextOverflow` while still reserving calibrated room when it fits.
+pub(crate) fn estimate_raw_and_calibrated_input_tokens(
+    messages: &[Message],
+    tools: Option<&[ToolDefinition]>,
+) -> (usize, usize) {
+    let raw_messages = crate::token_count::estimate_raw_messages_tokens(messages);
+    let cal_messages = crate::token_count::estimate_messages_tokens(messages);
+    let raw_tools = tools
+        .map(crate::token_count::estimate_raw_tool_definitions_tokens)
+        .unwrap_or(0);
+    let cal_tools = tools.map(estimate_tool_definitions_tokens).unwrap_or(0);
+    (
+        raw_messages.saturating_add(raw_tools),
+        cal_messages.saturating_add(cal_tools),
+    )
+}
+
+/// Shared output-token context-window fitter across `build_chat_body_inner`,
+/// `chat_with_profile`, and `convert_body_to_xml`.
+pub(crate) fn resolve_output_token_budget(
+    requested_max_tokens: usize,
+    raw_input_tokens: usize,
+    calibrated_input_tokens: usize,
+    context_length: usize,
+    min_output: usize,
+    context_label: &str,
+) -> Result<OutputTokenBudget> {
+    if raw_input_tokens.saturating_add(min_output) > context_length {
+        let msg = format!(
+            "input_tokens ({raw_input_tokens} raw, {calibrated_input_tokens} calibrated) + min_output ({min_output}) > context_length ({context_length}) ({context_label}). Context trimming failed to stay within limits."
+        );
+        tracing::error!("CONTEXT OVERFLOW: {}", msg);
+        return Err(ApiError::ContextOverflow(msg).into());
+    }
+    let available_for_output =
+        if calibrated_input_tokens.saturating_add(min_output) <= context_length {
+            context_length.saturating_sub(calibrated_input_tokens)
+        } else {
+            context_length.saturating_sub(raw_input_tokens)
+        };
+    if available_for_output < min_output {
+        let msg = format!(
+            "available_for_output ({available_for_output}) < min_output ({min_output}) for context_length ({context_length}) ({context_label}). Context trimming failed to stay within limits."
+        );
+        tracing::error!("CONTEXT OVERFLOW: {}", msg);
+        return Err(ApiError::ContextOverflow(msg).into());
+    }
+    let effective_max_tokens = requested_max_tokens.min(available_for_output);
+    let clamped = effective_max_tokens < requested_max_tokens;
+    if clamped {
+        warn!(
+            context = %context_label,
+            requested_max_tokens,
+            effective_max_tokens,
+            raw_input_tokens,
+            calibrated_input_tokens,
+            context_length,
+            "Clamped max_tokens to fit remaining context window"
+        );
+    }
+    Ok(OutputTokenBudget {
+        requested_max_tokens,
+        effective_max_tokens,
+        clamped,
+    })
+}
+
+fn estimate_body_prompt_tokens(body: &serde_json::Value) -> usize {
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{LazyLock, Mutex};
+
+    static BODY_TOOLS_CACHE: LazyLock<Mutex<HashMap<(u64, usize), usize>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let msg_tokens = body
+        .get("messages")
+        .and_then(|m| serde_json::from_value::<Vec<Message>>(m.clone()).ok())
+        .map(|msgs| estimate_messages_tokens(&msgs))
+        .or_else(|| {
+            body.get("messages")
+                .and_then(|m| serde_json::to_string(m).ok())
+                .map(|s| crate::token_count::estimate_content_tokens(&s))
+        })
+        .unwrap_or(0);
+    let tool_tokens = body
+        .get("tools")
+        .and_then(|t| {
+            let raw = serde_json::to_string(t).ok()?;
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            raw.hash(&mut hasher);
+            let key = (hasher.finish(), raw.len());
+            if let Ok(cache) = BODY_TOOLS_CACHE.lock() {
+                if let Some(&cached) = cache.get(&key) {
+                    return Some(cached);
+                }
+            }
+            let parsed: Vec<ToolDefinition> = serde_json::from_str(&raw).ok()?;
+            let measured = estimate_tool_definitions_tokens(&parsed);
+            if let Ok(mut cache) = BODY_TOOLS_CACHE.lock() {
+                if cache.len() >= 256 {
+                    cache.clear();
+                }
+                cache.insert(key, measured);
+            }
+            Some(measured)
+        })
+        .unwrap_or(0);
+    msg_tokens + tool_tokens
 }
 
 /// Retry configuration for API calls
@@ -669,6 +828,9 @@ pub struct ApiClient {
     wall_budget_start: Arc<std::sync::Mutex<Option<Instant>>>,
     /// Capabilities are scoped to endpoint AND model; credentials do not reset them.
     native_fc_disabled: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
+    /// Endpoints/models that returned an HTTP 400 assistant-prefill rejection
+    /// and latched the `"Continue with the task."` tail guard for the session.
+    prefill_guard_latched: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
     usage_ledger: super::usage::UsageLedger,
     /// Rolling estimate of the endpoint's effective generation speed
     /// (completion tokens / wall seconds of the whole call, EMA). Drives the
@@ -888,6 +1050,12 @@ impl ApiClient {
         disable_environment_proxies: bool,
         single_physical_request: bool,
     ) -> Result<Self> {
+        // Initialize the global BPE rank tables once at client construction so
+        // the first live `chat` / workflow wave call never absorbs ~1s of
+        // one-time debug-build base64 initialization latency.
+        let _ = crate::token_count::estimate_content_tokens("warmup");
+        let _ = crate::token_count::estimate_raw_content_tokens("warmup");
+
         let force_no_proxy = disable_environment_proxies;
         let disable_environment_proxies =
             disable_environment_proxies || crate::config::is_local_endpoint(&config.endpoint);
@@ -962,6 +1130,9 @@ impl ApiClient {
             progress_emitter: Arc::new(crate::agent::progress::NoopProgressEmitter),
             wall_budget_start: Arc::new(std::sync::Mutex::new(None)),
             native_fc_disabled: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            prefill_guard_latched: Arc::new(
+                std::sync::Mutex::new(std::collections::HashSet::new()),
+            ),
             usage_ledger: super::usage::UsageLedger::default(),
             speed_tracker: Arc::new(std::sync::Mutex::new(ServerSpeedTracker::new())),
             single_physical_request,
@@ -1455,13 +1626,49 @@ impl ApiClient {
         tools: Option<Vec<ToolDefinition>>,
         thinking: ThinkingMode,
     ) -> Result<(ChatResponse, ChatMetadata)> {
+        self.chat_with_meta_inner(messages, tools, thinking, false)
+            .await
+    }
+
+    /// Like [`Self::chat_with_meta`], except a prompt-floor violation is surfaced
+    /// in `ChatMetadata::prompt_floor_verified == Some(false)` instead of
+    /// returning `Err(ApiError::PromptFloorViolation)` so callers that explicitly
+    /// downgrade trust state (`GroundedAssistant`) can inspect and report the
+    /// degraded response.
+    pub(crate) async fn chat_with_meta_allowing_degraded_floor(
+        &self,
+        messages: Vec<Message>,
+        tools: Option<Vec<ToolDefinition>>,
+        thinking: ThinkingMode,
+    ) -> Result<(ChatResponse, ChatMetadata)> {
+        self.chat_with_meta_inner(messages, tools, thinking, true)
+            .await
+    }
+
+    async fn chat_with_meta_inner(
+        &self,
+        messages: Vec<Message>,
+        tools: Option<Vec<ToolDefinition>>,
+        thinking: ThinkingMode,
+        allow_degraded_floor: bool,
+    ) -> Result<(ChatResponse, ChatMetadata)> {
         crate::safety::killswitch::check_killswitch(None)?;
         // Compute the prompt-token estimate before `messages` is moved into
         // `build_chat_body` so the progress event reports the actual outgoing
         // size (messages + tool definitions).
-        let estimated_tokens = estimate_request_message_tokens(&messages, thinking)
-            + estimate_tool_definitions_tokens_opt(tools.as_ref());
-        let body = self.build_chat_body(messages, tools, thinking, false)?;
+        let suppress_disabled_thinking_msg =
+            matches!(thinking, ThinkingMode::Disabled) && self.config_takes_thinking_switch();
+        let force_prefill_guard = self.prefill_guard_latched(&self.base_url, &self.config.model);
+        let estimated_tokens = estimate_request_message_tokens_for(
+            &messages,
+            thinking,
+            &self.base_url,
+            &self.config.model,
+            force_prefill_guard,
+            suppress_disabled_thinking_msg,
+        ) + estimate_tool_definitions_tokens_opt(tools.as_ref());
+        let (body, out_budget) =
+            self.build_chat_body_with_budget(messages, tools, thinking, false)?;
         maybe_log_request_body(&self.config.debug, &body, "chat");
 
         self.progress_emitter
@@ -1577,6 +1784,41 @@ impl ApiClient {
         } = resp.usage.clone();
 
         let logprobs = resp.choices.first().and_then(|c| c.logprobs.clone());
+        let final_effective_max_tokens = body
+            .get("max_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(out_budget.effective_max_tokens);
+        let max_tokens_clamped = final_effective_max_tokens < out_budget.requested_max_tokens;
+        resp.effective_max_tokens = Some(final_effective_max_tokens);
+        resp.max_tokens_clamped = max_tokens_clamped;
+
+        let effective_prompt_for_floor = resp.usage.effective_prompt_tokens_for_floor();
+        let expected_floor = crate::api::types::expected_prompt_floor_for(estimated_tokens);
+        let prompt_floor_verified = if coverage.prompt && effective_prompt_for_floor > 0 {
+            expected_floor.map(|floor| {
+                let ok = resp.usage.verifies_prompt_floor(floor);
+                if !ok {
+                    warn!(
+                        model = %resp.model,
+                        reported_prompt_tokens = resp.usage.prompt_tokens,
+                        effective_prompt_tokens = effective_prompt_for_floor,
+                        expected_prompt_floor = floor,
+                        "Chat response failed prompt-floor verification"
+                    );
+                }
+                ok
+            })
+        } else {
+            None
+        };
+        if prompt_floor_verified == Some(false) && !allow_degraded_floor {
+            return Err(ApiError::PromptFloorViolation {
+                effective_prompt_tokens: effective_prompt_for_floor,
+                expected_floor: expected_floor.unwrap_or(0),
+            }
+            .into());
+        }
         let meta = ChatMetadata {
             request_body: body,
             elapsed_ms,
@@ -1588,6 +1830,10 @@ impl ApiClient {
             cost,
             accounted_usage: Some(accounted_usage),
             logprobs,
+            requested_max_tokens: Some(out_budget.requested_max_tokens),
+            effective_max_tokens: Some(final_effective_max_tokens),
+            max_tokens_clamped,
+            prompt_floor_verified,
         };
         Ok((resp, meta))
     }
@@ -1598,6 +1844,7 @@ impl ApiClient {
     /// attachment, thinking-mode injection and `extra_body` merging.  The
     /// returned `serde_json::Value` is exactly what would be POSTed to the
     /// backend (sans HTTP headers — credentials live there, not in the body).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn build_chat_body(
         &self,
         messages: Vec<Message>,
@@ -1605,28 +1852,74 @@ impl ApiClient {
         thinking: ThinkingMode,
         stream: bool,
     ) -> Result<serde_json::Value> {
-        let messages = prepare_request_messages(messages, thinking);
+        Ok(self
+            .build_chat_body_with_budget(messages, tools, thinking, stream)?
+            .0)
+    }
 
-        let message_tokens = estimate_messages_tokens(&messages);
-        let tool_tokens = tools
-            .as_ref()
-            .map(|t| estimate_tool_definitions_tokens(t))
-            .unwrap_or(0);
-        let input_tokens = message_tokens + tool_tokens;
+    fn build_chat_body_with_budget(
+        &self,
+        messages: Vec<Message>,
+        tools: Option<Vec<ToolDefinition>>,
+        thinking: ThinkingMode,
+        stream: bool,
+    ) -> Result<(serde_json::Value, OutputTokenBudget)> {
+        let suppress_sys =
+            matches!(thinking, ThinkingMode::Disabled) && self.config_takes_thinking_switch();
+        self.build_chat_body_inner_with_budget(
+            messages,
+            tools,
+            thinking,
+            stream,
+            false,
+            suppress_sys,
+        )
+    }
 
+    fn build_chat_body_inner(
+        &self,
+        messages: Vec<Message>,
+        tools: Option<Vec<ToolDefinition>>,
+        thinking: ThinkingMode,
+        stream: bool,
+        is_side_call: bool,
+        suppress_disabled_thinking_system_msg: bool,
+    ) -> Result<serde_json::Value> {
+        Ok(self
+            .build_chat_body_inner_with_budget(
+                messages,
+                tools,
+                thinking,
+                stream,
+                is_side_call,
+                suppress_disabled_thinking_system_msg,
+            )?
+            .0)
+    }
+
+    fn build_chat_body_inner_with_budget(
+        &self,
+        messages: Vec<Message>,
+        tools: Option<Vec<ToolDefinition>>,
+        thinking: ThinkingMode,
+        stream: bool,
+        is_side_call: bool,
+        suppress_disabled_thinking_system_msg: bool,
+    ) -> Result<(serde_json::Value, OutputTokenBudget)> {
+        let force_prefill_guard = self.prefill_guard_latched(&self.base_url, &self.config.model);
+        let messages = prepare_request_messages_for(
+            messages,
+            thinking,
+            &self.base_url,
+            &self.config.model,
+            force_prefill_guard,
+            suppress_disabled_thinking_system_msg,
+        );
+
+        let (raw_input_tokens, calibrated_input_tokens) =
+            estimate_raw_and_calibrated_input_tokens(&messages, tools.as_deref());
         let hard_limit = self.config.context_length;
         let min_output = 512_usize;
-        if input_tokens + min_output > hard_limit {
-            let msg = format!(
-                "input_tokens ({}) + min_output ({}) > context_length ({}). \
-                 Messages: {} tokens, Tools: {} tokens. Context trimming failed to stay within limits.",
-                input_tokens, min_output, hard_limit, message_tokens, tool_tokens
-            );
-            tracing::error!("CONTEXT OVERFLOW: {}", msg);
-            return Err(ApiError::ContextOverflow(msg).into());
-        }
-
-        let available_for_output = hard_limit.saturating_sub(input_tokens);
         let quota = match thinking {
             ThinkingMode::Workload(kind) => self.config.workloads.get(kind),
             // The step-down retry keeps the turn's output cap; its thinking
@@ -1653,10 +1946,20 @@ impl ApiClient {
             }
             _ => crate::config::WorkloadQuota::default(),
         };
-        let max_tokens = quota
-            .max_tokens
-            .unwrap_or(self.config.max_tokens)
-            .min(available_for_output.max(min_output));
+        let requested_max_tokens = quota.max_tokens.unwrap_or(self.config.max_tokens);
+        let mut out_budget = resolve_output_token_budget(
+            requested_max_tokens,
+            raw_input_tokens,
+            calibrated_input_tokens,
+            hard_limit,
+            min_output,
+            if stream {
+                "streaming chat request"
+            } else {
+                "default chat request"
+            },
+        )?;
+        let max_tokens = out_budget.effective_max_tokens;
 
         let mut body = serde_json::json!({
             "model": self.config.model,
@@ -1685,11 +1988,14 @@ impl ApiClient {
             body["usage"] = serde_json::json!({ "include": true });
         }
 
+        let is_anthropic = is_anthropic_endpoint_or_model(&self.base_url, &self.config.model);
         if let ThinkingMode::Budget(tokens) = thinking {
-            body["thinking"] = serde_json::json!({
-                "type": "enabled",
-                "budget_tokens": tokens
-            });
+            if is_anthropic {
+                body["thinking"] = serde_json::json!({
+                    "type": "enabled",
+                    "budget_tokens": tokens
+                });
+            }
         }
 
         merge_extra_body(
@@ -1711,12 +2017,30 @@ impl ApiClient {
 
         if let Some(enable) = quota.enable_thinking {
             set_enable_thinking(&mut body, enable);
+        } else if !is_side_call && self.config_takes_thinking_switch() {
+            match thinking {
+                ThinkingMode::Disabled => set_enable_thinking(&mut body, false),
+                ThinkingMode::Budget(tokens) if !is_anthropic => {
+                    set_enable_thinking(&mut body, tokens > 0);
+                }
+                _ => {}
+            }
         }
 
         if !self.effective_native_fc() {
-            convert_body_to_xml(&mut body, &tools, self.config.context_length)?;
+            convert_body_to_xml(
+                &mut body,
+                &tools,
+                self.config.context_length,
+                self.should_guard_assistant_prefill(&self.base_url, &self.config.model),
+            )?;
+            if let Some(eff) = body.get("max_tokens").and_then(|v| v.as_u64()) {
+                out_budget.effective_max_tokens = eff as usize;
+                out_budget.clamped =
+                    out_budget.effective_max_tokens < out_budget.requested_max_tokens;
+            }
         }
-        Ok(body)
+        Ok((body, out_budget))
     }
 
     pub async fn chat_stream(
@@ -1741,9 +2065,19 @@ impl ApiClient {
         thinking: ThinkingMode,
     ) -> Result<(StreamingResponse, ChatMetadata)> {
         crate::safety::killswitch::check_killswitch(None)?;
-        let estimated_tokens = estimate_request_message_tokens(&messages, thinking)
-            + estimate_tool_definitions_tokens_opt(tools.as_ref());
-        let body = self.build_chat_body(messages, tools, thinking, true)?;
+        let suppress_disabled_thinking_msg =
+            matches!(thinking, ThinkingMode::Disabled) && self.config_takes_thinking_switch();
+        let force_prefill_guard = self.prefill_guard_latched(&self.base_url, &self.config.model);
+        let estimated_tokens = estimate_request_message_tokens_for(
+            &messages,
+            thinking,
+            &self.base_url,
+            &self.config.model,
+            force_prefill_guard,
+            suppress_disabled_thinking_msg,
+        ) + estimate_tool_definitions_tokens_opt(tools.as_ref());
+        let (body, out_budget) =
+            self.build_chat_body_with_budget(messages, tools, thinking, true)?;
         maybe_log_request_body(&self.config.debug, &body, "chat_stream");
 
         self.progress_emitter
@@ -1752,10 +2086,12 @@ impl ApiClient {
             });
 
         let started = std::time::Instant::now();
+        let mut send_opts = self.main_stream_send_opts();
+        send_opts.requested_max_tokens = Some(out_budget.requested_max_tokens);
         let (stream, body_for_meta) = self
             .circuit_breaker
             .call_with_classifier(
-                || self.chat_stream_send(body.clone(), self.main_stream_send_opts()),
+                || self.chat_stream_send(body.clone(), send_opts),
                 counts_toward_circuit_breaker,
             )
             .await
@@ -1768,6 +2104,11 @@ impl ApiClient {
         // Only the stream is established here; its body has not been read.
         let time_to_headers_ms = started.elapsed().as_millis() as u64;
 
+        let final_effective_max_tokens = body_for_meta
+            .get("max_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(out_budget.effective_max_tokens);
         let meta = ChatMetadata {
             request_body: body_for_meta,
             // Provisional: the stream consumer replaces it with the whole-call
@@ -1781,6 +2122,10 @@ impl ApiClient {
             cost: None,
             accounted_usage: None,
             logprobs: None,
+            requested_max_tokens: Some(out_budget.requested_max_tokens),
+            effective_max_tokens: Some(final_effective_max_tokens),
+            max_tokens_clamped: final_effective_max_tokens < out_budget.requested_max_tokens,
+            prompt_floor_verified: None,
         };
         Ok((stream, meta))
     }
@@ -1794,6 +2139,15 @@ impl ApiClient {
         crate::config::TurnWorkload::ALL
             .iter()
             .any(|k| self.config.workloads.get(*k).enable_thinking.is_some())
+    }
+
+    fn config_takes_thinking_switch(&self) -> bool {
+        self.endpoint_takes_thinking_switch()
+            || self
+                .config
+                .extra_body
+                .as_ref()
+                .is_some_and(|b| b.contains_key("chat_template_kwargs"))
     }
 
     /// Send a bounded auxiliary model call ([`SideCall`]) and collect it.
@@ -1847,10 +2201,40 @@ impl ApiClient {
         #[cfg(not(test))]
         let tick = crate::agent::llm_wait::LLM_WAIT_TICK;
         let mut wait_ticker = LlmWaitTicker::with_interval(tokio::time::Instant::now(), tick);
-        let estimated_tokens = estimate_request_message_tokens(&messages, spec.thinking);
-        let mut body = self.build_chat_body(messages, None, spec.thinking, true)?;
-        let mut max_tokens = spec.max_tokens;
+        let suppress_disabled_thinking_msg =
+            spec.thinking_off && self.config_takes_thinking_switch();
+        let force_prefill_guard = self.prefill_guard_latched(&self.base_url, &self.config.model);
+        let estimated_tokens = estimate_request_message_tokens_for(
+            &messages,
+            spec.thinking,
+            &self.base_url,
+            &self.config.model,
+            force_prefill_guard,
+            suppress_disabled_thinking_msg,
+        );
+        let mut body = self.build_chat_body_inner(
+            messages,
+            None,
+            spec.thinking,
+            true,
+            true,
+            suppress_disabled_thinking_msg,
+        )?;
+        let max_tokens = spec.max_tokens;
         apply_side_call_bounds(&mut body, max_tokens);
+        let effective_side_max_tokens = body
+            .get("max_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(max_tokens);
+        let side_max_tokens_clamped = effective_side_max_tokens < max_tokens;
+        if side_max_tokens_clamped && spec.require_unclamped_max_tokens {
+            return Err(ApiError::ContextOverflow(format!(
+                "side call '{}' requested max_tokens={max_tokens} which exceeds remaining context-window budget ({effective_side_max_tokens})",
+                spec.purpose
+            ))
+            .into());
+        }
         if let Some(enable) = spec
             .thinking_workload
             .and_then(|kind| self.config.workloads.get(kind).enable_thinking)
@@ -1894,6 +2278,8 @@ impl ApiClient {
                 max_attempts: spec.max_attempts,
                 side_call: true,
                 response_byte_limit: spec.response_byte_limit,
+                degrade_on_prompt_floor_violation: spec.degrade_on_prompt_floor_violation,
+                requested_max_tokens: Some(max_tokens),
             };
             let attempt_body = body.clone();
             let call = async {
@@ -1931,7 +2317,23 @@ impl ApiClient {
             };
             let err = match attempt_res {
                 Err(_elapsed) => return Err(timeout_err(started)),
-                Ok(Ok(response)) => {
+                Ok(Ok(mut response)) => {
+                    let effective_p = response.usage.effective_prompt_tokens_for_floor();
+                    if !spec.degrade_on_prompt_floor_violation && effective_p > 0 {
+                        if let Some(floor) =
+                            crate::api::types::expected_prompt_floor_for(estimated_tokens)
+                        {
+                            if !response.usage.verifies_prompt_floor(floor) {
+                                return Err(ApiError::PromptFloorViolation {
+                                    effective_prompt_tokens: effective_p,
+                                    expected_floor: floor,
+                                }
+                                .into());
+                            }
+                        }
+                    }
+                    response.effective_max_tokens = Some(effective_side_max_tokens);
+                    response.max_tokens_clamped = side_max_tokens_clamped;
                     let finish_reason = response
                         .choices
                         .first()
@@ -1965,10 +2367,8 @@ impl ApiClient {
             });
             if is_gateway && spec.retry_gateway_timeout && !gateway_retry_used {
                 gateway_retry_used = true;
-                max_tokens = (max_tokens / 2).max(1024).min(max_tokens);
-                apply_side_call_bounds(&mut body, max_tokens);
                 warn!(
-                    "side call '{}': {err} — retrying once with max_tokens={max_tokens}",
+                    "side call '{}': {err} — retrying once with max_tokens={effective_side_max_tokens}",
                     spec.purpose
                 );
                 continue;
@@ -1987,6 +2387,8 @@ impl ApiClient {
             max_attempts: self.effective_max_retries() + 1,
             side_call: false,
             response_byte_limit: None,
+            degrade_on_prompt_floor_violation: false,
+            requested_max_tokens: Some(self.config.max_tokens),
         }
     }
 
@@ -2018,6 +2420,10 @@ impl ApiClient {
         let mut receipts = Vec::new();
         let mut attempts = 1..=max_attempts;
         let mut tool_mode_retry = false;
+        let mut prefill_retry_used = false;
+        if self.prefill_guard_latched(&self.base_url, &self.config.model) {
+            Self::append_prefill_continuation_if_needed(&mut body);
+        }
         while let Some(attempt) = if tool_mode_retry {
             tool_mode_retry = false;
             Some(1)
@@ -2073,6 +2479,9 @@ impl ApiClient {
             let attempt_usage = self
                 .usage_ledger
                 .begin(body["model"].as_str().unwrap_or_default());
+            let expected_prompt_floor =
+                crate::api::types::expected_prompt_floor_for(estimate_body_prompt_tokens(&body));
+            attempt_usage.set_expected_prompt_floor(expected_prompt_floor);
             let prior_receipts = receipts.clone();
             receipts.push(attempt_usage.receipt());
             let attempt_started = Instant::now();
@@ -2135,6 +2544,9 @@ impl ApiClient {
                                     .and_then(|v| v.as_u64())
                                     .map(|v| v as usize)
                                     .unwrap_or(self.config.max_tokens);
+                                let max_tokens_clamped = opts
+                                    .requested_max_tokens
+                                    .is_some_and(|req| request_max_tokens < req);
                                 let adaptive_budget =
                                     (!opts.side_call).then_some(request_max_tokens);
                                 let first_chunk_wait = (!opts.side_call
@@ -2171,7 +2583,15 @@ impl ApiClient {
                                     .with_response_byte_limit(opts.response_byte_limit)
                                     .with_first_chunk_timeout(first_chunk_wait)
                                     .with_adaptive_token_budget(adaptive_budget)
-                                    .with_speed_tracker(self.speed_tracker.clone()),
+                                    .with_speed_tracker(self.speed_tracker.clone())
+                                    .with_expected_prompt_floor(expected_prompt_floor)
+                                    .with_degrade_on_prompt_floor_violation(
+                                        opts.degrade_on_prompt_floor_violation,
+                                    )
+                                    .with_output_budget(
+                                        Some(request_max_tokens),
+                                        max_tokens_clamped,
+                                    ),
                                     body,
                                 ));
                             }
@@ -2191,7 +2611,24 @@ impl ApiClient {
                                 && body.get("tools").is_some()
                             {
                                 self.latch_tool_mode(&self.base_url, &self.config.model);
-                                convert_body_to_xml(&mut body, &None, self.config.context_length)?;
+                                convert_body_to_xml(
+                                    &mut body,
+                                    &None,
+                                    self.config.context_length,
+                                    self.should_guard_assistant_prefill(
+                                        &self.base_url,
+                                        &self.config.model,
+                                    ),
+                                )?;
+                                tool_mode_retry = true;
+                                continue;
+                            }
+                            if Self::is_prefill_400(status, &text)
+                                && !prefill_retry_used
+                                && Self::append_prefill_continuation_if_needed(&mut body)
+                            {
+                                self.latch_prefill_guard(&self.base_url, &self.config.model);
+                                prefill_retry_used = true;
                                 tool_mode_retry = true;
                                 continue;
                             }
@@ -2346,6 +2783,69 @@ impl ApiClient {
             ));
     }
 
+    pub(crate) fn is_prefill_400(status: reqwest::StatusCode, body: &str) -> bool {
+        if status != reqwest::StatusCode::BAD_REQUEST
+            || crate::errors::is_provider_context_overflow(status.as_u16(), body)
+        {
+            return false;
+        }
+        let lower = body.to_ascii_lowercase();
+        lower.contains("prefill")
+            || lower.contains("must end with a user")
+            || lower.contains("conversation must end")
+            || (lower.contains("assistant") && lower.contains("last message"))
+    }
+
+    fn prefill_guard_latched(&self, endpoint: &str, model: &str) -> bool {
+        self.prefill_guard_latched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(
+                endpoint.trim_end_matches('/').to_string(),
+                model.to_string(),
+            ))
+    }
+
+    fn latch_prefill_guard(&self, endpoint: &str, model: &str) {
+        self.prefill_guard_latched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((
+                endpoint.trim_end_matches('/').to_string(),
+                model.to_string(),
+            ));
+    }
+
+    fn should_guard_assistant_prefill(&self, endpoint: &str, model: &str) -> bool {
+        is_anthropic_endpoint_or_model(endpoint, model)
+            || self.prefill_guard_latched(endpoint, model)
+    }
+
+    fn append_prefill_continuation_if_needed(body: &mut serde_json::Value) -> bool {
+        let Some(messages) = body.get_mut("messages").and_then(|v| v.as_array_mut()) else {
+            return false;
+        };
+        let trailing_open_pair = messages.last().is_some_and(|m| {
+            m.get("tool_calls")
+                .and_then(|c| c.as_array())
+                .is_some_and(|calls| !calls.is_empty())
+        });
+        let trailing_assistant = messages
+            .last()
+            .and_then(|m| m.get("role"))
+            .and_then(|r| r.as_str())
+            == Some("assistant");
+        if trailing_open_pair || !trailing_assistant {
+            return false;
+        }
+        messages.push(
+            serde_json::to_value(Message::user("Continue with the task.")).unwrap_or_else(
+                |_| serde_json::json!({"role": "user", "content": "Continue with the task."}),
+            ),
+        );
+        true
+    }
+
     /// A rebuild changes transport/provider settings, never the running task's budget.
     pub fn rebuild(&self, config: &crate::config::Config) -> Result<Self> {
         let mut client = Self::new_with_transport_policy(
@@ -2356,6 +2856,7 @@ impl ApiClient {
         client.wall_budget_start = Arc::clone(&self.wall_budget_start);
         client.usage_ledger = self.usage_ledger.clone();
         client.native_fc_disabled = Arc::clone(&self.native_fc_disabled);
+        client.prefill_guard_latched = Arc::clone(&self.prefill_guard_latched);
         client.progress_emitter = Arc::clone(&self.progress_emitter);
         #[cfg(test)]
         {
@@ -2692,11 +3193,16 @@ impl ApiClient {
             .unwrap_or(self.retry_config.max_retries);
 
         let url = format!("{}/chat/completions", endpoint);
-        if self.tool_mode_latched(endpoint, body["model"].as_str().unwrap_or_default()) {
+        let req_model = body["model"].as_str().unwrap_or_default().to_string();
+        if self.prefill_guard_latched(endpoint, &req_model) {
+            Self::append_prefill_continuation_if_needed(&mut body);
+        }
+        if self.tool_mode_latched(endpoint, &req_model) {
             convert_body_to_xml(
                 &mut body,
                 &None,
                 timeout_overrides.map_or(self.config.context_length, |p| p.context_length),
+                self.should_guard_assistant_prefill(endpoint, &req_model),
             )?;
         }
         let mut receipts = Vec::new();
@@ -2716,6 +3222,7 @@ impl ApiClient {
 
         let mut attempts = 0..=max_retries;
         let mut tool_mode_retry = false;
+        let mut prefill_retry_used = false;
         while let Some(attempt) = if tool_mode_retry {
             tool_mode_retry = false;
             Some(0)
@@ -2788,6 +3295,9 @@ impl ApiClient {
             let attempt_usage = self
                 .usage_ledger
                 .begin(body["model"].as_str().unwrap_or_default());
+            attempt_usage.set_expected_prompt_floor(crate::api::types::expected_prompt_floor_for(
+                estimate_body_prompt_tokens(&body),
+            ));
             receipts.push(attempt_usage.receipt());
             let call_started = Instant::now();
             let mut response_timeout_secs = self.response_timeout_secs_for(timeout_overrides);
@@ -3098,14 +3608,25 @@ impl ApiClient {
                         && body.get("tool_choice").is_some()
                         && body.get("tools").is_some()
                     {
-                        let model = body["model"].as_str().unwrap_or_default();
-                        self.latch_tool_mode(endpoint, model);
+                        let model = body["model"].as_str().unwrap_or_default().to_string();
+                        self.latch_tool_mode(endpoint, &model);
                         convert_body_to_xml(
                             &mut body,
                             &None,
                             timeout_overrides
                                 .map_or(self.config.context_length, |p| p.context_length),
+                            self.should_guard_assistant_prefill(endpoint, &model),
                         )?;
+                        tool_mode_retry = true;
+                        continue;
+                    }
+                    if Self::is_prefill_400(status_code, &error_text)
+                        && !prefill_retry_used
+                        && Self::append_prefill_continuation_if_needed(&mut body)
+                    {
+                        let model = body["model"].as_str().unwrap_or_default();
+                        self.latch_prefill_guard(endpoint, model);
+                        prefill_retry_used = true;
                         tool_mode_retry = true;
                         continue;
                     }
@@ -3180,30 +3701,38 @@ impl ApiClient {
         };
 
         // Apply the same message normalization as the main chat path.
-        let messages = prepare_request_messages(messages, thinking);
+        let profile_takes_thinking_switch = profile
+            .extra_body
+            .as_ref()
+            .is_some_and(|b| b.contains_key("chat_template_kwargs"));
+        let suppress_disabled_thinking_msg =
+            matches!(thinking, ThinkingMode::Disabled) && profile_takes_thinking_switch;
+        let force_prefill_guard = self.prefill_guard_latched(&profile.endpoint, &profile.model);
+        let messages = prepare_request_messages_for(
+            messages,
+            thinking,
+            &profile.endpoint,
+            &profile.model,
+            force_prefill_guard,
+            suppress_disabled_thinking_msg,
+        );
 
         // Context budgeting: cap output tokens to what the profile can produce.
-        let message_tokens = estimate_messages_tokens(&messages);
-        let tool_tokens = tools
-            .as_ref()
-            .map(|t| estimate_tool_definitions_tokens(t))
-            .unwrap_or(0);
-        let input_tokens = message_tokens + tool_tokens;
+        let estimated_tokens = estimate_messages_tokens(&messages)
+            + estimate_tool_definitions_tokens_opt(tools.as_ref());
+        let (raw_input_tokens, calibrated_input_tokens) =
+            estimate_raw_and_calibrated_input_tokens(&messages, tools.as_deref());
         let hard_limit = profile.context_length;
         let min_output = 512_usize;
-
-        if input_tokens + min_output > hard_limit {
-            let msg = format!(
-                "input_tokens ({}) + min_output ({}) > context_length ({}) for profile '{}'. \
-                 Messages: {} tokens, Tools: {} tokens.",
-                input_tokens, min_output, hard_limit, profile.model, message_tokens, tool_tokens
-            );
-            tracing::error!("CONTEXT OVERFLOW (profile): {}", msg);
-            return Err(ApiError::ContextOverflow(msg).into());
-        }
-
-        let available_for_output = hard_limit.saturating_sub(input_tokens);
-        let max_tokens = profile.max_tokens.min(available_for_output.max(min_output));
+        let out_budget = resolve_output_token_budget(
+            profile.max_tokens,
+            raw_input_tokens,
+            calibrated_input_tokens,
+            hard_limit,
+            min_output,
+            &format!("profile '{}'", profile.model),
+        )?;
+        let max_tokens = out_budget.effective_max_tokens;
 
         let mut body = serde_json::json!({
             "model": profile.model,
@@ -3223,11 +3752,15 @@ impl ApiClient {
             profile.effective_native_function_calling(self.config.agent.native_function_calling);
         attach_tools_to_body(&mut body, &tools, native_fc);
 
+        let profile_is_anthropic =
+            is_anthropic_endpoint_or_model(&profile.endpoint, &profile.model);
         if let ThinkingMode::Budget(tokens) = thinking {
-            body["thinking"] = serde_json::json!({
-                "type": "enabled",
-                "budget_tokens": tokens
-            });
+            if profile_is_anthropic {
+                body["thinking"] = serde_json::json!({
+                    "type": "enabled",
+                    "budget_tokens": tokens
+                });
+            }
         }
 
         merge_extra_body(
@@ -3238,10 +3771,23 @@ impl ApiClient {
         )?;
         if matches!(thinking, ThinkingMode::StepDown(_)) {
             let _ = apply_reasoning_step_down(&mut body, &profile.model);
+        } else if profile_takes_thinking_switch {
+            match thinking {
+                ThinkingMode::Disabled => set_enable_thinking(&mut body, false),
+                ThinkingMode::Budget(tokens) if !profile_is_anthropic => {
+                    set_enable_thinking(&mut body, tokens > 0);
+                }
+                _ => {}
+            }
         }
 
         if !native_fc || self.tool_mode_latched(&profile.endpoint, &profile.model) {
-            convert_body_to_xml(&mut body, &tools, profile.context_length)?;
+            convert_body_to_xml(
+                &mut body,
+                &tools,
+                profile.context_length,
+                self.should_guard_assistant_prefill(&profile.endpoint, &profile.model),
+            )?;
         }
         if crate::config::is_openrouter_endpoint(&profile.endpoint) {
             body["usage"] = serde_json::json!({ "include": true });
@@ -3249,6 +3795,7 @@ impl ApiClient {
         let ChatCallResult {
             mut response,
             mut body,
+            mut coverage,
             ..
         } = self
             .send_request_with_retry(
@@ -3276,15 +3823,17 @@ impl ApiClient {
             };
             let step_desc = step_down.describe();
             let discarded = response.usage.clone();
-            response = self
+            let retried = self
                 .send_request_with_retry(
                     body,
                     &profile.endpoint,
                     profile.api_key.as_ref(),
                     Some(profile),
                 )
-                .await?
-                .response;
+                .await?;
+            coverage = coverage.intersect(retried.coverage);
+            body = retried.body;
+            response = retried.response;
             if let Some(reasoning_chars) = reasoning_budget_exhausted(&response) {
                 return Err(ApiError::ReasoningBudgetExhausted {
                     reasoning_chars,
@@ -3293,6 +3842,32 @@ impl ApiClient {
                 .into());
             }
             super::usage::add_response_usage(&mut response.usage, &discarded);
+        }
+        let final_effective_max_tokens = body
+            .get("max_tokens")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(out_budget.effective_max_tokens);
+        response.effective_max_tokens = Some(final_effective_max_tokens);
+        response.max_tokens_clamped = final_effective_max_tokens < out_budget.requested_max_tokens;
+        let effective_prompt_for_floor = response.usage.effective_prompt_tokens_for_floor();
+        if coverage.prompt && effective_prompt_for_floor > 0 {
+            if let Some(floor) = crate::api::types::expected_prompt_floor_for(estimated_tokens) {
+                if !response.usage.verifies_prompt_floor(floor) {
+                    warn!(
+                        model = %response.model,
+                        reported_prompt_tokens = response.usage.prompt_tokens,
+                        effective_prompt_tokens = effective_prompt_for_floor,
+                        expected_prompt_floor = floor,
+                        "Profile chat response failed prompt-floor verification"
+                    );
+                    return Err(ApiError::PromptFloorViolation {
+                        effective_prompt_tokens: effective_prompt_for_floor,
+                        expected_floor: floor,
+                    }
+                    .into());
+                }
+            }
         }
         let elapsed_ms = call_timing.elapsed_ms();
         self.record_call_shape(

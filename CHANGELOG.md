@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.17] - 2026-12-08
+
+### Added
+- **Interactive Enablement & Quality Small-Model Guide (`selfware guide`, `selfware init --guide`, `/guide`).**
+  Added hardware-ranked pure-Rust small-model onboarding (`gemma` 273 MiB, `lfm3` 954 MiB,
+  `slq` 1.51 GiB, `bonsai` 5.58 GiB, `inkling` 9.12 GiB), a 4.0 GiB post-download free-disk
+  reserve guard (`GUIDE_MIN_FREE_DISK_RESERVE_MB`), an `O(1)` cached-GGUF storage manager
+  (`selfware guide --disk` / `--clean unused` and `/guide disk` / `/guide clean unused`),
+  live `/v1/chat/completions` round-trip verification + session hot-swap (`/guide use <slug>`),
+  and an interactive 4-lesson `selfware chat` feature tour across CLI, Reedline REPL, and `--tui`.
+- **GSQ & TurboQuant Sub-Byte Compressed KV Cache + Multi-Device Hardware Kernels (`src/engine/`, `src/boot/`).**
+  Added split-plane Group-Salient Quantization (`KvPrecision::GsqQ4_0`, `42 B / 64` = `3.05x`
+  smaller than `F16`, preserving top-2 FP16 outlier channels per 64 dims before Sylvester FWHT +
+  4-bit `Q4_0` residual packing) alongside TurboQuant (`KvPrecision::RotatedQ4K2V` `4.74x` and
+  `KvPrecision::RotatedQ2_0` `7.11x`) across all 5 curated small models, unlocking expanded
+  adaptive `64k`–`256k` context windows and higher memory-bandwidth decode speeds. Implemented
+  device-specific kernels across ARM64 NEON/`sdot`/`i8mm`, x86_64 `AVX2+FMA` & `AVX-512F/VNNI`
+  (register-resident FWHT + permute Lloyd-Max `Q2_0` LUT), Apple Metal MSL single-command-buffer
+  GPU decode (`Gemma3`, `LFM3`, `Bonsai`), NVIDIA CUDA warp-shuffle kernels, AMD HIP Wave32/Wave64
+  kernels, Vulkan SPIR-V 1.3 `KvDotQ2_0Lloyd`, and structured `DeviceKernelCapabilities` reporting.
+- **Multi-OS Docker CLI, MCP & PTY `selfware chat` Validation Matrix (`tests/run_docker_os_matrix.sh`).**
+  Added hermetic 9-check E2E verification across Debian 12, Ubuntu 24.04, Fedora 41 (`glibc`),
+  and Alpine 3.21 (`musl` + BusyBox `/bin/sh`) with automatic image and BuildKit cache cleanup.
+
+### Changed
+- **Default Dependency Diet (`396` Normal Crates).**
+  Replaced `llmfit-core` with native `hardware_probe` + async `reqwest` endpoint discovery
+  and moved `opentelemetry*`, `metrics-exporter-prometheus`, and `xcap` behind optional
+  `telemetry` and `screen-capture` Cargo features (still enabled in `extras` release archives).
+- **Security & Stability Fixes.**
+  Updated `serde_json` to `1.0.157` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`), sorted APFS
+  `WalkDir` traversal deterministically in `recursive_read`, added Windows reparse-point-safe
+  `phi_activity`, widened macOS Metal command-buffer shutdown drain (`500ms`), and added
+  compact local Cargo build defaults (`.cargo/config.toml`).
+
+## [0.9.16] - 2026-12-06
+
+### Added
+- **Mobile Substrate CLI, ADB Bridge, Multi-Device Capability Matrix & MCP Tools (`selfware mobile`, `crates/selfware-mobile`).**
+  Added `selfware mobile <probe|bridge|matrix|prompt|check-app|ingest-browserstack|align>`,
+  `--profile mobile`, native read-only agent tools (`mobile_capability_matrix`,
+  `mobile_app_compat_audit`), MCP `prompts/get` (`mobile_substrate_capabilities`), and
+  the `selfware-mobile` pure-Rust micro-app substrate + animated Phi Fox packaging for
+  Android (including Solana Seeker / Seed Vault & MWA detection) and iOS.
+- **Native Engine Performance & Constrained Decoding (`src/engine/`).**
+  Added `RotatedQ2_0` / `RotatedQ4K2V` KV quantization and FlashAttention, ARM64 `i8mm`/`sdot`
+  prefill kernels, hybrid spin-park `MatvecPool` multi-matrix dispatch, Vulkan SPIR-V
+  compute support, incremental GGUF boundary tokenization, cached RoPE/sampling scratch
+  buffers, and schema-guided constrained JSON decoding for LFM3.
+- **Graduated Sandbox, Unattended Autonomy & Full-Tree Security/Honesty Hardening.**
+  Remediated 147 full-tree audit findings across sandbox command/env scrubbing, O_NOFOLLOW
+  and TOCTOU-safe persistence, honest measured RAM/VRAM/cgroup accounting without
+  fabricated floors, and UTF-8/token-measured context budgeting.
+
 ## [0.9.15] - 2026-11-30
 
 0.9.15 consolidates the `0.9.10`–`0.9.15` release train: it ships a zero-key

@@ -4,4 +4,4 @@
 #
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
-cc 95257a50ac74b07a40e141bc93dc4334a6c7a0ecb3a81e42d4825cdf7d5820ef # shrinks to command = "¡¡¡;"
+cc 3f5bd642ee01cf741ea965f7050ce5b65d613823e92f62217766c7c736447cad # shrinks to command = "\\¡{"

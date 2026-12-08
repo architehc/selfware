@@ -48,22 +48,28 @@ pub struct ScreenCapture;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScreenCaptureBackend {
+    #[cfg(feature = "screen-capture")]
     Xcap,
     WindowsWsl,
+    OsCli,
 }
 
 impl ScreenCaptureBackend {
     pub(crate) fn doctor_name(self) -> &'static str {
         match self {
+            #[cfg(feature = "screen-capture")]
             Self::Xcap => "xcap",
             Self::WindowsWsl => "windows_wsl",
+            Self::OsCli => "os_cli",
         }
     }
 
     pub(crate) fn doctor_message(self) -> &'static str {
         match self {
+            #[cfg(feature = "screen-capture")]
             Self::Xcap => "Screen capture available",
             Self::WindowsWsl => "Screen capture available via Windows fallback (WSL)",
+            Self::OsCli => "Screen capture available via native OS CLI",
         }
     }
 }
@@ -78,29 +84,59 @@ struct WindowsCapturePayload {
 impl ScreenCapture {
     /// Capture the full primary screen.
     pub async fn capture_full() -> Result<CapturedScreen> {
-        Self::validate_capture_dimensions(0, 0, 32768, 32768)?;
-
         info!("Capturing full screen");
 
-        match Self::capture_full_xcap() {
-            Ok(captured) => Ok(captured),
-            Err(xcap_error) if Self::can_use_wsl_windows_capture() => {
-                warn!(
-                    error = %xcap_error,
-                    "xcap screen capture failed in WSL; falling back to Windows capture"
-                );
-                Self::capture_full_windows_wsl().map_err(|fallback_error| {
+        #[cfg(feature = "screen-capture")]
+        {
+            match Self::capture_full_xcap() {
+                Ok(captured) => Ok(captured),
+                Err(xcap_error) if Self::can_use_wsl_windows_capture() => {
+                    warn!(
+                        error = %xcap_error,
+                        "xcap screen capture failed in WSL; falling back to Windows capture"
+                    );
+                    Self::capture_full_windows_wsl().map_err(|fallback_error| {
+                        anyhow::anyhow!(
+                            "Screen capture failed via xcap ({}) and WSL fallback ({})",
+                            xcap_error,
+                            fallback_error
+                        )
+                    })
+                }
+                Err(xcap_error) => Self::capture_full_os_cli().map_err(|cli_err| {
                     anyhow::anyhow!(
-                        "Screen capture failed via xcap ({}) and WSL fallback ({})",
+                        "Screen capture failed via xcap ({}) and OS CLI fallback ({})",
                         xcap_error,
-                        fallback_error
+                        cli_err
                     )
-                })
+                }),
             }
-            Err(err) => Err(err),
+        }
+
+        #[cfg(not(feature = "screen-capture"))]
+        {
+            if Self::can_use_wsl_windows_capture() {
+                Self::capture_full_windows_wsl()
+            } else {
+                Self::capture_full_os_cli()
+            }
         }
     }
 
+    fn capture_full_os_cli() -> Result<CapturedScreen> {
+        let img = crate::tools::screen_capture::run_blocking(
+            crate::tools::screen_capture::capture_screen_cli_fallback,
+        )?;
+        let width = img.width();
+        let height = img.height();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .map_err(|e| anyhow::anyhow!("PNG encoding failed: {}", e))?;
+        Self::finalize_encoded_capture(width, height, &buf.into_inner())
+    }
+
+    #[cfg(feature = "screen-capture")]
     fn capture_full_xcap() -> Result<CapturedScreen> {
         // Use xcap for cross-platform screen capture
         let monitors = xcap::Monitor::all()
@@ -128,8 +164,23 @@ impl ScreenCapture {
 
         // Use run_blocking so current-thread Tokio runtimes do not panic on block_in_place
         let png_data = crate::tools::screen_capture::run_blocking(|| std::fs::read(&tmp_path))?;
+        Self::finalize_encoded_capture(width, height, &png_data)
+    }
+
+    pub(crate) fn finalize_encoded_capture(
+        width: u32,
+        height: u32,
+        png_data: &[u8],
+    ) -> Result<CapturedScreen> {
+        Self::validate_capture_dimensions(0, 0, width, height)?;
+        if png_data.is_empty() {
+            bail!("Screen capture returned an empty image");
+        }
         use base64::Engine as _;
-        let base64_png = base64::engine::general_purpose::STANDARD.encode(&png_data);
+        let base64_png = base64::engine::general_purpose::STANDARD.encode(png_data);
+        if base64_png.is_empty() {
+            bail!("Screen capture returned an empty image");
+        }
 
         Ok(CapturedScreen {
             width,
@@ -253,19 +304,44 @@ $stream.Dispose()
     }
 
     pub(crate) fn available_backend() -> Option<ScreenCaptureBackend> {
+        #[cfg(feature = "screen-capture")]
         if Self::xcap_available() {
-            Some(ScreenCaptureBackend::Xcap)
-        } else if Self::can_use_wsl_windows_capture() {
+            return Some(ScreenCaptureBackend::Xcap);
+        }
+        if Self::can_use_wsl_windows_capture() {
             Some(ScreenCaptureBackend::WindowsWsl)
+        } else if Self::os_cli_capture_available() {
+            Some(ScreenCaptureBackend::OsCli)
         } else {
             None
         }
     }
 
+    #[cfg(feature = "screen-capture")]
     fn xcap_available() -> bool {
         xcap::Monitor::all()
             .map(|monitors| !monitors.is_empty())
             .unwrap_or(false)
+    }
+
+    fn os_cli_capture_available() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            std::path::Path::new("/usr/sbin/screencapture").is_file()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let has_display = std::env::var_os("WAYLAND_DISPLAY").is_some()
+                || std::env::var_os("DISPLAY").is_some();
+            has_display
+                && ["grim", "gnome-screenshot", "scrot", "import"]
+                    .iter()
+                    .any(|bin| Self::command_succeeds("which", &[bin]))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            false
+        }
     }
 
     fn can_use_wsl_windows_capture() -> bool {
@@ -336,7 +412,7 @@ $stream.Dispose()
         let png_bytes = base64::engine::general_purpose::STANDARD
             .decode(&full.base64_png)
             .map_err(|e| anyhow::anyhow!("Failed to decode captured screen base64: {}", e))?;
-        let img = xcap::image::load_from_memory(&png_bytes)
+        let img = image::load_from_memory(&png_bytes)
             .map_err(|e| anyhow::anyhow!("Failed to decode captured screen PNG: {}", e))?;
 
         let rx = region.x as u32;
@@ -358,16 +434,12 @@ $stream.Dispose()
         let cropped = img.crop_imm(rx, ry, region.width, region.height);
         let mut buf = std::io::Cursor::new(Vec::new());
         cropped
-            .write_to(&mut buf, xcap::image::ImageFormat::Png)
+            .write_to(&mut buf, image::ImageFormat::Png)
             .map_err(|e| anyhow::anyhow!("PNG encoding failed: {}", e))?;
-        let base64_png = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
-
-        Ok(CapturedScreen {
-            width: region.width,
-            height: region.height,
-            base64_png,
-            analysis: full.analysis.clone(),
-        })
+        let mut captured =
+            Self::finalize_encoded_capture(cropped.width(), cropped.height(), &buf.into_inner())?;
+        captured.analysis = full.analysis.clone();
+        Ok(captured)
     }
 
     /// Validate capture dimensions to prevent unreasonable values.
@@ -389,3 +461,34 @@ $stream.Dispose()
 #[cfg(test)]
 #[path = "../../tests/unit/computer/screen/screen_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod s10_screen_validation_tests {
+    use super::*;
+
+    #[test]
+    fn finalize_encoded_capture_rejects_zero_oversized_and_empty_png() {
+        assert!(ScreenCapture::finalize_encoded_capture(0, 1080, b"png")
+            .unwrap_err()
+            .to_string()
+            .contains("non-zero"));
+        assert!(ScreenCapture::finalize_encoded_capture(1920, 0, b"png")
+            .unwrap_err()
+            .to_string()
+            .contains("non-zero"));
+        assert!(
+            ScreenCapture::finalize_encoded_capture(40_000, 1080, b"png")
+                .unwrap_err()
+                .to_string()
+                .contains("too large")
+        );
+        assert!(ScreenCapture::finalize_encoded_capture(1920, 1080, b"")
+            .unwrap_err()
+            .to_string()
+            .contains("empty image"));
+        let ok = ScreenCapture::finalize_encoded_capture(640, 480, b"\x89PNG\r\n\x1a\npayload")
+            .expect("valid dimensions and non-empty PNG bytes succeed");
+        assert_eq!((ok.width, ok.height), (640, 480));
+        assert!(!ok.base64_png.is_empty());
+    }
+}

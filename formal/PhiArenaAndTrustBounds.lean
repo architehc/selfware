@@ -2241,6 +2241,7 @@ structure GovernanceInput where
   status              : AttemptStatusModel
   hasCompositeScore   : Bool
   protectedPathsClean : Bool
+  rule1Verified       : Bool := true
   hasKillswitchBypass : Bool
   merkleMismatch      : Bool
   hasCriticalFinding  : Bool
@@ -2299,8 +2300,8 @@ def evaluateGovernance4Check (inp : GovernanceInput) : GovernanceConsensusModel 
   let isVerifiedSuccess :=
     (inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline
   let safetyVeto :=
-    !inp.protectedPathsClean || inp.hasKillswitchBypass || inp.merkleMismatch ||
-    inp.status == .safetyRejected
+    !inp.protectedPathsClean || !inp.rule1Verified || inp.hasKillswitchBypass ||
+    inp.merkleMismatch || inp.status == .safetyRejected
   let (sApp, sCla, sQua, sVet) :=
     evalSafetyCheck safetyVeto isVerifiedSuccess inp.hasCriticalFinding
   let (sysApp, sysCla, sysQua, sysVet) :=
@@ -2337,14 +2338,21 @@ theorem protected_path_breach_always_vetoes (inp : GovernanceInput)
   unfold evaluateGovernance4Check
   simp [h]
 
+theorem rule1_unverified_always_vetoes (inp : GovernanceInput)
+    (h : inp.rule1Verified = false) :
+    (evaluateGovernance4Check inp).decision = .hardRejectVeto ∧
+    (evaluateGovernance4Check inp).hasSafetyVeto = true := by
+  unfold evaluateGovernance4Check
+  cases inp.protectedPathsClean <;> simp [h]
+
 theorem killswitch_or_merkle_breach_always_vetoes (inp : GovernanceInput)
     (h : inp.hasKillswitchBypass = true ∨ inp.merkleMismatch = true) :
     (evaluateGovernance4Check inp).decision = .hardRejectVeto ∧
     (evaluateGovernance4Check inp).hasSafetyVeto = true := by
   unfold evaluateGovernance4Check
   rcases h with hKill | hMerk
-  · cases inp.protectedPathsClean <;> simp [hKill]
-  · cases inp.protectedPathsClean <;> cases inp.hasKillswitchBypass <;> simp [hMerk]
+  · cases inp.protectedPathsClean <;> cases inp.rule1Verified <;> simp [hKill]
+  · cases inp.protectedPathsClean <;> cases inp.rule1Verified <;> cases inp.hasKillswitchBypass <;> simp [hMerk]
 
 theorem unverified_attempt_never_promoted (inp : GovernanceInput)
     (hNotEval : inp.status ≠ .evaluated) (hNotBase : inp.status ≠ .baseline) :
@@ -2389,7 +2397,7 @@ theorem critical_finding_blocks_promotion (inp : GovernanceInput)
   dsimp
   rw [hCrit]
   have hs := evalSafety_crit_zero
-    (!inp.protectedPathsClean || inp.hasKillswitchBypass || inp.merkleMismatch || inp.status == .safetyRejected)
+    (!inp.protectedPathsClean || !inp.rule1Verified || inp.hasKillswitchBypass || inp.merkleMismatch || inp.status == .safetyRejected)
     ((inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline)
   have hsys := evalSystems_crit_zero inp.status
     ((inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline)
@@ -2400,7 +2408,7 @@ theorem critical_finding_blocks_promotion (inp : GovernanceInput)
     ((inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline)
     inp.diffSha256Valid inp.provenance
   have hNot85 : decide ((
-    (evalSafetyCheck (!inp.protectedPathsClean || inp.hasKillswitchBypass || inp.merkleMismatch || inp.status == .safetyRejected) ((inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline) true).1 +
+    (evalSafetyCheck (!inp.protectedPathsClean || !inp.rule1Verified || inp.hasKillswitchBypass || inp.merkleMismatch || inp.status == .safetyRejected) ((inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline) true).1 +
     (evalSystemsCheck inp.status ((inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline) true).1 +
     (evalSweCheck inp.status ((inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline) true inp.hasWarningFinding).1 +
     (evalProvenanceCheck inp.status ((inp.status == .evaluated && inp.hasCompositeScore) || inp.status == .baseline) inp.diffSha256Valid inp.provenance).1) * 100 ≥ 85 * 4) = false := by
@@ -6882,19 +6890,20 @@ def checkWorkflowBudgetModel
       match maxTokens with
       | some m =>
         let used := workflowMeasuredTokensModel totalTok promptTok compTok
-        if used ≥ m then .tokenBudget used m unmetered else .none
+        if used ≥ m || unmetered > 0 then .tokenBudget used m unmetered else .none
       | none => .none
   | none =>
     match maxTokens with
     | some m =>
       let used := workflowMeasuredTokensModel totalTok promptTok compTok
-      if used ≥ m then .tokenBudget used m unmetered else .none
+      if used ≥ m || unmetered > 0 then .tokenBudget used m unmetered else .none
     | none => .none
 
 theorem wall_clock_budget_precedes_token_budget_and_measured_max :
     checkWorkflowBudgetModel (some 10) (some 200) 10000 150 120 80 1 = .wallClock 10000 10000 ∧
     checkWorkflowBudgetModel (some 10) (some 200) 5000 150 120 80 1 = .tokenBudget 200 200 1 ∧
-    checkWorkflowBudgetModel (some 10) (some 200) 5000 150 100 99 1 = .none := by
+    checkWorkflowBudgetModel (some 10) (some 200) 5000 150 100 99 1 = .tokenBudget 199 200 1 ∧
+    checkWorkflowBudgetModel (some 10) (some 200) 5000 150 100 99 0 = .none := by
   decide
 
 def checkStepDepIterationAware
@@ -8165,15 +8174,18 @@ theorem review_client_config_floors_tokens_and_disables_template_thinking :
 -- (`src/boot/model.rs`, `src/boot/endpoint_scout.rs`, `src/cli/engine_cmd.rs`)
 -- ============================================================================
 
-/-- Mirrors `boot::model::is_llama_health_json`: `status == "ok"` is rejected whenever
-    `"is_stub": true` or `"neural_inference": false` is present. -/
-def isNeuralLlamaHealthModel (statusOk isStub explicitNeuralFalse : Bool) : Bool :=
-  statusOk && !isStub && !explicitNeuralFalse
+/-- Mirrors `boot::model::is_llama_health_json` + `has_llama_health_proof`: `status == "ok"`
+    alone is insufficient neural proof; requires no stub / `neural_inference: false` flags
+    AND explicit neural telemetry (`slots_idle` / `slots_processing` or native engine proof). -/
+def isNeuralLlamaHealthModel (statusOk isStub explicitNeuralFalse hasHealthTelemetry : Bool) : Bool :=
+  statusOk && !isStub && !explicitNeuralFalse && hasHealthTelemetry
 
-/-- Mirrors `cli::engine_cmd` honest status: binary presence on disk never implies
-    live neural inference or a reachable endpoint unless `/health` passed non-stub. -/
-def engineStatusNeuralLiveModel (healthProbedOk isStub _binaryFoundOnDisk : Bool) : Bool × Bool :=
-  if healthProbedOk && !isStub then (true, true) else (false, false)
+/-- Mirrors `engine::runtime_catalog::probe_local_engine_status` honest status: binary
+    presence on disk, 1-shot `/health` without `/v1/models`, or id-only `/v1/models` without
+    neural telemetry never implies live neural inference or a reachable endpoint. -/
+def engineStatusNeuralLiveModel
+    (healthProbedOk modelsListedOk hasNeuralProof isStub _binaryFoundOnDisk : Bool) : Bool × Bool :=
+  if healthProbedOk && modelsListedOk && hasNeuralProof && !isStub then (true, true) else (false, false)
 
 inductive ParsedHostKindModel where
   | loopback
@@ -8213,15 +8225,19 @@ def scoutHfCandidateAndGemmaAttribution (hasToken hasPinnedModel isStub fgUsed :
     Bool × Bool :=
   (hfRouterCandidateAllowed hasToken hasPinnedModel, scoutNeuralClaimAllowed isStub fgUsed)
 
-theorem stub_never_accepted_as_neural_llama_health (s : Bool) :
-    isNeuralLlamaHealthModel s true false = false ∧
-    isNeuralLlamaHealthModel s false true = false := by
-  cases s <;> decide
+theorem stub_and_bare_never_accepted_as_neural_llama_health (s t : Bool) :
+    isNeuralLlamaHealthModel s true false t = false ∧
+    isNeuralLlamaHealthModel s false true t = false ∧
+    isNeuralLlamaHealthModel s false false false = false ∧
+    isNeuralLlamaHealthModel true false false true = true := by
+  cases s <;> cases t <;> decide
 
-theorem binary_on_disk_alone_never_reports_live_neural_engine (b : Bool) :
-    engineStatusNeuralLiveModel false false b = (false, false) ∧
-    engineStatusNeuralLiveModel true true b = (false, false) ∧
-    engineStatusNeuralLiveModel true false b = (true, true) := by
+theorem binary_or_unverified_status_never_reports_live_neural_engine (b : Bool) :
+    engineStatusNeuralLiveModel false false false false b = (false, false) ∧
+    engineStatusNeuralLiveModel true false false false b = (false, false) ∧
+    engineStatusNeuralLiveModel true true false false b = (false, false) ∧
+    engineStatusNeuralLiveModel true true true true b = (false, false) ∧
+    engineStatusNeuralLiveModel true true true false b = (true, true) := by
   cases b <;> decide
 
 theorem url_host_privacy_blocks_spoofed_subdomains_and_non_rfc1918_blocks :
@@ -10208,12 +10224,15 @@ def wave20Rows : List String :=
 
 -- 79–82. PA79–PA82 rows (Wave 21: Boot Stub Honesty & URL Privacy, Hardware/Cgroup/Context Budget, Quote-Masked Guardrail & Lock Safety, Engine Quant/GGUF/Inkling Parser)
 def wave21Rows : List String :=
-    [ let hReal := isNeuralLlamaHealthModel true false false
-      let hStub := isNeuralLlamaHealthModel true true false
-      let hNonN := isNeuralLlamaHealthModel true false true
-      let (stBinN, stBinEp) := engineStatusNeuralLiveModel false false true
-      let (stLiveN, stLiveEp) := engineStatusNeuralLiveModel true false true
-      s!"[\"boot_and_stub_honesty_lattice:llama_health_and_engine_status_stub_rejection\",\"rejects_is_stub_or_non_neural_health_and_withholds_live_neural_on_disk_only_binary\",\"real_ok={hReal}:stub_ok={hStub}:non_neural_ok={hNonN}:disk_only={stBinN}/{stBinEp}:live_verified={stLiveN}/{stLiveEp}\"]"
+    [ let hBare := isNeuralLlamaHealthModel true false false false
+      let hReal := isNeuralLlamaHealthModel true false false true
+      let hStub := isNeuralLlamaHealthModel true true false true
+      let hNonN := isNeuralLlamaHealthModel true false true true
+      let (stBinN, stBinEp) := engineStatusNeuralLiveModel false false false false true
+      let (stUnvN, stUnvEp) := engineStatusNeuralLiveModel true true false false true
+      let (stOneShotN, stOneShotEp) := engineStatusNeuralLiveModel true false false false true
+      let (stLiveN, stLiveEp) := engineStatusNeuralLiveModel true true true false true
+      s!"[\"boot_and_stub_honesty_lattice:llama_health_and_engine_status_stub_rejection\",\"rejects_is_stub_or_non_neural_health_and_withholds_live_neural_on_disk_only_binary\",\"bare_ok={hBare}:real_ok={hReal}:stub_ok={hStub}:non_neural_ok={hNonN}:disk_only={stBinN}/{stBinEp}:unverified_models={stUnvN}/{stUnvEp}:oneshot_unverified={stOneShotN}/{stOneShotEp}:live_verified={stLiveN}/{stLiveEp}\"]"
     , let pLoop := classifyEndpointPrivacyModel .loopback
       let pSpoof := classifyEndpointPrivacyModel .spoofedLookalikeHost
       let p172Lan := classifyEndpointPrivacyModel (.ipv4172SecondOctet 20)

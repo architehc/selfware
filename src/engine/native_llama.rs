@@ -29,6 +29,7 @@
 
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::{ensure, Context, Result};
@@ -38,16 +39,20 @@ use serde_json::Value;
 use super::compute_backend::{
     ComputeBackendKind, ComputeDevicePreference, GpuComputeExecutor, GpuMatvecJob,
 };
-use super::gguf_loader::{GgufModelFile, GgufTokenizer};
+use super::gguf_loader::{
+    sample_logits_with_scratch, GgufModelFile, GgufTokenizer, IncrementalTokenState,
+    RopeTableCache, SamplingScratch, SplitMix64, DEFAULT_ROPE_CACHE_MAX_POS,
+};
 use super::gguf_preflight::GgmlType;
 use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{
-    dequantize_row, matvec_batch_q8_0_with_acts, matvec_parallel, row_byte_size,
+    dequantize_row, matvec_batch_q8_0, matvec_batch_q8_0_with_acts, matvec_parallel, row_byte_size,
     uses_q8_0_activation, Q8_0Activation,
 };
 use super::kv_cache::{
-    resolve_auto_kv_plan, KvCache, KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint,
+    measured_available_ram_mb_for_auto_kv, resolve_auto_kv_plan_with_provenance, KvCache,
+    KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint,
 };
 use super::native_gemma3::{NativeGenOptions, NativeGenResult};
 use super::native_server::{
@@ -411,6 +416,7 @@ struct ScratchBuffers {
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
     logits: Vec<f32>,
+    sampling: SamplingScratch,
 }
 
 impl ScratchBuffers {
@@ -434,6 +440,7 @@ impl ScratchBuffers {
             rope_cos: vec![0.0f32; half_rope],
             rope_sin: vec![0.0f32; half_rope],
             logits: vec![0.0f32; cfg.vocab_size],
+            sampling: SamplingScratch::new(),
         }
     }
 }
@@ -997,6 +1004,9 @@ fn can_dispatch_gpu_group(
     batch_size: usize,
     mats: &[&MatrixRef],
 ) -> bool {
+    if gpu.has_runtime_fallback() {
+        return false;
+    }
     let total_ops = mats
         .iter()
         .fold(0usize, |acc, m| acc.saturating_add(m.ops()))
@@ -1005,12 +1015,16 @@ fn can_dispatch_gpu_group(
 }
 
 fn record_gpu_fallback(
+    gpu: &GpuComputeExecutor,
+    runtime_fallback: &AtomicBool,
     warned: &mut bool,
-    backend: ComputeBackendKind,
     arch: &str,
     op: &str,
     err: &anyhow::Error,
 ) {
+    gpu.latch_runtime_fallback();
+    runtime_fallback.store(true, Ordering::Release);
+    let backend = gpu.kind();
     if !*warned {
         tracing::warn!(
             backend = %backend,
@@ -1090,6 +1104,32 @@ fn cpu_matvec_batch_with_acts(
     let w = &raw_file[mat.range.clone()];
     let x_used = &x_flat[..batch_size * mat.in_cols];
     let out_used = &mut out_flat[..batch_size * mat.out_rows];
+    if batch_size <= CPU_PREFILL_BATCH_SIZE {
+        let mut xs: [&[f32]; CPU_PREFILL_BATCH_SIZE] = [&[]; CPU_PREFILL_BATCH_SIZE];
+        let mut outs: [&mut [f32]; CPU_PREFILL_BATCH_SIZE] = Default::default();
+        for (dst, chunk) in xs[..batch_size]
+            .iter_mut()
+            .zip(x_used.chunks_exact(mat.in_cols))
+        {
+            *dst = chunk;
+        }
+        for (dst, chunk) in outs[..batch_size]
+            .iter_mut()
+            .zip(out_used.chunks_exact_mut(mat.out_rows))
+        {
+            *dst = chunk;
+        }
+        return matvec_batch_q8_0(
+            mat.qtype,
+            w,
+            mat.out_rows,
+            mat.in_cols,
+            &xs[..batch_size],
+            &mut outs[..batch_size],
+            isa,
+            num_threads,
+        );
+    }
     let xs: Vec<&[f32]> = x_used.chunks_exact(mat.in_cols).collect();
     let mut outs: Vec<&mut [f32]> = out_used.chunks_exact_mut(mat.out_rows).collect();
     matvec_batch_q8_0_with_acts(
@@ -1590,6 +1630,7 @@ pub struct NativeLlamaEngine {
     num_threads: usize,
     gpu_min_batch_ops: usize,
     gpu_dispatches_any: bool,
+    gpu_runtime_fallback: AtomicBool,
     gpu_fallback_warned: bool,
     token_embd: MatrixRef,
     output_weight: MatrixRef,
@@ -1598,7 +1639,9 @@ pub struct NativeLlamaEngine {
     kv_cache: KvCache,
     cached_prompt_tokens: Vec<u32>,
     prefix_checkpoints: Vec<KvPrefixCheckpoint>,
+    token_cache: IncrementalTokenState,
     inv_freq: Vec<f64>,
+    rope_cache: RopeTableCache,
     scratch: ScratchBuffers,
     prefill_scratch: PrefillBatchScratch,
 }
@@ -1619,8 +1662,18 @@ impl NativeLlamaEngine {
         max_context: usize,
         kv_precision: Option<KvPrecision>,
     ) -> Result<Self> {
+        Self::load_with_kv_opts(path, max_context, kv_precision, false)
+    }
+
+    pub fn load_with_kv_opts(
+        path: &Path,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        context_explicit: bool,
+    ) -> Result<Self> {
         let gguf = GgufModelFile::open(path)?;
-        let mut engine = Self::from_gguf_with_kv(gguf, max_context, kv_precision)?;
+        let mut engine =
+            Self::from_gguf_with_kv_opts(gguf, max_context, kv_precision, context_explicit)?;
         if engine.model_id == engine.config.architecture {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 if !stem.is_empty() {
@@ -1641,19 +1694,30 @@ impl NativeLlamaEngine {
     /// with an explicit or hardware-adaptive (`None`) [`KvPrecision`].
     ///
     /// When `kv_precision` is `None`, queries [`probe_hardware`] and
-    /// [`resolve_auto_kv_plan`] to select `Q8_0` or step down to 4-bit
-    /// [`KvPrecision::RotatedQ4_0`] and cap `max_context` on tight RAM.
+    /// [`resolve_auto_kv_plan_with_provenance`] to select `Q8_0` or step down
+    /// to 4-bit [`KvPrecision::RotatedQ4_0`] and cap `max_context` on tight RAM
+    /// (unless `context_explicit` is `true`).
     pub fn from_gguf_with_kv(
         gguf: GgufModelFile,
         max_context: usize,
         kv_precision: Option<KvPrecision>,
     ) -> Result<Self> {
-        Self::from_gguf_with_kv_and_device(
+        Self::from_gguf_with_kv_opts(gguf, max_context, kv_precision, false)
+    }
+
+    pub fn from_gguf_with_kv_opts(
+        gguf: GgufModelFile,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        context_explicit: bool,
+    ) -> Result<Self> {
+        Self::from_gguf_with_kv_and_device_inner(
             gguf,
             max_context,
             kv_precision,
             ComputeDevicePreference::resolve(None),
             resolve_gpu_min_batch_ops(),
+            context_explicit,
         )
     }
 
@@ -1666,7 +1730,39 @@ impl NativeLlamaEngine {
         device_pref: ComputeDevicePreference,
         gpu_min_batch_ops: usize,
     ) -> Result<Self> {
+        Self::from_gguf_with_kv_and_device_inner(
+            gguf,
+            max_context,
+            kv_precision,
+            device_pref,
+            gpu_min_batch_ops,
+            false,
+        )
+    }
+
+    fn from_gguf_with_kv_and_device_inner(
+        gguf: GgufModelFile,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        device_pref: ComputeDevicePreference,
+        gpu_min_batch_ops: usize,
+        context_explicit: bool,
+    ) -> Result<Self> {
         let mut config = LlamaConfig::from_gguf(&gguf, max_context)?;
+        if max_context > config.context_length_train {
+            if context_explicit {
+                anyhow::bail!(
+                    "Explicitly configured context_length ({max_context}) exceeds model GGUF training context ({}) — pass `--ctx-size <= {}` or remove the explicit override",
+                    config.context_length_train,
+                    config.context_length_train,
+                );
+            }
+            tracing::warn!(
+                requested_context = max_context,
+                effective_context = config.context_length_train,
+                "Clamping unpinned context window to model GGUF training context"
+            );
+        }
         let tokenizer = gguf.load_tokenizer()?;
         let stop_token_ids = collect_stop_token_ids(&tokenizer);
         let cpu_isa = detect_cpu_isa();
@@ -1788,22 +1884,17 @@ impl NativeLlamaEngine {
             Some(explicit) => (explicit, config.max_context),
             None => {
                 let hw = probe_hardware();
-                let avail_mb = if hw.ram_available_measured && hw.ram_available_mb > 0 {
-                    hw.ram_available_mb
-                } else if hw.ram_total_mb > 0 {
-                    hw.ram_total_mb / 2
-                } else {
-                    4096
-                };
+                let avail_mb = measured_available_ram_mb_for_auto_kv(&hw)?;
                 let weight_bytes = gguf.file_len() as u64;
-                let auto = resolve_auto_kv_plan(
+                let auto = resolve_auto_kv_plan_with_provenance(
                     avail_mb,
                     weight_bytes,
                     gguf.is_mmap(),
                     &layer_specs,
                     config.max_context,
+                    context_explicit,
                 )?;
-                if auto.mmap_streaming_fallback {
+                if auto.mmap_streaming_fallback || auto.effective_context < config.max_context {
                     tracing::warn!(
                         arch = %config.architecture,
                         "NativeLlamaEngine KV auto-sizing: {}",
@@ -1843,6 +1934,11 @@ impl NativeLlamaEngine {
                 }
             })
             .collect();
+
+        let rope_cache = RopeTableCache::new(
+            half_rope,
+            config.max_context.min(DEFAULT_ROPE_CACHE_MAX_POS),
+        );
 
         let num_threads = resolve_native_thread_count(&config);
         let scratch = ScratchBuffers::new(&config, kv_cache.required_scratch_len());
@@ -1935,6 +2031,7 @@ impl NativeLlamaEngine {
             num_threads,
             gpu_min_batch_ops,
             gpu_dispatches_any,
+            gpu_runtime_fallback: AtomicBool::new(false),
             gpu_fallback_warned: false,
             token_embd,
             output_weight,
@@ -1943,7 +2040,9 @@ impl NativeLlamaEngine {
             kv_cache,
             cached_prompt_tokens: Vec::new(),
             prefix_checkpoints: Vec::new(),
+            token_cache: IncrementalTokenState::default(),
             inv_freq,
+            rope_cache,
             scratch,
             prefill_scratch,
         })
@@ -1968,9 +2067,14 @@ impl NativeLlamaEngine {
     /// otherwise honestly reports [`ComputeBackendKind::CpuSimd`]
     /// (`AGENTS.md` Rule 3).
     pub fn compute_backend(&self) -> ComputeBackendKind {
+        if self.gpu_runtime_fallback.load(Ordering::Acquire) {
+            return ComputeBackendKind::CpuSimd;
+        }
         if self.gpu_dispatches_any {
             if let Some(gpu) = &self.gpu {
-                return gpu.kind();
+                if !gpu.has_runtime_fallback() {
+                    return gpu.kind();
+                }
             }
         }
         ComputeBackendKind::CpuSimd
@@ -2023,6 +2127,7 @@ impl NativeLlamaEngine {
         self.kv_cache.shrink_to_fit();
         self.cached_prompt_tokens.clear();
         self.prefix_checkpoints.clear();
+        self.token_cache.clear();
     }
 
     /// Clear all KV caches before starting a fresh sequence (alias for [`Self::reset_kv`]).
@@ -2088,6 +2193,7 @@ impl NativeLlamaEngine {
     pub fn forward_logits(&mut self, token_id: u32, pos: usize) -> Result<&[f32]> {
         self.cached_prompt_tokens.clear();
         self.prefix_checkpoints.clear();
+        self.token_cache.clear();
         if pos == 0 {
             self.kv_cache.clear();
         }
@@ -2122,12 +2228,14 @@ impl NativeLlamaEngine {
                     Ok(()) => done_on_gpu = true,
                     Err(err) => {
                         record_gpu_fallback(
+                            gpu,
+                            &self.gpu_runtime_fallback,
                             &mut self.gpu_fallback_warned,
-                            gpu.kind(),
                             &self.config.architecture,
                             "output_weight",
                             &err,
                         );
+                        self.gpu_dispatches_any = false;
                     }
                 }
             }
@@ -2180,12 +2288,14 @@ impl NativeLlamaEngine {
         let emb_row = &raw_file[emb_start..emb_start + self.token_embd.row_bytes];
         dequantize_row(self.token_embd.qtype, emb_row, &mut self.scratch.x)?;
 
-        // Precompute RoPE cos/sin once per token across all layers.
-        let pos_f = pos as f64;
-        for (i, &inv_f) in self.inv_freq.iter().enumerate() {
-            let (s, c) = (pos_f * inv_f).sin_cos();
-            self.scratch.rope_sin[i] = s as f32;
-            self.scratch.rope_cos[i] = c as f32;
+        // Precompute/cache RoPE cos/sin once per position across all layers.
+        if !self.rope_cache.ensure_pos_standard(pos, &self.inv_freq) {
+            let pos_f = pos as f64;
+            for (i, &inv_f) in self.inv_freq.iter().enumerate() {
+                let (s, c) = (pos_f * inv_f).sin_cos();
+                self.scratch.rope_sin[i] = s as f32;
+                self.scratch.rope_cos[i] = c as f32;
+            }
         }
 
         // 2. Transformer blocks 0..n_layers.
@@ -2219,12 +2329,14 @@ impl NativeLlamaEngine {
                         Ok(()) => qkv_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 &self.config.architecture,
                                 "attn_qkv",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
                         }
                     }
                 }
@@ -2274,8 +2386,10 @@ impl NativeLlamaEngine {
             }
 
             // 2b. Optional per-head Q/K RMSNorm (Qwen3) + Interleaved/NeoX RoPE.
-            let rope_cos = &self.scratch.rope_cos[..];
-            let rope_sin = &self.scratch.rope_sin[..];
+            let (rope_cos, rope_sin) = self
+                .rope_cache
+                .get(pos)
+                .unwrap_or((&self.scratch.rope_cos[..], &self.scratch.rope_sin[..]));
             for h in 0..n_head {
                 let qh = &mut self.scratch.q[h * head_dim_k..(h + 1) * head_dim_k];
                 if let Some(ref q_norm) = layer.attn_q_norm {
@@ -2328,12 +2442,14 @@ impl NativeLlamaEngine {
                         Ok(()) => attn_out_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 &self.config.architecture,
                                 "attn_output",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
                         }
                     }
                 }
@@ -2382,12 +2498,14 @@ impl NativeLlamaEngine {
                         Ok(()) => ffn_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 &self.config.architecture,
                                 "swiglu_ffn",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
                         }
                     }
                 }
@@ -2507,14 +2625,17 @@ impl NativeLlamaEngine {
             dequantize_row(self.token_embd.qtype, emb_row, dst)?;
         }
 
-        // Precompute RoPE cos/sin for all B positions once.
+        // Precompute/cache RoPE cos/sin for all B positions once.
         for t in 0..batch_size {
-            let pos_f = (start_pos + t) as f64;
-            let base = t * half_rope;
-            for (i, &inv_f) in self.inv_freq.iter().enumerate() {
-                let (s, c) = (pos_f * inv_f).sin_cos();
-                self.prefill_scratch.rope_sin[base + i] = s as f32;
-                self.prefill_scratch.rope_cos[base + i] = c as f32;
+            let pos = start_pos + t;
+            if !self.rope_cache.ensure_pos_standard(pos, &self.inv_freq) {
+                let pos_f = pos as f64;
+                let base = t * half_rope;
+                for (i, &inv_f) in self.inv_freq.iter().enumerate() {
+                    let (s, c) = (pos_f * inv_f).sin_cos();
+                    self.prefill_scratch.rope_sin[base + i] = s as f32;
+                    self.prefill_scratch.rope_cos[base + i] = c as f32;
+                }
             }
         }
 
@@ -2554,12 +2675,14 @@ impl NativeLlamaEngine {
                         Ok(()) => qkv_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 &self.config.architecture,
                                 "attn_qkv_batch",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
                         }
                     }
                 }
@@ -2617,8 +2740,10 @@ impl NativeLlamaEngine {
             for t in 0..batch_size {
                 let pos = start_pos + t;
                 let rope_base = t * half_rope;
-                let rope_cos = &self.prefill_scratch.rope_cos[rope_base..rope_base + half_rope];
-                let rope_sin = &self.prefill_scratch.rope_sin[rope_base..rope_base + half_rope];
+                let (rope_cos, rope_sin) = self.rope_cache.get(pos).unwrap_or((
+                    &self.prefill_scratch.rope_cos[rope_base..rope_base + half_rope],
+                    &self.prefill_scratch.rope_sin[rope_base..rope_base + half_rope],
+                ));
 
                 let q_t = &mut self.prefill_scratch.q[t * q_dim..(t + 1) * q_dim];
                 let k_t = &mut self.prefill_scratch.k[t * k_dim..(t + 1) * k_dim];
@@ -2692,12 +2817,14 @@ impl NativeLlamaEngine {
                         Ok(()) => attn_out_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 &self.config.architecture,
                                 "attn_output_batch",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
                         }
                     }
                 }
@@ -2757,12 +2884,14 @@ impl NativeLlamaEngine {
                         Ok(()) => ffn_done = true,
                         Err(err) => {
                             record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
                                 &mut self.gpu_fallback_warned,
-                                gpu.kind(),
                                 &self.config.architecture,
                                 "swiglu_ffn_batch",
                                 &err,
                             );
+                            self.gpu_dispatches_any = false;
                         }
                     }
                 }
@@ -2928,7 +3057,19 @@ impl NativeLlamaEngine {
     where
         F: FnMut(&str) -> bool,
     {
-        let prompt_ids = self.tokenizer.encode(prompt);
+        let (prompt_ids, new_token_cache) = if reuse_prefix {
+            let prev = if !self.cached_prompt_tokens.is_empty()
+                && !self.token_cache.prompt_text.is_empty()
+            {
+                Some((&self.token_cache, self.cached_prompt_tokens.as_slice()))
+            } else {
+                None
+            };
+            let (ids, state, _) = self.tokenizer.encode_incremental(prompt, prev);
+            (ids, Some(state))
+        } else {
+            (self.tokenizer.encode(prompt), None)
+        };
         ensure!(!prompt_ids.is_empty(), "prompt encoded to zero tokens");
         ensure!(
             prompt_ids.len() <= self.config.max_context,
@@ -2996,6 +3137,9 @@ impl NativeLlamaEngine {
         }
         self.cached_prompt_tokens
             .extend_from_slice(&prompt_ids[reuse_len..]);
+        if let Some(state) = new_token_cache {
+            self.token_cache = state;
+        }
         debug_assert_eq!(self.cached_prompt_tokens.len(), prompt_tokens);
         debug_assert_eq!(self.cached_prompt_tokens.len(), self.kv_cache.seq_len());
 
@@ -3036,7 +3180,14 @@ impl NativeLlamaEngine {
             ));
         }
 
-        let mut next_tok = sample_logits(&self.scratch.logits, opts, &mut rng);
+        let mut next_tok = sample_logits_with_scratch(
+            &self.scratch.logits,
+            opts.temperature,
+            opts.top_k,
+            opts.top_p,
+            &mut rng,
+            &mut self.scratch.sampling,
+        );
         let mut pos = prompt_tokens;
         let mut decoded_bytes: Vec<u8> = Vec::with_capacity(opts.max_tokens * 4);
         let mut emitted_bytes = 0usize;
@@ -3071,7 +3222,14 @@ impl NativeLlamaEngine {
             self.cached_prompt_tokens.push(next_tok);
             decode_steps += 1;
             pos += 1;
-            next_tok = sample_logits(&self.scratch.logits, opts, &mut rng);
+            next_tok = sample_logits_with_scratch(
+                &self.scratch.logits,
+                opts.temperature,
+                opts.top_k,
+                opts.top_p,
+                &mut rng,
+                &mut self.scratch.sampling,
+            );
         }
         debug_assert_eq!(self.cached_prompt_tokens.len(), self.kv_cache.seq_len());
 
@@ -3413,120 +3571,18 @@ where
     true
 }
 
-/// Deterministic 64-bit SplitMix64 PRNG (zero external dependencies, bit-identical
-/// across platforms).
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
-        }
-    }
-
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    #[inline]
-    fn next_f32(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32) * (1.0 / ((1u64 << 24) as f32))
-    }
-}
-
+#[cfg(test)]
+#[allow(dead_code)]
 fn sample_logits(logits: &[f32], opts: &NativeGenOptions, rng: &mut SplitMix64) -> u32 {
-    if opts.temperature <= 0.0 || !opts.temperature.is_finite() {
-        let mut best_id = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (idx, &val) in logits.iter().enumerate() {
-            if val > best_val {
-                best_val = val;
-                best_id = idx;
-            }
-        }
-        return best_id as u32;
-    }
-
-    let inv_temp = 1.0 / opts.temperature;
-    let mut candidates: Vec<(usize, f32)> = logits
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &v)| {
-            if v.is_finite() {
-                Some((i, v * inv_temp))
-            } else {
-                None
-            }
-        })
-        .collect();
-    if candidates.is_empty() {
-        return 0;
-    }
-
-    let k = if opts.top_k > 0 && opts.top_k < candidates.len() {
-        opts.top_k
-    } else {
-        candidates.len()
-    };
-    if k < candidates.len() {
-        candidates.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-        candidates.truncate(k);
-    }
-    candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-
-    let max_l = candidates[0].1;
-    let mut prob_sum = 0.0f32;
-    for (_, score) in &mut candidates {
-        let p = (*score - max_l).exp();
-        *score = p;
-        prob_sum += p;
-    }
-    if prob_sum <= 0.0 || !prob_sum.is_finite() {
-        return candidates[0].0 as u32;
-    }
-
-    let inv_sum = 1.0 / prob_sum;
-    for (_, p) in &mut candidates {
-        *p *= inv_sum;
-    }
-
-    let top_p = opts.top_p.clamp(1e-6, 1.0);
-    if top_p < 1.0 {
-        let mut cum = 0.0f32;
-        let mut keep = 1usize;
-        for (idx, &(_, p)) in candidates.iter().enumerate() {
-            cum += p;
-            keep = idx + 1;
-            if cum >= top_p {
-                break;
-            }
-        }
-        candidates.truncate(keep);
-        let renorm: f32 = candidates.iter().map(|&(_, p)| p).sum();
-        if renorm > 0.0 {
-            let inv_r = 1.0 / renorm;
-            for (_, p) in &mut candidates {
-                *p *= inv_r;
-            }
-        }
-    }
-
-    let r = rng.next_f32();
-    let mut acc = 0.0f32;
-    for &(id, p) in &candidates {
-        acc += p;
-        if r < acc {
-            return id as u32;
-        }
-    }
-    candidates.last().map_or(0, |&(id, _)| id as u32)
+    let mut scratch = SamplingScratch::new();
+    sample_logits_with_scratch(
+        logits,
+        opts.temperature,
+        opts.top_k,
+        opts.top_p,
+        rng,
+        &mut scratch,
+    )
 }
 
 // ============================================================================
@@ -4738,5 +4794,76 @@ mod tests {
         assert!(!crate::boot::model::is_natively_supported_architecture(
             "mistral_unknown"
         ));
+    }
+
+    #[test]
+    fn llama_rope_cache_bits_and_stochastic_sampling_parity() {
+        let mut spec = qwen3_spec(true);
+        spec.use_q8_0_weights = false;
+        let bytes = build_micro_gguf_bytes(&spec);
+        let mut warm = NativeLlamaEngine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(bytes.clone()).unwrap(),
+            64,
+            Some(KvPrecision::F32),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_GPU_MIN_BATCH_OPS,
+        )
+        .unwrap();
+        let mut cold = NativeLlamaEngine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(bytes).unwrap(),
+            64,
+            Some(KvPrecision::F32),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_GPU_MIN_BATCH_OPS,
+        )
+        .unwrap();
+
+        let opts = NativeGenOptions {
+            max_tokens: 5,
+            temperature: 0.75,
+            top_k: 8,
+            top_p: 0.92,
+            seed: 77,
+            ..NativeGenOptions::default()
+        };
+        let _ = warm
+            .generate_streaming_with_prefix_reuse("abcd", &opts, |_| true)
+            .unwrap();
+        let cap = warm.scratch.sampling.candidates.capacity();
+        assert!(cap >= warm.config().vocab_size);
+        let (warm_r, reused) = warm
+            .generate_streaming_with_prefix_reuse("abcdef", &opts, |_| true)
+            .unwrap();
+        assert!(reused >= 4);
+        assert_eq!(warm.scratch.sampling.candidates.capacity(), cap);
+        let cold_r = cold.generate("abcdef", &opts).unwrap();
+        assert_eq!(warm_r.token_ids, cold_r.token_ids);
+
+        // Verify cached RoPE cos/sin u32 bits vs direct sin_cos().
+        for pos in 0..8usize {
+            if let Some((cos, sin)) = warm.rope_cache.get(pos) {
+                let pos_f = pos as f64;
+                for (i, &inv_f) in warm.inv_freq.iter().enumerate() {
+                    let (s, c) = (pos_f * inv_f).sin_cos();
+                    assert_eq!(cos[i].to_bits(), (c as f32).to_bits());
+                    assert_eq!(sin[i].to_bits(), (s as f32).to_bits());
+                }
+            }
+        }
+        // Exercise sample_logits wrapper parity against sample_logits_with_scratch.
+        let mut r1 = SplitMix64::new(42);
+        let mut r2 = SplitMix64::new(42);
+        let mut scr = SamplingScratch::new();
+        assert_eq!(
+            sample_logits(&warm.scratch.logits, &opts, &mut r1),
+            sample_logits_with_scratch(
+                &warm.scratch.logits,
+                opts.temperature,
+                opts.top_k,
+                opts.top_p,
+                &mut r2,
+                &mut scr
+            )
+        );
     }
 }

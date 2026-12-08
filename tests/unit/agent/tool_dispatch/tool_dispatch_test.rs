@@ -2124,6 +2124,183 @@ fn test_summarize_directory_tree_invalid_json() {
     assert!(summary.contains("0 entries"));
 }
 
+#[test]
+fn test_summarize_directory_tree_tree_format() {
+    let raw = serde_json::json!({
+        "root": "/home/user/project",
+        "total": 4,
+        "tree": {
+            "name": ".",
+            "type": "directory",
+            "children": [
+                {
+                    "name": "src",
+                    "type": "directory",
+                    "children": [
+                        {"name": "main.rs", "type": "file", "size": 2048},
+                        {"name": "lib.rs", "type": "file", "size": 1024}
+                    ]
+                },
+                {"name": "Cargo.toml", "type": "file", "size": 512}
+            ]
+        }
+    });
+    let summary = summarize_directory_tree(&serde_json::to_string(&raw).unwrap());
+    assert!(
+        !summary.contains("parse failed"),
+        "unexpected failure: {summary}"
+    );
+    assert!(summary.contains("/home/user/project"));
+    assert!(summary.contains("4 entries"));
+    assert!(summary.contains("3 files, 1 dirs"));
+    assert!(summary.contains("src"));
+    assert!(summary.contains("Cargo.toml"));
+}
+
+#[test]
+fn test_max_tool_result_tokens_scales_with_context() {
+    assert_eq!(max_tool_result_tokens(8_192), 8_192);
+    assert_eq!(max_tool_result_tokens(16_384), 8_192);
+    assert_eq!(max_tool_result_tokens(65_536), 32_768);
+    assert_eq!(max_tool_result_tokens(200_000), 100_000);
+    assert_eq!(max_tool_result_tokens(1_000_000), 500_000);
+}
+
+#[tokio::test]
+async fn test_large_file_read_preserved_on_200k_context_and_spill_inspection_never_respills() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path().to_path_buf());
+    crate::tools::workspace_root::scope(root, async {
+        // 1. On a 262k context window, a ~60k-token file_read fits max_tool_result_tokens (131k)
+        //    and is NOT destroyed into a 150-line spill preview.
+        let mut big_cfg = test_config("http://127.0.0.1:1/v1".to_string());
+        big_cfg.context_length = 262_144;
+        let mut big_agent = Agent::new(big_cfg).await.unwrap();
+        big_agent.max_context_tokens = 250_000;
+        let big_content = (1..=3_000)
+            .map(|i| format!("pub fn fn_{i}() -> usize {{ {i} + 1000 }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let big_json = serde_json::json!({
+            "path": "src/big.rs",
+            "content": big_content,
+            "total_lines": 3_000
+        })
+        .to_string();
+        let tokens = crate::token_count::estimate_content_tokens(&big_json);
+        assert!(tokens > 50_000 && tokens < max_tool_result_tokens(250_000));
+        big_agent
+            .push_tool_result_message(
+                true,
+                "c_big",
+                "file_read",
+                r#"{"path":"src/big.rs"}"#,
+                true,
+                &big_json,
+            )
+            .await;
+        let stored_big = big_agent.messages.last().unwrap().content.text_all();
+        assert!(
+            !stored_big.contains("[SUMMARY —"),
+            "200k+ context must not spill a ~{tokens}-token file_read: {stored_big:.200}"
+        );
+
+        // 2. Inspecting `.selfware/tool_results/*.json` via file_read never triggers a second spill
+        //    and paginates single-line spilled JSON cleanly.
+        let raw_spill = serde_json::json!({
+        "stdout": (1..=1_500)
+            .map(|i| format!("build line {i}: compiling crate module_{i} with extra padding text"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "stderr": "FINAL_BUILD_ERROR: missing symbol foo",
+        "exit_code": 1
+    })
+    .to_string();
+        let summary = summarize_and_spill("shell_exec", "orig_call", &raw_spill, 40_000).await;
+        assert!(summary.contains(".selfware/tool_results/"));
+
+        let spill_dir = dir.path().join(TOOL_RESULTS_DIR);
+        let entries: Vec<_> = std::fs::read_dir(&spill_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 1, "expected exactly 1 spill file initially");
+        let spill_rel = format!(
+            ".selfware/tool_results/{}",
+            entries[0].file_name().unwrap().to_string_lossy()
+        );
+
+        let mut small_cfg = test_config("http://127.0.0.1:1/v1".to_string());
+        small_cfg.context_length = 16_384;
+        let mut small_agent = Agent::new(small_cfg).await.unwrap();
+        small_agent.max_context_tokens = 16_384;
+
+        // Simulate file_read returning the single-line spill JSON (over 8,192-token budget).
+        let read_result = serde_json::json!({
+            "path": spill_rel,
+            "content": raw_spill,
+            "total_lines": 1
+        })
+        .to_string();
+        small_agent
+            .push_tool_result_message(
+                true,
+                "c_inspect_1",
+                "file_read",
+                &serde_json::json!({"path": spill_rel}).to_string(),
+                true,
+                &read_result,
+            )
+            .await;
+        let stored_inspect = small_agent.messages.last().unwrap().content.text_all();
+        assert!(
+            !stored_inspect.contains("[SUMMARY —"),
+            "reading .selfware/tool_results/ must NOT re-spill"
+        );
+        let parsed_inspect: serde_json::Value = serde_json::from_str(&stored_inspect).unwrap();
+        assert_eq!(parsed_inspect["spill_inspection"], true);
+        assert!(parsed_inspect["content"]
+            .as_str()
+            .unwrap()
+            .contains("FINAL_BUILD_ERROR"));
+
+        // Simulate ranged inspection `[2, 5]` where FileRead hit EOF on line 1 (`content: ""`).
+        let ranged_result = serde_json::json!({
+            "path": spill_rel,
+            "content": "",
+            "total_lines": 1
+        })
+        .to_string();
+        small_agent
+            .push_tool_result_message(
+                true,
+                "c_inspect_2",
+                "file_read",
+                &serde_json::json!({"path": spill_rel, "line_range": [2, 5]}).to_string(),
+                true,
+                &ranged_result,
+            )
+            .await;
+        let stored_ranged = small_agent.messages.last().unwrap().content.text_all();
+        let parsed_ranged: serde_json::Value = serde_json::from_str(&stored_ranged).unwrap();
+        assert!(
+            !parsed_ranged["content"].as_str().unwrap().is_empty(),
+            "ranged inspection of single-line spill JSON must return formatted lines"
+        );
+
+        let entries_after: Vec<_> = std::fs::read_dir(&spill_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(
+            entries_after.len(),
+            1,
+            "no new spill files may be written when inspecting .selfware/tool_results/"
+        );
+    })
+    .await;
+}
+
 // =========================================================================
 // summarize_file_read tests
 // =========================================================================
@@ -6505,10 +6682,27 @@ fn incomplete_tool_output_earns_no_masked_success_credit() {
         "exit_code": 0,
     })
     .to_string();
+    let capture_capped_no_has_more = serde_json::json!({
+        "exit_code": 0,
+        "stdout": head,
+        "stderr": "",
+        "truncated": true,
+        "capture_truncated": true,
+        "stdout_pagination": {
+            "offset": 0,
+            "limit": 20_000_000,
+            "total_chars": 36,
+            "has_more": false,
+            "capture_truncated": true
+        },
+        "stderr_pagination": {"offset": 0, "limit": 20_000_000, "total_chars": 0, "has_more": false},
+    })
+    .to_string();
     let head_truncated_log: String = complete_shell_result(head).chars().take(40).collect();
     for result in [
         paginated,
         pty_truncated,
+        capture_capped_no_has_more,
         head_truncated_log,
         head.to_string(),
     ] {
@@ -7865,7 +8059,7 @@ async fn c24_whole_read_too_large_for_the_window_arrives_as_a_first_chunk() {
     .to_string();
     let args = r#"{"path":"src/agent/context.rs"}"#;
     let history = crate::token_count::estimate_messages_tokens(&agent.messages);
-    let room = (11_008 - history) / 2;
+    let room = 11_008 - history;
     assert!(
         crate::token_count::estimate_content_tokens(&result) > room,
         "precondition"
@@ -8754,7 +8948,7 @@ async fn c24_an_unchanged_whole_reread_that_does_not_fit_gets_the_outline() {
     let result = c24_read_result(&source);
     let args = r#"{"path":"src/agent/context.rs"}"#;
 
-    // First whole read: content (its first chunk).
+    // First whole read: content (its first chunk), fitting within `max_context_tokens`.
     agent.messages.push(native_read_call("r1", args));
     agent
         .push_tool_result_message(true, "r1", "file_read", args, true, &result)
@@ -8762,6 +8956,12 @@ async fn c24_an_unchanged_whole_reread_that_does_not_fit_gets_the_outline() {
     let first = last_text(&agent);
     assert!(first.contains(C24_FIXTURE_MARKER), "{first}");
     assert!(first.contains("whole_file_chunked"), "{first}");
+    let history_after_r1 = crate::token_count::estimate_messages_tokens(&agent.messages);
+    assert!(
+        history_after_r1 <= agent.max_context_tokens,
+        "{history_after_r1} > {}",
+        agent.max_context_tokens
+    );
 
     // Unchanged whole re-read: the outline, and it says no content came back.
     agent.messages.push(native_read_call("r2", args));
@@ -8786,8 +8986,11 @@ async fn c24_an_unchanged_whole_reread_that_does_not_fit_gets_the_outline() {
     assert_eq!(v["total_lines"], source.lines().count());
     assert!(v.get("symbols_omitted").is_none(), "complete: {v}");
     assert_text_outlines_every_pub_fn(&text, &source);
-    let history = crate::token_count::estimate_messages_tokens(&agent.messages);
-    assert!(history <= agent.max_context_tokens, "{history}");
+    assert!(
+        crate::token_count::estimate_content_tokens(&text)
+            <= super::super::result_compaction::OUTLINE_STUB_MAX_TOKENS,
+        "{text}"
+    );
 
     // The ledger does not take the note for a (partial) read.
     agent.compressor.observe_work(&agent.messages);
@@ -8990,6 +9193,7 @@ async fn c24_mock_run_repeated_whole_reads_deliver_content_at_most_twice() {
     };
     let mut content_deliveries = 0;
     let mut outlines = 0;
+    let mut unchanged_notes = 0;
     for id in &read_ids {
         let Some(text) = first_seen(id) else {
             continue;
@@ -8999,18 +9203,24 @@ async fn c24_mock_run_repeated_whole_reads_deliver_content_at_most_twice() {
         } else if text.contains(super::super::result_compaction::OUTLINE_REREAD_KEY) {
             outlines += 1;
             assert_text_outlines_every_pub_fn(&text, &source);
+        } else if text.contains(crate::agent::context::UNCHANGED_REREAD_NOTE_KEY) {
+            unchanged_notes += 1;
         }
     }
     eprintln!(
         "c24 mock run: {content_deliveries} whole reads delivered content, {outlines} got \
-         the outline, of {} reads",
+         the outline, {unchanged_notes} got unchanged note, of {} reads",
         read_ids.len()
     );
     assert!(
         content_deliveries <= 2,
         "whole-file content deliveries: {content_deliveries}"
     );
-    assert!(outlines >= 2, "outlines: {outlines}");
+    assert!(outlines >= 1, "outlines: {outlines}");
+    assert!(
+        outlines + unchanged_notes >= 2,
+        "non-content re-read notes: outlines={outlines}, unchanged_notes={unchanged_notes}"
+    );
     server.stop().await;
 }
 
@@ -9683,4 +9893,353 @@ async fn execute_auto_write_batch_refuses_false_credit_on_cancel_or_safety_block
     assert!(!agent.has_written_any_file);
 
     server.stop().await;
+}
+
+#[tokio::test]
+async fn failed_file_edit_escalation_centers_window_and_never_orders_file_write_on_existing_files()
+{
+    let server = MockLlmServer::builder().with_response("done").build().await;
+    let mut agent = Agent::new(test_config(format!("{}/v1", server.url())))
+        .await
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("huge_target.rs");
+    let mut lines: Vec<String> = (1..=2_500)
+        .map(|i| format!("pub fn filler_item_{i:04}(x: usize) -> usize {{ x + {i} }}"))
+        .collect();
+    lines[1_800] = "pub fn target_needle_fn(alpha: usize, beta: usize) -> usize {".to_string();
+    lines[1_801] = "    alpha.saturating_add(beta)".to_string();
+    lines[1_802] = "}".to_string();
+    let content = lines.join("\n") + "\n";
+    assert!(content.chars().count() > 24_000);
+    std::fs::write(&path, &content).unwrap();
+
+    // 1. Syntax errors must NOT trigger edit escalation.
+    let syntax_args = serde_json::json!({
+        "path": path,
+        "old_str": "pub fn filler_item_0001(x: usize) -> usize { x + 1 }",
+        "new_str": "pub fn broken("
+    })
+    .to_string();
+    agent.record_failed_tool_attempt(
+        "file_edit",
+        &syntax_args,
+        "syntax",
+        "Rust syntax validation failed for huge_target.rs: unexpected end of file",
+    );
+    let suppressed_syntax = agent
+        .suppress_repeated_failed_tool_retry(
+            "file_edit",
+            &syntax_args,
+            "call-syntax",
+            true,
+            std::time::Instant::now(),
+        )
+        .await;
+    assert!(suppressed_syntax);
+    let syntax_reply = agent.messages.last().unwrap().content.text();
+    assert!(
+        !syntax_reply.contains("<file_excerpt"),
+        "syntax error must not enter file_edit match escalation: {syntax_reply}"
+    );
+
+    // 2. Match failure on >24k-char existing file centers window around line ~1801,
+    //    keeps excerpt outside <selfware_system_directive>, and never orders file_write.
+    let match_args = serde_json::json!({
+        "path": path,
+        "old_str": "pub fn target_needle_fn(alpha: usize, beta: usize) -> usize {\n    alpha + beta\n}",
+        "new_str": "pub fn target_needle_fn(alpha: usize, beta: usize) -> usize {\n    alpha * beta\n}"
+    })
+    .to_string();
+    agent.record_failed_tool_attempt(
+        "file_edit",
+        &match_args,
+        "edit",
+        "old_str not found in file",
+    );
+    assert!(
+        agent
+            .suppress_repeated_failed_tool_retry(
+                "file_edit",
+                &match_args,
+                "call-match-1",
+                true,
+                std::time::Instant::now(),
+            )
+            .await
+    );
+    let first_escalation = agent.messages.last().unwrap().content.text().to_string();
+    assert!(
+        first_escalation.contains("target_needle_fn"),
+        "window must center around best-matching old_str lines: {first_escalation}"
+    );
+    assert!(!first_escalation.contains("file_write"));
+    assert!(!first_escalation.contains("REPLACE THE ENTIRE FILE"));
+    let excerpt_end = first_escalation
+        .find("</file_excerpt>")
+        .expect("excerpt close");
+    let directive_start = first_escalation
+        .find("<selfware_system_directive>")
+        .expect("directive open");
+    assert!(
+        excerpt_end < directive_start,
+        "sanitized file excerpt must sit outside <selfware_system_directive>"
+    );
+
+    // 3. Re-escalation on the same args also never claims full file was shown or orders file_write.
+    assert!(
+        agent
+            .suppress_repeated_failed_tool_retry(
+                "file_edit",
+                &match_args,
+                "call-match-2",
+                true,
+                std::time::Instant::now(),
+            )
+            .await
+    );
+    let second_escalation = agent.messages.last().unwrap().content.text();
+    assert!(!second_escalation.contains("file_write"));
+    assert!(!second_escalation.contains("REPLACE THE ENTIRE FILE"));
+    assert!(!second_escalation.contains("you were already given the full file content"));
+
+    // 4. `execute_tool_search` reports exact `total_matches` and `truncated`.
+    let search_out = agent
+        .execute_tool_search(&serde_json::json!({"query": "cargo", "limit": 1}))
+        .await;
+    assert_eq!(search_out["count"], 1);
+    assert!(search_out["total_matches"].as_u64().unwrap() > 1);
+    assert_eq!(search_out["truncated"], true);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn sequential_dispatch_and_refresh_persisted_evidence_sync_phi_ledger_and_compute_delta() {
+    let dir = tempfile::tempdir().unwrap();
+    let ckpt_dir = dir.path().join("checkpoints");
+    std::fs::create_dir_all(&ckpt_dir).unwrap();
+    let target = dir.path().join("seq_edit.rs");
+
+    let server = crate::testing::mock_api::MockLlmServer::builder()
+        .with_response("ok")
+        .build()
+        .await;
+    let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+    cfg.continuous_work.enabled = true;
+    cfg.safety.allowed_paths = vec![format!("{}/**", dir.path().display())];
+
+    let mut agent = crate::agent::Agent::new(cfg).await.unwrap();
+    agent.checkpoint_manager = Some(crate::checkpoint::CheckpointManager::new(ckpt_dir).unwrap());
+    let base_ckpt = crate::checkpoint::TaskCheckpoint::new(
+        "s3-1-seq-task".to_string(),
+        "Edit seq_edit.rs sequentially".to_string(),
+    );
+    agent.current_checkpoint = Some(base_ckpt.clone());
+
+    let args = serde_json::json!({
+        "path": target.to_string_lossy(),
+        "content": "pub fn alpha() -> i32 {\n    42\n}\n"
+    })
+    .to_string();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+    crate::tools::workspace_root::scope(
+        root,
+        agent.execute_single_tool_in_batch(
+            "file_write".to_string(),
+            args,
+            Some("call_seq_1".into()),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // 1. Sequential `persist_checkpoint_after_mutation` saw the obligation created by `observe_tool_call`.
+    let live_outstanding = agent
+        .evidence_ledger
+        .outstanding_lines(crate::phi::ObligationKind::UnconfirmedCoverage);
+    assert!(
+        live_outstanding > 0,
+        "live phi ledger must record obligation"
+    );
+    let persisted_ckpt = agent.current_checkpoint.as_ref().unwrap();
+    assert_eq!(
+        persisted_ckpt.evidence_ledger, agent.evidence_ledger,
+        "sequential checkpoint persist must include post-tool phi evidence_ledger"
+    );
+
+    // 2. `compute_delta` detects an `evidence_ledger`-only mutation.
+    let mut ledger_only_next = base_ckpt.clone();
+    ledger_only_next.version = base_ckpt.version + 1;
+    ledger_only_next.evidence_ledger = agent.evidence_ledger.clone();
+    let delta = ledger_only_next
+        .compute_delta(&base_ckpt)
+        .expect("compute_delta must emit delta when evidence_ledger changes");
+    let mut hydrated = base_ckpt.clone();
+    hydrated.apply_delta(&delta).unwrap();
+    assert_eq!(hydrated.evidence_ledger, agent.evidence_ledger);
+
+    // 3. `refresh_persisted_evidence` stamps both `evidence_ledger` and `memory_entries`.
+    agent.current_checkpoint = Some(base_ckpt);
+    agent.memory.add_raw_entry(
+        "2026-12-05T00:00:00Z".to_string(),
+        "user".to_string(),
+        "remembered entry".to_string(),
+        4,
+    );
+    agent.refresh_persisted_evidence();
+    let refreshed = agent.current_checkpoint.as_ref().unwrap();
+    assert_eq!(refreshed.evidence_ledger, agent.evidence_ledger);
+    assert!(
+        refreshed
+            .memory_entries
+            .iter()
+            .any(|e| e.content.contains("remembered entry")),
+        "refresh_persisted_evidence must sync memory_entries"
+    );
+
+    server.stop().await;
+}
+
+#[test]
+fn s8_4_container_process_input_browser_and_subagent_tools_are_opaque_mutations() {
+    for (tool, args) in [
+        ("container_run", serde_json::json!({"image": "alpine"})),
+        (
+            "container_exec",
+            serde_json::json!({"container": "c1", "command": "sh"}),
+        ),
+        ("compose_up", serde_json::json!({})),
+        (
+            "process_start",
+            serde_json::json!({"command": "node server.js"}),
+        ),
+        ("process_restart", serde_json::json!({"id": "p1"})),
+        (
+            "computer_keyboard",
+            serde_json::json!({"action": "type", "text": "x"}),
+        ),
+        (
+            "page_control",
+            serde_json::json!({"action": "click", "selector": "#ok"}),
+        ),
+        (
+            "subagent",
+            serde_json::json!({"action": "spawn", "task": "Edit file"}),
+        ),
+    ] {
+        assert!(tool_call_is_opaque_mutation(tool, &args), "{tool}");
+        assert!(tool_call_is_mutating(tool, &args), "{tool}");
+    }
+    for ro in ["list", "status", "logs"] {
+        let args = serde_json::json!({"action": ro});
+        assert!(!tool_call_is_opaque_mutation("subagent", &args));
+        assert!(!tool_call_is_mutating("subagent", &args));
+    }
+}
+
+#[tokio::test]
+async fn s3_2_env_skip_flags_and_addopts_do_not_earn_verification_or_proof_credit() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let mut agent = Agent::new(test_config("http://127.0.0.1:1".to_string()))
+        .await
+        .unwrap();
+    agent.task_verification_root = Some(dir.path().to_path_buf());
+    agent.mutation_sequence = 1;
+
+    for (cmd, res) in [
+        (
+            "GOFLAGS=-c go test",
+            r#"{"exit_code":0,"stdout":"","stderr":""}"#,
+        ),
+        (
+            "export GOFLAGS=-c && go test ./...",
+            r#"{"exit_code":0,"stdout":"","stderr":""}"#,
+        ),
+        (
+            "PYTEST_ADDOPTS=\"--ignore=e2e -q\" pytest",
+            r#"{"exit_code":0,"stdout":"2 passed in 0.02s","stderr":""}"#,
+        ),
+        (
+            "pytest -o addopts=--ignore=e2e",
+            r#"{"exit_code":0,"stdout":"2 passed in 0.02s","stderr":""}"#,
+        ),
+        (
+            "MAVEN_OPTS=-DskipTests mvn test",
+            r#"{"exit_code":0,"stdout":"BUILD SUCCESS","stderr":""}"#,
+        ),
+    ] {
+        let args_str = serde_json::json!({"command": cmd}).to_string();
+        assert!(
+            !agent.logged_call_proves_in_scope_verification_pass(
+                "shell_exec",
+                &args_str,
+                true,
+                Some(res),
+            ),
+            "`{cmd}` must not earn logged verification pass credit"
+        );
+
+        let mut cp = crate::checkpoint::TaskCheckpoint::new("s3-2-proof".into(), "Fix bug".into());
+        cp.tool_calls.push(crate::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "file_write".to_string(),
+            arguments: serde_json::json!({"path": "src/lib.rs", "content": "pub fn x() {}\n"})
+                .to_string(),
+            result: Some(r#"{"success":true}"#.to_string()),
+            success: true,
+            duration_ms: Some(5),
+        });
+        cp.tool_calls.push(crate::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "shell_exec".to_string(),
+            arguments: args_str,
+            result: Some(res.to_string()),
+            success: true,
+            duration_ms: Some(10),
+        });
+        agent.current_checkpoint = Some(cp);
+        agent.mutation_sequence = 1;
+        agent.last_successful_verification_mutation_sequence = 1;
+        assert!(
+            agent.fresh_authoritative_pass().is_none(),
+            "`{cmd}` must not satisfy fresh_authoritative_pass"
+        );
+    }
+
+    // Zero-test run also fails `fresh_authoritative_pass`.
+    let mut cp_zero = crate::checkpoint::TaskCheckpoint::new("s3-2-zero".into(), "Fix bug".into());
+    cp_zero.tool_calls.push(crate::checkpoint::ToolCallLog {
+        timestamp: chrono::Utc::now(),
+        tool_name: "file_write".to_string(),
+        arguments: serde_json::json!({"path": "src/lib.rs", "content": "pub fn x() {}\n"})
+            .to_string(),
+        result: Some(r#"{"success":true}"#.to_string()),
+        success: true,
+        duration_ms: Some(5),
+    });
+    cp_zero.tool_calls.push(crate::checkpoint::ToolCallLog {
+        timestamp: chrono::Utc::now(),
+        tool_name: "shell_exec".to_string(),
+        arguments: serde_json::json!({"command": "cargo test typo_filter"}).to_string(),
+        result: Some(
+            r#"{"exit_code":0,"stdout":"running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored","stderr":""}"#
+                .to_string(),
+        ),
+        success: true,
+        duration_ms: Some(10),
+    });
+    agent.current_checkpoint = Some(cp_zero);
+    agent.mutation_sequence = 1;
+    agent.last_successful_verification_mutation_sequence = 1;
+    assert!(
+        agent.fresh_authoritative_pass().is_none(),
+        "zero-test run must not satisfy fresh_authoritative_pass"
+    );
 }

@@ -193,6 +193,30 @@ impl ProfileManager {
             },
         );
 
+        // Mobile substrate & zero-slack native GGUF prefix-cache mode
+        profiles.insert(
+            "mobile".to_string(),
+            Profile {
+                name: "Mobile".to_string(),
+                description: "Zero-slack native tool calling for Solana Seeker, iOS & Android Micro-App synthesis".to_string(),
+                config_overrides: ConfigOverrides {
+                    max_tokens: Some(4096),
+                    temperature: Some(0.2),
+                    max_iterations: Some(60),
+                    step_timeout_secs: Some(300),
+                    concurrency: Some(ConcurrencyOverrides {
+                        max_parallel_requests: Some(8),
+                        timeout_secs: Some(180),
+                    }),
+                    agent: Some(AgentOverrides {
+                        streaming: Some(true),
+                        native_function_calling: Some(true),
+                        enable_thinking: Some(false),
+                    }),
+                },
+            },
+        );
+
         Self { profiles }
     }
 

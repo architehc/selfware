@@ -102,7 +102,7 @@ async fn test_structured_compression_compacts_and_keeps_system_and_recent() {
     let recent_marker = "reply 9 acknowledging the work is progressing";
 
     // target far below current usage → compression must fire.
-    agent.compress_to_structured_summary(1);
+    assert!(agent.compress_to_structured_summary(1));
 
     let after = agent.messages.len();
     let joined: String = agent
@@ -121,8 +121,9 @@ async fn test_structured_compression_compacts_and_keeps_system_and_recent() {
         "the real system prompt must survive even when it wasn't first"
     );
     assert!(
-        joined.contains("STRUCTURED SUMMARY"),
-        "compacted history is replaced by a structured summary block"
+        joined.contains("CODEBASE MAP LISTING")
+            && joined.contains("earlier messages dropped (not summarized)"),
+        "compacted history must be honestly labeled as a codebase-map listing with dropped messages: {joined}"
     );
     assert!(
         joined.contains(recent_marker),
@@ -144,11 +145,28 @@ async fn test_structured_compression_noop_when_under_target() {
     agent.messages.push(Message::user("short"));
     let before = agent.messages.len();
     // huge target → nothing to compress.
-    agent.compress_to_structured_summary(1_000_000);
+    assert!(!agent.compress_to_structured_summary(1_000_000));
     assert_eq!(
         agent.messages.len(),
         before,
         "no compaction below the target"
+    );
+    // <= 5 messages over target → nothing to drop, returns false without
+    // downgrading L3 context-map entries.
+    agent.context_map.load_full(
+        std::path::Path::new("src/keep.rs"),
+        "pub fn keep() {}".to_string(),
+    );
+    assert!(
+        !agent.compress_to_structured_summary(1),
+        "history with <= 5 messages must report false when nothing was dropped"
+    );
+    assert_eq!(
+        agent
+            .context_map
+            .level_of(std::path::Path::new("src/keep.rs")),
+        Some(crate::evolve::ContextMode::Full),
+        "L3 context-map entries must not be downgraded when no messages were dropped"
     );
     server.stop().await;
 }
@@ -301,8 +319,8 @@ async fn test_structured_compression_boundary_alternates_strict_roles() {
         "original task must survive: {joined}"
     );
     assert!(
-        joined.contains("STRUCTURED SUMMARY"),
-        "summary marker must survive (coalesced, not dropped): {joined}"
+        joined.contains("CODEBASE MAP LISTING"),
+        "map-listing marker must survive (coalesced, not dropped): {joined}"
     );
     assert!(
         joined.contains("SYSTEM_MARKER"),
@@ -2486,11 +2504,38 @@ async fn test_parallel_bulk_read_loads_after_compression() {
 // =====================================================================
 
 #[test]
-fn test_per_message_cap_scales_with_budget() {
-    assert_eq!(Agent::per_message_cap(100_000), 75_000);
-    assert_eq!(Agent::per_message_cap(1_000_000), 750_000);
-    // Small budgets scale down to stay within the window (3/4 of 10k is 7.5k).
-    assert_eq!(Agent::per_message_cap(10_000), 7_500);
+fn test_trim_messages_shrinks_oversized_message_strictly_by_excess() {
+    use crate::token_count::estimate_messages_tokens;
+
+    // 100k window, history ~1k over budget (system ~21k + user ~80k = ~101k):
+    // user message shrinks only by the ~1k excess (~79k kept), NOT cut to 75k.
+    let sys_text: String = (0..7_000).map(|i| format!("sysw{i:04} ")).collect();
+    let user_text: String = (0..27_000).map(|i| format!("usrw{i:05} ")).collect();
+    let mut msgs = vec![Message::system(&sys_text), Message::user(&user_text)];
+    let sys_tok = crate::agent::context::estimate_message_tokens(&msgs[0]);
+    let usr_tok = crate::agent::context::estimate_message_tokens(&msgs[1]);
+    let total_before = sys_tok + usr_tok;
+    let budget = total_before - 1_000;
+    assert!(
+        usr_tok > budget * 3 / 4 + 2_000,
+        "precondition: user ({usr_tok}) sits well above 75% of budget ({})",
+        budget * 3 / 4
+    );
+
+    Agent::trim_messages(
+        &mut msgs,
+        budget,
+        Some(1),
+        &crate::agent::context::PathKeys::default(),
+    );
+    let total_after = estimate_messages_tokens(&msgs);
+    let usr_after = crate::agent::context::estimate_message_tokens(&msgs[1]);
+    assert!(total_after <= budget, "{total_after} > {budget}");
+    assert!(
+        usr_after > budget * 3 / 4 + 1_000,
+        "must shrink only by excess, not haircut to 75% ({}): usr_after={usr_after}",
+        budget * 3 / 4
+    );
 }
 
 #[tokio::test]
@@ -2498,10 +2543,10 @@ async fn test_trim_oversized_first_user_message_truncated_not_evicted() {
     let server = MockLlmServer::builder().with_response("ok").build().await;
     let mut agent = make_test_agent(&server).await;
 
-    agent.max_context_tokens = 100_000; // cap = 75_000
-                                        // >100K tokens of injected context in the original task message.
-                                        // Unique words: a repeated string BPE-compresses below the budget and
-                                        // the trim early-returns, which is not the path under test.
+    agent.max_context_tokens = 100_000;
+    // >100K tokens of injected context in the original task message.
+    // Unique words: a repeated string BPE-compresses below the budget and
+    // the trim early-returns, which is not the path under test.
     let big: String = (0..60_000).map(|i| format!("uniq{i:05} ")).collect();
     agent.messages.push(Message::user(&big));
 
@@ -2518,14 +2563,15 @@ async fn test_trim_oversized_first_user_message_truncated_not_evicted() {
             .contains("truncated to fit context budget"),
         "oversized task message should be truncated, not evicted"
     );
+    let total_tokens = crate::token_count::estimate_messages_tokens(&agent.messages);
     let msg_tokens = crate::agent::context::estimate_message_tokens(user);
     assert!(
-        msg_tokens <= 80_000,
-        "truncated task should respect the budget-relative cap, got {msg_tokens}"
+        total_tokens <= 100_000,
+        "trimmed history must fit within 100K budget, got {total_tokens}"
     );
     assert!(
-        msg_tokens > 50_000,
-        "budget-relative cap must allow more than the old flat 50K, got {msg_tokens}"
+        msg_tokens > 85_000,
+        "excess-only trim must retain full remaining window (>85K, not 75K haircut), got {msg_tokens}"
     );
 
     server.stop().await;
@@ -3182,6 +3228,134 @@ fn hard_compress_with_task_carries_the_task_without_nesting() {
     );
 }
 
+#[test]
+fn hard_compress_with_task_keeps_full_long_task_when_room_allows_and_marks_truncation_otherwise() {
+    let long_task: String = format!(
+        "HEAD_TASK_SENTINEL {}\nMID_PAST_16K_SENTINEL {}\nTAIL_BEYOND_32K_SENTINEL",
+        (0..1_500)
+            .map(|i| format!("clauseA{i:04} "))
+            .collect::<String>(),
+        (0..1_500)
+            .map(|i| format!("clauseB{i:04} "))
+            .collect::<String>(),
+    );
+    assert!(long_task.chars().count() > 32_000);
+    let mid_pos = long_task.find("MID_PAST_16K_SENTINEL").unwrap();
+    assert!(
+        long_task[..mid_pos].chars().count() > 16_000,
+        "MID_PAST_16K_SENTINEL must sit past the retired 16k char constant"
+    );
+
+    let msgs = vec![
+        Message::system("SYSTEM"),
+        Message::user("old turn"),
+        Message::assistant("reply"),
+        Message::user("recent 1"),
+        Message::assistant("recent 2"),
+        Message::user("recent 3"),
+    ];
+
+    // 1. Roomy window: full >32k task is preserved verbatim including tail sentinel.
+    let roomy = crate::agent::context::ContextCompressor::new(64_000);
+    let kept = roomy.hard_compress_with_task(&msgs, Some(&long_task));
+    let roomy_joined: String = kept.iter().map(|m| m.content.text().to_string()).collect();
+    assert!(
+        roomy_joined.contains("TAIL_BEYOND_32K_SENTINEL"),
+        "full task must survive when post-compression history fits window"
+    );
+    assert!(roomy_joined.contains("[Original task, preserved across compression]:"));
+
+    // 2. Middle window: holds >16k chars (`MID_PAST_16K_SENTINEL`) but not the whole task.
+    let full_task_tokens = crate::token_count::estimate_content_tokens(&long_task);
+    let mid_budget = (full_task_tokens * 3) / 4;
+    let middle = crate::agent::context::ContextCompressor::new(mid_budget);
+    let mid_cut = middle.hard_compress_with_task(&msgs, Some(&long_task));
+    let mid_joined: String = mid_cut
+        .iter()
+        .map(|m| m.content.text().to_string())
+        .collect();
+    assert!(
+        mid_joined.contains("MID_PAST_16K_SENTINEL"),
+        "middle window must pin >16k chars instead of stopping at a 16k constant: {mid_joined}"
+    );
+    assert!(!mid_joined.contains("TAIL_BEYOND_32K_SENTINEL"));
+    assert!(mid_joined.contains("-token room"));
+
+    // 3. Zero-room window (`task_room == 0`): must NEVER force-include the task prefix.
+    let zero_room = crate::agent::context::ContextCompressor::new(1);
+    let zero_cut = zero_room.hard_compress_with_task(&msgs, Some(&long_task));
+    let zero_joined: String = zero_cut
+        .iter()
+        .map(|m| m.content.text().to_string())
+        .collect();
+    assert!(
+        !zero_joined.contains("HEAD_TASK_SENTINEL"),
+        "task_room == 0 must not force-include task content: {zero_joined}"
+    );
+    assert!(zero_joined.contains("first 0 of"));
+
+    // 4. Tiny window: task must be truncated to fit, recognized by `find_task_anchor_index`,
+    //    and MUST NOT claim preservation.
+    let tiny = crate::agent::context::ContextCompressor::new(600);
+    let cut = tiny.hard_compress_with_task(&msgs, Some(&long_task));
+    let tiny_joined: String = cut.iter().map(|m| m.content.text().to_string()).collect();
+    assert!(
+        !tiny_joined.contains("[Original task, preserved across compression]:"),
+        "truncated task must not claim to be preserved: {tiny_joined}"
+    );
+    assert!(
+        tiny_joined.contains("task text truncated:"),
+        "truncated task must state exact char truncation: {tiny_joined}"
+    );
+    let mut ckpt = anchor_checkpoint();
+    ckpt.task_description = long_task.clone();
+    assert_eq!(
+        Agent::find_task_anchor_index(&cut, Some(&ckpt)),
+        Some(1),
+        "find_task_anchor_index must recognize <16k truncated anchor on tiny windows"
+    );
+
+    // 5. `ensure_task_anchor_in_with_budget` updates `messages[existing_idx]` IN PLACE
+    //    (removing stale truncation notes, preserving coalesced blocks, never adding a
+    //    duplicate user message) when the window holds the net delta, and refuses when
+    //    the net delta exceeds `max_context_tokens`.
+    let mut partial_msgs = cut;
+    let count_before = partial_msgs.len();
+    assert!(
+        !Agent::ensure_task_anchor_in_with_budget(&mut partial_msgs, &long_task, Some(700)),
+        "tight window must not insert duplicate full task"
+    );
+    assert_eq!(partial_msgs.len(), count_before);
+
+    assert!(
+        Agent::ensure_task_anchor_in_with_budget(&mut partial_msgs, &long_task, Some(64_000)),
+        "roomy window must restore full task in place when only truncated prefix was present"
+    );
+    assert_eq!(
+        partial_msgs.len(),
+        count_before,
+        "in-place restore must never insert a duplicate user message"
+    );
+    let restored_joined: String = partial_msgs
+        .iter()
+        .map(|m| m.content.text().to_string())
+        .collect();
+    assert!(restored_joined.contains("TAIL_BEYOND_32K_SENTINEL"));
+    assert!(
+        restored_joined.contains("[Earlier context was compressed due to length limits]"),
+        "coalesced compression boundary must survive in-place anchor update"
+    );
+    assert!(
+        !restored_joined.contains("task text truncated:"),
+        "stale truncation note must be stripped on in-place restore: {restored_joined}"
+    );
+    assert_eq!(
+        restored_joined.matches("HEAD_TASK_SENTINEL").count(),
+        1,
+        "task head must appear once, never duplicated"
+    );
+}
+
 /// The c40 session log: hard_fallback 7 → 4 messages, trim 6 → 3, then
 /// hard_fallback 3 → 5. On a 3-message history the old tail (`len - 3` = 0)
 /// started AT the system prompt: the result carried the system prompt twice
@@ -3372,6 +3546,10 @@ fn request_tail_is_budgeted_and_hints_are_truncated_before_the_ledger() {
     assert!(estimate_messages_tokens(&request) <= budget);
     let tail = request.last().unwrap().content.text();
     assert!(tail.contains("[turn context truncated to fit budget]"));
+    assert!(
+        tail.contains("omitted: tree line src/some/path.rs"),
+        "truncation note must name the omitted/cut section: {tail}"
+    );
     assert!(tail.contains(&ledger), "the ledger is never truncated");
 }
 
@@ -3611,16 +3789,24 @@ async fn compact_tool_results_logged_compacts_seen_results_in_batch_checkpoints(
         .expect("should compact in batch");
 
     assert!(
-        report.stubbed.len() >= 2,
-        "batch checkpoint should compact multiple old results at once instead of 1, got {:?}",
-        report.stubbed
+        report.after_tokens <= target,
+        "after_tokens ({}) must fit target ({})",
+        report.after_tokens,
+        target
     );
     assert!(
-        report.after_tokens <= target * 3 / 4,
-        "after_tokens ({}) should reach the 75% batch target ({})",
+        report.after_tokens + 600 >= target,
+        "must stop at target rather than dropping 25% of context: after_tokens={}, target={}",
         report.after_tokens,
-        target * 3 / 4
+        target
     );
+    assert_eq!(
+        report.truncated.len(),
+        1,
+        "500-token excess must head-trim the oldest seen result instead of batch-stubbing: {:?}",
+        report
+    );
+    assert!(report.stubbed.is_empty(), "{report:?}");
     server.stop().await;
 }
 
@@ -3765,9 +3951,9 @@ fn hard_clamp_and_trim_never_char_slice_xml_or_native_tool_results_below_stub_fl
         "non-tool prose turn must still shrink after XML tool result hits minimal stub"
     );
 
-    // 2. `trim_messages` on an XML `<tool_result>` fixture whose budget puts
-    //    BOTH `per_message_cap` and `hard_clamp` strictly below the 25-token
-    //    wrapped stub (`budget = 25`, `per_message_cap(25) = 18`).
+    // 2. `trim_messages` on an XML `<tool_result>` fixture whose ultra-tight
+    //    budget (`budget = 25`) puts both the excess-shrunk target and
+    //    `hard_clamp` strictly below the wrapped stub.
     let mut xml_trim_msgs = vec![
         Message::system("sys"),
         Message::user("task"),
@@ -3777,7 +3963,7 @@ fn hard_clamp_and_trim_never_char_slice_xml_or_native_tool_results_below_stub_fl
         Message::user(xml_wrapped.clone()),
     ];
     let ultra_tight_budget = 25;
-    assert!(Agent::per_message_cap(ultra_tight_budget) < wrapped_stub_tokens);
+    assert!(ultra_tight_budget <= wrapped_stub_tokens);
     Agent::trim_messages(
         &mut xml_trim_msgs,
         ultra_tight_budget,
@@ -3853,4 +4039,433 @@ fn hard_clamp_and_trim_never_char_slice_xml_or_native_tool_results_below_stub_fl
     Agent::hard_clamp_to_budget_protecting(&mut img_xml_msgs, 50, Some(1));
     assert_eq!(img_xml_msgs[3].content.image_count(), 0);
     assert_valid_xml_tool_result(img_xml_msgs[3].content.text());
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn auto_load_skeletons_sorts_src_first_loads_beyond_30_and_reports_honest_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::create_dir_all(dir.path().join("benches")).unwrap();
+    std::fs::write(dir.path().join("README.md"), "# docs\n").unwrap();
+
+    let server = MockLlmServer::builder().build().await;
+    let mut agent = make_test_agent(&server).await;
+    agent.context_map.update_budget(200_000, 0.75, 0.20, 0.05);
+
+    agent.context_map.register_tree_entry("README.md".into(), 7);
+    for i in (0..5).rev() {
+        let rel = format!("benches/bench_{i:02}.rs");
+        std::fs::write(
+            dir.path().join(&rel),
+            format!("pub fn bench_fn_{i}() {{}}\n"),
+        )
+        .unwrap();
+        agent.context_map.register_tree_entry(rel.into(), 32);
+    }
+    for i in (0..32).rev() {
+        let rel = format!("src/mod_{i:02}.rs");
+        std::fs::write(dir.path().join(&rel), format!("pub fn src_fn_{i}() {{}}\n")).unwrap();
+        agent.context_map.register_tree_entry(rel.into(), 32);
+    }
+
+    agent.auto_load_skeletons_for_review().await;
+    assert_eq!(
+        agent.context_map.stats().l2_count,
+        37,
+        "must load beyond the old hardcoded 30-file cap when budget permits"
+    );
+
+    let overview = agent.messages.last().unwrap().content.text();
+    assert!(
+        !overview.contains("You already have the full project structure"),
+        "must never claim full project structure when non-Rust files exist: {overview}"
+    );
+    assert!(
+        overview.contains("Loaded signatures for 37 of 37 Rust files (1 non-Rust files in workspace; 0 Rust files omitted for budget"),
+        "unexpected overview header: {overview}"
+    );
+    let first_src = overview.find("src/mod_00.rs").expect("src/mod_00.rs");
+    let second_src = overview.find("src/mod_01.rs").expect("src/mod_01.rs");
+    let first_bench = overview
+        .find("benches/bench_00.rs")
+        .expect("benches/bench_00.rs");
+    assert!(
+        first_src < second_src && second_src < first_bench,
+        "`src/` files must sort lexically ahead of non-`src/` Rust files"
+    );
+    server.stop().await;
+}
+
+#[test]
+fn finish_request_with_tail_uses_full_free_room_without_window_div_3_or_2k_preclamp() {
+    assert_eq!(
+        crate::agent::context::work_ledger_token_cap(160_000),
+        10_000
+    );
+
+    let big_ledger = format!(
+        "## Work ledger (survives context trimming)\n{}",
+        (0..220)
+            .map(|i| format!(
+                "- src/file_{i:03}.rs — whole file (120 lines), note: verified item_{i}\n"
+            ))
+            .collect::<String>()
+    );
+    let big_hint = (0..1_200)
+        .map(|i| format!("hint line {i:04}: alpha beta gamma delta epsilon\n"))
+        .collect::<String>();
+    let ledger_tokens = crate::token_count::estimate_content_tokens(&big_ledger);
+    let hint_tokens = crate::token_count::estimate_content_tokens(&big_hint);
+    assert!(
+        ledger_tokens > 2_500,
+        "precondition: ledger > old 2k cap ({ledger_tokens})"
+    );
+    assert!(
+        hint_tokens > 10_000,
+        "precondition: hint > 10k ({hint_tokens})"
+    );
+
+    // Budget = 28_000 -> old `window / 3` cap was 9_333, which used to truncate `big_hint`
+    // even when history only used ~50 tokens. Now full free room (~27_900) holds both intact.
+    let assembled = Agent::finish_request_with_tail_and_ledger(
+        vec![Message::system("sys"), Message::user("review")],
+        vec![big_hint.clone()],
+        &|_, cap| {
+            assert!(
+                cap > 20_000,
+                "ledger_for must see full free room, got {cap}"
+            );
+            Some(big_ledger.clone())
+        },
+        28_000,
+        None,
+        &crate::agent::context::PathKeys::default(),
+    )
+    .expect("fits in free room");
+
+    let tail = assembled.last().unwrap().content.text();
+    assert!(
+        !tail.contains("[turn context truncated to fit budget]"),
+        "hint should fit into actual free room without window/3 pre-clamping"
+    );
+    assert!(
+        tail.contains(&big_ledger),
+        "full >2k ledger must survive intact"
+    );
+}
+
+#[tokio::test]
+async fn soft_stubbing_does_not_fire_while_history_fits_in_max_context_tokens() {
+    let server = MockLlmServer::builder()
+        .with_response("Reviewed all intact results.")
+        .build()
+        .await;
+    let mut agent = make_test_agent(&server).await;
+    agent.messages = vec![
+        Message::system("sys"),
+        Message::user("Review all 5 modules thoroughly"),
+    ];
+
+    for i in 0..5 {
+        let id = format!("r_soft_{i}");
+        let mut call = Message::assistant("");
+        call.tool_calls = Some(vec![crate::api::types::ToolCall {
+            id: id.clone(),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: "file_read".to_string(),
+                arguments: serde_json::json!({ "path": format!("src/mod_{i}.rs") }).to_string(),
+            },
+        }]);
+        agent.messages.push(call);
+        let body: String = (0..1_100)
+            .map(|l| format!("pub fn item_{i}_{l}(v: usize) -> usize {{ v + {l} }}\n"))
+            .collect();
+        agent.messages.push(Message::tool(
+            serde_json::json!({ "content": body, "total_lines": 1100 }).to_string(),
+            id,
+        ));
+    }
+    agent.messages.push(Message::assistant("checked 5 files"));
+    agent.messages.push(Message::user("summarize"));
+
+    let tokens_before = crate::token_count::estimate_messages_tokens(&agent.messages);
+    // Size budget dynamically from measured `tokens_before` so `tokens_before` sits
+    // strictly above `0.75 * budget` AND strictly within `budget - turn_growth_reserve`.
+    let budget = tokens_before * 6 / 5;
+    agent.max_context_tokens = budget;
+    agent.compressor.set_token_budget(budget, 0.75);
+    assert!(
+        tokens_before > agent.compressor.compression_threshold()
+            && tokens_before + 4_096 <= budget,
+        "precondition: history ({tokens_before}) sits above 0.75 threshold ({}) yet within {budget} budget",
+        agent.compressor.compression_threshold()
+    );
+
+    let _ = agent.get_assistant_step_response(false).await.unwrap();
+
+    // Every single `file_read` tool result must remain intact (zero soft stubs).
+    for msg in agent.messages.iter().filter(|m| m.role == "tool") {
+        assert!(
+            !msg.content.text().contains("compacted_tool_result"),
+            "tool result was prematurely soft-stubbed while history fit in max_context_tokens: {}",
+            msg.content.text()
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn compact_profile_uses_full_schemas_above_16k_and_refreshes_on_threshold_crossing() {
+    let env = crate::test_support::EnvGuard::capture(&["SELFWARE_COMPACT_TOOLS"]);
+    env.set("SELFWARE_COMPACT_TOOLS", "1");
+
+    let server = MockLlmServer::builder().build().await;
+    let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+    cfg.model = "mock-compact-crossing".to_string();
+    cfg.context_length = 65_536;
+    cfg.agent.native_function_calling = true;
+
+    let mut agent = Agent::new(cfg.clone()).await.unwrap();
+    let full_tool_search_desc = agent
+        .registry()
+        .get("tool_search")
+        .unwrap()
+        .description()
+        .chars()
+        .count();
+    assert!(
+        full_tool_search_desc > 120,
+        "expected tool_search description > 120 chars, got {full_tool_search_desc}"
+    );
+    let full_edit_schema = agent.registry().get("file_edit").unwrap().schema();
+
+    // Above 16k: `api_tools` (and prompt) must carry full untruncated descriptions & parameter schemas.
+    let above_defs = agent.api_tools().unwrap();
+    let above_ts = above_defs
+        .iter()
+        .find(|d| d.function.name == "tool_search")
+        .unwrap();
+    assert_eq!(
+        above_ts.function.description.chars().count(),
+        full_tool_search_desc,
+        ">16k compact profile must use full untruncated descriptions"
+    );
+    let above_edit = above_defs
+        .iter()
+        .find(|d| d.function.name == "file_edit")
+        .unwrap();
+    assert_eq!(
+        above_edit.function.parameters, full_edit_schema,
+        ">16k compact profile must preserve full parameter descriptions"
+    );
+    assert!(agent.messages[0].content.text().contains("tool_search"));
+
+    // Crossing down to <= 16_384 via `install_config` refreshes prompt and switches to compact_definitions.
+    let mut small_cfg = cfg.clone();
+    small_cfg.context_length = crate::agent::COMPACT_LOCAL_CONTEXT_THRESHOLD;
+    small_cfg.max_tokens = 2_048;
+    small_cfg.agent.native_function_calling = true;
+    agent.install_config(small_cfg).unwrap();
+    assert!(
+        !agent.messages[0].content.text().contains("More tools"),
+        "<=16k prompt must refresh and omit tool_search rule"
+    );
+
+    let small_defs = agent.api_tools().unwrap();
+    for def in &small_defs {
+        assert!(
+            def.function.description.chars().count() <= 120,
+            "<=16k compact profile must keep <=120-char compact descriptions"
+        );
+        if let Some(props) = def.function.parameters["properties"].as_object() {
+            for (_, pval) in props {
+                if let Some(pdesc) = pval["description"].as_str() {
+                    assert!(
+                        pdesc.chars().count() <= 80,
+                        "<=16k compact profile must keep <=80-char property descriptions: {pdesc}"
+                    );
+                }
+            }
+        }
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn reconcile_step_token_usage_checks_prompt_floor_with_cached_tokens() {
+    let server = MockLlmServer::builder().build().await;
+    let mut agent = make_test_agent(&server).await;
+
+    let collapsed_meta = crate::api::types::ChatMetadata {
+        prompt_tokens: Some(40),
+        completion_tokens: Some(10),
+        total_tokens: Some(50),
+        accounted_usage: Some(crate::api::types::Usage {
+            prompt_tokens: 40,
+            completion_tokens: 10,
+            total_tokens: 50,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // Exercises prompt-floor warning path (`40 < 2_000 / 2`) cleanly.
+    agent.reconcile_step_token_usage(Some(&collapsed_meta), 2_000, "ok", None);
+
+    // Disjoint cached_tokens (`prompt=100, cached=1_800, completion=20, total=1_920`) satisfies floor `1_900 >= 1_000`.
+    let disjoint_cached = crate::api::types::ChatMetadata {
+        prompt_tokens: Some(100),
+        completion_tokens: Some(20),
+        total_tokens: Some(1_920),
+        accounted_usage: Some(crate::api::types::Usage {
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            total_tokens: 1_920,
+            prompt_tokens_details: Some(crate::api::types::PromptTokensDetails {
+                cached_tokens: Some(1_800),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    agent.reconcile_step_token_usage(Some(&disjoint_cached), 2_000, "ok", None);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn stage1_soft_compaction_targets_effective_budget_minus_reserve_not_75_percent() {
+    let server = MockLlmServer::builder()
+        .with_response("Reviewed files.")
+        .build()
+        .await;
+    let mut agent = make_test_agent(&server).await;
+    agent.messages = vec![
+        Message::system("sys"),
+        Message::user("Audit 5 large modules"),
+    ];
+    for i in 0..5 {
+        let id = format!("r_s23_{i}");
+        let mut call = Message::assistant("");
+        call.tool_calls = Some(vec![crate::api::types::ToolCall {
+            id: id.clone(),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: "file_read".to_string(),
+                arguments: serde_json::json!({ "path": format!("src/big_{i}.rs") }).to_string(),
+            },
+        }]);
+        agent.messages.push(call);
+        let body: String = (0..1_200)
+            .map(|l| format!("pub fn item_{i}_{l}(v: usize) -> usize {{ v + {l} }}\n"))
+            .collect();
+        agent.messages.push(Message::tool(
+            serde_json::json!({ "content": body, "total_lines": 1200 }).to_string(),
+            id,
+        ));
+    }
+    agent.messages.push(Message::assistant("inspected 5 files"));
+    agent.messages.push(Message::user("continue"));
+
+    let tokens_before = crate::token_count::estimate_messages_tokens(&agent.messages);
+    assert!(tokens_before >= 65_536);
+    // Set `budget` so `tokens_before + reserve > budget`, triggering Stage-1 soft
+    // compaction by only ~1k tokens while `0.75 * budget` sits ~25k tokens lower.
+    let budget = tokens_before + 1_000;
+    agent.max_context_tokens = budget;
+    agent.compressor.set_token_budget(budget, 0.75);
+    let threshold_75 = agent.compressor.compression_threshold();
+
+    let _ = agent.get_assistant_step_response(false).await.unwrap();
+
+    let after = crate::token_count::estimate_messages_tokens(&agent.messages);
+    assert!(
+        after > threshold_75 + 5_000,
+        "Stage-1 soft compaction must target effective_budget - reserve (~{}), not 75% threshold ({threshold_75}); got {after}",
+        budget - 4_096
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn stage2_summarizer_obeys_small_window_budget_marks_truncation_and_keeps_fitting_tool_args()
+{
+    // 1. Fitting tool-call arguments >200 chars stay verbatim; budget-bound ones mark truncation.
+    let long_args = serde_json::json!({
+        "path": "src/deeply/nested/module/implementation_file.rs",
+        "old_str": "a".repeat(260),
+        "new_str": "TAIL_ARG_SENTINEL_XYZ"
+    })
+    .to_string();
+    assert!(long_args.chars().count() > 200);
+    let mut call_msg = Message::assistant("editing file");
+    call_msg.tool_calls = Some(vec![crate::api::types::ToolCall {
+        id: "call_long".to_string(),
+        call_type: "function".to_string(),
+        function: crate::api::types::ToolFunction {
+            name: "file_edit".to_string(),
+            arguments: long_args,
+        },
+    }]);
+    let (full_fmt, full_trunc) =
+        crate::agent::context::format_messages_for_summarizer_with_meta(&[call_msg.clone()], 4_000);
+    assert!(!full_trunc);
+    assert!(
+        full_fmt.contains("TAIL_ARG_SENTINEL_XYZ"),
+        "full tool-call arguments must survive when within summarizer_input_budget: {full_fmt}"
+    );
+    let (tight_fmt, tight_trunc) =
+        crate::agent::context::format_messages_for_summarizer_with_meta(&[call_msg], 60);
+    assert!(tight_trunc);
+    assert!(
+        tight_fmt.contains("chars truncated"),
+        "budget-cut tool-call arguments must carry explicit truncation marker: {tight_fmt}"
+    );
+
+    // 2. Small 4,096-token `context_length` does NOT inflate summarizer input to `.max(2_048)`,
+    //    and `compress_with_task` discloses `(summarizer transcript truncated to fit budget)`.
+    let server = MockLlmServer::builder()
+        .with_response("Concise summary of earlier turns.")
+        .build()
+        .await;
+    let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+    cfg.context_length = 4_096;
+    cfg.max_tokens = 1_024;
+    let client = crate::api::ApiClient::new(&cfg).unwrap();
+    let compressor = crate::agent::context::ContextCompressor::new(4_096);
+
+    let mut msgs = vec![Message::system("sys"), Message::user("Root task objective")];
+    for i in 0..5 {
+        msgs.push(Message::assistant(format!(
+            "turn {i}: {}",
+            (0..220).map(|k| format!("tok{i}_{k} ")).collect::<String>()
+        )));
+        msgs.push(Message::user(format!("follow {i}")));
+    }
+    let (compressed, _) = compressor
+        .compress_with_task(&client, &msgs, Some("Root task objective"))
+        .await
+        .unwrap();
+    let captured = server.captured_request_bodies().await;
+    server.stop().await;
+
+    let req_json: serde_json::Value = serde_json::from_str(&captured[0]).unwrap();
+    let summarizer_user = req_json["messages"][1]["content"].as_str().unwrap();
+    let summarizer_tok = crate::token_count::estimate_content_tokens(summarizer_user);
+    assert!(
+        summarizer_tok < 1_900,
+        "4096-token window (reserve 2560 -> 1536 budget) must not inflate summarizer input via .max(2048): got {summarizer_tok}"
+    );
+    let joined: String = compressed
+        .iter()
+        .map(|m| m.content.text().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("summarizer transcript truncated to fit budget"),
+        "compress_with_task must disclose truncated summarizer transcript: {joined}"
+    );
 }

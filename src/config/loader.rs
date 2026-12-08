@@ -1378,6 +1378,48 @@ impl Config {
                 }
             }
         }
+        let parse_env_bool = |raw: &str| match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        };
+        if let Ok(raw) = std::env::var("SELFWARE_SANDBOX") {
+            if let Some(enabled) = parse_env_bool(&raw) {
+                config.yolo.sandbox = enabled;
+                sources.set(
+                    "yolo.sandbox",
+                    ConfigSource::EnvVar("SELFWARE_SANDBOX".into()),
+                );
+            }
+        }
+        if let Ok(image) = std::env::var("SELFWARE_SANDBOX_IMAGE") {
+            let trimmed = image.trim();
+            if !trimmed.is_empty() {
+                config.yolo.sandbox_image = Some(trimmed.to_string());
+                sources.set(
+                    "yolo.sandbox_image",
+                    ConfigSource::EnvVar("SELFWARE_SANDBOX_IMAGE".into()),
+                );
+            }
+        }
+        if let Ok(raw) = std::env::var("SELFWARE_ALLOW_DESTRUCTIVE") {
+            if let Some(allow) = parse_env_bool(&raw) {
+                config.yolo.allow_destructive_shell = allow;
+                sources.set(
+                    "yolo.allow_destructive_shell",
+                    ConfigSource::EnvVar("SELFWARE_ALLOW_DESTRUCTIVE".into()),
+                );
+            }
+        }
+        if let Ok(raw) = std::env::var("SELFWARE_UNATTENDED") {
+            if let Some(unattended) = parse_env_bool(&raw) {
+                config.yolo.unattended = unattended;
+                sources.set(
+                    "yolo.unattended",
+                    ConfigSource::EnvVar("SELFWARE_UNATTENDED".into()),
+                );
+            }
+        }
 
         // Apply UI defaults from config (CLI flags will override later)
         config.compact_mode = config.ui.compact_mode;

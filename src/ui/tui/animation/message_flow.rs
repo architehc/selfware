@@ -145,15 +145,22 @@ impl Widget for &MessageFlow {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let symbol = self.message_type.symbol();
         let color = self.message_type.color();
+        let min_x = i32::from(area.x);
+        let max_x = i32::from(area.x) + i32::from(area.width);
+        let min_y = i32::from(area.y);
+        let max_y = i32::from(area.y) + i32::from(area.height);
 
         // Draw trail first (so main particle is on top)
         for (i, (tx, ty)) in self.trail_positions().iter().enumerate() {
-            let x = tx.round() as u16;
-            let y = ty.round() as u16;
+            if !tx.is_finite() || !ty.is_finite() {
+                continue;
+            }
+            let rx = tx.round() as i32;
+            let ry = ty.round() as i32;
 
-            if x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height {
+            if rx >= min_x && rx < max_x && ry >= min_y && ry < max_y {
                 // Fade trail based on position
-                let fade = 1.0 - (i as f32 * 0.15);
+                let fade = (1.0 - (i as f32 * 0.15)).clamp(0.0, 1.0);
                 let trail_color = if let Color::Rgb(r, g, b) = color {
                     Color::Rgb(
                         (r as f32 * fade) as u8,
@@ -164,7 +171,7 @@ impl Widget for &MessageFlow {
                     color
                 };
 
-                buf[(x, y)]
+                buf[(rx as u16, ry as u16)]
                     .set_symbol("·")
                     .set_style(Style::default().fg(trail_color));
             }
@@ -172,13 +179,19 @@ impl Widget for &MessageFlow {
 
         // Draw main particle
         let (px, py) = self.current_position();
-        let x = px.round() as u16;
-        let y = py.round() as u16;
+        if px.is_finite() && py.is_finite() {
+            let rx = px.round() as i32;
+            let ry = py.round() as i32;
 
-        if x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height {
-            buf[(x, y)]
-                .set_symbol(symbol)
-                .set_style(Style::default().fg(color).add_modifier(Modifier::BOLD));
+            if rx >= min_x && rx < max_x && ry >= min_y && ry < max_y {
+                buf.set_stringn(
+                    rx as u16,
+                    ry as u16,
+                    symbol,
+                    (max_x - rx) as usize,
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                );
+            }
         }
     }
 }

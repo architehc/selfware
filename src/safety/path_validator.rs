@@ -472,6 +472,46 @@ fn resolve_missing_path(path: &Path) -> Result<PathBuf> {
     ))
 }
 
+/// Return `true` when `path` contains any `Component::Normal` matching a
+/// private discovery directory name (`.claude`, `.codex`, `.agents`, `.qwen`,
+/// `.superpowers`, `.git`, `.selfware`, case-insensitively), except for:
+/// - `allow_tool_results_read`: exact lowercase `.selfware/tool_results/...`
+/// - `allow_new_git_dir`: exact lowercase `.git` as the final component
+pub(crate) fn path_has_forbidden_private_discovery_component(
+    path: &Path,
+    allow_tool_results_read: bool,
+    allow_new_git_dir: bool,
+) -> bool {
+    let normals: Vec<&std::ffi::OsStr> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+
+    for (idx, &name) in normals.iter().enumerate() {
+        if !crate::safety::source_context::is_private_discovery_dir_name(name) {
+            continue;
+        }
+        let exact = name.to_str();
+        if allow_tool_results_read
+            && exact == Some(".selfware")
+            && normals
+                .get(idx + 1)
+                .and_then(|n| n.to_str())
+                .is_some_and(|next| next == "tool_results")
+        {
+            continue;
+        }
+        if allow_new_git_dir && idx + 1 == normals.len() && exact == Some(".git") {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 #[derive(Clone)]
 pub struct PathValidator {
     config: SafetyConfig,
@@ -486,22 +526,38 @@ impl PathValidator {
         }
     }
 
-    /// Canonicalize and check a file path for safety.
+    /// Canonicalize and check a file path for safety (read/inspect policy;
+    /// allows reading spilled tool outputs under `<workspace>/.selfware/tool_results/**`).
     pub fn validate(&self, path: &str) -> Result<()> {
-        self.validate_impl(path, false)
+        self.validate_impl(path, false, true)
+    }
+
+    /// Canonicalize and check a mutation target path (write/edit/delete/patch/worktree).
+    ///
+    /// Identical to [`Self::validate`], except even `<workspace>/.selfware/tool_results/**`
+    /// is refused so model-facing mutating tools cannot forge or overwrite spilled
+    /// tool outputs.
+    pub fn validate_for_write(&self, path: &str) -> Result<()> {
+        self.validate_impl(path, false, false)
     }
 
     /// Canonicalize and check a directory-creation path (e.g. `mkdir .git`).
     ///
-    /// Identical to [`Self::validate`], except a not-yet-existing final `.git`
+    /// Identical to [`Self::validate_for_write`], except a not-yet-existing final `.git`
     /// directory component (exact lowercase `.git`) is permitted so `mkdir .git`
     /// keeps working while existing `.git` non-directories (gitdir pointer files
-    /// or symlinks) and alternate-case `.GIT` spellings remain refused.
+    /// or symlinks), nested `.git/...` paths, and alternate-case `.GIT` spellings
+    /// remain refused.
     pub(crate) fn validate_for_dir_create(&self, path: &str) -> Result<()> {
-        self.validate_impl(path, true)
+        self.validate_impl(path, true, false)
     }
 
-    fn validate_impl(&self, path: &str, allow_new_git_dir: bool) -> Result<()> {
+    fn validate_impl(
+        &self,
+        path: &str,
+        allow_new_git_dir: bool,
+        allow_tool_results_read: bool,
+    ) -> Result<()> {
         // SECURITY: Reject null bytes early — they can truncate paths at the OS/C-library
         // boundary, allowing an attacker to bypass later validation checks.
         // Example: "/safe/path\0/../../../etc/passwd" could be interpreted as just
@@ -729,10 +785,18 @@ impl PathValidator {
         // on APFS or NTFS.
         let canonical_glob = to_glob_form(&canonical_str);
         let path_glob = to_glob_form(path);
+        let rel_canonical_glob = canonical
+            .strip_prefix(&original_parent)
+            .ok()
+            .map(|rel| to_glob_form(&rel.to_string_lossy()))
+            .filter(|rel| !rel.is_empty());
         let deny_opts = crate::safety::checker::DENIED_GLOB_MATCH_OPTIONS;
         for pattern in &self.config.denied_paths {
             let pattern_glob = to_glob_form(pattern);
             let glob_pattern = glob::Pattern::new(&pattern_glob)?;
+            let stripped_dot_pattern = pattern_glob
+                .strip_prefix("./")
+                .and_then(|s| glob::Pattern::new(s).ok());
 
             if glob_pattern.matches_with(&canonical_glob, deny_opts) {
                 return Err(SelfwareError::Safety(SafetyError::PathDeniedPattern {
@@ -743,6 +807,17 @@ impl PathValidator {
                 return Err(SelfwareError::Safety(SafetyError::PathDeniedPattern {
                     pattern: pattern.clone(),
                 }));
+            }
+            if let Some(ref rel) = rel_canonical_glob {
+                if glob_pattern.matches_with(rel, deny_opts)
+                    || stripped_dot_pattern
+                        .as_ref()
+                        .is_some_and(|p| p.matches_with(rel, deny_opts))
+                {
+                    return Err(SelfwareError::Safety(SafetyError::PathDeniedPattern {
+                        pattern: pattern.clone(),
+                    }));
+                }
             }
 
             // Also check components for filename-only patterns like ".env".
@@ -758,6 +833,32 @@ impl PathValidator {
                         }));
                     }
                 }
+            }
+        }
+
+        // Reject case-insensitive private discovery components (`.claude`, `.codex`,
+        // `.agents`, `.qwen`, `.superpowers`, `.git`, `.selfware`) across caller input,
+        // lexical path, and canonical path.
+        // Narrow carve-outs:
+        // 1. `allow_tool_results_read`: read-only inspection of spilled tool outputs
+        //    inside `<workspace>/.selfware/tool_results/**` (exact lowercase, no `..`,
+        //    within `original_parent`, and containing no nested private components).
+        // 2. `allow_new_git_dir`: directory creation (`mkdir .git`, `mkdir -p sub/.git`)
+        //    whose ONLY private component is a non-existent final lowercase `.git`.
+        let has_parent_traversal = path_buf
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        let tool_results_carve_out_eligible =
+            allow_tool_results_read && !has_parent_traversal && is_within_working_dir;
+        for probe in [path_buf, lexical.as_path(), canonical.as_path()] {
+            if path_has_forbidden_private_discovery_component(
+                probe,
+                tool_results_carve_out_eligible,
+                allow_new_git_dir,
+            ) {
+                return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                    path: path.to_string(),
+                }));
             }
         }
 
@@ -957,6 +1058,51 @@ impl PathValidator {
             return Err(not_regular_error(&target, &meta));
         }
 
+        // Refuse files with multiple hard links (`nlink != 1`) so an in-workspace
+        // hard link to `.env`, `.git/config`, `.claude/...`, or an out-of-workspace
+        // file cannot be read through an allowed pathname.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 {
+                return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                    path: format!(
+                        "{} (refusing regular file with multiple hard links: nlink={})",
+                        target.display(),
+                        meta.nlink()
+                    ),
+                }));
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::mem::MaybeUninit;
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::Storage::FileSystem::{
+                GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+                FILE_ATTRIBUTE_REPARSE_POINT,
+            };
+
+            let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+            let ok = unsafe {
+                GetFileInformationByHandle(file.as_raw_handle() as HANDLE, info.as_mut_ptr())
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let info = unsafe { info.assume_init() };
+            if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks != 1
+            {
+                return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                    path: format!(
+                        "{} (refusing reparse point or multiply-linked file)",
+                        target.display()
+                    ),
+                }));
+            }
+        }
+
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -997,7 +1143,7 @@ impl PathValidator {
         path: &str,
         create: bool,
     ) -> Result<(std::fs::File, std::ffi::OsString)> {
-        self.validate(path)?;
+        self.validate_for_write(path)?;
         let target = self.absolute(path);
         if target
             .file_name()
@@ -1011,7 +1157,7 @@ impl PathValidator {
         #[cfg(test)]
         run_after_lexical_validate_hook();
         open_parent_dir_fd(&target, create, &|real: &Path| {
-            self.validate(&real.to_string_lossy())
+            self.validate_for_write(&real.to_string_lossy())
         })
     }
 

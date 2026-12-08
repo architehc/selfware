@@ -182,18 +182,21 @@ impl Tool for GraphSummaryTool {
 }
 
 fn build_summary(index: &GraphIndex, root: &Path, budget: usize) -> Value {
-    let render = |outline: &str, hotspots: &[Value], clusters: &[Value]| {
-        json!({
-            "outline": outline,
-            "hotspots": hotspots,
-            "clusters": clusters,
-        })
-        .to_string()
-    };
+    let render =
+        |outline: &str, hotspots: &[Value], clusters: &[Value], total_code_nodes: usize| {
+            json!({
+                "outline": outline,
+                "hotspots": hotspots,
+                "total_code_nodes": total_code_nodes,
+                "clusters": clusters,
+            })
+            .to_string()
+        };
     let packed = pack_summary_sections(index, budget, render);
     let mut payload = Map::new();
     payload.insert("outline".into(), json!(packed.outline));
     payload.insert("hotspots".into(), Value::Array(packed.hotspots));
+    payload.insert("total_code_nodes".into(), json!(packed.total_code_nodes));
     payload.insert("clusters".into(), Value::Array(packed.clusters));
     respond(
         index,
@@ -210,6 +213,7 @@ fn build_summary(index: &GraphIndex, root: &Path, budget: usize) -> Value {
 struct PackedSummary {
     outline: String,
     hotspots: Vec<Value>,
+    total_code_nodes: usize,
     clusters: Vec<Value>,
     truncated: bool,
     dropped: Map<String, Value>,
@@ -218,22 +222,22 @@ struct PackedSummary {
 /// Greedy packer behind both summary renderings: outline always ships, then
 /// hotspot rows, then cluster rollups. The first row that would push the
 /// *measured* rendered size over `budget` stops its section and everything
-/// after it is reported as dropped. `render` decides the output shape (JSON
-/// for the tool, compact text for the injection note) so both callers pack
-/// against the same measured cost they actually ship.
+/// after it is reported as dropped. Even when all `SUMMARY_HOTSPOTS` rows fit
+/// in `budget`, any code nodes past `SUMMARY_HOTSPOTS` are reported in
+/// `dropped.hotspots` with `truncated = true`.
 fn pack_summary_sections(
     index: &GraphIndex,
     budget: usize,
-    render: impl Fn(&str, &[Value], &[Value]) -> String,
+    render: impl Fn(&str, &[Value], &[Value], usize) -> String,
 ) -> PackedSummary {
     let outline = taxonomy_outline(&index.graph);
-    let hotspot_rows: Vec<Value> = index
-        .hotspots(
-            Metric::Tokens,
-            Some(NodeLayer::Code),
-            None,
-            SUMMARY_HOTSPOTS,
-        )
+    let (hotspot_nodes, code_hotspots_total) = index.hotspots_with_total(
+        Metric::Tokens,
+        Some(NodeLayer::Code),
+        None,
+        SUMMARY_HOTSPOTS,
+    );
+    let hotspot_rows: Vec<Value> = hotspot_nodes
         .iter()
         .map(|node| {
             json!({
@@ -257,41 +261,43 @@ fn pack_summary_sections(
         })
         .collect();
 
-    let hotspot_rows_total = hotspot_rows.len();
     let cluster_rows_total = cluster_rows.len();
     let mut kept_hotspots: Vec<Value> = Vec::new();
     let mut kept_clusters: Vec<Value> = Vec::new();
-    let mut truncated = false;
+    let mut budget_exhausted = false;
     for row in hotspot_rows {
         kept_hotspots.push(row);
         if crate::token_count::estimate_content_tokens(&render(
             &outline,
             &kept_hotspots,
             &kept_clusters,
+            code_hotspots_total,
         )) > budget
         {
             kept_hotspots.pop();
-            truncated = true;
+            budget_exhausted = true;
             break;
         }
     }
-    if !truncated {
+    if !budget_exhausted {
         for row in cluster_rows {
             kept_clusters.push(row);
             if crate::token_count::estimate_content_tokens(&render(
                 &outline,
                 &kept_hotspots,
                 &kept_clusters,
+                code_hotspots_total,
             )) > budget
             {
                 kept_clusters.pop();
-                truncated = true;
+                budget_exhausted = true;
                 break;
             }
         }
     }
-    let dropped_hotspots = hotspot_rows_total.saturating_sub(kept_hotspots.len());
+    let dropped_hotspots = code_hotspots_total.saturating_sub(kept_hotspots.len());
     let dropped_clusters = cluster_rows_total.saturating_sub(kept_clusters.len());
+    let truncated = budget_exhausted || dropped_hotspots > 0 || dropped_clusters > 0;
     let mut dropped = Map::new();
     if dropped_hotspots > 0 {
         dropped.insert("hotspots".into(), json!(dropped_hotspots));
@@ -302,6 +308,7 @@ fn pack_summary_sections(
     PackedSummary {
         outline,
         hotspots: kept_hotspots,
+        total_code_nodes: code_hotspots_total,
         clusters: kept_clusters,
         truncated,
         dropped,
@@ -318,46 +325,52 @@ const L0_NOTE_BUDGET: usize = 1500;
 /// here (only `selfware self-evolve` builds it).
 pub fn graph_summary_note(root: &Path) -> Option<String> {
     let index = shared_graph_index(root).ok()?;
-    let text_render = |outline: &str, hotspots: &[Value], clusters: &[Value]| {
-        let mut out = outline.to_string();
-        if !hotspots.is_empty() {
-            out.push_str("\n\nHotspots (tokens): ");
-            out.push_str(
-                &hotspots
-                    .iter()
-                    .map(|row| {
-                        format!(
-                            "{} ({})",
-                            crate::safety::source_context::quote_untrusted_label(
-                                row["id"].as_str().unwrap_or("?")
-                            ),
-                            row["tokens"]
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
-        }
-        if !clusters.is_empty() {
-            out.push_str("\nClusters: ");
-            out.push_str(
-                &clusters
-                    .iter()
-                    .map(|row| {
-                        format!(
-                            "{} {} tok",
-                            row["cluster"].as_str().unwrap_or("?"),
-                            row["tokens"]
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
-        }
-        out
-    };
+    let text_render =
+        |outline: &str, hotspots: &[Value], clusters: &[Value], _total_code_nodes: usize| {
+            let mut out = outline.to_string();
+            if !hotspots.is_empty() {
+                out.push_str("\n\nHotspots (tokens): ");
+                out.push_str(
+                    &hotspots
+                        .iter()
+                        .map(|row| {
+                            format!(
+                                "{} ({})",
+                                crate::safety::source_context::quote_untrusted_label(
+                                    row["id"].as_str().unwrap_or("?")
+                                ),
+                                row["tokens"]
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+            }
+            if !clusters.is_empty() {
+                out.push_str("\nClusters: ");
+                out.push_str(
+                    &clusters
+                        .iter()
+                        .map(|row| {
+                            format!(
+                                "{} {} tok",
+                                row["cluster"].as_str().unwrap_or("?"),
+                                row["tokens"]
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+            }
+            out
+        };
     let packed = pack_summary_sections(&index, L0_NOTE_BUDGET, text_render);
-    let summary_text = text_render(&packed.outline, &packed.hotspots, &packed.clusters);
+    let summary_text = text_render(
+        &packed.outline,
+        &packed.hotspots,
+        &packed.clusters,
+        packed.total_code_nodes,
+    );
     let mut note = format!(
         "<selfware_context_note kind=graph_summary content_revision={} built_at={}>\n{}\n",
         index.revision,
@@ -366,8 +379,9 @@ pub fn graph_summary_note(root: &Path) -> Option<String> {
     );
     if packed.truncated {
         note.push_str(&format!(
-            "(packed to the {}-token budget; dropped: {})\n",
+            "(packed to the {}-token budget / top-{} hotspot cap; dropped: {})\n",
             L0_NOTE_BUDGET,
+            SUMMARY_HOTSPOTS,
             Value::Object(packed.dropped)
         ));
     }
@@ -464,8 +478,9 @@ impl Tool for HotspotsTool {
         let root = self.root.clone();
         run_blocking(move || {
             let index = shared_graph_index(&root)?;
-            let rows: Vec<Value> = index
-                .hotspots(metric, layer, exclude_prefix.as_deref(), k)
+            let (nodes, total_matching) =
+                index.hotspots_with_total(metric, layer, exclude_prefix.as_deref(), k);
+            let rows: Vec<Value> = nodes
                 .iter()
                 .map(|node| {
                     json!({
@@ -479,16 +494,30 @@ impl Tool for HotspotsTool {
                     })
                 })
                 .collect();
+            let dropped_count = total_matching.saturating_sub(rows.len());
+            let mut dropped = Map::new();
+            if dropped_count > 0 {
+                dropped.insert("hotspots".into(), json!(dropped_count));
+            }
             let mut payload = Map::new();
             payload.insert("metric".into(), json!(format!("{metric:?}").to_lowercase()));
             if let Some(prefix) = &exclude_prefix {
                 payload.insert("exclude_prefix".into(), json!(prefix));
             }
             payload.insert("k".into(), json!(rows.len()));
+            payload.insert("total_matching".into(), json!(total_matching));
             payload.insert("rows".into(), Value::Array(rows));
-            // Self-bounding output (k rows): no budget enforced, so the
-            // measured cost is reported as its own budget.
-            Ok(respond(&index, &root, payload, None, false, json!({})))
+            // Self-bounding output (k rows): no token budget enforced, so the
+            // measured cost is reported as its own budget while k-capping is
+            // reported honestly via `truncated` and `dropped.hotspots`.
+            Ok(respond(
+                &index,
+                &root,
+                payload,
+                None,
+                dropped_count > 0,
+                Value::Object(dropped),
+            ))
         })
         .await
     }
@@ -693,9 +722,17 @@ fn build_pack(
             .then_with(|| left.0.id.cmp(&right.0.id))
     });
 
+    let positive_seeds: Vec<(&crate::evolve::Node, f64)> = scored
+        .into_iter()
+        .filter(|(node, _)| lexical_hits(node, &terms) > 0)
+        .collect();
+    let total_positive_seed_matches = positive_seeds.len();
+
     let mut selections: Vec<Selection> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for (node, _) in scored.iter().take(SEED_COUNT) {
+    let mut seeds_selected = 0usize;
+    for (node, _) in positive_seeds.iter().take(SEED_COUNT) {
+        seeds_selected += 1;
         seen.insert(node.id.clone());
         selections.push(Selection {
             id: node.id.clone(),
@@ -704,6 +741,16 @@ fn build_pack(
             edge_type: None,
             direction: None,
         });
+    }
+    let mut seed_cap_drops: Vec<Value> = Vec::new();
+    for (node, _) in positive_seeds.iter().skip(SEED_COUNT) {
+        seed_cap_drops.push(json!({
+            "id": node.id,
+            "role": "seed",
+            "reason": format!(
+                "seed cap ({SEED_COUNT}) reached; positive lexical match omitted from seed expansion"
+            ),
+        }));
     }
     let seed_ids: Vec<String> = selections.iter().map(|s| s.id.clone()).collect();
     for seed in &seed_ids {
@@ -802,6 +849,7 @@ fn build_pack(
     let mut included: Vec<String> = Vec::new();
     let mut dropped_detail: Vec<Value> = Vec::new();
     let mut truncated = false;
+    let mut dropped_unreadable_or_error = false;
     let mut cheapest_cost: Option<usize> = None;
     for selection in &selections {
         if truncated {
@@ -815,6 +863,7 @@ fn build_pack(
         let content = match content_for(selection) {
             Ok(content) => content,
             Err(why) => {
+                dropped_unreadable_or_error = true;
                 dropped_detail.push(json!({
                     "id": selection.id,
                     "role": selection.role,
@@ -858,6 +907,22 @@ fn build_pack(
         included.push(selection.id.clone());
     }
 
+    let dropped_seeds_by_cap = total_positive_seed_matches.saturating_sub(seeds_selected);
+    dropped_detail.extend(seed_cap_drops);
+
+    let positive_seeds_packed = documents
+        .iter()
+        .filter(|doc| {
+            doc.get("role").and_then(|r| r.as_str()) == Some("seed")
+                && doc
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|id| index.node(id))
+                    .is_some_and(|node| lexical_hits(node, &terms) > 0)
+        })
+        .count();
+    let dropped_seeds = total_positive_seed_matches.saturating_sub(positive_seeds_packed);
+
     let total_tokens: usize = documents
         .iter()
         .filter_map(|d| d.get("tokens").and_then(|t| t.as_u64()))
@@ -878,20 +943,32 @@ fn build_pack(
             + 1;
         dropped_counts.insert(role.to_string(), json!(count));
     }
+    if dropped_seeds > 0 {
+        dropped_counts.insert("seeds".into(), json!(dropped_seeds));
+    }
 
     let mut payload = Map::new();
     let fits = !documents.is_empty();
+    let effective_truncated =
+        truncated || dropped_unreadable_or_error || dropped_seeds_by_cap > 0 || dropped_seeds > 0;
     payload.insert("fits".into(), json!(fits));
     if !fits {
-        // Nothing fit the budget — say so and name the cheapest seed's
-        // measured cost instead of silently shipping an empty pack.
+        // Nothing fit the budget (or no selected file could be read/projected) —
+        // say so and name the cheapest seed's measured cost when available.
         payload.insert("cheapest_cost_tokens".into(), json!(cheapest_cost));
-        payload.insert(
-            "note".into(),
-            json!("no selected document fits the token budget"),
-        );
+        let note = if cheapest_cost.is_none() && dropped_unreadable_or_error {
+            "no selected document could be read or projected"
+        } else {
+            "no selected document fits the token budget"
+        };
+        payload.insert("note".into(), json!(note));
     }
     payload.insert("detail".into(), json!(detail));
+    payload.insert(
+        "total_positive_seed_matches".into(),
+        json!(total_positive_seed_matches),
+    );
+    payload.insert("seeds_selected".into(), json!(seeds_selected));
     payload.insert("included".into(), json!(included));
     payload.insert("documents".into(), Value::Array(documents));
     payload.insert("total_tokens".into(), json!(total_tokens));
@@ -902,7 +979,7 @@ fn build_pack(
         root,
         payload,
         Some(budget),
-        truncated,
+        effective_truncated,
         Value::Object(dropped_counts),
     ))
 }
@@ -1297,9 +1374,32 @@ impl Tool for TestMapTool {
                     .chain(mirror_tests.iter())
                     .filter_map(|row| row["path"].as_str().map(String::from))
                     .collect();
-                payload.insert(
-                    "symbol_tests".into(),
-                    Value::Array(symbol_tests_for(&root, node, &linked_paths)),
+                let (symbol_tests, unreadable_files, unparsed_fn_lines) =
+                    symbol_tests_for(&root, node, &linked_paths);
+                payload.insert("symbol_tests".into(), Value::Array(symbol_tests));
+                if unreadable_files > 0 {
+                    payload.insert("unreadable_test_files".into(), json!(unreadable_files));
+                }
+                if unparsed_fn_lines > 0 {
+                    payload.insert("unparsed_test_fn_lines".into(), json!(unparsed_fn_lines));
+                }
+            }
+            let unreadable_test_files = payload
+                .get("unreadable_test_files")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let unparsed_test_fn_lines = payload
+                .get("unparsed_test_fn_lines")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let mut dropped = Map::new();
+            if unreadable_test_files > 0 {
+                dropped.insert("unreadable_test_files".into(), json!(unreadable_test_files));
+            }
+            if unparsed_test_fn_lines > 0 {
+                dropped.insert(
+                    "unparsed_test_fn_lines".into(),
+                    json!(unparsed_test_fn_lines),
                 );
             }
             payload.insert("tests".into(), Value::Array(tests));
@@ -1309,7 +1409,14 @@ impl Tool for TestMapTool {
             }
             payload.insert("inline".into(), inline);
             payload.insert("also_run".into(), Value::Array(also_run));
-            Ok(respond(&index, &root, payload, None, false, json!({})))
+            Ok(respond(
+                &index,
+                &root,
+                payload,
+                None,
+                unreadable_test_files > 0 || unparsed_test_fn_lines > 0,
+                Value::Object(dropped),
+            ))
         })
         .await
     }
@@ -1323,9 +1430,15 @@ impl Tool for TestMapTool {
 /// `test_<name>`, `<name>_test`, or any test fn named after it. Scans only
 /// the test files already linked to the parent (bounded, honest about the
 /// name-match heuristic via `source: "name_match"`).
-fn symbol_tests_for(root: &Path, symbol: &Node, linked_paths: &[String]) -> Vec<Value> {
+fn symbol_tests_for(
+    root: &Path,
+    symbol: &Node,
+    linked_paths: &[String],
+) -> (Vec<Value>, usize, usize) {
     let name = symbol.id.rsplit("::").next().unwrap_or(&symbol.id);
     let mut out = Vec::new();
+    let mut unreadable_files = 0usize;
+    let mut unparsed_fn_lines = 0usize;
     let mut seen = std::collections::HashSet::new();
     for rel in linked_paths {
         if !seen.insert(rel.clone()) {
@@ -1335,33 +1448,31 @@ fn symbol_tests_for(root: &Path, symbol: &Node, linked_paths: &[String]) -> Vec<
             &root.join(rel),
             crate::tools::file::MAX_SOURCE_READ_SIZE,
         ) else {
+            unreadable_files += 1;
             continue;
         };
-        for (index, line) in content.lines().enumerate() {
-            let trimmed = line.trim();
-            let Some(rest) = trimmed
-                .strip_prefix("fn ")
-                .or_else(|| trimmed.strip_prefix("pub fn "))
-                .or_else(|| trimmed.strip_prefix("async fn "))
-                .or_else(|| trimmed.strip_prefix("pub async fn "))
-            else {
-                continue;
-            };
-            let ident: String = rest
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            if ident.contains(name) {
-                out.push(json!({
-                    "fn": ident,
-                    "file": rel,
-                    "line": index + 1,
-                    "source": "name_match",
-                }));
+        let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
+            &content,
+            crate::tools::introspect::parser::Language::Rust,
+        );
+        for (index, masked_line) in masked.lines().enumerate() {
+            if let Some(ident) =
+                crate::tools::introspect::parser::extract_rust_fn_decl_name(masked_line)
+            {
+                if ident.contains(name) {
+                    out.push(json!({
+                        "fn": ident,
+                        "file": rel,
+                        "line": index + 1,
+                        "source": "name_match",
+                    }));
+                }
+            } else if crate::tools::introspect::parser::line_has_unparsed_rust_fn(masked_line) {
+                unparsed_fn_lines = unparsed_fn_lines.saturating_add(1);
             }
         }
     }
-    out
+    (out, unreadable_files, unparsed_fn_lines)
 }
 
 /// Mirror-tree test probe: the repo's `#[path]` test convention maps/// `src/a/b.rs` (or `src/a/b/mod.rs`) to `tests/unit/a/b/*` with node ids
@@ -1470,7 +1581,7 @@ impl Tool for CyclesTool {
         let root = self.root.clone();
         run_blocking(move || {
             let index = shared_graph_index(&root)?;
-            let cycles = index.dependency_cycles(k);
+            let (cycles, total_cycles) = index.dependency_cycles_with_total(k);
             let rows: Vec<Value> = cycles
                 .iter()
                 .map(|path| {
@@ -1498,11 +1609,24 @@ impl Tool for CyclesTool {
                     })
                 })
                 .collect();
+            let dropped_count = total_cycles.saturating_sub(rows.len());
+            let mut dropped = Map::new();
+            if dropped_count > 0 {
+                dropped.insert("cycles".into(), json!(dropped_count));
+            }
             let mut payload = Map::new();
             payload.insert("count".into(), json!(rows.len()));
+            payload.insert("total_cycles".into(), json!(total_cycles));
             payload.insert("k".into(), json!(k));
             payload.insert("rows".into(), Value::Array(rows));
-            Ok(respond(&index, &root, payload, None, false, json!({})))
+            Ok(respond(
+                &index,
+                &root,
+                payload,
+                None,
+                dropped_count > 0,
+                Value::Object(dropped),
+            ))
         })
         .await
     }

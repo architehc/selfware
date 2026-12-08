@@ -37,7 +37,7 @@ agents:
       Overall assessment
       
       ## Detailed Findings
-      ### [SEVERITY] File:Line - Issue
+      ### [CRITICAL|HIGH|MEDIUM|LOW] File:Line - Issue
       Description
       Suggested fix:
       ```code
@@ -48,10 +48,11 @@ agents:
       | Dimension | Score | Notes |
       
       ## Action Required
-      - [ ] Fix [CRITICAL] issues
-      - [ ] Address [HIGH] issues
-      - [ ] Consider [MEDIUM/LOW] suggestions
+      - [ ] Fix critical severity issues (if any)
+      - [ ] Address high severity issues (if any)
+      - [ ] Consider medium/low suggestions
       ```
+      Use the exact severity tags `[CRITICAL]`, `[HIGH]`, `[MEDIUM]`, or `[LOW]` (never emit the literal `[CRITICAL]` tag when reporting zero critical findings; if clean, write `✅ No critical issues identified`).
     tools:
       - file_read
       - git_diff
@@ -85,13 +86,14 @@ agents:
       10. Insufficient Logging
       
       For each finding:
-      - Severity: Critical / High / Medium / Low
+      - ### [CRITICAL|HIGH|MEDIUM|LOW] File:Line - Issue
       - OWASP category
       - Concrete exploit scenario
       - Exact file and line
       - Remediation code
       
-      If no issues found: "✅ No security issues identified"
+      If no issues found: "✅ No critical issues or security vulnerabilities identified"
+      (never emit the literal "[CRITICAL]" tag when reporting zero critical findings)
     tools:
       - file_read
       - git_diff
@@ -160,6 +162,7 @@ agents:
       - Missing test scenarios
       - Tests that should be added
       - Tests that are too brittle
+      - End with "TEST_REVIEW_VERDICT: PASS" when test coverage is adequate, or "TEST_REVIEW_VERDICT: FAIL" when required tests are missing.
     tools:
       - file_read
       - git_diff
@@ -215,7 +218,8 @@ workflows:
           condition:
             language: rust
             content: |
-              // Block if critical security issues found
+              // Block if security_review is missing/empty or any [CRITICAL] finding is present
+              !args.security_review.is_empty() &&
               !args.security_review.contains("[CRITICAL]")
           on_violation: block
 
@@ -240,25 +244,55 @@ state:
       description: "Review approval status"
       default: false
 
+    - name: tests_verified
+      type: boolean
+      description: "Whether required test coverage for the reviewed change was verified"
+      default: false
+
+    - name: diff_stats
+      type: object
+      description: "Measured diff statistics for the reviewed change (must not default lines_added to 0)"
+
 guardrails:
-  - name: block_if_critical_security
+  - name: block_critical_security_agent_output
     type: post_agent
     condition:
       language: rust
       content: |
-        // Block merge if critical security issues
-        let has_critical = args.agent_outputs.security_review
-          .map_or(false, |r| r.contains("[CRITICAL]"));
-        !has_critical
+        // Immediately block when security_reviewer returns empty output or any [CRITICAL] finding
+        if args.agent_name == "security_reviewer" {
+          !args.output.is_empty() && !args.output.contains("[CRITICAL]")
+        } else {
+          true
+        }
+    on_violation: block
+
+  - name: block_if_critical_security
+    type: post_workflow
+    condition:
+      language: rust
+      content: |
+        // Fail closed if security_review is missing on workflows that require it, or if [CRITICAL] appears
+        if args.workflow_name == "quick_review" {
+          !args.state.staff_review.is_empty() && !args.state.staff_review.contains("[CRITICAL]")
+        } else {
+          !args.state.security_review.is_empty() && !args.state.security_review.contains("[CRITICAL]")
+        }
     on_violation: block
   
   - name: require_tests_for_new_code
-    type: post_agent
+    type: post_workflow
     condition:
       language: rust
       content: |
-        // Require tests if code was added
-        let has_new_code = args.diff_stats.lines_added > 50;
-        let has_test_review = args.agent_outputs.contains_key("test_review");
-        !has_new_code || has_test_review
-    on_violation: warn
+        // Require either a measured small diff (<= 50 lines) or an explicit passing test-review verdict
+        if args.workflow_name == "full_review" {
+          let small_measured_diff = args.diff_stats.lines_added <= 50;
+          let verified_tests = args.state.tests_verified == true ||
+            (args.state.test_review.matches("(?m)^\\s*TEST_REVIEW_VERDICT:\\s*PASS\\s*$") &&
+             !args.state.test_review.contains("TEST_REVIEW_VERDICT: FAIL"));
+          small_measured_diff || verified_tests
+        } else {
+          true
+        }
+    on_violation: block

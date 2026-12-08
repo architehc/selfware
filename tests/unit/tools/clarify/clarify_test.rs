@@ -334,3 +334,58 @@ fn polled_fd_reads_single_line_without_consuming_subsequent_buffered_line() {
     };
     assert_eq!(&remainder[..rem_n as usize], b"/status\n");
 }
+
+#[test]
+fn clarify_event_preserves_multiline_paste_until_enter() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    let mut buf = String::new();
+    let mut out = Vec::new();
+
+    // Paste with CRLF, CR, tabs, and trailing newline must NOT submit/truncate on first \n/\r
+    let paste = Event::Paste("line 1\r\nline 2\rline 3\tindented\n".into());
+    assert_eq!(
+        handle_clarify_event(paste, &mut buf, &mut out).unwrap(),
+        ClarifyInputAction::Continue
+    );
+    assert_eq!(buf, "line 1\nline 2\nline 3\tindented");
+
+    // Shift+Enter & Ctrl+J insert newline
+    assert_eq!(
+        handle_clarify_event(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            &mut buf,
+            &mut out
+        )
+        .unwrap(),
+        ClarifyInputAction::Continue
+    );
+    assert_eq!(
+        handle_clarify_event(
+            Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)),
+            &mut buf,
+            &mut out
+        )
+        .unwrap(),
+        ClarifyInputAction::Continue
+    );
+    assert_eq!(buf, "line 1\nline 2\nline 3\tindented\n\n");
+
+    // Enter submits full multiline answer
+    let submit = handle_clarify_event(
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        &mut buf,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(
+        submit,
+        ClarifyInputAction::Submit("line 1\nline 2\nline 3\tindented\n\n".into())
+    );
+    if let ClarifyInputAction::Submit(ans) = submit {
+        assert_eq!(
+            normalize_clarification_answer(&ans),
+            serde_json::json!({ "answer": "line 1\nline 2\nline 3\tindented" })
+        );
+    }
+}

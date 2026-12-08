@@ -1055,3 +1055,13 @@ fn final_answer_suppresses_markup_only_response() {
     let visible = crate::agent::visible_response_text(markup);
     assert!(visible.trim().is_empty());
 }
+
+#[test]
+fn restore_terminal_before_exit_resets_tui_flag_cleanly() {
+    set_tui_active(true);
+    restore_terminal_before_exit();
+    assert!(!is_tui_active());
+
+    restore_terminal_before_exit();
+    assert!(!is_tui_active());
+}

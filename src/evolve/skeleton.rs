@@ -298,7 +298,12 @@ pub fn extract_symbol_source(content: &str, symbol: &str) -> Option<(usize, usiz
         SkeletonItem::Const { name, line, .. } if name == symbol => Some(*line),
         // An impl block answers to its type name: `impl Agent for Foo` is `Foo`.
         SkeletonItem::Impl { target, line, .. }
-            if target == symbol || target.split_whitespace().last() == Some(symbol) =>
+            if target == symbol
+                || target
+                    .split_whitespace()
+                    .last()
+                    .map(|last| last.split('<').next().unwrap_or(last))
+                    == Some(symbol) =>
         {
             Some(*line)
         }
@@ -420,27 +425,12 @@ fn capture_signature(lines: &[&str], start: usize) -> String {
 }
 
 fn is_fn_line(line: &str) -> bool {
-    let rest = strip_visibility(line);
-    rest.starts_with("fn ")
-        || rest.starts_with("async fn ")
-        || rest.starts_with("unsafe fn ")
-        || rest.starts_with("const fn ")
+    crate::tools::introspect::parser::extract_rust_fn_decl_name(line).is_some()
 }
 
 fn extract_fn_name(line: &str) -> String {
-    // Find "fn " and extract the name before '(' or '<'. Search the
-    // visibility-stripped line so a `pub(in ...)` scope can't shadow the
-    // real `fn` keyword.
-    let line = strip_visibility(line);
-    if let Some(fn_idx) = line.find("fn ") {
-        let after_fn = &line[fn_idx + 3..];
-        let end = after_fn
-            .find(|c: char| ['(', '<', ' '].contains(&c))
-            .unwrap_or(after_fn.len());
-        after_fn[..end].to_string()
-    } else {
-        "?".to_string()
-    }
+    crate::tools::introspect::parser::extract_rust_fn_decl_name(line)
+        .unwrap_or_else(|| "?".to_string())
 }
 
 fn is_struct_line(line: &str) -> bool {
@@ -451,12 +441,53 @@ fn is_enum_line(line: &str) -> bool {
     strip_visibility(line).starts_with("enum ")
 }
 
+fn strip_trait_qualifiers(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        let mut stripped = false;
+        for kw in ["unsafe", "auto"] {
+            if let Some(after) = s.strip_prefix(kw) {
+                if after.starts_with(char::is_whitespace) {
+                    s = after.trim_start();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    s
+}
+
+fn strip_impl_qualifiers(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        let mut stripped = false;
+        for kw in ["default", "unsafe"] {
+            if let Some(after) = s.strip_prefix(kw) {
+                if after.starts_with(char::is_whitespace) {
+                    s = after.trim_start();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    s
+}
+
 fn is_trait_line(line: &str) -> bool {
-    strip_visibility(line).starts_with("trait ")
+    strip_trait_qualifiers(strip_visibility(line)).starts_with("trait ")
 }
 
 fn is_impl_line(line: &str) -> bool {
-    line.starts_with("impl ") || line.starts_with("impl<")
+    let rest = strip_impl_qualifiers(line);
+    rest.starts_with("impl ") || rest.starts_with("impl<")
 }
 
 fn extract_name_after(line: &str, keyword: &str) -> String {
@@ -502,19 +533,25 @@ fn extract_const_parts(line: &str) -> (String, String) {
 }
 
 fn extract_impl_target(line: &str) -> String {
-    // "impl<T> Agent for Foo {" → "Agent for Foo"
+    // "impl<T: AsRef<str>> Agent for Foo<T> {" → "Agent for Foo<T>"
+    // "unsafe impl<T> Send for Foo<T> {" → "Send for Foo<T>"
     // "impl Agent {" → "Agent"
-    let after_impl = if let Some(rest) = line.strip_prefix("impl<") {
-        // Skip generic params.
-        if let Some(gt_pos) = rest.find('>') {
-            &rest[gt_pos + 1..]
+    let rest = strip_impl_qualifiers(line);
+    let after_impl = if let Some(after_kw) = rest.strip_prefix("impl") {
+        let trimmed = after_kw.trim_start();
+        if trimmed.starts_with('<') {
+            if let Some(after_gen) =
+                crate::tools::introspect::parser::scan_balanced_angle(trimmed, 0)
+            {
+                &trimmed[after_gen..]
+            } else {
+                trimmed
+            }
         } else {
-            rest
+            trimmed
         }
-    } else if let Some(rest) = line.strip_prefix("impl ") {
-        rest
     } else {
-        &line[5..]
+        rest
     };
 
     after_impl

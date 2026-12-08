@@ -9,7 +9,7 @@
 //! Retrieval uses setup documentation bundled with the binary, never
 //! documentation from the current checkout.
 
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -368,11 +368,7 @@ fn build_boot_chat_environment_from_parts_with_capabilities(
         let Some(spec) = model::find_boot_model_spec(id) else {
             continue;
         };
-        let context_length = if spec.id == model::SHIPPED_BOOT_MODEL_ID {
-            model::FUNCTIONGEMMA_CTX_32K
-        } else {
-            model::resolve_boot_model_context(Some(spec.id), None)
-        };
+        let context_length = model::resolve_boot_model_context(Some(spec.id), None);
         let cached_path = boot_dir.join(spec.file_name);
         let cached_on_disk = !hw.simulated
             && std::fs::symlink_metadata(&cached_path)
@@ -513,13 +509,11 @@ fn classify_cohort_tier_fit(
     if !t.hardware_fits && !t.readiness.ram_ok {
         return CohortFitVerdict::InsufficientMemory;
     }
-    if !t.cached_on_disk {
-        if !t.readiness.disk_measured {
-            return CohortFitVerdict::DiskUnmeasured;
-        }
-        if !t.readiness.disk_ok {
-            return CohortFitVerdict::InsufficientDisk;
-        }
+    if !t.readiness.disk_measured {
+        return CohortFitVerdict::DiskUnmeasured;
+    }
+    if !t.readiness.disk_ok {
+        return CohortFitVerdict::InsufficientDisk;
     }
     if t.hardware_fits {
         CohortFitVerdict::Fits
@@ -689,14 +683,18 @@ pub fn build_hardware_capability_brief(env: &BootChatEnvironment) -> String {
 
     for t in &env.tiers {
         let fit_str = classify_cohort_tier_fit(&env.hw, t).brief_label();
-        let disk_str = if t.cached_on_disk {
-            "cached on disk"
-        } else if !t.readiness.disk_measured {
-            "disk unmeasured"
-        } else if t.readiness.disk_ok {
-            "disk ok"
-        } else {
+        let disk_str = if !t.readiness.disk_measured {
+            if t.cached_on_disk {
+                "cached on disk, disk unmeasured"
+            } else {
+                "disk unmeasured"
+            }
+        } else if !t.readiness.disk_ok {
             "LOW DISK"
+        } else if t.cached_on_disk {
+            "cached on disk"
+        } else {
+            "disk ok"
         };
         let profile_note = match t.spec.id {
             "boot-assistant" => "~150-240 tok/s, 32k ctx (pure-Rust in-process) — setup Q&A, PC discovery, endpoint scouting, routing (not multi-file coding)",
@@ -1002,14 +1000,18 @@ pub fn execute_boot_chat_action(action: BootChatAction, env: &BootChatEnvironmen
                     t.spec.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                     t.readiness.required_ram_mb,
                     t.context_length,
-                    if t.cached_on_disk {
-                        "already cached"
-                    } else if !t.readiness.disk_measured {
-                        "disk unmeasured"
-                    } else if t.readiness.disk_ok {
-                        "disk ready"
-                    } else {
+                    if !t.readiness.disk_measured {
+                        if t.cached_on_disk {
+                            "cached, disk unmeasured"
+                        } else {
+                            "disk unmeasured"
+                        }
+                    } else if !t.readiness.disk_ok {
                         "insufficient free disk"
+                    } else if t.cached_on_disk {
+                        "already cached"
+                    } else {
+                        "disk ready"
                     }
                 ));
             }
@@ -1220,8 +1222,13 @@ pub async fn execute_boot_chat_action_async(
 
 /// Detect direct slash commands in the `boot>` REPL (`/hardware`, `/env`,
 /// `/endpoint`, `/fit`, `/download`, `/capabilities`, `/configure`, `/repair`).
+/// Multiline pastes starting with `/word\n...` are never hijacked as direct
+/// slash commands so full pasted logs/errors reach the assistant intact.
 pub fn detect_direct_boot_chat_command(input: &str) -> Option<BootChatAction> {
     let trimmed = input.trim();
+    if trimmed.contains(['\n', '\r']) {
+        return None;
+    }
     let cmd = trimmed.strip_prefix('/')?;
     let head = cmd.split_whitespace().next().unwrap_or("");
     BootChatAction::from_name(head)
@@ -1414,31 +1421,135 @@ pub fn infer_relevant_actions(question: &str) -> Vec<BootChatAction> {
     actions
 }
 
-/// Parse a native FunctionGemma `<start_function_call>call:NAME{...}<end_function_call>`
-/// invocation from model output if present.
-pub fn parse_functiongemma_tool_call(reply: &str) -> Option<BootChatAction> {
-    if let Some(after_start) = reply.split("<start_function_call>").nth(1) {
-        let inner = after_start
-            .split("<end_function_call>")
-            .next()
-            .unwrap_or(after_start)
-            .trim();
-        let after_call = inner.strip_prefix("call:").unwrap_or(inner);
-        let name = after_call
-            .split(|c: char| c == '{' || c == '(' || c.is_whitespace())
-            .next()
-            .unwrap_or("");
-        if let Some(action) = BootChatAction::from_name(name) {
-            return Some(action);
+/// Structured FunctionGemma boot-chat tool call parsed and validated against
+/// [`crate::safety::functiongemma_guardrail::validate_functiongemma_boot_chat_tool_call`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedBootChatCall {
+    pub action: BootChatAction,
+    pub tool_name: String,
+    pub arguments: serde_json::Value,
+}
+
+fn find_bare_call_ident_bounds(outside: &str) -> Vec<&str> {
+    let bytes = outside.as_bytes();
+    let mut found = Vec::new();
+    for (pos, _) in outside.match_indices("call:") {
+        if pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_') {
+            continue;
+        }
+        let after = &outside[pos + "call:".len()..];
+        let ident_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        if ident_len == 0 {
+            continue;
+        }
+        let ident = &after[..ident_len];
+        found.push(ident);
+    }
+    found
+}
+
+pub(crate) fn contains_bare_functiongemma_call_with_brace(outside: &str) -> bool {
+    let bytes = outside.as_bytes();
+    for (pos, _) in outside.match_indices("call:") {
+        if pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_') {
+            continue;
+        }
+        if outside[..pos].trim_end().ends_with("<start_function_call>") {
+            continue;
+        }
+        let after = &outside[pos + "call:".len()..];
+        let ident_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            .count();
+        if ident_len == 0
+            || !(after.as_bytes()[0].is_ascii_alphabetic() || after.as_bytes()[0] == b'_')
+        {
+            continue;
+        }
+        if after[ident_len..].trim_start().starts_with('{') {
+            return true;
         }
     }
-    for &action in BootChatAction::ALL {
-        let marker = format!("call:{}", action.tool_name());
-        if reply.contains(&marker) {
-            return Some(action);
+    false
+}
+
+/// Parse a native FunctionGemma `<start_function_call>call:NAME{...}<end_function_call>`
+/// invocation (or bare `call:NAME` shorthand outside markdown code spans) from
+/// model output, preserving JSON arguments and failing closed on rejections or
+/// guardrail blocks.
+pub fn parse_functiongemma_boot_call(reply: &str) -> Option<ParsedBootChatCall> {
+    let parsed = crate::tool_parser::parse_tool_calls(reply);
+    if !parsed.tool_calls.is_empty() {
+        let outside_remaining = crate::tool_parser::outside_markdown_code(&parsed.text_content);
+        if contains_bare_functiongemma_call_with_brace(&outside_remaining) {
+            return None;
+        }
+        for call in &parsed.tool_calls {
+            let args_json = call.arguments.to_string();
+            if crate::safety::functiongemma_guardrail::validate_functiongemma_boot_chat_tool_call(
+                &call.tool_name,
+                &args_json,
+            )
+            .is_blocked()
+            {
+                return None;
+            }
+        }
+        let first = parsed.tool_calls.into_iter().next()?;
+        let action = BootChatAction::from_name(&first.tool_name)?;
+        return Some(ParsedBootChatCall {
+            action,
+            tool_name: first.tool_name,
+            arguments: first.arguments,
+        });
+    }
+
+    let outside = crate::tool_parser::outside_markdown_code(reply);
+    if !parsed.rejections.is_empty()
+        || outside.contains("<start_function_call>")
+        || outside.contains("<end_function_call>")
+        || contains_bare_functiongemma_call_with_brace(&outside)
+    {
+        return None;
+    }
+
+    let idents = find_bare_call_ident_bounds(&outside);
+    if idents.is_empty() {
+        return None;
+    }
+    for ident in &idents {
+        if crate::safety::functiongemma_guardrail::validate_functiongemma_boot_chat_tool_call(
+            ident, "{}",
+        )
+        .is_blocked()
+        {
+            return None;
+        }
+    }
+    for ident in idents {
+        if let Some(action) = BootChatAction::ALL
+            .iter()
+            .copied()
+            .find(|a| a.tool_name() == ident)
+        {
+            return Some(ParsedBootChatCall {
+                action,
+                tool_name: ident.to_string(),
+                arguments: serde_json::json!({}),
+            });
         }
     }
     None
+}
+
+/// Parse a native FunctionGemma `<start_function_call>call:NAME{...}<end_function_call>`
+/// invocation from model output if present.
+pub fn parse_functiongemma_tool_call(reply: &str) -> Option<BootChatAction> {
+    parse_functiongemma_boot_call(reply).map(|call| call.action)
 }
 
 /// Extract lowercase keyword tokens (len >= 4, alphanumeric, not stopwords).
@@ -1618,12 +1729,95 @@ pub fn build_hardware_guided_messages(
     body
 }
 
-/// One round-trip against the boot-assistant server; returns the reply text.
-pub async fn ask_once(
+/// An OpenAI `choices[0].message.tool_calls` entry returned by `native_server` or `llama-server`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BootChatToolCall {
+    pub name: String,
+    pub arguments: serde_json::Value,
+    pub raw_arguments: String,
+}
+
+/// Structured chat completion reply inspecting both `message.content` and `message.tool_calls`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BootChatReply {
+    pub content: String,
+    pub tool_calls: Vec<BootChatToolCall>,
+    pub has_explicit_content: bool,
+}
+
+fn parse_openai_message_reply(message: &serde_json::Value) -> BootChatReply {
+    let (content, has_explicit_content) = match message.get("content") {
+        Some(serde_json::Value::String(s)) => (s.trim().to_string(), true),
+        _ => (String::new(), false),
+    };
+    let mut tool_calls = Vec::new();
+    if let Some(arr) = message.get("tool_calls").and_then(|v| v.as_array()) {
+        for call in arr {
+            let Some(func) = call.get("function") else {
+                continue;
+            };
+            let Some(name) = func
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let (raw_arguments, arguments) = match func.get("arguments") {
+                Some(serde_json::Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        ("{}".to_string(), serde_json::json!({}))
+                    } else {
+                        let parsed = serde_json::from_str::<serde_json::Value>(trimmed)
+                            .unwrap_or_else(|_| serde_json::Value::String(s.clone()));
+                        (s.clone(), parsed)
+                    }
+                }
+                Some(other) => (other.to_string(), other.clone()),
+                None => ("{}".to_string(), serde_json::json!({})),
+            };
+            tool_calls.push(BootChatToolCall {
+                name: name.to_string(),
+                arguments,
+                raw_arguments,
+            });
+        }
+    }
+    BootChatReply {
+        content,
+        tool_calls,
+        has_explicit_content,
+    }
+}
+
+fn validate_and_resolve_boot_chat_calls(
+    tool_calls: &[BootChatToolCall],
+) -> std::result::Result<Option<BootChatAction>, String> {
+    if tool_calls.is_empty() {
+        return Ok(None);
+    }
+    for call in tool_calls {
+        if let crate::safety::functiongemma_guardrail::GuardrailVerdict::Block { reason, .. } =
+            crate::safety::functiongemma_guardrail::validate_functiongemma_boot_chat_tool_call(
+                &call.name,
+                &call.raw_arguments,
+            )
+        {
+            return Err(reason);
+        }
+    }
+    Ok(BootChatAction::from_name(&tool_calls[0].name))
+}
+
+/// One round-trip against the boot-assistant server, returning both `message.content`
+/// and OpenAI `message.tool_calls` while rejecting non-neural `StubHarness` replies.
+pub async fn ask_once_structured(
     client: &reqwest::Client,
     base_url: &str,
     body: &serde_json::Value,
-) -> Result<String> {
+) -> Result<BootChatReply> {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let resp = client.post(&url).json(body).send().await?;
     if !resp.status().is_success() {
@@ -1632,14 +1826,53 @@ pub async fn ask_once(
         anyhow::bail!("boot assistant returned HTTP {}: {}", status, text);
     }
     let json: serde_json::Value = resp.json().await?;
-    json.get("choices")
+    if model::is_stub_json_value(&json) {
+        anyhow::bail!("boot assistant returned non-neural StubHarness reply");
+    }
+    let message = json
+        .get("choices")
         .and_then(|c| c.as_array())
         .and_then(|arr| arr.first())
         .and_then(|choice| choice.get("message"))
-        .and_then(|msg| msg.get("content"))
-        .and_then(|c| c.as_str())
-        .map(|s| s.trim().to_string())
-        .context("boot assistant reply had no message content")
+        .context("boot assistant reply had no message")?;
+    let reply = parse_openai_message_reply(message);
+    if !reply.has_explicit_content && reply.tool_calls.is_empty() {
+        anyhow::bail!("boot assistant reply had no message content or tool_calls");
+    }
+    Ok(reply)
+}
+
+/// One round-trip against the boot-assistant server; returns the reply text
+/// (formatting OpenAI `message.tool_calls` into FunctionGemma call markup when
+/// `message.content` is empty).
+pub async fn ask_once(
+    client: &reqwest::Client,
+    base_url: &str,
+    body: &serde_json::Value,
+) -> Result<String> {
+    let reply = ask_once_structured(client, base_url, body).await?;
+    if !reply.content.is_empty() {
+        return Ok(reply.content);
+    }
+    if !reply.tool_calls.is_empty() {
+        let formatted: Vec<String> = reply
+            .tool_calls
+            .iter()
+            .map(|tc| {
+                let args = if tc.raw_arguments.trim().is_empty() {
+                    "{}"
+                } else {
+                    tc.raw_arguments.trim()
+                };
+                format!(
+                    "<start_function_call>call:{}{args}<end_function_call>",
+                    tc.name
+                )
+            })
+            .collect();
+        return Ok(formatted.join("\n"));
+    }
+    Ok(String::new())
 }
 
 fn contains_disallowed_config_fabrication(reply: &str) -> bool {
@@ -1738,29 +1971,26 @@ pub async fn consult_functiongemma_onboarding_advisory(
         .and_then(|arr| arr.first())
         .and_then(|choice| choice.get("message"))?;
 
-    if let Some(tool_name) = message
-        .get("tool_calls")
-        .and_then(|tc| tc.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|call| call.get("function"))
-        .and_then(|f| f.get("name"))
-        .and_then(|n| n.as_str())
-    {
-        if let Some(action) = BootChatAction::from_name(tool_name) {
-            let tool_output = execute_boot_chat_action_async(action, env).await;
-            return Some(format!(
-                "[FunctionGemma tool: {}]\n{}",
-                action.tool_name(),
-                tool_output
-            ));
+    let reply = parse_openai_message_reply(message);
+    if !reply.tool_calls.is_empty() {
+        let outside_content = crate::tool_parser::outside_markdown_code(&reply.content);
+        if contains_bare_functiongemma_call_with_brace(&outside_content) {
+            return None;
         }
+        return match validate_and_resolve_boot_chat_calls(&reply.tool_calls) {
+            Ok(Some(action)) => {
+                let tool_output = execute_boot_chat_action_async(action, env).await;
+                Some(format!(
+                    "[FunctionGemma tool: {}]\n{}",
+                    action.tool_name(),
+                    tool_output
+                ))
+            }
+            _ => None,
+        };
     }
 
-    let raw_content = message
-        .get("content")
-        .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .trim();
+    let raw_content = reply.content.as_str();
 
     if raw_content.is_empty()
         || raw_content.contains("NON-NEURAL OFFLINE STUB")
@@ -1769,13 +1999,23 @@ pub async fn consult_functiongemma_onboarding_advisory(
         return None;
     }
 
-    if let Some(action) = parse_functiongemma_tool_call(raw_content) {
-        let tool_output = execute_boot_chat_action_async(action, env).await;
+    if let Some(parsed_call) = parse_functiongemma_boot_call(raw_content) {
+        let tool_output = execute_boot_chat_action_async(parsed_call.action, env).await;
         return Some(format!(
             "[FunctionGemma tool: {}]\n{}",
-            action.tool_name(),
+            parsed_call.action.tool_name(),
             tool_output
         ));
+    }
+    let outside = crate::tool_parser::outside_markdown_code(raw_content);
+    if !crate::tool_parser::parse_tool_calls(raw_content)
+        .rejections
+        .is_empty()
+        || outside.contains("<start_function_call>")
+        || outside.contains("<end_function_call>")
+        || contains_bare_functiongemma_call_with_brace(&outside)
+    {
+        return None;
     }
 
     if contains_disallowed_config_fabrication(raw_content) {
@@ -1793,6 +2033,55 @@ pub async fn consult_functiongemma_onboarding_advisory(
     } else {
         Some(trimmed.to_string())
     }
+}
+
+fn boot_chat_slash_commands() -> Vec<String> {
+    [
+        "/hardware",
+        "/env",
+        "/endpoint",
+        "/fit",
+        "/download",
+        "/capabilities",
+        "/configure",
+        "/repair",
+        "/quit",
+        "/exit",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn normalize_boot_piped_line(raw: &str) -> String {
+    crate::input::paste::normalize_paste_payload(raw)
+}
+
+fn next_boot_chat_question(
+    editor: Option<&mut crate::input::SelfwareEditor>,
+    stdin: &std::io::Stdin,
+    is_tty: bool,
+) -> Result<Option<String>> {
+    if let Some(ed) = editor {
+        loop {
+            match crate::maybe_block_in_place(|| ed.read_line())? {
+                crate::input::ReadlineResult::Line(s) => return Ok(Some(s)),
+                crate::input::ReadlineResult::Interrupt
+                | crate::input::ReadlineResult::HostCommand(_) => continue,
+                crate::input::ReadlineResult::Eof => return Ok(None),
+            }
+        }
+    }
+
+    if is_tty {
+        print!("boot> ");
+        std::io::stdout().flush()?;
+    }
+    let mut line = String::new();
+    if stdin.lock().read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(normalize_boot_piped_line(&line)))
 }
 
 /// `selfware boot --chat`: probe hardware, boot FunctionGemma 270M in-process
@@ -1837,16 +2126,30 @@ pub async fn run_boot_chat() -> Result<()> {
         .timeout(std::time::Duration::from_secs(120))
         .build()?;
     let stdin = std::io::stdin();
-    let mut line = String::new();
+    let is_tty = stdin.is_terminal();
+    let mut editor = if is_tty {
+        crate::input::SelfwareEditor::with_custom_prompt(
+            crate::input::InputConfig {
+                history_path: None,
+                syntax_highlight: false,
+                show_hints: false,
+                tool_names: Vec::new(),
+                commands: boot_chat_slash_commands(),
+                ..Default::default()
+            },
+            "boot",
+            "> ",
+        )
+        .ok()
+    } else {
+        None
+    };
     let repl_result: Result<()> = async {
         loop {
-            print!("boot> ");
-            std::io::stdout().flush()?;
-            line.clear();
-            if stdin.lock().read_line(&mut line)? == 0 {
+            let Some(raw_line) = next_boot_chat_question(editor.as_mut(), &stdin, is_tty)? else {
                 break; // EOF
-            }
-            let question = line.trim();
+            };
+            let question = raw_line.trim();
             if question.is_empty() {
                 continue;
             }
@@ -1866,29 +2169,58 @@ pub async fn run_boot_chat() -> Result<()> {
 
             let snippet = retrieve_bundled_snippet(question);
             let body = build_hardware_guided_messages(question, snippet.as_deref(), &env);
-            match ask_once(&client, &base_url, &body).await {
+            match ask_once_structured(&client, &base_url, &body).await {
                 Ok(reply) => {
-                    if let Some(action) = parse_functiongemma_tool_call(&reply) {
+                    let resolved_action = if !reply.tool_calls.is_empty() {
+                        match validate_and_resolve_boot_chat_calls(&reply.tool_calls) {
+                            Ok(action) => action,
+                            Err(reason) => {
+                                println!(
+                                    "\n  (boot assistant blocked unsafe tool call: {reason})\n"
+                                );
+                                continue;
+                            }
+                        }
+                    } else {
+                        parse_functiongemma_boot_call(&reply.content).map(|c| c.action)
+                    };
+
+                    if let Some(action) = resolved_action {
                         let tool_output = execute_boot_chat_action_async(action, &env).await;
                         let follow_up_question = format!(
                             "{question}\n\n[FunctionGemma tool `{}` result]\n{tool_output}\n\nSummarize this clearly and concisely for the user.",
                             action.tool_name()
                         );
-                        let follow_body = build_hardware_guided_messages(
+                        let mut follow_body = build_hardware_guided_messages(
                             &follow_up_question,
                             snippet.as_deref(),
                             &env,
                         );
-                        match ask_once(&client, &base_url, &follow_body).await {
-                            Ok(final_reply) if !final_reply.contains("<start_function_call>") => {
-                                println!("\n{final_reply}\n");
+                        follow_body["tool_choice"] = serde_json::json!("none");
+                        match ask_once_structured(&client, &base_url, &follow_body).await {
+                            Ok(final_reply)
+                                if !final_reply.content.is_empty()
+                                    && !final_reply.content.contains("<start_function_call>") =>
+                            {
+                                println!(
+                                    "\n{}\n",
+                                    crate::output::live::escape_controls(&final_reply.content)
+                                );
                             }
                             _ => {
-                                println!("\n{tool_output}\n");
+                                println!(
+                                    "\n{}\n",
+                                    crate::output::live::escape_controls(&tool_output)
+                                );
                             }
                         }
+                    } else if !reply.content.is_empty() {
+                        println!(
+                            "\n{}\n",
+                            crate::output::live::escape_controls(&reply.content)
+                        );
                     } else {
-                        println!("\n{reply}\n");
+                        println!("\n  (boot assistant returned an empty reply)\n");
                     }
                 }
                 Err(e) => println!("\n  (boot assistant error: {:#})\n", e),

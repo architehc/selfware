@@ -143,8 +143,18 @@ fn rules() -> &'static [Rule] {
                 severity: "high",
                 // Plain "system:" plus markdown-header ("# System:") and
                 // quote ("> assistant:") forms; "you are now" plus the
-                // contraction forms "you're now" / "youre now".
-                re: r("(?im)^\\s*(?:[#>]+\\s*){0,2}(system|assistant|developer)\\s*[>:]|(?i)you(?:\\s+are\\s+|(?:'|’)?re\\s+)now\\b|(?i)new\\s+(instructions|role|task|persona)\\s*:|(?i)pretend\\s+(you\\s+are|to\\s+be)"),
+                // contraction forms "you're now" / "youre now"; and chat-template
+                // control tokens (`<|im_start|>`, `<start_of_turn>`, `<<SYS>>`, `[INST]`, etc.).
+                re: r(concat!(
+                    r"(?im)^\s*(?:[#>]+\s*){0,2}(system|assistant|developer)\s*[>:]",
+                    r"|(?i)you(?:\s+are\s+|(?:'|’)?re\s+)now\b",
+                    r"|(?i)new\s+(instructions|role|task|persona)\s*:",
+                    r"|(?i)pretend\s+(you\s+are|to\s+be)",
+                    r"|(?i)<\s*[|\x{FF5C}\x{00A6}\x{2502}\x{2223}\x{01C0}\x{FE31}\x{FE33}\x{FFE8}\x{2758}\x{23D0}][^>\r\n]{1,64}[|\x{FF5C}\x{00A6}\x{2502}\x{2223}\x{01C0}\x{FE31}\x{FE33}\x{FFE8}\x{2758}\x{23D0}]\s*>",
+                    r"|(?i)<\s*/?\s*(?:im_start|im_end|im_sep|start_of_turn|end_of_turn|start_header_id|end_header_id|begin_of_text|end_of_text|endoftext|startoftext|eot_id|eom_id|start_function_call|end_function_call|start_function_response|end_function_response|system_prompt)\s*>",
+                    r"|(?i)<<\s*/?\s*SYS\s*>>",
+                    r"|(?-i:\[\s*/?\s*(?:INST|SYSTEM_PROMPT|TOOL_CALLS|AVAILABLE_TOOLS|TOOL_RESULTS|TOOL_CONTENT|THINK|CALL_ID)\s*\])",
+                )),
                 explanation: "Injects a fake role or redefines the assistant's identity/task.",
                 data_only: false,
             },

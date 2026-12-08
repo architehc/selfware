@@ -11,6 +11,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 
 COPY selfware-bullseye /usr/local/bin/selfware
 COPY selfware-contained.toml /etc/selfware/config.toml
+ENV SELFWARE_CONFIG=/etc/selfware/config.toml
 
 RUN useradd -m agent && mkdir -p /work && chown agent:agent /work
 USER agent

@@ -9,6 +9,7 @@ async fn test_mock_returns_responses_in_order() {
         model: "mock".into(),
         choices: vec![],
         usage: Usage::default(),
+        ..Default::default()
     };
     let r2 = ChatResponse {
         id: "2".into(),

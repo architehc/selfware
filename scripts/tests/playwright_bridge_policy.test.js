@@ -6,9 +6,13 @@ const test = require('node:test');
 const { pathToFileURL } = require('node:url');
 
 const {
+  applyCommandWorkspaceRoot,
+  assertAllowedPageState,
   enforceRequestPolicy,
+  handlers,
   isWorkspaceFileUrl,
   validateUrl,
+  _setTestPages,
 } = require('../playwright-bridge.js');
 
 function fakeNavigationRoute(url) {
@@ -150,5 +154,164 @@ test('public IPv4-mapped IPv6 remains allowed', { concurrency: false }, async ()
     const route = fakeNavigationRoute(url);
     await enforceRequestPolicy(route);
     assert.deepEqual(route.calls, [['continue']]);
+  });
+});
+
+test('private discovery dirs, directories, and multi-link hardlinks are blocked in file URLs', {
+  concurrency: false,
+}, async () => {
+  await withWorkspaceFixture(async ({ workspace, outside }) => {
+    // 1. Directory URL itself is rejected (prevents Chromium directory index listing).
+    const dirUrl = pathToFileURL(workspace).href;
+    assert.equal(isWorkspaceFileUrl(dirUrl), false);
+    assert.throws(() => validateUrl(dirUrl), /only inside the current workspace/);
+
+    // 2. Case-varied private discovery directories are rejected by validateUrl and route policy.
+    const privateDirs = [
+      '.claude',
+      '.Claude',
+      '.codex',
+      '.CODEX',
+      '.agents',
+      '.Agents',
+      '.qwen',
+      '.QWEN',
+      '.superpowers',
+      '.Superpowers',
+      '.selfware',
+      '.git',
+    ];
+    for (const dirName of privateDirs) {
+      const subDir = path.join(workspace, dirName);
+      fs.mkdirSync(subDir, { recursive: true });
+      const secretFile = path.join(subDir, 'secret.txt');
+      fs.writeFileSync(secretFile, 'top-secret');
+      const secretUrl = pathToFileURL(secretFile).href;
+      assert.equal(isWorkspaceFileUrl(secretUrl), false, dirName);
+      assert.throws(() => validateUrl(secretUrl), /only inside the current workspace/, dirName);
+
+      const route = fakeNavigationRoute(secretUrl);
+      await enforceRequestPolicy(route);
+      assert.deepEqual(route.calls, [['abort', 'blockedbyclient']], dirName);
+    }
+
+    // 3. Multi-link hardlink inside workspace is rejected on POSIX.
+    if (process.platform !== 'win32') {
+      const hardlink = path.join(workspace, 'hardlinked-secret.txt');
+      fs.linkSync(outside, hardlink);
+      const hardlinkUrl = pathToFileURL(hardlink).href;
+      assert.equal(isWorkspaceFileUrl(hardlinkUrl), false);
+      const route = fakeNavigationRoute(hardlinkUrl);
+      await enforceRequestPolicy(route);
+      assert.deepEqual(route.calls, [['abort', 'blockedbyclient']]);
+    }
+  });
+});
+
+test('assertAllowedPageState and content/JS/capture handlers enforce main + child frame policy and reset to about:blank', {
+  concurrency: false,
+}, async () => {
+  await withWorkspaceFixture(async ({ workspace }) => {
+    const okUrl = pathToFileURL(path.join(workspace, 'index.html')).href;
+    const claudeDir = path.join(workspace, '.claude');
+    fs.mkdirSync(claudeDir);
+    const badFile = path.join(claudeDir, 'secret.txt');
+    fs.writeFileSync(badFile, 'claude-secret');
+    const badFileUrl = pathToFileURL(badFile).href;
+
+    function makeMockPage(initialUrl, childFrameUrls = []) {
+      let currentUrl = initialUrl;
+      const gotoCalls = [];
+      const page = {
+        gotoCalls,
+        url: () => currentUrl,
+        frames: () => [
+          { url: () => currentUrl },
+          ...childFrameUrls.map((u) => ({ url: () => u })),
+        ],
+        async goto(target) {
+          gotoCalls.push(target);
+          currentUrl = target;
+          return { status: () => 200, ok: () => true };
+        },
+        async textContent() { return 'hello'; },
+        async innerHTML() { return '<b>hello</b>'; },
+        async getAttribute() { return 'href-val'; },
+        async inputValue() { return 'input-val'; },
+        locator() {
+          return {
+            allTextContents: async () => ['hello'],
+            first: () => ({ evaluate: async () => '<b>hello</b>' }),
+            count: async () => 1,
+            screenshot: async () => Buffer.from('png'),
+          };
+        },
+        async isVisible() { return true; },
+        async title() { return 'Doc'; },
+        async screenshot() { return Buffer.from('png'); },
+        async pdf() { return Buffer.from('pdf'); },
+        async evaluate() { return 42; },
+        async evaluateHandle() {
+          return {
+            jsonValue: async () => ({ ok: true }),
+            dispose: async () => {},
+          };
+        },
+      };
+      return page;
+    }
+
+    // Disallowed main-frame URL resets to about:blank before text/html/evaluate/screenshot/etc.
+    const gatedActions = [
+      ['text', { selector: 'body' }],
+      ['html', { selector: 'body' }],
+      ['attribute', { selector: 'a', name: 'href' }],
+      ['value', { selector: 'input' }],
+      ['count', { selector: 'a' }],
+      ['visible', { selector: 'a' }],
+      ['title', {}],
+      ['url', {}],
+      ['screenshot', {}],
+      ['pdf', {}],
+      ['evaluate', { expression: '1 + 1' }],
+      ['evaluate_handle', { expression: '({a: 1})' }],
+    ];
+
+    for (const [actionName, cmd] of gatedActions) {
+      const badPage = makeMockPage(badFileUrl);
+      _setTestPages([badPage], 0);
+      await assert.rejects(
+        () => handlers[actionName](cmd),
+        /Blocked page action on disallowed URL/,
+        actionName,
+      );
+      assert.deepEqual(badPage.gotoCalls, ['about:blank'], `${actionName} must reset disallowed page`);
+      assert.equal(badPage.url(), 'about:blank');
+    }
+
+    // Disallowed child iframe URL on an otherwise-allowed main page also fails closed and resets.
+    const childBadPage = makeMockPage(okUrl, [badFileUrl]);
+    await assert.rejects(
+      () => assertAllowedPageState(childBadPage),
+      /Blocked page action on disallowed frame URL/,
+    );
+    assert.deepEqual(childBadPage.gotoCalls, ['about:blank']);
+
+    // Allowed workspace page succeeds and includes `url` on every response.
+    const goodPage = makeMockPage(okUrl);
+    _setTestPages([goodPage], 0);
+    for (const [actionName, cmd] of gatedActions) {
+      const res = await handlers[actionName](cmd);
+      assert.equal(res.url, okUrl, `${actionName} response must include url`);
+    }
+
+    // Per-command workspace root sync updates file:// boundary dynamically.
+    const subWs = path.join(workspace, 'subws');
+    fs.mkdirSync(subWs);
+    const subFile = path.join(subWs, 'page.html');
+    fs.writeFileSync(subFile, 'sub');
+    applyCommandWorkspaceRoot({ selfware_workspace_root: subWs });
+    assert.equal(isWorkspaceFileUrl(okUrl), false, 'parent workspace file must be outside synced subws');
+    assert.equal(isWorkspaceFileUrl(pathToFileURL(subFile).href), true);
   });
 });

@@ -57,6 +57,8 @@ fn every_registry_tool_is_explicitly_classified_or_explicitly_inert() {
         "git_status",
         "git_diff",
         "tool_search",
+        "mobile_capability_matrix",
+        "mobile_app_compat_audit",
         "code_introspect",
         "code_map",
         "code_metrics",
@@ -132,22 +134,11 @@ fn every_registry_tool_is_explicitly_classified_or_explicitly_inert() {
         "enter_worktree",
         "exit_worktree",
     ];
-    // Mutating, and knowingly not yet observed. Emptying this list is the goal;
-    // it exists so the gap cannot be forgotten. Each runs an arbitrary
-    // command or input stream that CAN reach the working tree (a bind-mounted
-    // container, a background process started in the workspace, keystrokes
-    // into an editor, a scripted browser page) without the observer being able
-    // to tell whether it did.
-    // (cargo_fmt left this list when it became an opaque mutation.)
-    const KNOWN_UNCOVERED_MUTATIONS: &[&str] = &[
-        "container_run",
-        "container_exec",
-        "compose_up",
-        "process_start",
-        "process_restart",
-        "computer_keyboard",
-        "page_control",
-    ];
+    // Emptied: every formerly uncovered workspace-capable mutation tool
+    // (`container_run`, `container_exec`, `compose_up`, `process_start`,
+    // `process_restart`, `computer_keyboard`, `page_control`, `subagent`) is now
+    // classified in `OPAQUE_MUTATION_TOOLS`.
+    const KNOWN_UNCOVERED_MUTATIONS: &[&str] = &[];
 
     let registry = crate::tools::ToolRegistry::new();
     let mut unaccounted = Vec::new();
@@ -1050,4 +1041,150 @@ fn a_passing_run_without_coverage_is_recorded_as_execution_not_as_coverage() {
         !citation.contains("untested"),
         "must not assert the change was never tested: {citation}"
     );
+}
+
+#[test]
+fn previously_uncovered_mutation_tools_emit_opaque_mutation_and_withhold_arena_clear() {
+    for (tool, args) in [
+        (
+            "container_run",
+            json!({"image": "alpine", "command": "sh -c 'touch x'"}),
+        ),
+        (
+            "container_exec",
+            json!({"container": "c1", "command": "touch x"}),
+        ),
+        ("compose_up", json!({})),
+        ("process_start", json!({"command": "python3 worker.py"})),
+        ("process_restart", json!({"id": "proc-1"})),
+        (
+            "computer_keyboard",
+            json!({"action": "type", "text": ":wq"}),
+        ),
+        (
+            "page_control",
+            json!({"action": "click", "selector": "#save"}),
+        ),
+        (
+            "subagent",
+            json!({"action": "spawn", "task": "Edit src/lib.rs"}),
+        ),
+    ] {
+        for succeeded in [true, false] {
+            let rec = ToolCallRecord {
+                tool,
+                arguments: &args,
+                turn_index: 1,
+                succeeded,
+                output: None,
+            };
+            match classify(&rec).as_slice() {
+                [ObservedEvent::OpaqueRun {
+                    may_have_mutated,
+                    outcome,
+                    ..
+                }] => {
+                    assert!(
+                        *may_have_mutated,
+                        "{tool} (succeeded={succeeded}) must set may_have_mutated=true"
+                    );
+                    let expected = if succeeded {
+                        Outcome::Passed
+                    } else {
+                        Outcome::Failed
+                    };
+                    assert_eq!(*outcome, expected);
+                }
+                other => {
+                    panic!("{tool} (succeeded={succeeded}): expected OpaqueRun, got {other:?}")
+                }
+            }
+        }
+    }
+
+    // Read-only subagent inspection actions stay non-mutating.
+    for ro_action in ["list", "status", "logs"] {
+        let args = json!({"action": ro_action});
+        match classify(&call("subagent", &args, 1)).as_slice() {
+            [ObservedEvent::OpaqueRun {
+                may_have_mutated, ..
+            }] => assert!(!*may_have_mutated, "subagent {ro_action} does not mutate"),
+            other => panic!("subagent {ro_action}: expected OpaqueRun, got {other:?}"),
+        }
+    }
+
+    // Debt-boss fixture whose only mutation came from `container_run` / `subagent`
+    // (`possible_unrecorded_mutations > 0`) must NOT report Arena Clear.
+    for tool_label in ["container_run", "subagent"] {
+        let activity = json!({
+            "status": "available",
+            "agents": [{
+                "id": format!("agent-{tool_label}"),
+                "status": "available",
+                "phase": "idle",
+                "evidence": {
+                    "outstanding": 0,
+                    "unreviewed_lines": 0,
+                    "untested_lines": 0,
+                    "failed_runs": 0,
+                    "unknown_runs": 0,
+                    "possible_unrecorded_mutations": 1,
+                    "unknown_size_obligations": 0,
+                    "unattributed_mutations": 0,
+                    "observed_runs": 1,
+                    "passed_runs": 1
+                }
+            }]
+        });
+        let boss = crate::phi::arena::compute_debt_boss_state(&activity, 100, 0);
+        assert!(
+            !boss.obs_complete,
+            "{tool_label} unrecorded mutation must mark observation incomplete"
+        );
+        assert!(
+            !boss.boss_name.contains("Arena Clear"),
+            "{tool_label} session must withhold Arena Clear, got: {}",
+            boss.boss_name
+        );
+    }
+}
+
+#[test]
+fn skip_flagged_shell_test_commands_emit_opaque_run_not_run_finished() {
+    for (cmd, out) in [
+        ("go test -c", r#"{"exit_code":0,"stdout":"","stderr":""}"#),
+        (
+            "GOFLAGS=-c go test",
+            r#"{"exit_code":0,"stdout":"","stderr":""}"#,
+        ),
+        (
+            "export GOFLAGS=-c && go test ./...",
+            r#"{"exit_code":0,"stdout":"","stderr":""}"#,
+        ),
+        (
+            "PYTEST_ADDOPTS=--ignore=e2e pytest",
+            r#"{"exit_code":0,"stdout":"3 passed in 0.1s","stderr":""}"#,
+        ),
+        (
+            "pytest -o addopts=--collect-only",
+            r#"{"exit_code":0,"stdout":"5 tests collected","stderr":""}"#,
+        ),
+        (
+            "MAVEN_OPTS=-DskipTests mvn test",
+            r#"{"exit_code":0,"stdout":"BUILD SUCCESS","stderr":""}"#,
+        ),
+    ] {
+        let args = json!({"command": cmd});
+        let events = classify(&shell_call("shell_exec", &args, out));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ObservedEvent::RunFinished { .. })),
+            "`{cmd}` skipped requested tests and must NOT emit RunFinished: {events:?}"
+        );
+        assert!(
+            matches!(events.as_slice(), [ObservedEvent::OpaqueRun { .. }]),
+            "`{cmd}` must be recorded as OpaqueRun: {events:?}"
+        );
+    }
 }

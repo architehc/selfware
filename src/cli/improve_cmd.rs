@@ -1635,6 +1635,7 @@ pub(crate) async fn handle_evolve_command(
                         model: profile.model.clone(),
                         api_key: profile.api_key.as_ref().map(|k| k.expose().to_string()),
                         max_tokens: profile.max_tokens,
+                        context_length: profile.context_length,
                         temperature: profile.temperature,
                     }
                 } else {
@@ -1643,6 +1644,7 @@ pub(crate) async fn handle_evolve_command(
                         model: config.model.clone(),
                         api_key: config.api_key.as_ref().map(|k| k.expose().to_string()),
                         max_tokens: config.max_tokens,
+                        context_length: config.context_length,
                         temperature: config.temperature,
                     }
                 }

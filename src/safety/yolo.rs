@@ -40,6 +40,10 @@ pub struct YoloConfig {
     pub allow_git_push: bool,
     /// Whether to allow destructive shell commands
     pub allow_destructive_shell: bool,
+    /// Whether workspace-confined destructive cleanup is auto-approved because
+    /// execution is isolated inside the container sandbox (`--sandbox`).
+    #[serde(default)]
+    pub allow_sandbox_destructive: bool,
     /// Audit log file path
     pub audit_log_path: Option<PathBuf>,
     /// Send periodic status updates (every N operations)
@@ -78,6 +82,7 @@ impl Default for YoloConfig {
             allow_git_push: true,
             // SAFETY: Default to false - destructive commands require explicit opt-in
             allow_destructive_shell: false,
+            allow_sandbox_destructive: false,
             audit_log_path: None,
             status_interval: 100,
         }
@@ -125,6 +130,15 @@ impl YoloConfig {
     /// Only use this if you understand the risks and have proper backups.
     pub fn with_destructive_shell(mut self, allow: bool) -> Self {
         self.allow_destructive_shell = allow;
+        self
+    }
+
+    /// Builder method to auto-approve workspace-confined destructive cleanup
+    /// inside an isolated container sandbox (`--sandbox`). Remote force-pushes,
+    /// `forbidden_operations`, `protected_paths`, and sensitive/denied reads
+    /// remain gated.
+    pub fn with_sandbox_destructive(mut self, allow: bool) -> Self {
+        self.allow_sandbox_destructive = allow;
         self
     }
 
@@ -370,6 +384,8 @@ pub enum AuditResult {
 pub struct YoloManager {
     config: YoloConfig,
     enabled: AtomicBool,
+    allow_destructive_shell: AtomicBool,
+    allow_sandbox_destructive: AtomicBool,
     operation_count: AtomicUsize,
     start_time: RwLock<Option<std::time::Instant>>,
     audit_log: RwLock<Vec<AuditEntry>>,
@@ -379,9 +395,13 @@ impl YoloManager {
     /// Create a new YOLO manager
     pub fn new(config: YoloConfig) -> Self {
         let enabled = config.enabled;
+        let allow_destructive_shell = config.allow_destructive_shell;
+        let allow_sandbox_destructive = config.allow_sandbox_destructive;
         Self {
             config,
             enabled: AtomicBool::new(enabled),
+            allow_destructive_shell: AtomicBool::new(allow_destructive_shell),
+            allow_sandbox_destructive: AtomicBool::new(allow_sandbox_destructive),
             operation_count: AtomicUsize::new(0),
             start_time: RwLock::new(if enabled {
                 Some(std::time::Instant::now())
@@ -390,6 +410,27 @@ impl YoloManager {
             }),
             audit_log: RwLock::new(Vec::new()),
         }
+    }
+
+    /// Enable or disable workspace-confined destructive operations at runtime (`--allow-destructive` / `/yolo full`).
+    pub fn set_allow_destructive_shell(&self, allow: bool) {
+        self.allow_destructive_shell.store(allow, Ordering::SeqCst);
+    }
+
+    /// Whether workspace-confined destructive operations are explicitly enabled.
+    pub fn allows_destructive_shell(&self) -> bool {
+        self.allow_destructive_shell.load(Ordering::SeqCst)
+    }
+
+    /// Enable or disable sandbox-confined destructive cleanup at runtime (`--sandbox` / `/sandbox on` / `/yolo sandbox`).
+    pub fn set_sandbox_destructive(&self, allow: bool) {
+        self.allow_sandbox_destructive
+            .store(allow, Ordering::SeqCst);
+    }
+
+    /// Whether sandbox-confined destructive cleanup is enabled.
+    pub fn allows_sandbox_destructive(&self) -> bool {
+        self.allow_sandbox_destructive.load(Ordering::SeqCst)
     }
 
     /// Check if YOLO mode is currently active
@@ -536,14 +577,35 @@ impl YoloManager {
             }
         }
 
-        // Check container_run volume mounts for dangerous host paths
-        if tool_name == "container_run" {
+        // Check container_run / compose_up volume mounts and compose project files
+        if matches!(tool_name, "container_run" | "compose_up") {
             if let Some(volumes) = args.get("volumes").and_then(|v| v.as_array()) {
                 for vol in volumes {
                     if let Some(mount) = vol.as_str() {
                         if let Some(reason) = check_volume_mount(mount) {
                             return YoloDecision::Block(reason);
                         }
+                    }
+                }
+            }
+            if tool_name == "compose_up" {
+                let workspace = crate::tools::workspace_root::current_path();
+                let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+                let explicit_file = args.get("file").and_then(|v| v.as_str());
+                let project_dir = if std::path::Path::new(raw_path).is_absolute() {
+                    std::path::PathBuf::from(raw_path)
+                } else {
+                    workspace.join(raw_path)
+                };
+                if explicit_file.is_some()
+                    || crate::tools::container::validation::has_default_compose_file(&project_dir)
+                {
+                    if let Err(err) = crate::tools::container::validation::validate_compose_project(
+                        &project_dir,
+                        explicit_file,
+                        &workspace,
+                    ) {
+                        return YoloDecision::Block(err.to_string());
                     }
                 }
             }
@@ -584,47 +646,57 @@ impl YoloManager {
                         "Shell command targets protected path '{p}'"
                     ));
                 }
-                if !self.config.allow_destructive_shell {
-                    if is_destructive_command(cmd) {
-                        return YoloDecision::RequireConfirmation(
-                            "Destructive shell command requires confirmation".to_string(),
-                        );
+                // Always enforce sensitive-path, denied-glob, and recursive-read
+                // exfiltration guards, even when `--sandbox` or `--allow-destructive`
+                // is enabled.
+                if let Some(secret) = reads_sensitive_path(cmd) {
+                    return YoloDecision::RequireConfirmation(format!(
+                        "Shell command reads a sensitive path ({secret}) — requires confirmation."
+                    ));
+                }
+                if let Some(pattern) = reads_denied_path(cmd, &self.config.denied_paths) {
+                    return YoloDecision::RequireConfirmation(format!(
+                        "Shell command reads a path matching a denied glob ('{pattern}') — \
+                         requires confirmation."
+                    ));
+                }
+                // A recursive reader reads every file below its root:
+                // vet what it would reach (after ANSI-C / locale / line-
+                // continuation decoding), not only the raw words.
+                let base = match args.get("cwd").and_then(|c| c.as_str()) {
+                    Some(c) if !c.trim().is_empty() => {
+                        crate::tools::workspace_root::current_path().join(c)
                     }
-                    if let Some(secret) = reads_sensitive_path(cmd) {
-                        return YoloDecision::RequireConfirmation(format!(
-                            "Shell command reads a sensitive path ({secret}) — requires confirmation."
-                        ));
-                    }
-                    if let Some(pattern) = reads_denied_path(cmd, &self.config.denied_paths) {
-                        return YoloDecision::RequireConfirmation(format!(
-                            "Shell command reads a path matching a denied glob ('{pattern}') — \
-                             requires confirmation."
-                        ));
-                    }
-                    // A recursive reader reads every file below its root:
-                    // vet what it would reach (after ANSI-C / locale / line-
-                    // continuation decoding), not only the raw words.
-                    let base = match args.get("cwd").and_then(|c| c.as_str()) {
-                        Some(c) if !c.trim().is_empty() => {
-                            crate::tools::workspace_root::current_path().join(c)
+                    _ => crate::tools::workspace_root::current_path(),
+                };
+                let mut recursive_cmds =
+                    crate::safety::recursive_read::lenient_commands(&decoded_cmd);
+                if decoded_cmd.as_ref() != cmd {
+                    recursive_cmds.extend(crate::safety::recursive_read::lenient_commands(cmd));
+                }
+                if let Some(why) = crate::safety::recursive_read::recursive_read_violation(
+                    &recursive_cmds,
+                    &base,
+                    &self.config.denied_paths,
+                ) {
+                    return YoloDecision::RequireConfirmation(format!(
+                        "Recursive read reaches a denied or sensitive path: {why} — \
+                         requires confirmation. Narrow the search root or use grep_search \
+                         (which skips denied paths)."
+                    ));
+                }
+                if is_destructive_command(cmd) {
+                    if is_force_git_push(cmd) {
+                        if !(self.allows_destructive_shell() && self.config.allow_git_push) {
+                            return YoloDecision::RequireConfirmation(
+                                "Force git push requires confirmation (requires allow_git_push and --allow-destructive)".to_string(),
+                            );
                         }
-                        _ => crate::tools::workspace_root::current_path(),
-                    };
-                    let mut recursive_cmds =
-                        crate::safety::recursive_read::lenient_commands(&decoded_cmd);
-                    if decoded_cmd.as_ref() != cmd {
-                        recursive_cmds.extend(crate::safety::recursive_read::lenient_commands(cmd));
-                    }
-                    if let Some(why) = crate::safety::recursive_read::recursive_read_violation(
-                        &recursive_cmds,
-                        &base,
-                        &self.config.denied_paths,
-                    ) {
-                        return YoloDecision::RequireConfirmation(format!(
-                            "Recursive read reaches a denied or sensitive path: {why} — \
-                             requires confirmation. Narrow the search root or use grep_search \
-                             (which skips denied paths)."
-                        ));
+                    } else if !self.allows_destructive_shell() && !self.allows_sandbox_destructive()
+                    {
+                        return YoloDecision::RequireConfirmation(
+                            "Destructive shell command requires confirmation (pass --sandbox or --allow-destructive in isolated environments)".to_string(),
+                        );
                     }
                 }
             }
@@ -641,9 +713,12 @@ impl YoloManager {
         // config in this repo uses for headless/unattended runs.
         if !matches!(tool_name, "shell_exec" | "pty_shell" | "git_push") {
             let metadata = crate::safety::default_tool_metadata(tool_name);
-            if metadata.destructive && !self.config.allow_destructive_shell {
+            if metadata.destructive
+                && !self.allows_destructive_shell()
+                && !self.allows_sandbox_destructive()
+            {
                 return YoloDecision::RequireConfirmation(
-                    "Destructive operation requires confirmation".to_string(),
+                    "Destructive operation requires confirmation (pass --sandbox or --allow-destructive in isolated environments)".to_string(),
                 );
             }
         }
@@ -1215,6 +1290,44 @@ fn is_destructive_command(cmd: &str) -> bool {
     DESTRUCTIVE_PATTERNS.iter().any(|re| re.is_match(&dequoted))
 }
 
+static FORCE_GIT_PUSH_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
+    [
+        "git push -f",
+        "git push --force",
+        "git push --force-with-lease",
+    ]
+    .iter()
+    .filter_map(|p| Regex::new(&build_boundary_pattern(p)).ok())
+    .collect()
+});
+
+/// Check if a shell command performs a remote `git push --force` / `git push -f`.
+fn is_force_git_push(cmd: &str) -> bool {
+    let Ok(decoded) = crate::safety::checker::validation::decode_shell_dollar_quotes(cmd) else {
+        return true;
+    };
+    let normalized = normalize_input(cmd);
+    if FORCE_GIT_PUSH_PATTERNS
+        .iter()
+        .any(|re| re.is_match(&normalized))
+    {
+        return true;
+    }
+    let decoded_norm = normalize_input(&decoded);
+    if FORCE_GIT_PUSH_PATTERNS
+        .iter()
+        .any(|re| re.is_match(&decoded_norm))
+    {
+        return true;
+    }
+    let dequoted = normalize_input(&crate::safety::checker::validation::dequote_and_lowercase(
+        &crate::safety::checker::validation::normalize_shell_command(&decoded),
+    ));
+    FORCE_GIT_PUSH_PATTERNS
+        .iter()
+        .any(|re| re.is_match(&dequoted))
+}
+
 /// High-signal sensitive path tokens (SSH/private keys, cloud/git
 /// credentials, `.env`, process environments, selfware's own control files).
 const SENSITIVE: &[&str] = &[
@@ -1262,18 +1375,19 @@ fn command_uses_content_reader(cmd: &str) -> bool {
     if substring_hit {
         return true;
     }
-    let stripped: String = lower
-        .chars()
-        .filter(|c| !matches!(c, '"' | '\'' | '\\'))
-        .collect();
+    let stripped: String = lower.chars().filter(|c| !matches!(c, '"' | '\'')).collect();
     stripped
         .split(|c: char| {
             c.is_whitespace() || matches!(c, '|' | ';' | '&' | '(' | ')' | '<' | '>' | '`' | '$')
         })
         .filter(|w| !w.is_empty())
         .any(|w| {
-            let base = w.rsplit('/').next().unwrap_or(w);
-            crate::safety::shell_read::consumes_file_contents(base)
+            let base = crate::safety::checker::validation::normalized_command_basename(w);
+            let unescaped_word: String = w.chars().filter(|&c| c != '\\').collect();
+            let unescaped_base =
+                crate::safety::checker::validation::normalized_command_basename(&unescaped_word);
+            crate::safety::shell_read::consumes_file_contents(&base)
+                || crate::safety::shell_read::consumes_file_contents(&unescaped_base)
         })
 }
 

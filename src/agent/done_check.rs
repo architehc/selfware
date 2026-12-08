@@ -119,6 +119,10 @@ pub(crate) struct Requirement {
     pub id: String,
     pub text: String,
     pub kind: RequirementKind,
+    /// When `items.len() > MAX_REQUIREMENTS`, holds each individual untruncated
+    /// sub-requirement folded into the final `Requirement` so verification
+    /// checks every folded item rather than only a display prefix.
+    pub folded_items: Vec<String>,
 }
 
 static ITEM_RE: LazyLock<Regex> =
@@ -238,19 +242,32 @@ pub(crate) fn task_requirements(task: &str, mutation_task: bool) -> Vec<Requirem
     if items.len() < 2 {
         items = vec![task.split_whitespace().collect::<Vec<_>>().join(" ")];
     }
+    let mut folded_tail: Option<Vec<String>> = None;
     if items.len() > MAX_REQUIREMENTS {
-        let rest = items.split_off(MAX_REQUIREMENTS - 1).join(" / ");
-        items.push(rest);
+        let rest = items.split_off(MAX_REQUIREMENTS - 1);
+        let joined = rest.join(" / ");
+        folded_tail = Some(rest);
+        items.push(joined);
     }
+    let last_idx = items.len().saturating_sub(1);
     items
         .into_iter()
         .enumerate()
         .map(|(i, text)| {
-            let text = cap_chars(&text, 400);
+            // Classify and preserve the FULL untruncated requirement text so
+            // `classify_requirement` and `cited_paths` never miss requirements
+            // or file paths past 400 chars (`AGENTS.md` Rule 3).
+            let kind = classify_requirement(&text, mutation_task);
+            let folded_items = if i == last_idx {
+                folded_tail.take().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             Requirement {
                 id: format!("R{}", i + 1),
-                kind: classify_requirement(&text, mutation_task),
+                kind,
                 text,
+                folded_items,
             }
         })
         .collect()
@@ -451,8 +468,14 @@ pub(crate) struct Ledger {
     pub blocking_failure: Option<String>,
     pub open_findings: usize,
     /// Line counts of the changed/read files that evidence cites with a
-    /// line number (filled by the caller for exactly those files).
+    /// line number (filled by the caller for all cited files).
     pub line_counts: BTreeMap<String, usize>,
+    /// Files cited with a line number whose line bounds could not be verified
+    /// (unread/unchanged this task, `> 10 MiB`, or I/O error): key -> reason.
+    pub unreadable_files: BTreeMap<String, String>,
+    /// Set when the done-check prompt or changed-file diff evidence had to be
+    /// truncated to fit the context window.
+    pub truncated_evidence: Option<String>,
 }
 
 /// The verdict on one requirement.
@@ -675,17 +698,112 @@ fn verify_item(
     current_pass: &[&CheckRun],
 ) -> ItemVerdict {
     let evidence_paths = cited_paths(&item.evidence);
-    // A path:line must be inside the file (a changed or read file only —
-    // the ledger holds no other line counts).
+    // Every `path:line` citation in evidence must have a valid 1-based line
+    // inside a read/changed file whose line count was actually loaded.
     for (path, line) in &evidence_paths {
-        if let (Some(line), Some(count)) = (line, ledger.line_counts.get(&key(path))) {
-            if *line == 0 || line > count {
+        if let Some(line) = line {
+            if *line == 0 {
                 return ItemVerdict::Unverified(format!(
-                    "evidence cites {path}:{line}, but the file has {count} line(s)"
+                    "evidence cites {path}:0, which is not a valid 1-based line number"
                 ));
+            }
+            let k = key(path);
+            if let Some(why) = ledger.unreadable_files.get(&k) {
+                return ItemVerdict::Unverified(format!("evidence cites {path}:{line}, but {why}"));
+            }
+            match ledger.line_counts.get(&k) {
+                Some(count) if line > count => {
+                    return ItemVerdict::Unverified(format!(
+                        "evidence cites {path}:{line}, but the file has {count} line(s)"
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    return ItemVerdict::Unverified(format!(
+                        "evidence cites {path}:{line}, but {path} was not read or could not be line-counted"
+                    ));
+                }
             }
         }
     }
+
+    // When `MAX_REQUIREMENTS` folded multiple sub-items into this requirement,
+    // verify every folded sub-requirement over its untruncated text so editing
+    // only an early file cannot satisfy omitted tail items.
+    let mut has_folded_change = false;
+    if !req.folded_items.is_empty() {
+        for sub in &req.folded_items {
+            let sub_kind = classify_requirement(sub, ledger.mutation_task);
+            let sub_paths = cited_paths(sub);
+            match sub_kind {
+                RequirementKind::Change => {
+                    has_folded_change = true;
+                    if !sub_paths.is_empty() {
+                        if !sub_paths
+                            .iter()
+                            .any(|(p, _)| ledger.changed.contains_key(&key(p)))
+                        {
+                            let missing = sub_paths
+                                .iter()
+                                .map(|(p, _)| p.as_str())
+                                .collect::<BTreeSet<_>>()
+                                .into_iter()
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            return ItemVerdict::Unverified(format!(
+                                "folded requirement names file(s) not changed this task ({missing})"
+                            ));
+                        }
+                    } else if ledger.changed.is_empty()
+                        || !evidence_paths
+                            .iter()
+                            .any(|(p, _)| ledger.changed.contains_key(&key(p)))
+                    {
+                        return ItemVerdict::Unverified(
+                            "folded change requirement cites no file modified this task"
+                                .to_string(),
+                        );
+                    }
+                }
+                RequirementKind::Read if !sub_paths.is_empty() => {
+                    if !sub_paths.iter().any(|(p, _)| {
+                        let k = key(p);
+                        ledger.read.contains(&k) || ledger.changed.contains_key(&k)
+                    }) {
+                        let missing = sub_paths
+                            .iter()
+                            .map(|(p, _)| p.as_str())
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return ItemVerdict::Unverified(format!(
+                            "folded requirement names file(s) not read this task ({missing})"
+                        ));
+                    }
+                }
+                RequirementKind::Check if current_pass.is_empty() => {
+                    return ItemVerdict::Unverified(
+                        "no check passed after the last change".to_string(),
+                    );
+                }
+                RequirementKind::Answer if !answer_given => {
+                    return ItemVerdict::Unverified("no final answer was given".to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(why) = &ledger.truncated_evidence {
+        if matches!(req.kind, RequirementKind::Change)
+            || has_folded_change
+            || why.starts_with("prompt:")
+        {
+            return ItemVerdict::Unverified(format!("done-check evidence was truncated ({why})"));
+        }
+    }
+
     let mut named: Vec<(String, Option<usize>)> = evidence_paths;
     named.extend(cited_paths(&req.text));
     let changed = named
@@ -979,7 +1097,51 @@ one JSON object, no prose, no code fence:\n\
 \"final_answer_ready\": true or false, \
 \"final_answer\": \"if DONE: the final answer for the user — what was done, with the facts and counts the task asks for; otherwise empty\"}";
 
+fn truncate_within_tokens(text: &str, token_budget: usize, marker: &str) -> (String, bool) {
+    use crate::token_count::estimate_content_tokens as tokens;
+    if tokens(text) <= token_budget {
+        return (text.to_string(), false);
+    }
+    let marker_tokens = tokens(marker);
+    if token_budget <= marker_tokens {
+        return (marker.trim_start_matches('\n').to_string(), true);
+    }
+    let char_indices: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    if char_indices.is_empty() {
+        return (String::new(), false);
+    }
+    let mut lo = 0usize;
+    let mut hi = char_indices.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let end = if mid >= char_indices.len() {
+            text.len()
+        } else {
+            char_indices[mid]
+        };
+        let candidate = format!("{}{marker}", &text[..end]);
+        if tokens(&candidate) <= token_budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let end = if lo >= char_indices.len() {
+        text.len()
+    } else {
+        char_indices[lo]
+    };
+    (format!("{}{marker}", &text[..end]), true)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BuiltDoneCheckPrompt {
+    pub prompt: String,
+    pub evidence_truncated_reason: Option<String>,
+}
+
 /// Build the user message: task, requirements, ledger, bounded evidence.
+#[cfg(test)]
 pub(crate) fn build_prompt(
     task: &str,
     requirements: &[Requirement],
@@ -987,32 +1149,153 @@ pub(crate) fn build_prompt(
     evidence: &str,
     last_reply: &str,
 ) -> String {
-    let mut out = String::new();
-    out.push_str("TASK:\n");
-    out.push_str(&cap_chars(task.trim(), 2_000));
-    out.push_str("\n\nREQUIREMENTS:\n");
-    for r in requirements {
-        out.push_str(&format!("- {}: {}\n", r.id, r.text));
+    build_prompt_within(
+        task,
+        requirements,
+        ledger_lines,
+        evidence,
+        last_reply,
+        usize::MAX,
+    )
+    .prompt
+}
+
+/// Build the done-check user message scaled from `context_length` via
+/// `estimate_content_tokens` (`AGENTS.md` Rule 4), preserving full `task`,
+/// `requirements`, `last_reply`, and `evidence` whenever they fit.
+pub(crate) fn build_prompt_within(
+    task: &str,
+    requirements: &[Requirement],
+    ledger_lines: &[String],
+    evidence: &str,
+    last_reply: &str,
+    user_token_budget: usize,
+) -> BuiltDoneCheckPrompt {
+    use crate::token_count::estimate_content_tokens as tokens;
+
+    let compose = |t: &str, req_texts: &[String], ev: &str, reply: &str| {
+        let mut out = String::new();
+        out.push_str("TASK:\n");
+        out.push_str(t);
+        out.push_str("\n\nREQUIREMENTS:\n");
+        for (r, r_text) in requirements.iter().zip(req_texts.iter()) {
+            out.push_str(&format!("- {}: {r_text}\n", r.id));
+        }
+        out.push_str("\nLEDGER (recorded by the harness):\n");
+        for line in ledger_lines {
+            out.push_str(&format!("- {line}\n"));
+        }
+        if !reply.trim().is_empty() {
+            out.push_str("\nYOUR LAST MESSAGE (may be stale):\n");
+            out.push_str(reply);
+            out.push('\n');
+        }
+        if !ev.trim().is_empty() {
+            out.push_str("\nCHANGES (diffs of the changed files):\n");
+            out.push_str(ev);
+            out.push('\n');
+        }
+        out.push_str(
+            "\nAre you done? Answer with the JSON object only. If DONE, put the complete final \
+             answer in \"final_answer\".",
+        );
+        out
+    };
+
+    let mut t = task.trim().to_string();
+    let mut req_texts: Vec<String> = requirements.iter().map(|r| r.text.clone()).collect();
+    let mut ev = evidence.to_string();
+    let mut reply = last_reply.trim().to_string();
+    let mut evidence_truncated_reason: Option<String> = None;
+
+    let full = compose(&t, &req_texts, &ev, &reply);
+    if tokens(&full) <= user_token_budget {
+        return BuiltDoneCheckPrompt {
+            prompt: full,
+            evidence_truncated_reason,
+        };
     }
-    out.push_str("\nLEDGER (recorded by the harness):\n");
-    for line in ledger_lines {
-        out.push_str(&format!("- {line}\n"));
+
+    // 1. Trim stale `last_reply` first (informational context only; measure `" "`
+    // so the conditional `YOUR LAST MESSAGE` header is accounted for).
+    if !reply.is_empty() {
+        let base = tokens(&compose(&t, &req_texts, &ev, " "));
+        let reply_budget = user_token_budget.saturating_sub(base);
+        let (trimmed_reply, _) = truncate_within_tokens(
+            &reply,
+            reply_budget,
+            "\n[not shown: last message truncated for context window]",
+        );
+        if tokens(&compose(&t, &req_texts, &ev, &trimmed_reply)) <= user_token_budget
+            || reply_budget > 0
+        {
+            reply = trimmed_reply;
+            if tokens(&compose(&t, &req_texts, &ev, &reply)) > user_token_budget
+                && tokens(&compose(&t, &req_texts, &ev, "")) <= user_token_budget
+            {
+                reply.clear();
+            }
+        } else {
+            reply.clear();
+        }
     }
-    if !last_reply.trim().is_empty() {
-        out.push_str("\nYOUR LAST MESSAGE (may be stale):\n");
-        out.push_str(&cap_chars(last_reply.trim(), 600));
-        out.push('\n');
+
+    // 2. Trim diff evidence next (accounting for the conditional `CHANGES` header);
+    // record truncation so Change items cannot be marked Verified over omitted diffs.
+    if tokens(&compose(&t, &req_texts, &ev, &reply)) > user_token_budget && !ev.trim().is_empty() {
+        let base = tokens(&compose(&t, &req_texts, "x", &reply));
+        let ev_budget = user_token_budget.saturating_sub(base);
+        let (trimmed_ev, cut) = truncate_within_tokens(
+            &ev,
+            ev_budget,
+            "\n[not shown: diffs truncated to fit the context window]",
+        );
+        if tokens(&compose(&t, &req_texts, &trimmed_ev, &reply)) <= user_token_budget {
+            ev = trimmed_ev;
+            if cut {
+                evidence_truncated_reason =
+                    Some("diffs did not fit the context window in full".to_string());
+            }
+        } else {
+            ev.clear();
+            evidence_truncated_reason =
+                Some("diffs did not fit the context window in full".to_string());
+        }
     }
-    if !evidence.trim().is_empty() {
-        out.push_str("\nCHANGES (diffs of the changed files):\n");
-        out.push_str(evidence);
-        out.push('\n');
+
+    // 3. Trim TASK / REQUIREMENTS display text only if the specification itself
+    // exceeds the context window; prefix with `prompt:` so `verify_item` marks
+    // all items Unverified.
+    if tokens(&compose(&t, &req_texts, &ev, &reply)) > user_token_budget {
+        let empty_reqs: Vec<String> = requirements.iter().map(|_| String::new()).collect();
+        let overhead = tokens(&compose("", &empty_reqs, &ev, &reply));
+        let spec_budget = user_token_budget.saturating_sub(overhead);
+        let task_budget = spec_budget / 2;
+        let (trimmed_task, task_cut) = truncate_within_tokens(
+            &t,
+            task_budget,
+            "\n[not shown: task text truncated to fit the context window]",
+        );
+        t = trimmed_task;
+        let rem_budget =
+            user_token_budget.saturating_sub(tokens(&compose(&t, &empty_reqs, &ev, &reply)));
+        let per_req = rem_budget / requirements.len().max(1);
+        let mut any_req_cut = false;
+        for rt in &mut req_texts {
+            let (trimmed_r, cut) = truncate_within_tokens(rt, per_req, " … [truncated]");
+            *rt = trimmed_r;
+            any_req_cut |= cut;
+        }
+        if task_cut || any_req_cut {
+            evidence_truncated_reason =
+                Some("prompt: task/requirements truncated to fit the context window".to_string());
+        }
     }
-    out.push_str(
-        "\nAre you done? Answer with the JSON object only. If DONE, put the complete final \
-         answer in \"final_answer\".",
-    );
-    out
+
+    BuiltDoneCheckPrompt {
+        prompt: compose(&t, &req_texts, &ev, &reply),
+        evidence_truncated_reason,
+    }
 }
 
 /// The final answer the harness assembles from a verified claim when the
@@ -1259,27 +1542,37 @@ impl super::Agent {
         lines
     }
 
-    /// Fill the line counts of changed/read files the claim cites with a
-    /// line number (bounded: only those files, at most 16 of them).
+    /// Fill the line counts of ALL changed/read files the claim cites with a
+    /// line number, recording unreadable / `> 10 MiB` / unread files so out-of-range
+    /// or unverifiable `path:line` citations never pass as `Verified`.
     fn done_check_fill_line_counts(&self, claim: &DoneClaim, ledger: &mut Ledger) {
-        let mut seen = 0;
         for item in &claim.items {
             for (path, line) in cited_paths(&item.evidence) {
-                if line.is_none() || seen >= 16 {
+                if line.is_none() {
                     continue;
                 }
                 let k = self.canonical_path_key(&path);
-                if ledger.line_counts.contains_key(&k)
-                    || !(ledger.changed.contains_key(&k) || ledger.read.contains(&k))
-                {
+                if ledger.line_counts.contains_key(&k) || ledger.unreadable_files.contains_key(&k) {
                     continue;
                 }
-                seen += 1;
-                if let Ok(text) = crate::tools::file::read_to_string_capped(
+                if !(ledger.changed.contains_key(&k) || ledger.read.contains(&k)) {
+                    ledger
+                        .unreadable_files
+                        .insert(k, format!("{path} was neither read nor changed this task"));
+                    continue;
+                }
+                match crate::tools::file::read_to_string_capped(
                     std::path::Path::new(&k),
                     crate::tools::file::MAX_SOURCE_READ_SIZE,
                 ) {
-                    ledger.line_counts.insert(k, text.lines().count());
+                    Ok(text) => {
+                        ledger.line_counts.insert(k, text.lines().count());
+                    }
+                    Err(e) => {
+                        ledger
+                            .unreadable_files
+                            .insert(k, format!("{path} could not be read for line bounds ({e})"));
+                    }
                 }
             }
         }
@@ -1307,34 +1600,51 @@ impl super::Agent {
             .map(|m| super::recovery::strip_think_blocks(&m.content.text_all()))
             .unwrap_or_default();
         let changed: Vec<String> = ledger.changed.values().cloned().collect();
-        let mut evidence = self.requirements_audit_evidence(&changed).await;
+        let evidence_outcome = self.requirements_audit_evidence_detailed(&changed).await;
+        if evidence_outcome.truncated {
+            ledger.truncated_evidence = Some(if evidence_outcome.reasons.is_empty() {
+                "changed-file evidence was truncated".to_string()
+            } else {
+                evidence_outcome.reasons.join("; ")
+            });
+        }
         // Measured fit (AGENTS.md rule 4): prompt + reply budget inside the
-        // context window with a 10 % margin, else drop the diffs.
+        // context window with a 10 % margin.
         let budget = self.config.context_length.saturating_mul(9) / 10;
-        let measure = |evidence: &str| {
-            crate::token_count::estimate_content_tokens(DONE_CHECK_SYSTEM)
-                + crate::token_count::estimate_content_tokens(&build_prompt(
-                    &task,
-                    &requirements,
-                    &lines,
-                    evidence,
-                    &last_reply,
-                ))
-                + DONE_CHECK_MAX_TOKENS
-        };
-        if measure(&evidence) > budget {
-            evidence = "(diffs not shown: they do not fit the context window)".to_string();
-            if measure(&evidence) > budget {
-                return Err(DoneCheckError::NoFit(format!(
-                    "the done-check prompt does not fit the {}-token context window",
-                    self.config.context_length
-                )));
-            }
+        let system_tokens = crate::token_count::estimate_content_tokens(DONE_CHECK_SYSTEM);
+        let min_overhead = system_tokens + DONE_CHECK_MAX_TOKENS;
+        if budget <= min_overhead {
+            return Err(DoneCheckError::NoFit(format!(
+                "the done-check prompt does not fit the {}-token context window",
+                self.config.context_length
+            )));
+        }
+        let user_budget = budget.saturating_sub(min_overhead);
+        let built = build_prompt_within(
+            &task,
+            &requirements,
+            &lines,
+            &evidence_outcome.text,
+            &last_reply,
+            user_budget,
+        );
+        if let Some(reason) = built.evidence_truncated_reason {
+            ledger.truncated_evidence = Some(reason);
+        }
+        if system_tokens
+            + crate::token_count::estimate_content_tokens(&built.prompt)
+            + DONE_CHECK_MAX_TOKENS
+            > budget
+        {
+            return Err(DoneCheckError::NoFit(format!(
+                "the done-check prompt does not fit the {}-token context window",
+                self.config.context_length
+            )));
         }
         // Model-facing redaction (secret values only): the diffs are file
         // contents, the same class of text as a tool result.
         let prompt = crate::safety::redact::redact_for_model(
-            &build_prompt(&task, &requirements, &lines, &evidence, &last_reply),
+            &built.prompt,
             crate::safety::redact::RedactionContext::Generic,
         )
         .content;

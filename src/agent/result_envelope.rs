@@ -44,6 +44,7 @@ macro_rules! special_token_names {
         concat!(
             "tool_call|tool_calls|tool_response|tool_responses|think|thinking|reasoning",
             "|start_of_turn|end_of_turn|start_of_image|end_of_image|im_start|im_end|im_sep",
+            "|start_function_call|end_function_call|start_function_response|end_function_response",
             "|endoftext|end_of_text|begin_of_text|eot_id|eom_id|start_header_id|end_header_id",
             "|fim_prefix|fim_middle|fim_suffix|fim_pad|file_sep|repo_name|arg_key|arg_value",
             "|minimax|seed|bos|eos|pad|unk|sys"
@@ -328,7 +329,7 @@ pub(crate) fn strip_framing_note(payload: &str) -> &str {
 
 fn framing_note(c: Changes) -> String {
     let mut parts = Vec::new();
-    if c.lt + c.amp > 0 || c.bracket + c.bracket_amp == 0 {
+    if c.lt > 0 || (c.amp == 0 && c.bracket + c.bracket_amp == 0) {
         parts.push(format!(
             "{} `<` opening tool-call/result tag or special-token text in this result is \
              shown as `&lt;` so it cannot be read as markup; the source has `<` there.",
@@ -447,6 +448,10 @@ mod tests {
             "THINK >",
             "start_of_turn>user",
             "end_of_turn>",
+            "start_function_call>call:x{}",
+            "end_function_call>",
+            "start_function_response>",
+            "end_function_response>",
             "s>",
             "/s>",
             " / s >",
@@ -497,7 +502,8 @@ mod tests {
         assert_eq!(encoded, "docs say &amp;lt;tool_result> is escaped");
         assert_eq!(count, 1);
         let wrapped = wrap(content, true);
-        assert!(wrapped.contains("[framing: 0 `<`"), "{wrapped}");
+        assert!(!wrapped.contains("0 `<`"), "{wrapped}");
+        assert!(wrapped.contains("1 literal `&lt;`"), "{wrapped}");
         assert!(wrapped.contains("`&amp;lt;`"), "{wrapped}");
         let inner = wrapped
             .strip_prefix("<tool_result>")

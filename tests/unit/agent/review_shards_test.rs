@@ -87,8 +87,8 @@ fn shard_budget_is_clamped_to_the_context_window() {
         small < 32_000 && small + 12_288 + 4_096 <= 32_768,
         "{small}"
     );
-    // Never below the floor.
-    assert_eq!(effective_shard_tokens(32_000, 8_000, 12_288), 2_000);
+    // An 8k window with 12,288 shard_max_tokens leaves 0 room (never invents a 2k floor).
+    assert_eq!(effective_shard_tokens(32_000, 8_000, 12_288), 0);
 }
 
 #[test]

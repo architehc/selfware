@@ -124,17 +124,57 @@ pub fn load_api_key_from_keyring(endpoint: &str) -> Result<Option<String>> {
     }
 }
 
-/// Save an API key to the OS system keyring.
+/// Save an API key to the OS system keyring and verify immediate durable read-back.
 ///
-/// This is the backing implementation for storing the API key in the OS keyring.
+/// On some macOS sessions (notably non-GUI / SSH sessions) the keychain backend
+/// accepts `set_password` without error while a subsequent `get_password`
+/// returns no entry or stale bytes. Read back on the same keyring entry before
+/// claiming success so wizards and CLI callers never report an unpersisted key
+/// as saved.
 pub fn save_api_key_to_keyring(endpoint: &str, api_key: &str) -> Result<()> {
     let account = keyring_account_for_endpoint(endpoint);
-    let entry = keyring::Entry::new(KEYRING_SERVICE, &account)
-        .map_err(|e| anyhow::anyhow!("Keyring error: {}", e))?;
-    entry
-        .set_password(api_key)
-        .map_err(|e| anyhow::anyhow!("Keyring error: {}", e))?;
-    Ok(())
+    save_api_key_with_ops(
+        api_key,
+        |secret| {
+            let entry = keyring::Entry::new(KEYRING_SERVICE, &account)
+                .map_err(|e| anyhow::anyhow!("Keyring error: {}", e))?;
+            entry
+                .set_password(secret)
+                .map_err(|e| anyhow::anyhow!("Keyring error: {}", e))
+        },
+        || {
+            let entry = keyring::Entry::new(KEYRING_SERVICE, &account)
+                .map_err(|e| anyhow::anyhow!("Keyring error: {}", e))?;
+            match entry.get_password() {
+                Ok(key) => Ok(Some(key)),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(e) => Err(anyhow::anyhow!("Keyring error: {}", e)),
+            }
+        },
+    )
+}
+
+pub(crate) fn save_api_key_with_ops<W, R>(api_key: &str, write_fn: W, read_fn: R) -> Result<()>
+where
+    W: FnOnce(&str) -> Result<()>,
+    R: FnOnce() -> Result<Option<String>>,
+{
+    write_fn(api_key)?;
+    match read_fn() {
+        Ok(Some(persisted)) if persisted == api_key => Ok(()),
+        Ok(Some(_)) => anyhow::bail!(
+            "keychain read-back mismatch (backend returned different secret than written). \
+             Use `api_key` in selfware.toml (chmod 600) or SELFWARE_API_KEY instead."
+        ),
+        Ok(None) => anyhow::bail!(
+            "keychain write did not persist (backend returned no entry on read-back). \
+             Use `api_key` in selfware.toml (chmod 600) or SELFWARE_API_KEY instead."
+        ),
+        Err(e) => anyhow::bail!(
+            "keychain read-back failed ({e}). \
+             Use `api_key` in selfware.toml (chmod 600) or SELFWARE_API_KEY instead."
+        ),
+    }
 }
 
 /// Check whether an endpoint URL points to a local address (safe for plain
@@ -232,20 +272,7 @@ pub fn set_api_key_for_endpoint(config: &super::Config, api_key: &str) -> Result
     let trimmed = api_key.trim();
     anyhow::ensure!(!trimmed.is_empty(), "API key must not be empty");
     save_api_key_to_keyring(&config.endpoint, trimmed)?;
-    // Read-back verification: on some macOS environments (notably non-GUI
-    // sessions) the keychain backend accepts the write but the item is not
-    // retrievable afterwards. Report that honestly instead of claiming success.
-    match load_api_key_from_keyring(&config.endpoint) {
-        Ok(Some(_)) => Ok(config.endpoint.clone()),
-        Ok(None) => anyhow::bail!(
-            "keychain write did not persist (backend returned no entry on read-back). \
-             Use `api_key` in selfware.toml (chmod 600) or SELFWARE_API_KEY instead."
-        ),
-        Err(e) => anyhow::bail!(
-            "keychain read-back failed ({e}). \
-             Use `api_key` in selfware.toml (chmod 600) or SELFWARE_API_KEY instead."
-        ),
-    }
+    Ok(config.endpoint.clone())
 }
 
 #[cfg(test)]

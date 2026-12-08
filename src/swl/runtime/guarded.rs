@@ -166,6 +166,7 @@ impl GuardedSwlRuntime {
         // guards never leak across separate `execute_workflow` calls on the same runtime.
         let mut run = self.clone();
         run.base.reset_workflow_tool_guards();
+        run.base.configure_workflow_budget(&workflow.budget);
 
         let workflow_start = std::time::Instant::now();
         record_state_transition("idle", "executing_workflow");
@@ -190,15 +191,26 @@ impl GuardedSwlRuntime {
             run.enforce_guardrail_def(def, &pre_context).await?;
         }
 
-        // Execute based on workflow type
-        let result = match workflow.workflow_type {
-            WorkflowType::Sequential => run.execute_sequential(doc, workflow, workflow_name).await,
-            WorkflowType::Parallel => run.execute_parallel(doc, workflow, workflow_name).await,
-            WorkflowType::MapReduce => run.execute_map_reduce(doc, workflow, workflow_name).await,
-            WorkflowType::Conditional => {
-                run.execute_conditional(doc, workflow, workflow_name).await
-            }
-        };
+        // Execute based on workflow type, bounded by workflow.budget.max_wall_secs if set
+        let result = run
+            .base
+            .run_with_wall_budget(workflow_name, async {
+                match workflow.workflow_type {
+                    WorkflowType::Sequential => {
+                        run.execute_sequential(doc, workflow, workflow_name).await
+                    }
+                    WorkflowType::Parallel => {
+                        run.execute_parallel(doc, workflow, workflow_name).await
+                    }
+                    WorkflowType::MapReduce => {
+                        run.execute_map_reduce(doc, workflow, workflow_name).await
+                    }
+                    WorkflowType::Conditional => {
+                        run.execute_conditional(doc, workflow, workflow_name).await
+                    }
+                }
+            })
+            .await;
 
         // Record elapsed duration BEFORE post-workflow guardrails run so conditions
         // like `state.duration <= 300` evaluate against real measured runtime.
@@ -352,6 +364,11 @@ impl GuardedSwlRuntime {
         }
 
         context
+            .state
+            .entry("parallel_count".to_string())
+            .or_insert_with(|| serde_json::json!(1));
+
+        context
     }
 
     /// Enforce a pre-validated `GuardrailDef` against `ctx`.
@@ -430,7 +447,11 @@ impl GuardedSwlRuntime {
         agent_name: &str,
         agent: &AgentDefinition,
         step_guard: Option<&Guardrail>,
+        action: Option<&str>,
+        input: Option<&serde_yaml::Value>,
     ) -> crate::errors::Result<String> {
+        self.base.check_budget_before_step()?;
+
         let step_guard_def = match step_guard {
             Some(guard) => {
                 let enforcer = self.enforcer.lock().await;
@@ -461,7 +482,13 @@ impl GuardedSwlRuntime {
         });
 
         let output = self
-            .execute_agent_with_guardrails(agent_name, agent, step_tool_guard)
+            .execute_agent_with_guardrails_and_input(
+                agent_name,
+                agent,
+                step_tool_guard,
+                action,
+                input,
+            )
             .await?;
 
         {
@@ -508,6 +535,14 @@ impl GuardedSwlRuntime {
                         } else {
                             GuardrailType::PostAgent
                         };
+                        if matches!(default_type, GuardrailType::PreAgent) {
+                            if let Some(ParallelStage::Wave(next_wave)) = stages.get(stage_idx + 1)
+                            {
+                                self.base
+                                    .set_parallel_count(wave_branch_width(next_wave))
+                                    .await;
+                            }
+                        }
                         let next_agent = stages.get(stage_idx + 1).and_then(|s| match s {
                             ParallelStage::Wave(wave) if wave.len() == 1 => match wave[0] {
                                 ResolvedStep::Agent { name, .. } => Some(name.as_str()),
@@ -525,6 +560,10 @@ impl GuardedSwlRuntime {
                         .await?;
                     }
                     ParallelStage::Wave(wave_steps) => {
+                        self.base
+                            .set_parallel_count(wave_branch_width(wave_steps))
+                            .await;
+
                         // Pre-agent document guardrail check for direct agents in this wave before spawning
                         for step in wave_steps {
                             if let ResolvedStep::Agent { name, .. } = step {
@@ -551,16 +590,26 @@ impl GuardedSwlRuntime {
                         for step in wave_steps {
                             let runtime = self.clone();
                             match step {
-                                ResolvedStep::Agent { name, agent, guard } => {
+                                ResolvedStep::Agent {
+                                    name,
+                                    agent,
+                                    guard,
+                                    action,
+                                    input,
+                                } => {
                                     let agent_name = name.clone();
                                     let agent_def = (**agent).clone();
                                     let step_guard = guard.clone();
-                                    handles.push(tokio::spawn(async move {
+                                    let step_action = action.clone();
+                                    let step_input = input.clone();
+                                    handles.push(crate::tools::workspace_root::spawn(async move {
                                         let output = runtime
                                             .execute_resolved_agent(
                                                 &agent_name,
                                                 &agent_def,
                                                 step_guard.as_ref(),
+                                                step_action.as_deref(),
+                                                step_input.as_ref(),
                                             )
                                             .await?;
                                         Ok::<Vec<(String, String)>, SelfwareError>(vec![(
@@ -570,7 +619,7 @@ impl GuardedSwlRuntime {
                                 }
                                 ResolvedStep::Parallel(branches) => {
                                     let cloned_branches = branches.clone();
-                                    handles.push(tokio::spawn(async move {
+                                    handles.push(crate::tools::workspace_root::spawn(async move {
                                         runtime
                                             .execute_resolved_steps_parallel(&cloned_branches)
                                             .await
@@ -599,9 +648,22 @@ impl GuardedSwlRuntime {
         let mut last_agents: Vec<(String, String)> = Vec::new();
         for (idx, step) in steps.iter().enumerate() {
             match step {
-                ResolvedStep::Agent { name, agent, guard } => {
+                ResolvedStep::Agent {
+                    name,
+                    agent,
+                    guard,
+                    action,
+                    input,
+                } => {
+                    self.base.set_parallel_count(1).await;
                     let output = self
-                        .execute_resolved_agent(name, agent, guard.as_ref())
+                        .execute_resolved_agent(
+                            name,
+                            agent,
+                            guard.as_ref(),
+                            action.as_deref(),
+                            input.as_ref(),
+                        )
                         .await?;
                     outputs.insert(name.clone(), output.clone());
                     last_agents = vec![(name.clone(), output)];
@@ -673,7 +735,25 @@ impl GuardedSwlRuntime {
 
         let steps = resolve_workflow_steps(doc, workflow)?;
         let ordered_outputs = self.execute_resolved_steps_parallel(&steps).await?;
-        let outputs: HashMap<String, String> = ordered_outputs.into_iter().collect();
+        let mut outputs: HashMap<String, String> = ordered_outputs.into_iter().collect();
+
+        if let Some(merge) = &workflow.merge {
+            if let Some((merge_name, merge_agent, merge_input)) =
+                SwlRuntime::prepare_aggregate_stage(merge, doc)
+            {
+                self.base.set_parallel_count(1).await;
+                let merge_out = self
+                    .execute_resolved_agent(
+                        &merge_name,
+                        &merge_agent,
+                        None,
+                        None,
+                        merge_input.as_ref(),
+                    )
+                    .await?;
+                outputs.insert(merge_name, merge_out);
+            }
+        }
 
         let duration_ms = workflow_start.elapsed().as_millis() as u64;
 
@@ -702,14 +782,32 @@ impl GuardedSwlRuntime {
             .into_iter()
             .collect();
 
-        // Reduce phase: honor the reduce stage declared on the workflow.
-        if let Some(reduce_agent_name) = select_reduce_agent(workflow, doc) {
-            if let Some(agent) = doc.agents.get(&reduce_agent_name) {
-                let reduce_output = self
-                    .execute_resolved_agent(&reduce_agent_name, agent, None)
-                    .await?;
-                outputs.insert(reduce_agent_name, reduce_output);
+        // Reduce phase: honor the reduce stage (`instruction` + `inputs`) declared on the workflow.
+        match &workflow.reduce {
+            Some(ReduceStage::Aggregate(agg)) => {
+                if let Some((reduce_name, reduce_agent, reduce_input)) =
+                    SwlRuntime::prepare_aggregate_stage(agg, doc)
+                {
+                    self.base.set_parallel_count(1).await;
+                    let reduce_output = self
+                        .execute_resolved_agent(
+                            &reduce_name,
+                            &reduce_agent,
+                            None,
+                            None,
+                            reduce_input.as_ref(),
+                        )
+                        .await?;
+                    outputs.insert(reduce_name, reduce_output);
+                }
             }
+            Some(ReduceStage::Code(_)) => {
+                return Err(SelfwareError::Internal(
+                    "ReduceStage::Code is not supported by GuardedSwlRuntime; use an aggregate reduce agent instead"
+                        .to_string(),
+                ));
+            }
+            None => {}
         }
 
         let duration_ms = workflow_start.elapsed().as_millis() as u64;
@@ -756,13 +854,31 @@ impl GuardedSwlRuntime {
         }
 
         if idx < steps.len() {
+            let mut condition_key: Option<String> = None;
             let condition_result = match &steps[idx] {
-                ResolvedStep::Agent { name, agent, guard } => {
-                    self.execute_resolved_agent(name, agent, guard.as_ref())
-                        .await?
+                ResolvedStep::Agent {
+                    name,
+                    agent,
+                    guard,
+                    action,
+                    input,
+                } => {
+                    self.base.set_parallel_count(1).await;
+                    condition_key = Some(name.clone());
+                    self.execute_resolved_agent(
+                        name,
+                        agent,
+                        guard.as_ref(),
+                        action.as_deref(),
+                        input.as_ref(),
+                    )
+                    .await?
                 }
                 ResolvedStep::Parallel(branches) => {
                     let branch_outs = self.execute_resolved_steps_parallel(branches).await?;
+                    if let Some((k, _)) = branch_outs.first() {
+                        condition_key = Some(k.clone());
+                    }
                     branch_outs
                         .first()
                         .map(|(_, v)| v.clone())
@@ -771,17 +887,21 @@ impl GuardedSwlRuntime {
                 ResolvedStep::Guard(_) => String::new(),
             };
 
+            let mut outputs = HashMap::new();
+            if let Some(key) = condition_key {
+                outputs.insert(key, condition_result.clone());
+            }
+
             if condition_result_is_true(&condition_result) {
-                let mut outputs = HashMap::new();
                 self.execute_resolved_steps_sequential(&steps[idx + 1..], &mut outputs)
                     .await?;
-                let duration_ms = workflow_start.elapsed().as_millis() as u64;
-                return Ok(ExecutionResult {
-                    status: ExecutionStatus::Completed,
-                    outputs,
-                    duration_ms,
-                });
             }
+            let duration_ms = workflow_start.elapsed().as_millis() as u64;
+            return Ok(ExecutionResult {
+                status: ExecutionStatus::Completed,
+                outputs,
+                duration_ms,
+            });
         }
 
         let duration_ms = workflow_start.elapsed().as_millis() as u64;
@@ -799,11 +919,24 @@ impl GuardedSwlRuntime {
     /// runtime's agent execution.  If a pre-agent guardrail blocks, the
     /// agent is not executed and an error is returned.  If a post-agent
     /// guardrail blocks, the agent's output is rejected.
+    #[allow(dead_code)]
     async fn execute_agent_with_guardrails(
         &self,
         name: &str,
         agent: &AgentDefinition,
         step_tool_guard: Option<&GuardrailDef>,
+    ) -> crate::errors::Result<String> {
+        self.execute_agent_with_guardrails_and_input(name, agent, step_tool_guard, None, None)
+            .await
+    }
+
+    async fn execute_agent_with_guardrails_and_input(
+        &self,
+        name: &str,
+        agent: &AgentDefinition,
+        step_tool_guard: Option<&GuardrailDef>,
+        action: Option<&str>,
+        input: Option<&serde_yaml::Value>,
     ) -> crate::errors::Result<String> {
         // Pre-agent guardrail check
         let pre_context = self.build_guardrail_context(Some(name), None, None).await;
@@ -819,7 +952,7 @@ impl GuardedSwlRuntime {
 
         // Execute the agent via the base runtime (also hosting any step-level pre_tool/post_tool guard)
         let output = self
-            .execute_agent_internal(name, agent, step_tool_guard)
+            .execute_agent_internal_with_input(name, agent, step_tool_guard, action, input)
             .await?;
 
         // Post-agent guardrail check
@@ -846,15 +979,17 @@ impl GuardedSwlRuntime {
     /// agent execution path (the same LLM call + tool-call loop used by
     /// the non-guarded runtime) so that workflows actually run agents
     /// instead of returning placeholder strings.
-    async fn execute_agent_internal(
+    async fn execute_agent_internal_with_input(
         &self,
         name: &str,
         agent: &AgentDefinition,
         step_tool_guard: Option<&GuardrailDef>,
+        action: Option<&str>,
+        input: Option<&serde_yaml::Value>,
     ) -> crate::errors::Result<String> {
         info!("Executing agent with guardrails: {}", name);
         self.base
-            .execute_agent_with_step_guard(name, agent, step_tool_guard)
+            .execute_agent_with_step_guard_and_input(name, agent, step_tool_guard, action, input)
             .await
     }
 
@@ -884,6 +1019,8 @@ pub(crate) enum ResolvedStep {
         name: String,
         agent: Box<AgentDefinition>,
         guard: Option<Guardrail>,
+        action: Option<String>,
+        input: Option<serde_yaml::Value>,
     },
     Guard(Guardrail),
     Parallel(Vec<ResolvedStep>),
@@ -917,6 +1054,8 @@ pub(crate) fn resolve_workflow_steps(
                         name: target.clone(),
                         agent: Box::new(agent.clone()),
                         guard: None,
+                        action: None,
+                        input: map.input.clone(),
                     });
                 }
                 return Ok(out);
@@ -931,6 +1070,8 @@ pub(crate) fn resolve_workflow_steps(
             name: name.clone(),
             agent: Box::new(agent.clone()),
             guard: None,
+            action: None,
+            input: None,
         })
         .collect())
 }
@@ -951,6 +1092,8 @@ fn resolve_step_slice(
                 name: name.clone(),
                 agent: Box::new(agent.clone()),
                 guard: step.guard.clone(),
+                action: step.action.clone(),
+                input: step.input.clone(),
             });
         } else if let Some(parallel) = &step.parallel {
             let branches = resolve_step_slice(doc, &parallel.branches)?;
@@ -991,7 +1134,8 @@ fn resolve_step_slice(
 }
 
 /// Ordered stages of a parallel step list: waves of concurrent steps separated by
-/// standalone guard barriers so agents declared after a blocking guard never start.
+/// standalone guard barriers and nested `parallel` blocks so trailing aggregators
+/// form a subsequent wave.
 pub(crate) enum ParallelStage<'a> {
     Wave(Vec<&'a ResolvedStep>),
     Guard(&'a Guardrail),
@@ -1008,7 +1152,13 @@ pub(crate) fn plan_parallel_stages(steps: &[ResolvedStep]) -> Vec<ParallelStage<
                 }
                 stages.push(ParallelStage::Guard(guard));
             }
-            ResolvedStep::Agent { .. } | ResolvedStep::Parallel(_) => {
+            ResolvedStep::Parallel(_) => {
+                if !current_wave.is_empty() {
+                    stages.push(ParallelStage::Wave(std::mem::take(&mut current_wave)));
+                }
+                stages.push(ParallelStage::Wave(vec![step]));
+            }
+            ResolvedStep::Agent { .. } => {
                 current_wave.push(step);
             }
         }
@@ -1017,6 +1167,23 @@ pub(crate) fn plan_parallel_stages(steps: &[ResolvedStep]) -> Vec<ParallelStage<
         stages.push(ParallelStage::Wave(current_wave));
     }
     stages
+}
+
+pub(crate) fn wave_branch_width(wave_steps: &[&ResolvedStep]) -> usize {
+    if wave_steps.len() == 1 {
+        if let ResolvedStep::Parallel(branches) = wave_steps[0] {
+            return branches
+                .iter()
+                .filter(|s| !matches!(s, ResolvedStep::Guard(_)))
+                .count()
+                .max(1);
+        }
+    }
+    wave_steps
+        .iter()
+        .filter(|s| !matches!(s, ResolvedStep::Guard(_)))
+        .count()
+        .max(1)
 }
 
 /// Active-workflow step guardrails that run at workflow-level checkpoints.
@@ -1149,41 +1316,78 @@ pub(crate) fn condition_result_is_true(result: &str) -> bool {
 
 /// Select the reducer agent for a map-reduce workflow, honoring the declared
 /// reduce stage. `ReduceStage::Aggregate` names the reducer explicitly;
-/// `ReduceStage::Code` has no named agent, so fall back to the last agent in
-/// the document (legacy behavior).
+/// `ReduceStage::Code` has no supported runtime agent and returns `None`
+/// (never silently falling back to an unrelated agent, per `AGENTS.md` Rule 3).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn select_reduce_agent(
     workflow: &WorkflowDefinition,
-    doc: &SwlDocument,
+    _doc: &SwlDocument,
 ) -> Option<String> {
     workflow.reduce.as_ref().and_then(|reduce| match reduce {
         ReduceStage::Aggregate(agg) => Some(agg.agent.clone()),
-        ReduceStage::Code(_) => doc.agents.keys().last().cloned(),
+        ReduceStage::Code(_) => None,
     })
 }
 
+struct AbortHandlesOnDrop(Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortHandlesOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
 /// Collect the outputs of a parallel wave in deterministic declared order,
-/// propagating agent errors and task panics.
+/// aborting and draining remaining sibling handles immediately on first error
+/// or panic.
 pub(crate) async fn collect_wave_outputs_ordered(
     handles: Vec<tokio::task::JoinHandle<crate::errors::Result<Vec<(String, String)>>>>,
 ) -> crate::errors::Result<Vec<(String, String)>> {
-    let mut outputs = Vec::new();
-    for handle in handles {
-        match handle.await {
+    use futures::stream::{FuturesUnordered, StreamExt};
+
+    let mut abort_guard = AbortHandlesOnDrop(handles.iter().map(|h| h.abort_handle()).collect());
+    let mut slots: Vec<Option<Vec<(String, String)>>> = vec![None; handles.len()];
+    let mut pending: FuturesUnordered<_> = handles
+        .into_iter()
+        .enumerate()
+        .map(|(idx, handle)| async move { (idx, handle.await) })
+        .collect();
+
+    while let Some((idx, res)) = pending.next().await {
+        match res {
             Ok(Ok(branch_outputs)) => {
-                outputs.extend(branch_outputs);
+                slots[idx] = Some(branch_outputs);
             }
             Ok(Err(e)) => {
                 warn!("Agent failed: {}", e);
+                for abort_handle in &abort_guard.0 {
+                    abort_handle.abort();
+                }
+                while pending.next().await.is_some() {}
+                abort_guard.0.clear();
                 return Err(e);
             }
             Err(join_err) => {
                 error!("Agent task panicked: {}", join_err);
+                for abort_handle in &abort_guard.0 {
+                    abort_handle.abort();
+                }
+                while pending.next().await.is_some() {}
+                abort_guard.0.clear();
                 return Err(SelfwareError::Internal(format!(
                     "Agent task panicked or was cancelled: {}",
                     join_err
                 )));
             }
         }
+    }
+    abort_guard.0.clear();
+
+    let mut outputs = Vec::new();
+    for slot in slots.into_iter().flatten() {
+        outputs.extend(slot);
     }
     Ok(outputs)
 }
@@ -1192,29 +1396,55 @@ pub(crate) async fn collect_wave_outputs_ordered(
 ///
 /// Agent errors are propagated, and a panicked (or cancelled) task is
 /// converted into a workflow failure — panics must not be swallowed while
-/// the workflow reports `Completed`.
+/// the workflow reports `Completed`. Remaining siblings are aborted and drained
+/// immediately on the first failure.
 #[cfg(test)]
 async fn collect_agent_outputs(
     handles: Vec<tokio::task::JoinHandle<crate::errors::Result<(String, String)>>>,
 ) -> crate::errors::Result<HashMap<String, String>> {
-    let mut outputs = HashMap::new();
-    for handle in handles {
-        match handle.await {
-            Ok(Ok((name, output))) => {
-                outputs.insert(name, output);
+    use futures::stream::{FuturesUnordered, StreamExt};
+
+    let mut abort_guard = AbortHandlesOnDrop(handles.iter().map(|h| h.abort_handle()).collect());
+    let mut slots: Vec<Option<(String, String)>> = vec![None; handles.len()];
+    let mut pending: FuturesUnordered<_> = handles
+        .into_iter()
+        .enumerate()
+        .map(|(idx, handle)| async move { (idx, handle.await) })
+        .collect();
+
+    while let Some((idx, res)) = pending.next().await {
+        match res {
+            Ok(Ok(pair)) => {
+                slots[idx] = Some(pair);
             }
             Ok(Err(e)) => {
                 warn!("Agent failed: {}", e);
+                for abort_handle in &abort_guard.0 {
+                    abort_handle.abort();
+                }
+                while pending.next().await.is_some() {}
+                abort_guard.0.clear();
                 return Err(e);
             }
             Err(join_err) => {
                 error!("Agent task panicked: {}", join_err);
+                for abort_handle in &abort_guard.0 {
+                    abort_handle.abort();
+                }
+                while pending.next().await.is_some() {}
+                abort_guard.0.clear();
                 return Err(SelfwareError::Internal(format!(
                     "Agent task panicked or was cancelled: {}",
                     join_err
                 )));
             }
         }
+    }
+    abort_guard.0.clear();
+
+    let mut outputs = HashMap::new();
+    for (name, output) in slots.into_iter().flatten() {
+        outputs.insert(name, output);
     }
     Ok(outputs)
 }

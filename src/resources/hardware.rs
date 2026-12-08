@@ -40,6 +40,8 @@ pub struct ResourceUsage {
 /// Resource pressure levels
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourcePressure {
+    /// No subsystem total (RAM, GPU VRAM, or disk) has been measured yet.
+    Unknown,
     None,
     Low,
     Medium,
@@ -51,6 +53,11 @@ impl ResourcePressure {
     /// Check if pressure is critical
     pub fn is_critical(&self) -> bool {
         matches!(self, Self::Critical)
+    }
+
+    /// Check if pressure was actually measured (not [`Self::Unknown`]).
+    pub fn is_measured(&self) -> bool {
+        !matches!(self, Self::Unknown)
     }
 
     /// Check if pressure requires action
@@ -164,12 +171,16 @@ impl ResourceManager {
     async fn update_usage(&self) {
         let mut usage = self.usage.write().await;
 
-        // Get GPU usage
-        if let Ok(gpu_usage) = self.gpu.get_usage().await {
-            usage.gpu_memory_used_bytes = gpu_usage.memory_used;
-            usage.gpu_memory_total_bytes = gpu_usage.memory_total;
-            usage.gpu_utilization = gpu_usage.utilization;
-            usage.gpu_temperature = gpu_usage.temperature;
+        // Get GPU usage (only overwrite GPU metrics when NVML actually measured a device)
+        if self.gpu.has_nvml() {
+            if let Ok(gpu_usage) = self.gpu.get_usage().await {
+                if gpu_usage.is_measured() || gpu_usage.temperature > 0 {
+                    usage.gpu_memory_used_bytes = gpu_usage.memory_used;
+                    usage.gpu_memory_total_bytes = gpu_usage.memory_total;
+                    usage.gpu_utilization = gpu_usage.utilization;
+                    usage.gpu_temperature = gpu_usage.temperature;
+                }
+            }
         }
 
         // Get memory usage
@@ -185,43 +196,46 @@ impl ResourceManager {
         }
     }
 
-    /// Get current resource pressure
+    /// Get current resource pressure (`ResourcePressure::Unknown` when no subsystem
+    /// total has been measured, while still evaluating measured subsystems when
+    /// optional NVML is absent).
     pub async fn get_resource_pressure(&self) -> ResourcePressure {
         let usage = self.usage.read().await;
 
-        let memory_ratio = if usage.memory_total_bytes > 0 {
-            usage.memory_used_bytes as f32 / usage.memory_total_bytes as f32
-        } else {
-            0.0
-        };
-        let gpu_memory_ratio = if usage.gpu_memory_total_bytes > 0 {
-            usage.gpu_memory_used_bytes as f32 / usage.gpu_memory_total_bytes as f32
-        } else {
-            0.0
-        };
-        let disk_ratio = if usage.disk_total_bytes > 0 {
-            usage.disk_used_bytes as f32 / usage.disk_total_bytes as f32
-        } else {
-            0.0
-        };
-
-        // Determine overall pressure
-        let max_ratio = memory_ratio.max(gpu_memory_ratio);
+        let memory_ratio = (usage.memory_total_bytes > 0)
+            .then(|| usage.memory_used_bytes as f32 / usage.memory_total_bytes as f32);
+        let gpu_memory_ratio = (usage.gpu_memory_total_bytes > 0)
+            .then(|| usage.gpu_memory_used_bytes as f32 / usage.gpu_memory_total_bytes as f32);
+        let disk_ratio = (usage.disk_total_bytes > 0)
+            .then(|| usage.disk_used_bytes as f32 / usage.disk_total_bytes as f32);
         let gpu_overheating = self.config.gpu.temperature_threshold > 0
             && usage.gpu_temperature > self.config.gpu.temperature_threshold;
-        let disk_exceeded = self.config.disk.max_usage_percent > 0.0
-            && disk_ratio > self.config.disk.max_usage_percent;
 
-        if max_ratio > self.config.memory.emergency_threshold {
+        if memory_ratio.is_none()
+            && gpu_memory_ratio.is_none()
+            && disk_ratio.is_none()
+            && !gpu_overheating
+        {
+            return ResourcePressure::Unknown;
+        }
+
+        let max_ratio = [memory_ratio, gpu_memory_ratio]
+            .into_iter()
+            .flatten()
+            .fold(None::<f32>, |acc, r| Some(acc.map_or(r, |a| a.max(r))));
+        let disk_exceeded = self.config.disk.max_usage_percent > 0.0
+            && disk_ratio.is_some_and(|r| r > self.config.disk.max_usage_percent);
+
+        if max_ratio.is_some_and(|r| r > self.config.memory.emergency_threshold) {
             ResourcePressure::Critical
-        } else if max_ratio > self.config.memory.critical_threshold
+        } else if max_ratio.is_some_and(|r| r > self.config.memory.critical_threshold)
             || gpu_overheating
             || disk_exceeded
         {
             ResourcePressure::High
-        } else if max_ratio > self.config.memory.warning_threshold {
+        } else if max_ratio.is_some_and(|r| r > self.config.memory.warning_threshold) {
             ResourcePressure::Medium
-        } else if max_ratio > 0.5 {
+        } else if max_ratio.is_some_and(|r| r > 0.5) {
             ResourcePressure::Low
         } else {
             ResourcePressure::None

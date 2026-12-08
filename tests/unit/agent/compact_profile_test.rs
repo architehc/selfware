@@ -441,3 +441,101 @@ async fn agent_wires_compact_profile_for_api_tools_and_config_install() {
         "rebuilt compact system prompt ({compact_sys_tokens} tok) should be <= 350 and smaller than full ({full_sys_tokens} tok)"
     );
 }
+
+#[tokio::test]
+async fn compact_profile_above_16k_exposes_tool_search_and_discovered_tools() {
+    let _env = EnvGuard::capture(&["SELFWARE_COMPACT_TOOLS"]);
+    std::env::remove_var("SELFWARE_COMPACT_TOOLS");
+
+    // Simulate a 65k compact model (using mock-lfm3 style override via SELFWARE_COMPACT_TOOLS=1
+    // so we don't swap global HF tokenizer while testing the compact profile policy).
+    let mut cfg = mock_agent_config("http://127.0.0.1:9/v1");
+    cfg.model = "mock-compact-65k".to_string();
+    cfg.context_length = 65_536;
+    cfg.agent.native_function_calling = true;
+    _env.set("SELFWARE_COMPACT_TOOLS", "1");
+
+    let mut agent = Agent::new(cfg).await.expect("construct compact 65k agent");
+    assert!(
+        agent.messages[0].content.text().contains("tool_search"),
+        "compact prompt on >16k context should mention tool_search"
+    );
+
+    let initial_tools = agent.api_tools().expect("native FC exposes api_tools");
+    let initial_names: Vec<&str> = initial_tools
+        .iter()
+        .map(|d| d.function.name.as_str())
+        .collect();
+    assert!(initial_names.contains(&"tool_search"));
+    assert_eq!(initial_names.len(), COMPACT_LOCAL_CORE_TOOLS.len() + 1);
+
+    // Searching for "cargo" unlocks discovered tools into subsequent api_tools().
+    let search_res = agent
+        .execute_tool_search(&serde_json::json!({"query": "cargo", "limit": 5}))
+        .await;
+    assert!(
+        search_res["count"].as_u64().unwrap_or(0) > 0,
+        "expected cargo tools from tool_search: {search_res}"
+    );
+    let after_tools = agent.api_tools().expect("native FC exposes api_tools");
+    let after_names: Vec<&str> = after_tools
+        .iter()
+        .map(|d| d.function.name.as_str())
+        .collect();
+    assert!(
+        after_names.iter().any(|n| n.starts_with("cargo_")),
+        "expected discovered cargo_* tool in api_tools after tool_search: {after_names:?}"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn collect_direct_project_context_discovers_multilanguage_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+    std::fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"demo\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::create_dir_all(dir.path().join("lib")).unwrap();
+    std::fs::create_dir_all(dir.path().join("workflows")).unwrap();
+    std::fs::write(
+        dir.path().join("src/app.py"),
+        "def py_entry():\n    return 42\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("lib/helper.ts"),
+        "export const tsHelper = () => 'ok';\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("workflows/sample.swl"),
+        "version: \"2.0\"\nname: sample\n",
+    )
+    .unwrap();
+
+    let cfg = mock_agent_config("http://127.0.0.1:9/v1");
+    let agent = Agent::new(cfg).await.expect("construct agent");
+    let context = agent
+        .collect_direct_project_context("Inspect project files")
+        .await;
+    assert!(
+        context.contains("pyproject.toml"),
+        "missing pyproject.toml: {context}"
+    );
+    assert!(
+        context.contains("src/app.py"),
+        "missing src/app.py: {context}"
+    );
+    assert!(
+        context.contains("lib/helper.ts"),
+        "missing lib/helper.ts: {context}"
+    );
+    assert!(
+        context.contains("workflows/sample.swl"),
+        "missing workflows/sample.swl: {context}"
+    );
+}

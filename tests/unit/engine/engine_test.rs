@@ -902,7 +902,7 @@ fn execution_plans_vulkan_guard_strata_v02_args_and_ipc_wire_format() {
 
     // 3. Tiny 2 GiB dGPU (`< 3_072 MiB` effective accelerator memory) avoids `-ngl 99`.
     let hw_tiny_gpu = HardwareProfile::from_json_str(
-        r#"{"os":"linux","arch":"x86_64","cpu_brand":"i5","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"disk_available_mb":102400,"gpus":[{"vendor":"Nvidia","name":"MX150","vram_total_mb":2048,"vram_free_mb":1800,"vram_free_measured":true,"unified_memory":false}]}"#,
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"i5","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"ram_available_measured":true,"disk_available_mb":102400,"gpus":[{"vendor":"Nvidia","name":"MX150","vram_total_mb":2048,"vram_free_mb":1800,"vram_free_measured":true,"unified_memory":false}]}"#,
     )
     .unwrap();
     let tiny_plan = plan_cohort_execution(
@@ -996,7 +996,7 @@ fn execution_plans_vulkan_guard_strata_v02_args_and_ipc_wire_format() {
     );
 
     let hw_cuda = HardwareProfile::from_json_str(
-        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD EPYC","cpu_cores":32,"cpu_isa":"X86Avx512Vnni","ram_total_mb":65536,"ram_available_mb":48000,"disk_available_mb":512000,"gpus":[{"vendor":"Nvidia","name":"RTX 4090","vram_total_mb":24576,"vram_free_mb":22000,"vram_free_measured":true,"unified_memory":false}]}"#,
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD EPYC","cpu_cores":32,"cpu_isa":"X86Avx512Vnni","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"disk_available_mb":512000,"gpus":[{"vendor":"Nvidia","name":"RTX 4090","vram_total_mb":24576,"vram_free_mb":22000,"vram_free_measured":true,"unified_memory":false}]}"#,
     )
     .unwrap();
     let strata_cuda_plan = plan_cohort_execution(
@@ -1225,7 +1225,7 @@ fn runtime_packs_backend_isolation_sha256_digests_and_flat_tar_extraction() {
 #[test]
 fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positives() {
     let hw = HardwareProfile::from_json_str(
-        r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"gpus":[]}"#,
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"ram_available_measured":true,"gpus":[]}"#,
     )
     .unwrap();
 
@@ -1299,9 +1299,9 @@ fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positi
                 let n = stream.read(&mut req_buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&req_buf[..n]);
                 let body = if req.starts_with("GET /v1/models") {
-                    r#"{"object":"list","data":[{"id":"ternary-bonsai-2.5-27b-ptq1"}]}"#
+                    r#"{"object":"list","data":[{"id":"ternary-bonsai-2.5-27b-ptq1","owned_by":"llamacpp","meta":{"n_ctx":32768}}]}"#
                 } else {
-                    r#"{"status":"ok"}"#
+                    r#"{"status":"ok","slots_idle":1}"#
                 };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1710,7 +1710,7 @@ done
 
     // Verify `spawn_from_plan` rejects non-Strata plans and accepts Strata plans.
     let hw_metal = HardwareProfile::from_json_str(
-        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":65536,"ram_available_mb":48000,"disk_available_mb":512000,"gpus":[{"vendor":"Apple","name":"Apple M2 Max","vram_total_mb":65536,"vram_free_mb":48000,"vram_free_measured":true,"unified_memory":true}]}"#,
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"disk_available_mb":512000,"gpus":[{"vendor":"Apple","name":"Apple M2 Max","vram_total_mb":65536,"vram_free_mb":48000,"vram_free_measured":true,"unified_memory":true}]}"#,
     )
     .unwrap();
     let llama_plan = plan_cohort_execution(
@@ -2796,7 +2796,7 @@ fn cli_engine_run_parses_without_colliding_with_global_model_arg() {
             assert_eq!(prompt, "Hello world");
             assert_eq!(max_tokens, 32);
             assert!((temperature - 0.2).abs() < 1e-6);
-            assert_eq!(ctx_size, 2048);
+            assert_eq!(ctx_size, Some(2048));
             assert_eq!(kv, crate::cli::args::EngineKvMode::Auto);
             assert_eq!(device, crate::cli::args::EngineDeviceMode::Auto);
             assert!(json);
@@ -2865,7 +2865,7 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
             assert_eq!(model, Path::new("model.gguf"));
             assert_eq!(host, "127.0.0.1");
             assert_eq!(port, 18787);
-            assert_eq!(ctx_size, 4096);
+            assert_eq!(ctx_size, None);
             assert_eq!(kv, crate::cli::args::EngineKvMode::Q4Rot);
             assert_eq!(device, crate::cli::args::EngineDeviceMode::Auto);
             assert!(!prefix_cache);
@@ -2894,7 +2894,7 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
             assert_eq!(model, Path::new("/tmp/gemma3.gguf"));
             assert_eq!(host, "127.0.0.1");
             assert_eq!(port, 8787);
-            assert_eq!(ctx_size, 4096);
+            assert_eq!(ctx_size, None);
             assert_eq!(kv, crate::cli::args::EngineKvMode::Auto);
             assert_eq!(device, crate::cli::args::EngineDeviceMode::Auto);
             assert!(!prefix_cache);
@@ -2902,6 +2902,57 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
         }
         other => panic!("unexpected default serve command: {other:?}"),
     }
+
+    // Verify resolution precedence: explicit --ctx-size > explicit selfware.toml context_length > GGUF native context > fallback.
+    let mut explicit_cfg = crate::config::Config {
+        context_length: 131_072,
+        ..Default::default()
+    };
+    explicit_cfg.sources.set(
+        "context_length",
+        crate::config::ConfigSource::ConfigFile(std::path::PathBuf::from("selfware.toml")),
+    );
+    assert_eq!(
+        crate::cli::engine_cmd::resolve_engine_context_window(
+            Some(8_192),
+            Some(&explicit_cfg),
+            Path::new("model.gguf"),
+            Some(65_536),
+            4_096,
+        ),
+        (8_192, true)
+    );
+    assert_eq!(
+        crate::cli::engine_cmd::resolve_engine_context_window(
+            None,
+            Some(&explicit_cfg),
+            Path::new("model.gguf"),
+            Some(65_536),
+            4_096,
+        ),
+        (131_072, true)
+    );
+    let default_cfg = crate::config::Config::default();
+    assert_eq!(
+        crate::cli::engine_cmd::resolve_engine_context_window(
+            None,
+            Some(&default_cfg),
+            Path::new("model.gguf"),
+            Some(65_536),
+            4_096,
+        ),
+        (65_536, false)
+    );
+    assert_eq!(
+        crate::cli::engine_cmd::resolve_engine_context_window(
+            None,
+            Some(&default_cfg),
+            Path::new("model.gguf"),
+            Some(0),
+            4_096,
+        ),
+        (4_096, false)
+    );
 
     let parsed_prefix = crate::cli::args::Cli::try_parse_from([
         "selfware",
@@ -2934,52 +2985,70 @@ fn probe_local_engine_status_rejects_spoofed_native_stubs_and_checks_boot_fallba
     use crate::boot::model::{is_natively_supported_architecture, should_use_in_process_rust_boot};
 
     let hw = HardwareProfile::from_json_str(
-        r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"gpus":[]}"#,
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"ram_available_measured":true,"gpus":[]}"#,
     )
     .unwrap();
 
-    // Spoofed stub claiming native engine + is_stub=true MUST stay StubHarness (PA79 / Rule 3).
-    for (body, expected_kind, expected_neural) in [
+    // Spoofed stub claiming native engine + is_stub=true MUST stay StubHarness, and
+    // missing neural proof (`neural_inference` omitted + id-only `/v1/models`) MUST stay
+    // StandbyNoServer rather than falsely claiming neural inference (PA79 / Rule 3).
+    for (health_body, models_body, expected_kind, expected_neural) in [
         (
             r#"{"status":"ok","engine":"selfware-rust-native","engine_kind":"in-process-rust","is_stub":true,"neural_inference":true,"model":"fake"}"#,
+            r#"{"object":"list","data":[{"id":"fake","is_stub":true}]}"#,
             EngineKind::StubHarness,
             false,
         ),
         (
             r#"{"status":"ok","engine":"selfware-rust-native","engine_kind":"in-process-rust","is_stub":false,"neural_inference":false,"model":"fake"}"#,
+            r#"{"object":"list","data":[{"id":"fake","neural_inference":false}]}"#,
             EngineKind::StubHarness,
             false,
         ),
         (
             r#"{"status":"ok","engine":"selfware-rust-native","model":"no-neural-flag"}"#,
-            EngineKind::ManagedLlamaUpstream,
-            true,
+            r#"{"object":"list","data":[{"id":"no-neural-flag"}]}"#,
+            EngineKind::StandbyNoServer,
+            false,
         ),
         (
-            r#"{"status":"ok","engine_kind":"in-process-rust","neural_inference":true,"is_stub":false,"model":"micro-gemma3"}"#,
+            r#"{"status":"ok","engine":"selfware-rust-native","engine_kind":"in-process-rust","neural_inference":true,"is_stub":false,"model":"micro-gemma3"}"#,
+            r#"{"object":"list","data":[{"id":"micro-gemma3","owned_by":"selfware-rust-native"}]}"#,
             EngineKind::InProcessRust,
             true,
         ),
     ] {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let body_owned = body.to_string();
+        let health_owned = health_body.to_string();
+        let models_owned = models_body.to_string();
         let srv = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut req = [0u8; 512];
-                let _ = stream.read(&mut req);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body_owned.len(),
-                    body_owned
-                );
-                let _ = stream.write_all(resp.as_bytes());
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 512];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let body = if req.starts_with("GET /v1/models") {
+                        &models_owned
+                    } else {
+                        &health_owned
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
             }
         });
         let report = probe_local_engine_status(&hw, [port], None, None, Duration::from_millis(250));
         srv.join().unwrap();
-        assert_eq!(report.kind, expected_kind, "body={body}");
-        assert_eq!(report.neural_inference, expected_neural, "body={body}");
+        assert_eq!(report.kind, expected_kind, "health={health_body}");
+        assert_eq!(
+            report.neural_inference, expected_neural,
+            "health={health_body}"
+        );
     }
 
     // Boot auto-fallback policy truth table.
@@ -3062,7 +3131,7 @@ async fn native_openai_server_serves_micro_gemma3_health_chat_streaming_and_stat
 
     // 2. Synchronous `probe_local_engine_port` & `probe_local_engine_status` classify as InProcessRust.
     let hw = HardwareProfile::from_json_str(
-        r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"gpus":[]}"#,
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"ram_available_measured":true,"gpus":[]}"#,
     )
     .unwrap();
     let hw_clone = hw.clone();
@@ -3248,7 +3317,7 @@ async fn native_openai_server_serves_micro_gemma3_health_chat_streaming_and_stat
 #[test]
 fn probe_local_engine_status_rejects_bare_health_without_model_and_stub_models_list() {
     let hw = HardwareProfile::from_json_str(
-        r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"gpus":[]}"#,
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"ram_available_measured":true,"gpus":[]}"#,
     )
     .unwrap();
 
@@ -3610,4 +3679,353 @@ fn cuda_driver_version_routing_and_multi_gpu_execution_plans() {
         merged_win,
         format!("{};{}", win_v128_bin.display(), win_v124_bin.display())
     );
+}
+
+#[test]
+fn resolve_auto_kv_plan_with_provenance_rejects_shrink_when_context_explicit() {
+    use crate::engine::kv_cache::{resolve_auto_kv_plan_with_provenance, KvLayerSpec};
+
+    let specs: Vec<KvLayerSpec> = (0..24)
+        .map(|l| KvLayerSpec::full_attention(l, 8, 128))
+        .collect();
+    let weight_bytes = 2 * 1024 * 1024 * 1024; // 2 GiB
+
+    // Unpinned (`context_explicit = false`) auto-caps cleanly on a 3 GiB host.
+    let unpinned =
+        resolve_auto_kv_plan_with_provenance(3_072, weight_bytes, true, &specs, 262_144, false)
+            .expect("unpinned context should auto-cap safely");
+    assert!(unpinned.effective_context < 262_144);
+
+    // Explicit (`context_explicit = true`) refuses silent shrink and names max fitting context + options.
+    let err =
+        resolve_auto_kv_plan_with_provenance(3_072, weight_bytes, true, &specs, 262_144, true)
+            .expect_err("explicit context_length must error instead of silently shrinking");
+    let msg = err.to_string();
+    assert!(msg.contains("262144"), "{msg}");
+    assert!(msg.contains("--ctx-size"), "{msg}");
+    assert!(msg.contains("RotatedQ4_0"), "{msg}");
+}
+
+#[test]
+fn cuda_and_amd_unmeasured_free_vram_report_zero_usable_and_never_outrank_measured_fit() {
+    use crate::engine::gpu_amd_mlir::{AmdDeviceInfo, AmdGpuArch};
+    use crate::engine::gpu_cuda::{rank_cuda_devices, CudaDeviceInfo};
+
+    let gib = 1024u64 * 1024 * 1024;
+    let measured_12g = CudaDeviceInfo {
+        ordinal: 0,
+        name: "NVIDIA GeForce RTX 3060".into(),
+        total_mem_bytes: 12 * gib,
+        free_mem_bytes: 10 * gib,
+        free_mem_measured: true,
+        driver_cuda_version: Some((12, 6)),
+        pci_bus_id: 1,
+        pci_device_id: 0,
+        sm_major: 8,
+        sm_minor: 6,
+        multiprocessor_count: 28,
+        warp_size: 32,
+        max_threads_per_block: 1024,
+        max_grid_dim_x: 2_147_483_647,
+        max_shared_mem_per_block: 101_376,
+        nvrtc_available: true,
+        supports_dp4a: true,
+        supports_fp8: false,
+        supports_blackwell: false,
+    };
+    let unmeasured_24g = CudaDeviceInfo {
+        ordinal: 1,
+        name: "NVIDIA GeForce RTX 4090".into(),
+        total_mem_bytes: 24 * gib,
+        free_mem_bytes: 24 * gib,
+        free_mem_measured: false,
+        driver_cuda_version: Some((12, 6)),
+        pci_bus_id: 2,
+        pci_device_id: 0,
+        sm_major: 8,
+        sm_minor: 9,
+        multiprocessor_count: 128,
+        warp_size: 32,
+        max_threads_per_block: 1024,
+        max_grid_dim_x: 2_147_483_647,
+        max_shared_mem_per_block: 101_376,
+        nvrtc_available: true,
+        supports_dp4a: true,
+        supports_fp8: true,
+        supports_blackwell: false,
+    };
+    assert_eq!(measured_12g.usable_vram_bytes(), 10 * gib);
+    assert_eq!(unmeasured_24g.usable_vram_bytes(), 0);
+
+    let ranked =
+        rank_cuda_devices(&[measured_12g, unmeasured_24g], (6 * gib) as usize, None).unwrap();
+    assert_eq!(
+        ranked,
+        vec![0, 1],
+        "measured 12 GiB card that fits must outrank unmeasured 24 GiB card"
+    );
+
+    let amd_unmeasured = AmdDeviceInfo {
+        ordinal: 0,
+        name: "AMD Radeon RX 7900 XTX".into(),
+        gcn_arch_name: "gfx1100".into(),
+        arch: AmdGpuArch::Gfx1100,
+        total_mem_bytes: 24 * gib,
+        free_mem_bytes: 0,
+        free_mem_measured: false,
+        compute_units: 96,
+        wavefront_size: 32,
+        max_threads_per_block: 1024,
+        max_grid_dim_x: 65_535,
+        can_map_host_memory: false,
+    };
+    assert_eq!(amd_unmeasured.usable_vram_bytes(), 0);
+
+    let mut amd_measured = amd_unmeasured;
+    amd_measured.free_mem_bytes = 18 * gib;
+    amd_measured.free_mem_measured = true;
+    assert_eq!(amd_measured.usable_vram_bytes(), 18 * gib);
+}
+
+#[test]
+fn metal_single_cb_state_budget_rejects_unmeasured_and_exhausted_working_set() {
+    use crate::engine::compute_backend::metal_single_cb_state_budget_bytes;
+
+    let weights = 2 * 1024 * 1024 * 1024u64; // 2 GiB
+
+    // Unmeasured working set (`0` bytes) must NEVER invent a 4 GiB budget.
+    assert_eq!(metal_single_cb_state_budget_bytes(0, weights), None);
+    assert_eq!(metal_single_cb_state_budget_bytes(0, 0), None);
+
+    // Exhausted working set (`<= weight_bytes`) must NEVER floor up to 64 MiB.
+    assert_eq!(metal_single_cb_state_budget_bytes(weights, weights), None);
+    assert_eq!(
+        metal_single_cb_state_budget_bytes(weights - 1, weights),
+        None
+    );
+    assert_eq!(
+        metal_single_cb_state_budget_bytes(weights + 1, weights),
+        None
+    );
+
+    // Positive measured remainder allocates 70% of remaining working set with no artificial floor.
+    let working_set = weights + 1_000_000_000;
+    assert_eq!(
+        metal_single_cb_state_budget_bytes(working_set, weights),
+        Some(700_000_000)
+    );
+}
+
+#[tokio::test]
+async fn native_server_health_dynamically_reflects_runtime_gpu_fallback_to_cpu_simd() {
+    use crate::engine::kv_cache::{KvCacheStats, KvPrecision};
+    use crate::engine::native_server::{
+        spawn_native_openai_server, NativeCausalModel, NativeStreamResult,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct FallbackMockModel {
+        fell_back: Arc<AtomicBool>,
+    }
+
+    impl NativeCausalModel for FallbackMockModel {
+        fn model_id(&self) -> &str {
+            "fallback-mock-model"
+        }
+        fn architecture(&self) -> &str {
+            "gemma3"
+        }
+        fn cpu_isa(&self) -> CpuIsa {
+            CpuIsa::Scalar
+        }
+        fn compute_backend(&self) -> ComputeBackendKind {
+            if self.fell_back.load(Ordering::Acquire) {
+                ComputeBackendKind::CpuSimd
+            } else {
+                ComputeBackendKind::AppleMetal
+            }
+        }
+        fn max_context(&self) -> usize {
+            4096
+        }
+        fn kv_stats(&self) -> KvCacheStats {
+            KvCacheStats {
+                precision: KvPrecision::RotatedQ4_0,
+                seq_len: 0,
+                max_context: 4096,
+                allocated_bytes: 0,
+                logical_f32_bytes: 0,
+                swa_saved_bytes: 0,
+                compression_ratio: 1.0,
+                pages_allocated: 0,
+                recurrent_state_bytes: 0,
+            }
+        }
+        fn generate_streaming(
+            &mut self,
+            _prompt: &str,
+            _max_tokens: usize,
+            _temperature: f32,
+            _top_k: usize,
+            _top_p: f32,
+            _seed: u64,
+            on_piece: &mut dyn FnMut(&str) -> bool,
+        ) -> anyhow::Result<NativeStreamResult> {
+            // Simulate first runtime GPU matvec dispatch failing and latching CPU SIMD fallback.
+            self.fell_back.store(true, Ordering::Release);
+            let _ = on_piece("ok");
+            Ok(NativeStreamResult {
+                text: "ok".to_string(),
+                token_ids: vec![1],
+                prompt_tokens: 2,
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+                prompt_tps: 2000.0,
+                decode_tps: 1000.0,
+                finish_reason: "stop".to_string(),
+                kv_stats: self.kv_stats(),
+            })
+        }
+        fn reset_kv(&mut self) {}
+    }
+
+    let fell_back = Arc::new(AtomicBool::new(false));
+    let handle = spawn_native_openai_server(
+        Box::new(FallbackMockModel {
+            fell_back: Arc::clone(&fell_back),
+        }),
+        "127.0.0.1",
+        0,
+    )
+    .await
+    .expect("spawn fallback test server");
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // Before any turn, `/health` and `handle.compute_backend()` report `apple-metal`.
+    assert_eq!(handle.compute_backend(), ComputeBackendKind::AppleMetal);
+    let pre_health: serde_json::Value = client
+        .get(handle.health_url())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pre_health["compute_backend"], "apple-metal");
+
+    // Trigger a turn that latches runtime GPU -> CPU fallback.
+    let resp = client
+        .post(format!("{}/chat/completions", handle.base_url()))
+        .json(&serde_json::json!({
+            "model": "fallback-mock-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 4,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    // `/health` and `handle.compute_backend()` must dynamically report `cpu-simd`, NOT stale `apple-metal`.
+    assert_eq!(handle.compute_backend(), ComputeBackendKind::CpuSimd);
+    let post_health: serde_json::Value = client
+        .get(handle.health_url())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(post_health["compute_backend"], "cpu-simd");
+
+    handle.shutdown().await;
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gpu_compute_executor_runtime_fallback_latches_on_matvec_error() {
+    if !MetalComputeBackend::is_available() {
+        return;
+    }
+    let slab = vec![0u8; 256];
+    // SAFETY: `slab` lives for the test duration and `is_mmap == false` copies into shared memory.
+    let exec = unsafe {
+        GpuComputeExecutor::try_open_for_weights(ComputeDevicePreference::Metal, &slab, false)
+    }
+    .expect("open Metal executor")
+    .expect("Metal executor present");
+
+    assert!(!exec.has_runtime_fallback());
+    let x = vec![1.0f32; 32];
+    let mut out = vec![0.0f32; 4];
+    // Out-of-bounds byte_offset triggers a runtime matvec error and MUST latch fallback.
+    assert!(exec
+        .matvec_quant(GgmlType::F32, 1024, 4, 32, &x, &mut out)
+        .is_err());
+    assert!(exec.has_runtime_fallback());
+}
+
+#[tokio::test]
+async fn strata_ready_banner_rejects_missing_or_undercut_max_context() {
+    use tokio::io::AsyncWriteExt;
+
+    // 1. Bare `READY` with no integer `max_context` must fail and leave `is_ready() == false`.
+    {
+        let (client_in, _server_in) = tokio::io::duplex(1024);
+        let (mut server_out, client_out) = tokio::io::duplex(1024);
+        let mut transport = StrataIpcTransport::new(client_in, client_out);
+        server_out.write_all(b"READY stop hold\n").await.unwrap();
+        let err = transport
+            .wait_ready(Duration::from_secs(1))
+            .await
+            .expect_err("READY without max_context must be rejected");
+        assert!(
+            err.to_string().contains("max_context"),
+            "unexpected error: {err}"
+        );
+        assert!(!transport.is_ready());
+        assert_eq!(transport.banner().max_context, None);
+    }
+
+    // 2. `READY` with `max_context` below planned `min_context` must fail and leave `is_ready() == false`.
+    {
+        let (client_in, _server_in) = tokio::io::duplex(1024);
+        let (mut server_out, client_out) = tokio::io::duplex(1024);
+        let mut transport = StrataIpcTransport::new(client_in, client_out);
+        server_out.write_all(b"READY 8192 stop\n").await.unwrap();
+        let err = transport
+            .wait_ready_with_min_context(Duration::from_secs(1), Some(32_768))
+            .await
+            .expect_err("undercut max_context must be rejected");
+        assert!(
+            err.to_string().contains("8192") && err.to_string().contains("32768"),
+            "unexpected error: {err}"
+        );
+        assert!(!transport.is_ready());
+        assert_eq!(transport.banner().max_context, Some(8_192));
+    }
+
+    // 3. `READY` meeting `min_context` marks transport ready and records `max_context`.
+    {
+        let (client_in, _server_in) = tokio::io::duplex(1024);
+        let (mut server_out, client_out) = tokio::io::duplex(1024);
+        let mut transport = StrataIpcTransport::new(client_in, client_out);
+        server_out
+            .write_all(b"READY 32768 stop hold holdb\n")
+            .await
+            .unwrap();
+        let banner = transport
+            .wait_ready_with_min_context(Duration::from_secs(1), Some(32_768))
+            .await
+            .expect("matching max_context must succeed");
+        assert_eq!(banner.max_context, Some(32_768));
+        assert!(transport.is_ready());
+    }
 }

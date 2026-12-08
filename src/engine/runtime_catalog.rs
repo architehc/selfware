@@ -1998,22 +1998,18 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
         .get("engine")
         .and_then(|s| s.as_str())
         .map(ToString::to_string);
-    let engine_kind_str = val.get("engine_kind").and_then(|s| s.as_str());
     let mut is_stub = json_indicates_stub(&val);
 
-    let neural_true = val.get("neural_inference").and_then(|b| b.as_bool()) == Some(true);
-    let claims_native_rust = engine_label
-        .as_deref()
-        .is_some_and(|e| e.eq_ignore_ascii_case(super::native_server::NATIVE_ENGINE_LABEL))
-        || engine_kind_str
-            .is_some_and(|k| k.eq_ignore_ascii_case(EngineKind::InProcessRust.as_str()));
+    let health_engine_proof = !is_stub && crate::boot::model::has_llama_health_proof(&val);
+    let native_health_proof = !is_stub && crate::boot::model::is_native_engine_health(&val);
 
-    let mut model_id = val
+    let health_model = val
         .get("model")
         .and_then(|s| s.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let mut model_id = if is_stub { health_model.clone() } else { None };
 
     match http_get_loopback(port, "/v1/models", timeout) {
         LoopbackHttpResponse::Ok(models_body) => {
@@ -2022,42 +2018,64 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
                     if json_indicates_stub(&mval) {
                         is_stub = true;
                     }
-                    let listed_ids: Vec<String> = mval
-                        .get("data")
-                        .and_then(|d| d.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter(|item| is_stub || !json_object_indicates_stub(item))
-                                .filter_map(|item| {
-                                    item.get("id")
-                                        .and_then(|id| id.as_str())
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(ToString::to_string)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
                     if is_stub {
                         if model_id.is_none() {
-                            model_id = listed_ids.into_iter().next();
-                        }
-                    } else if listed_ids.is_empty() {
-                        // The server actively answered `/v1/models` with no loaded
-                        // non-stub models (or without a `data` array), so any
-                        // `/health` `"model"` field is unverified.
-                        model_id = None;
-                    } else if let Some(ref health_model) = model_id {
-                        if !listed_ids
-                            .iter()
-                            .any(|listed| health_model_matches_listed_id(health_model, listed))
-                        {
-                            // `/health` and `/v1/models` disagree on the loaded model.
-                            model_id = None;
+                            model_id = health_model.clone().or_else(|| {
+                                mval.get("data").and_then(|d| d.as_array()).and_then(|arr| {
+                                    arr.iter().find_map(|item| {
+                                        item.get("id")
+                                            .and_then(|id| id.as_str())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(ToString::to_string)
+                                    })
+                                })
+                            });
                         }
                     } else {
-                        model_id = listed_ids.into_iter().next();
+                        let verified_entries: Vec<(String, bool)> = mval
+                            .get("data")
+                            .and_then(|d| d.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter(|item| !json_object_indicates_stub(item))
+                                    .filter_map(|item| {
+                                        let id = item
+                                            .get("id")
+                                            .and_then(|id| id.as_str())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())?
+                                            .to_string();
+                                        let entry_proof =
+                                            crate::boot::model::has_llama_model_entry_proof(item);
+                                        Some((id, entry_proof))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        // Require the exact same neural proof as `verify_boot_server_ready`:
+                        // `/v1/models` must list a non-stub model agreeing with `health.model`
+                        // (when present), AND either `/health` carried llama slots / native
+                        // engine telemetry or the matching `/v1/models` entry carried engine
+                        // owner / llama `meta` fields.
+                        model_id =
+                            verified_entries
+                                .into_iter()
+                                .find_map(|(listed_id, entry_proof)| {
+                                    if !(health_engine_proof || entry_proof) {
+                                        return None;
+                                    }
+                                    match health_model.as_deref() {
+                                        Some(hm)
+                                            if health_model_matches_listed_id(hm, &listed_id) =>
+                                        {
+                                            Some(hm.to_string())
+                                        }
+                                        Some(_) => None,
+                                        None => Some(listed_id),
+                                    }
+                                });
                     }
                 }
                 Err(_) => {
@@ -2069,22 +2087,18 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
                 }
             }
         }
-        LoopbackHttpResponse::NonOkStatus | LoopbackHttpResponse::InvalidHttp => {
+        LoopbackHttpResponse::NonOkStatus
+        | LoopbackHttpResponse::InvalidHttp
+        | LoopbackHttpResponse::Unreachable => {
             if !is_stub {
-                // Server is actively listening but rejected `/v1/models` (e.g. 404/503)
-                // or returned malformed HTTP — do not treat `/health` alone as a verified
-                // live OpenAI-compatible neural engine.
+                // Server failed `/v1/models` (404/503, malformed HTTP, or closed/unreachable):
+                // never treat `/health` alone as a verified live OpenAI-compatible neural engine.
                 model_id = None;
             }
         }
-        LoopbackHttpResponse::Unreachable => {
-            // Single-shot listeners or transient close after `/health`: preserve any
-            // non-stub `model` reported on `/health` (bare `{"status":"ok"}` still
-            // leaves `model_id = None` and is rejected by `probe_local_engine_status`).
-        }
     }
 
-    let is_in_process_rust = !is_stub && neural_true && claims_native_rust && model_id.is_some();
+    let is_in_process_rust = !is_stub && native_health_proof && model_id.is_some();
     let engine_kind = if is_stub {
         Some(EngineKind::StubHarness)
     } else if is_in_process_rust {
@@ -2259,7 +2273,7 @@ pub fn probe_local_engine_status(
 
     if let Some(port) = unverified_port {
         detail = format!(
-            "Unverified HTTP listener on 127.0.0.1:{port} answered `/health` without a non-stub loaded model id. {detail}"
+            "Unverified HTTP listener on 127.0.0.1:{port} answered `/health` without verified neural engine telemetry and `/v1/models` proof. {detail}"
         );
     }
 
@@ -2565,7 +2579,7 @@ mod tests {
         use std::net::TcpListener;
 
         let hw = HardwareProfile::from_json_str(
-            r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"gpus":[]}"#,
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"ram_available_measured":true,"gpus":[]}"#,
         )
         .unwrap();
 
@@ -2686,7 +2700,8 @@ mod tests {
         assert!(probe_local_engine_port(bad_status_port, Duration::from_millis(250)).is_none());
         srv.join().unwrap();
 
-        // 5. 1-request mock server (`policy_tests.rs` shape) still verifies cleanly.
+        // 5. 1-request mock server answering `{"status":"ok","model":"boot-assistant"}` with
+        // `/v1/models` unreachable MUST NOT claim live neural inference or an endpoint.
         let one_shot_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let one_shot_port = one_shot_listener.local_addr().unwrap().port();
         let srv = std::thread::spawn(move || {
@@ -2700,23 +2715,49 @@ mod tests {
         let one_shot_rep =
             probe_local_engine_status(&hw, [one_shot_port], None, None, Duration::from_millis(250));
         srv.join().unwrap();
-        assert!(one_shot_rep.neural_inference);
-        assert!(one_shot_rep.endpoint.is_some());
-        assert_eq!(one_shot_rep.model_id.as_deref(), Some("boot-assistant"));
+        assert_eq!(one_shot_rep.kind, EngineKind::StandbyNoServer);
+        assert!(!one_shot_rep.neural_inference);
+        assert!(one_shot_rep.endpoint.is_none());
+        assert!(one_shot_rep.model_id.is_none());
 
-        // 6. Chunked `/v1/models` response is decoded and accepted.
-        let chunk_payload = r#"{"object":"list","data":[{"id":"boot-assistant"}]}"#;
-        let chunked_models = format!(
+        // 6. Bare `{"status":"ok"}` + id-only `/v1/models` row (even chunked) lacks llama/native
+        // proof and MUST stay unverified (`neural_inference == false`, `endpoint == None`).
+        let bare_chunk_payload = r#"{"object":"list","data":[{"id":"boot-assistant"}]}"#;
+        let bare_chunked_models = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
-            chunk_payload.len(),
-            chunk_payload
+            bare_chunk_payload.len(),
+            bare_chunk_payload
+        );
+        let (bare_chunk_port, srv) =
+            spawn_two_request_mock(json_200(r#"{"status":"ok"}"#), bare_chunked_models);
+        let bare_chunk_rep = probe_local_engine_status(
+            &hw,
+            [bare_chunk_port],
+            None,
+            None,
+            Duration::from_millis(250),
+        );
+        srv.join().unwrap();
+        assert_eq!(bare_chunk_rep.kind, EngineKind::StandbyNoServer);
+        assert!(!bare_chunk_rep.neural_inference);
+        assert!(bare_chunk_rep.endpoint.is_none());
+        assert!(bare_chunk_rep.model_id.is_none());
+
+        // 7. Chunked `/v1/models` carrying genuine llama proof (`owned_by` / `meta.n_ctx`) is
+        // decoded and accepted as a live neural server.
+        let proven_chunk_payload = r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"llamacpp","meta":{"n_ctx":32768}}]}"#;
+        let proven_chunked_models = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            proven_chunk_payload.len(),
+            proven_chunk_payload
         );
         let (chunk_port, srv) =
-            spawn_two_request_mock(json_200(r#"{"status":"ok"}"#), chunked_models);
+            spawn_two_request_mock(json_200(r#"{"status":"ok"}"#), proven_chunked_models);
         let chunk_rep =
             probe_local_engine_status(&hw, [chunk_port], None, None, Duration::from_millis(250));
         srv.join().unwrap();
         assert!(chunk_rep.neural_inference);
+        assert!(chunk_rep.endpoint.is_some());
         assert_eq!(chunk_rep.model_id.as_deref(), Some("boot-assistant"));
     }
 }

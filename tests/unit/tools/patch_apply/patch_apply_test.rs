@@ -571,3 +571,21 @@ async fn patch_apply_with_safety_config_honors_custom_denied_paths() {
         "before\n"
     );
 }
+
+#[tokio::test]
+async fn patch_apply_rejects_copy_from_or_write_to_private_discovery_dirs() {
+    let (_dir, repo, _state) = patch_repo_with("public.txt", "before\n");
+    std::fs::create_dir_all(repo.join(".claude")).unwrap();
+    std::fs::write(repo.join(".claude/secret.txt"), "PRIVATE_TOKEN\n").unwrap();
+
+    let copy_diff =
+        "diff --git a/.claude/secret.txt b/leaked.txt\nsimilarity index 100%\ncopy from .claude/secret.txt\ncopy to leaked.txt\n";
+    let res = PatchApply::new()
+        .execute(serde_json::json!({"diff": copy_diff, "allow_3way": false}))
+        .await;
+    assert!(
+        res.is_err(),
+        "patch_apply must reject copy from .claude/secret.txt"
+    );
+    assert!(!repo.join("leaked.txt").exists());
+}

@@ -873,3 +873,45 @@ fn test_playwright_launch_prelude_keeps_udp_transports_behind_proxy() {
     assert!(prelude.contains(WEBRTC_PROXY_ONLY));
     assert!(prelude.contains(&format!("...{extra_args}]")));
 }
+
+#[test]
+fn test_extract_links_from_untruncated_html_preserves_mid_document_links_and_fetch_reports_truncation(
+) {
+    let padding = "<p>filler text segment </p>".repeat(450); // > 10 KB
+    let html = format!(
+        "<html><body><a href=\"https://example.com/head\">Head</a>{padding}\
+         <a href=\"https://example.com/middle-hidden\">Middle</a>{padding}\
+         <a href=\"https://example.com/tail\">Tail</a></body></html>"
+    );
+    assert!(html.len() > 20_000);
+
+    // BrowserFetch display-truncates html to 10 KB, dropping the middle link,
+    // whereas BrowserLinks extracts from RawFetchResult.html directly.
+    let links = extract_links_from_html(&html, None);
+    assert!(links.contains(&"https://example.com/head".to_string()));
+    assert!(
+        links.contains(&"https://example.com/middle-hidden".to_string()),
+        "links past 10 KB must not be dropped: {links:?}"
+    );
+    assert!(links.contains(&"https://example.com/tail".to_string()));
+
+    let total_bytes = html.len() as u64;
+    let formatted = format_browser_fetch_json(RawFetchResult {
+        success: true,
+        browser: "curl",
+        url: "https://example.com".to_string(),
+        resolved_ip: "93.184.216.34".to_string(),
+        html,
+        html_total_bytes: total_bytes,
+        html_download_truncated: false,
+        stderr: String::new(),
+        stderr_total_bytes: 0,
+        stderr_stream_truncated: false,
+        note: None,
+    });
+    assert_eq!(formatted["truncated"], true);
+    assert_eq!(formatted["html_truncated"], true);
+    assert_eq!(formatted["text_truncated"], true);
+    assert_eq!(formatted["html_total_bytes"], total_bytes);
+    assert!(formatted["html_omitted_bytes"].as_u64().unwrap() > 0);
+}

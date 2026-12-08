@@ -67,11 +67,14 @@ pub async fn execute_hook_in_root(
                 }
                 HookAction::Continue
             } else {
+                let err_detail = if !output.stderr.trim().is_empty() {
+                    output.stderr.trim()
+                } else {
+                    output.stdout.trim()
+                };
                 let msg = format!(
                     "Hook '{}' exited with code {} — {}",
-                    command,
-                    output.exit_code,
-                    output.stderr.trim()
+                    command, output.exit_code, err_detail
                 );
                 warn!("{}", msg);
 

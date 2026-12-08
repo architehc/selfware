@@ -88,6 +88,21 @@ fn test_truncate_output_long() {
 }
 
 #[test]
+fn test_truncate_output_preserves_head_and_tail_errors_utf8_safe() {
+    let head = "HEADER_START\n";
+    let middle = "🦀".repeat(500);
+    let tail = "\nFATAL_ERROR: missing dependency libfoo at line 999";
+    let output = format!("{head}{middle}{tail}");
+    let result = truncate_output(&output, 150);
+    assert!(result.contains("HEADER_START"), "head missing: {result}");
+    assert!(
+        result.contains("FATAL_ERROR: missing dependency libfoo at line 999"),
+        "tail error missing: {result}"
+    );
+    assert!(result.contains("truncated"));
+}
+
+#[test]
 fn test_tool_names() {
     assert_eq!(NpmInstall::new().name(), "npm_install");
     assert_eq!(NpmRun::new().name(), "npm_run");
@@ -392,7 +407,11 @@ async fn pip_freeze_output_file_follows_the_active_workspace() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn pip_list_does_not_import_the_workspace_pip_package() {
+    // Hold the shared PATH mutex so concurrent stub-python tests (`pip_list_rejects_*`,
+    // `pip_freeze_refuses_*`) do not prepend a fake `python3` to process-global PATH.
+    let _env = path_env_guard();
     // `python -m pip` resolved `pip` against the cwd first, so a checkout
     // shipping `pip/__init__.py` ran as the operator from the read-only,
     // unprompted `pip_list`. Only python3 is needed: whether or not the real
@@ -757,6 +776,7 @@ fn requirements_scan_follows_includes_and_accepts_registry_files() {
 
 #[tokio::test]
 #[cfg(unix)]
+#[allow(clippy::await_holding_lock)]
 async fn pip_freeze_does_not_overwrite_output_file_on_command_failure() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -771,12 +791,14 @@ async fn pip_freeze_does_not_overwrite_output_file_on_command_failure() {
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    env.set("PATH", dir.path().display().to_string());
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    env.set("PATH", format!("{}:{}", dir.path().display(), old_path));
     let tool = PipFreeze::with_safety_config(permissive_package_safety());
     let out = tool
         .execute(json!({"output_file": req_path.to_string_lossy()}))
         .await
         .expect("pip_freeze returns structured output on non-zero exit");
+    env.set("PATH", &old_path);
 
     assert_eq!(out["success"], false);
     assert!(out["written_to"].is_null());
@@ -784,5 +806,109 @@ async fn pip_freeze_does_not_overwrite_output_file_on_command_failure() {
         std::fs::read_to_string(&req_path).unwrap(),
         "pinned==1.0.0\n",
         "failed pip_freeze must not overwrite existing output_file"
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn npm_install_reports_truncation_metadata_when_output_exceeds_cap() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = path_env_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let stub = dir.path().join("npm");
+    // Emit ~24 KB on stdout (> 16,384 cap) so middle-cut truncation activates.
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\nhead -c 24576 /dev/zero | tr '\\0' 'x'\necho '\nadded 1 package in 1s'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    env.set("PATH", format!("{}:{}", dir.path().display(), old_path));
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+    let tool = NpmInstall::with_safety_config(permissive_package_safety());
+    let out = crate::tools::workspace_root::scope(root, async {
+        tool.execute(json!({"packages": ["express"], "path": "."}))
+            .await
+    })
+    .await
+    .unwrap();
+    env.set("PATH", &old_path);
+
+    assert_eq!(out["success"], true);
+    assert_eq!(out["truncated"], true);
+    assert_eq!(out["stdout_truncated"], true);
+    assert_eq!(out["stderr_truncated"], false);
+    assert!(out["stdout_total_bytes"].as_u64().unwrap() >= 24_576);
+    assert!(out["stdout_omitted_bytes"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+#[cfg(unix)]
+#[allow(clippy::await_holding_lock)]
+async fn pip_list_rejects_malformed_json_on_zero_exit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = path_env_guard();
+    let dir = tempfile::tempdir().unwrap();
+    for bin in ["python3", "python"] {
+        let stub = dir.path().join(bin);
+        std::fs::write(&stub, "#!/bin/sh\necho '[{\"name\": \"broken\"'\nexit 0\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    env.set("PATH", format!("{}:{}", dir.path().display(), old_path));
+    let err = PipList
+        .execute(json!({}))
+        .await
+        .expect_err("malformed JSON on exit 0 must not silently return packages: []");
+    env.set("PATH", &old_path);
+    assert!(
+        format!("{err:#}").contains("Failed to parse pip list JSON output"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn pip_freeze_refuses_to_write_truncated_requirements_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = path_env_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let req_path = dir.path().join("requirements.txt");
+    std::fs::write(&req_path, "safe-pin==1.2.3\n").unwrap();
+
+    for bin in ["python3", "python"] {
+        let stub = dir.path().join(bin);
+        // For `--version` return quickly; for `freeze` emit > 10 MiB (`10485761` bytes).
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Python 3.12.0'; exit 0; fi\nhead -c 10485761 /dev/zero | tr '\\0' 'a'\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    env.set("PATH", format!("{}:{}", dir.path().display(), old_path));
+    let tool = PipFreeze::with_safety_config(permissive_package_safety());
+    let err = tool
+        .execute(json!({"output_file": req_path.to_string_lossy()}))
+        .await
+        .expect_err("truncated pip freeze must error instead of writing partial file");
+    env.set("PATH", &old_path);
+
+    assert!(
+        format!("{err:#}").contains("truncated"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&req_path).unwrap(),
+        "safe-pin==1.2.3\n",
+        "existing requirements.txt must remain untouched when pip freeze output is truncated"
     );
 }

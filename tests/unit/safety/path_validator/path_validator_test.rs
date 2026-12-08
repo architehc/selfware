@@ -175,12 +175,11 @@ fn default_denied_paths_refuse_every_git_dir_config_location() {
             "{path}: expected a denied-pattern error, got: {err}"
         );
     }
-    for path in [
-        ".git/HEAD",
-        ".gitmodules",
-        ".gitignore",
-        "sub/.gitattributes",
-    ] {
+    assert!(
+        validator.validate(".git/HEAD").is_err(),
+        ".git/HEAD is inside private .git state and must be refused"
+    );
+    for path in [".gitmodules", ".gitignore", "sub/.gitattributes"] {
         assert!(
             validator.validate(path).is_ok(),
             "{path} is ordinary repository metadata and must stay allowed"
@@ -802,11 +801,24 @@ mod fd_checked_io {
                 .is_err(),
             "validate_for_dir_create must refuse existing .git regular file"
         );
-        // An existing real `.git` directory remains valid for read-only inspection.
+        // Once `.git` exists as a directory, private-discovery enforcement refuses
+        // reading or mutating `.git` directly while `.selfware/tool_results/**` stays
+        // readable via `validate` (and refused via `validate_for_write`).
         std::fs::create_dir(ws.join(".git")).unwrap();
         assert!(
-            v.validate(&ws.join(".git").to_string_lossy()).is_ok(),
-            "validate must still allow an existing .git directory"
+            v.validate(&ws.join(".git").to_string_lossy()).is_err(),
+            "validate must refuse private .git directory"
+        );
+        std::fs::create_dir_all(ws.join(".selfware/tool_results")).unwrap();
+        let spill = ws.join(".selfware/tool_results/out.json");
+        std::fs::write(&spill, "{}\n").unwrap();
+        assert!(
+            v.validate(&spill.to_string_lossy()).is_ok(),
+            "validate must allow reading spilled tool results under .selfware/tool_results/**"
+        );
+        assert!(
+            v.validate_for_write(&spill.to_string_lossy()).is_err(),
+            "validate_for_write must refuse mutating .selfware/tool_results/**"
         );
     }
 

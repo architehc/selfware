@@ -56,14 +56,8 @@ pub(crate) const REVIEW_COVERAGE_PARTIAL_NOTE: &str = "review coverage: PARTIAL"
 /// Opening tag of the inventory note injected at review start.
 const REVIEW_INVENTORY_NOTE_MARKER: &str = "<selfware_context_note kind=review_inventory>";
 
-/// Measured cap of the inventory context note injected at review start.
-const INVENTORY_CONTEXT_TOKENS: usize = 1_500;
-
 /// Unread files named per gate refusal / turn note.
 const NEXT_FILES_SHOWN: usize = 8;
-
-const MAX_FINDINGS: usize = 400;
-const FINDING_MAX_CHARS: usize = 300;
 
 /// Unread line ranges per planned file: `(path, total lines, gaps)`, each
 /// gap a 1-based inclusive range, in reading-plan order.
@@ -190,8 +184,9 @@ pub(crate) struct ReviewSession {
     announced_phase: Option<ReviewPhase>,
     /// See [`ReviewCoverageReport::cited_unread`].
     cited_unread: Vec<String>,
-    /// Compact, token-measured inventory for shard prompts.
-    shard_inventory: String,
+    /// Repository inventory + plan for rendering shard inventories into each
+    /// shard's measured free room.
+    repo_inventory: (RepoInventory, crate::analysis::repo_inventory::ReviewPlan),
     /// Per-file notes from shard reads (path → 1–2 lines), so synthesis
     /// does not need the raw text.
     notes: HashMap<String, String>,
@@ -309,6 +304,7 @@ impl ReviewSession {
         inventory: &RepoInventory,
         plan: crate::analysis::repo_inventory::ReviewPlan,
     ) -> Self {
+        let stored_inventory = (inventory.clone(), plan.clone());
         let plan_entries: Vec<PlanEntry> = plan.plan.into_iter().filter(|e| e.lines > 0).collect();
         let relevant_lines = plan_entries.iter().map(|e| e.lines).sum();
         let scope_label = crate::safety::confirm_view::sanitize_line(&plan.scope.label, usize::MAX);
@@ -348,7 +344,7 @@ impl ReviewSession {
             stopped: None,
             announced_phase: None,
             cited_unread: Vec::new(),
-            shard_inventory: String::new(),
+            repo_inventory: stored_inventory,
             notes: HashMap::new(),
             shard_report: None,
             shard_delivered: HashMap::new(),
@@ -486,6 +482,12 @@ impl ReviewSession {
         self.shard_report = Some(report);
     }
 
+    pub(crate) fn render_shard_inventory(&self, max_tokens: usize) -> String {
+        self.repo_inventory
+            .0
+            .render_compact(&self.repo_inventory.1, max_tokens)
+    }
+
     /// The context note that hands the shard results to the main agent,
     /// within `budget` tokens (measured): what was read, per-file notes in
     /// plan order, unverified findings, and what is still unread.
@@ -495,9 +497,14 @@ impl ReviewSession {
         unverified: &[String],
         budget: usize,
     ) -> String {
+        if budget == 0 {
+            return String::new();
+        }
+        let open = "<selfware_context_note kind=review_shards>";
+        let close = "</selfware_context_note>";
         let cov = self.report();
         let mut head = vec![
-            "<selfware_context_note kind=review_shards>".to_string(),
+            open.to_string(),
             format!(
                 "The harness read the reading plan with {} parallel shard reads (fresh model calls \
                  over the exact file_read content, numbered lines): {} of {} relevant files now read \
@@ -540,35 +547,99 @@ impl ReviewSession {
              wrong); say which areas had no findings."
                 .to_string(),
         );
-        let close = "</selfware_context_note>";
         let head = head.join("\n");
-        let mut room = budget
-            .saturating_sub(estimate_content_tokens(&head) + estimate_content_tokens(close) + 32);
-        let mut body: Vec<String> = Vec::new();
-        let mut push_section = |title: &str, lines: Vec<String>, room: &mut usize| {
-            if lines.is_empty() {
-                return;
+        let bare = format!("{head}\n{close}");
+        let bare_tokens = estimate_content_tokens(&bare);
+        if bare_tokens > budget {
+            let empty_wrapped = format!("{open}\n{close}");
+            let tag_overhead = estimate_content_tokens(&empty_wrapped) + 4;
+            if tag_overhead > budget {
+                return String::new();
             }
-            let mut kept = Vec::new();
-            for l in &lines {
-                let cost = estimate_content_tokens(l) + 1;
-                if cost > *room {
-                    break;
+            let inner = head.strip_prefix(open).unwrap_or(&head).trim_start();
+            let mut inner_budget = budget.saturating_sub(tag_overhead);
+            loop {
+                let shrunk = super::context::shrink_text_head_tail_to_tokens(inner, inner_budget);
+                let candidate = format!("{open}\n{shrunk}\n{close}");
+                if estimate_content_tokens(&candidate) <= budget {
+                    return candidate;
                 }
-                *room -= cost;
-                kept.push(l.clone());
+                if inner_budget == 0 {
+                    return if estimate_content_tokens(&empty_wrapped) <= budget {
+                        empty_wrapped
+                    } else {
+                        String::new()
+                    };
+                }
+                inner_budget = (inner_budget * 9) / 10;
             }
-            let elided = lines.len() - kept.len();
-            body.push(title.to_string());
-            body.extend(kept);
-            if elided > 0 {
-                body.push(format!("- (+{elided} more not shown for space)"));
-            }
-        };
+        }
+        let mut room = budget.saturating_sub(bare_tokens);
+        let mut body: Vec<String> = Vec::new();
+        let push_section =
+            |title: &str, lines: Vec<String>, room: &mut usize, body: &mut Vec<String>| {
+                if lines.is_empty() {
+                    return;
+                }
+                let title_cost = estimate_content_tokens(title) + 1;
+                if title_cost > *room {
+                    return;
+                }
+                let mut avail = *room - title_cost;
+                let mut kept = Vec::new();
+                for (idx, l) in lines.iter().enumerate() {
+                    let cost = estimate_content_tokens(l) + 1;
+                    let rest = lines.len() - (idx + 1);
+                    let elision_reserve = if rest > 0 {
+                        let sample = format!(
+                            "- (+{rest} more omitted to fit {budget}-token shard note budget)"
+                        );
+                        estimate_content_tokens(&sample) + 1
+                    } else {
+                        0
+                    };
+                    if cost + elision_reserve > avail {
+                        break;
+                    }
+                    avail -= cost;
+                    kept.push(l.clone());
+                }
+                loop {
+                    let elided = lines.len() - kept.len();
+                    let mut candidate_body = body.clone();
+                    candidate_body.push(title.to_string());
+                    candidate_body.extend(kept.iter().cloned());
+                    if elided > 0 {
+                        candidate_body.push(format!(
+                            "- (+{elided} more omitted to fit {budget}-token shard note budget)"
+                        ));
+                    }
+                    let candidate_note = format!("{head}\n{}\n{close}", candidate_body.join("\n"));
+                    let measured = estimate_content_tokens(&candidate_note);
+                    if measured <= budget {
+                        *body = candidate_body;
+                        *room = budget.saturating_sub(measured);
+                        break;
+                    }
+                    if kept.pop().is_none() {
+                        break;
+                    }
+                }
+            };
         let verified: Vec<String> = self.findings.iter().map(|f| format!("- {f}")).collect();
-        push_section("Recorded findings (verified):", verified, &mut room);
+        push_section(
+            "Recorded findings (verified):",
+            verified,
+            &mut room,
+            &mut body,
+        );
         let unverified: Vec<String> = unverified.iter().map(|u| format!("- {u}")).collect();
-        push_section("Unverified shard findings:", unverified, &mut room);
+        push_section(
+            "Unverified shard findings:",
+            unverified,
+            &mut room,
+            &mut body,
+        );
         // Paths are file names from the checkout: quoted, as everywhere else
         // they are shown to a model, so one cannot end this note.
         let notes: Vec<String> = self
@@ -583,8 +654,17 @@ impl ReviewSession {
                 })
             })
             .collect();
-        push_section("Per-file notes (from the shard reads):", notes, &mut room);
-        format!("{head}\n{}\n{close}", body.join("\n"))
+        push_section(
+            "Per-file notes (from the shard reads):",
+            notes,
+            &mut room,
+            &mut body,
+        );
+        if body.is_empty() {
+            format!("{head}\n{close}")
+        } else {
+            format!("{head}\n{}\n{close}", body.join("\n"))
+        }
     }
 
     /// Whether this scope needs the review machinery: something to read,
@@ -799,12 +879,6 @@ impl ReviewSession {
             let Some(finding) = finding.filter(|f| f.chars().count() >= 12) else {
                 continue;
             };
-            let finding: String = if finding.chars().count() > FINDING_MAX_CHARS {
-                let cut: String = finding.chars().take(FINDING_MAX_CHARS).collect();
-                format!("{cut}…")
-            } else {
-                finding
-            };
             let key = finding
                 .to_lowercase()
                 .split_whitespace()
@@ -826,7 +900,7 @@ impl ReviewSession {
             if restated {
                 continue;
             }
-            if self.findings.len() < MAX_FINDINGS && self.finding_keys.insert(key) {
+            if self.finding_keys.insert(key) {
                 if let Some(c) = cited {
                     self.finding_locations.insert(c);
                 }
@@ -838,26 +912,39 @@ impl ReviewSession {
     /// The findings, newest last, within `budget` tokens (oldest elided with
     /// a count when they do not fit).
     fn render_findings(&self, budget: usize) -> String {
+        if self.findings.is_empty() || budget == 0 {
+            return String::new();
+        }
+        let total = self.findings.len();
         let mut lines: Vec<String> = Vec::new();
         let mut used = 0;
-        for f in self.findings.iter().rev() {
+        for (seen, f) in self.findings.iter().rev().enumerate() {
             let line = format!("- {f}");
             let cost = estimate_content_tokens(&line) + 1;
-            if used + cost > budget {
+            let older_left = total - (seen + 1);
+            let elision_reserve = if older_left > 0 {
+                let sample = format!(
+                    "- (+{older_left} earlier findings omitted from this {budget}-token status note — stored in review session record)"
+                );
+                estimate_content_tokens(&sample) + 1
+            } else {
+                0
+            };
+            if used + cost + elision_reserve > budget {
                 break;
             }
             used += cost;
             lines.push(line);
         }
-        let elided = self.findings.len() - lines.len();
+        let elided = total - lines.len();
         lines.reverse();
         if elided > 0 {
-            lines.insert(
-                0,
-                format!(
-                    "- (+{elided} earlier findings not shown here for space — they are recorded)"
-                ),
+            let elision = format!(
+                "- (+{elided} earlier findings omitted from this {budget}-token status note — stored in review session record)"
             );
+            if used + estimate_content_tokens(&elision) <= budget {
+                lines.insert(0, elision);
+            }
         }
         lines.join("\n")
     }
@@ -949,18 +1036,77 @@ impl ReviewSession {
                 );
             }
         }
+        if budget == 0 {
+            return String::new();
+        }
         let header = out.join("\n");
         let close = "</review_status>";
-        let room = budget
-            .saturating_sub(estimate_content_tokens(&header) + estimate_content_tokens(close) + 16);
         if self.findings.is_empty() {
-            return format!("{header}\nFindings recorded so far: none.\n{close}");
+            let candidate = format!("{header}\nFindings recorded so far: none.\n{close}");
+            if estimate_content_tokens(&candidate) <= budget {
+                return candidate;
+            }
+            let tag_overhead =
+                estimate_content_tokens("<review_status>") + estimate_content_tokens(close) + 4;
+            if tag_overhead > budget {
+                return String::new();
+            }
+            let inner = header
+                .strip_prefix("<review_status>")
+                .unwrap_or(&header)
+                .trim_start();
+            let shrunk = super::context::shrink_text_head_tail_to_tokens(
+                inner,
+                budget.saturating_sub(tag_overhead),
+            );
+            return format!("<review_status>\n{shrunk}\n{close}");
         }
-        format!(
-            "{header}\nFindings recorded so far ({}):\n{}\n{close}",
-            self.findings.len(),
-            self.render_findings(room)
-        )
+        let findings_title = format!("Findings recorded so far ({}):", self.findings.len());
+        let bare_with_title = format!("{header}\n{findings_title}\n{close}");
+        let fixed_cost = estimate_content_tokens(&bare_with_title) + 2;
+        if fixed_cost > budget {
+            let empty_wrapped = format!("<review_status>\n{close}");
+            let tag_overhead = estimate_content_tokens(&empty_wrapped) + 4;
+            if tag_overhead > budget {
+                return String::new();
+            }
+            let inner = format!(
+                "{}\n{findings_title}",
+                header
+                    .strip_prefix("<review_status>")
+                    .unwrap_or(&header)
+                    .trim_start()
+            );
+            let mut inner_budget = budget.saturating_sub(tag_overhead);
+            loop {
+                let shrunk = super::context::shrink_text_head_tail_to_tokens(&inner, inner_budget);
+                let candidate = format!("<review_status>\n{shrunk}\n{close}");
+                if estimate_content_tokens(&candidate) <= budget {
+                    return candidate;
+                }
+                if inner_budget == 0 {
+                    return if estimate_content_tokens(&empty_wrapped) <= budget {
+                        empty_wrapped
+                    } else {
+                        String::new()
+                    };
+                }
+                inner_budget = (inner_budget * 9) / 10;
+            }
+        }
+        let mut room = budget.saturating_sub(fixed_cost);
+        loop {
+            let rendered_findings = self.render_findings(room);
+            let candidate = if rendered_findings.is_empty() {
+                bare_with_title.clone()
+            } else {
+                format!("{header}\n{findings_title}\n{rendered_findings}\n{close}")
+            };
+            if estimate_content_tokens(&candidate) <= budget || room == 0 {
+                return candidate;
+            }
+            room = (room * 9) / 10;
+        }
     }
 
     /// Decide on a final answer (see [`Agent::review_coverage_gate`]).
@@ -1240,8 +1386,13 @@ impl Agent {
 
     /// What the shard reader needs: the inventory root, every planned
     /// file's unread ranges, and the compact inventory for shard prompts.
-    pub(super) fn review_shard_targets(&self) -> Option<(PathBuf, UnreadGaps, String)> {
-        self.with_review(|s| (s.root.clone(), s.unread_gaps(), s.shard_inventory.clone()))
+    pub(super) fn review_shard_targets(&self) -> Option<(PathBuf, UnreadGaps)> {
+        self.with_review(|s| (s.root.clone(), s.unread_gaps()))
+    }
+
+    pub(super) fn render_review_shard_inventory(&self, max_tokens: usize) -> String {
+        self.with_review(|s| s.render_shard_inventory(max_tokens))
+            .unwrap_or_default()
     }
 
     /// The shard re-read note for a `file_read` call (see
@@ -1363,11 +1514,29 @@ impl Agent {
         let scope = crate::analysis::repo_inventory::resolve_review_scope(&task, &inventory);
         let plan = inventory.review_plan(scope);
         crate::output::review_inventory(&inventory.render_text(Some(&plan)));
-        let compact = inventory.render_compact(&plan, INVENTORY_CONTEXT_TOKENS);
-        let shard_inventory =
-            inventory.render_compact(&plan, super::review_shards::SHARD_INVENTORY_TOKENS);
+        let wrapper_sample = format!(
+            "{REVIEW_INVENTORY_NOTE_MARKER}\n\
+             This is a REVIEW. The harness inventoried the repository deterministically:\n\n\n\
+             How this review works: read every file in the reading plan with file_read (whole file, \
+             or consecutive line_range chunks for large files); outlines, directory listings and grep \
+             hits do not count as reading. Record each finding as soon as you see it, as its own line \
+             `FINDING: path:line — what is wrong and why` — recorded findings survive context \
+             compaction. A final answer is refused while planned files remain unread (unless the \
+             budget runs out; the review is then reported as PARTIAL). The final review cites \
+             path:line for every finding.\n\
+             </selfware_context_note>"
+        );
+        let used_before_inventory = crate::token_count::estimate_messages_tokens(&self.messages)
+            .saturating_add(super::context::work_ledger_token_cap(
+                self.max_context_tokens,
+            ))
+            .saturating_add(estimate_content_tokens(&wrapper_sample))
+            .saturating_add(256);
+        let inventory_budget = self
+            .max_context_tokens
+            .saturating_sub(used_before_inventory);
+        let compact = inventory.render_compact(&plan, inventory_budget);
         let mut session = ReviewSession::new(&inventory, plan);
-        session.shard_inventory = shard_inventory;
         if let Some(snapshot) = pending.as_ref() {
             session.restore(snapshot);
         }
@@ -1531,7 +1700,14 @@ impl Agent {
     pub(super) fn review_turn_note(&self) -> Option<String> {
         let phase = self.review_phase()?;
         let limit = self.review_limit_reached();
-        let budget = (self.max_context_tokens / 12).clamp(400, 3_000);
+        let history_tokens = crate::token_count::estimate_messages_tokens(&self.messages);
+        let ledger_reserve = super::context::work_ledger_token_cap(self.max_context_tokens);
+        let free_room = self.max_context_tokens.saturating_sub(
+            history_tokens
+                .saturating_add(ledger_reserve)
+                .saturating_add(256),
+        );
+        let budget = free_room;
         let (note, changed) = self.with_review(|session| {
             let changed = session.announced_phase != Some(phase);
             session.announced_phase = Some(phase);
@@ -1553,7 +1729,7 @@ impl Agent {
                 ),
             });
         }
-        Some(note)
+        (!note.is_empty()).then_some(note)
     }
 
     /// The review completion gate: `Some(refusal)` while relevant files
@@ -1977,7 +2153,11 @@ mod tests {
             "{}",
             estimate_content_tokens(&tight)
         );
-        assert!(tight.contains("earlier findings not shown"), "{tight}");
+        assert!(
+            tight.contains("earlier findings omitted from this")
+                && tight.contains("stored in review session record"),
+            "{tight}"
+        );
     }
 
     #[test]
@@ -2407,6 +2587,62 @@ mod tests {
         assert_eq!(counted, shown, "counted refusals must all be shown");
         let coverage = agent.review_coverage().unwrap();
         assert!(coverage.complete, "{coverage:?}");
+    }
+
+    #[test]
+    fn absorb_text_keeps_long_findings_and_over_400_distinct_findings_while_shard_note_names_budget(
+    ) {
+        let mut s = session(&[("a.rs", 1_000)]);
+        let long_tail = "LONG_FINDING_TAIL_SENTINEL_PAST_300_CHARS";
+        let long_finding = format!(
+            "FINDING: a.rs:42 — {} {long_tail}",
+            "detailed root-cause analysis ".repeat(14)
+        );
+        assert!(long_finding.chars().count() > 350);
+        s.absorb_text(&long_finding, false);
+        assert!(
+            s.findings[0].contains(long_tail),
+            "absorb_text must preserve >300-char finding text without silent cutting: {}",
+            s.findings[0]
+        );
+
+        for i in 1..=450 {
+            s.absorb_text(
+                &format!("FINDING: a.rs:{i} — distinct defect number {i} in handler"),
+                false,
+            );
+        }
+        assert_eq!(
+            s.findings.len(),
+            451,
+            "session record must keep >400 distinct findings without dropping the 401st"
+        );
+
+        let report = super::super::review_shards::ShardRunReport {
+            shards: 2,
+            succeeded: 2,
+            findings_verified: s.findings.len(),
+            ..Default::default()
+        };
+        let shard_note = s.shard_context_note(&report, &[], 500);
+        assert!(
+            estimate_content_tokens(&shard_note) <= 500,
+            "shard_context_note must stay within budget (got {})",
+            estimate_content_tokens(&shard_note)
+        );
+        assert!(
+            shard_note.contains("omitted to fit 500-token shard note budget"),
+            "shard_context_note must name the binding token budget: {shard_note}"
+        );
+        assert!(!shard_note.contains("not shown for space"));
+        assert!(
+            s.shard_context_note(&report, &[], 0).is_empty(),
+            "0-token free room must not emit an over-budget shard context note"
+        );
+        assert!(
+            s.turn_note(ReviewPhase::Reading, None, 0).is_empty(),
+            "0-token free room must not emit a 400-token floor turn_note"
+        );
     }
 }
 

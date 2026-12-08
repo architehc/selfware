@@ -68,7 +68,7 @@ fn assert_workspace_controls(checker: &SafetyChecker) {
             serde_json::json!({"command": "rm -rf dist/*", "cwd": "."}),
             true,
         ),
-        ("file_read", serde_json::json!({"path": ".git/HEAD"}), true),
+        ("file_read", serde_json::json!({"path": ".git/HEAD"}), false),
         (
             "shell_exec",
             serde_json::json!({"command": "rm -rf ../outside", "cwd": "."}),

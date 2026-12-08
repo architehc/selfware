@@ -1069,7 +1069,8 @@ async fn test_probe_streaming_tool_call_broken_on_http_error() {
 fn test_parse_server_info_sglang_full() {
     let body = r#"{"sglang_version":"0.4.3.post2","max_total_num_tokens":32768,"max_running_requests":8,"tool_call_parser":"qwen","reasoning_parser":"qwen3"}"#;
     let info = parse_server_info(body);
-    assert_eq!(info.context_length, Some(32768));
+    assert_eq!(info.context_length, None);
+    assert_eq!(info.kv_pool_tokens, Some(32768));
     assert_eq!(info.max_streams, Some(8));
     assert_eq!(info.tool_call_parser.as_deref(), Some("qwen"));
 }
@@ -1313,6 +1314,7 @@ fn test_server_capacity_satisfied_model_stays_silent() {
     let info = ServerInfo {
         context_length: Some(131072),
         context_source: Some("max_model_len"),
+        kv_pool_tokens: None,
         max_streams: Some(64),
         tool_call_parser: Some("qwen".to_string()),
     };
@@ -1363,28 +1365,48 @@ fn test_thinking_disable_advice_only_on_endpoint_rejection() {
 #[test]
 fn server_info_records_which_key_gave_the_token_figure() {
     let info = parse_server_info(r#"{"max_total_num_tokens": 735153, "max_model_len": 1000000}"#);
-    assert_eq!(info.context_length, Some(735153));
-    assert_eq!(info.context_source, Some("max_total_num_tokens"));
+    assert_eq!(info.context_length, Some(1_000_000));
+    assert_eq!(info.context_source, Some("max_model_len"));
+    assert_eq!(info.kv_pool_tokens, Some(735_153));
     let info = parse_server_info(r#"{"max_model_len": 4096}"#);
     assert_eq!(info.context_source, Some("max_model_len"));
+    assert_eq!(info.kv_pool_tokens, None);
     assert_eq!(parse_server_info("{}").context_source, None);
 }
 
 #[test]
 fn server_capacity_detail_names_the_kv_pool_source() {
-    let info = parse_server_info(r#"{"max_total_num_tokens": 735153}"#);
+    // Adequate KV pool without `max_model_len` MUST NOT masquerade as a green
+    // "server context window" check.
+    let ample_pool = parse_server_info(r#"{"max_total_num_tokens": 735153}"#);
     let config = Config {
         context_length: 32768,
         ..Config::default()
     };
-    let rows = server_capacity_checks(&info, &config);
-    let detail = &rows
+    let ample_rows = server_capacity_checks(&ample_pool, &config);
+    assert!(
+        !capacity_names(&ample_rows).contains(&"server context window (get_server_info)"),
+        "shared KV pool must never emit a green server context window check: {ample_rows:?}"
+    );
+
+    // Undersized KV pool (< configured context_length) warns with the KV-cache pool label.
+    let tiny_pool = parse_server_info(r#"{"max_total_num_tokens": 16384}"#);
+    let warn_rows = server_capacity_checks(&tiny_pool, &config);
+    let (name, status, detail, _) = warn_rows
         .iter()
-        .find(|(n, _, _, _)| n == "server context window (get_server_info)")
-        .unwrap()
-        .2;
+        .find(|(n, _, _, _)| n == "server KV-cache token pool (get_server_info)")
+        .expect("undersized KV pool should warn");
+    assert_eq!(*status, DoctorCheckStatus::Warning, "{name}");
     assert!(detail.contains("max_total_num_tokens"), "{detail}");
     assert!(detail.contains("KV-cache pool"), "{detail}");
+
+    // `meta.n_ctx_train` without `max_model_len` / `meta.n_ctx` stays training metadata only.
+    let models = parse_models(&serde_json::json!({
+        "data": [{"id": "lfm3-1.7b", "owned_by": "llamacpp", "meta": {"n_ctx_train": 262144}}]
+    }));
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].max_model_len, None);
+    assert_eq!(models[0].n_ctx_train(), Some(262_144));
 }
 
 #[test]

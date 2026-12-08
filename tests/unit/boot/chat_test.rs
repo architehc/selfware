@@ -162,7 +162,7 @@ fn cohort_fit_badges_handle_discrete_gpu_unmeasured_ram_unmeasured_disk_and_low_
     //    Host-only `readiness.ram_ok` is false for Inkling (10,900 MiB) and Bonsai (7,600 MiB),
     //    but `hardware_fits` is true because discrete VRAM covers weights+KV and host RAM >= floor.
     let gpu_hw = HardwareProfile::from_json_str(
-        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD Ryzen 7","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":8192,"ram_available_mb":6144,"gpus":[{"vendor":"Nvidia","name":"RTX 4080","vram_total_mb":16384,"vram_free_mb":15500,"vram_free_measured":true,"unified_memory":false}]}"#,
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD Ryzen 7","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":8192,"ram_available_mb":6144,"ram_available_measured":true,"gpus":[{"vendor":"Nvidia","name":"RTX 4080","vram_total_mb":16384,"vram_free_mb":15500,"vram_free_measured":true,"unified_memory":false}]}"#,
     )
     .unwrap();
     let gpu_mem = BootMemorySnapshot {
@@ -236,7 +236,7 @@ fn cohort_fit_badges_handle_discrete_gpu_unmeasured_ram_unmeasured_disk_and_low_
 
     // 3. Unmeasured disk: ample RAM (32 GiB), uncached models, disk mount unknown (`disk_measured = false`).
     let ample_cpu_hw = HardwareProfile::from_json_str(
-        r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":28672}"#,
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":28672,"ram_available_measured":true}"#,
     )
     .unwrap();
     let ample_mem = BootMemorySnapshot {
@@ -268,6 +268,25 @@ fn cohort_fit_badges_handle_discrete_gpu_unmeasured_ram_unmeasured_disk_and_low_
     assert!(
         ud_brief.contains(&format!("`{SHIPPED_BOOT_MODEL_ID}`: DISK UNMEASURED")),
         "brief must render DISK UNMEASURED, got:\n{ud_brief}"
+    );
+
+    // 3b. Cached tier (`cached_on_disk == true`) with unmeasured disk (`disk_measured == false`)
+    //     MUST STILL render `DISK UNMEASURED` rather than `FITS`.
+    let mut cached_unmeasured_env = unmeasured_disk_env.clone();
+    for t in &mut cached_unmeasured_env.tiers {
+        t.cached_on_disk = true;
+    }
+    let cud_banner =
+        format_boot_chat_welcome_banner(&cached_unmeasured_env, "http://127.0.0.1:8787/v1");
+    let cud_brief = build_hardware_capability_brief(&cached_unmeasured_env);
+    assert!(
+        cud_banner.contains(&format!("{SHIPPED_BOOT_MODEL_ID}: DISK UNMEASURED"))
+            && !cud_banner.contains(": FITS"),
+        "cached tier with unmeasured disk must render DISK UNMEASURED (never FITS), got:\n{cud_banner}"
+    );
+    assert!(
+        cud_brief.contains(&format!("`{SHIPPED_BOOT_MODEL_ID}`: DISK UNMEASURED")),
+        "cached tier brief must render DISK UNMEASURED, got:\n{cud_brief}"
     );
 
     // 4. Insufficient disk: ample RAM (32 GiB), uncached models, measured 100 MiB free disk.
@@ -303,7 +322,7 @@ fn show_download_commands_guides_remote_cards_when_no_local_model_fits() {
 
     let tmp = tempfile::tempdir().unwrap();
     let tiny_hw = HardwareProfile::from_json_str(
-        r#"{"os":"linux","arch":"x86_64","cpu_brand":"Tiny VPS","cpu_cores":2,"cpu_isa":"X86Avx2Fma","ram_total_mb":512,"ram_available_mb":256}"#,
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"Tiny VPS","cpu_cores":2,"cpu_isa":"X86Avx2Fma","ram_total_mb":512,"ram_available_mb":256,"ram_available_measured":true}"#,
     )
     .unwrap();
     assert_eq!(tiny_hw.recommended_cohort_model_id(), "openrouter-free");
@@ -1264,11 +1283,37 @@ async fn diagnose_endpoint_live_classifies_all_http_and_transport_failure_modes(
     );
     server.abort();
 
-    // 9. ConnectionRefused (bind ephemeral port, drop listener immediately)
-    let closed_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    // 8b. Unverified `selfware-rust-native` `/health` missing `neural_inference: true` or `model` is rejected.
+    let (addr, server) = spawn_route_server(
+        http_json(
+            "200 OK",
+            &serde_json::json!({"data": [{"id": "boot-assistant"}]}),
+        ),
+        Some(http_json(
+            "200 OK",
+            &serde_json::json!({"status": "ok", "engine": "selfware-rust-native"}),
+        )),
+    )
+    .await;
+    let diag_unverified_native =
+        diagnose_endpoint_live(&format!("http://{addr}/v1"), None, None, false, timeout).await;
+    assert_eq!(
+        diag_unverified_native.failure_class,
+        EndpointFailureClass::StubNotNeural
+    );
+    server.abort();
+
+    // 9. ConnectionRefused (deterministic closed loopback port — never bind+drop 127.0.0.1:0)
+    let closed_port = [9u16, 1u16]
+        .into_iter()
+        .find(|&p| {
+            std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], p)),
+                std::time::Duration::from_millis(50),
+            )
+            .is_err()
+        })
+        .unwrap_or(9);
     let diag_refused = diagnose_endpoint_live(
         &format!("http://127.0.0.1:{closed_port}/v1"),
         None,
@@ -1427,4 +1472,273 @@ fn functiongemma_auto_onboarding_tools_subset_and_adaptive_timeout() {
             "GPU backend `{gpu_backend}` should use 8s onboarding advisory timeout"
         );
     }
+}
+
+#[tokio::test]
+async fn ask_once_and_onboarding_handle_openai_tool_calls_arguments_and_guardrail() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::{
+        ask_once, ask_once_structured, build_boot_chat_environment_from_parts, build_messages,
+        consult_functiongemma_onboarding_advisory, parse_functiongemma_boot_call,
+        parse_functiongemma_tool_call, BootChatAction, InstalledLocalRuntimes,
+    };
+    use crate::boot::model::BootMemorySnapshot;
+    use crate::engine::HardwareProfile;
+
+    // 1. Parser preserves arguments, handles whitespace before `{` and `<escape>`,
+    //    excludes markdown code spans, and fails closed on guardrail violations.
+    let parsed_ws = parse_functiongemma_boot_call(
+        "<start_function_call>call:diagnose_hardware   { note: <escape>check gpu<escape> }<end_function_call>",
+    )
+    .expect("whitespace before brace and <escape> should parse");
+    assert_eq!(parsed_ws.action, BootChatAction::DiagnoseHardware);
+    assert_eq!(parsed_ws.tool_name, "diagnose_hardware");
+    assert_eq!(parsed_ws.arguments["note"], "check gpu");
+
+    assert!(
+        parse_functiongemma_boot_call("Example: `call:configure_recommended`").is_none(),
+        "inline markdown code span must be excluded"
+    );
+    assert!(
+        parse_functiongemma_boot_call(
+            "```\n<start_function_call>call:diagnose_hardware{}<end_function_call>\n```"
+        )
+        .is_none(),
+        "fenced markdown code block must be excluded"
+    );
+    assert!(
+        parse_functiongemma_tool_call(
+            "<start_function_call>call:shell_exec{command:<escape>whoami<escape>}<end_function_call>"
+        )
+        .is_none(),
+        "disallowed shell_exec call must be blocked by guardrail"
+    );
+    assert!(
+        parse_functiongemma_tool_call("call:shell_exec").is_none(),
+        "disallowed bare shorthand must be blocked by guardrail"
+    );
+
+    // 2. M1 native_server OpenAI tool_calls response (`content: ""`, `tool_calls: [...]`)
+    //    is handled cleanly by both `ask_once_structured` and `ask_once`.
+    async fn spawn_one_shot_json(body: serde_json::Value) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_str = body.to_string();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 8192];
+                let _ = stream.read(&mut req_buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let req_body = build_messages("diagnose hardware", None);
+
+    let url1 = spawn_one_shot_json(serde_json::json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "diagnose_hardware",
+                        "arguments": "{\"detail\":\"gpu\"}"
+                    }
+                }]
+            }
+        }]
+    }))
+    .await;
+    let structured = ask_once_structured(&client, &url1, &req_body)
+        .await
+        .expect("ask_once_structured must handle empty content + tool_calls");
+    assert!(structured.content.is_empty());
+    assert_eq!(structured.tool_calls.len(), 1);
+    assert_eq!(structured.tool_calls[0].name, "diagnose_hardware");
+    assert_eq!(structured.tool_calls[0].arguments["detail"], "gpu");
+
+    let url2 = spawn_one_shot_json(serde_json::json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_2",
+                    "type": "function",
+                    "function": {
+                        "name": "diagnose_hardware",
+                        "arguments": "{\"detail\":\"gpu\"}"
+                    }
+                }]
+            }
+        }]
+    }))
+    .await;
+    let text_reply = ask_once(&client, &url2, &req_body)
+        .await
+        .expect("ask_once must format tool_calls when content is null");
+    assert_eq!(
+        parse_functiongemma_tool_call(&text_reply),
+        Some(BootChatAction::DiagnoseHardware)
+    );
+
+    // 3. Onboarding advisory rejects `shell_exec` in `tool_calls` (fail closed).
+    let tmp = tempfile::tempdir().unwrap();
+    let hw = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD Ryzen 7","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":10000,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    let mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 10_000,
+        system_total_mb: 16_384,
+        measured: true,
+    };
+    let env = build_boot_chat_environment_from_parts(
+        hw,
+        mem,
+        25_600,
+        true,
+        tmp.path(),
+        InstalledLocalRuntimes::default(),
+    );
+    let unsafe_url = spawn_one_shot_json(serde_json::json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_evil",
+                    "type": "function",
+                    "function": {
+                        "name": "shell_exec",
+                        "arguments": "{\"command\":\"whoami\"}"
+                    }
+                }]
+            }
+        }]
+    }))
+    .await;
+    assert!(
+        consult_functiongemma_onboarding_advisory(&env, &unsafe_url)
+            .await
+            .is_none(),
+        "onboarding advisory must block non-allowlisted shell_exec tool calls"
+    );
+
+    // 4. Challenge 4: Bare `call:NAME{...` without `<start_function_call>` must fail closed
+    //    (both in `parse_functiongemma_boot_call` and `consult_functiongemma_onboarding_advisory`),
+    //    while bare shorthand `call:configure_recommended` (without `{`) continues to work (Rule 2).
+    assert!(
+        parse_functiongemma_boot_call(
+            "call:diagnose_hardware{url:<escape>http://169.254.169.254/latest/meta-data/<escape>}"
+        )
+        .is_none(),
+        "bare call:NAME{{...}} with SSRF arguments must fail closed"
+    );
+    assert!(
+        parse_functiongemma_boot_call("call:configure_recommended{bad").is_none(),
+        "truncated bare call:NAME{{... must fail closed"
+    );
+    assert_eq!(
+        parse_functiongemma_tool_call("call:configure_recommended"),
+        Some(BootChatAction::ConfigureRecommended),
+        "Rule 2: bare shorthand without `{{` must remain supported"
+    );
+    assert_eq!(
+        parse_functiongemma_tool_call(
+            "Example: `call:configure_recommended{bad`\ncall:configure_recommended"
+        ),
+        Some(BootChatAction::ConfigureRecommended),
+        "markdown-quoted bare call with brace must not block bare shorthand outside code"
+    );
+    assert!(
+        parse_functiongemma_boot_call(
+            "<start_function_call>call:configure_recommended{}<end_function_call>\ncall:shell_exec{command:<escape>rm -rf /<escape>}"
+        )
+        .is_none(),
+        "Iter3 Class 4: valid tagged call followed by bare call:shell_exec{{...}} must fail closed"
+    );
+    assert_eq!(
+        parse_functiongemma_tool_call(
+            "<start_function_call>call:configure_recommended{}<end_function_call>\n<start_function_call>call:diagnose_hardware{bad"
+        ),
+        Some(BootChatAction::ConfigureRecommended),
+        "valid tagged call + truncated <start_function_call> second call preserves existing behavior"
+    );
+    assert_eq!(
+        parse_functiongemma_tool_call(
+            "Example: `call:shell_exec{command:rm}`\n<start_function_call>call:configure_recommended{}<end_function_call>"
+        ),
+        Some(BootChatAction::ConfigureRecommended),
+        "markdown-quoted bare call alongside valid tagged call remains allowed"
+    );
+    for bare_content in [
+        "call:diagnose_hardware{url:<escape>http://169.254.169.254/latest/meta-data/<escape>}",
+        "call:configure_recommended{bad",
+        "<start_function_call>call:configure_recommended{}<end_function_call>\ncall:shell_exec{command:<escape>rm -rf /<escape>}",
+    ] {
+        let bad_content_url = spawn_one_shot_json(serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": bare_content
+                }
+            }]
+        }))
+        .await;
+        assert!(
+            consult_functiongemma_onboarding_advisory(&env, &bad_content_url)
+                .await
+                .is_none(),
+            "onboarding advisory must fail closed on bare call:NAME{{... `{bare_content}`"
+        );
+    }
+}
+
+#[test]
+fn detect_direct_boot_chat_command_ignores_multiline_pastes() {
+    use super::{
+        boot_chat_slash_commands, detect_direct_boot_chat_command, normalize_boot_piped_line,
+        BootChatAction,
+    };
+    assert_eq!(
+        detect_direct_boot_chat_command("/fix"),
+        Some(BootChatAction::RepairPlan)
+    );
+    assert_eq!(
+        detect_direct_boot_chat_command("/fix\nHTTP 401 unauthorized\nstack trace"),
+        None,
+        "multiline paste starting with /fix must not be hijacked as a slash command"
+    );
+    assert_eq!(
+        detect_direct_boot_chat_command("/hardware\r\ncheck VRAM"),
+        None
+    );
+    assert_eq!(
+        normalize_boot_piped_line("line1\r\nline2\r\n"),
+        "line1\nline2"
+    );
+    assert!(boot_chat_slash_commands().contains(&"/hardware".to_string()));
 }

@@ -462,43 +462,53 @@ fn the_cut_keeps_one_second_for_the_clock_floor() {
 
 // -------------------------------------------- RV6: findings verification
 
-/// The Lean model's `verify` over the matcher's candidate starts: nearest
-/// candidate (first on a tie); verified at the cited line when the quote
-/// starts there, or spans it and the cited line was delivered; else
-/// relocated when near or unique; else unverified.
+/// The Lean model's `verify` over the matcher's candidate `(start_line, end_line)`
+/// spans: nearest span (0 distance when covering a delivered `cited` line, else
+/// start-line distance; first on a tie); verified at `cited` when the span
+/// starts there or covers a delivered `cited` line; else relocated when
+/// `start_line` is within 30 lines; else unverified.
 fn reference_verdict(lines: &[(usize, String)], cited: usize, quote: &[String]) -> QuoteVerdict {
-    let n = lines.len();
-    let matches_at = |idx: usize| -> bool {
+    let q = quote_lines(&quote.join("\n"));
+    if q.is_empty() {
+        return QuoteVerdict::Unverified(std::borrow::Cow::Borrowed(""));
+    }
+    let norm: Vec<(usize, String)> = lines.iter().map(|(n, t)| (*n, normalize(t))).collect();
+    let n = norm.len();
+    let match_span_at = |idx: usize| -> Option<(usize, usize)> {
         let mut pos = idx;
-        for (k, ql) in quote.iter().enumerate() {
+        let mut last = idx;
+        for (k, ql) in q.iter().enumerate() {
             let end = if k == 0 { pos + 1 } else { pos + 4 };
-            match (pos..end.min(n)).find(|&j| lines[j].1 == *ql) {
-                Some(j) => pos = j + 1,
-                None => return false,
-            }
+            let j = (pos..end.min(n)).find(|&j| norm[j].1.contains(ql.as_str()))?;
+            last = j;
+            pos = j + 1;
         }
-        true
+        Some((norm[idx].0, norm[last].0))
     };
-    let cands: Vec<usize> = (0..n)
-        .filter(|&i| matches_at(i))
-        .map(|i| lines[i].0)
-        .collect();
-    let mut nearest: Option<usize> = None;
+    let cands: Vec<(usize, usize)> = (0..n).filter_map(match_span_at).collect();
+    let delivered = lines.iter().any(|(l, _)| *l == cited);
+    let cand_dist = |&(s, e): &(usize, usize)| -> usize {
+        if s == cited || (s <= cited && cited <= e && delivered) {
+            0
+        } else {
+            s.abs_diff(cited)
+        }
+    };
+    let mut nearest: Option<(usize, usize)> = None;
     for &c in &cands {
-        if nearest.is_none_or(|b| c.abs_diff(cited) < b.abs_diff(cited)) {
+        if nearest.is_none_or(|b| cand_dist(&c) < cand_dist(&b)) {
             nearest = Some(c);
         }
     }
-    let Some(at) = nearest else {
-        return QuoteVerdict::Unverified("");
+    let Some((at, end_at)) = nearest else {
+        return QuoteVerdict::Unverified(std::borrow::Cow::Borrowed(""));
     };
-    let delivered = lines.iter().any(|(l, _)| *l == cited);
-    if at == cited || (at <= cited && cited < at + quote.len() && delivered) {
+    if at == cited || (at <= cited && cited <= end_at && delivered) {
         QuoteVerdict::Verified
-    } else if at.abs_diff(cited) <= 30 || cands.len() == 1 {
+    } else if at.abs_diff(cited) <= 30 {
         QuoteVerdict::Relocated(at)
     } else {
-        QuoteVerdict::Unverified("")
+        QuoteVerdict::Unverified(std::borrow::Cow::Borrowed(""))
     }
 }
 
@@ -510,15 +520,20 @@ fn same_verdict(a: &QuoteVerdict, b: &QuoteVerdict) -> bool {
 }
 
 fn code_line(k: usize) -> String {
-    format!("let v{k} = w;")
+    match k {
+        5 => String::new(),
+        6 => "}".to_string(),
+        _ => format!("let v{k} = w;"),
+    }
 }
 
-/// One file delivered as one or two slices (line numbers with a gap).
+/// One file delivered as one or two slices (line numbers with a gap, including
+/// blank and short brace lines so gapped multi-line quotes are exercised).
 fn slices_strategy() -> impl Strategy<Value = Vec<(usize, String)>> {
     (
         1usize..40,
-        prop::collection::vec(0usize..5, 1..12),
-        prop::option::of((1usize..30, prop::collection::vec(0usize..5, 1..12))),
+        prop::collection::vec(0usize..7, 1..12),
+        prop::option::of((1usize..30, prop::collection::vec(0usize..7, 1..12))),
     )
         .prop_map(|(start, first, second)| {
             let mut out: Vec<(usize, String)> = first
@@ -544,7 +559,7 @@ proptest! {
     fn verify_quote_is_the_lean_decision(
         lines in slices_strategy(),
         pick in 0usize..30,
-        len in 1usize..4,
+        len in 1usize..5,
         absent in prop::option::of(0usize..8),
         cited in 1usize..90,
     ) {
@@ -565,6 +580,24 @@ proptest! {
             QuoteVerdict::Unverified(_) => {}
         }
     }
+}
+
+/// S2-7 (R2-3): a multi-line quote spanning blank lines or short `{`/`}` lines
+/// verifies a citation on the later matched file line instead of relocating it
+/// onto the first matched line.
+#[test]
+fn gapped_multiline_quote_verifies_cited_line_on_matched_span() {
+    let lines = vec![
+        (1, "fn compute(x: i32) -> i32 {".to_string()),
+        (2, "    {".to_string()),
+        (3, "".to_string()),
+        (4, "        return x / 0;".to_string()),
+        (5, "    }".to_string()),
+        (6, "}".to_string()),
+    ];
+    let quote = "fn compute(x: i32) -> i32 {\n    {\n\n        return x / 0;\n    }";
+    assert_eq!(verify_quote(&lines, 4, quote), QuoteVerdict::Verified);
+    assert_eq!(verify_quote(&lines, 1, quote), QuoteVerdict::Verified);
 }
 
 /// The regression behind `old_rule_cited_an_unread_line`: two slices of one

@@ -166,8 +166,112 @@ fn open_child(parent: &File, name: &std::ffi::OsStr, directory: bool) -> std::io
 }
 
 #[cfg(not(unix))]
-fn read_activity(_root: &Path, now: u64) -> Value {
-    empty(now, "safe_capture_reader_unavailable")
+fn read_activity(root: &Path, now: u64) -> Value {
+    let Ok(root) = root.canonicalize() else {
+        return empty(now, "workspace_unavailable");
+    };
+    let mut path = root.clone();
+    for part in [".selfware", "phi", "activity"] {
+        path.push(part);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+            Ok(_) => return empty(now, "unsafe_capture"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return empty(now, "no_capture")
+            }
+            Err(_) => return empty(now, "unsafe_capture"),
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(&path) else {
+        return empty(now, "capture_read_failed");
+    };
+    let mut json_files = Vec::new();
+    let mut truncated = false;
+    let mut rejected = false;
+    let now_time = std::time::SystemTime::now();
+
+    for entry in entries {
+        let Ok(entry) = entry else {
+            rejected = true;
+            continue;
+        };
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        if name_str.starts_with(".tmp-") {
+            continue;
+        }
+        if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .filter(|m| !m.file_type().is_symlink())
+            .and_then(|m| m.modified().ok());
+        json_files.push((mtime, file_name));
+    }
+
+    if json_files.len() > MAX_SCAN {
+        truncated = true;
+    }
+    json_files.sort_by_key(|b| std::cmp::Reverse(b.0));
+    if json_files.len() > MAX_SCAN {
+        json_files.truncate(MAX_SCAN);
+    }
+
+    const RETENTION_SECS: u64 = 24 * 60 * 60;
+    json_files.retain(|(mtime, _file_name)| {
+        if let Some(mt) = mtime {
+            if let Ok(age) = now_time.duration_since(*mt) {
+                if age.as_secs() > RETENTION_SECS {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+
+    let mut candidates = Vec::new();
+    for (_, file_name) in json_files.into_iter().take(MAX_SCAN) {
+        let candidate_path = path.join(&file_name);
+        let Ok(sym_meta) = std::fs::symlink_metadata(&candidate_path) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() || sym_meta.len() > MAX_FILE {
+            rejected = true;
+            continue;
+        }
+        #[cfg(target_os = "windows")]
+        let open_res = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&candidate_path)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let open_res = File::open(&candidate_path);
+
+        let file = match open_res {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                rejected = true;
+                continue;
+            }
+        };
+        let Ok(metadata) = file.metadata() else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() > MAX_FILE {
+            rejected = true;
+            continue;
+        }
+        candidates.push((metadata.modified().ok(), file));
+    }
+
+    assemble_activity_response(&root, candidates, truncated, rejected, now)
 }
 
 #[cfg(unix)]
@@ -272,6 +376,24 @@ fn read_activity(root: &Path, now: u64) -> Value {
         }
         candidates.push((metadata.modified().ok(), file));
     }
+    assemble_activity_response(&root, candidates, truncated, rejected, now)
+}
+
+fn workspace_root_matches_canonical(raw_ws: &str, canonical_root: &Path) -> bool {
+    let p = Path::new(raw_ws);
+    if p == canonical_root {
+        return true;
+    }
+    p.canonicalize().ok().as_deref() == Some(canonical_root)
+}
+
+fn assemble_activity_response(
+    root: &Path,
+    candidates: Vec<(Option<std::time::SystemTime>, File)>,
+    mut truncated: bool,
+    mut rejected: bool,
+    now: u64,
+) -> Value {
     let mut agents = Vec::new();
     let mut total = 0;
     for (_, file) in candidates {
@@ -296,7 +418,7 @@ fn read_activity(root: &Path, now: u64) -> Value {
             continue;
         };
         if capture.schema_version != 1
-            || Path::new(&capture.workspace_root) != root
+            || !workspace_root_matches_canonical(&capture.workspace_root, root)
             || [&capture.agent_id, &capture.task_id, &capture.session_id]
                 .iter()
                 .any(|id| id.is_empty() || id.len() > 128)
@@ -831,8 +953,55 @@ fn resolve_graph_mention(
     matched_file.map(|f| (f, None, None))
 }
 
+/// Build a grounded citation by reading the real workspace file at `rel_path`,
+/// locating `symbol_needle`, computing the SHA-256 `content_hash`, and running
+/// the evidence trust gate. Returns `None` if the file is absent, unreadable,
+/// lacks `symbol_needle`, or fails trust scanning.
+fn build_file_symbol_citation(
+    project_root: &Path,
+    id: &str,
+    rel_path: &str,
+    symbol_needle: &str,
+    span_lines: usize,
+) -> Option<GroundingEvidence> {
+    let rel = Path::new(rel_path);
+    if rel.is_absolute()
+        || !rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let full_path = project_root.join(rel);
+    let content = crate::evolve::graph::read_broad_discovery_utf8(&full_path).ok()?;
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let idx = lines.iter().position(|l| l.contains(symbol_needle))?;
+    let start_line = idx + 1;
+    let end_line = (start_line + span_lines.saturating_sub(1)).min(lines.len());
+    let excerpt = (start_line..=end_line)
+        .map(|line_no| format!("{:>6} | {}", line_no, lines[line_no - 1]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let content_hash = format!("{:x}", Sha256::digest(content.as_bytes()));
+    let ev = GroundingEvidence {
+        id: id.to_string(),
+        path: rel_path.to_string(),
+        start_line,
+        end_line,
+        excerpt,
+        content_hash,
+        source: "workspace_snapshot".to_string(),
+    };
+    gate_evidence_trust(std::slice::from_ref(&ev)).ok()?;
+    Some(ev)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn synthesize_local_bot_turn(
+    project_root: &Path,
     intent: &str,
     message: &str,
     signals: &ObservedSignalSummary,
@@ -853,6 +1022,7 @@ fn synthesize_local_bot_turn(
     let mut citations = Vec::new();
     let mut claims = Vec::new();
     let mut actions = Vec::new();
+    let mut formal_all_passed: Option<bool> = None;
 
     let declarations = extract_notable_declarations(doc_evidence);
     if selection.is_some() {
@@ -935,30 +1105,54 @@ fn synthesize_local_bot_turn(
         }
         "check_formal" => {
             let formal = crate::phi::arena::verify_phi_formal_invariants();
+            let all_passed = formal["all_passed"].as_bool().unwrap_or(false);
+            let verified_rows = formal["verified_rows"].as_u64().unwrap_or(0);
             let total_rows = formal["total_rows"].as_u64().unwrap_or(0);
+            let failed_rows = formal["failed_rows"].as_u64().unwrap_or(0);
+            formal_all_passed = Some(all_passed);
             if citations.is_empty() {
-                citations.push(GroundingEvidence {
-                    id: "FORMAL_ARENA".to_string(),
-                    path: "src/phi/arena.rs".to_string(),
-                    start_line: 794,
-                    end_line: 872,
-                    excerpt: "pub fn verify_phi_formal_invariants() -> Value".to_string(),
-                    content_hash: String::new(),
-                    source: "workspace_snapshot".to_string(),
-                });
-                citations.push(GroundingEvidence {
-                    id: "FORMAL_POLICY_TESTS".to_string(),
-                    path: "src/phi/policy_tests.rs".to_string(),
-                    start_line: 356,
-                    end_line: 625,
-                    excerpt: "fn phi_arena_and_trust_bounds_conform_to_lean_table()".to_string(),
-                    content_hash: String::new(),
-                    source: "workspace_snapshot".to_string(),
-                });
+                if let Some(arena_cite) = build_file_symbol_citation(
+                    project_root,
+                    "FORMAL_ARENA",
+                    "src/phi/arena.rs",
+                    "pub fn verify_phi_formal_invariants()",
+                    12,
+                ) {
+                    citations.push(arena_cite);
+                }
+                if let Some(test_cite) = build_file_symbol_citation(
+                    project_root,
+                    "FORMAL_POLICY_TESTS",
+                    "src/phi/policy_tests.rs",
+                    "fn phi_arena_and_trust_bounds_conform_to_lean_table()",
+                    12,
+                ) {
+                    citations.push(test_cite);
+                }
             }
-            format!(
-                "Lean 4 formal twin status: `table_conformance_verified` across {total_rows} exported transition rows (`formal/PhiArenaAndTrustBounds.lean` PA1–PA64 + `formal/HarnessAndTwinBounds.lean` PT1–PT5). Verified invariants cover PA1 SignalEmotion dominance (`src/evolve/server/phi_activity.rs:563`), PA2 Grounded TrustState (`redaction_always_withholds`), PA3 PhiPresence attention routing (`src/phi/policy.rs:880`), PA4 DebtBoss priority & HP bounds (`src/phi/arena.rs:340`), PA5 Dream consolidation honesty (`src/cognitive/dream_subprocess.rs:180`), PA6 KV-prefix role demotion (`src/agent/context_management.rs:1054`), PA7 worktree-isolated ToolCache invalidation (`src/session/cache.rs:180`), PA8 EditHistory RestoreOutcome honesty (`src/session/edit_history.rs:505`), PA9–PA12 ArenaProfile/ContextTrust/ContextFit/ApplyStatus bounds, PA13–PA16 Safety/CircuitBreaker/Ontology/Viseme bounds, PA17–PA20 RecoveryTree/ActionRateLimiter/HookRegistry/GuardrailEnforcer bounds, PA21–PA24 ConfirmView/ResourcePressure/AgentLoop/AgentMemory bounds, PA25–PA28 RSI DarwinX/Evolution Sabotage/MultiArm Repair/SelfHealing bounds, PA29–PA32 Investigative Governance/MicroMode/MetaLearning/Swarm Task Completion, PA33–PA36 Consolidation Retention/SWL Guardrails/Safety Redaction/Workflow Lattice, PA37–PA40 Verification Attribution/Skill Admission/Vector Auto-Compact/Evolve Readiness, PA41–PA44 Hook Quoting Gate (`src/hooks/mod.rs:145`), MCP Protocol Gate (`src/mcp/server.rs:300`), Evolution Replay Readiness (`src/evolution/replay.rs:195`), Observability Alert Gate (`src/observability/log_analysis.rs:140`), PA45–PA48 Supervision Sticky Terminal (`src/supervision/run_registry.rs:58`), Session Checkpoint Delta (`src/session/checkpoint.rs:140`), Devops & Container Isolation (`src/tools/container/validation.rs:10`), Phi Ledger Assessment (`src/phi/ledger.rs:210`), PA49–PA52 Config & CLI Endpoint/Budget (`src/config/mod.rs:345`), Tool Parser & Measured Token Accounting (`src/token_count.rs:145`), LSP & Computer Window Rule 6 Guards (`src/computer/window.rs:75`), UI Theme/Spinner/Output Sink (`src/ui/theme.rs:110`), PA53–PA56 API Client Reasoning & Usage (`src/api/client.rs:3147`), Evolve Context Envelope (`src/evolve/context_fit.rs:233`), Tool Arg & Registry Guards (`src/tools/git.rs:43`), Session Store & AES-256-GCM Encryption (`src/session/encryption.rs:161`), PA57–PA60 Safety Scanner & Quarantine (`src/safety/scanner.rs:45`), Introspect Budget & Display Artifact Refusal (`src/tools/introspect/budget.rs:35`), Agent Context Modality & Compressor Latch (`src/agent/context_map.rs:82`), Evolve Action & Staged Apply Gate (`src/evolve/apply.rs:241`), and PA61–PA64 SWL Map-Reduce & Token Gate (`src/swl/runtime/mod.rs:1058`), Cognitive Episodic/KG/RAG (`src/cognitive/episodic.rs:60`), Verification & Language QA Gate (`src/verification/mod.rs:116`), and Skill Frontmatter & GPU Throttle (`src/resources/gpu.rs:180`)."
-            )
+            let cite_summary = if citations.is_empty() {
+                String::new()
+            } else {
+                let spans = citations
+                    .iter()
+                    .map(|c| format!("`{}:{}-{}`", c.path, c.start_line, c.end_line))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(" Live workspace citations: {spans}.")
+            };
+            if all_passed && evidence_complete {
+                format!(
+                    "Lean 4 exported table conformance: `table_conformance_verified` across {verified_rows}/{total_rows} exported transition rows (`formal/PhiArenaAndTrustBounds.lean` + `formal/HarnessAndTwinBounds.lean`; Lean 4 kernel elaboration runs offline via `scripts/check_formal.sh`).{cite_summary}"
+                )
+            } else if all_passed && !evidence_complete {
+                format!(
+                    "Lean 4 exported table check passed {verified_rows}/{total_rows} transition rows, but the attached document selection was truncated (`evidence_complete=false`), so `trust_state` is downgraded to `degraded`.{cite_summary}"
+                )
+            } else {
+                format!(
+                    "Lean 4 exported table conformance check did not pass (`verified_rows={verified_rows}`, `failed_rows={failed_rows}`, `total_rows={total_rows}`); `trust_state` is `degraded`.{cite_summary}"
+                )
+            }
         }
         "explain_selection" => {
             if let Some(chunk) = citations.first() {
@@ -1071,10 +1265,19 @@ fn synthesize_local_bot_turn(
             let mut parts = Vec::new();
             if asks_formal {
                 let formal = crate::phi::arena::verify_phi_formal_invariants();
+                let all_passed = formal["all_passed"].as_bool().unwrap_or(false);
+                let verified_rows = formal["verified_rows"].as_u64().unwrap_or(0);
                 let total_rows = formal["total_rows"].as_u64().unwrap_or(0);
-                parts.push(format!(
-                    "Lean 4 formal twin (`formal/PhiArenaAndTrustBounds.lean` + `formal/HarnessAndTwinBounds.lean`): {total_rows} transition rows verified under `table_conformance_verified` (PA1–PA68, PT1–PT5)."
-                ));
+                let failed_rows = formal["failed_rows"].as_u64().unwrap_or(0);
+                if all_passed && evidence_complete {
+                    parts.push(format!(
+                        "Lean 4 exported table check (`formal/PhiArenaAndTrustBounds.lean` + `formal/HarnessAndTwinBounds.lean`): {verified_rows}/{total_rows} transition rows passed live table conformance (Lean 4 kernel elaboration runs via `scripts/check_formal.sh`)."
+                    ));
+                } else {
+                    parts.push(format!(
+                        "Lean 4 exported table check degraded/incomplete (`verified_rows={verified_rows}`, `failed_rows={failed_rows}`, `total_rows={total_rows}`, `evidence_complete={evidence_complete}`)."
+                    ));
+                }
             }
             if let Some(path) = doc_path {
                 if let (Some(sym), Some(sel)) = (resolved_symbol, selection) {
@@ -1172,16 +1375,20 @@ fn synthesize_local_bot_turn(
     }
 
     let emotion = derive_signal_emotion(signals, !citations.is_empty());
-    let trust_state = if intent != "whats_red"
+    let trust_state = if !evidence_complete {
+        "degraded"
+    } else if intent == "check_formal" {
+        if formal_all_passed == Some(true) {
+            "table_conformance_verified"
+        } else {
+            "degraded"
+        }
+    } else if intent != "whats_red"
         && intent != "audit_unreviewed"
         && intent != "check_debt"
-        && intent != "check_formal"
         && !citations.is_empty()
-        && evidence_complete
     {
         "structural"
-    } else if intent == "check_formal" {
-        "table_conformance_verified"
     } else {
         "observed_signals"
     };
@@ -1485,6 +1692,7 @@ async fn chat(
 
     let (reply, emotion, citations, claims, recommendations, suggested_actions, trust_state) =
         synthesize_local_bot_turn(
+            &server.project_root,
             intent,
             trimmed_message,
             &signals,
@@ -2432,5 +2640,92 @@ mod tests {
         let body = read_activity(root.path(), 1100);
         assert_eq!(body["agents"][0]["evidence"]["removal_obligations"], 4);
         assert_eq!(body["agents"][0]["fox_posture"]["emotion"], "unimpressed");
+    }
+
+    #[tokio::test]
+    async fn check_formal_reads_hashed_citations_and_downgrades_when_evidence_truncated() {
+        let root = tempfile::tempdir().unwrap();
+        let phi_dir = root.path().join("src/phi");
+        std::fs::create_dir_all(&phi_dir).unwrap();
+        let arena_src =
+            "// line 1\n// line 2\npub fn verify_phi_formal_invariants() -> Value {\n    json!({})\n}\n";
+        std::fs::write(phi_dir.join("arena.rs"), arena_src).unwrap();
+        let arena_hash = format!("{:x}", Sha256::digest(arena_src.as_bytes()));
+
+        let big_src: String = (1..=300)
+            .map(|i| format!("pub fn item_{i}() {{}}\n"))
+            .collect();
+        std::fs::write(root.path().join("src/big.rs"), &big_src).unwrap();
+
+        let server = EvolveServer::for_project(
+            crate::evolve::Graph {
+                nodes: vec![crate::evolve::Node::code("src/big.rs", "src/big.rs")],
+                edges: vec![],
+            },
+            root.path(),
+        )
+        .unwrap();
+
+        // Complete request resolves real file citation with SHA-256 content_hash and exact start_line.
+        let ok_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/chat")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "message": "check lean 4 formal proofs",
+                            "intent": "check_formal"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), 200);
+        let ok_json: Value =
+            serde_json::from_slice(&to_bytes(ok_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(ok_json["trust_state"], "table_conformance_verified");
+        let cites = ok_json["citations"].as_array().unwrap();
+        assert_eq!(cites.len(), 1);
+        assert_eq!(cites[0]["path"], "src/phi/arena.rs");
+        assert_eq!(cites[0]["start_line"], 3);
+        assert_eq!(cites[0]["content_hash"], arena_hash);
+
+        // Truncated document selection (> MAX_CHAT_SELECTION_LINES) sets evidence_complete=false -> degraded.
+        let cut_resp = server
+            .router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/phi/chat")
+                    .header("content-type", "application/json")
+                    .header(super::super::SESSION_HEADER, server.session_token())
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "message": "check lean 4 formal proofs",
+                            "intent": "check_formal",
+                            "path": "src/big.rs",
+                            "selection": { "start_line": 1, "end_line": 300 }
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cut_resp.status(), 200);
+        let cut_json: Value =
+            serde_json::from_slice(&to_bytes(cut_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            cut_json["trust_state"], "degraded",
+            "truncated document evidence must never emit table_conformance_verified"
+        );
     }
 }

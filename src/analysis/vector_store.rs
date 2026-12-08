@@ -1245,23 +1245,26 @@ impl CodeChunker {
             once_cell::sync::Lazy::new(|| {
                 [
                     (
-                        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+",
+                        r##"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#*"[^"]*"#*)?)\s+)*fn\s+"##,
                         ChunkType::Function,
                     ),
-                    (r"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+", ChunkType::Struct),
-                    (r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+", ChunkType::Enum),
+                    (r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+", ChunkType::Struct),
+                    (r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?enum\s+", ChunkType::Enum),
                     (
-                        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+",
+                        r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:unsafe|auto)\s+)*trait\s+",
                         ChunkType::Trait,
                     ),
-                    (r"^\s*(?:unsafe\s+)?impl(?:\s+|<)", ChunkType::Impl),
-                    (r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+", ChunkType::Module),
+                    (
+                        r"^\s*(?:(?:default|unsafe)\s+)*impl(?:\s+|<)",
+                        ChunkType::Impl,
+                    ),
+                    (r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+", ChunkType::Module),
                     (r"^\s*#\[(?:tokio::)?test", ChunkType::Test),
                     (
-                        r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+\w+\s*:",
+                        r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?const\s+(?:r#)?\w+\s*:",
                         ChunkType::Constant,
                     ),
-                    (r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+", ChunkType::Import),
+                    (r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?use\s+", ChunkType::Import),
                 ]
                 .into_iter()
                 .filter_map(|(pat, ct)| regex::Regex::new(pat).ok().map(|re| (re, ct)))
@@ -1411,29 +1414,36 @@ impl CodeChunker {
         use std::sync::LazyLock;
 
         static SYM_FN_RE: LazyLock<regex::Regex> =
-            LazyLock::new(|| regex::Regex::new(r"fn\s+(\w+)").expect("invalid fn regex"));
-        static SYM_STRUCT_RE: LazyLock<regex::Regex> =
-            LazyLock::new(|| regex::Regex::new(r"struct\s+(\w+)").expect("invalid struct regex"));
-        static SYM_ENUM_RE: LazyLock<regex::Regex> =
-            LazyLock::new(|| regex::Regex::new(r"enum\s+(\w+)").expect("invalid enum regex"));
-        static SYM_TRAIT_RE: LazyLock<regex::Regex> =
-            LazyLock::new(|| regex::Regex::new(r"trait\s+(\w+)").expect("invalid trait regex"));
-        static SYM_IMPL_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-            regex::Regex::new(
-                r"(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:(\w+)\s*(?:<[^>]*>)?\s*(?:\{|where\b|;|$)|[\w:]+(?:<[^>]*>)?\s+for\s+(\w+))",
-            )
-            .expect("invalid impl regex")
+            LazyLock::new(|| regex::Regex::new(r"\bfn\s+(?:r#)?(\w+)").expect("invalid fn regex"));
+        static SYM_STRUCT_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"\bstruct\s+(?:r#)?(\w+)").expect("invalid struct regex")
         });
-        static SYM_MOD_RE: LazyLock<regex::Regex> =
-            LazyLock::new(|| regex::Regex::new(r"mod\s+(\w+)").expect("invalid mod regex"));
+        static SYM_ENUM_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"\benum\s+(?:r#)?(\w+)").expect("invalid enum regex")
+        });
+        static SYM_TRAIT_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"\btrait\s+(?:r#)?(\w+)").expect("invalid trait regex")
+        });
+        static SYM_MOD_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"\bmod\s+(?:r#)?(\w+)").expect("invalid mod regex")
+        });
 
-        let first_line = content.lines().next()?;
+        let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
+            content,
+            crate::tools::introspect::parser::Language::Rust,
+        );
+        let first_line = masked.lines().next()?;
 
         match chunk_type {
-            ChunkType::Function => SYM_FN_RE
-                .captures(first_line)
-                .and_then(|c| c.get(1))
-                .map(|m| m.as_str().to_string()),
+            ChunkType::Function => crate::tools::introspect::parser::extract_rust_fn_decl_name(
+                first_line,
+            )
+            .or_else(|| {
+                SYM_FN_RE
+                    .captures(first_line)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str().to_string())
+            }),
             ChunkType::Struct => SYM_STRUCT_RE
                 .captures(first_line)
                 .and_then(|c| c.get(1))
@@ -1446,11 +1456,10 @@ impl CodeChunker {
                 .captures(first_line)
                 .and_then(|c| c.get(1))
                 .map(|m| m.as_str().to_string()),
-            ChunkType::Impl => SYM_IMPL_RE.captures(first_line).and_then(|c| {
-                c.get(1)
-                    .or_else(|| c.get(2))
-                    .map(|m| m.as_str().to_string())
-            }),
+            ChunkType::Impl => {
+                crate::tools::introspect::parser::parse_rust_impl_targets(&masked, 0)
+                    .map(|(_, target)| target)
+            }
             ChunkType::Module => SYM_MOD_RE
                 .captures(first_line)
                 .and_then(|c| c.get(1))

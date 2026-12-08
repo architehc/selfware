@@ -22,6 +22,35 @@ pub struct MemoryUsage {
     pub percent: f32,
 }
 
+impl MemoryUsage {
+    /// True only when a non-zero total and used/available byte reading was measured.
+    pub fn is_measured(&self) -> bool {
+        self.total > 0 && (self.used > 0 || self.available > 0)
+    }
+}
+
+fn clamp_system_memory_bytes(system: &sysinfo::System) -> (u64, u64, u64, bool) {
+    let (cg_total, cg_free, cg_rss) = system
+        .cgroup_limits()
+        .map(|cg| (cg.total_memory, cg.free_memory, cg.rss))
+        .unwrap_or((0, 0, 0));
+    let (total_mb, avail_mb, measured) = crate::engine::clamp_memory_to_cgroup(
+        system.total_memory(),
+        system.available_memory(),
+        system.used_memory(),
+        cg_total,
+        cg_free,
+        cg_rss,
+    );
+    if !measured || total_mb == 0 {
+        return (0, 0, 0, false);
+    }
+    let total_bytes = total_mb.saturating_mul(1024 * 1024);
+    let avail_bytes = avail_mb.saturating_mul(1024 * 1024).min(total_bytes);
+    let used_bytes = total_bytes.saturating_sub(avail_bytes);
+    (used_bytes, total_bytes, avail_bytes, true)
+}
+
 /// Memory actions for handling pressure
 #[derive(Debug, Clone)]
 pub enum MemoryAction {
@@ -83,7 +112,8 @@ impl MemoryManager {
         })
     }
 
-    /// Get current memory usage
+    /// Get current memory usage (clamped to active Linux cgroup limits; returns
+    /// `total == 0` when host/cgroup memory is unmeasured rather than fabricating idle 0%).
     pub async fn get_usage(&self) -> Result<MemoryUsage, ResourceError> {
         use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
@@ -91,15 +121,13 @@ impl MemoryManager {
             RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
         );
 
-        let total = system.total_memory();
-        let used = system.used_memory();
-        let available = system.available_memory();
+        let (used, total, available, measured) = clamp_system_memory_bytes(&system);
 
         Ok(MemoryUsage {
             used,
             total,
             available,
-            percent: if total > 0 {
+            percent: if measured && total > 0 {
                 used as f32 / total as f32
             } else {
                 0.0
@@ -117,10 +145,9 @@ impl MemoryManager {
             interval.tick().await;
 
             if let Ok(usage) = self.get_usage().await {
-                // metrics::gauge!("memory.used_bytes", usage.used as f64);
-                // metrics::gauge!("memory.available_bytes", usage.available as f64);
-                // metrics::gauge!("memory.percent", usage.percent as f64);
-
+                if !usage.is_measured() {
+                    continue;
+                }
                 // Check thresholds
                 if usage.percent > self.config.emergency_threshold {
                     warn!(
@@ -223,7 +250,12 @@ impl MemoryManager {
             let system = System::new_with_specifics(
                 RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
             );
-            system.total_memory()
+            let (_, total_bytes, _, measured) = clamp_system_memory_bytes(&system);
+            if measured {
+                total_bytes
+            } else {
+                0
+            }
         })
     }
 

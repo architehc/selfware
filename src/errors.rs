@@ -220,6 +220,14 @@ pub enum ApiError {
     #[error("Invalid token usage from API: {0}")]
     InvalidUsage(String),
 
+    #[error(
+        "API response failed prompt-floor verification: effective_prompt_tokens ({effective_prompt_tokens}) < expected_floor ({expected_floor})"
+    )]
+    PromptFloorViolation {
+        effective_prompt_tokens: usize,
+        expected_floor: usize,
+    },
+
     /// A reverse proxy / tunnel between the client and the model server cut
     /// the request at its own timeout and answered 502/503/504 itself (ngrok
     /// `ERR_NGROK_3004` at exactly 300 s, measured 2026-09-24). The backend
@@ -352,6 +360,11 @@ pub enum SafetyError {
     // Command validation errors
     #[error("Dangerous command blocked: {command} (reason: {reason})")]
     BlockedCommand { command: String, reason: String },
+
+    #[error(
+        "Tool '{tool}': tool already executed (side effects occurred); output withheld by post-tool guardrail: {reason}"
+    )]
+    PostToolOutputWithheld { tool: String, reason: String },
 
     #[error("Dangerous command blocked: {description}")]
     DangerousCommandPattern { description: String },

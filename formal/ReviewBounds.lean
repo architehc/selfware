@@ -1186,6 +1186,41 @@ theorem nearest_none (cited : Nat) : ∀ cs : List Nat, nearest cited cs = none 
   | nil => intro _; rfl
   | cons x xs => intro h; simp only [nearest] at h; split at h <;> (try split at h) <;> simp at h
 
+/-- Distance of a matched span `(start_line, end_line)` to `cited`: `0` when
+    the span starts at `cited` or covers a delivered `cited` line; otherwise
+    the line distance from `start_line` to `cited`. -/
+def candDist (delivered : List Nat) (p : Nat × Nat) (cited : Nat) : Nat :=
+  if p.1 = cited ∨ (p.1 ≤ cited ∧ cited ≤ p.2 ∧ cited ∈ delivered) then 0
+  else dist p.1 cited
+
+/-- The matching span nearest to `cited` (first on a tie). -/
+def nearestSpan (delivered : List Nat) (cited : Nat) : List (Nat × Nat) → Option (Nat × Nat)
+  | [] => none
+  | a :: rest =>
+    match nearestSpan delivered cited rest with
+    | none => some a
+    | some b => if candDist delivered a cited ≤ candDist delivered b cited then some a else some b
+
+theorem nearestSpan_mem (delivered : List Nat) (cited : Nat) :
+    ∀ (cs : List (Nat × Nat)) (p : Nat × Nat), nearestSpan delivered cited cs = some p → p ∈ cs := by
+  intro cs; induction cs with
+  | nil => intro p h; simp [nearestSpan] at h
+  | cons x xs ih =>
+    intro p h
+    simp only [nearestSpan] at h
+    split at h
+    · simp at h; subst h; simp
+    · rename_i b hb
+      split at h
+      · simp at h; subst h; simp
+      · simp at h; subst h; exact List.mem_cons_of_mem _ (ih _ hb)
+
+theorem nearestSpan_none (delivered : List Nat) (cited : Nat) :
+    ∀ cs : List (Nat × Nat), nearestSpan delivered cited cs = none → cs = [] := by
+  intro cs; cases cs with
+  | nil => intro _; rfl
+  | cons x xs => intro h; simp only [nearestSpan] at h; split at h <;> (try split at h) <;> simp at h
+
 inductive Verdict where
   | verified (line : Nat)
   | relocated (line : Nat)
@@ -1193,15 +1228,15 @@ inductive Verdict where
   deriving DecidableEq, Repr
 
 /-- `verify_quote`. `delivered`: the line numbers of the slice(s) the shard
-    read; `cands`: the delivered lines where the quote's lines match (in
-    order, small gaps allowed — the text matcher itself is not modelled);
-    `qlen`: the quote's line count; `cited`: the line the finding claims. -/
-def verify (delivered cands : List Nat) (qlen cited : Nat) : Verdict :=
-  match nearest cited cands with
+    read; `cands`: the `(start_line, end_line)` file line spans where the
+    quote's lines matched in order (small gaps allowed across blank/short
+    lines); `cited`: the line the finding claims. -/
+def verify (delivered : List Nat) (cands : List (Nat × Nat)) (cited : Nat) : Verdict :=
+  match nearestSpan delivered cited cands with
   | none => .unverified
-  | some at_ =>
-    if at_ = cited ∨ (at_ ≤ cited ∧ cited < at_ + qlen ∧ cited ∈ delivered) then .verified cited
-    else if dist at_ cited ≤ 30 ∨ cands.length = 1 then .relocated at_
+  | some (at_, end_) =>
+    if at_ = cited ∨ (at_ ≤ cited ∧ cited ≤ end_ ∧ cited ∈ delivered) then .verified cited
+    else if dist at_ cited ≤ 30 then .relocated at_
     else .unverified
 
 /-- The line a finding is recorded at, if it is recorded. -/
@@ -1210,29 +1245,33 @@ def recorded : Verdict → Option Nat
   | .relocated l => some l
   | .unverified => none
 
-/-- RV6: a recorded finding cites a delivered line inside a span where its
-    quote matched; a quote that matches nowhere is never recorded. -/
-theorem recorded_is_grounded (delivered cands : List Nat) (qlen cited l : Nat)
-    (hsub : ∀ c ∈ cands, c ∈ delivered)
-    (h : recorded (verify delivered cands qlen cited) = some l) :
-    l ∈ delivered ∧ ∃ a ∈ cands, a ≤ l ∧ l < a + max qlen 1 := by
+/-- RV6: a recorded finding cites a delivered line inside the matched file
+    span `(start_line, end_line)` of a candidate; a quote that matches nowhere
+    is never recorded. -/
+theorem recorded_is_grounded (delivered : List Nat) (cands : List (Nat × Nat)) (cited l : Nat)
+    (hsub : ∀ p ∈ cands, p.1 ∈ delivered ∧ p.2 ∈ delivered ∧ p.1 ≤ p.2)
+    (h : recorded (verify delivered cands cited) = some l) :
+    l ∈ delivered ∧ ∃ p ∈ cands, p.1 ≤ l ∧ l ≤ p.2 := by
   unfold verify at h
-  split at h
-  · simp [recorded] at h
-  · rename_i a ha
-    have hm := nearest_mem cited cands a ha
+  cases hns : nearestSpan delivered cited cands with
+  | none => simp [hns, recorded] at h
+  | some p =>
+    have hm := nearestSpan_mem delivered cited cands p hns
+    have ⟨hd1, _, hle⟩ := hsub p hm
+    rcases p with ⟨a, e⟩
+    simp only [hns] at h
     split at h
     · simp [recorded] at h; subst h
       rename_i hcond
       rcases hcond with hc | ⟨h1, h2, h3⟩
-      · subst hc; exact ⟨hsub _ hm, a, hm, Nat.le_refl _, by omega⟩
-      · exact ⟨h3, a, hm, h1, by omega⟩
+      · subst hc; exact ⟨hd1, (a, e), hm, Nat.le_refl _, hle⟩
+      · exact ⟨h3, (a, e), hm, h1, h2⟩
     · split at h
-      · simp [recorded] at h; subst h; exact ⟨hsub _ hm, a, hm, Nat.le_refl _, by omega⟩
+      · simp [recorded] at h; subst h; exact ⟨hd1, (a, e), hm, Nat.le_refl _, hle⟩
       · simp [recorded] at h
 
-theorem no_match_unverified (delivered : List Nat) (qlen cited : Nat) :
-    verify delivered [] qlen cited = .unverified := by simp [verify, nearest]
+theorem no_match_unverified (delivered : List Nat) (cited : Nat) :
+    verify delivered [] cited = .unverified := by simp [verify, nearestSpan]
 
 /-- The rule before the fix: `spans_cited` without "the cited line was
     delivered". A two-line quote matched across two slices of one file
@@ -1252,7 +1291,13 @@ theorem old_rule_cited_an_unread_line :
     recorded (verifyOld [10] 2 11) = some 11 ∧ 11 ∉ twoSlices := by decide
 
 theorem fixed_rule_relocates_instead :
-    verify twoSlices [10] 2 11 = .relocated 10 := by decide
+    verify twoSlices [(10, 50)] 11 = .relocated 10 := by decide
+
+/-- S2-7 (R2-3): a 2-line quote matching across blank/short lines on a single
+    delivered slice `(1, 4)` verifies a citation at line 4 instead of
+    relocating it onto line 1. -/
+theorem gapped_multiline_quote_verifies_end_line :
+    verify [1, 2, 3, 4, 5] [(1, 4)] 4 = .verified 4 := by decide
 
 /-! ## Export: the tables the Rust conformance tests check the code against -/
 

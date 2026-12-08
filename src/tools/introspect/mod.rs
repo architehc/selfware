@@ -22,7 +22,8 @@ pub use budget::{Depth, TokenBudget};
 pub use parser::{parse, Language, ParsedFile, Symbol, SymbolKind, Visibility};
 pub use planner::{ActionType, EvolutionPlan, PlanPhase, RiskLevel};
 pub use query::{
-    extract_keywords, find_related_symbols, CodeQueryEngine, QueryResults, RankedResult,
+    extract_keywords, find_related_symbols, find_related_symbols_with_meta, CodeQueryEngine,
+    QueryResults, RankedResult,
 };
 pub use render::OutputRenderer;
 
@@ -50,6 +51,9 @@ pub struct IntrospectResult {
     pub tokens_remaining: usize,
     /// Coverage statistics
     pub coverage: CoverageStats,
+    /// True if any file, symbol, directory depth, or readability bound made the outline partial.
+    #[serde(default)]
+    pub truncated: bool,
     /// Suggestions for better usage
     pub suggestions: Vec<String>,
     /// Files included in result, in relevance order
@@ -591,16 +595,26 @@ impl CodeIntrospect {
             packings.swap_remove(idx)
         };
 
+        let any_partial_parse = candidates.iter().any(|c| c.parsed.partial);
         let mut packed = packed;
         packed.coverage.dirs_not_walked = dirs_not_walked;
         packed.coverage.gitignore_applied = walked.gitignore_applied;
-        let suggestions = self.generate_suggestions(&packed.coverage, &depth, args.query.is_some());
+        let truncated = packed.coverage.is_partial() || any_partial_parse;
+        let mut suggestions =
+            self.generate_suggestions(&packed.coverage, &depth, args.query.is_some());
+        if any_partial_parse {
+            suggestions.push(
+                "One or more source files had declarations that could not be fully parsed; symbol outline is partial."
+                    .to_string(),
+            );
+        }
 
         Ok(IntrospectResult {
             content: packed.content,
             tokens_used: packed.tokens_used,
             tokens_remaining: limit - packed.tokens_used,
             coverage: packed.coverage,
+            truncated,
             suggestions,
             files_included: packed.files,
         })
@@ -868,23 +882,30 @@ impl Tool for CodeQuery {
         // Collect files in scope (every discovered candidate is validated
         // against the same path policy before it is read).
         // Sorted: deterministic tie order for equal relevance.
-        let files = Self::collect_files(&scope_path, &safety).await?;
+        let walked = Self::collect_walk(&scope_path, &safety).await?;
+        let files = &walked.files;
 
         // Build query engine and search
         let mut engine = CodeQueryEngine::new();
         engine.set_discovered_sources(!exact_file);
-        engine.build_index(&files).await?;
+        engine.build_index(files).await?;
 
         let budget = TokenBudget::new(4000);
-        let results = engine.search(&args.query, &files, &budget).await?;
+        let results = engine.search(&args.query, files, &budget).await?;
 
         // Format results
         let mut output = Vec::new();
+        let mut body_read_failures = 0usize;
+        let mut partial_bodies = 0usize;
         for result in results.results.iter().take(args.max_results) {
             let file_lines: Option<Vec<String>> = if args.include_bodies {
-                query::read_query_source(&result.path, !exact_file)
+                let loaded = query::read_query_source(&result.path, !exact_file)
                     .await
-                    .map(|content| content.lines().map(str::to_string).collect())
+                    .map(|content| content.lines().map(str::to_string).collect());
+                if loaded.is_none() {
+                    body_read_failures = body_read_failures.saturating_add(1);
+                }
+                loaded
             } else {
                 None
             };
@@ -901,18 +922,36 @@ impl Tool for CodeQuery {
                     entry["line_end"] = json!(end_line);
                 }
                 if args.include_bodies {
-                    let body = file_lines
-                        .as_ref()
-                        .and_then(|lines| {
-                            let start_idx = symbol.line_start.checked_sub(1)?;
-                            let end_line = symbol.line_end.unwrap_or(symbol.line_start);
-                            let end_idx = end_line.min(lines.len());
-                            (start_idx < end_idx).then(|| lines[start_idx..end_idx].join("\n"))
-                        })
-                        .unwrap_or_else(|| symbol.render().trim_end().to_string());
-                    entry["body"] = json!(body);
+                    let resolved_body = file_lines.as_ref().and_then(|lines| {
+                        let start_idx = symbol.line_start.checked_sub(1)?;
+                        let end_line = symbol.line_end?;
+                        if end_line < symbol.line_start || end_line > lines.len() {
+                            return None;
+                        }
+                        (start_idx < end_line).then(|| lines[start_idx..end_line].join("\n"))
+                    });
+                    match resolved_body {
+                        Some(body) => {
+                            entry["body"] = json!(body);
+                        }
+                        None => {
+                            entry["body"] = Value::Null;
+                            entry["body_partial"] = json!(true);
+                            partial_bodies = partial_bodies.saturating_add(1);
+                        }
+                    }
                 }
                 output.push(entry);
+            }
+        }
+
+        let mut partial_parse_files = 0usize;
+        for path in files {
+            if let Some(content) = query::read_query_source(path, !exact_file).await {
+                let language = Language::detect(path, None);
+                if parser::parse(&content, language).partial {
+                    partial_parse_files = partial_parse_files.saturating_add(1);
+                }
             }
         }
 
@@ -920,28 +959,47 @@ impl Tool for CodeQuery {
         // `max_results`), not on the packed set before it was cut.
         let returned_files = results.results.len().min(args.max_results);
         let tokens_used = estimate_content_tokens(&serde_json::to_string(&output)?);
+        let files_unreadable = results.files_unreadable.saturating_add(body_read_failures);
+        let incomplete_corpus = walked.dirs_not_walked > 0
+            || files_unreadable > 0
+            || walked.gitignore_error.is_some()
+            || partial_parse_files > 0;
+        let truncated = results.total_matches > returned_files
+            || results.budget_dropped_files > 0
+            || incomplete_corpus
+            || partial_bodies > 0;
 
-        Ok(json!({
+        let mut response = json!({
             "query": args.query,
             "results": output,
             "total_matches": results.total_matches,
             "files_returned": returned_files,
             "tokens_used": tokens_used,
-        }))
+            "truncated": truncated,
+            "partial_bodies": partial_bodies,
+            "partial_parse_files": partial_parse_files,
+            "incomplete_corpus": incomplete_corpus,
+            "budget_dropped_files": results.budget_dropped_files,
+            "files_unreadable": files_unreadable,
+            "dirs_not_walked": walked.dirs_not_walked,
+        });
+        if let Some(err) = walked.gitignore_error {
+            response["gitignore_error"] = Value::String(err);
+        }
+        Ok(response)
     }
 }
 
 impl CodeQuery {
     /// The shared introspection walk (`walk::source_files`), with the same
     /// path-policy validation as `code_introspect`.
-    async fn collect_files(dir: &Path, safety: &SafetyConfig) -> Result<Vec<PathBuf>> {
+    async fn collect_walk(dir: &Path, safety: &SafetyConfig) -> Result<walk::SourceWalk> {
         let dir = dir.to_path_buf();
         let safety = safety.clone();
-        let walked = crate::tools::workspace_root::spawn_blocking(move || {
+        crate::tools::workspace_root::spawn_blocking(move || {
             walk::source_files(&dir, Some(&safety), MAX_WALK_DEPTH)
         })
-        .await??;
-        Ok(walked.files)
+        .await?
     }
 }
 

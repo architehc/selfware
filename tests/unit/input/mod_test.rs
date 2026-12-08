@@ -216,3 +216,51 @@ fn test_parse_editor_argv_supports_quoted_paths_and_falls_back_to_vi() {
     assert_eq!(bin_multi_empty, "nvim");
     assert_eq!(args_multi_empty, vec!["-u", "", "-i", "", "--clean"]);
 }
+
+#[test]
+fn test_submit_accepted_line_preserves_trailing_newline_and_expands_chips() {
+    let config = InputConfig {
+        history_path: None,
+        ..Default::default()
+    };
+    let mut editor = SelfwareEditor::with_custom_prompt(config, "boot", "> ")
+        .expect("create editor with custom prompt");
+    assert_eq!(
+        reedline::Prompt::render_prompt_left(&editor.prompt).as_ref(),
+        "boot"
+    );
+
+    let chip = editor
+        .paste_store
+        .lock()
+        .unwrap()
+        .ingest_paste("l1\nl2\nl3\nl4\n")
+        .as_insert_text()
+        .unwrap()
+        .to_string();
+    // Simulate completion menu trailing space + intentional newline before chip
+    let seeded = format!("prefix\n{chip} ");
+    editor
+        .editor
+        .run_edit_commands(&[EditCommand::InsertString(seeded)]);
+    let res = editor.submit_accepted_line();
+    match res {
+        ReadlineResult::Line(line) => {
+            assert_eq!(line, "prefix\nl1\nl2\nl3\nl4");
+        }
+        other => panic!("expected Line, got {other:?}"),
+    }
+    assert!(editor.paste_store.lock().unwrap().is_empty());
+}
+
+#[test]
+fn test_toggle_vim_mode_rebinds_paste_store() {
+    let config = InputConfig {
+        history_path: None,
+        ..Default::default()
+    };
+    let mut editor = SelfwareEditor::new(config).expect("create editor");
+    let before_store = editor.paste_store.clone();
+    editor.toggle_vim_mode().expect("toggle to Vi");
+    assert!(!Arc::ptr_eq(&before_store, &editor.paste_store));
+}

@@ -159,9 +159,12 @@ async fn hotspots_ranks_filters_and_validates_args() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["id"], "crate::beta");
     assert_eq!(rows[1]["id"], "crate::gamma");
-    // Self-bounding: measured cost is reported as its own budget.
+    // Self-bounding: measured cost is reported as its own budget, while k-capping
+    // (2 of 4 code-layer nodes returned) is reported via truncated + dropped.hotspots.
     assert_eq!(out["measured_tokens"], out["budget_tokens"]);
-    assert_eq!(out["truncated"], false);
+    assert_eq!(out["truncated"], true);
+    assert_eq!(out["dropped"]["hotspots"], 2);
+    assert_eq!(out["payload"]["total_matching"], 4);
 
     let out = tool
         .execute(json!({"layer": "test"}))
@@ -171,6 +174,8 @@ async fn hotspots_ranks_filters_and_validates_args() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["id"], "tests::alpha_test");
     assert_eq!(rows[1]["id"], "tests::beta_test");
+    assert_eq!(out["truncated"], false);
+    assert_eq!(out["dropped"], json!({}));
 
     let err = tool
         .execute(json!({"metric": "vibes"}))
@@ -201,11 +206,27 @@ async fn context_pack_packs_seeds_and_frontier_within_budget() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert!(included.contains(&"crate::alpha"), "got: {included:?}");
+    assert_eq!(
+        included,
+        vec!["crate::alpha", "crate::beta"],
+        "only positive lexical seed alpha and its dependent beta belong in the pack, got: {included:?}"
+    );
     let documents = payload["documents"].as_array().unwrap();
+    let alpha_doc = documents
+        .iter()
+        .find(|d| d["id"] == "crate::alpha")
+        .expect("crate::alpha must be packed");
+    assert_eq!(alpha_doc["role"], "seed");
+    let beta_doc = documents
+        .iter()
+        .find(|d| d["id"] == "crate::beta")
+        .expect("crate::beta must be packed");
+    assert_eq!(beta_doc["role"], "dependent");
     assert!(
-        documents.iter().all(|d| d["role"] == "seed"),
-        "all selected nodes are seeds in this fixture"
+        documents
+            .iter()
+            .all(|d| d["id"] != "crate::gamma" && d["id"] != "crate::delta"),
+        "zero-hit nodes outside blast radius must not be seeded: {documents:?}"
     );
     assert!(
         documents.iter().all(
@@ -888,7 +909,58 @@ async fn cycles_reports_dependency_cycles_with_tokens() {
     let tool = CyclesTool::new(temp.path().to_path_buf());
     let out = tool.execute(json!({})).await.expect("cycles on acyclic");
     assert_eq!(out["payload"]["count"], 0);
+    assert_eq!(out["payload"]["total_cycles"], 0);
+    assert_eq!(out["truncated"], false);
     assert!(out["payload"]["rows"].as_array().unwrap().is_empty());
+
+    // Two disjoint cycles capped at k=1 must report truncated + dropped.cycles.
+    let temp2 = tempfile::tempdir().expect("tempdir");
+    let root2 = temp2.path();
+    std::fs::create_dir_all(root2.join("src")).unwrap();
+    for name in ["a", "b", "c", "d"] {
+        std::fs::write(root2.join(format!("src/{name}.rs")), "pub fn f() {}\n").unwrap();
+    }
+    let graph2 = Graph {
+        nodes: vec![
+            code_node("crate::a", "src/a.rs", 10, 1, None),
+            code_node("crate::b", "src/b.rs", 10, 1, None),
+            code_node("crate::c", "src/c.rs", 10, 1, None),
+            code_node("crate::d", "src/d.rs", 10, 1, None),
+        ],
+        edges: vec![
+            Edge {
+                from: "crate::a".into(),
+                to: "crate::b".into(),
+                edge_type: EdgeType::DependsOn,
+            },
+            Edge {
+                from: "crate::b".into(),
+                to: "crate::a".into(),
+                edge_type: EdgeType::DependsOn,
+            },
+            Edge {
+                from: "crate::c".into(),
+                to: "crate::d".into(),
+                edge_type: EdgeType::DependsOn,
+            },
+            Edge {
+                from: "crate::d".into(),
+                to: "crate::c".into(),
+                edge_type: EdgeType::DependsOn,
+            },
+        ],
+    };
+    OntologyStore::new(root2.join(".selfware/evolve-graph.yaml"))
+        .save(&graph2)
+        .unwrap();
+    let capped = CyclesTool::new(root2.to_path_buf())
+        .execute(json!({"k": 1}))
+        .await
+        .expect("cycles k=1");
+    assert_eq!(capped["payload"]["count"], 1);
+    assert_eq!(capped["payload"]["total_cycles"], 2);
+    assert_eq!(capped["truncated"], true);
+    assert_eq!(capped["dropped"]["cycles"], 1);
 }
 
 #[tokio::test]
@@ -1152,4 +1224,122 @@ async fn test_map_maps_symbol_to_parent_tests_and_name_matches() {
     assert_eq!(symbol_tests[0]["fn"], "worker_handles_edge");
     assert_eq!(symbol_tests[0]["file"], "tests/alpha_test.rs");
     assert_eq!(symbol_tests[0]["source"], "name_match");
+}
+
+#[tokio::test]
+async fn graph_summary_reports_truncated_when_code_nodes_exceed_hotspot_cap_within_budget() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("src")).expect("src dir");
+    let mut nodes = Vec::new();
+    for i in 0..25 {
+        let rel = format!("src/mod_{i:02}.rs");
+        std::fs::write(root.join(&rel), format!("pub fn fn_{i:02}() {{}}\n")).expect("write mod");
+        nodes.push(code_node(
+            &format!("crate::mod_{i:02}"),
+            &rel,
+            100 + i,
+            10,
+            Some(1.0),
+        ));
+    }
+    OntologyStore::new(root.join(".selfware/evolve-graph.yaml"))
+        .save(&Graph {
+            nodes,
+            edges: vec![],
+        })
+        .expect("save graph");
+
+    let tool = GraphSummaryTool::new(root.to_path_buf());
+    let out = tool
+        .execute(json!({"budget": 10000}))
+        .await
+        .expect("summary");
+    let payload = &out["payload"];
+    assert_eq!(payload["hotspots"].as_array().unwrap().len(), 20);
+    assert_eq!(payload["total_code_nodes"], 25);
+    assert!(!payload["clusters"].as_array().unwrap().is_empty());
+    assert_eq!(out["truncated"], true);
+    assert_eq!(out["dropped"]["hotspots"], 5);
+
+    let note = graph_summary_note(root).expect("summary note");
+    assert!(
+        note.contains("dropped:") && note.contains("\"hotspots\":5"),
+        "note must report pre-cap omitted code nodes: {note}"
+    );
+}
+
+#[tokio::test]
+async fn context_pack_reports_truncated_when_positive_seed_matches_exceed_seed_cap() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("src")).expect("src dir");
+    let mut nodes = Vec::new();
+    for i in 0..10 {
+        let rel = format!("src/alpha_{i:02}.rs");
+        std::fs::write(
+            root.join(&rel),
+            format!("//! Alpha {i}.\npub fn alpha_{i:02}() {{}}\n"),
+        )
+        .expect("write alpha");
+        nodes.push(code_node(
+            &format!("crate::alpha_{i:02}"),
+            &rel,
+            100 + i,
+            10,
+            Some(2.0),
+        ));
+    }
+    OntologyStore::new(root.join(".selfware/evolve-graph.yaml"))
+        .save(&Graph {
+            nodes,
+            edges: vec![],
+        })
+        .expect("save graph");
+
+    let tool = ContextPackTool::new(root.to_path_buf());
+    let out = tool
+        .execute(json!({"task_keywords": "alpha", "token_budget": 16000}))
+        .await
+        .expect("pack");
+    let payload = &out["payload"];
+    assert_eq!(payload["fits"], true);
+    assert_eq!(payload["documents"].as_array().unwrap().len(), 8);
+    assert_eq!(payload["total_positive_seed_matches"], 10);
+    assert_eq!(payload["seeds_selected"], 8);
+    assert_eq!(out["truncated"], true);
+    assert_eq!(out["dropped"]["seeds"], 2);
+    let dropped_detail = payload["dropped_detail"].as_array().unwrap();
+    assert_eq!(dropped_detail.len(), 2);
+    assert!(dropped_detail.iter().all(|d| d["role"] == "seed"
+        && d["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("seed cap")));
+}
+
+#[tokio::test]
+async fn test_map_matches_qualified_test_fns_and_surfaces_unparsed_fn_truncation() {
+    let temp = fixture_project_symbols();
+    std::fs::write(
+        temp.path().join("tests/alpha_test.rs"),
+        "pub(crate) unsafe fn worker_unsafe_case() {}\npub const fn worker_const_case() {}\npub fn\nworker_split_unparsed() {}\n",
+    )
+    .expect("write qualified tests");
+
+    let tool = TestMapTool::new(temp.path().to_path_buf());
+    let out = tool
+        .execute(json!({"id": "crate::alpha::worker"}))
+        .await
+        .expect("symbol test_map");
+
+    assert_eq!(out["truncated"], true, "{out}");
+    assert_eq!(out["dropped"]["unparsed_test_fn_lines"], 1, "{out}");
+    let symbol_tests = out["payload"]["symbol_tests"].as_array().unwrap();
+    let fn_names: Vec<&str> = symbol_tests
+        .iter()
+        .filter_map(|t| t["fn"].as_str())
+        .collect();
+    assert!(fn_names.contains(&"worker_unsafe_case"), "{fn_names:?}");
+    assert!(fn_names.contains(&"worker_const_case"), "{fn_names:?}");
 }

@@ -31,24 +31,10 @@ pub fn validate_state_against_schema(
 ) -> StdResult<(), SelfwareError> {
     let mut errors = Vec::new();
 
-    // Check required fields
+    // Check required fields and field types via the shared per-field validator
     for field in &schema.fields {
-        if field.default.is_none() && !state.contains_key(&field.name) {
-            errors.push(ValidationError {
-                field: field.name.clone(),
-                message: "Required field is missing".to_string(),
-            });
-            continue;
-        }
-
-        // Validate type if field is present
-        if let Some(value) = state.get(&field.name) {
-            if let Err(e) = validate_value_type(value, &field.field_type) {
-                errors.push(ValidationError {
-                    field: field.name.clone(),
-                    message: e,
-                });
-            }
+        if let Err(err) = validate_field(state, field) {
+            errors.push(err);
         }
     }
 
@@ -174,8 +160,14 @@ pub fn validate_field(
         });
     }
 
-    // Validate type if present
+    // Validate type if present (rejecting null for all non-nullable schema field types)
     if let Some(value) = state.get(&field.name) {
+        if value.is_null() {
+            return Err(ValidationError {
+                field: field.name.clone(),
+                message: "Field cannot be null".to_string(),
+            });
+        }
         if let Err(msg) = validate_value_type(value, &field.field_type) {
             return Err(ValidationError {
                 field: field.name.clone(),

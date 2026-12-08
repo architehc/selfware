@@ -112,6 +112,15 @@ fn test_memory_entry_parse() {
 
     assert!(MemoryEntry::parse("", &MemorySection::Facts).is_none());
     assert!(MemoryEntry::parse("## Header", &MemorySection::Facts).is_none());
+    assert!(
+        MemoryEntry::parse(
+            "I cannot consolidate these memories without additional context.",
+            &MemorySection::Facts
+        )
+        .is_none(),
+        "non-bullet LLM prose must never be coerced into a Facts entry"
+    );
+    assert!(MemoryEntry::parse("-   ", &MemorySection::Facts).is_none());
 }
 
 #[test]
@@ -461,4 +470,40 @@ fn test_dream_lock_concurrent_in_process_acquires_grant_exclusively_one() {
         drop(guards);
         assert!(!lock_path.exists());
     }
+}
+
+#[test]
+fn test_memory_store_cap_size_evicts_oldest_non_facts_when_preferences_exceed_caps() {
+    let mut raw = String::from("# Project Memory\n\n## Facts (consolidated)\n- [2026-07-01] Fact 1\n\n## Preferences (user-defined)\n");
+    for i in 1..=20 {
+        raw.push_str(&format!(
+            "- Preference rule number {i} with detailed guidance\n"
+        ));
+    }
+    raw.push_str("\n## Architecture Decisions\n");
+    for i in 1..=10 {
+        raw.push_str(&format!(
+            "- Architecture decision {i} keeping module boundaries strict\n"
+        ));
+    }
+
+    let mut store = MemoryStore::parse(&raw);
+    assert_eq!(store.entries.len(), 31);
+
+    let removed = store.cap_size(14, 420);
+    assert!(removed > 0);
+    let formatted = store.format();
+    assert!(
+        formatted.lines().count() <= 14,
+        "formatted lines ({}) must be <= max_lines (14):\n{formatted}",
+        formatted.lines().count()
+    );
+    assert!(
+        formatted.len() <= 420,
+        "formatted bytes ({}) must be <= max_bytes (420):\n{formatted}",
+        formatted.len()
+    );
+    // Oldest preferences were dropped before newer architecture decisions.
+    assert!(!formatted.contains("Preference rule number 1 "));
+    assert!(formatted.contains("Architecture decision 10"));
 }

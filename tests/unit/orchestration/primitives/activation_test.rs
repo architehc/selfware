@@ -547,7 +547,262 @@ fn canonical_private_state_root_is_rejected_through_parent_symlink() {
     )
     .unwrap_err();
 
-    assert!(error
-        .to_string()
-        .contains("canonical root contains forbidden private-state component '.claude'"));
+    let msg = format!("{error:#}");
+    assert!(
+        msg.contains("Path blocked by safety policy")
+            || (msg.contains(".claude") && msg.contains("private")),
+        "unexpected error: {msg}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn more_than_eight_artifacts_and_four_rounds_work_in_activation_plan() {
+    let temp = tempfile::Builder::new()
+        .prefix(".primitive-expanded-bounds-")
+        .tempdir_in(".")
+        .unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    for idx in 1..=10 {
+        std::fs::write(
+            root.join(format!("src/mod_{idx:02}.rs")),
+            format!("pub fn expanded_target() -> usize {{ {idx} }}\n"),
+        )
+        .unwrap();
+    }
+
+    let prepared = build_activation_plan(
+        "inspect expanded_target across all modules",
+        &root,
+        &permissive_safety(),
+        4,
+        9,
+    )
+    .await
+    .expect("rounds=4 and max_artifacts=9 must succeed");
+
+    assert_eq!(prepared.plan.max_rounds, 4);
+    assert_eq!(prepared.plan.assignments.len(), 9);
+    assert_eq!(prepared.artifacts.len(), 9);
+    assert!(prepared.plan.validate().is_ok());
+}
+
+#[test]
+fn candidate_order_resolves_focus_symbol_from_graph_symbol_nodes() {
+    let graph = Graph {
+        nodes: vec![
+            Node::code("file-a", "src/a.rs"),
+            Node::code("file-b", "src/b.rs"),
+            Node::code("file-c", "src/c.rs"),
+            Node::symbol(
+                "file-b::neighbor_handler",
+                "file-b",
+                "function",
+                "src/b.rs",
+                (42, 60),
+                120,
+            ),
+            Node::symbol(
+                "file-c::unrelated_fn",
+                "file-c",
+                "function",
+                "src/c.rs",
+                (5, 15),
+                40,
+            ),
+            Node::symbol(
+                "file-c::anomaly_dispatcher",
+                "file-c",
+                "function",
+                "src/c.rs",
+                (210, 240),
+                120,
+            ),
+        ],
+        edges: vec![Edge {
+            from: "file-a".to_string(),
+            to: "file-b::neighbor_handler".to_string(),
+            edge_type: EdgeType::DependsOn,
+        }],
+    };
+    let index = GraphIndex::from_graph(Arc::new(graph), &digest('g'));
+    let localized = vec![crate::tools::localize_issue::Candidate {
+        file: "src/a.rs".to_string(),
+        function: "seed_fn".to_string(),
+        score: 1.0,
+        reason: "seed".to_string(),
+    }];
+    let eligible = BTreeSet::from([
+        "src/a.rs".to_string(),
+        "src/b.rs".to_string(),
+        "src/c.rs".to_string(),
+    ]);
+
+    let ordered = candidate_order(
+        "audit anomaly_dispatcher and file-c",
+        Path::new("/repo"),
+        &localized,
+        &eligible,
+        Some(&index),
+        4,
+    );
+
+    let b_draft = ordered
+        .iter()
+        .find(|d| d.path == "src/b.rs")
+        .expect("neighbor b.rs present");
+    assert_eq!(b_draft.focus_symbol.as_deref(), Some("neighbor_handler"));
+
+    let c_draft = ordered
+        .iter()
+        .find(|d| d.path == "src/c.rs")
+        .expect("lexical c.rs present");
+    assert_eq!(c_draft.focus_symbol.as_deref(), Some("anomaly_dispatcher"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn graphless_activation_exceeds_ten_files_up_to_max_artifacts() {
+    let temp = tempfile::Builder::new()
+        .prefix(".primitive-graphless-15-")
+        .tempdir_in(".")
+        .unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    for idx in 0..15 {
+        std::fs::write(
+            root.join(format!("src/mod_{idx:02}.rs")),
+            format!("pub fn shared_audit_symbol() -> usize {{ {idx} }}\n"),
+        )
+        .unwrap();
+    }
+
+    let prepared = build_activation_plan(
+        "audit shared_audit_symbol across all modules",
+        &root,
+        &permissive_safety(),
+        4,
+        MAX_ARTIFACTS,
+    )
+    .await
+    .expect("graphless activation should activate all 15 matching files");
+
+    assert!(matches!(prepared.plan.graph, GraphStatus::Missing));
+    assert_eq!(prepared.plan.assignments.len(), 15);
+    assert_eq!(prepared.artifacts.len(), 15);
+    assert!(prepared.plan.validate().is_ok());
+}
+
+#[test]
+fn large_assignment_set_bounds_routes_and_validates_fast() {
+    let small_assignments: Vec<PrimitiveAssignment> = (0..33)
+        .map(|i| {
+            assignment(
+                &format!("artifact-{i:03}"),
+                &format!("n-{i}"),
+                &format!("src/m_{i:03}.rs"),
+                'a',
+            )
+        })
+        .collect();
+    let small_routes = trusted_routes_for_assignments(&small_assignments, 4);
+    assert_eq!(
+        small_routes.len(),
+        33 * 32,
+        "N <= 33 must preserve 100% all-pairs routing"
+    );
+
+    let assignments: Vec<PrimitiveAssignment> = (0..MAX_ARTIFACTS)
+        .map(|i| {
+            assignment(
+                &format!("artifact-{i:03}"),
+                &format!("n-{i}"),
+                &format!("src/mod_{i:03}.rs"),
+                'b',
+            )
+        })
+        .collect();
+    let allowed_routes = trusted_routes_for_assignments(&assignments, 16);
+    assert!(
+        allowed_routes.len() <= MAX_ARTIFACTS * MAX_ROUTES_PER_ARTIFACT,
+        "256-artifact route count {} exceeded bound {}",
+        allowed_routes.len(),
+        MAX_ARTIFACTS * MAX_ROUTES_PER_ARTIFACT
+    );
+    assert_eq!(
+        allowed_routes.len(),
+        MAX_ARTIFACTS * MAX_ROUTES_PER_ARTIFACT
+    );
+
+    let mut big_plan = plan(assignments);
+    big_plan.max_rounds = 16;
+    big_plan.allowed_routes = allowed_routes;
+    big_plan.binding.plan_sha256 = plan_digest(&big_plan).unwrap();
+    big_plan
+        .validate()
+        .expect("256-artifact plan with bounded routes must validate cleanly");
+}
+
+#[test]
+fn bounded_localization_query_filters_stopwords_preserves_frequencies_and_flags_rewrites() {
+    // 1. Stop words do not inflate unique-term count into a false rewrite.
+    let within_cap = format!(
+        "the and for {} parser_target parser_target",
+        (0..1020)
+            .map(|i| format!("ident_{i:04}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let (q1, rewritten1) = bounded_localization_query(&within_cap);
+    assert!(!rewritten1);
+    assert_eq!(q1, within_cap);
+
+    // 2. Over-token-cap with unique <= 1024 preserves higher frequency for dominant terms and marks rewritten.
+    let repeated = format!("{} rare_tail", "hot_symbol ".repeat(5_000));
+    let (q2, rewritten2) = bounded_localization_query(&repeated);
+    assert!(rewritten2);
+    assert!(q2.contains("rare_tail"));
+    let hot_count = q2.split_whitespace().filter(|&t| t == "hot_symbol").count();
+    assert!(
+        hot_count > 1_000,
+        "expected hot_symbol frequency preserved (>1000), got {hot_count}"
+    );
+
+    // 3. Over-unique-term cap (> 1024 unique non-stopwords) marks rewritten.
+    let too_many_unique = (0..1200)
+        .map(|i| format!("unique_term_{i:04}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (_q3, rewritten3) = bounded_localization_query(&too_many_unique);
+    assert!(rewritten3);
+}
+
+#[test]
+fn push_warning_overflow_tracks_omitted_count_and_preserves_summary() {
+    let mut warnings = Vec::new();
+    let mut omitted = 0usize;
+
+    for idx in 1..=20 {
+        push_warning(&mut warnings, &mut omitted, format!("warning-{idx}"));
+    }
+    assert_eq!(warnings.len(), 20);
+    assert_eq!(omitted, 0);
+    assert_eq!(warnings.last().unwrap(), "warning-20");
+
+    push_warning(&mut warnings, &mut omitted, "warning-21".to_string());
+    assert_eq!(warnings.len(), 20);
+    assert_eq!(omitted, 2);
+    assert_eq!(
+        warnings.last().unwrap(),
+        "... and 2 additional activation warnings omitted"
+    );
+
+    push_warning(&mut warnings, &mut omitted, "warning-22".to_string());
+    assert_eq!(warnings.len(), 20);
+    assert_eq!(omitted, 3);
+    assert_eq!(
+        warnings.last().unwrap(),
+        "... and 3 additional activation warnings omitted"
+    );
 }

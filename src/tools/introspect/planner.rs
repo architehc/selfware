@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::budget::PlanBudget;
-use super::query::{extract_keywords, find_related_symbols};
+use super::query::{extract_keywords, find_related_symbols_with_meta};
 
 /// An evolution plan with multiple phases
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +29,20 @@ pub struct EvolutionPlan {
     pub risk: RiskLevel,
     /// Success criteria
     pub success_criteria: Vec<String>,
+    /// True if corpus discovery was incomplete or candidate symbol/file ranking caps dropped matches.
+    #[serde(default)]
+    pub truncated: bool,
+    /// True when the 20-symbol search cap or per-strategy phase file cap (`.take(3)` / `.take(5)`) dropped matched files.
+    #[serde(default)]
+    pub ranking_truncated: bool,
+    #[serde(default)]
+    pub incomplete_corpus: bool,
+    #[serde(default)]
+    pub dirs_not_walked: usize,
+    #[serde(default)]
+    pub files_unreadable: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitignore_error: Option<String>,
 }
 
 /// A single phase in the evolution plan
@@ -174,9 +188,16 @@ impl EvolutionPlanner {
             .unwrap_or_else(|| self.determine_strategy(&keywords));
 
         // Find relevant files
-        let relevant_files = self.find_relevant_files(&keywords).await?;
+        let (relevant_files, walk_stats) = self.find_relevant_files(&keywords).await?;
 
         // Generate phases based on strategy
+        let phase_files_truncated = match strategy {
+            PlanningStrategy::IntrospectionFirst | PlanningStrategy::ImpactAnalysis => {
+                relevant_files.len() > 3
+            }
+            PlanningStrategy::TargetedChange => relevant_files.len() > 5,
+            PlanningStrategy::Exploratory => false,
+        };
         let phases = match strategy {
             PlanningStrategy::IntrospectionFirst => {
                 self.plan_introspection_first(&relevant_files, false)
@@ -197,6 +218,10 @@ impl EvolutionPlanner {
 
         // Define success criteria
         let success_criteria = self.define_success_criteria(&keywords);
+        let incomplete_corpus = walk_stats.dirs_not_walked > 0
+            || walk_stats.files_unreadable > 0
+            || walk_stats.gitignore_error.is_some();
+        let ranking_truncated = walk_stats.ranking_truncated || phase_files_truncated;
 
         Ok(EvolutionPlan {
             goal: self.goal.clone(),
@@ -206,6 +231,12 @@ impl EvolutionPlanner {
             iteration_budget: self.budget.max_iterations,
             risk,
             success_criteria,
+            truncated: incomplete_corpus || ranking_truncated,
+            ranking_truncated,
+            incomplete_corpus,
+            dirs_not_walked: walk_stats.dirs_not_walked,
+            files_unreadable: walk_stats.files_unreadable,
+            gitignore_error: walk_stats.gitignore_error,
         })
     }
 
@@ -237,8 +268,11 @@ impl EvolutionPlanner {
         }
     }
 
-    /// Find files relevant to the goal
-    async fn find_relevant_files(&self, keywords: &[String]) -> Result<Vec<PathBuf>> {
+    /// Find files relevant to the goal alongside walk/read completeness counters.
+    async fn find_relevant_files(
+        &self,
+        keywords: &[String],
+    ) -> Result<(Vec<PathBuf>, PlanWalkStats)> {
         // The shared introspection walk (review 2026-09-27: this planner
         // had its own duplicate walker — no per-path validation, no depth
         // bound, no `.venv` skip, read errors swallowed). One
@@ -247,34 +281,47 @@ impl EvolutionPlanner {
         // workspace policy, errors surfaced.
         let root = self.codebase_root.clone();
         let safety = self.safety.clone();
-        let files = crate::tools::workspace_root::spawn_blocking(move || {
+        let walked = crate::tools::workspace_root::spawn_blocking(move || {
             super::walk::source_files(&root, safety.as_ref(), super::MAX_WALK_DEPTH)
         })
-        .await??
-        .files;
+        .await??;
 
-        // If we have keywords, try to find most relevant files
+        let mut files_unreadable = 0usize;
+        for path in &walked.files {
+            if super::read_introspect_source(path, false).await.is_none() {
+                files_unreadable = files_unreadable.saturating_add(1);
+            }
+        }
+        let mut stats = PlanWalkStats {
+            dirs_not_walked: walked.dirs_not_walked,
+            files_unreadable,
+            gitignore_error: walked.gitignore_error,
+            ranking_truncated: false,
+        };
+        let files = walked.files;
+
+        // If we have keywords, find the most relevant files while preserving BM25 relevance order.
         if !keywords.is_empty() {
             let query = keywords.join(" ");
-            let related = find_related_symbols(&query, &files, 20).await?;
+            let (related, _total_matches, symbols_truncated) =
+                find_related_symbols_with_meta(&query, &files, 20).await?;
+            stats.ranking_truncated = symbols_truncated;
 
-            // Extract unique file paths from results
-            let mut relevant: Vec<PathBuf> = related
-                .into_iter()
-                .map(|(path, _)| path)
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect();
-
-            // Sort by path for consistency
-            relevant.sort();
+            // Deduplicate file paths while strictly preserving relevance score order.
+            let mut seen = std::collections::HashSet::new();
+            let mut relevant: Vec<PathBuf> = Vec::new();
+            for (path, _) in related {
+                if seen.insert(path.clone()) {
+                    relevant.push(path);
+                }
+            }
 
             if !relevant.is_empty() {
-                return Ok(relevant);
+                return Ok((relevant, stats));
             }
         }
 
-        Ok(files)
+        Ok((files, stats))
     }
 
     /// Same language table as `code_introspect` and the repository
@@ -641,6 +688,14 @@ pub const HEURISTIC_MATCH_PRECISION: &str = "heuristic_lexical";
 pub const HEURISTIC_IMPACT_NOTE: &str =
     "Matches are lexical identifier and module-import heuristics (comments and string literals excluded), not type-resolved call-graph edges.";
 
+#[derive(Default)]
+struct PlanWalkStats {
+    dirs_not_walked: usize,
+    files_unreadable: usize,
+    gitignore_error: Option<String>,
+    ranking_truncated: bool,
+}
+
 /// Change impact analysis result
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImpactAnalysis {
@@ -655,6 +710,16 @@ pub struct ImpactAnalysis {
     pub match_precision: String,
     #[serde(default = "default_impact_note")]
     pub note: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub incomplete_corpus: bool,
+    #[serde(default)]
+    pub dirs_not_walked: usize,
+    #[serde(default)]
+    pub files_unreadable: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitignore_error: Option<String>,
 }
 
 fn default_match_precision() -> String {
@@ -947,14 +1012,17 @@ pub(super) async fn analyze_impact_with_safety(
     // other introspection paths refused implicit symlink inputs.
     let root = codebase_root.to_path_buf();
     let safety = safety.cloned();
-    let files = crate::tools::workspace_root::spawn_blocking(move || {
+    let walked = crate::tools::workspace_root::spawn_blocking(move || {
         super::walk::source_files(&root, safety.as_ref(), super::MAX_WALK_DEPTH)
     })
-    .await??
-    .files;
+    .await??;
+    let dirs_not_walked = walked.dirs_not_walked;
+    let gitignore_error = walked.gitignore_error;
+    let files = walked.files;
 
     let mut non_caller_files: Vec<(PathBuf, String, String, super::parser::Language)> = Vec::new();
     let mut caller_stems: Vec<String> = Vec::new();
+    let mut files_unreadable = 0usize;
 
     for path in files {
         if path == target_file {
@@ -1017,6 +1085,8 @@ pub(super) async fn analyze_impact_with_safety(
             } else if !file_name.contains("test") {
                 non_caller_files.push((path, content, masked_content, file_lang));
             }
+        } else {
+            files_unreadable = files_unreadable.saturating_add(1);
         }
     }
 
@@ -1057,6 +1127,9 @@ pub(super) async fn analyze_impact_with_safety(
         ],
     };
 
+    let incomplete_corpus =
+        dirs_not_walked > 0 || files_unreadable > 0 || gitignore_error.is_some();
+
     Ok(ImpactAnalysis {
         target_file: target_file.to_string_lossy().to_string(),
         target_symbol: symbol.map(|s| s.to_string()),
@@ -1067,6 +1140,11 @@ pub(super) async fn analyze_impact_with_safety(
         suggested_order,
         match_precision: HEURISTIC_MATCH_PRECISION.to_string(),
         note: HEURISTIC_IMPACT_NOTE.to_string(),
+        truncated: incomplete_corpus,
+        incomplete_corpus,
+        dirs_not_walked,
+        files_unreadable,
+        gitignore_error,
     })
 }
 

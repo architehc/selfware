@@ -13,4 +13,4 @@ mod safe_read;
 mod types;
 
 pub(crate) use runtime::run_artifact_harness;
-pub(crate) use types::ArtifactRunReport;
+pub(crate) use types::{ArtifactRunReport, MAX_ARTIFACTS, MAX_ROUNDS};

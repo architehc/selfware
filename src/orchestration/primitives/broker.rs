@@ -144,14 +144,18 @@ fn verify_evidence(
     claim: RawEvidenceClaim,
     delivered_lines: &[(usize, String)],
 ) -> Result<BrokeredEvidence, BrokerReject> {
-    if claim.line == 0
-        || claim.quote.trim().is_empty()
-        || estimate_content_tokens(&claim.quote) > MAX_EVIDENCE_QUOTE_TOKENS
-    {
+    if claim.line == 0 || claim.quote.trim().is_empty() {
         return Err(BrokerReject::EvidenceBudget);
     }
-    let snapshot_text = exact_snapshot_line(claim.line, &claim.quote, delivered_lines)
-        .ok_or(BrokerReject::EvidenceMismatch)?;
+    let snapshot_text = match exact_snapshot_line(claim.line, &claim.quote, delivered_lines) {
+        Some(text) => text,
+        None => {
+            if estimate_content_tokens(&claim.quote) > MAX_EVIDENCE_QUOTE_TOKENS {
+                return Err(BrokerReject::EvidenceBudget);
+            }
+            return Err(BrokerReject::EvidenceMismatch);
+        }
+    };
 
     Ok(BrokeredEvidence {
         line: claim.line,

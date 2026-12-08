@@ -31,9 +31,10 @@ jobs:
   test:
     name: Test ${{ matrix.os }} / ${{ matrix.features }}
     runs-on: ${{ matrix.os }}
-    # One cold build + one test pass per leg (~30m on macos-14, ~15m on
-    # ubuntu, from the 686810b2 step timings); 60m leaves 2x headroom.
-    timeout-minutes: 60
+    # Cold `macos-15 / extras` compiles + runs all unit, integration, and doc
+    # tests in ~62m (warm `macos-15 / default` measured 47m on 47748425942);
+    # 90m leaves ~1.45x cold-cache headroom so Post Cache build saves cleanly.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -233,7 +234,7 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
 
     steps:
       - name: Checkout
@@ -274,7 +275,9 @@ jobs:
   test-no-default-features:
     name: Test (no default features)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Cold-cache build + test pass measured 28m09s on 47748425942; 45m avoids
+    # false cancellations when Cargo.lock updates bust the cache key.
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
@@ -369,9 +372,9 @@ jobs:
   bench:
     name: Benchmarks
     runs-on: ubuntu-24.04
-    # Cold-cache `cargo bench --no-run` (full workspace + criterion) needs
-    # ~20 min; 15 timed out whenever Cargo.lock changes busted the cache key.
-    timeout-minutes: 30
+    # Cold-cache `cargo bench --no-run` (full workspace + criterion) measured
+    # 22m59s on 47748425942; 45m leaves ~2x cold-cache headroom.
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
@@ -538,7 +541,7 @@ jobs:
     # tarpaulin: no ptrace, so it is faster and free of tarpaulin's flaky
     # child-reaping (which was cancelling the run at the 30m mark). A warm
     # Swatinem/rust-cache keeps this well under the budget after the first run.
-    timeout-minutes: 45
+    timeout-minutes: 65
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only

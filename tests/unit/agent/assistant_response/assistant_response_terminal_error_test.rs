@@ -327,7 +327,7 @@ async fn missing_usage_nonstream_step_accounts_measured_tokens_and_stops_next_re
 
 #[tokio::test]
 async fn explicitly_free_usage_is_displayed_as_zero_cost() {
-    const BODY: &str = r#"{"id":"x","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"Free answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":10,"total_tokens":15,"cost":0}}"#;
+    const BODY: &str = r#"{"id":"x","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"Free answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4000,"completion_tokens":10,"total_tokens":4010,"cost":0}}"#;
     let (endpoint, _, server) =
         crate::api::client::review_regressions::server(vec![(200, BODY)]).await;
     let mut agent = Agent::new(mock_agent_config(endpoint, false))

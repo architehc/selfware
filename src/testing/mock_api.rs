@@ -113,6 +113,12 @@ impl MockLlmServer {
             .expect("failed to bind mock server");
         let addr = listener.local_addr().expect("failed to get local addr");
         let url = format!("http://{}", addr);
+        // Warm up global BPE tokenizers and default secret/command regex tables
+        // once during mock server setup so one-time debug-build initialization
+        // never skews sub-second fail-fast / cancellation timing assertions.
+        let _ = crate::token_count::estimate_content_tokens("warmup");
+        let _ = crate::safety::scanner::SecretScanner::default_patterns();
+        let _ = crate::safety::checker::types::DANGEROUS_COMMAND_PATTERNS.len();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let config = Arc::new(config);
@@ -180,6 +186,8 @@ pub struct MockServerConfig {
     pub model: String,
     /// Usage numbers included in the JSON response body.
     pub usage: MockUsage,
+    /// Whether `.with_usage(...)` was explicitly set by the test caller.
+    pub usage_explicit: bool,
     /// Requests whose body contains a route's marker are answered from that
     /// route (first match), not from `responses`.
     pub routes: Vec<MockRoute>,
@@ -206,6 +214,7 @@ impl Default for MockServerConfig {
                 completion_tokens: 5,
                 total_tokens: 15,
             },
+            usage_explicit: false,
             routes: Vec::new(),
         }
     }
@@ -317,6 +326,7 @@ impl MockLlmServerBuilder {
             completion_tokens,
             total_tokens,
         };
+        self.config.usage_explicit = true;
         self
     }
 
@@ -483,12 +493,33 @@ async fn handle_connection(
         }
     };
 
+    let effective_usage = if config.usage_explicit
+        || body.len() < 1_024
+        || matches!(
+            mock_response,
+            MockResponse::Error { .. } | MockResponse::ErrorWithHeaders { .. }
+        ) {
+        config.usage
+    } else {
+        // O(1) simulated prompt token count for tests without explicit `.with_usage(...)`:
+        // avoids ~1.5s debug-mode BPE tokenization on 120 KB tool-schema bodies while
+        // staying comfortably above the 0.60 prompt-floor check on every armed prompt.
+        let approx_prompt_tokens = body.len().max(10);
+        let prompt_tokens = u32::try_from(approx_prompt_tokens).unwrap_or(u32::MAX / 2);
+        let completion_tokens = config.usage.completion_tokens;
+        MockUsage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens.saturating_add(completion_tokens),
+        }
+    };
+
     match mock_response {
         MockResponse::Text(text) => {
             if is_streaming {
-                write_sse_text_response(&mut stream, &text, None, config.usage).await?;
+                write_sse_text_response(&mut stream, &text, None, effective_usage).await?;
             } else {
-                let body = format_chat_response(&config.model, &text, None, None, config.usage);
+                let body = format_chat_response(&config.model, &text, None, None, effective_usage);
                 write_http_response(&mut stream, 200, &body, &[]).await?;
             }
         }
@@ -497,15 +528,15 @@ async fn handle_connection(
                 tokio::time::sleep(std::time::Duration::from_millis(latency_ms)).await;
             }
             if is_streaming {
-                write_sse_text_response(&mut stream, &text, None, config.usage).await?;
+                write_sse_text_response(&mut stream, &text, None, effective_usage).await?;
             } else {
-                let body = format_chat_response(&config.model, &text, None, None, config.usage);
+                let body = format_chat_response(&config.model, &text, None, None, effective_usage);
                 write_http_response(&mut stream, 200, &body, &[]).await?;
             }
         }
         MockResponse::TextWithReasoning { content, reasoning } => {
             if is_streaming {
-                write_sse_text_response(&mut stream, &content, Some(&reasoning), config.usage)
+                write_sse_text_response(&mut stream, &content, Some(&reasoning), effective_usage)
                     .await?;
             } else {
                 let body = format_chat_response(
@@ -513,7 +544,7 @@ async fn handle_connection(
                     &content,
                     Some(&reasoning),
                     None,
-                    config.usage,
+                    effective_usage,
                 );
                 write_http_response(&mut stream, 200, &body, &[]).await?;
             }
@@ -529,7 +560,7 @@ async fn handle_connection(
                     &content,
                     reasoning.as_deref(),
                     &finish_reason,
-                    config.usage,
+                    effective_usage,
                 )
                 .await?;
             } else {
@@ -539,7 +570,7 @@ async fn handle_connection(
                     reasoning.as_deref(),
                     None,
                     Some(&finish_reason),
-                    config.usage,
+                    effective_usage,
                 );
                 write_http_response(&mut stream, 200, &body, &[]).await?;
             }
@@ -551,7 +582,7 @@ async fn handle_connection(
                 "",
                 None,
                 Some(&tool_calls_json),
-                config.usage,
+                effective_usage,
             );
             write_http_response(&mut stream, 200, &body, &[]).await?;
         }

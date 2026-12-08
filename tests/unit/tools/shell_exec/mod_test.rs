@@ -147,15 +147,24 @@ async fn registered_shell_exec_future_cancellation_reaps_process_group() {
 
 #[tokio::test]
 async fn registered_shell_exec_large_output_completes() {
-    // ~40 MiB of output must complete without hang/OOM (bounded drain).
+    // ~40 MiB of output must complete without hang/OOM (bounded drain) and
+    // honestly report stream capture truncation rather than pretending 10 MiB is EOF.
     let tool = ShellExec;
     let args = serde_json::json!({
         "command": "head -c 41943040 /dev/zero | tr '\\0' 'a'",
+        "output_limit": 20_000_000,
         "timeout_secs": 30
     });
     let result = tool.execute(args).await.unwrap();
     assert_eq!(result["timed_out"], false);
     assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["capture_truncated"], true);
+    assert_eq!(result["stdout_capture_truncated"], true);
+    assert_eq!(result["stderr_capture_truncated"], false);
+    assert_eq!(result["stdout_total_bytes"], 41_943_040_u64);
+    assert_eq!(result["stdout_omitted_bytes"], 31_457_280_u64);
+    assert_eq!(result["stdout_pagination"]["capture_truncated"], true);
 }
 
 #[tokio::test]

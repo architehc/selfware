@@ -445,6 +445,12 @@ fn test_evolution_plan_serialization() {
         iteration_budget: 20,
         risk: RiskLevel::Low,
         success_criteria: vec!["Code compiles".to_string()],
+        truncated: false,
+        ranking_truncated: false,
+        incomplete_corpus: false,
+        dirs_not_walked: 0,
+        files_unreadable: 0,
+        gitignore_error: None,
     };
     let json = serde_json::to_string(&plan).unwrap();
     assert!(json.contains("Test goal"));
@@ -479,6 +485,11 @@ fn test_impact_analysis_serialization() {
         suggested_order: vec!["Update callers".to_string()],
         match_precision: HEURISTIC_MATCH_PRECISION.to_string(),
         note: HEURISTIC_IMPACT_NOTE.to_string(),
+        truncated: false,
+        incomplete_corpus: false,
+        dirs_not_walked: 0,
+        files_unreadable: 0,
+        gitignore_error: None,
     };
     let json = serde_json::to_string(&analysis).unwrap();
     assert!(json.contains("src/lib.rs"));
@@ -642,4 +653,64 @@ async fn impact_analysis_js_ts_ignores_comment_and_string_stems_on_import_lines(
         .collect();
     assert_eq!(callers.len(), 1, "unexpected callers: {callers:?}");
     assert!(callers[0].ends_with("consumer.ts"), "{callers:?}");
+}
+
+#[tokio::test]
+async fn planner_preserves_relevance_order_and_marks_truncated_when_caps_drop_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+
+    // Lexicographically first, but weak single signature match.
+    std::fs::write(
+        root.join("src/aaa_weak.rs"),
+        "pub fn helper(beacon_signal: i32) -> i32 {\n    beacon_signal\n}\n",
+    )
+    .unwrap();
+    // Intermediate matches so >3 files match `beacon_signal` (triggers `.take(3)` truncation).
+    std::fs::write(
+        root.join("src/mmm_mid_one.rs"),
+        "pub fn beacon_signal_one() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/nnn_mid_two.rs"),
+        "pub fn beacon_signal_two() {}\n",
+    )
+    .unwrap();
+    // Lexicographically last, but overwhelmingly highest BM25 relevance for `beacon_signal`.
+    std::fs::write(
+        root.join("src/zzz_strong.rs"),
+        "//! beacon_signal core module\npub fn beacon_signal() {}\npub fn beacon_signal_dispatch() {}\npub fn beacon_signal_verify() {}\n",
+    )
+    .unwrap();
+
+    let planner = EvolutionPlanner::new(
+        "Refactor beacon_signal handling".to_string(),
+        20,
+        10_000,
+        root.clone(),
+    );
+    let plan = planner.generate_plan().await.unwrap();
+    assert!(
+        plan.truncated,
+        "expected truncated=true when 4 files are cut to .take(3): {plan:?}"
+    );
+    assert!(plan.ranking_truncated);
+
+    // Phase 3 starts the per-file `depth=signatures` introspect steps; first must be `zzz_strong.rs`.
+    let sig_targets: Vec<&str> = plan
+        .phases
+        .iter()
+        .filter(|p| {
+            matches!(p.action, ActionType::Introspect)
+                && p.params.get("depth").map(String::as_str) == Some("signatures")
+        })
+        .map(|p| p.target.as_str())
+        .collect();
+    assert_eq!(sig_targets.len(), 3, "{sig_targets:?}");
+    assert!(
+        sig_targets[0].ends_with("zzz_strong.rs"),
+        "highest-relevance file must lead instead of lexicographic sort: {sig_targets:?}"
+    );
 }

@@ -96,6 +96,7 @@ agents:
       4. Coverage goal: 80% minimum, 100% for critical paths
       5. Atomic commits: one logical change per commit
       6. Document public APIs with doc comments
+      7. Execute the test suite and end your report with "TESTS_VERIFIED: PASS" once all tests pass (or "TESTS_VERIFIED: FAIL" if tests fail)
       
       Stop and ask if architecture doesn't make sense.
     tools:
@@ -275,32 +276,41 @@ workflows:
       # Phase 2: Plan - Architecture lock
       - delegate: architect
         input:
-          design_doc: "DESIGN.md"
+          design_doc: "{{design_doc}}"
           output_file: "ARCHITECTURE.md"
       
-      # Phase 3: Build - Implementation (with sub-flow for security)
-      - parallel:
-          branches:
-            - delegate: implementer
-              input:
-                architecture: "ARCHITECTURE.md"
-            - delegate: security_auditor
-              input:
-                architecture: "ARCHITECTURE.md"
+      # Phase 3: Build - Implementation first, then Security Audit on the code
+      - delegate: implementer
+        input:
+          design_doc: "{{design_doc}}"
+          architecture: "{{architecture_doc}}"
+      - delegate: security_auditor
+        input:
+          architecture: "{{architecture_doc}}"
+          implementation: "{{implementation_complete}}"
       
       # Phase 4: Review - Code review
       - delegate: reviewer
         input:
           scope: "full_diff"
+          implementation: "{{implementation_complete}}"
+          security_audit: "{{security_audit_complete}}"
       
       # Phase 5: Test - QA validation
       - delegate: qa_engineer
         input:
           environment: "{{staging_url | default('local')}}"
+          architecture: "{{architecture_doc}}"
+          implementation: "{{implementation_complete}}"
+          review_report: "{{review_complete}}"
       
       # Phase 6: Ship - Release
       - delegate: release_engineer
         input:
+          implementation: "{{implementation_complete}}"
+          review_report: "{{review_complete}}"
+          qa_report: "{{qa_complete}}"
+          security_audit: "{{security_audit_complete}}"
           create_pr: true
 
   # Fast track for hotfixes
@@ -365,6 +375,11 @@ state:
       type: string
       description: "URL of opened PR"
 
+    - name: tests_verified
+      type: boolean
+      description: "Whether the implementer test run passed"
+      default: false
+
 telemetry:
   enabled: true
   metrics:
@@ -382,9 +397,32 @@ guardrails:
     condition:
       language: rust
       content: |
-        // Block direct commits to main
-        !args.tool_name.contains("git_commit") || 
-        !args.args.message.contains("main")
+        // Block direct commits or pushes to main/master based on actual branch
+        let on_protected_branch = args.git_branch == "main" || args.git_branch == "master";
+        if args.tool_name == "git_commit" {
+          if args.args.contains_key("auto_branch") {
+            !on_protected_branch || args.args.auto_branch == true
+          } else {
+            !on_protected_branch
+          }
+        } else if args.tool_name == "git_checkpoint" {
+          if args.args.contains_key("auto_branch") {
+            !on_protected_branch || args.args.auto_branch == true
+          } else {
+            true
+          }
+        } else if args.tool_name == "git_push" {
+          if args.args.contains_key("branch") {
+            let target = args.args.branch;
+            target != "main" &&
+            target != "master" &&
+            !target.matches("(^|/|:\\s*)(main|master)$")
+          } else {
+            !on_protected_branch
+          }
+        } else {
+          true
+        }
     on_violation: block
   
   - name: require_tests
@@ -392,10 +430,15 @@ guardrails:
     condition:
       language: rust
       content: |
-        // Ensure tests were added
-        args.agent_name == "implementer" &&
-        args.output.contains("test")
-    on_violation: warn
+        // Block implementer step unless a verified test run was recorded
+        if args.agent_name == "implementer" {
+          args.state.tests_verified == true ||
+            (args.output.matches("(?m)^\\s*TESTS_VERIFIED:\\s*PASS\\s*$") &&
+             !args.output.contains("TESTS_VERIFIED: FAIL"))
+        } else {
+          true
+        }
+    on_violation: block
   
   - name: security_scan
     type: pre_tool
@@ -403,8 +446,12 @@ guardrails:
       language: rust
       content: |
         // Block dangerous shell commands
-        let cmd = args.args.command.to_lowercase();
-        !cmd.contains("rm -rf /") &&
-        !cmd.contains("drop table") &&
-        !cmd.contains("truncate")
+        if args.tool_name == "shell_exec" {
+          let cmd = args.args.command.to_lowercase();
+          !cmd.contains("rm -rf /") &&
+          !cmd.contains("drop table") &&
+          !cmd.contains("truncate")
+        } else {
+          true
+        }
     on_violation: block

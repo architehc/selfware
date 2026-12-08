@@ -81,25 +81,74 @@ async fn token_budget_stops_between_steps_and_keeps_partial_results() {
 }
 
 #[tokio::test]
-async fn unmetered_calls_are_counted_and_named_not_guessed() {
-    // A handler that reports no usage cannot be held to max_tokens; the run
-    // completes, but the gap is counted and logged (AGENTS.md §3/§4).
-    let mut executor = WorkflowExecutor::new()
+async fn unmetered_calls_are_counted_and_fail_closed_under_token_budget() {
+    // 1. Without a token cap (`max_tokens: None`), a handler that reports no
+    // usage completes and counts all 3 unmetered calls without guessing tokens.
+    let unbounded_yaml = r#"
+name: three_unbounded
+steps:
+  - id: one
+    name: One
+    type: llm
+    prompt: first
+  - id: two
+    name: Two
+    type: llm
+    prompt: second
+  - id: three
+    name: Three
+    type: llm
+    prompt: third
+"#;
+    let mut unbounded = WorkflowExecutor::new()
         .with_llm_handler(|_p: &str, _c: &[String]| Ok("no usage".to_string()));
-    executor.load_yaml(THREE_LLM_STEPS).unwrap();
+    unbounded.load_yaml(unbounded_yaml).unwrap();
 
-    let result = executor
+    let ok_res = unbounded
+        .execute("three_unbounded", HashMap::new(), PathBuf::from("/tmp"))
+        .await
+        .unwrap();
+    assert!(ok_res.is_success());
+    assert_eq!(ok_res.telemetry.llm_calls, 3);
+    assert_eq!(ok_res.telemetry.unmetered_llm_calls, 3);
+    assert!(ok_res.stop_reason.is_none());
+
+    // 2. Under `max_tokens: Some(100)`, an unmetered call fails closed before
+    // the second step can run (Rule 2 R2-1 / S1-3).
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cl = calls.clone();
+    let mut bounded = WorkflowExecutor::new().with_llm_handler(move |_p: &str, _c: &[String]| {
+        calls_cl.fetch_add(1, Ordering::SeqCst);
+        Ok("no usage".to_string())
+    });
+    bounded.load_yaml(THREE_LLM_STEPS).unwrap();
+
+    let result = bounded
         .execute("three_calls", HashMap::new(), PathBuf::from("/tmp"))
         .await
         .unwrap();
 
-    assert!(result.is_success());
-    assert_eq!(result.telemetry.unmetered_llm_calls, 3);
-    assert!(result.stop_reason.is_none());
+    assert_eq!(result.status, WorkflowStatus::Failed);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "stopped after first unmetered call"
+    );
+    assert_eq!(result.telemetry.llm_calls, 1);
+    assert_eq!(result.telemetry.unmetered_llm_calls, 1);
+    assert!(!result.step_results.contains_key("two"));
+    assert_eq!(
+        result.stop_reason,
+        Some(WorkflowStopReason::TokenBudget {
+            max_tokens: 100,
+            used_tokens: 0,
+            unmetered_llm_calls: 1,
+        })
+    );
     assert!(result
         .logs
         .iter()
-        .any(|l| l.message.contains("3 LLM call(s) reported no token usage")));
+        .any(|l| l.message.contains("1 LLM call(s) reported no token usage")));
 }
 
 #[tokio::test]
@@ -257,7 +306,15 @@ steps:
 
     assert_eq!(result.telemetry.total_tokens, 120);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
-    assert!(result.stop_reason.is_none(), "stopped only BETWEEN steps");
+    assert_eq!(result.status, WorkflowStatus::Failed);
+    assert_eq!(
+        result.stop_reason,
+        Some(WorkflowStopReason::TokenBudget {
+            max_tokens: 100,
+            used_tokens: 120,
+            unmetered_llm_calls: 0,
+        })
+    );
 
     // With a fourth call the budget would have stopped it.
     let mut executor = metered_executor(40, Arc::new(AtomicUsize::new(0)));
@@ -523,4 +580,263 @@ steps:
         !dir.path().join("done_2").exists(),
         "iteration 2 never started"
     );
+}
+
+#[tokio::test]
+async fn parallel_wave_with_token_budget_serializes_and_stops_before_overspending() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut executor = metered_executor(60, calls.clone());
+    executor
+        .load_yaml(
+            r#"
+name: wave_budget
+max_tokens: 100
+steps:
+  - { id: b1, name: B1, type: llm, prompt: one }
+  - { id: b2, name: B2, type: llm, prompt: two }
+  - { id: b3, name: B3, type: llm, prompt: three }
+  - { id: b4, name: B4, type: llm, prompt: four }
+"#,
+        )
+        .unwrap();
+    executor.enable_parallel_waves("wave_budget");
+
+    let result = executor
+        .execute("wave_budget", HashMap::new(), PathBuf::from("/tmp"))
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, WorkflowStatus::Failed);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "parallel wave must not spawn all 4 calls when max_tokens is set"
+    );
+    assert_eq!(result.telemetry.total_tokens, 120);
+    assert!(!result.step_results.contains_key("b3"));
+    assert!(!result.step_results.contains_key("b4"));
+    assert_token_stop(&result);
+}
+
+#[tokio::test]
+async fn parallel_wave_crossing_budget_on_final_step_reports_failed_not_completed() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut executor = metered_executor(60, calls.clone());
+    executor
+        .load_yaml(
+            r#"
+name: final_wave_budget
+max_tokens: 100
+steps:
+  - { id: b1, name: B1, type: llm, prompt: one }
+  - { id: b2, name: B2, type: llm, prompt: two }
+"#,
+        )
+        .unwrap();
+    executor.enable_parallel_waves("final_wave_budget");
+
+    let result = executor
+        .execute("final_wave_budget", HashMap::new(), PathBuf::from("/tmp"))
+        .await
+        .unwrap();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(result.status, WorkflowStatus::Failed);
+    assert_token_stop(&result);
+}
+
+#[tokio::test]
+async fn errored_and_timed_out_llm_attempts_record_unmetered_and_stop_token_budget() {
+    // 1. Sequential retry: without max_tokens, an errored first attempt + metered
+    // second attempt records llm_calls=2, unmetered_llm_calls=1, total_tokens=40.
+    let seq_calls = Arc::new(AtomicUsize::new(0));
+    let seq_calls_cl = seq_calls.clone();
+    let mut retry_exec = WorkflowExecutor::new().with_async_llm_handler(Box::new(move |_p, _c| {
+        let attempt = seq_calls_cl.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if attempt == 0 {
+                Err(anyhow!("transient 502"))
+            } else {
+                Ok(LlmCallOutput::text("recovered").with_usage(LlmTokenUsage {
+                    prompt_tokens: 20,
+                    completion_tokens: 20,
+                    total_tokens: 40,
+                }))
+            }
+        })
+    }));
+    retry_exec
+        .load_yaml(
+            r#"
+name: retry_unbounded
+steps:
+  - id: ask
+    name: Ask
+    type: llm
+    prompt: hi
+    retry:
+      max_attempts: 2
+      delay_secs: 0
+"#,
+        )
+        .unwrap();
+    let retry_res = retry_exec
+        .execute("retry_unbounded", HashMap::new(), PathBuf::from("/tmp"))
+        .await
+        .unwrap();
+    assert!(retry_res.is_success());
+    assert_eq!(retry_res.telemetry.llm_calls, 2);
+    assert_eq!(retry_res.telemetry.unmetered_llm_calls, 1);
+    assert_eq!(retry_res.telemetry.total_tokens, 40);
+
+    // 2. Optional step timeout under max_tokens: records unmetered call, skips
+    // retries immediately, and stops the workflow before step 2.
+    let timeout_calls = Arc::new(AtomicUsize::new(0));
+    let timeout_calls_cl = timeout_calls.clone();
+    let mut timeout_exec =
+        WorkflowExecutor::new().with_async_llm_handler(Box::new(move |_p, _c| {
+            timeout_calls_cl.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(LlmCallOutput::text("never"))
+            })
+        }));
+    timeout_exec
+        .load_yaml(
+            r#"
+name: opt_timeout_budget
+max_tokens: 100
+steps:
+  - id: slow_opt
+    name: Slow optional
+    type: llm
+    prompt: slow
+    required: false
+    timeout_secs: 1
+    retry:
+      max_attempts: 3
+      delay_secs: 0
+  - id: after
+    name: After
+    type: log
+    message: should_not_run
+"#,
+        )
+        .unwrap();
+    let timeout_res = timeout_exec
+        .execute("opt_timeout_budget", HashMap::new(), PathBuf::from("/tmp"))
+        .await
+        .unwrap();
+    assert_eq!(timeout_res.status, WorkflowStatus::Failed);
+    assert_eq!(
+        timeout_calls.load(Ordering::SeqCst),
+        1,
+        "retries must stop immediately once timed-out attempt trips token budget"
+    );
+    assert_eq!(timeout_res.telemetry.llm_calls, 1);
+    assert_eq!(timeout_res.telemetry.unmetered_llm_calls, 1);
+    assert!(!timeout_res.step_results.contains_key("after"));
+    assert!(matches!(
+        timeout_res.stop_reason,
+        Some(WorkflowStopReason::TokenBudget {
+            max_tokens: 100,
+            used_tokens: 0,
+            unmetered_llm_calls: 1,
+        })
+    ));
+
+    // 3. Concurrent wave: errored attempt + retry records both attempts into telemetry.
+    let wave_calls = Arc::new(AtomicUsize::new(0));
+    let wave_calls_cl = wave_calls.clone();
+    let mut wave_exec = WorkflowExecutor::new().with_async_llm_handler(Box::new(move |p, _c| {
+        let prompt = p.to_string();
+        let n = wave_calls_cl.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if prompt == "flaky" && n == 0 {
+                Err(anyhow!("wave transient error"))
+            } else {
+                Ok(LlmCallOutput::text("ok").with_usage(LlmTokenUsage {
+                    prompt_tokens: 10,
+                    completion_tokens: 10,
+                    total_tokens: 20,
+                }))
+            }
+        })
+    }));
+    wave_exec
+        .load_yaml(
+            r#"
+name: wave_retry_unbounded
+steps:
+  - id: w1
+    name: W1
+    type: llm
+    prompt: flaky
+    retry:
+      max_attempts: 2
+      delay_secs: 0
+  - id: w2
+    name: W2
+    type: llm
+    prompt: steady
+"#,
+        )
+        .unwrap();
+    wave_exec.enable_parallel_waves("wave_retry_unbounded");
+    let wave_res = wave_exec
+        .execute(
+            "wave_retry_unbounded",
+            HashMap::new(),
+            PathBuf::from("/tmp"),
+        )
+        .await
+        .unwrap();
+    assert!(wave_res.is_success());
+    assert_eq!(wave_res.telemetry.llm_calls, 3);
+    assert_eq!(wave_res.telemetry.unmetered_llm_calls, 1);
+    assert_eq!(wave_res.telemetry.total_tokens, 40);
+}
+
+#[tokio::test]
+async fn blocking_llm_handler_settles_late_usage_when_closure_completes_after_timeout() {
+    let mut executor = WorkflowExecutor::new().with_llm_handler(|_p: &str, _c: &[String]| {
+        std::thread::sleep(Duration::from_millis(1200));
+        Ok(LlmCallOutput::text("late").with_usage(LlmTokenUsage {
+            prompt_tokens: 30,
+            completion_tokens: 45,
+            total_tokens: 75,
+        }))
+    });
+    executor
+        .load_yaml(
+            r#"
+name: late_blocking_settlement
+steps:
+  - id: timed_out_llm
+    name: Timed out LLM
+    type: llm
+    prompt: slow
+    required: false
+    timeout_secs: 1
+  - id: wait_for_worker
+    name: Wait for blocking worker to finish
+    type: shell
+    command: "sleep 0.4"
+"#,
+        )
+        .unwrap();
+
+    let result = executor
+        .execute(
+            "late_blocking_settlement",
+            HashMap::new(),
+            PathBuf::from("/tmp"),
+        )
+        .await
+        .unwrap();
+
+    assert!(result.is_success());
+    assert_eq!(result.telemetry.llm_calls, 1);
+    assert_eq!(result.telemetry.total_tokens, 75);
+    assert_eq!(result.telemetry.unmetered_llm_calls, 0);
 }

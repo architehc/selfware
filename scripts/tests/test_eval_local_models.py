@@ -192,6 +192,32 @@ class TestEvalLocalModelsCohort(unittest.TestCase):
                 {"pattern": "ensure_model", "path": "src/boot"},
             )
         )
+        self.assertFalse(
+            self.mod.grade_bfcl_call(
+                grep_item,
+                "grep_search",
+                {"pattern": "ensure_model", "path": "src/boot", "unexpected": "smuggled"},
+            ),
+            "unexpected extra keys in fn_args must fail BFCL grading",
+        )
+        self.assertFalse(
+            self.mod.grade_bfcl_call({"expected_name": "git_status"}, "git_status", {}),
+            "omitted expected_args without explicit opt-in must fail closed",
+        )
+        self.assertTrue(
+            self.mod.grade_bfcl_call(
+                {"expected_name": "git_status", "allow_empty_args": True},
+                "git_status",
+                {},
+            )
+        )
+        self.assertFalse(
+            self.mod.grade_bfcl_call(
+                {"expected_name": "git_status", "allow_empty_args": True},
+                "git_status",
+                {"extra": 1},
+            )
+        )
 
     def test_mmlu_gsm8k_and_humaneval_grading_safety(self) -> None:
         # 1. MMLU: never match leading English article `"A "` or `content[:1]` (`"Because"` -> `"B"`).
@@ -289,10 +315,36 @@ class TestEvalLocalModelsCohort(unittest.TestCase):
             )
             self.assertTrue(res["vram_measured"])
             self.assertEqual(res["peak_vram_mib"], 620.0)
-            self.assertEqual(res["peak_total_memory_mib"], 620.0)
-            self.assertFalse(res["memory_gate_passed"], "620 MiB VRAM > 550 MiB Tier 1 gate must fail")
+            self.assertEqual(res["peak_total_memory_mib"], 1040.0)
+            self.assertFalse(res["memory_gate_passed"], "420 MiB RSS + 620 MiB VRAM = 1040 MiB > 550 MiB Tier 1 gate must fail")
             self.assertEqual(res["degenerate_loops_detected"], len(self.mod.BFCL_PROBLEMS))
             self.assertEqual(res["bfcl_function_calling"]["passed"], 0)
+
+        # Both-sides-under-gate sum check (400 MiB RSS + 400 MiB discrete VRAM = 800 MiB > 550 MiB gate)
+        both_under_but_sum_over = self.mod._build_memory_gate_status(
+            idle_rss=300.0,
+            peak_rss=400.0,
+            peak_vram=400.0,
+            vram_measured=True,
+            unified_mem=False,
+            gpu_layers=99,
+            gate_mib=550.0,
+        )
+        self.assertEqual(both_under_but_sum_over["peak_total_memory_mib"], 800.0)
+        self.assertFalse(both_under_but_sum_over["memory_gate_passed"])
+
+        # Non-unified host with unmeasured RSS (`peak_rss <= 0.0`, `gpu_layers=0`) MUST fail closed!
+        cpu_unmeasured_rss = self.mod._build_memory_gate_status(
+            idle_rss=0.0,
+            peak_rss=0.0,
+            peak_vram=0.0,
+            vram_measured=True,
+            unified_mem=False,
+            gpu_layers=0,
+            gate_mib=550.0,
+        )
+        self.assertFalse(cpu_unmeasured_rss["memory_gate_passed"])
+        self.assertEqual(cpu_unmeasured_rss["gate_failure_reason"], "rss_unmeasured")
 
         # 3. `left-06#7`: Non-unified host with `gpu_layers > 0` and unmeasured VRAM `(0.0, False)` MUST fail closed!
         def clean_http(url: str, payload: dict[str, Any] | None = None, timeout: float = 90.0) -> dict[str, Any]:
@@ -358,6 +410,7 @@ class TestEvalLocalModelsCohort(unittest.TestCase):
         bad_report = {
             "tier1_support_functiongemma_270m": {
                 "status": "evaluated",
+                "peak_rss_mib": 480.0,
                 "peak_total_memory_mib": 480.0,
                 "memory_gate_mib": 550.0,
                 "memory_gate_passed": True,
@@ -370,6 +423,29 @@ class TestEvalLocalModelsCohort(unittest.TestCase):
         ok, failures = self.mod.check_eval_report_gates(bad_report)
         self.assertFalse(ok)
         self.assertTrue(any("0%" in f for f in failures))
+
+        # Forged zero/unmeasured RSS on a non-unified CPU host MUST fail `check_eval_report_gates` with `rss_unmeasured`!
+        forged_zero_rss = {
+            "tier1_support_functiongemma_270m": {
+                "status": "evaluated",
+                "gpu_layers": 0,
+                "vram_unified_with_rss": False,
+                "vram_measured": True,
+                "peak_vram_mib": 0.0,
+                "peak_rss_mib": 0.0,
+                "peak_total_memory_mib": 0.0,
+                "memory_gate_mib": 550.0,
+                "memory_gate_passed": True,
+                "gate_failure_reason": None,
+                "bfcl_function_calling": {"accuracy_pct": 100.0},
+            },
+            "tier2_coding_lfm3_1_7b_gsq": {"status": "not_run"},
+            "tier3_bonsai_2_5_27b_ptq1": {"status": "not_run"},
+            "tier4_inkling_2_mini_q2k_xl": {"status": "not_run"},
+        }
+        ok_rss, rss_failures = self.mod.check_eval_report_gates(forged_zero_rss)
+        self.assertFalse(ok_rss)
+        self.assertTrue(any("rss_unmeasured" in f for f in rss_failures), rss_failures)
 
         # Unmeasured GPU VRAM (`gpu_layers=99`, `vram_measured=False` or `peak_vram_mib=0.0` on non-unified host)
         # MUST fail `check_eval_report_gates` with `vram_unmeasured_with_gpu_offload`!
@@ -504,6 +580,77 @@ class TestEvalLocalModelsCohort(unittest.TestCase):
                 )
                 self.assertEqual(saved["tier3_bonsai_2_5_27b_ptq1"]["status"], "not_run")
                 self.assertEqual(saved["tier4_inkling_2_mini_q2k_xl"]["status"], "not_run")
+
+    def test_functiongemma_parser_parity_whitespace_keys_escapes_and_multiline(self) -> None:
+        # 1. Whitespace before `{` (both space and newline+indent)
+        ws_calls = self.mod.parse_all_functiongemma_calls(
+            "<start_function_call>call:file_read {path:<escape>src/lib.rs<escape>}<end_function_call>\n"
+            "call:file_read\n  {path:<escape>Cargo.toml<escape>}\n<end_function_call>"
+        )
+        self.assertEqual(
+            ws_calls,
+            [("file_read", {"path": "src/lib.rs"}), ("file_read", {"path": "Cargo.toml"})],
+        )
+
+        # 2. Empty args, nested objects/arrays, booleans, None/null, numbers
+        rich_calls = self.mod.parse_all_functiongemma_calls(
+            "<start_function_call>call:git_status {}<end_function_call>"
+            "<start_function_call>call:complex{flag:True,off:False,empty:None,n:null,arr:[1,2,{k:<escape>v<escape>}]}<end_function_call>"
+        )
+        self.assertEqual(
+            rich_calls,
+            [
+                ("git_status", {}),
+                ("complex", {"flag": True, "off": False, "empty": None, "n": None, "arr": [1, 2, {"k": "v"}]}),
+            ],
+        )
+
+        # 3. Quoted non-identifier keys, `\u003cescape\u003e` round-trip, and raw control chars in "..."
+        escaped_calls = self.mod.parse_all_functiongemma_calls(
+            '<start_function_call>call:custom_tool{"k with space":"v1",<escape>a:b<escape>:true,'
+            'payload:"before \\u003cescape\\u003e after",multiline:"line1\nline2\tok"}<end_function_call>'
+        )
+        self.assertEqual(
+            escaped_calls,
+            [
+                (
+                    "custom_tool",
+                    {
+                        "k with space": "v1",
+                        "a:b": True,
+                        "payload": "before <escape> after",
+                        "multiline": "line1\nline2\tok",
+                    },
+                )
+            ],
+        )
+
+        # 4. Truncated first call before valid second call + escaped quotes/backslashes
+        recovery_calls = self.mod.parse_all_functiongemma_calls(
+            '<start_function_call>call:broken {a:1\n'
+            '<start_function_call>call:file_write{path:"C:\\\\tmp\\\\a.txt",note:"say \\"hi\\""}<end_function_call>'
+        )
+        self.assertEqual(
+            recovery_calls,
+            [("file_write", {"path": "C:\\tmp\\a.txt", "note": 'say "hi"'})],
+        )
+
+        # 5. Backslash before raw control characters (< 0x20, e.g. shell line continuation)
+        for raw_ws in ("\n", "\r", "\t", "\x00", "\x0b", "\x1f"):
+            cont_call = f'<start_function_call>call:shell_exec{{command:"echo \\{raw_ws}hello"}}<end_function_call>'
+            self.assertEqual(
+                self.mod.parse_all_functiongemma_calls(cont_call),
+                [("shell_exec", {"command": f"echo \\{raw_ws}hello"})],
+            )
+
+        # 6. Raw ASCII control character (< 0x20) inside "..." and invalid escape rejection
+        ctrl_call = '<start_function_call>call:shell_exec{command:"a\x0bb"}<end_function_call>'
+        self.assertEqual(
+            self.mod.parse_all_functiongemma_calls(ctrl_call),
+            [("shell_exec", {"command": "a\x0bb"})],
+        )
+        invalid_esc = '<start_function_call>call:shell_exec{command:"echo \\h"}<end_function_call>'
+        self.assertEqual(self.mod.parse_all_functiongemma_calls(invalid_esc), [])
 
 
 if __name__ == "__main__":

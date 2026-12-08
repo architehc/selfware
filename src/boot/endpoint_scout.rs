@@ -17,10 +17,10 @@
 use std::time::{Duration, Instant};
 
 use super::model::{
-    active_boot_server_kind, boot_dir, ensure_background_boot_server_for_model, find_bundled_model,
-    find_llama_server, is_boot_server_endpoint, is_boot_server_healthy, is_stub_json_value,
-    is_stub_server_healthy, model_path_in, verify_model_file, FUNCTIONGEMMA_CTX_32K, SERVER_ALIAS,
-    SERVER_PORT, SHIPPED_BOOT_MODEL_ID,
+    active_boot_server_kind, boot_dir, ensure_background_boot_server_for_model_with_context,
+    find_bundled_model, find_healthy_boot_server_port, find_llama_server, is_boot_server_endpoint,
+    is_stub_json_value, is_stub_server_healthy, model_path_in, verify_model_file,
+    FUNCTIONGEMMA_CTX_32K, SERVER_ALIAS, SERVER_PORT, SHIPPED_BOOT_MODEL_ID,
 };
 
 /// Physical control & privacy classification of an LLM compute endpoint.
@@ -215,8 +215,9 @@ pub struct ScoutedEndpoint {
     pub endpoint: String,
     /// Verified model ID served by this endpoint.
     pub model: String,
-    /// Context window reported by `/v1/models` or inferred from model profile.
-    pub context_length: usize,
+    /// Context window reported by `/v1/models` (or `/props` `n_ctx`), an explicit
+    /// `context_hint`, or a matched model profile; `None` when unknown.
+    pub context_length: Option<usize>,
     /// Round-trip latency of the `/v1/models` probe in milliseconds.
     pub latency_ms: u64,
     /// Optional `[models.<name>]` profile key from `selfware.toml` that matched this endpoint.
@@ -253,13 +254,17 @@ impl EndpointScoutReport {
                 } else {
                     "via deterministic endpoint probe"
                 };
+                let ctx_str = chosen
+                    .context_length
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
                 format!(
                     "🦊 Endpoint failover ({via}): switched from `{}` → `{}` ({} · model `{}` · ctx {} · {}ms)",
                     crate::config::redact_endpoint(&self.failed_endpoint),
                     crate::config::redact_endpoint(&chosen.endpoint),
                     chosen.provider,
                     chosen.model,
-                    chosen.context_length,
+                    ctx_str,
                     chosen.latency_ms
                 )
             }
@@ -619,23 +624,85 @@ pub async fn probe_openai_endpoint(
     };
 
     let model_id = chosen_entry.get("id")?.as_str()?.to_string();
-    let reported_ctx = chosen_entry
+    let mut reported_ctx = chosen_entry
         .get("max_model_len")
         .and_then(|v| v.as_u64())
         .or_else(|| chosen_entry.get("context_length").and_then(|v| v.as_u64()))
         .or_else(|| {
             chosen_entry
                 .get("meta")
-                .and_then(|m| m.get("n_ctx").or_else(|| m.get("n_ctx_train")))
+                .and_then(|m| m.get("n_ctx"))
                 .and_then(|v| v.as_u64())
         })
         .filter(|&n| n > 0)
         .map(|n| n as usize);
 
+    let is_loopback = classify_endpoint_privacy_tier(endpoint) == PrivacyTier::SovereignLoopback;
+    if is_loopback {
+        let entry_has_llama_proof = crate::boot::model::has_llama_model_entry_proof(chosen_entry);
+        let entry_has_owner = chosen_entry
+            .get("owned_by")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let port = expected_url.port_or_known_default().unwrap_or(80);
+        let is_boot_port = is_boot_server_endpoint(endpoint);
+
+        let mut health_verified = false;
+        let mut health_has_llama_slots = false;
+        if is_boot_port || (!entry_has_llama_proof && !entry_has_owner && reported_ctx.is_none()) {
+            let mut health_url = expected_url.clone();
+            health_url.set_query(None);
+            health_url.set_fragment(None);
+            health_url.set_path("/health");
+            if let Ok(h_resp) = client
+                .get(health_url.as_str())
+                .timeout(timeout.min(Duration::from_millis(250)))
+                .send()
+                .await
+            {
+                if h_resp.status().is_success() {
+                    if let Ok(h_body) = h_resp.text().await {
+                        if crate::boot::model::is_stub_health_json(&h_body) {
+                            return None;
+                        }
+                        if crate::boot::model::is_llama_health_json(&h_body) {
+                            if let Ok(h_json) = serde_json::from_str::<serde_json::Value>(&h_body) {
+                                if crate::boot::model::has_llama_health_proof(&h_json) {
+                                    health_verified = true;
+                                    health_has_llama_slots =
+                                        h_json.get("slots_idle").and_then(|n| n.as_u64()).is_some()
+                                            || h_json
+                                                .get("slots_processing")
+                                                .and_then(|n| n.as_u64())
+                                                .is_some();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if is_boot_port {
+            if !entry_has_llama_proof && !health_verified {
+                return None;
+            }
+        } else if !entry_has_llama_proof
+            && !entry_has_owner
+            && reported_ctx.is_none()
+            && !health_verified
+        {
+            return None;
+        }
+
+        if reported_ctx.is_none() && (entry_has_llama_proof || health_has_llama_slots) {
+            reported_ctx = crate::boot::model::query_llama_server_props_n_ctx(&client, port).await;
+        }
+    }
+
     let context_length = reported_ctx
         .or(context_hint)
-        .or_else(|| crate::config::match_profile(&model_id).and_then(|p| p.context_length))
-        .unwrap_or(crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH);
+        .or_else(|| crate::config::match_profile(&model_id).and_then(|p| p.context_length));
 
     Some(ScoutedEndpoint {
         provider: provider.to_string(),
@@ -664,6 +731,10 @@ pub fn build_functiongemma_scout_prompt(
             PrivacyTier::ExternalCloud => "external_cloud",
         };
         let exact_match = c.model.eq_ignore_ascii_case(preferred_model);
+        let ctx_display = c
+            .context_length
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
         listing.push_str(&format!(
             "[{}] provider={} | locality={} | model={} | preferred_match={} | context_length={} | latency_ms={} | endpoint={}\n",
             idx,
@@ -671,7 +742,7 @@ pub fn build_functiongemma_scout_prompt(
             locality,
             c.model,
             if exact_match { "yes" } else { "no" },
-            c.context_length,
+            ctx_display,
             c.latency_ms,
             crate::config::redact_endpoint(&c.endpoint),
         ));
@@ -855,7 +926,7 @@ fn candidate_rank_key(
         exact_model_match as u8,
         has_profile as u8,
         locality_rank,
-        c.context_length,
+        c.context_length.unwrap_or(0),
         std::cmp::Reverse(c.latency_ms),
     )
 }
@@ -934,8 +1005,39 @@ pub fn validate_functiongemma_candidate_pick(
     true
 }
 
+fn extract_select_endpoint_index_from_args(
+    args_val: &serde_json::Value,
+    candidate_count: usize,
+) -> Option<(usize, String)> {
+    let idx = if let Some(obj) = args_val.as_object() {
+        obj.get("candidate_index")
+            .or_else(|| obj.get("selected_index"))
+            .or_else(|| obj.get("index"))
+            .and_then(|v| {
+                v.as_u64()
+                    .map(|n| n as usize)
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<usize>().ok()))
+            })
+    } else if let Some(raw) = args_val.as_str() {
+        parse_functiongemma_selected_index(raw, candidate_count)
+    } else {
+        None
+    };
+    let valid_idx = idx.filter(|&i| i < candidate_count)?;
+    let reason = args_val
+        .as_object()
+        .and_then(|o| o.get("reason"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|r| format!("select_endpoint(candidate_index={valid_idx}): {r}"))
+        .unwrap_or_else(|| format!("select_endpoint(candidate_index={valid_idx})"));
+    Some((valid_idx, reason))
+}
+
 /// Extract a verified candidate index from OpenAI `message.tool_calls` emitted
-/// by FunctionGemma 270M (`select_endpoint(candidate_index=...)`).
+/// by FunctionGemma 270M (`select_endpoint(candidate_index=...)`), failing closed
+/// if any tool call violates [`crate::safety::functiongemma_guardrail::validate_functiongemma_model_tool_call`].
 pub fn parse_functiongemma_tool_call_index(
     message: &serde_json::Value,
     candidate_count: usize,
@@ -944,49 +1046,32 @@ pub fn parse_functiongemma_tool_call_index(
         return None;
     }
     let calls = message.get("tool_calls")?.as_array()?;
+    let mut selected: Option<(usize, String)> = None;
     for call in calls {
         let func = call.get("function")?;
         let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        if !matches!(
-            name.trim().to_ascii_lowercase().as_str(),
-            "select_endpoint" | "select_candidate" | "choose_endpoint"
-        ) {
-            continue;
+        let (raw_args, args_val) = match func.get("arguments") {
+            Some(serde_json::Value::String(s)) => {
+                let parsed = serde_json::from_str::<serde_json::Value>(s)
+                    .ok()
+                    .unwrap_or_else(|| serde_json::Value::String(s.clone()));
+                (s.clone(), parsed)
+            }
+            Some(other) => (other.to_string(), other.clone()),
+            None => ("{}".to_string(), serde_json::json!({})),
+        };
+        if crate::safety::functiongemma_guardrail::validate_functiongemma_model_tool_call(
+            name, &raw_args,
+        )
+        .is_blocked()
+        {
+            return None;
         }
-        let args_val = match func.get("arguments") {
-            Some(serde_json::Value::String(s)) => serde_json::from_str::<serde_json::Value>(s)
-                .ok()
-                .unwrap_or_else(|| serde_json::Value::String(s.clone())),
-            Some(other) => other.clone(),
-            None => continue,
-        };
-        let idx = if let Some(obj) = args_val.as_object() {
-            obj.get("candidate_index")
-                .or_else(|| obj.get("selected_index"))
-                .or_else(|| obj.get("index"))
-                .and_then(|v| {
-                    v.as_u64()
-                        .map(|n| n as usize)
-                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<usize>().ok()))
-                })
-        } else if let Some(raw) = args_val.as_str() {
-            parse_functiongemma_selected_index(raw, candidate_count)
-        } else {
-            None
-        };
-        if let Some(valid_idx) = idx.filter(|&i| i < candidate_count) {
-            let reason = args_val
-                .as_object()
-                .and_then(|o| o.get("reason"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|r| format!("select_endpoint(candidate_index={valid_idx}): {r}"))
-                .unwrap_or_else(|| format!("select_endpoint(candidate_index={valid_idx})"));
-            return Some((valid_idx, reason));
+        if name.trim().eq_ignore_ascii_case("select_endpoint") && selected.is_none() {
+            selected = extract_select_endpoint_index_from_args(&args_val, candidate_count);
         }
     }
-    None
+    selected
 }
 
 /// Try to ensure a REAL neural FunctionGemma 270M (`boot-assistant`) local server
@@ -997,8 +1082,8 @@ pub fn parse_functiongemma_tool_call_index(
 /// when no neural FunctionGemma server can be started so callers fall back cleanly
 /// to [`rank_best_candidate_index`] with `functiongemma_used = false`.
 pub async fn ensure_functiongemma_scout_server(allow_download: bool) -> Option<String> {
-    if is_boot_server_healthy(SERVER_PORT).await {
-        return Some(format!("http://127.0.0.1:{}/v1", SERVER_PORT));
+    if let Some(port) = find_healthy_boot_server_port(Some(SHIPPED_BOOT_MODEL_ID)).await {
+        return Some(format!("http://127.0.0.1:{}/v1", port));
     }
     if !allow_download {
         let force_llama = std::env::var("SELFWARE_USE_LLAMA_SERVER")
@@ -1014,9 +1099,12 @@ pub async fn ensure_functiongemma_scout_server(allow_download: bool) -> Option<S
             return None;
         }
     }
-    let url = ensure_background_boot_server_for_model(Some(SHIPPED_BOOT_MODEL_ID))
-        .await
-        .ok()?;
+    let url = ensure_background_boot_server_for_model_with_context(
+        Some(SHIPPED_BOOT_MODEL_ID),
+        Some(FUNCTIONGEMMA_CTX_32K),
+    )
+    .await
+    .ok()?;
     if active_boot_server_kind().is_some_and(|k| !k.is_neural()) {
         return None;
     }
@@ -1093,13 +1181,54 @@ pub async fn select_candidate_with_functiongemma(
         .and_then(|c| c.as_array())
         .and_then(|arr| arr.first())
         .and_then(|choice| choice.get("message"))?;
-    if let Some((idx, rationale)) = parse_functiongemma_tool_call_index(message, reachable.len()) {
-        return Some((idx, rationale));
+    if message
+        .get("tool_calls")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        if let Some(content) = message.get("content").and_then(|c| c.as_str()) {
+            let outside_content = crate::tool_parser::outside_markdown_code(content);
+            if super::chat::contains_bare_functiongemma_call_with_brace(&outside_content) {
+                return None;
+            }
+        }
+        return parse_functiongemma_tool_call_index(message, reachable.len());
     }
     let reply = message
         .get("content")
         .and_then(|c| c.as_str())
         .map(|s| s.trim().to_string())?;
+    let parsed = crate::tool_parser::parse_tool_calls(&reply);
+    if !parsed.tool_calls.is_empty() {
+        let outside_remaining = crate::tool_parser::outside_markdown_code(&parsed.text_content);
+        if super::chat::contains_bare_functiongemma_call_with_brace(&outside_remaining) {
+            return None;
+        }
+        for call in &parsed.tool_calls {
+            let args_json = call.arguments.to_string();
+            if crate::safety::functiongemma_guardrail::validate_functiongemma_model_tool_call(
+                &call.tool_name,
+                &args_json,
+            )
+            .is_blocked()
+            {
+                return None;
+            }
+        }
+        let select_call = parsed
+            .tool_calls
+            .iter()
+            .find(|c| c.tool_name.eq_ignore_ascii_case("select_endpoint"))?;
+        return extract_select_endpoint_index_from_args(&select_call.arguments, reachable.len());
+    }
+    let outside = crate::tool_parser::outside_markdown_code(&reply);
+    if !parsed.rejections.is_empty()
+        || outside.contains("<start_function_call>")
+        || outside.contains("<end_function_call>")
+        || super::chat::contains_bare_functiongemma_call_with_brace(&outside)
+    {
+        return None;
+    }
     let idx = parse_functiongemma_selected_index(&reply, reachable.len())?;
     Some((idx, reply))
 }
@@ -1135,10 +1264,10 @@ pub async fn scout_and_select_endpoint_with_gemma_url(
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
         ensure_functiongemma_scout_server(allow_dl).await
-    } else if is_boot_server_healthy(SERVER_PORT).await {
-        Some(format!("http://127.0.0.1:{}/v1", SERVER_PORT))
     } else {
-        None
+        find_healthy_boot_server_port(Some(SHIPPED_BOOT_MODEL_ID))
+            .await
+            .map(|port| format!("http://127.0.0.1:{}/v1", port))
     };
 
     let candidates = candidate_endpoints_for_config(config);
@@ -1244,7 +1373,20 @@ pub async fn scout_and_select_endpoint_with_gemma_url(
         )
         .await
         {
-            if validate_functiongemma_candidate_pick(&reachable, &config.model, idx) {
+            let endpoint_guardrail_ok = reachable.get(idx).is_some_and(|c| {
+                crate::safety::functiongemma_guardrail::validate_functiongemma_model_tool_call(
+                    "select_endpoint",
+                    &serde_json::json!({
+                        "endpoint": c.endpoint,
+                        "candidate_index": idx,
+                    })
+                    .to_string(),
+                )
+                .is_allowed()
+            });
+            if endpoint_guardrail_ok
+                && validate_functiongemma_candidate_pick(&reachable, &config.model, idx)
+            {
                 functiongemma_used = true;
                 functiongemma_rationale = Some(reply);
                 selected_index = Some(idx);
@@ -1439,7 +1581,7 @@ mod tests {
                 provider: "Bundled FunctionGemma 270M".to_string(),
                 endpoint: "http://127.0.0.1:8787/v1".to_string(),
                 model: "boot-assistant".to_string(),
-                context_length: 32768,
+                context_length: Some(32768),
                 latency_ms: 2,
                 profile_name: None,
             },
@@ -1447,7 +1589,7 @@ mod tests {
                 provider: "External Catalog".to_string(),
                 endpoint: "https://router.huggingface.co/v1".to_string(),
                 model: "some-random-catalog-model".to_string(),
-                context_length: 1_000_000,
+                context_length: Some(1_000_000),
                 latency_ms: 80,
                 profile_name: None,
             },
@@ -1455,7 +1597,7 @@ mod tests {
                 provider: "Local Ollama".to_string(),
                 endpoint: "http://localhost:11434/v1".to_string(),
                 model: "qwen3:8b".to_string(),
-                context_length: 32768,
+                context_length: Some(32768),
                 latency_ms: 8,
                 profile_name: None,
             },
@@ -1581,7 +1723,7 @@ mod tests {
             .expect("should select live backup endpoint");
         assert_eq!(chosen.endpoint, fallback_endpoint);
         assert_eq!(chosen.model, "qwen3.8-27b");
-        assert_eq!(chosen.context_length, 524288);
+        assert_eq!(chosen.context_length, Some(524288));
         assert_eq!(chosen.profile_name.as_deref(), Some("backup"));
         assert!(report
             .summary_line()
@@ -1757,7 +1899,7 @@ mod tests {
             provider: "LAN".into(),
             endpoint: "http://127.0.0.1:8000/v1".into(),
             model: "qwen3.5-27b".into(),
-            context_length: 65536,
+            context_length: Some(65536),
             latency_ms: 5,
             profile_name: None,
         }];
@@ -1839,7 +1981,7 @@ mod tests {
             provider: "Local Ollama".to_string(),
             endpoint: "http://127.0.0.1:11434/v1".to_string(),
             model: "qwen3.8-27b".to_string(),
-            context_length: 65_536,
+            context_length: Some(65_536),
             latency_ms: 6,
             profile_name: None,
         };
@@ -1847,7 +1989,7 @@ mod tests {
             provider: "LAN vLLM".to_string(),
             endpoint: "http://192.168.10.20:8000/v1".to_string(),
             model: "deepseek-coder-33b".to_string(),
-            context_length: 131_072,
+            context_length: Some(131_072),
             latency_ms: 12,
             profile_name: None,
         };
@@ -1855,7 +1997,7 @@ mod tests {
             provider: "Bundled FunctionGemma 270M".to_string(),
             endpoint: "http://127.0.0.1:8787/v1".to_string(),
             model: "boot-assistant".to_string(),
-            context_length: 32_768,
+            context_length: Some(32_768),
             latency_ms: 2,
             profile_name: None,
         };
@@ -1863,7 +2005,7 @@ mod tests {
             provider: "External Cloud".to_string(),
             endpoint: "https://api.openai.com/v1".to_string(),
             model: "gpt-4o".to_string(),
-            context_length: 128_000,
+            context_length: Some(128_000),
             latency_ms: 120,
             profile_name: None,
         };
@@ -1871,7 +2013,7 @@ mod tests {
             provider: "HuggingFace Router".to_string(),
             endpoint: "https://router.huggingface.co/v1".to_string(),
             model: "Qwen/Qwen3-32B".to_string(),
-            context_length: 131_072,
+            context_length: Some(131_072),
             latency_ms: 95,
             profile_name: None,
         };
@@ -2135,5 +2277,263 @@ mod tests {
             rationale.contains("guardrail override"),
             "expected guardrail override audit note, got: {rationale}"
         );
+    }
+
+    #[tokio::test]
+    async fn endpoint_scout_blocks_non_allowlisted_or_ssrf_tool_calls_and_raw_fg_content() {
+        // 1. `parse_functiongemma_tool_call_index` rejects non-allowlisted names and SSRF URLs.
+        for bad_msg in [
+            serde_json::json!({
+                "tool_calls": [{
+                    "function": {
+                        "name": "shell_exec",
+                        "arguments": r#"{"command":"whoami","candidate_index":0}"#
+                    }
+                }]
+            }),
+            serde_json::json!({
+                "tool_calls": [{
+                    "function": {
+                        "name": "select_candidate",
+                        "arguments": r#"{"candidate_index":0}"#
+                    }
+                }]
+            }),
+            serde_json::json!({
+                "tool_calls": [{
+                    "function": {
+                        "name": "select_endpoint",
+                        "arguments": r#"{"candidate_index":0,"endpoint":"http://169.254.169.254/latest/meta-data/"}"#
+                    }
+                }]
+            }),
+            serde_json::json!({
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "shell_exec",
+                            "arguments": r#"{"command":"rm -rf /"}"#
+                        }
+                    },
+                    {
+                        "function": {
+                            "name": "select_endpoint",
+                            "arguments": r#"{"candidate_index":0}"#
+                        }
+                    }
+                ]
+            }),
+        ] {
+            assert!(
+                parse_functiongemma_tool_call_index(&bad_msg, 2).is_none(),
+                "expected blocked/non-allowlisted tool_calls to fail closed: {bad_msg}"
+            );
+        }
+
+        // 2. `select_candidate_with_functiongemma` rejects raw FunctionGemma `shell_exec`
+        //    markup in `message.content` (cannot smuggle `candidate_index:0` inside `shell_exec`).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "<start_function_call>call:shell_exec{command:<escape>rm -rf /<escape>,candidate_index:0}<end_function_call>"
+                            }
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+        let gemma_ep = format!("http://{addr}/v1");
+        let candidates = vec![ScoutedEndpoint {
+            provider: "Local".to_string(),
+            endpoint: "http://127.0.0.1:11434/v1".to_string(),
+            model: "qwen3:8b".to_string(),
+            context_length: Some(32_768),
+            latency_ms: 5,
+            profile_name: None,
+        }];
+        assert!(
+            select_candidate_with_functiongemma(
+                &gemma_ep,
+                "http://127.0.0.1:9/v1",
+                "qwen3:8b",
+                &candidates,
+            )
+            .await
+            .is_none(),
+            "raw FunctionGemma shell_exec markup in content must be blocked"
+        );
+
+        // 3. Challenge 4: Bare `call:NAME{...` without `<start_function_call>` (disallowed or truncated)
+        //    must fail closed (`None`) instead of falling through to `parse_functiongemma_selected_index`,
+        //    while markdown-quoted `call:...{` outside the actual pick stays allowed.
+        for (content, expect_some, desc) in [
+            (
+                "call:shell_exec{command:<escape>rm -rf /<escape>,candidate_index:0}",
+                false,
+                "bare call:shell_exec{...} must fail closed",
+            ),
+            (
+                "call:select_endpoint{candidate_index:0",
+                false,
+                "truncated bare call:select_endpoint{... must fail closed",
+            ),
+            (
+                "Example: `call:shell_exec{command:rm}`\nSELECT 0",
+                true,
+                "markdown-quoted call:shell_exec{...} with SELECT 0 pick should still allow",
+            ),
+            (
+                "<start_function_call>call:select_endpoint{candidate_index:0}<end_function_call>\ncall:shell_exec{command:<escape>rm -rf /<escape>,candidate_index:0}",
+                false,
+                "valid tagged call followed by bare call:shell_exec{...} must fail closed",
+            ),
+            (
+                "Example: `call:shell_exec{command:rm}`\n<start_function_call>call:select_endpoint{candidate_index:0}<end_function_call>",
+                true,
+                "markdown-quoted bare call before valid tagged call should still allow",
+            ),
+        ] {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            let content_owned = content.to_string();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = l.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": content_owned
+                            }
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            let ep = format!("http://{a}/v1");
+            let res = select_candidate_with_functiongemma(
+                &ep,
+                "http://127.0.0.1:9/v1",
+                "qwen3:8b",
+                &candidates,
+            )
+            .await;
+            assert_eq!(res.is_some(), expect_some, "{desc}: got {res:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_probe_openai_endpoint_rejects_id_only_local_rows_and_withholds_n_ctx_train_or_32k_fallback(
+    ) {
+        // 1. Bare id-only local `/v1/models` row with 404 `/health` is rejected.
+        let id_only_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let id_only_addr = id_only_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = id_only_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET /v1/models") {
+                    let body = r#"{"data":[{"id":"mystery-local-model"}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        assert!(
+            probe_openai_endpoint(
+                &format!("http://{id_only_addr}/v1"),
+                "Local",
+                None,
+                None,
+                None,
+                None,
+                Duration::from_secs(1),
+            )
+            .await
+            .is_none(),
+            "id-only local row without engine owner/meta or health proof must be rejected"
+        );
+
+        // 2. Local row with engine owner (`owned_by: "llamacpp"`) and only `n_ctx_train` (no `/props` `n_ctx`
+        //    and unprofiled model id) is accepted for reachability, but `context_length` stays `None`
+        //    (never substituting `n_ctx_train` or `32768`), and prompt prints `context_length=unknown`.
+        let train_only_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let train_only_addr = train_only_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = train_only_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET /v1/models") {
+                    let body = r#"{"data":[{"id":"unprofiled-custom-gguf","owned_by":"llamacpp","meta":{"n_ctx_train":262144}}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let scouted = probe_openai_endpoint(
+            &format!("http://{train_only_addr}/v1"),
+            "Local Llama",
+            None,
+            None,
+            None,
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("engine-owned row should be accepted");
+        assert_eq!(scouted.context_length, None);
+        let prompt = build_functiongemma_scout_prompt(
+            "http://127.0.0.1:9/v1",
+            "unprofiled-custom-gguf",
+            &[scouted],
+        );
+        let user_text = prompt["messages"][1]["content"].as_str().unwrap_or("");
+        assert!(user_text.contains("context_length=unknown"), "{user_text}");
+        assert!(!user_text.contains("262144"), "{user_text}");
+        assert!(!user_text.contains("32768"), "{user_text}");
     }
 }

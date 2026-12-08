@@ -779,3 +779,25 @@ macro_rules! my_macro { () => {} }
     assert!(index.get("MyTrait").is_some());
     assert!(index.get("MyStruct").is_some()); // Both struct and impl
 }
+
+#[test]
+fn test_rust_symbol_indexing_qualifiers_and_search_truncation() {
+    let mut index = SymbolIndex::new();
+    let content = r#"
+pub const fn const_fn_item() -> usize { 1 }
+pub unsafe extern "C" fn ffi_fn_item() {}
+default fn default_fn_item() {}
+"#;
+    for sym in ProjectIntelligence::extract_rust_symbols(Path::new("quals.rs"), content) {
+        index.add(sym);
+    }
+    assert_eq!(index.functions().len(), 3);
+    assert!(index.get("const_fn_item").is_some());
+    assert!(index.get("ffi_fn_item").is_some());
+    assert!(index.get("default_fn_item").is_some());
+
+    let (kept, total, truncated) = index.search_with_limit("fn_item", 2);
+    assert_eq!(kept.len(), 2);
+    assert_eq!(total, 3);
+    assert!(truncated);
+}

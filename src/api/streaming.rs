@@ -121,6 +121,17 @@ pub struct StreamingResponse {
     adaptive_token_budget: Option<usize>,
     /// Shared endpoint speed tracker updated with live streaming speed.
     speed_tracker: Option<std::sync::Arc<std::sync::Mutex<super::client::ServerSpeedTracker>>>,
+    /// Armed prompt-token floor (`>= 2,048` raw BPE tokens -> `estimate / 2`)
+    /// enforced by [`Self::collect`] unless explicitly opted into degraded mode.
+    expected_prompt_floor: Option<usize>,
+    /// When `true`, [`Self::collect`] retains `Ok(ChatResponse)` on prompt-floor
+    /// collapse so callers inspecting the ledger (`artifact-harness`) can
+    /// downgrade their run status instead of aborting.
+    degrade_on_prompt_floor_violation: bool,
+    /// Effective `max_tokens` sent on the wire for this streamed request.
+    effective_max_tokens: Option<usize>,
+    /// Whether `effective_max_tokens` was clamped below the caller's request.
+    max_tokens_clamped: bool,
 }
 
 impl std::fmt::Debug for StreamingResponse {
@@ -153,6 +164,10 @@ impl StreamingResponse {
             first_chunk_timeout: None,
             adaptive_token_budget: None,
             speed_tracker: None,
+            expected_prompt_floor: None,
+            degrade_on_prompt_floor_violation: false,
+            effective_max_tokens: None,
+            max_tokens_clamped: false,
         }
     }
 
@@ -209,6 +224,26 @@ impl StreamingResponse {
         tracker: std::sync::Arc<std::sync::Mutex<super::client::ServerSpeedTracker>>,
     ) -> Self {
         self.speed_tracker = Some(tracker);
+        self
+    }
+
+    pub(crate) fn with_expected_prompt_floor(mut self, floor: Option<usize>) -> Self {
+        self.expected_prompt_floor = floor;
+        self
+    }
+
+    pub(crate) fn with_degrade_on_prompt_floor_violation(mut self, degrade: bool) -> Self {
+        self.degrade_on_prompt_floor_violation = degrade;
+        self
+    }
+
+    pub(crate) fn with_output_budget(
+        mut self,
+        effective_max_tokens: Option<usize>,
+        max_tokens_clamped: bool,
+    ) -> Self {
+        self.effective_max_tokens = effective_max_tokens;
+        self.max_tokens_clamped = max_tokens_clamped;
         self
     }
 
@@ -578,8 +613,22 @@ impl StreamingResponse {
         rx
     }
 
+    /// Collect all chunks into a complete response, enforcing an explicit
+    /// prompt-token floor when armed.
+    pub async fn collect_with_expected_prompt_floor(
+        mut self,
+        expected_prompt_floor: Option<usize>,
+    ) -> Result<ChatResponse> {
+        self.expected_prompt_floor = expected_prompt_floor;
+        self.collect().await
+    }
+
     /// Collect all chunks into a complete response
     pub async fn collect(self) -> Result<ChatResponse> {
+        let expected_prompt_floor = self.expected_prompt_floor;
+        let degrade_on_prompt_floor_violation = self.degrade_on_prompt_floor_violation;
+        let effective_max_tokens = self.effective_max_tokens;
+        let max_tokens_clamped = self.max_tokens_clamped;
         let mut rx = self.into_channel().await;
         let mut content = String::new();
         let mut reasoning = String::new();
@@ -733,6 +782,41 @@ impl StreamingResponse {
             }
         }
 
+        let final_usage = {
+            let mut u = usage;
+            let has_authoritative_reasoning = u.reported_reasoning_tokens().is_some();
+            if !has_authoritative_reasoning && !reasoning.is_empty() {
+                let est_tokens = crate::token_count::estimate_content_tokens(&reasoning);
+                if est_tokens > 0 {
+                    u.estimated_reasoning_tokens = Some(est_tokens);
+                }
+            }
+            u
+        };
+
+        if cumulative_coverage.prompt {
+            let effective_p = final_usage.effective_prompt_tokens_for_floor();
+            if effective_p > 0 {
+                if let Some(floor) = expected_prompt_floor {
+                    if !final_usage.verifies_prompt_floor(floor) {
+                        warn!(
+                            reported_prompt_tokens = final_usage.prompt_tokens,
+                            effective_prompt_tokens = effective_p,
+                            expected_prompt_floor = floor,
+                            "Collected stream response failed prompt-floor verification"
+                        );
+                        if !degrade_on_prompt_floor_violation {
+                            return Err(ApiError::PromptFloorViolation {
+                                effective_prompt_tokens: effective_p,
+                                expected_floor: floor,
+                            }
+                            .into());
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(ChatResponse {
             id: "streamed".to_string(),
             object: "chat.completion".to_string(),
@@ -765,17 +849,9 @@ impl StreamingResponse {
                 finish_reason,
                 logprobs,
             }],
-            usage: {
-                let mut u = usage;
-                let has_authoritative_reasoning = u.reported_reasoning_tokens().is_some();
-                if !has_authoritative_reasoning && !reasoning.is_empty() {
-                    let est_tokens = crate::token_count::estimate_content_tokens(&reasoning);
-                    if est_tokens > 0 {
-                        u.estimated_reasoning_tokens = Some(est_tokens);
-                    }
-                }
-                u
-            },
+            usage: final_usage,
+            effective_max_tokens,
+            max_tokens_clamped,
         })
     }
 }

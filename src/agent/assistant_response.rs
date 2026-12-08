@@ -101,6 +101,52 @@ impl Agent {
                     );
                 }
             }
+            if let Some(raw_prompt) = reported_prompt.filter(|&p| p > 0) {
+                if prompt_token_estimate >= 256 {
+                    let cached = meta
+                        .accounted_usage
+                        .as_ref()
+                        .and_then(|u| u.prompt_tokens_details.as_ref())
+                        .and_then(|d| d.cached_tokens)
+                        .unwrap_or(0);
+                    let reported_total_opt = meta.total_tokens.map(|t| t as usize);
+                    let cached_is_disjoint = cached > raw_prompt
+                        || reported_total_opt.is_some_and(|tot| {
+                            cached > 0
+                                && raw_prompt
+                                    .saturating_add(cached)
+                                    .saturating_add(reported_completion.unwrap_or(0))
+                                    == tot
+                        });
+                    let effective_prompt = if cached_is_disjoint {
+                        raw_prompt.saturating_add(cached)
+                    } else {
+                        raw_prompt
+                    };
+                    let conservative_floor = prompt_token_estimate / 2;
+                    let usage_check = crate::api::types::Usage {
+                        prompt_tokens: effective_prompt,
+                        completion_tokens: reported_completion.unwrap_or(0),
+                        total_tokens: reported_total_opt.unwrap_or(0),
+                        ..Default::default()
+                    };
+                    if !usage_check.verifies_prompt_floor(conservative_floor) {
+                        warn!(
+                            reported_prompt = raw_prompt,
+                            cached_tokens = cached,
+                            effective_prompt,
+                            estimated_prompt = prompt_token_estimate,
+                            floor = conservative_floor,
+                            "Upstream endpoint reported prompt_tokens={} (effective={}, cached={}) below conservative floor {} (estimated ~{} tokens) — possible silent prompt dropping or middle-out compression",
+                            raw_prompt,
+                            effective_prompt,
+                            cached,
+                            conservative_floor,
+                            prompt_token_estimate
+                        );
+                    }
+                }
+            }
         }
         // Missing provider fields still use the measured content-token fallback.
         // Reported components have already been charged by the attempt ledger.
@@ -216,30 +262,48 @@ impl Agent {
         self.trim_message_history();
 
         let compression_threshold = self.compressor.compression_threshold();
+        let has_tool_results = self
+            .messages
+            .iter()
+            .any(|m| m.role == "tool" || Self::is_tool_result_user_message(m));
+        let effective_budget = self.max_context_tokens.min(self.compressor.token_budget());
+        let turn_growth_reserve =
+            if self.compressor.token_budget() < self.max_context_tokens && !has_tool_results {
+                effective_budget.saturating_sub(compression_threshold)
+            } else {
+                self.config
+                    .agent
+                    .context_growth_p99_tokens
+                    .unwrap_or_else(|| (effective_budget / 32).clamp(256, 4_096))
+                    .min(effective_budget / 10)
+            };
+        let soft_compact_target = effective_budget.saturating_sub(turn_growth_reserve);
+        let fits_without_compaction = crate::token_count::estimate_messages_tokens(&self.messages)
+            .saturating_add(turn_growth_reserve)
+            <= effective_budget
+            && !self.compressor.over_message_cap(&self.messages);
         if self.compressor.should_compress(&self.messages)
+            && !fits_without_compaction
             && self.compressor.estimate_tokens(&self.messages)
                 >= super::result_compaction::MIN_SOFT_RESULT_COMPACTION_TOKENS
         {
             info!("Context compression triggered");
             // Stage 1 — no model call, any message count: shrink old large
-            // tool results IN PLACE (oldest first, recent reads intact). The
-            // val082 windows were full because of a few huge reads, so the
-            // message-count summary below could not act (c24: "too few
-            // messages" on 10 of 12 compactions).
-            // Soft pass: the results of the last step are not touched
-            // before the model has seen them (val083: 9 of 107 file_read
-            // results in long_review, 10 of 11 in c24, reached the model
-            // already stubbed or cut). Gated to >= 64k tokens so short/medium
-            // sessions do not mutate Turn 1 at the front of history and
-            // invalidate the provider KV prefix cache.
+            // tool results IN PLACE (oldest first, recent reads intact) just
+            // enough to fit `effective_budget - turn_growth_reserve` rather
+            // than cutting down to the 75% `compression_threshold`.
             self.compact_tool_results_logged(
-                compression_threshold,
-                "history over the compression threshold",
+                soft_compact_target,
+                "history plus turn reserve over the context budget",
                 true,
             );
         }
         let before_compression_messages = self.messages.len();
         let before_compression_tokens = self.compressor.estimate_tokens(&self.messages);
+        let fits_without_summary = crate::token_count::estimate_messages_tokens(&self.messages)
+            .saturating_add(turn_growth_reserve)
+            <= effective_budget
+            && !self.compressor.over_message_cap(&self.messages);
         if self.compressor.should_compress(&self.messages) {
             // Stage 2 — summary of the older messages, when there are any.
             // Whatever it yields, the history is never swapped for a LARGER
@@ -253,15 +317,15 @@ impl Agent {
             // the next turn summarized again). The prediction is measured:
             // kept tail + system + task anchor + a p90-sized summary.
             let task_text = self.current_task_text().map(str::to_string);
-            let has_tool_results = self
-                .messages
-                .iter()
-                .any(|m| m.role == "tool" || Self::is_tool_result_user_message(m));
             let kept_reason: Option<String> = match self
                 .compressor
                 .summary_skip_reason(&self.messages, task_text.as_deref())
             {
                 Some(skip) => Some(skip),
+                None if fits_without_summary => Some(format!(
+                    "history ~{before_compression_tokens} tokens (+ {turn_growth_reserve} turn reserve) \
+                     fits within the {effective_budget}-token budget; no summary call made"
+                )),
                 None if has_tool_results
                     && before_compression_tokens
                         < super::result_compaction::MIN_SOFT_RESULT_COMPACTION_TOKENS =>
@@ -287,14 +351,15 @@ impl Agent {
                             let summary_tokens = self.compressor.estimate_tokens(&compressed);
                             // Combined with result compaction: the kept
                             // tail's seen results may still be stubbed to
-                            // reach the threshold (never an unseen one).
+                            // fit `soft_compact_target` (`effective_budget - turn_growth_reserve`),
+                            // never an unseen one and never soft-stubbing down to 75%.
                             let mut combined = false;
-                            if summary_tokens > compression_threshold {
+                            if summary_tokens > soft_compact_target {
                                 let compressor = &self.compressor;
                                 combined =
                                     super::result_compaction::compact_tool_results_to_budget_opts(
                                         &mut compressed,
-                                        compression_threshold,
+                                        soft_compact_target,
                                         super::result_compaction::RECENT_RESULTS_KEPT_INTACT,
                                         super::result_compaction::stub_token_budget(
                                             self.max_context_tokens,
@@ -306,10 +371,12 @@ impl Agent {
                                     .is_some();
                             }
                             let after_tokens = self.compressor.estimate_tokens(&compressed);
-                            if after_tokens <= compression_threshold
+                            let accept_target = compression_threshold.max(soft_compact_target);
+                            if after_tokens <= accept_target
                                 && after_tokens < before_compression_tokens
                             {
                                 self.messages = compressed;
+                                self.compressor.note_budget_eviction();
                                 self.compressor.note_summary_accepted();
                                 self.log_context_compression_event(
                                     super::session_log::ContextCompressionLogDetails {
@@ -319,7 +386,7 @@ impl Agent {
                                         after_messages: self.messages.len(),
                                         before_tokens: before_compression_tokens,
                                         after_tokens,
-                                        threshold: compression_threshold,
+                                        threshold: soft_compact_target,
                                         error: combined
                                             .then_some("combined with result compaction"),
                                     },
@@ -328,9 +395,9 @@ impl Agent {
                             } else {
                                 self.compressor.note_summary_rejected(summarizable);
                                 Some(format!(
-                                    "summary would leave the history above the threshold \
+                                    "summary would leave the history above the budget target \
                                      (~{before_compression_tokens} -> ~{after_tokens} tokens, \
-                                     threshold {compression_threshold}); original kept"
+                                     target {accept_target}); original kept"
                                 ))
                             }
                         }
@@ -425,7 +492,19 @@ impl Agent {
 
         // Inject context map awareness: L1 tree in the request tail, boundary before recent.
         if self.context_map.file_count() > 0 {
-            let tree = self.context_map.render_tree();
+            let used_before_tree = crate::token_count::estimate_messages_tokens(&request_messages)
+                .saturating_add(
+                    turn_hints
+                        .iter()
+                        .map(|h| crate::token_count::estimate_content_tokens(h))
+                        .sum::<usize>(),
+                )
+                .saturating_add(super::context::work_ledger_token_cap(
+                    self.max_context_tokens,
+                ))
+                .saturating_add(64);
+            let free_tree_room = self.max_context_tokens.saturating_sub(used_before_tree);
+            let tree = self.context_map.render_tree_within(free_tree_room);
             turn_hints
                 .push(self.sanitize_context_data(std::path::Path::new("<context-map>"), &tree));
         }
@@ -450,44 +529,56 @@ impl Agent {
             };
 
             if !query.is_empty() {
-                let engine = rag_engine.read().await;
-                match engine.retrieve(&query).await {
-                    Ok(ctx) if !ctx.context.is_empty() && ctx.token_count > 0 => {
-                        // Cap RAG context chunks dynamically based on max_context_tokens
-                        // so small context windows (24k/40k) are not overwhelmed by retrieved code.
-                        let max_rag_tokens = (self.max_context_tokens / 16).clamp(500, 4000);
-                        let context_str = if ctx.token_count > max_rag_tokens {
-                            let chars: Vec<char> = ctx.context.chars().collect();
-                            let target_chars = (chars.len() as f64
-                                * (max_rag_tokens as f64 / ctx.token_count as f64))
-                                as usize;
-                            chars.into_iter().take(target_chars).collect::<String>()
-                                + "\n...[RAG context truncated to fit budget]"
-                        } else {
-                            ctx.context
-                        };
-                        let context_str = self.sanitize_context_data(
-                            std::path::Path::new("<rag-retrieval>"),
-                            &context_str,
-                        );
-                        let rag_hint = format!(
-                            "## Relevant Code Context (RAG)\n\
-                             The following code chunks were retrieved from the indexed codebase \
-                             based on semantic similarity to the current query. Use them as \
-                             reference when answering.\n\n{}",
-                            context_str
-                        );
-                        debug!(
-                            "RAG injected {} tokens from {} sources ({}ms)",
-                            ctx.token_count.min(max_rag_tokens),
-                            ctx.sources.len(),
-                            ctx.retrieval_time_ms
-                        );
-                        turn_hints.push(rag_hint);
-                    }
-                    Ok(_) => {} // No relevant results
-                    Err(e) => {
-                        debug!("RAG retrieval error (non-fatal): {}", e);
+                let used_tokens = crate::token_count::estimate_messages_tokens(&request_messages)
+                    .saturating_add(
+                        turn_hints
+                            .iter()
+                            .map(|h| crate::token_count::estimate_content_tokens(h))
+                            .sum::<usize>(),
+                    )
+                    .saturating_add(super::context::work_ledger_token_cap(
+                        self.max_context_tokens,
+                    ))
+                    .saturating_add(64);
+                let remaining_room = self.max_context_tokens.saturating_sub(used_tokens);
+                let rag_budget = remaining_room;
+                if rag_budget > 0 {
+                    let engine = rag_engine.read().await;
+                    match engine.retrieve_within(&query, rag_budget).await {
+                        Ok(ctx) if !ctx.context.is_empty() && ctx.token_count > 0 => {
+                            let omitted_note = if ctx.omitted_chunks > 0 {
+                                format!(
+                                    "\n\n// [{} lower-ranked retrieved chunk(s) omitted to fit the {}-token RAG budget]",
+                                    ctx.omitted_chunks, rag_budget
+                                )
+                            } else {
+                                String::new()
+                            };
+                            let context_str = self.sanitize_context_data(
+                                std::path::Path::new("<rag-retrieval>"),
+                                &format!("{}{}", ctx.context, omitted_note),
+                            );
+                            let rag_hint = format!(
+                                "## Relevant Code Context (RAG)\n\
+                                 The following code chunks were retrieved from the indexed codebase \
+                                 based on semantic similarity to the current query. Use them as \
+                                 reference when answering.\n\n{}",
+                                context_str
+                            );
+                            debug!(
+                                "RAG injected {} tokens from {} sources ({} omitted, budget {}, {}ms)",
+                                ctx.token_count,
+                                ctx.sources.len(),
+                                ctx.omitted_chunks,
+                                rag_budget,
+                                ctx.retrieval_time_ms
+                            );
+                            turn_hints.push(rag_hint);
+                        }
+                        Ok(_) => {} // No relevant results
+                        Err(e) => {
+                            debug!("RAG retrieval error (non-fatal): {}", e);
+                        }
                     }
                 }
             }
@@ -549,6 +640,7 @@ impl Agent {
         // Review coverage: the file_read ranges this request delivers,
         // committed once the model has received it.
         let delivered_reads = self.review_reads_delivered(&request_messages);
+        let sent_prompt_tokens = crate::token_count::estimate_messages_tokens(&request_messages);
 
         let workload = self.next_turn_workload();
         let StepCompletion {
@@ -646,10 +738,10 @@ impl Agent {
             native_tool_calls = if kept.is_empty() { None } else { Some(kept) };
         }
 
-        // Estimate the prompt size BEFORE appending the assistant reply, so the
-        // usage fallback below (used when the backend omits `usage`) doesn't
-        // double-count this response in the input total.
-        let prompt_token_estimate = self.estimate_messages_tokens();
+        // Estimate the prompt size from the actual wire request (before appending
+        // the assistant reply) so floor checks and omitted-usage fallbacks reflect
+        // the payload sent to the provider without double-counting this response.
+        let prompt_token_estimate = sent_prompt_tokens.max(self.estimate_messages_tokens());
 
         let history_msg = build_assistant_history_message(
             &content,

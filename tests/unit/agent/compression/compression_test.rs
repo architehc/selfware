@@ -1054,3 +1054,195 @@ async fn test_full_compact_preserves_task_anchor() {
     );
     server.stop().await;
 }
+
+#[test]
+fn test_micro_compact_keeps_long_json_tool_payloads_valid_json() {
+    let mut messages = vec![Message::system("System prompt")];
+    for i in 0..10 {
+        messages.push(Message::user(format!("Turn {i}")));
+        messages.push(Message::assistant(format!("Answer {i}")));
+    }
+
+    let call_id = "call_json_tool";
+    let mut call_msg = Message::assistant("");
+    call_msg.tool_calls = Some(vec![crate::api::types::ToolCall {
+        id: call_id.to_string(),
+        call_type: "function".to_string(),
+        function: crate::api::types::ToolFunction {
+            name: "shell_exec".to_string(),
+            arguments: r#"{"command":"cargo test"}"#.to_string(),
+        },
+    }]);
+    messages.push(call_msg);
+
+    let big_json = serde_json::json!({
+        "stdout": format!("START_OK\n{}\nTAIL_ASSERTION_FAILED", "log line\n".repeat(120)),
+        "exit_code": 1
+    })
+    .to_string();
+    assert!(big_json.chars().count() > 500);
+    messages.push(Message::tool(big_json.clone(), call_id));
+
+    // Push 5 more messages so the tool message sits outside the last 4 recent slots
+    // while remaining inside `recent` (last 22 messages).
+    for i in 0..5 {
+        messages.push(Message::user(format!("Recent user {i}")));
+    }
+
+    // 1. When within the context window, kept tool bodies are left intact
+    // (no arbitrary 500-char truncation).
+    micro_compact_with_budget(&mut messages, Some(65_536));
+    let intact_tool = messages
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call_id))
+        .expect("tool message should remain in recent window");
+    assert_eq!(
+        intact_tool.content.text(),
+        big_json,
+        "kept tool payload must stay intact when post-drop history fits max_context_tokens"
+    );
+
+    // 2. When the post-drop history still exceeds `max_context_tokens`,
+    // `micro_compact_with_budget` trims by excess via `truncate_result`,
+    // keeping valid JSON and preserving the head + re-run note.
+    micro_compact_with_budget(&mut messages, Some(220));
+
+    let tool_msg = messages
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call_id))
+        .expect("tool message should remain in recent window");
+    let parsed: serde_json::Value = serde_json::from_str(tool_msg.content.text())
+        .expect("micro_compact_with_budget must keep JSON tool payload valid JSON");
+    assert_eq!(
+        parsed[crate::agent::result_compaction::COMPACTED_RESULT_KEY],
+        "truncated"
+    );
+    let head = parsed["head"].as_str().unwrap();
+    assert!(head.contains("START_OK"), "head missing: {head}");
+    assert!(
+        parsed["note"]
+            .as_str()
+            .unwrap()
+            .contains("cut to fit the context budget"),
+        "note must name the budget cut: {parsed}"
+    );
+}
+
+#[test]
+fn test_micro_compact_emits_honest_omission_banner() {
+    let mut messages = vec![Message::system("System prompt")];
+    for i in 0..16 {
+        messages.push(Message::user(format!("Question {i}")));
+        messages.push(Message::assistant(format!("Answer {i}")));
+    }
+    messages.push(Message::user("Final question"));
+
+    micro_compact(&mut messages);
+
+    let banner = messages
+        .iter()
+        .find(|m| m.content.text().starts_with("[MICRO-COMPACT:"))
+        .expect("expected MICRO-COMPACT summary message")
+        .content
+        .text()
+        .to_string();
+    assert!(
+        banner.contains("omitted without LLM summary"),
+        "banner must state messages were omitted without LLM summary: {banner}"
+    );
+    assert!(
+        banner.contains("Earlier conversation details are NOT in context"),
+        "banner must state omitted details are NOT in context: {banner}"
+    );
+    assert!(
+        !banner.contains("Key decisions and file edits preserved"),
+        "banner must never falsely claim decisions/edits were preserved: {banner}"
+    );
+}
+
+#[test]
+fn test_micro_compact_with_budget_trims_13_to_23_message_band() {
+    let mut messages = vec![Message::system("System prompt")];
+    messages.push(Message::user("Inspect huge output"));
+
+    let call_id = "call_band_15";
+    let mut call_msg = Message::assistant("");
+    call_msg.tool_calls = Some(vec![crate::api::types::ToolCall {
+        id: call_id.to_string(),
+        call_type: "function".to_string(),
+        function: crate::api::types::ToolFunction {
+            name: "shell_exec".to_string(),
+            arguments: r#"{"command":"cargo test"}"#.to_string(),
+        },
+    }]);
+    messages.push(call_msg);
+    let big_json = serde_json::json!({
+        "stdout": format!("BAND_HEAD_OK\n{}", "verbose test output line\n".repeat(300)),
+        "exit_code": 0
+    })
+    .to_string();
+    messages.push(Message::tool(big_json, call_id));
+    for i in 0..11 {
+        messages.push(Message::user(format!("Turn {i}")));
+    }
+    // 15 messages lies inside the `13..=23` (`keep_start <= 1`) band.
+    assert_eq!(messages.len(), 15);
+
+    let metrics = micro_compact_with_budget(&mut messages, Some(600));
+    assert!(
+        metrics.tokens_before > 1_000 && metrics.tokens_after < metrics.tokens_before,
+        "13..=23 message band must trim kept tool results when over budget: {metrics:?}"
+    );
+    assert!(
+        crate::token_count::estimate_messages_tokens(&messages) <= 600,
+        "post-trim messages must fit budget"
+    );
+}
+
+#[tokio::test]
+async fn test_full_compact_trims_short_4_message_history_to_target_budget() {
+    let server = crate::testing::mock_api::MockLlmServer::builder()
+        .with_response("unused")
+        .build()
+        .await;
+    let config = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+    let client = ApiClient::new(&config).unwrap();
+    let tracker = FileAccessTracker::default();
+
+    let call_id = "call_short_4";
+    let mut call_msg = Message::assistant("");
+    call_msg.tool_calls = Some(vec![crate::api::types::ToolCall {
+        id: call_id.to_string(),
+        call_type: "function".to_string(),
+        function: crate::api::types::ToolFunction {
+            name: "shell_exec".to_string(),
+            arguments: r#"{"command":"cargo test"}"#.to_string(),
+        },
+    }]);
+    let big_json = serde_json::json!({
+        "stdout": format!("SHORT4_HEAD\n{}", "test log line\n".repeat(300)),
+        "exit_code": 0
+    })
+    .to_string();
+    let mut messages = vec![
+        Message::system("System prompt"),
+        Message::user("Run tests"),
+        call_msg,
+        Message::tool(big_json, call_id),
+    ];
+    assert_eq!(messages.len(), 4);
+
+    let metrics = full_compact(&client, &mut messages, &tracker, 600)
+        .await
+        .unwrap();
+    server.stop().await;
+
+    assert!(
+        metrics.tokens_before > 1_000 && metrics.tokens_after < metrics.tokens_before,
+        "<=4 message full_compact must trim kept tool results to target_budget: {metrics:?}"
+    );
+    assert!(
+        crate::token_count::estimate_messages_tokens(&messages) <= 600,
+        "short full_compact history must fit target_budget"
+    );
+}

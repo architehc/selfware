@@ -717,7 +717,8 @@ fn suffix_index_excludes_hard_links_but_an_exact_citation_remains_readable() {
 
     let mut exact = CitationResolver::with_policy(&ws, &policy);
     let report = exact.verify_text("`outside_marker` (`src/hard_alias.rs:1`)", ANSWER_SOURCE);
-    assert_eq!((report.total, report.verified), (1, 1), "{report:?}");
+    assert_eq!((report.total, report.verified), (1, 0), "{report:?}");
+    assert_eq!(report.unverifiable, 1, "{report:?}");
 }
 
 #[test]
@@ -2076,4 +2077,76 @@ text = re.sub(pattern, DEFAULT_SEPARATOR, text)
     assert_eq!(report.verified, 3, "{report:#?}");
     assert_eq!(report.location_verified, 1, "{report:#?}");
     assert_eq!(report.problem_count(), 0, "{report:#?}");
+}
+
+#[tokio::test]
+async fn truncated_citations_and_oversized_deliverables_warn_and_withhold_clean_banner() {
+    let ws = tempfile::tempdir().expect("tempdir");
+    let big_rs: String = (1..=500)
+        .map(|n| format!("pub fn item_{n}() {{}}\n"))
+        .collect();
+    fs::write(ws.path().join("many.rs"), big_rs).unwrap();
+
+    // 1. 450 distinct citations where the first 400 verify and #401..=450 are
+    // past the cap: `truncated_citations == 50` and `warning_note()` withholds clean ✅.
+    let mut answer_450 = String::new();
+    for n in 1..=450 {
+        answer_450.push_str(&format!("- `item_{n}` at `many.rs:{n}`\n"));
+    }
+    let mut resolver = CitationResolver::new(ws.path());
+    let report = resolver.verify_text(&answer_450, ANSWER_SOURCE);
+    assert_eq!(report.total, 400);
+    assert_eq!(report.verified, 400);
+    assert_eq!(report.truncated_citations, 50);
+
+    let status = GroundingStatus::from_report(&report, 0, Vec::new());
+    let note = status
+        .warning_note()
+        .expect("omitted citations past 400 must warn");
+    assert!(
+        note.contains("50 citation(s) over the 400-per-source cap omitted"),
+        "{note}"
+    );
+    assert!(note.contains("could not be verified"), "{note}");
+
+    let base = crate::agent::failure_mode::FailureMode {
+        restored_files: Vec::new(),
+        kind: crate::agent::failure_mode::FailureKind::NoChange,
+        evidence: "completed naturally".to_string(),
+        advice: "-".to_string(),
+    };
+    let fm = crate::agent::failure_mode::with_citation_status(base.clone(), Some(&status));
+    assert!(!fm.is_clean_success(), "{}", fm.cli_banner());
+    assert!(fm.cli_banner().starts_with("⚠️"), "{}", fm.cli_banner());
+
+    // 2. Written deliverable over 8 MiB (`MAX_FILE_BYTES`) is recorded in
+    // `unreadable_deliverables` and surfaces in `warning_note()`.
+    let oversized_md = "a".repeat(8 * 1024 * 1024 + 1024);
+    fs::write(ws.path().join("REVIEW.md"), oversized_md).unwrap();
+    let mut agent = gate_agent(ws.path()).await;
+    agent
+        .current_checkpoint
+        .as_mut()
+        .unwrap()
+        .log_tool_call(crate::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "file_write".to_string(),
+            arguments: serde_json::json!({"path": "REVIEW.md", "content": "..."}).to_string(),
+            result: Some("ok".to_string()),
+            success: true,
+            duration_ms: Some(1),
+        });
+    answer(&mut agent, 1, "Verified `item_1` at `many.rs:1`.");
+    assert_eq!(agent.citation_gate(true), None);
+    let deliv_status = agent.grounding_status().expect("status recorded");
+    assert_eq!(
+        deliv_status.unreadable_deliverables,
+        vec!["REVIEW.md".to_string()]
+    );
+    let deliv_note = deliv_status
+        .warning_note()
+        .expect("unreadable deliverable must warn");
+    assert!(deliv_note.contains("REVIEW.md"), "{deliv_note}");
+    let deliv_fm = crate::agent::failure_mode::with_citation_status(base, Some(&deliv_status));
+    assert!(!deliv_fm.is_clean_success(), "{}", deliv_fm.cli_banner());
 }

@@ -184,6 +184,20 @@ pub struct YoloFileConfig {
     /// Whether to allow destructive shell commands (rm -rf, etc.)
     #[serde(default)]
     pub allow_destructive_shell: bool,
+    /// Run `shell_exec` inside an isolated container sandbox (`docker`/`podman`,
+    /// `--network none`, `--cap-drop ALL`, workspace bind mount) and allow
+    /// workspace-confined destructive cleanup in YOLO/Daemon mode.
+    #[serde(default)]
+    pub sandbox: bool,
+    /// Optional container image override when `sandbox = true`
+    /// (falls back to `SELFWARE_SANDBOX_IMAGE` or `alpine:latest`).
+    #[serde(default)]
+    pub sandbox_image: Option<String>,
+    /// Never pause on interactive terminal or TUI prompts (`ask_user` or
+    /// confirmation-gated operations); unapproved confirmation-gated operations
+    /// are skipped immediately with guidance so extra-long runs never stall.
+    #[serde(default)]
+    pub unattended: bool,
     /// Audit log file path
     #[serde(default)]
     pub audit_log_path: Option<PathBuf>,
@@ -200,6 +214,9 @@ impl Default for YoloFileConfig {
             max_hours: 0.0,
             allow_git_push: true,
             allow_destructive_shell: false,
+            sandbox: false,
+            sandbox_image: None,
+            unattended: false,
             audit_log_path: None,
             status_interval: 100,
         }
@@ -414,6 +431,10 @@ fn default_request_scale() -> u32 {
     1
 }
 
+fn default_verify_after_move() -> bool {
+    true
+}
+
 /// Window-placement policy for `computer::WindowManager`
 /// (`[computer.window_policy]`). Every rule is optional; only the rules
 /// that are configured are enforced.
@@ -434,8 +455,8 @@ pub struct WindowPolicy {
     pub request_scale: u32,
     /// Re-read the window geometry with `wmctrl -lG` after a move or resize,
     /// correct once if it landed outside `visible_region`, and fail loudly if
-    /// it still does or cannot be verified.
-    #[serde(default)]
+    /// it still does or cannot be verified. Defaults to `true`.
+    #[serde(default = "default_verify_after_move")]
     pub verify_after_move: bool,
 }
 
@@ -445,7 +466,7 @@ impl Default for WindowPolicy {
             owned_title_prefix: None,
             visible_region: None,
             request_scale: default_request_scale(),
-            verify_after_move: false,
+            verify_after_move: default_verify_after_move(),
         }
     }
 }

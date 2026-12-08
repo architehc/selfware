@@ -185,6 +185,9 @@ workflows:
       - delegate: consensus_aggregator
         input:
           mode: "brief"
+          backend_analysis: "{{backend_analysis}}"
+          frontend_analysis: "{{frontend_analysis}}"
+          qa_analysis: "{{qa_analysis}}"
 
 state:
   fields:
@@ -208,6 +211,11 @@ state:
       description: "Areas where specialists disagreed"
       default: []
     
+    - name: task_priority
+      type: string
+      description: "Task priority level (normal, high, critical)"
+      default: "normal"
+
     - name: final_spec
       type: string
       description: "Path to consensus specification"
@@ -237,8 +245,10 @@ guardrails:
     condition:
       language: rust
       content: |
-        // For critical tasks, require consensus
-        let is_critical = args.task_priority == "critical";
-        let has_consensus = args.state.consensus_reached;
-        !is_critical || has_consensus
-    on_violation: warn
+        // Block critical workflows unless consensus_reached is explicitly true
+        if args.task_priority == "critical" {
+          args.state.consensus_reached == true
+        } else {
+          true
+        }
+    on_violation: block

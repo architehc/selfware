@@ -80,3 +80,13 @@ fn test_animation_trait_update() {
     Animation::update(&mut bar, 0.1);
     assert!(bar.progress() > 0.0);
 }
+
+#[test]
+fn test_wide_terminal_render_over_256_cols_does_not_overflow_u8() {
+    let mut bar = AnimatedProgressBar::new(1.0).with_label("构建进度");
+    bar.animation_frame = 7;
+    let area = Rect::new(0, 0, 320, 1);
+    let mut buf = Buffer::empty(area);
+    (&bar).render(area, &mut buf);
+    assert_eq!(buf[(319, 0)].symbol(), "%");
+}

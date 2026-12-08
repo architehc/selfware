@@ -490,14 +490,24 @@ impl Swarm {
             }
         };
 
-        let mut assigned = Vec::new();
+        let required_roles = task.required_roles.clone();
+        if required_roles.is_empty() {
+            tracing::warn!("No required roles declared for task {}", task_id);
+            return Vec::new();
+        }
 
-        for role in &task.required_roles.clone() {
-            // Find best idle agent for this role (tie-breaking deterministically by agent id)
+        let mut assigned = Vec::with_capacity(required_roles.len());
+        let mut chosen_ids = std::collections::HashSet::with_capacity(required_roles.len());
+
+        // Verify distinct idle candidates exist for ALL required_roles before
+        // marking any agent Working or transitioning the task to InProgress.
+        for role in &required_roles {
             let best = self
                 .agents
                 .values()
-                .filter(|a| a.role == *role && a.status == AgentStatus::Idle)
+                .filter(|a| {
+                    a.role == *role && a.status == AgentStatus::Idle && !chosen_ids.contains(&a.id)
+                })
                 .max_by(|a, b| {
                     a.trust_score
                         .partial_cmp(&b.trust_score)
@@ -505,23 +515,30 @@ impl Swarm {
                         .then_with(|| b.id.cmp(&a.id))
                 });
 
-            if let Some(agent) = best {
-                let agent_id = agent.id.clone();
-                if let Some(agent) = self.agents.get_mut(&agent_id) {
-                    agent.start_working();
-                    assigned.push(agent_id);
-                }
+            let Some(agent) = best else {
+                tracing::warn!(
+                    "Insufficient idle agents for role {:?} on task {} ({}/{} staffed)",
+                    role,
+                    task_id,
+                    assigned.len(),
+                    required_roles.len()
+                );
+                return Vec::new();
+            };
+            chosen_ids.insert(agent.id.clone());
+            assigned.push(agent.id.clone());
+        }
+
+        for agent_id in &assigned {
+            if let Some(agent) = self.agents.get_mut(agent_id) {
+                agent.start_working();
             }
         }
 
-        // Don't mark InProgress if no agents were assigned
-        if assigned.is_empty() {
-            tracing::warn!("No idle agents available for task {}", task_id);
-            return Vec::new();
+        if let Some(task) = self.active_tasks.get_mut(task_id) {
+            task.assigned_agents = assigned.clone();
+            task.status = TaskStatus::InProgress;
         }
-
-        task.assigned_agents = assigned.clone();
-        task.status = TaskStatus::InProgress;
 
         assigned
     }
@@ -573,9 +590,11 @@ impl Swarm {
                 .iter()
                 .filter(|id| task.result_success.get(*id).copied().unwrap_or(false))
                 .count();
+            let fully_staffed = task.required_roles.is_empty()
+                || task.assigned_agents.len() >= task.required_roles.len();
             task.status = match successes {
                 0 => TaskStatus::Failed,
-                n if n == task.assigned_agents.len() => TaskStatus::Completed,
+                n if n == task.assigned_agents.len() && fully_staffed => TaskStatus::Completed,
                 _ => TaskStatus::Partial,
             };
         }
@@ -652,3 +671,7 @@ impl Default for Swarm {
         Self::new()
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/orchestration/swarm/coordinator/coordinator_test.rs"]
+mod tests;

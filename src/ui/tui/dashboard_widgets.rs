@@ -245,17 +245,30 @@ impl DashboardState {
             true,
             ProcessRefreshKind::nothing().with_memory(),
         );
-        let total = sys.total_memory();
-        let used = sys.used_memory();
-        self.system_mem_total_gb = total as f64 / (1024.0 * 1024.0 * 1024.0);
-        self.system_mem_used_gb = used as f64 / (1024.0 * 1024.0 * 1024.0);
-        self.system_mem_pct = if total > 0 {
-            ((used as f64 / total as f64) * 100.0)
+        let (cg_total, cg_free, cg_rss) = sys
+            .cgroup_limits()
+            .map(|cg| (cg.total_memory, cg.free_memory, cg.rss))
+            .unwrap_or((0, 0, 0));
+        let (total_mb, avail_mb, mem_measured) = crate::engine::clamp_memory_to_cgroup(
+            sys.total_memory(),
+            sys.available_memory(),
+            sys.used_memory(),
+            cg_total,
+            cg_free,
+            cg_rss,
+        );
+        if mem_measured && total_mb > 0 {
+            let used_mb = total_mb.saturating_sub(avail_mb);
+            self.system_mem_total_gb = total_mb as f64 / 1024.0;
+            self.system_mem_used_gb = used_mb as f64 / 1024.0;
+            self.system_mem_pct = ((used_mb as f64 / total_mb as f64) * 100.0)
                 .round()
-                .clamp(0.0, 100.0) as u8
+                .clamp(0.0, 100.0) as u8;
         } else {
-            0
-        };
+            self.system_mem_total_gb = 0.0;
+            self.system_mem_used_gb = 0.0;
+            self.system_mem_pct = 0;
+        }
         let mem_snap = crate::boot::model::measure_memory_snapshot();
         if mem_snap.combined_rss_mb > 0 {
             self.process_rss_mb = mem_snap.combined_rss_mb;
@@ -294,12 +307,12 @@ impl DashboardState {
         format!("{:02}:{:02}:{:02}", hours, mins, secs)
     }
 
-    /// Add a log entry
+    /// Add a log entry (sanitized for single-line TUI display without raw ANSI/tabs/VS-16).
     pub fn log(&mut self, level: LogLevel, message: &str) {
         self.logs.push(LogEntry {
             timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
             level,
-            message: message.to_string(),
+            message: crate::ui::components::tui_safe_text(message),
         });
         // Keep only last 100 logs
         if self.logs.len() > 100 {
@@ -467,7 +480,8 @@ impl DashboardState {
 }
 
 fn truncate_for_display(input: &str, max_chars: usize) -> String {
-    input.chars().take(max_chars).collect()
+    let safe = crate::ui::components::tui_safe_text(input);
+    crate::ui::components::truncate_to_display_width(&safe, max_chars)
 }
 
 /// Thread-safe wrapper for DashboardState
@@ -524,6 +538,28 @@ impl LogLevel {
         }
     }
 
+    /// Render-boundary icon respecting `--ascii` and Linux `Noto Color Emoji` cell widths.
+    pub(crate) fn render_icon(&self) -> &'static str {
+        if crate::ui::style::is_ascii_mode() {
+            return match self {
+                LogLevel::Info => "i",
+                LogLevel::Success => "+",
+                LogLevel::Warning => "!",
+                LogLevel::Error => "x",
+                LogLevel::Debug => ".",
+            };
+        }
+        match self {
+            LogLevel::Info => "ℹ",
+            LogLevel::Success => "✓",
+            // Avoid U+26A0 (`⚠`), which Linux Fontconfig often maps to 2-col Noto Color Emoji
+            // while Ratatui measures 1 col.
+            LogLevel::Warning => "▲",
+            LogLevel::Error => "✗",
+            LogLevel::Debug => "◇",
+        }
+    }
+
     /// Get style for this level
     pub fn style(&self) -> Style {
         match self {
@@ -538,7 +574,18 @@ impl LogLevel {
 
 /// Render the status bar widget
 pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) {
-    let connection_icon = if state.connected { "●" } else { "○" };
+    let ascii = crate::ui::style::is_ascii_mode();
+    let connection_icon = if ascii {
+        if state.connected {
+            "*"
+        } else {
+            "o"
+        }
+    } else if state.connected {
+        "●"
+    } else {
+        "○"
+    };
     let connection_style = if state.connected {
         TuiPalette::success_style()
     } else {
@@ -554,11 +601,14 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
 
     // Build coordinator indicator if active
     let coordinator_spans = if state.coordinator_status.is_active {
-        let phase = &state.coordinator_status.current_phase;
+        let phase = crate::ui::components::tui_safe_text(&state.coordinator_status.current_phase);
         let workers = format!("{} workers", state.coordinator_status.active_workers);
         vec![
             Span::styled(" │ ", TuiPalette::muted_style()),
-            Span::styled("👑 ", Style::default().fg(TuiPalette::AMBER)),
+            Span::styled(
+                if ascii { "[C] " } else { "👑 " },
+                Style::default().fg(TuiPalette::AMBER),
+            ),
             Span::styled(
                 format!("Coordinator [{} | {}]", phase, workers),
                 Style::default()
@@ -571,23 +621,28 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
     };
 
     let (mode_badge, mode_style) = match state.execution_mode {
-        crate::config::ExecutionMode::Normal => {
-            ("🟢 NORMAL", Style::default().fg(TuiPalette::BLOOM))
-        }
+        crate::config::ExecutionMode::Normal => (
+            if ascii { "[NORMAL]" } else { "🟢 NORMAL" },
+            Style::default().fg(TuiPalette::BLOOM),
+        ),
         crate::config::ExecutionMode::AutoEdit => (
-            "✏️ AUTO-EDIT",
+            if ascii {
+                "[AUTO-EDIT]"
+            } else {
+                "✎ AUTO-EDIT"
+            },
             Style::default()
                 .fg(TuiPalette::AMBER)
                 .add_modifier(Modifier::BOLD),
         ),
         crate::config::ExecutionMode::Yolo => (
-            "⚡ YOLO",
+            if ascii { "[YOLO]" } else { "⚡ YOLO" },
             Style::default()
                 .fg(TuiPalette::WILT)
                 .add_modifier(Modifier::BOLD),
         ),
         crate::config::ExecutionMode::Daemon => (
-            "🔄 DAEMON",
+            if ascii { "[DAEMON]" } else { "🔄 DAEMON" },
             Style::default()
                 .fg(TuiPalette::WILT)
                 .add_modifier(Modifier::BOLD),
@@ -615,7 +670,11 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
     } else {
         "curious"
     };
-    let fox_badge = super::phi_arena::compact_fox_status_badge(fox_emotion, state.fox_tick);
+    let fox_badge = if ascii {
+        "[fox]".to_string()
+    } else {
+        super::phi_arena::compact_fox_status_badge(fox_emotion, state.fox_tick)
+    };
     let inner_w = if area.height >= 3 {
         area.width.saturating_sub(2)
     } else {
@@ -625,13 +684,14 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
     let model_label = if is_narrow {
         truncate_for_display(&state.model, 16)
     } else {
-        state.model.clone()
+        crate::ui::components::tui_safe_text(&state.model)
     };
-    let status_label = if is_narrow {
-        truncate_for_display(&state.status_message, 28)
-    } else {
-        truncate_for_display(&state.status_message, 48)
-    };
+    let status_slot_cols = if is_narrow { 20usize } else { 32usize };
+    let status_trimmed = truncate_for_display(&state.status_message, status_slot_cols);
+    let status_pad = status_slot_cols.saturating_sub(unicode_width::UnicodeWidthStr::width(
+        status_trimmed.as_str(),
+    ));
+    let status_label = format!("{status_trimmed}{}", " ".repeat(status_pad));
     let status_style = if status_lower.contains("error") || guardrail_failed {
         TuiPalette::error_style()
     } else if status_lower.contains("agent asks") || status_lower.contains("permission") {
@@ -640,11 +700,16 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
         TuiPalette::muted_style()
     };
 
+    let sep = if ascii { " | " } else { " │ " };
     let mut spans = vec![
         Span::styled(format!(" {} ", connection_icon), connection_style),
         Span::styled(
             if is_narrow {
-                "🦊 ".to_string()
+                if ascii {
+                    "[f] ".to_string()
+                } else {
+                    "🦊 ".to_string()
+                }
             } else {
                 format!("{fox_badge} ")
             },
@@ -658,16 +723,20 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
                 .fg(TuiPalette::AMBER)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" │ ", TuiPalette::muted_style()),
+        Span::styled(sep, TuiPalette::muted_style()),
         Span::styled(mode_badge, mode_style),
-        Span::styled(" │ ", TuiPalette::muted_style()),
+        Span::styled(sep, TuiPalette::muted_style()),
         Span::styled(status_label, status_style),
     ];
 
     if !state.mouse_capture_enabled {
-        spans.push(Span::styled(" │ ", TuiPalette::muted_style()));
+        spans.push(Span::styled(sep, TuiPalette::muted_style()));
         spans.push(Span::styled(
-            "🖱️ SELECT (Ctrl+M)",
+            if ascii {
+                "SELECT (Ctrl+M)"
+            } else {
+                "✦ SELECT (Ctrl+M)"
+            },
             Style::default()
                 .fg(TuiPalette::AMBER)
                 .add_modifier(Modifier::BOLD),
@@ -675,9 +744,13 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
     }
 
     if state.queued_count > 0 {
-        spans.push(Span::styled(" │ ", TuiPalette::muted_style()));
+        spans.push(Span::styled(sep, TuiPalette::muted_style()));
         spans.push(Span::styled(
-            format!("📨 {} queued", state.queued_count),
+            if ascii {
+                format!("[Q:{}]", state.queued_count)
+            } else {
+                format!("📨 {} queued", state.queued_count)
+            },
             Style::default()
                 .fg(TuiPalette::AMBER)
                 .add_modifier(Modifier::BOLD),
@@ -685,9 +758,9 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
     }
 
     if state.sandbox_enabled {
-        spans.push(Span::styled(" │ ", TuiPalette::muted_style()));
+        spans.push(Span::styled(sep, TuiPalette::muted_style()));
         spans.push(Span::styled(
-            "📦 SANDBOX",
+            if ascii { "[SANDBOX]" } else { "📦 SANDBOX" },
             Style::default()
                 .fg(TuiPalette::BLOOM)
                 .add_modifier(Modifier::BOLD),
@@ -698,20 +771,23 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
     spans.extend(coordinator_spans);
 
     if !is_narrow {
-        spans.push(Span::styled(" │ ", TuiPalette::muted_style()));
+        spans.push(Span::styled(sep, TuiPalette::muted_style()));
         spans.push(Span::styled("Tokens: ", TuiPalette::muted_style()));
         spans.push(Span::styled(
             tokens_display,
             Style::default().fg(TuiPalette::COPPER),
         ));
-        spans.push(Span::styled(" │ ", TuiPalette::muted_style()));
-        spans.push(Span::styled("⏱ ", TuiPalette::muted_style()));
+        spans.push(Span::styled(sep, TuiPalette::muted_style()));
+        spans.push(Span::styled(
+            if ascii { "T " } else { "◷ " },
+            TuiPalette::muted_style(),
+        ));
         spans.push(Span::styled(
             state.elapsed_formatted(),
             Style::default().fg(TuiPalette::SAGE),
         ));
     } else if state.tokens_used > 0 {
-        spans.push(Span::styled(" │ ", TuiPalette::muted_style()));
+        spans.push(Span::styled(sep, TuiPalette::muted_style()));
         spans.push(Span::styled(
             format!("Tok:{tokens_display}"),
             Style::default().fg(TuiPalette::COPPER),
@@ -726,10 +802,19 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
         } else {
             Style::default().fg(TuiPalette::SAGE)
         };
-        spans.push(Span::styled(" │ ", TuiPalette::muted_style()));
+        spans.push(Span::styled(sep, TuiPalette::muted_style()));
         spans.push(Span::styled(
-            if is_narrow {
-                format!("🧠 {}MB", state.process_rss_mb)
+            if is_narrow || state.system_mem_total_gb <= 0.0 {
+                if ascii {
+                    format!("MEM {}MB", state.process_rss_mb)
+                } else {
+                    format!("🧠 {}MB", state.process_rss_mb)
+                }
+            } else if ascii {
+                format!(
+                    "MEM {}MB ({}% RAM)",
+                    state.process_rss_mb, state.system_mem_pct
+                )
             } else {
                 format!(
                     "🧠 {}MB ({}% RAM)",
@@ -748,12 +833,18 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
         } else {
             Style::default().fg(TuiPalette::SAGE)
         };
-        let disk_text = if state.disk_free_gb < 10.0 {
+        let disk_text = if ascii {
+            if state.disk_free_gb < 10.0 {
+                format!("DSK {:.1}GB", state.disk_free_gb)
+            } else {
+                format!("DSK {:.0}GB", state.disk_free_gb)
+            }
+        } else if state.disk_free_gb < 10.0 {
             format!("💾 {:.1}GB", state.disk_free_gb)
         } else {
             format!("💾 {:.0}GB", state.disk_free_gb)
         };
-        spans.push(Span::styled(" │ ", TuiPalette::muted_style()));
+        spans.push(Span::styled(sep, TuiPalette::muted_style()));
         spans.push(Span::styled(disk_text, disk_style));
     }
 
@@ -763,12 +854,15 @@ pub fn render_status_bar(frame: &mut Frame, area: Rect, state: &DashboardState) 
         return;
     }
 
-    let bar_title = if area.width >= 82 {
-        " 🦊 Selfware Dashboard (Ctrl+P Palette · /tips Guide · Ctrl+G Garden · ? Keys) "
-    } else if area.width >= 56 {
-        " 🦊 Selfware Dashboard (Ctrl+P · Ctrl+G · ? Keys) "
+    let bar_icon = if ascii { "[f]" } else { "🦊" };
+    let bar_title = if area.width >= 84 {
+        format!(
+            " {bar_icon} Selfware Dashboard (Ctrl+P Palette · /tips Guide · Ctrl+G Garden · ? Keys) "
+        )
+    } else if area.width >= 58 {
+        format!(" {bar_icon} Selfware Dashboard (Ctrl+P · Ctrl+G · ? Keys) ")
     } else {
-        " 🦊 Selfware "
+        format!(" {bar_icon} Selfware ")
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -792,23 +886,25 @@ pub fn render_garden_health_pane(
     state: &DashboardState,
     focused: bool,
 ) {
+    let ascii = crate::ui::style::is_ascii_mode();
+    let g_icon = if ascii { "[G]" } else { "🌱" };
     let border_style = if focused {
         TuiPalette::title_style()
     } else {
         TuiPalette::border_style()
     };
     let title = if focused {
-        if area.width >= 64 {
-            " 🌱 Garden Health [FOCUSED · Enter/Ctrl+G: Open Garden Tree] "
-        } else if area.width >= 42 {
-            " 🌱 Garden Health [FOCUSED · Enter/Esc] "
+        if area.width >= 66 {
+            format!(" {g_icon} Garden Health [FOCUSED · Enter/Ctrl+G: Open Garden Tree] ")
+        } else if area.width >= 44 {
+            format!(" {g_icon} Garden Health [FOCUSED · Enter/Esc] ")
         } else {
-            " 🌱 Garden [FOCUSED] "
+            format!(" {g_icon} Garden [FOCUSED] ")
         }
-    } else if area.width >= 22 {
-        " 🌱 Garden Health "
+    } else if area.width >= 24 {
+        format!(" {g_icon} Garden Health ")
     } else {
-        " 🌱 Garden "
+        format!(" {g_icon} Garden ")
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -828,11 +924,11 @@ pub fn render_garden_health_pane(
 
     // Determine health stage
     let (stage, icon) = match (state.garden_health * 100.0) as u8 {
-        0..=25 => ("Wilting", "🥀"),
-        26..=50 => ("Recovering", "🌿"),
-        51..=75 => ("Growing", "🌳"),
-        76..=90 => ("Flourishing", "🌲"),
-        _ => ("Thriving", "🌸"),
+        0..=25 => ("Wilting", if ascii { "[!]" } else { "🥀" }),
+        26..=50 => ("Recovering", if ascii { "[~]" } else { "🌿" }),
+        51..=75 => ("Growing", if ascii { "[+]" } else { "🌳" }),
+        76..=90 => ("Flourishing", if ascii { "[*]" } else { "🌲" }),
+        _ => ("Thriving", if ascii { "[o]" } else { "🌸" }),
     };
 
     // Health bar
@@ -871,23 +967,27 @@ pub fn render_active_tools_pane(
     state: &DashboardState,
     focused: bool,
 ) {
+    let ascii = crate::ui::style::is_ascii_mode();
+    let t_icon = if ascii { "[T]" } else { "🔧" };
     let border_style = if focused {
         TuiPalette::title_style()
     } else {
         TuiPalette::border_style()
     };
     let title = if focused {
-        if area.width >= 76 {
-            " 🔧 Active Tools [FOCUSED · Enter: Phi Fox Arena · z: Zoom · Esc: Chat] "
-        } else if area.width >= 46 {
-            " 🔧 Active Tools [FOCUSED · Enter/z/Esc] "
+        if area.width >= 78 {
+            format!(
+                " {t_icon} Active Tools [FOCUSED · Enter: Phi Fox Arena · z: Zoom · Esc: Chat] "
+            )
+        } else if area.width >= 48 {
+            format!(" {t_icon} Active Tools [FOCUSED · Enter/z/Esc] ")
         } else {
-            " 🔧 Tools [FOCUSED] "
+            format!(" {t_icon} Tools [FOCUSED] ")
         }
-    } else if area.width >= 20 {
-        " 🔧 Active Tools "
+    } else if area.width >= 22 {
+        format!(" {t_icon} Active Tools ")
     } else {
-        " 🔧 Tools "
+        format!(" {t_icon} Tools ")
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -898,7 +998,11 @@ pub fn render_active_tools_pane(
     frame.render_widget(block, area);
 
     if state.active_tools.is_empty() {
-        let fox_badge = super::phi_arena::compact_fox_status_badge("curious", state.fox_tick);
+        let fox_badge = if ascii {
+            "[fox]".to_string()
+        } else {
+            super::phi_arena::compact_fox_status_badge("curious", state.fox_tick)
+        };
         let idle_copy = if state.connected {
             "Endpoint Connected — /fox · /survey · /endpoint · /guardrails"
         } else {
@@ -926,10 +1030,13 @@ pub fn render_active_tools_pane(
         .iter()
         .take(inner.height as usize)
         .map(|tool| {
-            // Progress dots: ●●●○○ style
             let filled = (tool.progress * 5.0) as usize;
             let empty = 5 - filled;
-            let progress_dots = format!("{}{}", "●".repeat(filled), "○".repeat(empty));
+            let progress_dots = if ascii {
+                format!("{}{}", "*".repeat(filled), ".".repeat(empty))
+            } else {
+                format!("{}{}", "●".repeat(filled), "○".repeat(empty))
+            };
 
             let elapsed = tool.elapsed().as_secs();
             let time_str = if elapsed >= 60 {
@@ -937,11 +1044,15 @@ pub fn render_active_tools_pane(
             } else {
                 format!("{}s", elapsed)
             };
+            let safe_tool_name = crate::ui::components::tui_safe_text(&tool.name);
 
             ListItem::new(Line::from(vec![
-                Span::styled("  🔧 ", Style::default().fg(TuiPalette::COPPER)),
                 Span::styled(
-                    &tool.name,
+                    format!("  {t_icon} "),
+                    Style::default().fg(TuiPalette::COPPER),
+                ),
+                Span::styled(
+                    safe_tool_name,
                     Style::default()
                         .fg(TuiPalette::AMBER)
                         .add_modifier(Modifier::BOLD),
@@ -964,6 +1075,8 @@ pub fn render_logs(frame: &mut Frame, area: Rect, state: &DashboardState) {
 
 /// Render the logs widget with explicit pane focus state and scroll support
 pub fn render_logs_pane(frame: &mut Frame, area: Rect, state: &DashboardState, focused: bool) {
+    let ascii = crate::ui::style::is_ascii_mode();
+    let l_icon = if ascii { "[L]" } else { "📜" };
     let border_style = if focused {
         TuiPalette::title_style()
     } else {
@@ -975,30 +1088,30 @@ pub fn render_logs_pane(frame: &mut Frame, area: Rect, state: &DashboardState, f
 
     let title = if focused {
         if skip > 0 {
-            if area.width >= 82 {
+            if area.width >= 84 {
                 format!(
-                    " 📜 Logs [FOCUSED · +{skip} scrolled · ↑↓/jk scroll · c/y copy · z zoom · Esc chat] "
+                    " {l_icon} Logs [FOCUSED · +{skip} scrolled · ↑↓/jk scroll · c/y copy · z zoom · Esc chat] "
                 )
-            } else if area.width >= 52 {
-                format!(" 📜 Logs [FOCUSED · +{skip} · ↑↓/jk · c/y · Esc] ")
+            } else if area.width >= 54 {
+                format!(" {l_icon} Logs [FOCUSED · +{skip} · ↑↓/jk · c/y · Esc] ")
             } else {
-                format!(" 📜 Logs [+{skip} · FOCUSED] ")
+                format!(" {l_icon} Logs [+{skip} · FOCUSED] ")
             }
-        } else if area.width >= 70 {
-            " 📜 Logs [FOCUSED · ↑↓/jk scroll · c/y copy · z zoom · Esc chat] ".to_string()
-        } else if area.width >= 44 {
-            " 📜 Logs [FOCUSED · ↑↓/jk · c/y · Esc] ".to_string()
+        } else if area.width >= 72 {
+            format!(" {l_icon} Logs [FOCUSED · ↑↓/jk scroll · c/y copy · z zoom · Esc chat] ")
+        } else if area.width >= 46 {
+            format!(" {l_icon} Logs [FOCUSED · ↑↓/jk · c/y · Esc] ")
         } else {
-            " 📜 Logs [FOCUSED] ".to_string()
+            format!(" {l_icon} Logs [FOCUSED] ")
         }
     } else if skip > 0 {
-        if area.width >= 30 {
-            format!(" 📜 Logs (+{skip} scrolled) ")
+        if area.width >= 32 {
+            format!(" {l_icon} Logs (+{skip} scrolled) ")
         } else {
-            format!(" 📜 Logs (+{skip}) ")
+            format!(" {l_icon} Logs (+{skip}) ")
         }
     } else {
-        " 📜 Logs ".to_string()
+        format!(" {l_icon} Logs ")
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1022,10 +1135,14 @@ pub fn render_logs_pane(frame: &mut Frame, area: Rect, state: &DashboardState, f
         .skip(skip)
         .take(max_logs)
         .map(|entry| {
-            let icon_span = Span::styled(format!(" {} ", entry.level.icon()), entry.level.style());
+            let icon_span = Span::styled(
+                format!(" {} ", entry.level.render_icon()),
+                entry.level.style(),
+            );
             let time_span =
                 Span::styled(format!("{} ", entry.timestamp), TuiPalette::muted_style());
-            let msg_span = Span::styled(&entry.message, entry.level.style());
+            let safe_msg = crate::ui::components::tui_safe_text(&entry.message);
+            let msg_span = Span::styled(safe_msg, entry.level.style());
 
             ListItem::new(Line::from(vec![icon_span, time_span, msg_span]))
         })
@@ -1043,7 +1160,10 @@ pub fn render_help_overlay(frame: &mut Frame, area: Rect) {
 /// Render keyboard help overlay with vertical scroll offset for short terminals
 pub fn render_help_overlay_scrolled(frame: &mut Frame, area: Rect, scroll: usize) {
     let shortcuts = [
-        ("Enter", "Send message (or queue while agent runs)"),
+        (
+            "Enter / S-Enter",
+            "Send message (Shift+Enter/Alt+Enter/Ctrl+J for newline)",
+        ),
         ("Ctrl+P / /tips", "Command Palette · Tips & Tricks Playbook"),
         ("Ctrl+G", "Open / zoom interactive Garden View"),
         ("Ctrl+F", "Open Phi Fox Arena & Meta-Agent Hub"),
@@ -1092,16 +1212,21 @@ pub fn render_help_overlay_scrolled(frame: &mut Frame, area: Rect, scroll: usize
     let max_scroll = shortcuts.len().saturating_sub(probe_inner_h.max(1));
     let effective_scroll = scroll.min(max_scroll);
 
-    let title = if max_scroll > 0 {
-        if width >= 62 {
-            format!(" ❓ Keyboard Shortcuts (↑/↓ scroll +{effective_scroll} · Esc/? close) ")
-        } else {
-            " ❓ Shortcuts (↑/↓ · Esc) ".to_string()
-        }
-    } else if width >= 54 {
-        " ❓ Keyboard Shortcuts & Tips (Esc or ? to close) ".to_string()
+    let h_icon = if crate::ui::style::is_ascii_mode() {
+        "[?]"
     } else {
-        " ❓ Shortcuts (Esc/?) ".to_string()
+        "❓"
+    };
+    let title = if max_scroll > 0 {
+        if width >= 64 {
+            format!(" {h_icon} Keyboard Shortcuts (↑/↓ scroll +{effective_scroll} · Esc/? close) ")
+        } else {
+            format!(" {h_icon} Shortcuts (↑/↓ · Esc) ")
+        }
+    } else if width >= 56 {
+        format!(" {h_icon} Keyboard Shortcuts & Tips (Esc or ? to close) ")
+    } else {
+        format!(" {h_icon} Shortcuts (Esc/?) ")
     };
 
     let block = Block::default()
@@ -1199,10 +1324,11 @@ fn permission_modal_rows(
         .add_modifier(Modifier::BOLD);
     let mut top: Vec<Line<'static>> = Vec::new();
 
+    let safe_tool_name = crate::ui::components::tui_safe_text(&prompt.tool_name);
     top.push(Line::from(vec![
         Span::styled("Tool: ", TuiPalette::muted_style()),
         Span::styled(
-            prompt.tool_name.clone(),
+            safe_tool_name.clone(),
             Style::default()
                 .fg(TuiPalette::PARCHMENT)
                 .add_modifier(Modifier::BOLD),
@@ -1271,7 +1397,7 @@ fn permission_modal_rows(
         None => {}
     }
     if prompt.allow_always {
-        let text = format!(" always allow {} (session)   ", prompt.tool_name);
+        let text = format!(" always allow {safe_tool_name} (session)   ");
         footer.push(Line::from(vec![
             Span::styled("[a]", key_style),
             Span::raw(text),

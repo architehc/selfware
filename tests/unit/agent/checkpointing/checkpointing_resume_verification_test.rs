@@ -393,3 +393,102 @@ async fn persisted_call_shapes_are_bounded_and_keep_the_slowest_decode_sample() 
     assert_eq!(after.decode_tok_per_sec, before.decode_tok_per_sec);
     assert_eq!(after.prompt_tokens, before.prompt_tokens);
 }
+
+#[tokio::test]
+async fn trailing_compile_only_or_out_of_scope_check_earns_no_resume_credit() {
+    let fake_home = tempfile::tempdir().unwrap();
+    let env = crate::test_support::EnvGuard::capture(&["HOME"]);
+    env.set("HOME", fake_home.path().as_os_str());
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("pkg").join("foo.go");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "package pkg\nfunc Foo() {}\n").unwrap();
+
+    let server = MockLlmServer::builder().with_response("done").build().await;
+    let endpoint = format!("{}/v1", server.url());
+
+    // Build a checkpoint whose mutation #1 was NOT yet verified (`last_successful = 0`),
+    // followed by trailing `go test -c ./...` (compile-only, skips running tests)
+    // and an out-of-scope `cargo test --manifest-path /other/Cargo.toml`.
+    let mut prior = Agent::new(crate::test_support::mock_agent_config(&endpoint))
+        .await
+        .unwrap();
+    let mut cp = TaskCheckpoint::new(
+        "compile-only-resume".to_string(),
+        "fix pkg/foo.go and run tests".to_string(),
+    );
+    cp.set_messages(vec![Message::user(
+        "fix pkg/foo.go and run tests".to_string(),
+    )]);
+    cp.log_tool_call(ToolCallLog {
+        timestamp: Utc::now(),
+        tool_name: "file_write".to_string(),
+        arguments: serde_json::json!({
+            "path": file.to_string_lossy(),
+            "content": "package pkg\nfunc Foo() {}\n"
+        })
+        .to_string(),
+        result: Some("ok".to_string()),
+        success: true,
+        duration_ms: Some(1),
+    });
+    cp.log_tool_call(ToolCallLog {
+        timestamp: Utc::now(),
+        tool_name: "shell_exec".to_string(),
+        arguments: serde_json::json!({
+            "command": "go test -c ./...",
+            "cwd": workspace.path().to_string_lossy()
+        })
+        .to_string(),
+        result: Some(
+            serde_json::json!({
+                "exit_code": 0,
+                "stdout": "",
+                "stderr": "",
+                "truncated": false
+            })
+            .to_string(),
+        ),
+        success: true,
+        duration_ms: Some(10),
+    });
+    let outside_dir = tempfile::tempdir().unwrap();
+    cp.log_tool_call(ToolCallLog {
+        timestamp: Utc::now(),
+        tool_name: "shell_exec".to_string(),
+        arguments: serde_json::json!({
+            "command": "cargo test",
+            "cwd": outside_dir.path().to_string_lossy()
+        })
+        .to_string(),
+        result: Some(
+            serde_json::json!({
+                "exit_code": 0,
+                "stdout": "running 2 tests\ntest result: ok. 2 passed; 0 failed; 0 ignored",
+                "stderr": "",
+                "truncated": false
+            })
+            .to_string(),
+        ),
+        success: true,
+        duration_ms: Some(10),
+    });
+    prior.current_checkpoint = Some(cp);
+    prior.mutation_sequence = 1;
+    prior.last_successful_verification_mutation_sequence = 0;
+    let saved = prior.to_checkpoint("compile-only-resume", "fix pkg/foo.go and run tests");
+    save_under_fake_home(fake_home.path(), &saved);
+
+    let agent = Agent::resume(
+        crate::test_support::mock_agent_config(&endpoint),
+        "compile-only-resume",
+    )
+    .await
+    .unwrap();
+    assert_eq!(agent.mutation_sequence, 1);
+    assert_eq!(
+        agent.last_successful_verification_mutation_sequence, 0,
+        "compile-only `go test -c` and out-of-scope `cargo test` must not earn verification credit on resume"
+    );
+    server.stop().await;
+}

@@ -55,7 +55,7 @@ use super::k_quants::row_byte_size;
 /// [`MetalLifecycleGuard::pause_gpu_for_background`] for in-flight Metal
 /// command buffers to complete before returning control to iOS background
 /// lifecycle callbacks.
-const MAX_BACKGROUND_DRAIN_WAIT: Duration = Duration::from_millis(150);
+const MAX_BACKGROUND_DRAIN_WAIT: Duration = Duration::from_millis(500);
 
 /// Typed error returned when Metal GPU command submission is blocked by the
 /// application lifecycle guard (for example, while an iOS app is transitioning
@@ -485,6 +485,23 @@ pub fn kv_q2_rot_head_bytes(head_dim: usize) -> usize {
     head_dim.div_ceil(64).saturating_mul(18)
 }
 
+/// Map a sub-byte compressed [`crate::engine::kv_cache::KvPrecision`] to its
+/// Metal MSL `kv_mode` discriminant (`0 = RotatedQ4_0`, `1 = RotatedQ4K2V`,
+/// `2 = RotatedQ2_0`, `3 = GsqQ4_0`), or `None` for non-compressed / dedicated-kernel formats.
+#[inline]
+pub fn metal_compressed_kv_mode(precision: crate::engine::kv_cache::KvPrecision) -> Option<u32> {
+    use crate::engine::kv_cache::KvPrecision;
+    match precision {
+        KvPrecision::RotatedQ4_0 => Some(0),
+        KvPrecision::RotatedQ4K2V => Some(1),
+        KvPrecision::RotatedQ2_0 => Some(2),
+        KvPrecision::GsqQ4_0 => Some(3),
+        KvPrecision::F32 | KvPrecision::F16 | KvPrecision::Q8_0 | KvPrecision::TurboQuantK3V2 => {
+            None
+        }
+    }
+}
+
 /// Compute exact row byte length for any quantization type supported by Metal.
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
 pub(crate) fn metal_row_byte_size(qtype: GgmlType, in_cols: usize) -> Result<usize> {
@@ -875,11 +892,28 @@ fn validate_flash_attn_decode(
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
+#[allow(dead_code)]
 fn validate_kv_write_q4_rot(
     n_head_kv: usize,
     head_dim: usize,
     kv_capacity: usize,
 ) -> Result<(usize, usize)> {
+    let (padded, rot, _) = validate_kv_write_compressed(
+        crate::engine::kv_cache::KvPrecision::RotatedQ4_0,
+        n_head_kv,
+        head_dim,
+        kv_capacity,
+    )?;
+    Ok((padded, rot))
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+fn validate_kv_write_compressed(
+    precision: crate::engine::kv_cache::KvPrecision,
+    n_head_kv: usize,
+    head_dim: usize,
+    kv_capacity: usize,
+) -> Result<(usize, usize, u32)> {
     ensure!(
         n_head_kv > 0,
         "Metal kv_write_q4_rot requires n_head_kv > 0"
@@ -892,9 +926,12 @@ fn validate_kv_write_q4_rot(
         kv_capacity > 0,
         "Metal kv_write_q4_rot requires kv_capacity > 0"
     );
-    let padded_head_dim = head_dim.div_ceil(32) * 32;
-    let rot_block_size = crate::engine::kv_cache::KvPrecision::rotation_block_size(head_dim);
-    Ok((padded_head_dim, rot_block_size))
+    let kv_mode = metal_compressed_kv_mode(precision).ok_or_else(|| {
+        anyhow::anyhow!("Metal compressed KV kernel requires GSQ or TurboQuant/Rotated KvPrecision, got {precision}")
+    })?;
+    let padded_head_dim = precision.padded_head_dim(head_dim);
+    let rot_block_size = precision.rotation_block_size_for(head_dim);
+    Ok((padded_head_dim, rot_block_size, kv_mode))
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
@@ -1081,19 +1118,19 @@ mod imp {
 
     use super::{
         align_threadgroup_mem_16, enter_command_buffer_scope, is_gpu_backgrounded,
-        kv_q2_rot_head_bytes, kv_q4_rot_head_bytes, kv_turboquant_k3_head_bytes,
-        validate_bonsai_full_attn, validate_dense_scalar_qtype, validate_f16_buf_slice,
-        validate_f32_buf_slice, validate_flash_attn_decode, validate_gate_mul, validate_gdn_conv1d,
-        validate_gdn_recurrent, validate_gemma3_qkv_prep, validate_hadamard,
-        validate_kv_write_q4_rot, validate_kv_write_turboquant_k3v2, validate_lfm3_head_gate,
-        validate_lfm3_qkv_prep, validate_lfm3_shortconv, validate_matvec_geometry,
-        validate_moe_weighted_sum, validate_multi_token_geometry, validate_rmsnorm,
-        validate_situ_glu_batch, validate_u8_buf_slice, MetalDeviceInfo, MetalLifecycleError,
-        MetalMatvecJob, MetalPod,
+        kv_q2_rot_head_bytes, kv_turboquant_k3_head_bytes, validate_bonsai_full_attn,
+        validate_dense_scalar_qtype, validate_f16_buf_slice, validate_f32_buf_slice,
+        validate_flash_attn_decode, validate_gate_mul, validate_gdn_conv1d, validate_gdn_recurrent,
+        validate_gemma3_qkv_prep, validate_hadamard, validate_kv_write_compressed,
+        validate_kv_write_turboquant_k3v2, validate_lfm3_head_gate, validate_lfm3_qkv_prep,
+        validate_lfm3_shortconv, validate_matvec_geometry, validate_moe_weighted_sum,
+        validate_multi_token_geometry, validate_rmsnorm, validate_situ_glu_batch,
+        validate_u8_buf_slice, MetalDeviceInfo, MetalLifecycleError, MetalMatvecJob, MetalPod,
     };
     use crate::engine::gguf_preflight::GgmlType;
     use crate::engine::iq_lowbit::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3XXS_GRID};
     use crate::engine::k_quants::IQ3S_GRID;
+    use crate::engine::kv_cache::KvPrecision;
 
     // ------------------------------------------------------------------------
     // Raw macOS Framework / libobjc FFI declarations (zero external crates)
@@ -1719,6 +1756,10 @@ mod imp {
         logit_softcap: f32,
         inv_logit_softcap: f32,
         has_gate: u32,
+        kv_mode: u32,
+        _pad0: u32,
+        _pad1: u32,
+        _pad2: u32,
     }
 
     #[repr(C)]
@@ -1730,7 +1771,7 @@ mod imp {
         rot_block_size: u32,
         pos: u32,
         kv_capacity: u32,
-        _pad0: u32,
+        kv_mode: u32,
         _pad1: u32,
     }
 
@@ -1753,6 +1794,8 @@ mod imp {
         norm_weight_offset: f32,
         q_norm_type: u32,
         k_norm_type: u32,
+        kv_mode: u32,
+        _pad: u32,
     }
 
     #[repr(C)]
@@ -1799,7 +1842,7 @@ mod imp {
         rms_eps: f32,
         q_norm_type: u32,
         k_norm_type: u32,
-        _pad: u32,
+        kv_mode: u32,
     }
 
     #[repr(C)]
@@ -2419,6 +2462,111 @@ mod imp {
                     sels.set_bytes_length_at_index,
                     (&params as *const RmsNormParams).cast::<c_void>(),
                     std::mem::size_of::<RmsNormParams>(),
+                    3,
+                );
+                msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
+            }
+            self.dispatches += 1;
+            Ok(())
+        }
+
+        /// Encode batched `out[t*dim + i] = x[t*dim + i] * rsqrt(mean(x_t^2) + eps) * weight[i]`
+        /// across `batch_size` contiguous tokens in ONE threadgroup-grid dispatch.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_rmsnorm_region_batch(
+            &mut self,
+            x: &MetalBuffer,
+            x_byte_offset: usize,
+            weight_region: &MetalWeightRegion,
+            weight_byte_offset: usize,
+            weight_qtype: GgmlType,
+            out: &MetalBuffer,
+            out_byte_offset: usize,
+            dim: usize,
+            batch_size: usize,
+            eps: f32,
+        ) -> Result<()> {
+            if batch_size == 0 {
+                return Ok(());
+            }
+            validate_rmsnorm(dim, dim, dim, eps)?;
+            let total_elems = batch_size
+                .checked_mul(dim)
+                .ok_or_else(|| anyhow!("rmsnorm_region_batch element count overflow"))?;
+            let (weight_type, elem_bytes) =
+                validate_dense_scalar_qtype(weight_qtype, "rmsnorm_region_batch")?;
+            validate_f32_buf_slice(
+                x.byte_len(),
+                x_byte_offset,
+                total_elems,
+                "rmsnorm_region_batch x",
+            )?;
+            validate_f32_buf_slice(
+                out.byte_len(),
+                out_byte_offset,
+                total_elems,
+                "rmsnorm_region_batch out",
+            )?;
+            let w_bytes = dim
+                .checked_mul(elem_bytes)
+                .ok_or_else(|| anyhow!("rmsnorm_region_batch weight byte length overflow"))?;
+            let (w_buf, local_w_off) = weight_region.resolve_slice(weight_byte_offset, w_bytes)?;
+            let enc = self
+                .encoder
+                .as_ref()
+                .ok_or_else(|| anyhow!("MetalBatchEncoder already finalized"))?
+                .as_ptr();
+            let params = RmsNormRegionParams {
+                weight_byte_offset: local_w_off,
+                dim: u32::try_from(dim).context("rmsnorm_region_batch dim exceeds u32::MAX")?,
+                eps,
+                weight_type,
+                _pad: 0,
+            };
+            let sels = &self.backend.sels;
+            let grid = MtlSize {
+                width: batch_size,
+                height: 1,
+                depth: 1,
+            };
+            let tg = MtlSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            };
+            // SAFETY: Retained Metal handles and validated bounds.
+            unsafe {
+                msg_void_1id(
+                    enc,
+                    sels.set_compute_pipeline_state,
+                    self.backend.pso_rmsnorm_region.as_ptr(),
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    x.as_mtl_ptr(),
+                    x_byte_offset,
+                    0,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    w_buf.as_mtl_ptr(),
+                    0,
+                    1,
+                );
+                msg_void_buf_off_idx(
+                    enc,
+                    sels.set_buffer_offset_at_index,
+                    out.as_mtl_ptr(),
+                    out_byte_offset,
+                    2,
+                );
+                msg_void_bytes_len_idx(
+                    enc,
+                    sels.set_bytes_length_at_index,
+                    (&params as *const RmsNormRegionParams).cast::<c_void>(),
+                    std::mem::size_of::<RmsNormRegionParams>(),
                     3,
                 );
                 msg_void_dispatch(enc, sels.dispatch_threadgroups, grid, tg);
@@ -4097,6 +4245,10 @@ mod imp {
                     0.0
                 },
                 has_gate: u32::from(has_gate),
+                kv_mode: 0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             };
             let tg_mem_bytes = align_threadgroup_mem_16(
                 (8 * head_dim + 16) * std::mem::size_of::<f32>(),
@@ -4184,18 +4336,61 @@ mod imp {
             pos: usize,
             kv_capacity: usize,
         ) -> Result<()> {
-            let (padded_head_dim, rot_block_size) =
-                validate_kv_write_q4_rot(n_head_kv, head_dim, kv_capacity)?;
+            self.encode_kv_write_compressed(
+                KvPrecision::RotatedQ4_0,
+                k_cur,
+                k_cur_byte_offset,
+                v_cur,
+                v_cur_byte_offset,
+                k_cache_q4,
+                k_cache_q4_byte_offset,
+                v_cache_q4,
+                v_cache_q4_byte_offset,
+                n_head_kv,
+                head_dim,
+                pos,
+                kv_capacity,
+            )
+        }
+
+        /// Encode GPU KV write for any sub-byte compressed [`KvPrecision`]
+        /// ([`KvPrecision::GsqQ4_0`], [`KvPrecision::RotatedQ4_0`],
+        /// [`KvPrecision::RotatedQ4K2V`], [`KvPrecision::RotatedQ2_0`]).
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_kv_write_compressed(
+            &mut self,
+            precision: KvPrecision,
+            k_cur: &MetalBuffer,
+            k_cur_byte_offset: usize,
+            v_cur: &MetalBuffer,
+            v_cur_byte_offset: usize,
+            k_cache_q4: &MetalBuffer,
+            k_cache_q4_byte_offset: usize,
+            v_cache_q4: &MetalBuffer,
+            v_cache_q4_byte_offset: usize,
+            n_head_kv: usize,
+            head_dim: usize,
+            pos: usize,
+            kv_capacity: usize,
+        ) -> Result<()> {
+            let (padded_head_dim, rot_block_size, kv_mode) =
+                validate_kv_write_compressed(precision, n_head_kv, head_dim, kv_capacity)?;
             let kv_elems = n_head_kv
                 .checked_mul(head_dim)
                 .ok_or_else(|| anyhow!("kv_write_q4_rot kv size overflow"))?;
             let slot = pos % kv_capacity;
-            let head_bytes = kv_q4_rot_head_bytes(head_dim);
-            let min_cache_bytes = slot
+            let k_head_bytes = precision.k_bytes_per_head_vec(head_dim);
+            let v_head_bytes = precision.v_bytes_per_head_vec(head_dim);
+            let min_k_cache_bytes = slot
                 .checked_add(1)
                 .and_then(|s| s.checked_mul(n_head_kv))
-                .and_then(|n| n.checked_mul(head_bytes))
-                .ok_or_else(|| anyhow!("kv_write_q4_rot cache byte size overflow"))?;
+                .and_then(|n| n.checked_mul(k_head_bytes))
+                .ok_or_else(|| anyhow!("kv_write_q4_rot K cache byte size overflow"))?;
+            let min_v_cache_bytes = slot
+                .checked_add(1)
+                .and_then(|s| s.checked_mul(n_head_kv))
+                .and_then(|n| n.checked_mul(v_head_bytes))
+                .ok_or_else(|| anyhow!("kv_write_q4_rot V cache byte size overflow"))?;
 
             validate_f32_buf_slice(
                 k_cur.byte_len(),
@@ -4212,13 +4407,13 @@ mod imp {
             validate_u8_buf_slice(
                 k_cache_q4.byte_len(),
                 k_cache_q4_byte_offset,
-                min_cache_bytes,
+                min_k_cache_bytes,
                 "kv_write_q4_rot k_cache_q4",
             )?;
             validate_u8_buf_slice(
                 v_cache_q4.byte_len(),
                 v_cache_q4_byte_offset,
-                min_cache_bytes,
+                min_v_cache_bytes,
                 "kv_write_q4_rot v_cache_q4",
             )?;
 
@@ -4236,7 +4431,7 @@ mod imp {
                     .context("rot_block_size exceeds u32::MAX")?,
                 pos: u32::try_from(pos).context("pos exceeds u32::MAX")?,
                 kv_capacity: u32::try_from(kv_capacity).context("kv_capacity exceeds u32::MAX")?,
-                _pad0: 0,
+                kv_mode,
                 _pad1: 0,
             };
             let tg_threads = padded_head_dim.clamp(32, 256);
@@ -4335,6 +4530,66 @@ mod imp {
             kv_capacity: usize,
             rms_eps: f32,
         ) -> Result<()> {
+            self.encode_bonsai_qkv_prep_and_kv_write_compressed(
+                KvPrecision::RotatedQ4_0,
+                q_full,
+                q_full_byte_offset,
+                k,
+                k_byte_offset,
+                v,
+                v_byte_offset,
+                weights_region,
+                q_norm_byte_offset,
+                q_norm_qtype,
+                k_norm_byte_offset,
+                k_norm_qtype,
+                k_cache_q4,
+                k_cache_q4_byte_offset,
+                v_cache_q4,
+                v_cache_q4_byte_offset,
+                n_head,
+                n_kv_heads,
+                head_dim,
+                rope_dim,
+                rope_freq_base,
+                pos,
+                kv_capacity,
+                rms_eps,
+            )
+        }
+
+        /// Encode Bonsai-27B Q/K RMSNorm + partial NeoX RoPE fused with direct
+        /// GPU KV write into any sub-byte compressed [`KvPrecision`]
+        /// ([`KvPrecision::GsqQ4_0`], [`KvPrecision::RotatedQ4_0`],
+        /// [`KvPrecision::RotatedQ4K2V`], [`KvPrecision::RotatedQ2_0`]).
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_bonsai_qkv_prep_and_kv_write_compressed(
+            &mut self,
+            precision: KvPrecision,
+            q_full: &MetalBuffer,
+            q_full_byte_offset: usize,
+            k: &MetalBuffer,
+            k_byte_offset: usize,
+            v: &MetalBuffer,
+            v_byte_offset: usize,
+            weights_region: &MetalWeightRegion,
+            q_norm_byte_offset: usize,
+            q_norm_qtype: GgmlType,
+            k_norm_byte_offset: usize,
+            k_norm_qtype: GgmlType,
+            k_cache_q4: &MetalBuffer,
+            k_cache_q4_byte_offset: usize,
+            v_cache_q4: &MetalBuffer,
+            v_cache_q4_byte_offset: usize,
+            n_head: usize,
+            n_kv_heads: usize,
+            head_dim: usize,
+            rope_dim: usize,
+            rope_freq_base: f32,
+            pos: usize,
+            kv_capacity: usize,
+            rms_eps: f32,
+        ) -> Result<()> {
             validate_bonsai_full_attn(
                 n_head,
                 n_kv_heads,
@@ -4343,8 +4598,8 @@ mod imp {
                 rope_freq_base,
                 rms_eps,
             )?;
-            let (padded_head_dim, rot_block_size) =
-                validate_kv_write_q4_rot(n_kv_heads, head_dim, kv_capacity)?;
+            let (padded_head_dim, rot_block_size, kv_mode) =
+                validate_kv_write_compressed(precision, n_kv_heads, head_dim, kv_capacity)?;
             let (q_norm_type, q_norm_elem_bytes) =
                 validate_dense_scalar_qtype(q_norm_qtype, "bonsai_qkv_prep_q4_rot q_norm")?;
             let (k_norm_type, k_norm_elem_bytes) =
@@ -4358,12 +4613,18 @@ mod imp {
                 .checked_mul(head_dim)
                 .ok_or_else(|| anyhow!("bonsai_qkv_prep_q4_rot kv size overflow"))?;
             let slot = pos % kv_capacity;
-            let head_bytes = kv_q4_rot_head_bytes(head_dim);
-            let min_cache_bytes = slot
+            let k_head_bytes = precision.k_bytes_per_head_vec(head_dim);
+            let v_head_bytes = precision.v_bytes_per_head_vec(head_dim);
+            let min_k_cache_bytes = slot
                 .checked_add(1)
                 .and_then(|s| s.checked_mul(n_kv_heads))
-                .and_then(|n| n.checked_mul(head_bytes))
-                .ok_or_else(|| anyhow!("bonsai_qkv_prep_q4_rot kv_cache size overflow"))?;
+                .and_then(|n| n.checked_mul(k_head_bytes))
+                .ok_or_else(|| anyhow!("bonsai_qkv_prep_q4_rot K cache size overflow"))?;
+            let min_v_cache_bytes = slot
+                .checked_add(1)
+                .and_then(|s| s.checked_mul(n_kv_heads))
+                .and_then(|n| n.checked_mul(v_head_bytes))
+                .ok_or_else(|| anyhow!("bonsai_qkv_prep_q4_rot V cache size overflow"))?;
 
             validate_f32_buf_slice(
                 q_full.byte_len(),
@@ -4386,13 +4647,13 @@ mod imp {
             validate_u8_buf_slice(
                 k_cache_q4.byte_len(),
                 k_cache_q4_byte_offset,
-                min_cache_bytes,
+                min_k_cache_bytes,
                 "bonsai_qkv_prep_q4_rot k_cache_q4",
             )?;
             validate_u8_buf_slice(
                 v_cache_q4.byte_len(),
                 v_cache_q4_byte_offset,
-                min_cache_bytes,
+                min_v_cache_bytes,
                 "bonsai_qkv_prep_q4_rot v_cache_q4",
             )?;
 
@@ -4439,6 +4700,8 @@ mod imp {
                 norm_weight_offset: 0.0,
                 q_norm_type,
                 k_norm_type,
+                kv_mode,
+                _pad: 0,
             };
 
             let tg_threads = padded_head_dim.clamp(32, 256);
@@ -4558,6 +4821,53 @@ mod imp {
             logit_softcap: f32,
             has_gate: bool,
         ) -> Result<()> {
+            self.encode_flash_attn_decode_compressed(
+                KvPrecision::RotatedQ4_0,
+                q,
+                q_byte_offset,
+                k_cache_q4,
+                k_cache_q4_byte_offset,
+                v_cache_q4,
+                v_cache_q4_byte_offset,
+                attn_out,
+                attn_out_byte_offset,
+                n_head,
+                n_head_kv,
+                head_dim,
+                start_pos,
+                end_pos,
+                kv_capacity,
+                scale,
+                logit_softcap,
+                has_gate,
+            )
+        }
+
+        /// Encode GPU FlashAttention-2 decode directly over any sub-byte
+        /// compressed [`KvPrecision`] (`GsqQ4_0`, `RotatedQ4_0`, `RotatedQ4K2V`,
+        /// `RotatedQ2_0`) across `start_pos..end_pos`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_flash_attn_decode_compressed(
+            &mut self,
+            precision: KvPrecision,
+            q: &MetalBuffer,
+            q_byte_offset: usize,
+            k_cache_q4: &MetalBuffer,
+            k_cache_q4_byte_offset: usize,
+            v_cache_q4: &MetalBuffer,
+            v_cache_q4_byte_offset: usize,
+            attn_out: &MetalBuffer,
+            attn_out_byte_offset: usize,
+            n_head: usize,
+            n_head_kv: usize,
+            head_dim: usize,
+            start_pos: usize,
+            end_pos: usize,
+            kv_capacity: usize,
+            scale: f32,
+            logit_softcap: f32,
+            has_gate: bool,
+        ) -> Result<()> {
             validate_flash_attn_decode(
                 n_head,
                 n_head_kv,
@@ -4569,8 +4879,8 @@ mod imp {
                 logit_softcap,
                 "flash_attn_decode_q4_rot",
             )?;
-            let (padded_head_dim, rot_block_size) =
-                validate_kv_write_q4_rot(n_head_kv, head_dim, kv_capacity)?;
+            let (padded_head_dim, rot_block_size, kv_mode) =
+                validate_kv_write_compressed(precision, n_head_kv, head_dim, kv_capacity)?;
             let out_elems = n_head
                 .checked_mul(head_dim)
                 .ok_or_else(|| anyhow!("flash_attn_decode_q4_rot out size overflow"))?;
@@ -4582,11 +4892,16 @@ mod imp {
                 out_elems
             };
             let min_slots = end_pos.min(kv_capacity);
-            let head_bytes = kv_q4_rot_head_bytes(head_dim);
-            let kv_bytes = min_slots
+            let k_head_bytes = precision.k_bytes_per_head_vec(head_dim);
+            let v_head_bytes = precision.v_bytes_per_head_vec(head_dim);
+            let k_kv_bytes = min_slots
                 .checked_mul(n_head_kv)
-                .and_then(|n| n.checked_mul(head_bytes))
-                .ok_or_else(|| anyhow!("flash_attn_decode_q4_rot kv_cache size overflow"))?;
+                .and_then(|n| n.checked_mul(k_head_bytes))
+                .ok_or_else(|| anyhow!("flash_attn_decode_q4_rot K cache size overflow"))?;
+            let v_kv_bytes = min_slots
+                .checked_mul(n_head_kv)
+                .and_then(|n| n.checked_mul(v_head_bytes))
+                .ok_or_else(|| anyhow!("flash_attn_decode_q4_rot V cache size overflow"))?;
 
             validate_f32_buf_slice(
                 q.byte_len(),
@@ -4597,13 +4912,13 @@ mod imp {
             validate_u8_buf_slice(
                 k_cache_q4.byte_len(),
                 k_cache_q4_byte_offset,
-                kv_bytes,
+                k_kv_bytes,
                 "flash_attn_decode_q4_rot k_cache_q4",
             )?;
             validate_u8_buf_slice(
                 v_cache_q4.byte_len(),
                 v_cache_q4_byte_offset,
-                kv_bytes,
+                v_kv_bytes,
                 "flash_attn_decode_q4_rot v_cache_q4",
             )?;
             validate_f32_buf_slice(
@@ -4637,6 +4952,10 @@ mod imp {
                     0.0
                 },
                 has_gate: u32::from(has_gate),
+                kv_mode,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             };
             let tg_mem_bytes = align_threadgroup_mem_16(
                 (8 * padded_head_dim + 16) * std::mem::size_of::<f32>(),
@@ -4815,6 +5134,10 @@ mod imp {
                     0.0
                 },
                 has_gate: u32::from(has_gate),
+                kv_mode: 0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             };
             let tg_mem_bytes = align_threadgroup_mem_16(
                 (8 * padded_head_dim + 16) * std::mem::size_of::<f32>(),
@@ -4914,7 +5237,71 @@ mod imp {
             kv_capacity: usize,
             rms_eps: f32,
         ) -> Result<()> {
-            self.encode_bonsai_qkv_prep_and_kv_write_q4_rot(
+            self.encode_bonsai_full_attn_step_compressed(
+                KvPrecision::RotatedQ4_0,
+                q_full,
+                q_full_byte_offset,
+                k,
+                k_byte_offset,
+                v,
+                v_byte_offset,
+                weights_region,
+                q_norm_byte_offset,
+                q_norm_qtype,
+                k_norm_byte_offset,
+                k_norm_qtype,
+                k_cache_q4,
+                k_cache_q4_byte_offset,
+                v_cache_q4,
+                v_cache_q4_byte_offset,
+                attn_out,
+                attn_out_byte_offset,
+                n_head,
+                n_kv_heads,
+                head_dim,
+                rope_dim,
+                rope_freq_base,
+                pos,
+                kv_capacity,
+                rms_eps,
+            )
+        }
+
+        /// Encode the complete Bonsai-27B single-token Full Attention step
+        /// backed by any sub-byte compressed [`KvPrecision`] (`GsqQ4_0`,
+        /// `RotatedQ4_0`, `RotatedQ4K2V`, `RotatedQ2_0`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_bonsai_full_attn_step_compressed(
+            &mut self,
+            precision: KvPrecision,
+            q_full: &MetalBuffer,
+            q_full_byte_offset: usize,
+            k: &MetalBuffer,
+            k_byte_offset: usize,
+            v: &MetalBuffer,
+            v_byte_offset: usize,
+            weights_region: &MetalWeightRegion,
+            q_norm_byte_offset: usize,
+            q_norm_qtype: GgmlType,
+            k_norm_byte_offset: usize,
+            k_norm_qtype: GgmlType,
+            k_cache_q4: &MetalBuffer,
+            k_cache_q4_byte_offset: usize,
+            v_cache_q4: &MetalBuffer,
+            v_cache_q4_byte_offset: usize,
+            attn_out: &MetalBuffer,
+            attn_out_byte_offset: usize,
+            n_head: usize,
+            n_kv_heads: usize,
+            head_dim: usize,
+            rope_dim: usize,
+            rope_freq_base: f32,
+            pos: usize,
+            kv_capacity: usize,
+            rms_eps: f32,
+        ) -> Result<()> {
+            self.encode_bonsai_qkv_prep_and_kv_write_compressed(
+                precision,
                 q_full,
                 q_full_byte_offset,
                 k,
@@ -4944,7 +5331,8 @@ mod imp {
                 .checked_add(1)
                 .ok_or_else(|| anyhow!("bonsai_full_attn_step_q4_rot pos overflow"))?;
             let start_pos = end_pos.saturating_sub(kv_capacity);
-            self.encode_flash_attn_decode_q4_rot(
+            self.encode_flash_attn_decode_compressed(
+                precision,
                 q_full,
                 q_full_byte_offset,
                 k_cache_q4,
@@ -5003,6 +5391,74 @@ mod imp {
             unit_offset_norm: bool,
             use_q4_rot: bool,
         ) -> Result<()> {
+            let prec = if use_q4_rot {
+                KvPrecision::RotatedQ4_0
+            } else {
+                KvPrecision::F16
+            };
+            self.encode_gemma3_qkv_prep_and_kv_write_precision(
+                prec,
+                q,
+                q_byte_offset,
+                k,
+                k_byte_offset,
+                v,
+                v_byte_offset,
+                weights_region,
+                q_norm_byte_offset,
+                q_norm_qtype,
+                k_norm_byte_offset,
+                k_norm_qtype,
+                k_cache,
+                k_cache_byte_offset,
+                v_cache,
+                v_cache_byte_offset,
+                n_head,
+                n_head_kv,
+                head_dim,
+                rope_dim,
+                rope_theta,
+                rope_scaling_factor,
+                pos,
+                kv_capacity,
+                rms_eps,
+                unit_offset_norm,
+            )
+        }
+
+        /// Encode Gemma 3 QKV prep + GPU KV write for `F16` or any sub-byte
+        /// compressed [`KvPrecision`] (`GsqQ4_0`, `RotatedQ4_0`, `RotatedQ4K2V`,
+        /// `RotatedQ2_0`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_gemma3_qkv_prep_and_kv_write_precision(
+            &mut self,
+            precision: KvPrecision,
+            q: &MetalBuffer,
+            q_byte_offset: usize,
+            k: &MetalBuffer,
+            k_byte_offset: usize,
+            v: &MetalBuffer,
+            v_byte_offset: usize,
+            weights_region: &MetalWeightRegion,
+            q_norm_byte_offset: usize,
+            q_norm_qtype: GgmlType,
+            k_norm_byte_offset: usize,
+            k_norm_qtype: GgmlType,
+            k_cache: &MetalBuffer,
+            k_cache_byte_offset: usize,
+            v_cache: &MetalBuffer,
+            v_cache_byte_offset: usize,
+            n_head: usize,
+            n_head_kv: usize,
+            head_dim: usize,
+            rope_dim: usize,
+            rope_theta: f32,
+            rope_scaling_factor: f32,
+            pos: usize,
+            kv_capacity: usize,
+            rms_eps: f32,
+            unit_offset_norm: bool,
+        ) -> Result<()> {
             validate_gemma3_qkv_prep(
                 n_head,
                 n_head_kv,
@@ -5029,27 +5485,35 @@ mod imp {
             validate_f32_buf_slice(v.byte_len(), v_byte_offset, kv_elems, "gemma3_qkv_prep v")?;
 
             let slot = pos % kv_capacity;
-            let (padded_head_dim, rot_block_size) = if use_q4_rot {
-                let (padded, rot) = validate_kv_write_q4_rot(n_head_kv, head_dim, kv_capacity)?;
-                let head_bytes = kv_q4_rot_head_bytes(head_dim);
-                let min_bytes = slot
+            let use_compressed = precision != KvPrecision::F16;
+            let (padded_head_dim, rot_block_size, kv_mode) = if use_compressed {
+                let (padded, rot, mode) =
+                    validate_kv_write_compressed(precision, n_head_kv, head_dim, kv_capacity)?;
+                let k_head_bytes = precision.k_bytes_per_head_vec(head_dim);
+                let v_head_bytes = precision.v_bytes_per_head_vec(head_dim);
+                let min_k_bytes = slot
                     .checked_add(1)
                     .and_then(|s| s.checked_mul(n_head_kv))
-                    .and_then(|n| n.checked_mul(head_bytes))
-                    .ok_or_else(|| anyhow!("gemma3_qkv_prep q4_rot cache size overflow"))?;
+                    .and_then(|n| n.checked_mul(k_head_bytes))
+                    .ok_or_else(|| anyhow!("gemma3_qkv_prep compressed K cache size overflow"))?;
+                let min_v_bytes = slot
+                    .checked_add(1)
+                    .and_then(|s| s.checked_mul(n_head_kv))
+                    .and_then(|n| n.checked_mul(v_head_bytes))
+                    .ok_or_else(|| anyhow!("gemma3_qkv_prep compressed V cache size overflow"))?;
                 validate_u8_buf_slice(
                     k_cache.byte_len(),
                     k_cache_byte_offset,
-                    min_bytes,
+                    min_k_bytes,
                     "gemma3_qkv_prep k_cache_q4",
                 )?;
                 validate_u8_buf_slice(
                     v_cache.byte_len(),
                     v_cache_byte_offset,
-                    min_bytes,
+                    min_v_bytes,
                     "gemma3_qkv_prep v_cache_q4",
                 )?;
-                (padded, rot)
+                (padded, rot, mode)
             } else {
                 let min_elems = slot
                     .checked_add(1)
@@ -5067,7 +5531,7 @@ mod imp {
                     min_elems,
                     "gemma3_qkv_prep v_cache_f16",
                 )?;
-                (head_dim, 32)
+                (head_dim, 32, 0)
             };
 
             let (qn_buf, qn_local_off) = weights_region.resolve_slice(
@@ -5114,9 +5578,11 @@ mod imp {
                 norm_weight_offset: if unit_offset_norm { 1.0f32 } else { 0.0f32 },
                 q_norm_type,
                 k_norm_type,
+                kv_mode,
+                _pad: 0,
             };
 
-            let tg_threads = if use_q4_rot {
+            let tg_threads = if use_compressed {
                 padded_head_dim.clamp(32, 256)
             } else {
                 head_dim.next_multiple_of(32).clamp(32, 256)
@@ -5127,7 +5593,7 @@ mod imp {
                 "gemma3_qkv_prep",
             )?;
             let grid = MtlSize {
-                width: if use_q4_rot {
+                width: if use_compressed {
                     n_head + 2 * n_head_kv
                 } else {
                     n_head + n_head_kv
@@ -5140,7 +5606,7 @@ mod imp {
                 height: 1,
                 depth: 1,
             };
-            let pso = if use_q4_rot {
+            let pso = if use_compressed {
                 self.backend.pso_gemma3_qkv_prep_q4_rot.as_ptr()
             } else {
                 self.backend.pso_gemma3_qkv_prep_f16.as_ptr()
@@ -5388,6 +5854,73 @@ mod imp {
             rms_eps: f32,
             use_q4_rot: bool,
         ) -> Result<()> {
+            let prec = if use_q4_rot {
+                KvPrecision::RotatedQ4_0
+            } else {
+                KvPrecision::F16
+            };
+            self.encode_lfm3_qkv_prep_and_kv_write_precision(
+                prec,
+                q,
+                q_byte_offset,
+                k,
+                k_byte_offset,
+                v,
+                v_byte_offset,
+                weights_region,
+                q_norm_byte_offset,
+                q_norm_qtype,
+                k_norm_byte_offset,
+                k_norm_qtype,
+                inv_freq,
+                inv_freq_byte_offset,
+                k_cache,
+                k_cache_byte_offset,
+                v_cache,
+                v_cache_byte_offset,
+                n_head,
+                n_head_kv,
+                head_dim,
+                rope_dim,
+                pos,
+                kv_capacity,
+                rms_eps,
+            )
+        }
+
+        /// Encode LFM3 fused per-head Q/K RMSNorm + partial/frequency-factored
+        /// NeoX RoPE + SWA/Full GPU KV write for `F16` or any sub-byte
+        /// compressed [`KvPrecision`] (`GsqQ4_0`, `RotatedQ4_0`, `RotatedQ4K2V`,
+        /// `RotatedQ2_0`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_lfm3_qkv_prep_and_kv_write_precision(
+            &mut self,
+            precision: KvPrecision,
+            q: &MetalBuffer,
+            q_byte_offset: usize,
+            k: &MetalBuffer,
+            k_byte_offset: usize,
+            v: &MetalBuffer,
+            v_byte_offset: usize,
+            weights_region: &MetalWeightRegion,
+            q_norm_byte_offset: usize,
+            q_norm_qtype: GgmlType,
+            k_norm_byte_offset: usize,
+            k_norm_qtype: GgmlType,
+            inv_freq: &MetalBuffer,
+            inv_freq_byte_offset: usize,
+            k_cache: &MetalBuffer,
+            k_cache_byte_offset: usize,
+            v_cache: &MetalBuffer,
+            v_cache_byte_offset: usize,
+            n_head: usize,
+            n_head_kv: usize,
+            head_dim: usize,
+            rope_dim: usize,
+            pos: usize,
+            kv_capacity: usize,
+            rms_eps: f32,
+        ) -> Result<()> {
             validate_lfm3_qkv_prep(n_head, n_head_kv, head_dim, rope_dim, kv_capacity, rms_eps)?;
             let (q_norm_type, q_norm_elem_bytes) =
                 validate_dense_scalar_qtype(q_norm_qtype, "lfm3_qkv_prep q_norm")?;
@@ -5412,27 +5945,35 @@ mod imp {
             )?;
 
             let slot = pos % kv_capacity;
-            let (padded_head_dim, rot_block_size) = if use_q4_rot {
-                let (padded, rot) = validate_kv_write_q4_rot(n_head_kv, head_dim, kv_capacity)?;
-                let head_bytes = kv_q4_rot_head_bytes(head_dim);
-                let min_bytes = slot
+            let use_compressed = precision != KvPrecision::F16;
+            let (padded_head_dim, rot_block_size, kv_mode) = if use_compressed {
+                let (padded, rot, mode) =
+                    validate_kv_write_compressed(precision, n_head_kv, head_dim, kv_capacity)?;
+                let k_head_bytes = precision.k_bytes_per_head_vec(head_dim);
+                let v_head_bytes = precision.v_bytes_per_head_vec(head_dim);
+                let min_k_bytes = slot
                     .checked_add(1)
                     .and_then(|s| s.checked_mul(n_head_kv))
-                    .and_then(|n| n.checked_mul(head_bytes))
-                    .ok_or_else(|| anyhow!("lfm3_qkv_prep q4_rot cache size overflow"))?;
+                    .and_then(|n| n.checked_mul(k_head_bytes))
+                    .ok_or_else(|| anyhow!("lfm3_qkv_prep compressed K cache size overflow"))?;
+                let min_v_bytes = slot
+                    .checked_add(1)
+                    .and_then(|s| s.checked_mul(n_head_kv))
+                    .and_then(|n| n.checked_mul(v_head_bytes))
+                    .ok_or_else(|| anyhow!("lfm3_qkv_prep compressed V cache size overflow"))?;
                 validate_u8_buf_slice(
                     k_cache.byte_len(),
                     k_cache_byte_offset,
-                    min_bytes,
+                    min_k_bytes,
                     "lfm3_qkv_prep k_cache_q4",
                 )?;
                 validate_u8_buf_slice(
                     v_cache.byte_len(),
                     v_cache_byte_offset,
-                    min_bytes,
+                    min_v_bytes,
                     "lfm3_qkv_prep v_cache_q4",
                 )?;
-                (padded, rot)
+                (padded, rot, mode)
             } else {
                 let min_elems = slot
                     .checked_add(1)
@@ -5450,7 +5991,7 @@ mod imp {
                     min_elems,
                     "lfm3_qkv_prep v_cache_f16",
                 )?;
-                (head_dim, 32)
+                (head_dim, 32, 0)
             };
 
             let (qn_buf, qn_local_off) = weights_region.resolve_slice(
@@ -5487,10 +6028,10 @@ mod imp {
                 rms_eps,
                 q_norm_type,
                 k_norm_type,
-                _pad: 0,
+                kv_mode,
             };
 
-            let tg_threads = if use_q4_rot {
+            let tg_threads = if use_compressed {
                 padded_head_dim.clamp(32, 256)
             } else {
                 head_dim.next_multiple_of(32).clamp(32, 256)
@@ -5501,7 +6042,7 @@ mod imp {
                 "lfm3_qkv_prep",
             )?;
             let grid = MtlSize {
-                width: if use_q4_rot {
+                width: if use_compressed {
                     n_head + 2 * n_head_kv
                 } else {
                     n_head + n_head_kv
@@ -5514,7 +6055,7 @@ mod imp {
                 height: 1,
                 depth: 1,
             };
-            let pso = if use_q4_rot {
+            let pso = if use_compressed {
                 self.backend.pso_lfm3_qkv_prep_q4_rot.as_ptr()
             } else {
                 self.backend.pso_lfm3_qkv_prep_f16.as_ptr()
@@ -5709,7 +6250,7 @@ mod imp {
                 rms_eps,
                 q_norm_type,
                 k_norm_type,
-                _pad: 0,
+                kv_mode: 0,
             };
 
             let tg_threads = padded_head_dim.clamp(64, 256);
@@ -7870,6 +8411,10 @@ struct FlashAttnDecodeParams {
     float logit_softcap;
     float inv_logit_softcap;
     uint has_gate;
+    uint kv_mode;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
 };
 
 struct KvWriteQ4RotParams {
@@ -7879,7 +8424,7 @@ struct KvWriteQ4RotParams {
     uint rot_block_size;
     uint pos;
     uint kv_capacity;
-    uint _pad0;
+    uint kv_mode;
     uint _pad1;
 };
 
@@ -7900,6 +8445,8 @@ struct QkvPrepExtParams {
     float norm_weight_offset;
     uint q_norm_type;
     uint k_norm_type;
+    uint kv_mode;
+    uint _pad;
 };
 
 struct VecScaleParams {
@@ -7938,7 +8485,7 @@ struct Lfm3QkvPrepParams {
     float rms_eps;
     uint q_norm_type;
     uint k_norm_type;
-    uint _pad;
+    uint kv_mode;
 };
 
 struct Lfm3HeadGateParams {
@@ -9611,14 +10158,17 @@ kernel void rmsnorm_region_f32(
     device const uchar* weights    [[buffer(1)]],
     device float* out              [[buffer(2)]],
     constant RmsNormRegionParams& p [[buffer(3)]],
-    uint tid   [[thread_index_in_threadgroup]],
-    uint lane  [[thread_index_in_simdgroup]],
-    uint sg_id [[simdgroup_index_in_threadgroup]]
+    uint token_id [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]],
+    uint sg_id    [[simdgroup_index_in_threadgroup]]
 ) {
+    device const float* x_t = x + ulong(token_id) * ulong(p.dim);
+    device float* out_t = out + ulong(token_id) * ulong(p.dim);
     threadgroup float sg_sums[8];
     float local_sq = 0.0f;
     for (uint i = tid; i < p.dim; i += 256u) {
-        float v = x[i];
+        float v = x_t[i];
         local_sq = fma(v, v, local_sq);
     }
     float s = simd_sum(local_sq);
@@ -9637,7 +10187,7 @@ kernel void rmsnorm_region_f32(
     const float inv_rms = sg_sums[0];
     for (uint i = tid; i < p.dim; i += 256u) {
         float w = read_dense_scalar(weights, p.weight_byte_offset, i, p.weight_type);
-        out[i] = x[i] * inv_rms * w;
+        out_t[i] = x_t[i] * inv_rms * w;
     }
 }
 
@@ -9646,14 +10196,17 @@ kernel void rmsnorm_unit_offset_region_f32(
     device const uchar* weights     [[buffer(1)]],
     device float* out               [[buffer(2)]],
     constant RmsNormRegionParams& p [[buffer(3)]],
-    uint tid   [[thread_index_in_threadgroup]],
-    uint lane  [[thread_index_in_simdgroup]],
-    uint sg_id [[simdgroup_index_in_threadgroup]]
+    uint token_id [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]],
+    uint sg_id    [[simdgroup_index_in_threadgroup]]
 ) {
+    device const float* x_t = x + ulong(token_id) * ulong(p.dim);
+    device float* out_t = out + ulong(token_id) * ulong(p.dim);
     threadgroup float sg_sums[8];
     float local_sq = 0.0f;
     for (uint i = tid; i < p.dim; i += 256u) {
-        float v = x[i];
+        float v = x_t[i];
         local_sq = fma(v, v, local_sq);
     }
     float s = simd_sum(local_sq);
@@ -9672,7 +10225,7 @@ kernel void rmsnorm_unit_offset_region_f32(
     const float inv_rms = sg_sums[0];
     for (uint i = tid; i < p.dim; i += 256u) {
         float w = 1.0f + read_dense_scalar(weights, p.weight_byte_offset, i, p.weight_type);
-        out[i] = x[i] * inv_rms * w;
+        out_t[i] = x_t[i] * inv_rms * w;
     }
 }
 
@@ -9753,13 +10306,13 @@ kernel void gdn_recurrent_step_f32(
     uint tid     [[thread_index_in_threadgroup]],
     uint lane    [[thread_index_in_simdgroup]],
     uint sg_id   [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint tg_size [[threads_per_threadgroup]],
+    uint n_sg    [[simdgroups_per_threadgroup]]
 ) {
     if (vh >= p.num_v_heads) return;
 
     // Qwen3.5 broadcasts K/Q across V heads via modulo: kh = vh % num_k_heads.
     const uint kh = vh % p.num_k_heads;
-    const uint n_sg = tg_size >> 5;
 
     threadgroup float* tg_q  = tg_mem;
     threadgroup float* tg_k  = tg_mem + p.key_dim;
@@ -10093,9 +10646,9 @@ kernel void bonsai_qkv_prep_kv_write_f32(
     uint tid     [[thread_index_in_threadgroup]],
     uint lane    [[thread_index_in_simdgroup]],
     uint sg_id   [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint tg_size [[threads_per_threadgroup]],
+    uint n_sg    [[simdgroups_per_threadgroup]]
 ) {
-    const uint n_sg = tg_size >> 5;
     const uint half_rope = p.rope_dim >> 1;
     threadgroup float* tg_vec = tg_mem;
     threadgroup float* tg_sg  = tg_mem + p.head_dim;
@@ -10440,6 +10993,162 @@ inline void simd_quantize_q4_0_block(
     }
 }
 
+constant float LLOYD_MAX_Q2_CENTROIDS_MSL[4] = {
+    -1.5104176f, -0.45278004f, 0.45278004f, 1.5104176f
+};
+
+inline uint q2_lloyd_code_msl(float x, float t_lo, float t_hi) {
+    return (x < t_lo) ? 0u : ((x < 0.0f) ? 1u : ((x < t_hi) ? 2u : 3u));
+}
+
+inline void simd_quantize_q2_0_lloyd_block(
+    threadgroup const float* src64,
+    device uchar* dst18,
+    uint lane
+) {
+    const float a_raw = src64[lane];
+    const float b_raw = src64[lane + 32u];
+    const float a = isfinite(a_raw) ? a_raw : 0.0f;
+    const float b = isfinite(b_raw) ? b_raw : 0.0f;
+    const float sum_sq = simd_sum(fma(a, a, b * b));
+    const float sigma = sqrt(sum_sq * (1.0f / 64.0f));
+    const ushort d_bits = (isfinite(sigma) && sigma > 0.0f) ? as_type<ushort>(half(sigma)) : 0u;
+    const float d = float(as_type<half>(d_bits));
+
+    if (lane == 0u) {
+        dst18[0] = uchar(d_bits & 0xFFu);
+        dst18[1] = uchar(d_bits >> 8);
+    }
+    if (lane < 16u) {
+        if (!isfinite(d) || d <= 0.0f) {
+            dst18[2u + lane] = 0u;
+        } else {
+            const float t_hi = d * 0.9815988f;
+            const float t_lo = -t_hi;
+            const uint c0 = q2_lloyd_code_msl(src64[lane], t_lo, t_hi);
+            const uint c1 = q2_lloyd_code_msl(src64[lane + 16u], t_lo, t_hi);
+            const uint c2 = q2_lloyd_code_msl(src64[lane + 32u], t_lo, t_hi);
+            const uint c3 = q2_lloyd_code_msl(src64[lane + 48u], t_lo, t_hi);
+            dst18[2u + lane] = uchar(c0 | (c1 << 2) | (c2 << 4) | (c3 << 6));
+        }
+    }
+}
+
+inline float dequant_q2_0_lloyd_lane(device const uchar* blk18, uint half_idx, uint lane) {
+    const float d = read_f16(blk18);
+    const uint j = lane & 15u;
+    const uint plane = (half_idx << 1) | (lane >> 4);
+    const uint code = (uint(blk18[2u + j]) >> (plane << 1)) & 0x03u;
+    return d * LLOYD_MAX_Q2_CENTROIDS_MSL[code];
+}
+
+inline ulong compressed_k_head_bytes(uint padded_head_dim, uint kv_mode) {
+    if (kv_mode == 2u) {
+        return ulong(padded_head_dim >> 6) * 18ul;
+    } else if (kv_mode == 3u) {
+        return ulong(padded_head_dim >> 6) * 42ul;
+    } else {
+        return ulong(padded_head_dim >> 5) * 18ul;
+    }
+}
+
+inline ulong compressed_v_head_bytes(uint padded_head_dim, uint kv_mode) {
+    if (kv_mode == 1u || kv_mode == 2u) {
+        return ulong(padded_head_dim >> 6) * 18ul;
+    } else if (kv_mode == 3u) {
+        return ulong(padded_head_dim >> 6) * 42ul;
+    } else {
+        return ulong(padded_head_dim >> 5) * 18ul;
+    }
+}
+
+inline void tg_extract_gsq_salient_inplace(
+    threadgroup float* tg_vec,
+    device uchar* trailer_dst,
+    uint n_groups,
+    uint tid,
+    uint tg_size
+) {
+    for (uint g = tid; g < n_groups; g += tg_size) {
+        threadgroup float* grp = tg_vec + g * 64u;
+        uint idx0 = 0u;
+        float max0 = -1.0f;
+        for (uint i = 0u; i < 64u; ++i) {
+            const float raw = grp[i];
+            const float av = isfinite(raw) ? fabs(raw) : 0.0f;
+            if (av > max0) {
+                max0 = av;
+                idx0 = i;
+            }
+        }
+        uint idx1 = (idx0 == 0u) ? 1u : 0u;
+        float max1 = -1.0f;
+        for (uint i = 0u; i < 64u; ++i) {
+            if (i == idx0) continue;
+            const float raw = grp[i];
+            const float av = isfinite(raw) ? fabs(raw) : 0.0f;
+            if (av > max1) {
+                max1 = av;
+                idx1 = i;
+            }
+        }
+        const float raw0 = grp[idx0];
+        const float raw1 = grp[idx1];
+        const ushort s0_bits = isfinite(raw0) ? as_type<ushort>(half(raw0)) : 0u;
+        const ushort s1_bits = isfinite(raw1) ? as_type<ushort>(half(raw1)) : 0u;
+        grp[idx0] -= float(as_type<half>(s0_bits));
+        grp[idx1] -= float(as_type<half>(s1_bits));
+
+        device uchar* tr = trailer_dst + ulong(g) * 6ul;
+        tr[0] = uchar(idx0);
+        tr[1] = uchar(idx1);
+        tr[2] = uchar(s0_bits & 0xFFu);
+        tr[3] = uchar(s0_bits >> 8);
+        tr[4] = uchar(s1_bits & 0xFFu);
+        tr[5] = uchar(s1_bits >> 8);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+inline void encode_compressed_head_from_tg(
+    threadgroup float* tg_vec,
+    device uchar* dst,
+    uint padded_head_dim,
+    uint rot_block_size,
+    uint kv_mode,
+    bool is_key,
+    uint tid,
+    uint lane,
+    uint sg_id,
+    uint tg_size,
+    uint n_sg
+) {
+    if (kv_mode == 3u) {
+        const uint n_groups = padded_head_dim >> 6;
+        const uint n_q4_blocks = n_groups << 1;
+        const ulong bulk_bytes = ulong(n_q4_blocks) * 18ul;
+        tg_extract_gsq_salient_inplace(tg_vec, dst + bulk_bytes, n_groups, tid, tg_size);
+        tg_fwht_normalized_inplace(tg_vec, padded_head_dim, rot_block_size, tid, tg_size);
+        for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
+            simd_quantize_q4_0_block(tg_vec + b * 32u, dst + ulong(b) * 18ul, lane);
+        }
+    } else {
+        tg_fwht_normalized_inplace(tg_vec, padded_head_dim, rot_block_size, tid, tg_size);
+        const bool use_q2 = (kv_mode == 2u) || (kv_mode == 1u && !is_key);
+        if (use_q2) {
+            const uint n_q2_blocks = padded_head_dim >> 6;
+            for (uint b = sg_id; b < n_q2_blocks; b += n_sg) {
+                simd_quantize_q2_0_lloyd_block(tg_vec + b * 64u, dst + ulong(b) * 18ul, lane);
+            }
+        } else {
+            const uint n_q4_blocks = padded_head_dim >> 5;
+            for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
+                simd_quantize_q4_0_block(tg_vec + b * 32u, dst + ulong(b) * 18ul, lane);
+            }
+        }
+    }
+}
+
 kernel void kv_write_q4_rot(
     device const float* k_cur      [[buffer(0)]],
     device const float* v_cur      [[buffer(1)]],
@@ -10451,14 +11160,16 @@ kernel void kv_write_q4_rot(
     uint tid     [[thread_index_in_threadgroup]],
     uint lane    [[thread_index_in_simdgroup]],
     uint sg_id   [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint tg_size [[threads_per_threadgroup]],
+    uint n_sg    [[simdgroups_per_threadgroup]]
 ) {
     if (tg_id >= 2u * p.n_head_kv) return;
     const bool is_key = (tg_id < p.n_head_kv);
     const uint kh = is_key ? tg_id : (tg_id - p.n_head_kv);
     const uint slot = p.pos % p.kv_capacity;
-    const uint n_q4_blocks = p.padded_head_dim >> 5;
-    const ulong head_bytes = ulong(n_q4_blocks) * 18ul;
+    const ulong head_bytes = is_key
+        ? compressed_k_head_bytes(p.padded_head_dim, p.kv_mode)
+        : compressed_v_head_bytes(p.padded_head_dim, p.kv_mode);
     const ulong dst_off = (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * head_bytes;
 
     device const float* src = (is_key ? k_cur : v_cur) + ulong(kh) * ulong(p.head_dim);
@@ -10469,12 +11180,19 @@ kernel void kv_write_q4_rot(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, p.rot_block_size, tid, tg_size);
-
-    const uint n_sg = tg_size >> 5;
-    for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
-        simd_quantize_q4_0_block(tg_vec + b * 32u, dst + ulong(b) * 18ul, lane);
-    }
+    encode_compressed_head_from_tg(
+        tg_vec,
+        dst,
+        p.padded_head_dim,
+        p.rot_block_size,
+        p.kv_mode,
+        is_key,
+        tid,
+        lane,
+        sg_id,
+        tg_size,
+        n_sg
+    );
 }
 
 kernel void bonsai_qkv_prep_kv_write_q4_rot_f32(
@@ -10491,12 +11209,12 @@ kernel void bonsai_qkv_prep_kv_write_q4_rot_f32(
     uint tid     [[thread_index_in_threadgroup]],
     uint lane    [[thread_index_in_simdgroup]],
     uint sg_id   [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint tg_size [[threads_per_threadgroup]],
+    uint n_sg    [[simdgroups_per_threadgroup]]
 ) {
-    const uint n_sg = tg_size >> 5;
     const uint half_rope = p.rope_dim >> 1;
-    const uint n_q4_blocks = p.padded_head_dim >> 5;
-    const ulong head_bytes = ulong(n_q4_blocks) * 18ul;
+    const ulong k_head_bytes = compressed_k_head_bytes(p.padded_head_dim, p.kv_mode);
+    const ulong v_head_bytes = compressed_v_head_bytes(p.padded_head_dim, p.kv_mode);
     threadgroup float* tg_vec = tg_mem;
     threadgroup float* tg_sg  = tg_mem + p.padded_head_dim;
 
@@ -10545,7 +11263,7 @@ kernel void bonsai_qkv_prep_kv_write_q4_rot_f32(
         const uint kh = tg_id - p.n_head;
         const uint slot = p.pos % p.kv_capacity;
         device const float* k_h = k_buf + ulong(kh) * ulong(p.head_dim);
-        device uchar* kc = k_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * head_bytes;
+        device uchar* kc = k_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * k_head_bytes;
 
         float local_sq = 0.0f;
         for (uint d = tid; d < p.padded_head_dim; d += tg_size) {
@@ -10583,28 +11301,26 @@ kernel void bonsai_qkv_prep_kv_write_q4_rot_f32(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, p.rot_block_size, tid, tg_size);
-
-        for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
-            simd_quantize_q4_0_block(tg_vec + b * 32u, kc + ulong(b) * 18ul, lane);
-        }
+        encode_compressed_head_from_tg(
+            tg_vec, kc, p.padded_head_dim, p.rot_block_size, p.kv_mode, true,
+            tid, lane, sg_id, tg_size, n_sg
+        );
     } else {
         const uint kh = tg_id - p.n_head - p.n_head_kv;
         if (kh >= p.n_head_kv) return;
         const uint slot = p.pos % p.kv_capacity;
         device const float* v_h = v_buf + ulong(kh) * ulong(p.head_dim);
-        device uchar* vc = v_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * head_bytes;
+        device uchar* vc = v_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * v_head_bytes;
 
         for (uint d = tid; d < p.padded_head_dim; d += tg_size) {
             tg_vec[d] = (d < p.head_dim) ? v_h[d] : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, p.rot_block_size, tid, tg_size);
-
-        for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
-            simd_quantize_q4_0_block(tg_vec + b * 32u, vc + ulong(b) * 18ul, lane);
-        }
+        encode_compressed_head_from_tg(
+            tg_vec, vc, p.padded_head_dim, p.rot_block_size, p.kv_mode, false,
+            tid, lane, sg_id, tg_size, n_sg
+        );
     }
 }
 
@@ -10623,9 +11339,9 @@ kernel void gemma3_qkv_prep_kv_write_f16(
     uint tid     [[thread_index_in_threadgroup]],
     uint lane    [[thread_index_in_simdgroup]],
     uint sg_id   [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint tg_size [[threads_per_threadgroup]],
+    uint n_sg    [[simdgroups_per_threadgroup]]
 ) {
-    const uint n_sg = tg_size >> 5;
     const uint half_rope = p.rope_dim >> 1;
     threadgroup float* tg_vec = tg_mem;
     threadgroup float* tg_sg  = tg_mem + p.head_dim;
@@ -10738,12 +11454,12 @@ kernel void gemma3_qkv_prep_kv_write_q4_rot(
     uint tid     [[thread_index_in_threadgroup]],
     uint lane    [[thread_index_in_simdgroup]],
     uint sg_id   [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint tg_size [[threads_per_threadgroup]],
+    uint n_sg    [[simdgroups_per_threadgroup]]
 ) {
-    const uint n_sg = tg_size >> 5;
     const uint half_rope = p.rope_dim >> 1;
-    const uint n_q4_blocks = p.padded_head_dim >> 5;
-    const ulong head_bytes = ulong(n_q4_blocks) * 18ul;
+    const ulong k_head_bytes = compressed_k_head_bytes(p.padded_head_dim, p.kv_mode);
+    const ulong v_head_bytes = compressed_v_head_bytes(p.padded_head_dim, p.kv_mode);
     threadgroup float* tg_vec = tg_mem;
     threadgroup float* tg_sg  = tg_mem + p.padded_head_dim;
 
@@ -10792,7 +11508,7 @@ kernel void gemma3_qkv_prep_kv_write_q4_rot(
         const uint kh = tg_id - p.n_head;
         const uint slot = p.pos % p.kv_capacity;
         device const float* k_h = k_buf + ulong(kh) * ulong(p.head_dim);
-        device uchar* kc = k_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * head_bytes;
+        device uchar* kc = k_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * k_head_bytes;
 
         float local_sq = 0.0f;
         for (uint d = tid; d < p.padded_head_dim; d += tg_size) {
@@ -10830,28 +11546,26 @@ kernel void gemma3_qkv_prep_kv_write_q4_rot(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, p.rot_block_size, tid, tg_size);
-
-        for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
-            simd_quantize_q4_0_block(tg_vec + b * 32u, kc + ulong(b) * 18ul, lane);
-        }
+        encode_compressed_head_from_tg(
+            tg_vec, kc, p.padded_head_dim, p.rot_block_size, p.kv_mode, true,
+            tid, lane, sg_id, tg_size, n_sg
+        );
     } else {
         const uint kh = tg_id - p.n_head - p.n_head_kv;
         if (kh >= p.n_head_kv) return;
         const uint slot = p.pos % p.kv_capacity;
         device const float* v_h = v_buf + ulong(kh) * ulong(p.head_dim);
-        device uchar* vc = v_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * head_bytes;
+        device uchar* vc = v_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * v_head_bytes;
 
         for (uint d = tid; d < p.padded_head_dim; d += tg_size) {
             tg_vec[d] = (d < p.head_dim) ? v_h[d] : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, p.rot_block_size, tid, tg_size);
-
-        for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
-            simd_quantize_q4_0_block(tg_vec + b * 32u, vc + ulong(b) * 18ul, lane);
-        }
+        encode_compressed_head_from_tg(
+            tg_vec, vc, p.padded_head_dim, p.rot_block_size, p.kv_mode, false,
+            tid, lane, sg_id, tg_size, n_sg
+        );
     }
 }
 
@@ -10911,9 +11625,9 @@ kernel void lfm3_qkv_prep_kv_write_f16(
     uint tid     [[thread_index_in_threadgroup]],
     uint lane    [[thread_index_in_simdgroup]],
     uint sg_id   [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint tg_size [[threads_per_threadgroup]],
+    uint n_sg    [[simdgroups_per_threadgroup]]
 ) {
-    const uint n_sg = tg_size >> 5;
     const uint half_rope = p.rope_dim >> 1;
     const float pos_f = float(p.pos);
     threadgroup float* tg_vec = tg_mem;
@@ -11024,13 +11738,13 @@ kernel void lfm3_qkv_prep_kv_write_q4_rot(
     uint tid     [[thread_index_in_threadgroup]],
     uint lane    [[thread_index_in_simdgroup]],
     uint sg_id   [[simdgroup_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
+    uint tg_size [[threads_per_threadgroup]],
+    uint n_sg    [[simdgroups_per_threadgroup]]
 ) {
-    const uint n_sg = tg_size >> 5;
     const uint half_rope = p.rope_dim >> 1;
     const float pos_f = float(p.pos);
-    const uint n_q4_blocks = p.padded_head_dim >> 5;
-    const ulong head_bytes = ulong(n_q4_blocks) * 18ul;
+    const ulong k_head_bytes = compressed_k_head_bytes(p.padded_head_dim, p.kv_mode);
+    const ulong v_head_bytes = compressed_v_head_bytes(p.padded_head_dim, p.kv_mode);
     threadgroup float* tg_vec = tg_mem;
     threadgroup float* tg_sg  = tg_mem + p.padded_head_dim;
 
@@ -11077,7 +11791,7 @@ kernel void lfm3_qkv_prep_kv_write_q4_rot(
         const uint kh = tg_id - p.n_head;
         const uint slot = p.pos % p.kv_capacity;
         device const float* k_h = k_buf + ulong(kh) * ulong(p.head_dim);
-        device uchar* kc = k_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * head_bytes;
+        device uchar* kc = k_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * k_head_bytes;
 
         float local_sq = 0.0f;
         for (uint d = tid; d < p.padded_head_dim; d += tg_size) {
@@ -11113,28 +11827,26 @@ kernel void lfm3_qkv_prep_kv_write_q4_rot(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, p.rot_block_size, tid, tg_size);
-
-        for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
-            simd_quantize_q4_0_block(tg_vec + b * 32u, kc + ulong(b) * 18ul, lane);
-        }
+        encode_compressed_head_from_tg(
+            tg_vec, kc, p.padded_head_dim, p.rot_block_size, p.kv_mode, true,
+            tid, lane, sg_id, tg_size, n_sg
+        );
     } else {
         const uint kh = tg_id - p.n_head - p.n_head_kv;
         if (kh >= p.n_head_kv) return;
         const uint slot = p.pos % p.kv_capacity;
         device const float* v_h = v_buf + ulong(kh) * ulong(p.head_dim);
-        device uchar* vc = v_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * head_bytes;
+        device uchar* vc = v_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kh)) * v_head_bytes;
 
         for (uint d = tid; d < p.padded_head_dim; d += tg_size) {
             tg_vec[d] = (d < p.head_dim) ? v_h[d] : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        tg_fwht_normalized_inplace(tg_vec, p.padded_head_dim, p.rot_block_size, tid, tg_size);
-
-        for (uint b = sg_id; b < n_q4_blocks; b += n_sg) {
-            simd_quantize_q4_0_block(tg_vec + b * 32u, vc + ulong(b) * 18ul, lane);
-        }
+        encode_compressed_head_from_tg(
+            tg_vec, vc, p.padded_head_dim, p.rot_block_size, p.kv_mode, false,
+            tid, lane, sg_id, tg_size, n_sg
+        );
     }
 }
 
@@ -11672,8 +12384,13 @@ kernel void flash_attn_decode_q4_rot(
 
     float m_sg = -INFINITY;
     float l_sg = 0.0f;
+    float o_sal_reg[16];
+    for (uint b = 0u; b < 16u; ++b) {
+        o_sal_reg[b] = 0.0f;
+    }
+    float w_sg_saved = 0.0f;
 
-    if (n_blocks == 4u) {
+    if (p.kv_mode == 0u && n_blocks == 4u) {
         const float q0 = tg_o[lane];
         const float q1 = tg_o[lane + 32u];
         const float q2 = tg_o[lane + 64u];
@@ -11723,7 +12440,7 @@ kernel void flash_attn_decode_q4_rot(
         dst_o[lane + 32u] = o1 * w_sg;
         dst_o[lane + 64u] = o2 * w_sg;
         dst_o[lane + 96u] = o3 * w_sg;
-    } else if (n_blocks == 8u) {
+    } else if (p.kv_mode == 0u && n_blocks == 8u) {
         const float q0 = tg_o[lane];
         const float q1 = tg_o[lane + 32u];
         const float q2 = tg_o[lane + 64u];
@@ -11790,6 +12507,110 @@ kernel void flash_attn_decode_q4_rot(
         dst_o[lane + 160u] = o5 * w_sg;
         dst_o[lane + 192u] = o6 * w_sg;
         dst_o[lane + 224u] = o7 * w_sg;
+    } else if (p.kv_mode != 0u) {
+        const ulong k_head_bytes = compressed_k_head_bytes(p.padded_head_dim, p.kv_mode);
+        const ulong v_head_bytes = compressed_v_head_bytes(p.padded_head_dim, p.kv_mode);
+        const uint n_groups = p.padded_head_dim >> 6;
+        const ulong gsq_bulk_bytes = ulong(n_blocks) * 18ul;
+        float q_reg[16];
+        float o_reg[16];
+        for (uint b = 0u; b < n_blocks; ++b) {
+            q_reg[b] = tg_o[b * 32u + lane];
+            o_reg[b] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint t = p.start_pos + sg_id; t < p.end_pos; t += 8u) {
+            const uint slot = t % p.kv_capacity;
+            device const uchar* kt =
+                k_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kv_h)) * k_head_bytes;
+            float dot_p = 0.0f;
+            if (p.kv_mode == 2u) {
+                for (uint b = 0u; b < n_blocks; ++b) {
+                    dot_p = fma(
+                        q_reg[b],
+                        dequant_q2_0_lloyd_lane(kt + ulong(b >> 1) * 18ul, b & 1u, lane),
+                        dot_p
+                    );
+                }
+            } else {
+                for (uint b = 0u; b < n_blocks; ++b) {
+                    dot_p = fma(
+                        q_reg[b],
+                        dequant_q4_0_lane(kt + ulong(b) * 18ul, q_byte_idx, q_shift),
+                        dot_p
+                    );
+                }
+                if (p.kv_mode == 3u && lane < n_groups) {
+                    device const uchar* tr = kt + gsq_bulk_bytes + ulong(lane) * 6ul;
+                    const uint idx0 = lane * 64u + (uint(tr[0]) & 63u);
+                    const uint idx1 = lane * 64u + (uint(tr[1]) & 63u);
+                    const float q0_u = (idx0 < p.head_dim) ? q_h[idx0] : 0.0f;
+                    const float q1_u = (idx1 < p.head_dim) ? q_h[idx1] : 0.0f;
+                    dot_p = fma(q0_u, read_f16(tr + 2ul), fma(q1_u, read_f16(tr + 4ul), dot_p));
+                }
+            }
+            float score = simd_sum(dot_p) * p.scale;
+            if (p.logit_softcap > 0.0f) {
+                score = p.logit_softcap * tanh(clamp(score * p.inv_logit_softcap, -15.0f, 15.0f));
+            }
+            const float m_new = max(m_sg, score);
+            const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+            const float w = exp(score - m_new);
+            l_sg = fma(l_sg, alpha, w);
+            m_sg = m_new;
+
+            device const uchar* vt =
+                v_cache_q4 + (ulong(slot) * ulong(p.n_head_kv) + ulong(kv_h)) * v_head_bytes;
+            if (p.kv_mode == 1u || p.kv_mode == 2u) {
+                for (uint b = 0u; b < n_blocks; ++b) {
+                    o_reg[b] = fma(
+                        o_reg[b],
+                        alpha,
+                        w * dequant_q2_0_lloyd_lane(vt + ulong(b >> 1) * 18ul, b & 1u, lane)
+                    );
+                }
+            } else {
+                for (uint b = 0u; b < n_blocks; ++b) {
+                    o_reg[b] = fma(
+                        o_reg[b],
+                        alpha,
+                        w * dequant_q4_0_lane(vt + ulong(b) * 18ul, q_byte_idx, q_shift)
+                    );
+                }
+                for (uint g = 0u; g < n_groups; ++g) {
+                    device const uchar* tr = vt + gsq_bulk_bytes + ulong(g) * 6ul;
+                    const uint i0 = uint(tr[0]) & 63u;
+                    const uint i1 = uint(tr[1]) & 63u;
+                    const float s0 = read_f16(tr + 2ul);
+                    const float s1 = read_f16(tr + 4ul);
+                    const float add_even =
+                        ((i0 == lane) ? (w * s0) : 0.0f) + ((i1 == lane) ? (w * s1) : 0.0f);
+                    const float add_odd = ((i0 == (lane + 32u)) ? (w * s0) : 0.0f)
+                        + ((i1 == (lane + 32u)) ? (w * s1) : 0.0f);
+                    o_sal_reg[2u * g] = fma(o_sal_reg[2u * g], alpha, add_even);
+                    o_sal_reg[2u * g + 1u] = fma(o_sal_reg[2u * g + 1u], alpha, add_odd);
+                }
+            }
+        }
+
+        if (lane == 0u) {
+            tg_m[sg_id] = m_sg;
+            tg_l[sg_id] = l_sg;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float m_global = tg_m[0];
+        for (uint s = 1u; s < 8u; ++s) m_global = max(m_global, tg_m[s]);
+        const float w_sg = (l_sg > 0.0f) ? exp(m_sg - m_global) : 0.0f;
+        w_sg_saved = w_sg;
+        if (lane == 0u) {
+            tg_l[sg_id] = l_sg * w_sg;
+        }
+        threadgroup float* dst_o = tg_o + sg_id * p.padded_head_dim;
+        for (uint b = 0u; b < n_blocks; ++b) {
+            dst_o[b * 32u + lane] = o_reg[b] * w_sg;
+        }
     } else {
         float q_reg[16];
         float o_reg[16];
@@ -11859,16 +12680,44 @@ kernel void flash_attn_decode_q4_rot(
     // 3. ONE inverse normalized Sylvester FWHT on the merged output vector.
     tg_fwht_normalized_inplace(tg_o, p.padded_head_dim, p.rot_block_size, tid, 256u);
 
-    // 4. Write [0..head_dim] with optional Bonsai sigmoid(gate).
+    // 4. Write [0..head_dim] (merging exact GSQ unrotated salient values when kv_mode == 3)
+    //    with optional Bonsai sigmoid(gate).
     device float* out_h = attn_out + ulong(h) * ulong(p.head_dim);
-    for (uint d = tid; d < p.head_dim; d += 256u) {
-        float val = tg_o[d];
-        if (p.has_gate != 0u) {
-            const float g = gate_h[d];
-            const float sig = (g >= -80.0f) ? (1.0f / (1.0f + exp(-g))) : 0.0f;
-            val *= sig;
+    if (p.kv_mode == 3u) {
+        for (uint d = tid; d < p.head_dim; d += 256u) {
+            out_h[d] = tg_o[d];
         }
-        out_h[d] = val;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        threadgroup float* dst_sal = tg_o + sg_id * p.padded_head_dim;
+        for (uint b = 0u; b < n_blocks; ++b) {
+            dst_sal[b * 32u + lane] = o_sal_reg[b] * w_sg_saved;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint d = tid; d < p.head_dim; d += 256u) {
+            float sal_acc = 0.0f;
+            for (uint s = 0u; s < 8u; ++s) {
+                sal_acc += tg_o[s * p.padded_head_dim + d];
+            }
+            float val = out_h[d] + sal_acc * inv_l;
+            if (p.has_gate != 0u) {
+                const float g = gate_h[d];
+                const float sig = (g >= -80.0f) ? (1.0f / (1.0f + exp(-g))) : 0.0f;
+                val *= sig;
+            }
+            out_h[d] = val;
+        }
+    } else {
+        for (uint d = tid; d < p.head_dim; d += 256u) {
+            float val = tg_o[d];
+            if (p.has_gate != 0u) {
+                const float g = gate_h[d];
+                const float sig = (g >= -80.0f) ? (1.0f / (1.0f + exp(-g))) : 0.0f;
+                val *= sig;
+            }
+            out_h[d] = val;
+        }
     }
 }
 
@@ -13405,6 +14254,23 @@ mod imp {
         }
 
         #[allow(clippy::too_many_arguments)]
+        pub fn encode_rmsnorm_region_batch(
+            &mut self,
+            _x: &MetalBuffer,
+            _x_byte_offset: usize,
+            _weight_region: &MetalWeightRegion,
+            _weight_byte_offset: usize,
+            _weight_qtype: GgmlType,
+            _out: &MetalBuffer,
+            _out_byte_offset: usize,
+            _dim: usize,
+            _batch_size: usize,
+            _eps: f32,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
         pub fn encode_rmsnorm_region(
             &mut self,
             _x: &MetalBuffer,
@@ -13894,6 +14760,180 @@ mod imp {
             _kv_capacity: usize,
             _rms_eps: f32,
             _use_q4_rot: bool,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_kv_write_compressed(
+            &mut self,
+            _precision: crate::engine::kv_cache::KvPrecision,
+            _k_cur: &MetalBuffer,
+            _k_cur_byte_offset: usize,
+            _v_cur: &MetalBuffer,
+            _v_cur_byte_offset: usize,
+            _k_cache_q4: &MetalBuffer,
+            _k_cache_q4_byte_offset: usize,
+            _v_cache_q4: &MetalBuffer,
+            _v_cache_q4_byte_offset: usize,
+            _n_head_kv: usize,
+            _head_dim: usize,
+            _pos: usize,
+            _kv_capacity: usize,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_bonsai_qkv_prep_and_kv_write_compressed(
+            &mut self,
+            _precision: crate::engine::kv_cache::KvPrecision,
+            _q_full: &MetalBuffer,
+            _q_full_byte_offset: usize,
+            _k: &MetalBuffer,
+            _k_byte_offset: usize,
+            _v: &MetalBuffer,
+            _v_byte_offset: usize,
+            _weights_region: &MetalWeightRegion,
+            _q_norm_byte_offset: usize,
+            _q_norm_qtype: GgmlType,
+            _k_norm_byte_offset: usize,
+            _k_norm_qtype: GgmlType,
+            _k_cache_q4: &MetalBuffer,
+            _k_cache_q4_byte_offset: usize,
+            _v_cache_q4: &MetalBuffer,
+            _v_cache_q4_byte_offset: usize,
+            _n_head: usize,
+            _n_kv_heads: usize,
+            _head_dim: usize,
+            _rope_dim: usize,
+            _rope_freq_base: f32,
+            _pos: usize,
+            _kv_capacity: usize,
+            _rms_eps: f32,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_flash_attn_decode_compressed(
+            &mut self,
+            _precision: crate::engine::kv_cache::KvPrecision,
+            _q: &MetalBuffer,
+            _q_byte_offset: usize,
+            _k_cache_q4: &MetalBuffer,
+            _k_cache_q4_byte_offset: usize,
+            _v_cache_q4: &MetalBuffer,
+            _v_cache_q4_byte_offset: usize,
+            _attn_out: &MetalBuffer,
+            _attn_out_byte_offset: usize,
+            _n_head: usize,
+            _n_head_kv: usize,
+            _head_dim: usize,
+            _start_pos: usize,
+            _end_pos: usize,
+            _kv_capacity: usize,
+            _scale: f32,
+            _logit_softcap: f32,
+            _has_gate: bool,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_bonsai_full_attn_step_compressed(
+            &mut self,
+            _precision: crate::engine::kv_cache::KvPrecision,
+            _q_full: &MetalBuffer,
+            _q_full_byte_offset: usize,
+            _k: &MetalBuffer,
+            _k_byte_offset: usize,
+            _v: &MetalBuffer,
+            _v_byte_offset: usize,
+            _weights_region: &MetalWeightRegion,
+            _q_norm_byte_offset: usize,
+            _q_norm_qtype: GgmlType,
+            _k_norm_byte_offset: usize,
+            _k_norm_qtype: GgmlType,
+            _k_cache_q4: &MetalBuffer,
+            _k_cache_q4_byte_offset: usize,
+            _v_cache_q4: &MetalBuffer,
+            _v_cache_q4_byte_offset: usize,
+            _attn_out: &MetalBuffer,
+            _attn_out_byte_offset: usize,
+            _n_head: usize,
+            _n_kv_heads: usize,
+            _head_dim: usize,
+            _rope_dim: usize,
+            _rope_freq_base: f32,
+            _pos: usize,
+            _kv_capacity: usize,
+            _rms_eps: f32,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_gemma3_qkv_prep_and_kv_write_precision(
+            &mut self,
+            _precision: crate::engine::kv_cache::KvPrecision,
+            _q: &MetalBuffer,
+            _q_byte_offset: usize,
+            _k: &MetalBuffer,
+            _k_byte_offset: usize,
+            _v: &MetalBuffer,
+            _v_byte_offset: usize,
+            _weights_region: &MetalWeightRegion,
+            _q_norm_byte_offset: usize,
+            _q_norm_qtype: GgmlType,
+            _k_norm_byte_offset: usize,
+            _k_norm_qtype: GgmlType,
+            _k_cache: &MetalBuffer,
+            _k_cache_byte_offset: usize,
+            _v_cache: &MetalBuffer,
+            _v_cache_byte_offset: usize,
+            _n_head: usize,
+            _n_head_kv: usize,
+            _head_dim: usize,
+            _rope_dim: usize,
+            _rope_theta: f32,
+            _rope_scaling_factor: f32,
+            _pos: usize,
+            _kv_capacity: usize,
+            _rms_eps: f32,
+            _unit_offset_norm: bool,
+        ) -> Result<()> {
+            bail!("{UNAVAILABLE_MSG}")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_lfm3_qkv_prep_and_kv_write_precision(
+            &mut self,
+            _precision: crate::engine::kv_cache::KvPrecision,
+            _q: &MetalBuffer,
+            _q_byte_offset: usize,
+            _k: &MetalBuffer,
+            _k_byte_offset: usize,
+            _v: &MetalBuffer,
+            _v_byte_offset: usize,
+            _weights_region: &MetalWeightRegion,
+            _q_norm_byte_offset: usize,
+            _q_norm_qtype: GgmlType,
+            _k_norm_byte_offset: usize,
+            _k_norm_qtype: GgmlType,
+            _inv_freq: &MetalBuffer,
+            _inv_freq_byte_offset: usize,
+            _k_cache: &MetalBuffer,
+            _k_cache_byte_offset: usize,
+            _v_cache: &MetalBuffer,
+            _v_cache_byte_offset: usize,
+            _n_head: usize,
+            _n_head_kv: usize,
+            _head_dim: usize,
+            _rope_dim: usize,
+            _pos: usize,
+            _kv_capacity: usize,
+            _rms_eps: f32,
         ) -> Result<()> {
             bail!("{UNAVAILABLE_MSG}")
         }
@@ -14531,10 +15571,11 @@ mod tests {
             vec_dot_row_f32, BYTES_IQ3_S, BYTES_IQ4_NL, BYTES_IQ4_XS, BYTES_Q2_K, BYTES_Q3_K,
             BYTES_Q4_K, BYTES_Q5_K, BYTES_Q6_K,
         };
+        use crate::engine::kv_cache::{KvPrecision, PagedKvLayer};
         use crate::engine::quant_kernels::{
-            apply_prism_hadamard_activation, f32_to_bf16, f32_to_f16, fwht_normalized_inplace,
-            pack_ptq1_0_block, pack_q2_0_block, quantize_q4_0_block, quantize_q8_0_block, CpuIsa,
-            BYTES_PTQ1_0, QK_PTQ1_0, QK_Q2_0, QK_Q4_0, QK_Q8_0,
+            apply_prism_hadamard_activation, detect_cpu_isa, f32_to_bf16, f32_to_f16,
+            fwht_normalized_inplace, pack_ptq1_0_block, pack_q2_0_block, quantize_q4_0_block,
+            quantize_q8_0_block, CpuIsa, BYTES_PTQ1_0, QK_PTQ1_0, QK_Q2_0, QK_Q4_0, QK_Q8_0,
         };
 
         struct TestRng(u64);
@@ -18378,6 +19419,155 @@ mod tests {
                     max_q4_err < 5e-3,
                     "LFM3 Attn (hd={head_dim}, rope={rope_dim}) RotatedQ4_0 err={max_q4_err:.6e}"
                 );
+            }
+        }
+
+        #[test]
+        fn metal_compressed_kv_gsq_and_turboquant_match_cpu_paged_kv() {
+            let gpu = MetalComputeBackend::try_new().expect("Metal backend must initialize");
+            let n_head = 4usize;
+            let n_head_kv = 2usize;
+            let kv_cap = 16usize;
+            let seq_len = 13usize;
+
+            for head_dim in [64usize, 256usize] {
+                let attn_scale = (head_dim as f32).powf(-0.5);
+                for precision in [
+                    KvPrecision::GsqQ4_0,
+                    KvPrecision::RotatedQ4K2V,
+                    KvPrecision::RotatedQ2_0,
+                ] {
+                    let (k_head_bytes, v_head_bytes) = precision.kv_head_byte_sizes(head_dim);
+                    let k_cache_gpu = gpu
+                        .alloc_shared_bytes(kv_cap * n_head_kv * k_head_bytes)
+                        .unwrap();
+                    let v_cache_gpu = gpu
+                        .alloc_shared_bytes(kv_cap * n_head_kv * v_head_bytes)
+                        .unwrap();
+                    let out_gpu = gpu.alloc_shared_f32(n_head * head_dim).unwrap();
+
+                    let mut cpu_layer =
+                        PagedKvLayer::new(n_head_kv, head_dim, kv_cap, None, precision, 16)
+                            .unwrap();
+                    let mut max_err = 0.0f32;
+
+                    for pos in 0..seq_len {
+                        let q_raw: Vec<f32> = (0..n_head * head_dim)
+                            .map(|i| {
+                                let base = ((pos * 23 + i * 7 + 3) % 97) as f32 * 0.015 - 0.7;
+                                if i % 64 == 5 {
+                                    base + 3.25
+                                } else {
+                                    base
+                                }
+                            })
+                            .collect();
+                        let k_raw: Vec<f32> = (0..n_head_kv * head_dim)
+                            .map(|i| {
+                                let base = ((pos * 31 + i * 11 + 9) % 101) as f32 * 0.014 - 0.68;
+                                // Realistic RoPE / attention-sink outlier channels for GSQ salient test
+                                if i % 64 == 5 {
+                                    base + 8.5
+                                } else if i % 64 == 41 {
+                                    base - 6.25
+                                } else {
+                                    base
+                                }
+                            })
+                            .collect();
+                        let v_raw: Vec<f32> = (0..n_head_kv * head_dim)
+                            .map(|i| {
+                                let base = ((pos * 19 + i * 13 + 5) % 89) as f32 * 0.016 - 0.65;
+                                if i % 64 == 17 {
+                                    base + 5.75
+                                } else if i % 64 == 52 {
+                                    base - 4.5
+                                } else {
+                                    base
+                                }
+                            })
+                            .collect();
+
+                        let q_buf = gpu.upload_f32(&q_raw).unwrap();
+                        let k_buf = gpu.upload_f32(&k_raw).unwrap();
+                        let v_buf = gpu.upload_f32(&v_raw).unwrap();
+
+                        let mut enc = gpu.begin_concurrent_batch().unwrap();
+                        enc.encode_kv_write_compressed(
+                            precision,
+                            &k_buf,
+                            0,
+                            &v_buf,
+                            0,
+                            &k_cache_gpu,
+                            0,
+                            &v_cache_gpu,
+                            0,
+                            n_head_kv,
+                            head_dim,
+                            pos,
+                            kv_cap,
+                        )
+                        .unwrap();
+                        enc.memory_barrier().unwrap();
+                        enc.encode_flash_attn_decode_compressed(
+                            precision,
+                            &q_buf,
+                            0,
+                            &k_cache_gpu,
+                            0,
+                            &v_cache_gpu,
+                            0,
+                            &out_gpu,
+                            0,
+                            n_head,
+                            n_head_kv,
+                            head_dim,
+                            0,
+                            pos + 1,
+                            kv_cap,
+                            attn_scale,
+                            30.0,
+                            false,
+                        )
+                        .unwrap();
+                        enc.commit_and_wait().unwrap();
+
+                        cpu_layer.append_kv(pos, &k_raw, &v_raw).unwrap();
+                        let mut scratch =
+                            vec![0.0f32; cpu_layer.padded_head_dim().max(head_dim) * 2];
+                        let mut ref_out = vec![0.0f32; n_head * head_dim];
+                        let gqa = n_head / n_head_kv;
+                        let isa = detect_cpu_isa();
+                        for h in 0..n_head {
+                            cpu_layer
+                                .flash_attention_head(
+                                    0..(pos + 1),
+                                    h / gqa,
+                                    &q_raw[h * head_dim..(h + 1) * head_dim],
+                                    attn_scale,
+                                    Some(30.0),
+                                    &mut ref_out[h * head_dim..(h + 1) * head_dim],
+                                    &mut scratch,
+                                    isa,
+                                )
+                                .unwrap();
+                        }
+
+                        for (&a, &b) in out_gpu.as_slice::<f32>().unwrap().iter().zip(&ref_out) {
+                            max_err = max_err.max((a - b).abs());
+                        }
+                    }
+                    eprintln!(
+                        "[Metal Compressed KV | {} hd={head_dim}] max_err_vs_cpu={max_err:.3e}",
+                        precision.as_str()
+                    );
+                    assert!(
+                        max_err < 6e-3,
+                        "Metal compressed KV ({}, hd={head_dim}) diverged from CPU PagedKvLayer: max_err={max_err:.6e}",
+                        precision.as_str()
+                    );
+                }
             }
         }
     }

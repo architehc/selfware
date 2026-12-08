@@ -278,14 +278,14 @@ fn write_capable_shell_verbs_refuse_dot_git_gitdir_pointer_while_mkdir_stays_all
         );
     }
 
-    // Once `.git` exists as a real directory, read-only inspection stays allowed,
-    // while write-capable verbs targeting `.git` stay blocked.
+    // Once `.git` exists as a real directory, both read and write shell verbs
+    // targeting `.git` are blocked by private-discovery enforcement.
     std::fs::create_dir(ws.path().join(".git")).unwrap();
     assert!(
         checker
             .check_tool_call(&make_shell_tool_call("ls ./.git"))
-            .is_ok(),
-        "ls on existing .git directory must stay allowed"
+            .is_err(),
+        "ls on private .git directory must be blocked"
     );
     assert!(
         checker

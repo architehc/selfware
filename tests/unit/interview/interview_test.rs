@@ -446,3 +446,50 @@ fn test_windows_key_release_does_not_double_typed_chars() {
         "Windows KeyEventKind::Release must not duplicate input"
     );
 }
+
+#[test]
+fn test_handle_raw_event_buffers_multiline_paste_until_enter() {
+    let mut buf = String::new();
+    let mut out = Vec::new();
+
+    let after_paste = handle_raw_event(
+        Event::Paste("line 1\r\nline 2\n".into()),
+        &mut buf,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(after_paste, None, "paste must wait for Enter");
+    assert_eq!(buf, "line 1\nline 2");
+
+    let after_enter = handle_raw_event(
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        &mut buf,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(
+        after_enter,
+        Some(LineInput::Line("line 1\nline 2".to_string()))
+    );
+}
+
+#[test]
+fn test_backspace_erases_two_columns_for_wide_glyphs() {
+    let mut buf = String::new();
+    let mut out = Vec::new();
+    handle_raw_key(
+        KeyEvent::new(KeyCode::Char('🦊'), KeyModifiers::NONE),
+        &mut buf,
+        &mut out,
+    )
+    .unwrap();
+    out.clear();
+    handle_raw_key(
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        &mut buf,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(buf, "");
+    assert_eq!(out, b"\x08\x08  \x08\x08");
+}

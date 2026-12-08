@@ -564,11 +564,16 @@ structure BudgetTracker where
   actualTokens : Nat
   reservedTokens : Nat
   actualCostMicros : Nat
+  unmeteredTokens : Bool
   unmeteredCost : Bool
   deriving DecidableEq, Repr
 
 def freshTracker : BudgetTracker :=
-  { actualTokens := 0, reservedTokens := 0, actualCostMicros := 0, unmeteredCost := false }
+  { actualTokens := 0
+    reservedTokens := 0
+    actualCostMicros := 0
+    unmeteredTokens := false
+    unmeteredCost := false }
 
 /-- `BudgetGuard::try_reserve` in `src/orchestration/multiagent/chat.rs`. -/
 def tryReserve (lim : BudgetLimits) (t : BudgetTracker) (promptTokens : Nat) :
@@ -577,7 +582,8 @@ def tryReserve (lim : BudgetLimits) (t : BudgetTracker) (promptTokens : Nat) :
   let tokenOk :=
     match lim.maxBudgetTokens with
     | none => true
-    | some maxT => decide (t.actualTokens + t.reservedTokens + callEstimate ≤ maxT)
+    | some maxT =>
+      !t.unmeteredTokens && decide (t.actualTokens + t.reservedTokens + callEstimate ≤ maxT)
   let costOk :=
     match lim.maxCostMicros with
     | none => true
@@ -587,23 +593,32 @@ def tryReserve (lim : BudgetLimits) (t : BudgetTracker) (promptTokens : Nat) :
   else
     none
 
+/-- `BudgetGuard::cancel_reservation` (pre-dispatch cancellation via `ReservationGuard::drop`). -/
+def cancelReservation (t : BudgetTracker) (reserved : Nat) : BudgetTracker :=
+  { t with reservedTokens := t.reservedTokens - reserved }
+
 /-- `BudgetGuard::settle` in `src/orchestration/multiagent/chat.rs`. -/
 def settle (lim : BudgetLimits) (t : BudgetTracker) (reserved : Nat)
     (usageTotalTokens : Option Nat) (usageCostMicros : Option Nat) (fallbackTokens : Nat) :
     BudgetTracker :=
   let r' := t.reservedTokens - reserved
   match usageTotalTokens with
-  | none => { t with reservedTokens := r' }
+  | none =>
+    { t with
+      reservedTokens := r'
+      unmeteredTokens := t.unmeteredTokens || lim.maxBudgetTokens.isSome
+      unmeteredCost := t.unmeteredCost || lim.maxCostMicros.isSome }
   | some totalTok =>
     let tokAdd := if totalTok > 0 then totalTok else fallbackTokens
-    let (cost', unmetered') :=
+    let (cost', unmeteredCost') :=
       match usageCostMicros with
       | some c => (t.actualCostMicros + c, t.unmeteredCost)
       | none => (t.actualCostMicros, t.unmeteredCost || lim.maxCostMicros.isSome)
     { actualTokens := t.actualTokens + tokAdd
       reservedTokens := r'
       actualCostMicros := cost'
-      unmeteredCost := unmetered' }
+      unmeteredTokens := t.unmeteredTokens
+      unmeteredCost := unmeteredCost' }
 
 /-! ### SV4 Theorems -/
 
@@ -617,12 +632,24 @@ theorem try_reserve_respects_token_cap (lim : BudgetLimits) (t t' : BudgetTracke
   unfold tryReserve at hres
   rw [hlim] at hres
   dsimp at hres
-  by_cases htok : t.actualTokens + t.reservedTokens + (lim.estimate + promptTokens) ≤ maxT
-  · simp [htok] at hres
-    rcases hres with ⟨_, rfl, rfl⟩
-    dsimp
-    refine ⟨by omega, rfl, rfl⟩
-  · simp [htok] at hres
+  cases hunm : t.unmeteredTokens
+  · simp [hunm] at hres
+    by_cases htok : t.actualTokens + t.reservedTokens + (lim.estimate + promptTokens) ≤ maxT
+    · simp [htok] at hres
+      rcases hres with ⟨_, rfl, rfl⟩
+      dsimp
+      refine ⟨by omega, rfl, rfl⟩
+    · simp [htok] at hres
+  · simp [hunm] at hres
+
+theorem unmetered_tokens_fails_closed (lim : BudgetLimits) (t : BudgetTracker)
+    (promptTokens maxT : Nat)
+    (htok : lim.maxBudgetTokens = some maxT)
+    (hunm : t.unmeteredTokens = true) :
+    tryReserve lim t promptTokens = none := by
+  unfold tryReserve
+  rw [htok, hunm]
+  simp
 
 theorem unmetered_cost_fails_closed (lim : BudgetLimits) (t : BudgetTracker)
     (promptTokens maxC : Nat)
@@ -633,11 +660,30 @@ theorem unmetered_cost_fails_closed (lim : BudgetLimits) (t : BudgetTracker)
   rw [hcost, hunm]
   simp
 
+theorem settle_without_usage_latches_unmetered_tokens (lim : BudgetLimits) (t : BudgetTracker)
+    (reserved fallbackTokens maxT : Nat) (usageCost : Option Nat)
+    (htok : lim.maxBudgetTokens = some maxT) :
+    (settle lim t reserved none usageCost fallbackTokens).unmeteredTokens = true := by
+  simp [settle, htok]
+
+theorem settle_without_usage_latches_unmetered_cost (lim : BudgetLimits) (t : BudgetTracker)
+    (reserved fallbackTokens maxC : Nat) (usageCost : Option Nat)
+    (hcost : lim.maxCostMicros = some maxC) :
+    (settle lim t reserved none usageCost fallbackTokens).unmeteredCost = true := by
+  simp [settle, hcost]
+
 theorem settle_without_cost_latches_unmetered (lim : BudgetLimits) (t : BudgetTracker)
     (reserved totalTok fallbackTokens maxC : Nat)
     (hcost : lim.maxCostMicros = some maxC) :
     (settle lim t reserved (some totalTok) none fallbackTokens).unmeteredCost = true := by
   simp [settle, hcost]
+
+theorem unmetered_tokens_sticky_on_settle (lim : BudgetLimits) (t : BudgetTracker)
+    (reserved : Nat) (usageTok usageCost : Option Nat) (fallbackTokens : Nat)
+    (hunm : t.unmeteredTokens = true) :
+    (settle lim t reserved usageTok usageCost fallbackTokens).unmeteredTokens = true := by
+  unfold settle
+  cases usageTok <;> simp [hunm]
 
 theorem unmetered_cost_sticky_on_settle (lim : BudgetLimits) (t : BudgetTracker)
     (reserved : Nat) (usageTok usageCost : Option Nat) (fallbackTokens : Nat)
@@ -645,13 +691,12 @@ theorem unmetered_cost_sticky_on_settle (lim : BudgetLimits) (t : BudgetTracker)
     (settle lim t reserved usageTok usageCost fallbackTokens).unmeteredCost = true := by
   unfold settle
   cases usageTok with
-  | none => exact hunm
+  | none => simp [hunm]
   | some tok =>
     cases usageCost <;> simp [hunm]
 
-theorem abandoned_call_releases_reservation (lim : BudgetLimits) (t : BudgetTracker)
-    (reserved fallbackTokens : Nat) :
-    settle lim t reserved none none fallbackTokens =
+theorem cancel_reservation_releases_cleanly (t : BudgetTracker) (reserved : Nat) :
+    cancelReservation t reserved =
       { t with reservedTokens := t.reservedTokens - reserved } := rfl
 
 /-! ## Part V: RunEnd & Exit Code Classification (`src/errors.rs`) -/
@@ -883,6 +928,7 @@ def exportTable : String :=
     , ("token_cap_exceeded", { freshTracker with actualTokens := 500, reservedTokens := 300 }, 50)
     , ("cost_cap_reached", { freshTracker with actualCostMicros := 500 }, 50)
     , ("unmetered_latched", { freshTracker with unmeteredCost := true }, 50)
+    , ("unmetered_tokens_latched", { freshTracker with unmeteredTokens := true }, 50)
     ]
   let budgetRows := budgetReserveStates.foldr (fun (label, trk, promptTok) acc =>
     let outStr := match tryReserve budgetLim trk promptTok with

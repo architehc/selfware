@@ -30,11 +30,28 @@ use crate::observability::telemetry::{
 use crate::tools::process_guard::GroupedOutputExt;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WorkflowStepRuntimeContext {
+    pub workflow_name: Option<String>,
+    pub step_id: String,
+    pub variables: HashMap<String, VarValue>,
+    pub tools: Vec<String>,
+    pub max_tokens: Option<usize>,
+    pub temperature: Option<f32>,
+    pub system_prompt: Option<String>,
+    pub model: Option<String>,
+    pub late_llm_settlements: std::sync::Arc<std::sync::Mutex<Vec<LlmCallOutput>>>,
+}
+
+tokio::task_local! {
+    pub(crate) static CURRENT_WORKFLOW_STEP: WorkflowStepRuntimeContext;
+}
 mod checkpoint;
 mod templates;
 pub use checkpoint::{
@@ -112,6 +129,18 @@ impl VarValue {
         }
     }
 
+    /// Render any [`VarValue`] (including `List`, `Map`, and `Null`) for
+    /// `${var}` template substitution without leaving raw `${var}` placeholders.
+    pub fn as_template_string(&self) -> String {
+        match self {
+            VarValue::String(s) => s.clone(),
+            VarValue::Number(n) => n.to_string(),
+            VarValue::Boolean(b) => b.to_string(),
+            VarValue::List(_) | VarValue::Map(_) => serde_json::to_string(self).unwrap_or_default(),
+            VarValue::Null => String::new(),
+        }
+    }
+
     /// Get as bool
     pub fn as_bool(&self) -> Option<bool> {
         match self {
@@ -173,6 +202,16 @@ pub enum StepType {
         prompt: String,
         #[serde(default)]
         context: Vec<String>,
+        #[serde(default)]
+        tools: Vec<String>,
+        #[serde(default)]
+        max_tokens: Option<usize>,
+        #[serde(default)]
+        temperature: Option<f32>,
+        #[serde(default)]
+        system_prompt: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
     },
     /// Prompt user for input
     Input {
@@ -312,14 +351,19 @@ fn effective_until_iterations(max_iterations: u32) -> Option<u32> {
 }
 
 /// The timeout a step runs under when it sets no `timeout_secs`.
-fn default_step_timeout(step_type: &StepType) -> Duration {
+fn default_step_timeout_with(step_type: &StepType, default_secs: u64) -> Duration {
+    let base_secs = default_secs.max(1);
     match step_type {
-        StepType::Until { max_iterations, .. } => Duration::from_secs(
-            DEFAULT_STEP_TIMEOUT_SECS
-                * u64::from(effective_until_iterations(*max_iterations).unwrap_or(1)),
-        ),
-        _ => Duration::from_secs(DEFAULT_STEP_TIMEOUT_SECS),
+        StepType::Until { max_iterations, .. } => Duration::from_secs(base_secs.saturating_mul(
+            u64::from(effective_until_iterations(*max_iterations).unwrap_or(1)),
+        )),
+        _ => Duration::from_secs(base_secs),
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn default_step_timeout(step_type: &StepType) -> Duration {
+    default_step_timeout_with(step_type, DEFAULT_STEP_TIMEOUT_SECS)
 }
 
 /// Log level
@@ -643,7 +687,7 @@ impl WorkflowBudget {
         }
         if let Some(max_tokens) = self.max_tokens {
             let used_tokens = telemetry.measured_tokens();
-            if used_tokens >= max_tokens {
+            if used_tokens >= max_tokens || telemetry.unmetered_llm_calls > 0 {
                 return Some(WorkflowStopReason::TokenBudget {
                     max_tokens,
                     used_tokens,
@@ -756,6 +800,11 @@ pub struct WorkflowContext {
     pub stop_reason: Option<WorkflowStopReason>,
     /// Timeout of the currently executing step attempt, if set by the step runner
     pub active_step_timeout: Option<Duration>,
+    /// Whether this workflow context is running in dry-run mode
+    pub dry_run: bool,
+    /// Shared queue of late-completing `spawn_blocking` LLM outputs whose step
+    /// timed out before the blocking closure returned.
+    pub(crate) late_llm_settlements: std::sync::Arc<std::sync::Mutex<Vec<LlmCallOutput>>>,
 }
 
 /// Log entry
@@ -788,6 +837,8 @@ impl WorkflowContext {
             budget: WorkflowBudget::default(),
             stop_reason: None,
             active_step_timeout: None,
+            dry_run: false,
+            late_llm_settlements: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -1020,7 +1071,7 @@ impl WorkflowContext {
                             reason
                         );
                     }
-                    if let Some(value) = variables.get(name).and_then(|v| v.as_string()) {
+                    if let Some(value) = variables.get(name).map(VarValue::as_template_string) {
                         let quoted = quote_in_shell_context(&value, current).ok_or_else(|| {
                             anyhow!(
                                 "workflow shell placeholder '{}' cannot be safely quoted",
@@ -1049,10 +1100,8 @@ impl WorkflowContext {
             {
                 let best = variables
                     .iter()
-                    .filter(|(name, value)| {
-                        !name.is_empty()
-                            && value.as_string().is_some()
-                            && rest[1..].starts_with(name.as_str())
+                    .filter(|(name, _value)| {
+                        !name.is_empty() && rest[1..].starts_with(name.as_str())
                     })
                     .max_by_key(|(name, _)| name.len());
 
@@ -1065,7 +1114,7 @@ impl WorkflowContext {
                             reason
                         );
                     }
-                    let val_str = value.as_string().unwrap_or_default();
+                    let val_str = value.as_template_string();
                     let quoted = quote_in_shell_context(&val_str, current).ok_or_else(|| {
                         anyhow!(
                             "workflow shell placeholder '{}' cannot be safely quoted",
@@ -1179,7 +1228,7 @@ impl WorkflowContext {
                 match after_open.find('}') {
                     Some(end) => {
                         let name = &after_open[..end];
-                        match variables.get(name).and_then(|v| v.as_string()) {
+                        match variables.get(name).map(VarValue::as_template_string) {
                             Some(value) => {
                                 result.push_str(&Self::maybe_shell_quote(&value, shell_quote))
                             }
@@ -1201,16 +1250,12 @@ impl WorkflowContext {
             // wins, regardless of HashMap iteration order.
             let best = variables
                 .iter()
-                .filter(|(name, value)| {
-                    !name.is_empty()
-                        && value.as_string().is_some()
-                        && rest[1..].starts_with(name.as_str())
-                })
+                .filter(|(name, _value)| !name.is_empty() && rest[1..].starts_with(name.as_str()))
                 .max_by_key(|(name, _)| name.len());
 
             match best {
                 Some((name, value)) => {
-                    let value = value.as_string().unwrap_or_default();
+                    let value = value.as_template_string();
                     result.push_str(&Self::maybe_shell_quote(&value, shell_quote));
                     rest = &rest[1 + name.len()..];
                 }
@@ -1246,6 +1291,28 @@ impl WorkflowContext {
     /// Evaluate a simple condition
     pub fn evaluate_condition(&self, condition: &str) -> bool {
         let trimmed_raw = condition.trim();
+
+        // Truthy check for lowered SWL `Conditional` workflows (matches
+        // `SwlRuntime::condition_result_is_true` plus dry-run LLM outputs).
+        if let Some(inner) = trimmed_raw.strip_prefix("truthy(") {
+            return match inner.strip_suffix(')') {
+                Some(var_name) => match self.variables.get(var_name.trim()) {
+                    Some(VarValue::Boolean(b)) => *b,
+                    Some(VarValue::Number(n)) => *n != 0.0,
+                    Some(VarValue::String(s)) => {
+                        let t = s.trim();
+                        t.eq_ignore_ascii_case("true")
+                            || t.eq_ignore_ascii_case("yes")
+                            || t == "1"
+                            || t.eq_ignore_ascii_case("t")
+                            || t.eq_ignore_ascii_case("y")
+                            || (self.dry_run && t.starts_with("(dry-run) "))
+                    }
+                    _ => false,
+                },
+                None => false,
+            };
+        }
 
         // Non-empty variable check (inspected directly on the variable without
         // parsing variable contents as `==` comparisons). Malformed syntax fails closed.
@@ -1351,12 +1418,43 @@ impl WorkflowContext {
         self.budget.exceeded(self.elapsed_ms(), &self.telemetry)
     }
 
+    /// Drain any `spawn_blocking` LLM call outputs that finished after their
+    /// step timeout already fired, folding their reported usage/cost into
+    /// `self.telemetry` without double-counting `llm_calls`.
+    pub fn drain_late_llm_settlements(&mut self) {
+        let settled: Vec<LlmCallOutput> = {
+            let mut guard = self
+                .late_llm_settlements
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for output in settled {
+            if let Some(usage) = output.usage {
+                self.telemetry.prompt_tokens += usage.prompt_tokens;
+                self.telemetry.completion_tokens += usage.completion_tokens;
+                self.telemetry.total_tokens += usage.total_tokens;
+                self.telemetry.unmetered_llm_calls =
+                    self.telemetry.unmetered_llm_calls.saturating_sub(1);
+                if usage.total_tokens > 0 {
+                    add_tokens_processed(usage.total_tokens);
+                }
+            }
+            if let Some(c) = output.cost_usd {
+                self.telemetry.cost_usd = Some(self.telemetry.cost_usd.unwrap_or(0.0) + c);
+                self.telemetry.uncosted_llm_calls =
+                    self.telemetry.uncosted_llm_calls.saturating_sub(1);
+            }
+        }
+    }
+
     /// Budget check before a control-flow body step (loop iteration, `until`
     /// pass, condition branch): once the run is over budget (or already
     /// stopped on one), record the typed stop reason and return it as the
     /// error, so the body stops before starting a step it cannot afford —
     /// the same stop the top-level loop makes between steps.
     fn stop_if_over_budget(&mut self, before: impl FnOnce() -> String) -> Result<()> {
+        self.drain_late_llm_settlements();
         if let Some(reason) = self.stop_reason.clone().or_else(|| self.budget_exceeded()) {
             self.log(
                 LogLevel::Error,
@@ -1482,49 +1580,55 @@ fn clamp_retry_attempts(workflow: &mut Workflow) {
     }
 }
 
+type SharedToolHandler = Arc<
+    dyn Fn(&str, &HashMap<String, String>) -> futures::future::BoxFuture<'static, Result<String>>
+        + Send
+        + Sync,
+>;
+
+type SharedLlmHandler = Arc<
+    dyn Fn(&str, &[String]) -> futures::future::BoxFuture<'static, Result<LlmCallOutput>>
+        + Send
+        + Sync,
+>;
+
+/// Callback invoked by [`StepType::Pause`] in live execution to obtain explicit
+/// user/operator confirmation (`Ok(true)` to continue, `Ok(false)` to abort).
+pub type PauseHandler = Box<dyn Fn(&str) -> Result<bool> + Send + Sync>;
+
+type SharedPauseHandler = Arc<dyn Fn(&str) -> Result<bool> + Send + Sync>;
+
 /// Workflow executor
 pub struct WorkflowExecutor {
     /// Registered workflows
     workflows: HashMap<String, Workflow>,
     /// Tool execution handler (injected)
-    tool_handler: Option<ToolHandler>,
+    tool_handler: Option<SharedToolHandler>,
     /// LLM execution handler (injected)
-    llm_handler: Option<LlmHandler>,
+    llm_handler: Option<SharedLlmHandler>,
+    /// Confirmation handler for interactive `pause` steps (injected)
+    pause_handler: Option<SharedPauseHandler>,
     /// Dry-run mode (log but don't execute)
     dry_run: bool,
-    /// Safety checker for validating shell commands before execution
-    safety_checker: crate::safety::SafetyChecker,
+    /// Safety policy used to build workflow-root-scoped checkers for shell steps
+    safety_config: crate::config::SafetyConfig,
     /// Per-workflow resource budgets (by workflow name)
     budgets: HashMap<String, WorkflowBudget>,
+    /// Workflows enabled for concurrent ready-wave execution (e.g. lowered SWL).
+    parallel_waves: HashSet<String>,
+    /// Default step timeout in seconds when a step omits `timeout_secs`.
+    default_step_timeout_secs: u64,
 }
 
 impl WorkflowExecutor {
     /// Create new executor in live mode
     pub fn new() -> Self {
-        Self {
-            workflows: HashMap::new(),
-            tool_handler: None,
-            llm_handler: None,
-            dry_run: false,
-            safety_checker: crate::safety::SafetyChecker::new(
-                &crate::config::SafetyConfig::default(),
-            ),
-            budgets: HashMap::new(),
-        }
+        Self::new_with_config(&crate::config::SafetyConfig::default())
     }
 
     /// Create new executor in dry-run mode
     pub fn new_dry_run() -> Self {
-        Self {
-            workflows: HashMap::new(),
-            tool_handler: None,
-            llm_handler: None,
-            dry_run: true,
-            safety_checker: crate::safety::SafetyChecker::new(
-                &crate::config::SafetyConfig::default(),
-            ),
-            budgets: HashMap::new(),
-        }
+        Self::new_dry_run_with_config(&crate::config::SafetyConfig::default())
     }
 
     /// Create new executor in live mode using the provided safety config.
@@ -1533,9 +1637,12 @@ impl WorkflowExecutor {
             workflows: HashMap::new(),
             tool_handler: None,
             llm_handler: None,
+            pause_handler: None,
             dry_run: false,
-            safety_checker: crate::safety::SafetyChecker::new(safety_config),
+            safety_config: safety_config.clone(),
             budgets: HashMap::new(),
+            parallel_waves: HashSet::new(),
+            default_step_timeout_secs: DEFAULT_STEP_TIMEOUT_SECS,
         }
     }
 
@@ -1547,9 +1654,24 @@ impl WorkflowExecutor {
         }
     }
 
+    /// Set the default per-step timeout (honoring `config.agent.step_timeout_secs`).
+    pub fn with_step_timeout_secs(mut self, secs: u64) -> Self {
+        self.default_step_timeout_secs = secs.max(1);
+        self
+    }
+
+    /// Set confirmation handler for executing interactive `pause` steps in live mode.
+    pub fn with_pause_handler<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(&str) -> Result<bool> + Send + Sync + 'static,
+    {
+        self.pause_handler = Some(Arc::new(handler));
+        self
+    }
+
     /// Set tool handler for executing tool steps
     pub fn with_tool_handler(mut self, handler: ToolHandler) -> Self {
-        self.tool_handler = Some(handler);
+        self.tool_handler = Some(Arc::from(handler));
         self
     }
 
@@ -1557,25 +1679,86 @@ impl WorkflowExecutor {
     ///
     /// The closure runs on the blocking thread pool (`spawn_blocking`) so a
     /// slow handler cannot stall the executor's poll and the step timeout
-    /// still fires. On timeout the step fails and the closure's result is
-    /// discarded (a blocking thread cannot be cancelled mid-call). Prefer
-    /// [`Self::with_async_llm_handler`] for real network clients.
+    /// still fires. On timeout the step fails immediately as unmetered, and if
+    /// the blocking closure subsequently completes with reported usage/cost it
+    /// is pushed into the run's `late_llm_settlements` queue for settlement.
+    /// Prefer [`Self::with_async_llm_handler`] for real network clients.
     pub fn with_llm_handler<F, R>(mut self, handler: F) -> Self
     where
         F: Fn(&str, &[String]) -> Result<R> + Send + Sync + 'static,
         R: Into<LlmCallOutput>,
     {
+        enum BlockingLlmSlot {
+            Running,
+            CancelledByCaller,
+            Finished(Result<LlmCallOutput>),
+            TakenByCaller,
+        }
+
+        struct CancelBlockingLlmGuard {
+            slot: std::sync::Arc<std::sync::Mutex<BlockingLlmSlot>>,
+            late_queue: Option<std::sync::Arc<std::sync::Mutex<Vec<LlmCallOutput>>>>,
+            armed: bool,
+        }
+
+        impl Drop for CancelBlockingLlmGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                let prev = std::mem::replace(&mut *guard, BlockingLlmSlot::CancelledByCaller);
+                drop(guard);
+                if let BlockingLlmSlot::Finished(Ok(output)) = prev {
+                    if let Some(ref queue) = self.late_queue {
+                        queue.lock().unwrap_or_else(|e| e.into_inner()).push(output);
+                    }
+                }
+            }
+        }
+
         let handler = std::sync::Arc::new(handler);
-        self.llm_handler = Some(Box::new(move |prompt, context| {
+        self.llm_handler = Some(Arc::new(move |prompt, context| {
             let handler = std::sync::Arc::clone(&handler);
             let prompt = prompt.to_string();
             let context = context.to_vec();
+            let late_queue = CURRENT_WORKFLOW_STEP
+                .try_with(|ctx| std::sync::Arc::clone(&ctx.late_llm_settlements))
+                .ok();
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(BlockingLlmSlot::Running));
+            let slot_for_worker = std::sync::Arc::clone(&slot);
+            let queue_for_worker = late_queue.clone();
             Box::pin(async move {
+                let mut cancel_guard = CancelBlockingLlmGuard {
+                    slot: std::sync::Arc::clone(&slot),
+                    late_queue,
+                    armed: true,
+                };
                 crate::tools::workspace_root::spawn_blocking(move || {
-                    handler(&prompt, &context).map(Into::into)
+                    let res = handler(&prompt, &context).map(Into::into);
+                    let mut guard = slot_for_worker.lock().unwrap_or_else(|e| e.into_inner());
+                    match &*guard {
+                        BlockingLlmSlot::Running => {
+                            *guard = BlockingLlmSlot::Finished(res);
+                        }
+                        BlockingLlmSlot::CancelledByCaller => {
+                            drop(guard);
+                            if let (Ok(output), Some(ref queue)) = (res, queue_for_worker) {
+                                queue.lock().unwrap_or_else(|e| e.into_inner()).push(output);
+                            }
+                        }
+                        BlockingLlmSlot::Finished(_) | BlockingLlmSlot::TakenByCaller => {}
+                    }
                 })
                 .await
-                .map_err(|e| anyhow!("LLM handler task failed: {}", e))?
+                .map_err(|e| anyhow!("LLM handler task failed: {}", e))?;
+
+                cancel_guard.armed = false;
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                match std::mem::replace(&mut *guard, BlockingLlmSlot::TakenByCaller) {
+                    BlockingLlmSlot::Finished(res) => res,
+                    _ => Err(anyhow!("LLM handler task finished without result")),
+                }
             })
         }));
         self
@@ -1585,8 +1768,13 @@ impl WorkflowExecutor {
     /// is awaited inside the step's timeout `select!`, so dropping it on
     /// timeout cancels the in-flight request.
     pub fn with_async_llm_handler(mut self, handler: LlmHandler) -> Self {
-        self.llm_handler = Some(handler);
+        self.llm_handler = Some(Arc::from(handler));
         self
+    }
+
+    /// Enable concurrent ready-wave execution for the named workflow.
+    pub fn enable_parallel_waves(&mut self, name: impl Into<String>) {
+        self.parallel_waves.insert(name.into());
     }
 
     /// Register a workflow
@@ -1648,6 +1836,176 @@ impl WorkflowExecutor {
             .values()
             .filter(|w| w.category == category)
             .collect()
+    }
+
+    /// Validate a loaded workflow (and any reachable sub-workflows) for
+    /// duplicate step IDs, unknown/cyclic `depends_on`, invalid
+    /// `Condition`/`Loop`/`Until` step targets or bounds, and missing/cyclic
+    /// `SubWorkflow` targets.
+    pub fn validate_loaded_workflow(&self, name: &str) -> Vec<String> {
+        let mut issues = Vec::new();
+        let mut stack = Vec::new();
+        let mut validated = HashSet::new();
+        self.validate_workflow_recursive(name, &mut stack, &mut validated, &mut issues);
+        issues
+    }
+
+    fn validate_workflow_recursive(
+        &self,
+        name: &str,
+        stack: &mut Vec<String>,
+        validated: &mut HashSet<String>,
+        issues: &mut Vec<String>,
+    ) {
+        if stack.iter().any(|item| item == name) {
+            issues.push(format!(
+                "Sub-workflow cycle detected: {} -> {}",
+                stack.join(" -> "),
+                name
+            ));
+            return;
+        }
+        if validated.contains(name) {
+            return;
+        }
+        let Some(workflow) = self.workflows.get(name) else {
+            issues.push(format!("Workflow '{}' is not loaded", name));
+            return;
+        };
+
+        stack.push(name.to_string());
+
+        let mut seen_ids = HashSet::new();
+        for step in &workflow.steps {
+            if !seen_ids.insert(step.id.as_str()) {
+                issues.push(format!(
+                    "Workflow '{}' has duplicate step id '{}'",
+                    name, step.id
+                ));
+            }
+        }
+
+        let step_map: HashMap<&str, &WorkflowStep> =
+            workflow.steps.iter().map(|s| (s.id.as_str(), s)).collect();
+
+        for step in &workflow.steps {
+            for dep in &step.depends_on {
+                if !step_map.contains_key(dep.as_str()) {
+                    issues.push(format!(
+                        "Workflow '{}' step '{}' depends on unknown step '{}'",
+                        name, step.id, dep
+                    ));
+                }
+            }
+
+            match &step.step_type {
+                StepType::Condition {
+                    then_steps,
+                    else_steps,
+                    ..
+                } => {
+                    for target in then_steps {
+                        if !step_map.contains_key(target.as_str()) {
+                            issues.push(format!(
+                                "Workflow '{}' condition step '{}' references unknown then_step '{}'",
+                                name, step.id, target
+                            ));
+                        }
+                    }
+                    if let Some(else_ids) = else_steps {
+                        for target in else_ids {
+                            if !step_map.contains_key(target.as_str()) {
+                                issues.push(format!(
+                                    "Workflow '{}' condition step '{}' references unknown else_step '{}'",
+                                    name, step.id, target
+                                ));
+                            }
+                        }
+                    }
+                }
+                StepType::Loop { do_steps, .. } => {
+                    for target in do_steps {
+                        if !step_map.contains_key(target.as_str()) {
+                            issues.push(format!(
+                                "Workflow '{}' loop step '{}' references unknown do_step '{}'",
+                                name, step.id, target
+                            ));
+                        }
+                    }
+                }
+                StepType::Until {
+                    do_steps,
+                    max_iterations,
+                    ..
+                } => {
+                    if effective_until_iterations(*max_iterations).is_none() {
+                        issues.push(format!(
+                            "Workflow '{}' until step '{}' must have max_iterations >= 1 (got {})",
+                            name, step.id, max_iterations
+                        ));
+                    }
+                    for target in do_steps {
+                        if !step_map.contains_key(target.as_str()) {
+                            issues.push(format!(
+                                "Workflow '{}' until step '{}' references unknown do_step '{}'",
+                                name, step.id, target
+                            ));
+                        }
+                    }
+                }
+                StepType::SubWorkflow { workflow_name, .. } => {
+                    if !self.workflows.contains_key(workflow_name) {
+                        issues.push(format!(
+                            "Workflow '{}' step '{}' references unknown sub_workflow '{}'",
+                            name, step.id, workflow_name
+                        ));
+                    } else {
+                        self.validate_workflow_recursive(workflow_name, stack, validated, issues);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Detect dependency cycles in `depends_on` via 3-color DFS (0=unvisited, 1=visiting, 2=done).
+        let mut color: HashMap<&str, u8> = HashMap::new();
+        fn has_cycle<'a>(
+            node: &'a str,
+            step_map: &HashMap<&'a str, &'a WorkflowStep>,
+            color: &mut HashMap<&'a str, u8>,
+        ) -> Option<String> {
+            match color.get(node).copied().unwrap_or(0) {
+                1 => return Some(node.to_string()),
+                2 => return None,
+                _ => {}
+            }
+            color.insert(node, 1);
+            if let Some(step) = step_map.get(node) {
+                for dep in &step.depends_on {
+                    if step_map.contains_key(dep.as_str()) {
+                        if let Some(cyc) = has_cycle(dep.as_str(), step_map, color) {
+                            return Some(cyc);
+                        }
+                    }
+                }
+            }
+            color.insert(node, 2);
+            None
+        }
+        for step in &workflow.steps {
+            if color.get(step.id.as_str()).copied().unwrap_or(0) == 0 {
+                if let Some(cyc) = has_cycle(step.id.as_str(), &step_map, &mut color) {
+                    issues.push(format!(
+                        "Workflow '{}' contains a dependency cycle involving step '{}'",
+                        name, cyc
+                    ));
+                    break;
+                }
+            }
+        }
+
+        stack.pop();
+        validated.insert(name.to_string());
     }
 
     /// Execute a workflow
@@ -1727,6 +2085,7 @@ impl WorkflowExecutor {
             .clone();
 
         let mut context = WorkflowContext::new(working_dir.clone());
+        context.dry_run = self.dry_run;
         if let Some(counter) = step_executions {
             context.step_executions = counter;
         }
@@ -1740,9 +2099,28 @@ impl WorkflowExecutor {
         context.workflow_call_stack = current_stack;
         context.budget = self.budget(name);
 
-        // Set input variables
+        // Set input variables, respecting declared `string` input types when a
+        // scalar CLI value like `false` or `42` was parsed as JSON.
         for (key, value) in inputs {
-            context.set_var(&key, value);
+            let declared_string = workflow
+                .inputs
+                .iter()
+                .find(|spec| spec.name == key)
+                .is_some_and(|spec| {
+                    let t = spec.param_type.trim();
+                    t.eq_ignore_ascii_case("string") || t.eq_ignore_ascii_case("str")
+                });
+            let coerced = if declared_string {
+                match value {
+                    VarValue::Boolean(_) | VarValue::Number(_) => {
+                        VarValue::String(value.as_template_string())
+                    }
+                    other => other,
+                }
+            } else {
+                value
+            };
+            context.set_var(&key, coerced);
         }
 
         // Resume: restore the checkpoint's variables (explicit inputs win)
@@ -1832,105 +2210,499 @@ impl WorkflowExecutor {
             }
         }
 
-        // Execute steps
-        'step_loop: for (idx, step) in workflow.steps.iter().enumerate() {
-            context.current_step = idx;
+        // Execute steps (ready-wave concurrent dispatch when enabled for this workflow)
+        if self.parallel_waves.contains(&workflow.name) {
+            let mut handled: HashSet<String> = HashSet::new();
 
-            // Budget check between steps: stop before starting a step the
-            // run can no longer afford; results so far are kept.
-            if let Some(reason) = context
-                .stop_reason
-                .clone()
-                .or_else(|| context.budget_exceeded())
-            {
-                context.status = WorkflowStatus::Failed;
-                context.log(
-                    LogLevel::Error,
-                    format!("Workflow stopped before step '{}': {}", step.id, reason),
-                    Some(step.id.clone()),
-                );
-                context.stop_reason = Some(reason);
-                break 'step_loop;
-            }
-
-            // Skip steps that were already executed inline by control-flow (condition/loop)
-            if context.control_flow_managed_steps.contains(&step.id) {
-                context.log(
-                    LogLevel::Debug,
-                    format!(
-                        "Skipping step {} (already executed inline by control-flow)",
-                        step.id
-                    ),
-                    Some(step.id.clone()),
-                );
-                continue 'step_loop;
-            }
-
-            // Resume: a step that completed in the checkpointed run, with the
-            // same definition, is not run (or billed) again.
-            if let Some(previous) = resumed.and_then(|cp| cp.completed_steps.get(&step.id)) {
-                let fingerprint = step_fingerprint(step);
-                let restored = context
-                    .step_results
-                    .get(&step.id)
-                    .is_some_and(|r| r.status == StepStatus::Completed);
-                if *previous == fingerprint && restored {
+            // Pre-settle control-flow-managed steps and unchanged resumed checkpoint steps.
+            for step in &workflow.steps {
+                if context.control_flow_managed_steps.contains(&step.id) {
                     context.log(
-                        LogLevel::Info,
+                        LogLevel::Debug,
                         format!(
-                            "Step '{}' completed in the resumed run; not re-run",
+                            "Skipping step {} (already executed inline by control-flow)",
                             step.id
                         ),
                         Some(step.id.clone()),
                     );
-                    completed_steps.insert(step.id.clone(), fingerprint);
-                    continue 'step_loop;
+                    handled.insert(step.id.clone());
+                    continue;
                 }
-                context.log(
-                    LogLevel::Warn,
-                    format!(
-                        "Step '{}' changed since the checkpoint; re-running it",
-                        step.id
-                    ),
-                    Some(step.id.clone()),
-                );
+
+                if let Some(previous) = resumed.and_then(|cp| cp.completed_steps.get(&step.id)) {
+                    let fingerprint = step_fingerprint(step);
+                    let restored = context
+                        .step_results
+                        .get(&step.id)
+                        .is_some_and(|r| r.status == StepStatus::Completed);
+                    if *previous == fingerprint && restored {
+                        context.log(
+                            LogLevel::Info,
+                            format!(
+                                "Step '{}' completed in the resumed run; not re-run",
+                                step.id
+                            ),
+                            Some(step.id.clone()),
+                        );
+                        completed_steps.insert(step.id.clone(), fingerprint);
+                        handled.insert(step.id.clone());
+                    } else {
+                        context.log(
+                            LogLevel::Warn,
+                            format!(
+                                "Step '{}' changed since the checkpoint; re-running it",
+                                step.id
+                            ),
+                            Some(step.id.clone()),
+                        );
+                    }
+                }
             }
 
-            // Check dependencies using unified check_dependencies (no iteration context at top level)
-            if let Err(dep_err) = context.check_dependencies(step, &all_step_ids, None) {
-                // Definition errors (unknown deps) are always fatal
-                if dep_err.is_definition_error() {
+            'wave_loop: while handled.len() < workflow.steps.len() {
+                // Collect ready indices in declared order whose dependencies have all settled
+                // (or reference an unknown step id, which fails immediately via check_dependencies).
+                let mut ready_indices = Vec::new();
+                for (idx, step) in workflow.steps.iter().enumerate() {
+                    if handled.contains(&step.id) {
+                        continue;
+                    }
+                    let all_deps_settled_or_invalid = step
+                        .depends_on
+                        .iter()
+                        .all(|dep| handled.contains(dep) || !all_step_ids.contains(dep));
+                    if all_deps_settled_or_invalid {
+                        ready_indices.push(idx);
+                    }
+                }
+
+                if ready_indices.is_empty() {
                     return Err(anyhow!(
-                        "Step '{}' has invalid dependency: {}",
-                        step.id,
-                        dep_err
+                        "Workflow '{}' has cyclic or unresolvable step dependencies",
+                        workflow.name
                     ));
                 }
 
-                // In the TDD template, `implement` (required) depends on `run_test_red` (optional,
-                // expected to fail in the Red phase). Allow `implement` to proceed when its
-                // optional `run_test_red` dependency ran and failed as expected.
-                let is_expected_tdd_red_failure = step.id == "implement"
-                    && step.depends_on.iter().all(|dep_id| {
-                        match context.step_results.get(dep_id).map(|r| &r.status) {
-                            Some(StepStatus::Completed) => true,
-                            Some(StepStatus::Failed) => workflow
-                                .steps
-                                .iter()
-                                .find(|s| &s.id == dep_id)
-                                .is_some_and(|s| !s.required && s.id == "run_test_red"),
-                            _ => false,
-                        }
-                    });
+                // Check budget before starting the next step/wave.
+                context.drain_late_llm_settlements();
+                if let Some(reason) = context
+                    .stop_reason
+                    .clone()
+                    .or_else(|| context.budget_exceeded())
+                {
+                    let first_step = &workflow.steps[ready_indices[0]];
+                    context.status = WorkflowStatus::Failed;
+                    context.log(
+                        LogLevel::Error,
+                        format!(
+                            "Workflow stopped before step '{}': {}",
+                            first_step.id, reason
+                        ),
+                        Some(first_step.id.clone()),
+                    );
+                    context.stop_reason = Some(reason);
+                    break 'wave_loop;
+                }
 
-                if !is_expected_tdd_red_failure {
-                    // For required steps, dependency failures are hard failures
-                    if step.required {
+                // Validate dependencies for all ready steps first (preserving sequential failure/skip).
+                let mut runnable_indices = Vec::new();
+                for idx in ready_indices {
+                    let step = &workflow.steps[idx];
+                    context.current_step = idx;
+                    if let Err(dep_err) = context.check_dependencies(step, &all_step_ids, None) {
+                        if dep_err.is_definition_error() {
+                            return Err(anyhow!(
+                                "Step '{}' has invalid dependency: {}",
+                                step.id,
+                                dep_err
+                            ));
+                        }
+                        let is_expected_tdd_red_failure = step.id == "implement"
+                            && step.depends_on.iter().all(|dep_id| {
+                                match context.step_results.get(dep_id).map(|r| &r.status) {
+                                    Some(StepStatus::Completed) => true,
+                                    Some(StepStatus::Failed) => workflow
+                                        .steps
+                                        .iter()
+                                        .find(|s| &s.id == dep_id)
+                                        .is_some_and(|s| !s.required && s.id == "run_test_red"),
+                                    _ => false,
+                                }
+                            });
+                        if !is_expected_tdd_red_failure {
+                            if step.required {
+                                context.status = WorkflowStatus::Failed;
+                                context.log(
+                                    LogLevel::Error,
+                                    format!(
+                                        "Required step '{}' cannot run due to unsatisfied dependency: {}",
+                                        step.id, dep_err
+                                    ),
+                                    Some(step.id.clone()),
+                                );
+                                context.step_results.insert(
+                                    step.id.clone(),
+                                    StepResult {
+                                        step_id: step.id.clone(),
+                                        status: StepStatus::Failed,
+                                        output: None,
+                                        error: Some(dep_err.to_string()),
+                                        duration_ms: 0,
+                                        retry_count: 0,
+                                    },
+                                );
+                                break 'wave_loop;
+                            }
+                            context.log(
+                                LogLevel::Warn,
+                                format!(
+                                    "Skipping optional step {} due to dependency: {}",
+                                    step.id, dep_err
+                                ),
+                                Some(step.id.clone()),
+                            );
+                            context.step_results.insert(
+                                step.id.clone(),
+                                StepResult {
+                                    step_id: step.id.clone(),
+                                    status: StepStatus::Skipped,
+                                    output: None,
+                                    error: Some(dep_err.to_string()),
+                                    duration_ms: 0,
+                                    retry_count: 0,
+                                },
+                            );
+                            handled.insert(step.id.clone());
+                            continue;
+                        }
+                    }
+                    runnable_indices.push(idx);
+                }
+
+                if runnable_indices.is_empty() {
+                    continue 'wave_loop;
+                }
+
+                // If any ready step is non-concurrent (e.g. SetVar, Guardrail, Log, Condition, Loop, Until, SubWorkflow),
+                // or when a workflow-level token / wall-clock budget is active (so N ready wave branches
+                // cannot overspend N× the remaining budget before usage is recorded), execute one step sequentially.
+                let first_non_concurrent = runnable_indices.iter().copied().find(|&idx| {
+                    !matches!(
+                        workflow.steps[idx].step_type,
+                        StepType::Llm { .. } | StepType::Tool { .. }
+                    )
+                });
+
+                let wave_could_exceed_token_budget = if let Some(max_tok) =
+                    context.budget.max_tokens
+                {
+                    let remaining_tok = max_tok.saturating_sub(context.telemetry.measured_tokens());
+                    let mut reserved_tok: u64 = 0;
+                    let mut unbounded_branch = false;
+                    for &idx in &runnable_indices {
+                        if let StepType::Llm {
+                            prompt,
+                            context: ctx_vars,
+                            max_tokens: step_max,
+                            system_prompt,
+                            tools,
+                            ..
+                        } = &workflow.steps[idx].step_type
+                        {
+                            // Tool-loop branches or branches without an explicit
+                            // `max_tokens` ceiling have unbounded per-branch token spend.
+                            let Some(cap) = step_max.filter(|_| tools.is_empty()) else {
+                                unbounded_branch = true;
+                                break;
+                            };
+                            let resolved_prompt = context.substitute(prompt);
+                            let prompt_tok =
+                                crate::token_count::estimate_content_tokens(&resolved_prompt)
+                                    as u64;
+                            let ctx_tok: u64 = ctx_vars
+                                .iter()
+                                .map(|c| {
+                                    crate::token_count::estimate_content_tokens(
+                                        &context.substitute(c),
+                                    ) as u64
+                                })
+                                .sum();
+                            let sys_tok = system_prompt
+                                .as_deref()
+                                .map(|s| {
+                                    crate::token_count::estimate_content_tokens(
+                                        &context.substitute(s),
+                                    ) as u64
+                                })
+                                .unwrap_or(0);
+                            reserved_tok = reserved_tok
+                                .saturating_add(prompt_tok)
+                                .saturating_add(ctx_tok)
+                                .saturating_add(sys_tok)
+                                .saturating_add(cap as u64)
+                                .saturating_add(32);
+                        }
+                    }
+                    unbounded_branch || reserved_tok > remaining_tok
+                } else {
+                    false
+                };
+
+                if let Some(seq_idx) = first_non_concurrent.or_else(|| {
+                    if runnable_indices.len() == 1 || wave_could_exceed_token_budget {
+                        Some(runnable_indices[0])
+                    } else {
+                        None
+                    }
+                }) {
+                    let step = &workflow.steps[seq_idx];
+                    context.current_step = seq_idx;
+                    let result = self
+                        .execute_step_with_retry(step, &mut context, &workflow.steps)
+                        .await;
+                    context.step_results.insert(step.id.clone(), result.clone());
+                    if result.status == StepStatus::Completed {
+                        if let Some(output) = result.output.clone() {
+                            context.set_var(&step.id, output);
+                        }
+                        if step.id == "run_test_green" {
+                            context.set_var("tests_passed", VarValue::Boolean(true));
+                        }
+                        completed_steps.insert(step.id.clone(), step_fingerprint(step));
+                    } else {
+                        if step.id == "run_test_green" {
+                            context.set_var("tests_passed", VarValue::Boolean(false));
+                        }
+                        completed_steps.remove(&step.id);
+                    }
+                    if let Some(run) = &run {
+                        checkpoint::save_progress(
+                            run,
+                            &workflow.name,
+                            &mut context,
+                            &completed_steps,
+                        );
+                    }
+                    handled.insert(step.id.clone());
+                    if result.status == StepStatus::Failed && step.required {
                         context.status = WorkflowStatus::Failed;
                         context.log(
                             LogLevel::Error,
+                            format!("Workflow failed at step: {}", step.id),
+                            Some(step.id.clone()),
+                        );
+                        break 'wave_loop;
+                    }
+                    if handled.len() >= workflow.steps.len() {
+                        context.drain_late_llm_settlements();
+                        if let Some(reason) = context
+                            .stop_reason
+                            .clone()
+                            .or_else(|| context.budget_exceeded())
+                        {
+                            context.status = WorkflowStatus::Failed;
+                            context.log(
+                                LogLevel::Error,
+                                format!(
+                                    "Workflow exceeded resource budget after step '{}': {}",
+                                    step.id, reason
+                                ),
+                                Some(step.id.clone()),
+                            );
+                            context.stop_reason = Some(reason);
+                            break 'wave_loop;
+                        }
+                    }
+                } else {
+                    // Launch all ready Llm/Tool steps concurrently via workspace_root::spawn.
+                    let outcomes = self
+                        .execute_concurrent_wave(&workflow, &runnable_indices, &mut context)
+                        .await;
+
+                    for (idx, result, llm_records) in outcomes {
+                        let step = &workflow.steps[idx];
+                        for (llm_out, llm_ms) in llm_records {
+                            context.record_llm_call(&llm_out, llm_ms);
+                        }
+                        context.step_results.insert(step.id.clone(), result.clone());
+                        if result.status == StepStatus::Completed {
+                            if let Some(output) = result.output.clone() {
+                                context.set_var(&step.id, output);
+                            }
+                            completed_steps.insert(step.id.clone(), step_fingerprint(step));
+                        } else {
+                            completed_steps.remove(&step.id);
+                        }
+                        handled.insert(step.id.clone());
+                    }
+                    context.drain_late_llm_settlements();
+
+                    if let Some(run) = &run {
+                        checkpoint::save_progress(
+                            run,
+                            &workflow.name,
+                            &mut context,
+                            &completed_steps,
+                        );
+                    }
+
+                    for idx in &runnable_indices {
+                        let step = &workflow.steps[*idx];
+                        if let Some(res) = context.step_results.get(&step.id) {
+                            if res.status == StepStatus::Failed && step.required {
+                                context.status = WorkflowStatus::Failed;
+                                context.log(
+                                    LogLevel::Error,
+                                    format!("Workflow failed at step: {}", step.id),
+                                    Some(step.id.clone()),
+                                );
+                                break 'wave_loop;
+                            }
+                        }
+                    }
+
+                    if handled.len() >= workflow.steps.len() {
+                        if let Some(reason) = context
+                            .stop_reason
+                            .clone()
+                            .or_else(|| context.budget_exceeded())
+                        {
+                            context.status = WorkflowStatus::Failed;
+                            context.log(
+                                LogLevel::Error,
+                                format!("Workflow exceeded resource budget after wave: {}", reason),
+                                None,
+                            );
+                            context.stop_reason = Some(reason);
+                            break 'wave_loop;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Execute steps sequentially
+            'step_loop: for (idx, step) in workflow.steps.iter().enumerate() {
+                context.current_step = idx;
+
+                // Budget check between steps: stop before starting a step the
+                // run can no longer afford; results so far are kept.
+                context.drain_late_llm_settlements();
+                if let Some(reason) = context
+                    .stop_reason
+                    .clone()
+                    .or_else(|| context.budget_exceeded())
+                {
+                    context.status = WorkflowStatus::Failed;
+                    context.log(
+                        LogLevel::Error,
+                        format!("Workflow stopped before step '{}': {}", step.id, reason),
+                        Some(step.id.clone()),
+                    );
+                    context.stop_reason = Some(reason);
+                    break 'step_loop;
+                }
+
+                // Skip steps that were already executed inline by control-flow (condition/loop)
+                if context.control_flow_managed_steps.contains(&step.id) {
+                    context.log(
+                        LogLevel::Debug,
+                        format!(
+                            "Skipping step {} (already executed inline by control-flow)",
+                            step.id
+                        ),
+                        Some(step.id.clone()),
+                    );
+                    continue 'step_loop;
+                }
+
+                // Resume: a step that completed in the checkpointed run, with the
+                // same definition, is not run (or billed) again.
+                if let Some(previous) = resumed.and_then(|cp| cp.completed_steps.get(&step.id)) {
+                    let fingerprint = step_fingerprint(step);
+                    let restored = context
+                        .step_results
+                        .get(&step.id)
+                        .is_some_and(|r| r.status == StepStatus::Completed);
+                    if *previous == fingerprint && restored {
+                        context.log(
+                            LogLevel::Info,
                             format!(
-                                "Required step '{}' cannot run due to unsatisfied dependency: {}",
+                                "Step '{}' completed in the resumed run; not re-run",
+                                step.id
+                            ),
+                            Some(step.id.clone()),
+                        );
+                        completed_steps.insert(step.id.clone(), fingerprint);
+                        continue 'step_loop;
+                    }
+                    context.log(
+                        LogLevel::Warn,
+                        format!(
+                            "Step '{}' changed since the checkpoint; re-running it",
+                            step.id
+                        ),
+                        Some(step.id.clone()),
+                    );
+                }
+
+                // Check dependencies using unified check_dependencies (no iteration context at top level)
+                if let Err(dep_err) = context.check_dependencies(step, &all_step_ids, None) {
+                    // Definition errors (unknown deps) are always fatal
+                    if dep_err.is_definition_error() {
+                        return Err(anyhow!(
+                            "Step '{}' has invalid dependency: {}",
+                            step.id,
+                            dep_err
+                        ));
+                    }
+
+                    // In the TDD template, `implement` (required) depends on `run_test_red` (optional,
+                    // expected to fail in the Red phase). Allow `implement` to proceed when its
+                    // optional `run_test_red` dependency ran and failed as expected.
+                    let is_expected_tdd_red_failure = step.id == "implement"
+                        && step.depends_on.iter().all(|dep_id| {
+                            match context.step_results.get(dep_id).map(|r| &r.status) {
+                                Some(StepStatus::Completed) => true,
+                                Some(StepStatus::Failed) => workflow
+                                    .steps
+                                    .iter()
+                                    .find(|s| &s.id == dep_id)
+                                    .is_some_and(|s| !s.required && s.id == "run_test_red"),
+                                _ => false,
+                            }
+                        });
+
+                    if !is_expected_tdd_red_failure {
+                        // For required steps, dependency failures are hard failures
+                        if step.required {
+                            context.status = WorkflowStatus::Failed;
+                            context.log(
+                                LogLevel::Error,
+                                format!(
+                                    "Required step '{}' cannot run due to unsatisfied dependency: {}",
+                                    step.id, dep_err
+                                ),
+                                Some(step.id.clone()),
+                            );
+                            context.step_results.insert(
+                                step.id.clone(),
+                                StepResult {
+                                    step_id: step.id.clone(),
+                                    status: StepStatus::Failed,
+                                    output: None,
+                                    error: Some(dep_err.to_string()),
+                                    duration_ms: 0,
+                                    retry_count: 0,
+                                },
+                            );
+                            break 'step_loop;
+                        }
+
+                        // Optional step with runtime dep failure - skip
+                        context.log(
+                            LogLevel::Warn,
+                            format!(
+                                "Skipping optional step {} due to dependency: {}",
                                 step.id, dep_err
                             ),
                             Some(step.id.clone()),
@@ -1939,79 +2711,69 @@ impl WorkflowExecutor {
                             step.id.clone(),
                             StepResult {
                                 step_id: step.id.clone(),
-                                status: StepStatus::Failed,
+                                status: StepStatus::Skipped,
                                 output: None,
                                 error: Some(dep_err.to_string()),
                                 duration_ms: 0,
                                 retry_count: 0,
                             },
                         );
-                        break 'step_loop;
+                        continue 'step_loop;
                     }
+                }
 
-                    // Optional step with runtime dep failure - skip
+                // Execute step with retries (pass all workflow steps for nested execution)
+                let result = self
+                    .execute_step_with_retry(step, &mut context, &workflow.steps)
+                    .await;
+
+                context.step_results.insert(step.id.clone(), result.clone());
+
+                if result.status == StepStatus::Completed {
+                    if let Some(output) = result.output.clone() {
+                        context.set_var(&step.id, output);
+                    }
+                    if step.id == "run_test_green" {
+                        context.set_var("tests_passed", VarValue::Boolean(true));
+                    }
+                    completed_steps.insert(step.id.clone(), step_fingerprint(step));
+                } else {
+                    if step.id == "run_test_green" {
+                        context.set_var("tests_passed", VarValue::Boolean(false));
+                    }
+                    completed_steps.remove(&step.id);
+                }
+                if let Some(run) = &run {
+                    checkpoint::save_progress(run, &workflow.name, &mut context, &completed_steps);
+                }
+
+                // Check if we should abort
+                if result.status == StepStatus::Failed && step.required {
+                    context.status = WorkflowStatus::Failed;
                     context.log(
-                        LogLevel::Warn,
-                        format!(
-                            "Skipping optional step {} due to dependency: {}",
-                            step.id, dep_err
-                        ),
+                        LogLevel::Error,
+                        format!("Workflow failed at step: {}", step.id),
                         Some(step.id.clone()),
                     );
-                    context.step_results.insert(
-                        step.id.clone(),
-                        StepResult {
-                            step_id: step.id.clone(),
-                            status: StepStatus::Skipped,
-                            output: None,
-                            error: Some(dep_err.to_string()),
-                            duration_ms: 0,
-                            retry_count: 0,
-                        },
-                    );
-                    continue 'step_loop;
+                    break;
                 }
-            }
-
-            // Execute step with retries (pass all workflow steps for nested execution)
-            let result = self
-                .execute_step_with_retry(step, &mut context, &workflow.steps)
-                .await;
-
-            context.step_results.insert(step.id.clone(), result.clone());
-
-            if result.status == StepStatus::Completed {
-                if let Some(output) = result.output.clone() {
-                    context.set_var(&step.id, output);
-                }
-                if step.id == "run_test_green" {
-                    context.set_var("tests_passed", VarValue::Boolean(true));
-                }
-                completed_steps.insert(step.id.clone(), step_fingerprint(step));
-            } else {
-                if step.id == "run_test_green" {
-                    context.set_var("tests_passed", VarValue::Boolean(false));
-                }
-                completed_steps.remove(&step.id);
-            }
-            if let Some(run) = &run {
-                checkpoint::save_progress(run, &workflow.name, &mut context, &completed_steps);
-            }
-
-            // Check if we should abort
-            if result.status == StepStatus::Failed && step.required {
-                context.status = WorkflowStatus::Failed;
-                context.log(
-                    LogLevel::Error,
-                    format!("Workflow failed at step: {}", step.id),
-                    Some(step.id.clone()),
-                );
-                break;
             }
         }
 
+        context.drain_late_llm_settlements();
+
         // Set final status if not already failed
         if context.status == WorkflowStatus::Running {
+            if context.stop_reason.is_none() {
+                if let Some(reason) = context.budget_exceeded() {
+                    context.log(
+                        LogLevel::Error,
+                        format!("Workflow exceeded resource budget: {}", reason),
+                        None,
+                    );
+                    context.stop_reason = Some(reason);
+                }
+            }
             // Steps executed inline by control flow (condition/loop branches)
             // record failures in step_results keyed by step id (loops use
             // "id@iteration") without tripping the top-level abort check
@@ -2119,7 +2881,9 @@ impl WorkflowExecutor {
         let timeout_duration = step
             .timeout_secs
             .map(Duration::from_secs)
-            .unwrap_or_else(|| default_step_timeout(&step.step_type));
+            .unwrap_or_else(|| {
+                default_step_timeout_with(&step.step_type, self.default_step_timeout_secs)
+            });
 
         // Total wall-time budget for the step: one timeout per allowed
         // attempt. Backoff sleeps are charged against it, so retries can
@@ -2167,6 +2931,10 @@ impl WorkflowExecutor {
                 .unwrap_or(timeout_duration);
 
             let prev_timeout = context.active_step_timeout.replace(attempt_timeout);
+            let is_live_llm_attempt = matches!(step.step_type, StepType::Llm { .. })
+                && !self.dry_run
+                && self.llm_handler.is_some();
+            let attempt_start = Instant::now();
 
             // Use tokio::select! to ensure the step future is explicitly
             // dropped (cancelled) when the timeout fires, preventing
@@ -2208,6 +2976,13 @@ impl WorkflowExecutor {
                     };
                 }
                 Some(Err(e)) => {
+                    if is_live_llm_attempt {
+                        context.record_llm_call(
+                            &LlmCallOutput::text(String::new()),
+                            attempt_start.elapsed().as_millis() as u64,
+                        );
+                        context.drain_late_llm_settlements();
+                    }
                     last_error = Some(e.to_string());
                     context.log(
                         LogLevel::Warn,
@@ -2216,11 +2991,18 @@ impl WorkflowExecutor {
                     );
                     // A budget stop is final: another attempt cannot
                     // un-spend the budget, it would only stop again.
-                    if context.stop_reason.is_some() {
+                    if context.stop_reason.is_some() || context.budget_exceeded().is_some() {
                         break;
                     }
                 }
                 None => {
+                    if is_live_llm_attempt {
+                        context.record_llm_call(
+                            &LlmCallOutput::text(String::new()),
+                            attempt_start.elapsed().as_millis() as u64,
+                        );
+                        context.drain_late_llm_settlements();
+                    }
                     // Timeout elapsed — step future has been cancelled
                     last_error = Some(format!(
                         "Step timed out after {} seconds",
@@ -2235,6 +3017,9 @@ impl WorkflowExecutor {
                         ),
                         Some(step.id.clone()),
                     );
+                    if context.stop_reason.is_some() || context.budget_exceeded().is_some() {
+                        break;
+                    }
                 }
             }
         }
@@ -2270,6 +3055,67 @@ impl WorkflowExecutor {
                     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 })
             })
+    }
+
+    fn reject_private_discovery_components(
+        path: &std::path::Path,
+        kind: &str,
+        raw_display: &str,
+    ) -> Result<()> {
+        for component in path.components() {
+            if let std::path::Component::Normal(name) = component {
+                if crate::safety::source_context::is_private_discovery_dir_name(name) {
+                    anyhow::bail!(
+                        "Workflow shell {} '{}' targets forbidden private discovery directory '{}'",
+                        kind,
+                        raw_display,
+                        name.to_string_lossy()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn vet_direct_argv_tokens(
+        argv: &[String],
+        canonical_dir: &std::path::Path,
+        checker: &crate::safety::SafetyChecker,
+    ) -> Result<()> {
+        for (idx, token) in argv.iter().enumerate() {
+            let kind = if idx == 0 { "executable" } else { "operand" };
+            let eq_value = (idx > 0)
+                .then(|| token.split_once('=').map(|(_, val)| val))
+                .flatten();
+            for cand in [Some(token.as_str()), eq_value].into_iter().flatten() {
+                if cand.is_empty() {
+                    continue;
+                }
+                Self::reject_private_discovery_components(std::path::Path::new(cand), kind, token)?;
+                let is_flag = cand == token.as_str() && cand.starts_with('-');
+                if is_flag {
+                    continue;
+                }
+                let cand_path = std::path::Path::new(cand);
+                let probe = if cand_path.is_absolute() {
+                    cand_path.to_path_buf()
+                } else {
+                    canonical_dir.join(cand_path)
+                };
+                Self::reject_private_discovery_components(&probe, kind, token)?;
+                if let Ok(canon_probe) = probe.canonicalize() {
+                    Self::reject_private_discovery_components(&canon_probe, kind, token)?;
+                }
+                let is_explicit_exec_path = idx == 0
+                    && (cand.contains('/') || cand.contains('\\') || cand.starts_with('.'));
+                let is_existing_or_slashed_operand =
+                    idx > 0 && (cand.contains('/') || cand.contains('\\') || probe.exists());
+                if is_explicit_exec_path || is_existing_or_slashed_operand {
+                    checker.check_path(&probe.to_string_lossy())?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn has_unquoted_shell_control(cmd: &str) -> bool {
@@ -2377,8 +3223,23 @@ impl WorkflowExecutor {
                                     ));
                                 }
 
-                                // For required steps, all dependency errors are hard failures
+                                // For required steps, all dependency errors are hard failures.
+                                // Record Failed in step_results first so an outer optional
+                                // condition cannot hide a required child failure.
                                 if step.required {
+                                    context.step_results.insert(
+                                        step_id.clone(),
+                                        StepResult {
+                                            step_id: step_id.clone(),
+                                            status: StepStatus::Failed,
+                                            output: None,
+                                            error: Some(format!(
+                                                "Unsatisfied dependency: {dep_err}"
+                                            )),
+                                            duration_ms: 0,
+                                            retry_count: 0,
+                                        },
+                                    );
                                     return Err(anyhow!(
                                         "Required step '{}' has unsatisfied dependency: {}",
                                         step_id,
@@ -2437,7 +3298,9 @@ impl WorkflowExecutor {
                                 .insert(step_id.clone(), step_result.clone());
 
                             if step_result.status == StepStatus::Completed {
-                                results.push(step_result.output.unwrap_or(VarValue::Null));
+                                let out_val = step_result.output.unwrap_or(VarValue::Null);
+                                context.set_var(step_id, out_val.clone());
+                                results.push(out_val);
                             } else if step.required {
                                 return Err(anyhow!(
                                     "Required step '{}' failed in condition branch: {}",
@@ -2499,11 +3362,18 @@ impl WorkflowExecutor {
                         context.working_dir.display()
                     );
                 }
+                Self::reject_private_discovery_components(dir_path, "working_dir", &dir)?;
+                Self::reject_private_discovery_components(
+                    &context.working_dir,
+                    "project scope",
+                    &context.working_dir.to_string_lossy(),
+                )?;
                 let resolved_dir = if dir_path.is_absolute() {
                     dir_path.to_path_buf()
                 } else {
                     context.working_dir.join(dir_path)
                 };
+                Self::reject_private_discovery_components(&resolved_dir, "working_dir", &dir)?;
                 let canonical_scope = context.working_dir.canonicalize().map_err(|e| {
                     anyhow!(
                         "Workflow project scope '{}' cannot be canonicalized (working_dir '{}' rejected as outside project scope): {}",
@@ -2527,6 +3397,12 @@ impl WorkflowExecutor {
                         context.working_dir.display()
                     );
                 }
+                Self::reject_private_discovery_components(
+                    &canonical_scope,
+                    "project scope",
+                    &context.working_dir.to_string_lossy(),
+                )?;
+                Self::reject_private_discovery_components(&canonical_dir, "working_dir", &dir)?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt;
@@ -2558,6 +3434,12 @@ impl WorkflowExecutor {
                         );
                     }
                 }
+
+                let step_safety_checker = crate::safety::SafetyChecker::with_working_dir(
+                    &self.safety_config,
+                    canonical_scope.clone(),
+                );
+                let canonical_dir_str = canonical_dir.to_string_lossy();
 
                 const WORKFLOW_SHELL_TIMEOUT_SECS: u64 = 300;
                 let shell_timeout = context
@@ -2594,7 +3476,10 @@ impl WorkflowExecutor {
                         anyhow::bail!("Operator command variable '{}' is empty or unset", var_name);
                     }
 
-                    self.safety_checker.check_shell_command(&raw_operator_cmd)?;
+                    step_safety_checker.check_shell_command_in(
+                        &raw_operator_cmd,
+                        Some(canonical_dir_str.as_ref()),
+                    )?;
                     if Self::has_unquoted_shell_control(&raw_operator_cmd) {
                         anyhow::bail!(
                             "Operator command in '${{{}}}' contains shell control operators or command substitutions; pass a single command and arguments",
@@ -2611,6 +3496,7 @@ impl WorkflowExecutor {
                     if argv.is_empty() {
                         anyhow::bail!("Operator command in '${{{}}}' is empty", var_name);
                     }
+                    Self::vet_direct_argv_tokens(&argv, &canonical_dir, &step_safety_checker)?;
 
                     context.log(
                         LogLevel::Info,
@@ -2652,8 +3538,9 @@ impl WorkflowExecutor {
                         return Ok(VarValue::String(format!("(dry-run) {}", resolved_cmd)));
                     }
 
-                    // Safety check before execution
-                    self.safety_checker.check_shell_command(&resolved_cmd)?;
+                    // Safety check before execution against the exact directory `current_dir` uses
+                    step_safety_checker
+                        .check_shell_command_in(&resolved_cmd, Some(canonical_dir_str.as_ref()))?;
 
                     // Execute shell command for real
                     context.log(
@@ -2750,10 +3637,17 @@ impl WorkflowExecutor {
             StepType::Llm {
                 prompt,
                 context: ctx_vars,
+                tools,
+                max_tokens,
+                temperature,
+                system_prompt,
+                model,
             } => {
                 let resolved_prompt = context.substitute(prompt);
                 let resolved_context: Vec<String> =
                     ctx_vars.iter().map(|c| context.substitute(c)).collect();
+                let resolved_system_prompt =
+                    system_prompt.as_deref().map(|s| context.substitute(s));
 
                 if self.dry_run {
                     context.log(
@@ -2777,8 +3671,26 @@ impl WorkflowExecutor {
                         format!("Prompting LLM: {}", resolved_prompt),
                         None,
                     );
+                    let runtime_ctx = WorkflowStepRuntimeContext {
+                        workflow_name: context.workflow_name.clone(),
+                        step_id: current_step_meta
+                            .map(|meta| meta.id.clone())
+                            .unwrap_or_default(),
+                        variables: context.variables.clone(),
+                        tools: tools.clone(),
+                        max_tokens: *max_tokens,
+                        temperature: *temperature,
+                        system_prompt: resolved_system_prompt,
+                        model: model.clone(),
+                        late_llm_settlements: std::sync::Arc::clone(&context.late_llm_settlements),
+                    };
+                    let handler = Arc::clone(handler);
                     let llm_start = Instant::now();
-                    let result = handler(&resolved_prompt, &resolved_context).await?;
+                    let result = CURRENT_WORKFLOW_STEP
+                        .scope(runtime_ctx, async move {
+                            handler(&resolved_prompt, &resolved_context).await
+                        })
+                        .await?;
                     context.record_llm_call(&result, llm_start.elapsed().as_millis() as u64);
                     Ok(VarValue::String(result.content))
                 } else {
@@ -2798,9 +3710,34 @@ impl WorkflowExecutor {
                     context.control_flow_managed_steps.insert(step_id.clone());
                 }
 
-                let items_value = context.substitute(items);
-                // Simple split by comma for now
-                let item_list: Vec<&str> = items_value.split(',').map(|s| s.trim()).collect();
+                let item_list: Vec<VarValue> =
+                    if let Some(var_name) = Self::standalone_var_name(items) {
+                        match context.variables.get(var_name) {
+                            Some(VarValue::List(list)) => list.clone(),
+                            Some(VarValue::Null) => Vec::new(),
+                            _ => {
+                                let items_value = context.substitute(items);
+                                if items_value.trim().is_empty() {
+                                    Vec::new()
+                                } else {
+                                    items_value
+                                        .split(',')
+                                        .map(|s| VarValue::String(s.trim().to_string()))
+                                        .collect()
+                                }
+                            }
+                        }
+                    } else {
+                        let items_value = context.substitute(items);
+                        if items_value.trim().is_empty() {
+                            Vec::new()
+                        } else {
+                            items_value
+                                .split(',')
+                                .map(|s| VarValue::String(s.trim().to_string()))
+                                .collect()
+                        }
+                    };
                 let iteration_count = item_list.len();
                 if iteration_count > MAX_LOOP_ITEMS {
                     return Err(WorkflowLimitError::LoopTooManyItems {
@@ -2834,6 +3771,7 @@ impl WorkflowExecutor {
                         }
                         .into());
                     }
+                    let item_display = item.as_template_string();
                     context.set_var(variable, item);
                     context.log(
                         LogLevel::Debug,
@@ -2842,7 +3780,7 @@ impl WorkflowExecutor {
                             idx + 1,
                             iteration_count,
                             variable,
-                            item
+                            item_display
                         ),
                         None,
                     );
@@ -2873,8 +3811,23 @@ impl WorkflowExecutor {
                                         ));
                                     }
 
-                                    // For required steps, all dependency errors are hard failures
+                                    // For required steps, all dependency errors are hard failures.
+                                    // Record Failed in step_results before bailing so an outer
+                                    // optional loop cannot hide a required child failure.
                                     if step.required {
+                                        let iter_key = format!("{}@{}", step_id, idx);
+                                        let fail_res = StepResult {
+                                            step_id: step_id.clone(),
+                                            status: StepStatus::Failed,
+                                            output: None,
+                                            error: Some(format!(
+                                                "Unsatisfied dependency: {dep_err}"
+                                            )),
+                                            duration_ms: 0,
+                                            retry_count: 0,
+                                        };
+                                        context.step_results.insert(iter_key, fail_res.clone());
+                                        context.step_results.insert(step_id.clone(), fail_res);
                                         return Err(anyhow!(
                                             "Required step '{}' has unsatisfied dependency in loop iteration {}: {}",
                                             step_id, idx + 1, dep_err
@@ -2950,7 +3903,11 @@ impl WorkflowExecutor {
                                 }
 
                                 if step_result.status == StepStatus::Completed {
-                                    last_result = step_result.output.unwrap_or(VarValue::Null);
+                                    let out_val = step_result.output.unwrap_or(VarValue::Null);
+                                    context
+                                        .set_var(format!("{}@{}", step_id, idx), out_val.clone());
+                                    context.set_var(step_id, out_val.clone());
+                                    last_result = out_val;
                                 } else if step.required {
                                     return Err(anyhow!(
                                         "Required step '{}' failed in loop iteration {}: {}",
@@ -3025,10 +3982,47 @@ impl WorkflowExecutor {
 
             StepType::Pause { message } => {
                 let resolved = context.substitute(message);
-                context.log(LogLevel::Info, format!("Paused: {}", resolved), None);
-                // Pause is informational only - execution continues
-                // Real interactive pause would require CLI integration
-                Ok(VarValue::String("paused".to_string()))
+                if self.dry_run {
+                    context.log(
+                        LogLevel::Info,
+                        format!("[DRY-RUN] Would pause for confirmation: {}", resolved),
+                        None,
+                    );
+                    return Ok(VarValue::String(format!("(dry-run) pause: {}", resolved)));
+                }
+                if let Some(ref handler) = self.pause_handler {
+                    if handler(&resolved)? {
+                        context.log(
+                            LogLevel::Info,
+                            format!("Pause confirmed: {}", resolved),
+                            None,
+                        );
+                        Ok(VarValue::String("confirmed".to_string()))
+                    } else {
+                        context.log(
+                            LogLevel::Warn,
+                            format!("Pause declined: {}", resolved),
+                            None,
+                        );
+                        Err(anyhow!(
+                            "User declined confirmation at pause step: {}",
+                            resolved
+                        ))
+                    }
+                } else {
+                    context.log(
+                        LogLevel::Error,
+                        format!(
+                            "Interactive confirmation required for pause step but not available: {}",
+                            resolved
+                        ),
+                        None,
+                    );
+                    Err(anyhow!(
+                        "Interactive confirmation required for pause step but not available: {}",
+                        resolved
+                    ))
+                }
             }
 
             StepType::SubWorkflow {
@@ -3037,7 +4031,18 @@ impl WorkflowExecutor {
             } => {
                 let resolved_inputs: HashMap<String, VarValue> = inputs
                     .iter()
-                    .map(|(k, v)| (k.clone(), VarValue::String(context.substitute(v))))
+                    .map(|(k, v)| {
+                        let val = if let Some(var_name) = Self::standalone_var_name(v) {
+                            context
+                                .variables
+                                .get(var_name)
+                                .cloned()
+                                .unwrap_or_else(|| VarValue::String(context.substitute(v)))
+                        } else {
+                            VarValue::String(context.substitute(v))
+                        };
+                        (k.clone(), val)
+                    })
                     .collect();
 
                 if self.dry_run {
@@ -3148,7 +4153,14 @@ impl WorkflowExecutor {
                 }
 
                 for (key, value) in &context.variables {
-                    let json_val = var_value_to_json(value);
+                    let mut json_val = var_value_to_json(value);
+                    if key == "parallel_count" {
+                        if let Some(n) =
+                            value.as_string().and_then(|s| s.trim().parse::<u64>().ok())
+                        {
+                            json_val = serde_json::json!(n);
+                        }
+                    }
                     if let Some(s) = value.as_string() {
                         guard_ctx.agent_outputs.insert(key.clone(), s.clone());
                         match key.as_str() {
@@ -3625,9 +4637,10 @@ impl WorkflowExecutor {
                     .ok_or_else(|| anyhow!("Until loop references unknown step: {}", step_id))?;
 
                 // Body steps see the latest pass's results (plain ids are
-                // overwritten each pass). An unsatisfied dependency skips
-                // the step for THIS pass — the condition decides whether
-                // another pass runs; unknown ids are definition errors.
+                // overwritten each pass). For optional steps, an unsatisfied
+                // dependency skips the step for THIS pass (without overwriting
+                // an earlier Failed result); for required steps, record Failed
+                // and abort the current pass. Unknown ids are definition errors.
                 if let Err(dep_err) = context.check_dependencies(step, &all_step_ids, None) {
                     if dep_err.is_definition_error() {
                         return Err(anyhow!(
@@ -3636,22 +4649,49 @@ impl WorkflowExecutor {
                             dep_err
                         ));
                     }
+                    if step.required {
+                        context.log(
+                            LogLevel::Error,
+                            format!(
+                                "Required step {step_id} has unsatisfied dependency in until pass {pass}: {dep_err}"
+                            ),
+                            Some(step_id.clone()),
+                        );
+                        context.step_results.insert(
+                            step_id.clone(),
+                            StepResult {
+                                step_id: step_id.clone(),
+                                status: StepStatus::Failed,
+                                output: None,
+                                error: Some(format!("Unsatisfied dependency: {dep_err}")),
+                                duration_ms: 0,
+                                retry_count: 0,
+                            },
+                        );
+                        break;
+                    }
                     context.log(
                         LogLevel::Warn,
                         format!("Skipping step {step_id} in until pass {pass}: {dep_err}"),
                         Some(step_id.clone()),
                     );
-                    context.step_results.insert(
-                        step_id.clone(),
-                        StepResult {
-                            step_id: step_id.clone(),
-                            status: StepStatus::Skipped,
-                            output: None,
-                            error: Some(dep_err.to_string()),
-                            duration_ms: 0,
-                            retry_count: 0,
-                        },
-                    );
+                    let preserve_failed = context
+                        .step_results
+                        .get(step_id)
+                        .is_some_and(|prev| prev.status == StepStatus::Failed);
+                    if !preserve_failed {
+                        context.step_results.insert(
+                            step_id.clone(),
+                            StepResult {
+                                step_id: step_id.clone(),
+                                status: StepStatus::Skipped,
+                                output: None,
+                                error: Some(dep_err.to_string()),
+                                duration_ms: 0,
+                                retry_count: 0,
+                            },
+                        );
+                    }
                     continue;
                 }
 
@@ -3661,7 +4701,7 @@ impl WorkflowExecutor {
                 context.stop_if_over_budget(|| format!("until pass {pass} step '{step_id}'"))?;
 
                 context.enter_step(step_id);
-                let step_result =
+                let mut step_result =
                     Box::pin(self.execute_step_with_retry(step, context, steps)).await;
                 context.exit_step();
 
@@ -3669,6 +4709,7 @@ impl WorkflowExecutor {
                     if let Some(output) = step_result.output.clone() {
                         context.set_var(step_id, output);
                     }
+                    context.step_results.insert(step_id.clone(), step_result);
                 } else {
                     context.log(
                         LogLevel::Warn,
@@ -3678,8 +4719,19 @@ impl WorkflowExecutor {
                         ),
                         Some(step_id.clone()),
                     );
+                    if step.required {
+                        step_result.status = StepStatus::Failed;
+                        context.step_results.insert(step_id.clone(), step_result);
+                        break;
+                    }
+                    let preserve_failed = context
+                        .step_results
+                        .get(step_id)
+                        .is_some_and(|prev| prev.status == StepStatus::Failed);
+                    if !preserve_failed || step_result.status == StepStatus::Failed {
+                        context.step_results.insert(step_id.clone(), step_result);
+                    }
                 }
-                context.step_results.insert(step_id.clone(), step_result);
             }
 
             if context.evaluate_condition(condition) {
@@ -3727,6 +4779,360 @@ impl WorkflowExecutor {
                 )))
             }
         }
+    }
+
+    async fn execute_concurrent_wave(
+        &self,
+        workflow: &Workflow,
+        runnable_indices: &[usize],
+        context: &mut WorkflowContext,
+    ) -> Vec<(usize, StepResult, Vec<(LlmCallOutput, u64)>)> {
+        struct AbortHandlesOnDrop(Vec<tokio::task::AbortHandle>);
+        impl Drop for AbortHandlesOnDrop {
+            fn drop(&mut self) {
+                for handle in &self.0 {
+                    handle.abort();
+                }
+            }
+        }
+
+        enum PreparedStep {
+            Llm {
+                prompt: String,
+                ctx: Vec<String>,
+            },
+            Tool {
+                name: String,
+                args: HashMap<String, String>,
+            },
+        }
+
+        struct TaskOutput {
+            step_result: StepResult,
+            llm_records: Vec<(LlmCallOutput, u64)>,
+            logs: Vec<(LogLevel, String)>,
+        }
+
+        let mut immediate_outcomes = Vec::new();
+        let mut spawned: Vec<(usize, String, tokio::task::JoinHandle<TaskOutput>)> = Vec::new();
+        let mut abort_handles = Vec::new();
+
+        for &idx in runnable_indices {
+            let step = &workflow.steps[idx];
+            if let Err(limit) = context.charge_step_execution() {
+                context.log(
+                    LogLevel::Error,
+                    format!("Step {} not run: {}", step.id, limit),
+                    Some(step.id.clone()),
+                );
+                immediate_outcomes.push((
+                    idx,
+                    StepResult {
+                        step_id: step.id.clone(),
+                        status: StepStatus::Failed,
+                        output: None,
+                        error: Some(limit.to_string()),
+                        duration_ms: 0,
+                        retry_count: 0,
+                    },
+                    Vec::new(),
+                ));
+                continue;
+            }
+
+            let (prepared, runtime_ctx) = match &step.step_type {
+                StepType::Llm {
+                    prompt,
+                    context: ctx_vars,
+                    tools,
+                    max_tokens,
+                    temperature,
+                    system_prompt,
+                    model,
+                } => (
+                    PreparedStep::Llm {
+                        prompt: context.substitute(prompt),
+                        ctx: ctx_vars.iter().map(|c| context.substitute(c)).collect(),
+                    },
+                    WorkflowStepRuntimeContext {
+                        workflow_name: context.workflow_name.clone(),
+                        step_id: step.id.clone(),
+                        variables: context.variables.clone(),
+                        tools: tools.clone(),
+                        max_tokens: *max_tokens,
+                        temperature: *temperature,
+                        system_prompt: system_prompt.as_deref().map(|s| context.substitute(s)),
+                        model: model.clone(),
+                        late_llm_settlements: std::sync::Arc::clone(&context.late_llm_settlements),
+                    },
+                ),
+                StepType::Tool { name, args } => (
+                    PreparedStep::Tool {
+                        name: name.clone(),
+                        args: args
+                            .iter()
+                            .map(|(k, v)| (k.clone(), context.substitute(v)))
+                            .collect(),
+                    },
+                    WorkflowStepRuntimeContext {
+                        workflow_name: context.workflow_name.clone(),
+                        step_id: step.id.clone(),
+                        variables: context.variables.clone(),
+                        ..Default::default()
+                    },
+                ),
+                _ => continue,
+            };
+
+            let step_id = step.id.clone();
+            let retry = step.retry.clone();
+            let step_timeout = step
+                .timeout_secs
+                .map(Duration::from_secs)
+                .unwrap_or_else(|| {
+                    default_step_timeout_with(&step.step_type, self.default_step_timeout_secs)
+                });
+            let timeout_duration = match (context.budget.max_wall_secs, context.started_at) {
+                (Some(max_secs), Some(started)) => {
+                    let rem = Duration::from_secs(max_secs).saturating_sub(started.elapsed());
+                    step_timeout.min(rem)
+                }
+                _ => step_timeout,
+            };
+            let has_token_budget = context.budget.max_tokens.is_some();
+            let dry_run = self.dry_run;
+            let llm_handler = self.llm_handler.as_ref().map(Arc::clone);
+            let tool_handler = self.tool_handler.as_ref().map(Arc::clone);
+
+            let handle = crate::tools::workspace_root::spawn(async move {
+                let start = Instant::now();
+                let max_attempts = retry.max_attempts.clamp(1, MAX_RETRY_ATTEMPTS);
+                let deadline = start.checked_add(timeout_duration.saturating_mul(max_attempts));
+                let mut last_error = None;
+                let mut attempts_made: u32 = 0;
+                let mut llm_records = Vec::new();
+                let mut logs = Vec::new();
+                let is_live_llm_attempt = matches!(prepared, PreparedStep::Llm { .. })
+                    && !dry_run
+                    && llm_handler.is_some();
+
+                for attempt in 0..max_attempts {
+                    let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+                    if attempt > 0 {
+                        let delay = Duration::from_secs(retry_backoff_secs(&retry, attempt));
+                        if remaining.is_some_and(|rem| delay >= rem) {
+                            let budget_secs =
+                                timeout_duration.saturating_mul(max_attempts).as_secs();
+                            let reason = format!(
+                                "retry budget of {}s (timeout {}s x {} attempts) exhausted before attempt {}",
+                                budget_secs,
+                                timeout_duration.as_secs(),
+                                max_attempts,
+                                attempt + 1
+                            );
+                            logs.push((LogLevel::Warn, format!("Step {}: {}", step_id, reason)));
+                            last_error = Some(match last_error {
+                                Some(prev) => format!("{prev} ({reason})"),
+                                None => reason,
+                            });
+                            break;
+                        }
+                        tokio::time::sleep(delay).await;
+                        logs.push((
+                            LogLevel::Info,
+                            format!("Retrying step {} (attempt {})", step_id, attempt + 1),
+                        ));
+                    }
+                    attempts_made = attempt + 1;
+
+                    let attempt_timeout = deadline
+                        .map(|d| timeout_duration.min(d.saturating_duration_since(Instant::now())))
+                        .unwrap_or(timeout_duration);
+                    let attempt_start = Instant::now();
+
+                    let exec_fut = async {
+                        match &prepared {
+                            PreparedStep::Llm { prompt, ctx } => {
+                                if dry_run {
+                                    logs.push((
+                                        LogLevel::Info,
+                                        format!(
+                                            "[DRY-RUN] Would prompt LLM: {} with context: {:?}",
+                                            prompt, ctx
+                                        ),
+                                    ));
+                                    return Ok((
+                                        VarValue::String(format!("(dry-run) llm: {}", prompt)),
+                                        None,
+                                    ));
+                                }
+                                if let Some(ref handler) = llm_handler {
+                                    logs.push((
+                                        LogLevel::Info,
+                                        format!("Prompting LLM: {}", prompt),
+                                    ));
+                                    let handler = Arc::clone(handler);
+                                    let prompt_s = prompt.clone();
+                                    let ctx_v = ctx.clone();
+                                    let rctx = runtime_ctx.clone();
+                                    let llm_start = Instant::now();
+                                    let out = CURRENT_WORKFLOW_STEP
+                                        .scope(
+                                            rctx,
+                                            async move { handler(&prompt_s, &ctx_v).await },
+                                        )
+                                        .await?;
+                                    let llm_ms = llm_start.elapsed().as_millis() as u64;
+                                    let content = out.content.clone();
+                                    Ok((VarValue::String(content), Some((out, llm_ms))))
+                                } else {
+                                    Err(anyhow!(
+                                        "LLM step requires an llm_handler - use with_llm_handler() to configure"
+                                    ))
+                                }
+                            }
+                            PreparedStep::Tool { name, args } => {
+                                if dry_run {
+                                    logs.push((
+                                        LogLevel::Info,
+                                        format!(
+                                            "[DRY-RUN] Would call tool: {} with {:?}",
+                                            name, args
+                                        ),
+                                    ));
+                                    return Ok((
+                                        VarValue::String(format!("(dry-run) tool: {}", name)),
+                                        None,
+                                    ));
+                                }
+                                if let Some(ref handler) = tool_handler {
+                                    logs.push((
+                                        LogLevel::Info,
+                                        format!("Calling tool: {} with {:?}", name, args),
+                                    ));
+                                    let res = handler(name, args).await?;
+                                    Ok((VarValue::String(res), None))
+                                } else {
+                                    Err(anyhow!(
+                                        "Tool step '{}' requires a tool_handler - use with_tool_handler() to configure",
+                                        name
+                                    ))
+                                }
+                            }
+                        }
+                    };
+
+                    let timed = tokio::select! {
+                        res = exec_fut => Some(res),
+                        _ = tokio::time::sleep(attempt_timeout) => None,
+                    };
+
+                    match timed {
+                        Some(Ok((val, llm_record))) => {
+                            if let Some(rec) = llm_record {
+                                llm_records.push(rec);
+                            }
+                            return TaskOutput {
+                                step_result: StepResult {
+                                    step_id,
+                                    status: StepStatus::Completed,
+                                    output: Some(val),
+                                    error: None,
+                                    duration_ms: start.elapsed().as_millis() as u64,
+                                    retry_count: attempt,
+                                },
+                                llm_records,
+                                logs,
+                            };
+                        }
+                        Some(Err(e)) => {
+                            if is_live_llm_attempt {
+                                llm_records.push((
+                                    LlmCallOutput::text(String::new()),
+                                    attempt_start.elapsed().as_millis() as u64,
+                                ));
+                            }
+                            last_error = Some(e.to_string());
+                            logs.push((LogLevel::Warn, format!("Step {} failed: {}", step_id, e)));
+                            if is_live_llm_attempt && has_token_budget {
+                                break;
+                            }
+                        }
+                        None => {
+                            if is_live_llm_attempt {
+                                llm_records.push((
+                                    LlmCallOutput::text(String::new()),
+                                    attempt_start.elapsed().as_millis() as u64,
+                                ));
+                            }
+                            last_error = Some(format!(
+                                "Step timed out after {} seconds",
+                                attempt_timeout.as_secs()
+                            ));
+                            logs.push((
+                                LogLevel::Warn,
+                                format!(
+                                    "Step {} timed out after {}s — task cancelled",
+                                    step_id,
+                                    attempt_timeout.as_secs()
+                                ),
+                            ));
+                            if is_live_llm_attempt && has_token_budget {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                TaskOutput {
+                    step_result: StepResult {
+                        step_id,
+                        status: StepStatus::Failed,
+                        output: None,
+                        error: last_error,
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        retry_count: attempts_made.saturating_sub(1),
+                    },
+                    llm_records,
+                    logs,
+                }
+            });
+
+            abort_handles.push(handle.abort_handle());
+            spawned.push((idx, step.id.clone(), handle));
+        }
+
+        let mut guard = AbortHandlesOnDrop(abort_handles);
+        let mut results = immediate_outcomes;
+        for (idx, step_id, handle) in spawned {
+            match handle.await {
+                Ok(task_out) => {
+                    for (level, msg) in task_out.logs {
+                        context.log(level, msg, Some(step_id.clone()));
+                    }
+                    results.push((idx, task_out.step_result, task_out.llm_records));
+                }
+                Err(join_err) => {
+                    let err_msg = format!("Concurrent step '{}' failed: {}", step_id, join_err);
+                    context.log(LogLevel::Error, err_msg.clone(), Some(step_id.clone()));
+                    results.push((
+                        idx,
+                        StepResult {
+                            step_id,
+                            status: StepStatus::Failed,
+                            output: None,
+                            error: Some(err_msg),
+                            duration_ms: 0,
+                            retry_count: 0,
+                        },
+                        Vec::new(),
+                    ));
+                }
+            }
+        }
+        guard.0.clear();
+        results.sort_by_key(|(idx, _, _)| *idx);
+        results
     }
 }
 
@@ -4435,5 +5841,72 @@ guardrails:
             clean_res.logs
         );
         assert_eq!(step2_ok_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn truthy_honors_dry_run_prefix_only_when_executor_is_in_dry_run() {
+        let mut live_ctx = WorkflowContext::new("/tmp");
+        live_ctx.set_var("flag", "(dry-run) llm: pretend true");
+        assert!(
+            !live_ctx.evaluate_condition("truthy(flag)"),
+            "live WorkflowContext must not treat '(dry-run) ' prefix as truthy"
+        );
+
+        live_ctx.dry_run = true;
+        assert!(
+            live_ctx.evaluate_condition("truthy(flag)"),
+            "dry-run WorkflowContext must honor '(dry-run) ' prefix"
+        );
+
+        let wf_yaml = r#"
+name: dry_run_truthy_gate
+steps:
+  - id: set_fake
+    name: Set fake dry-run string
+    type: set_var
+    var: gate
+    value: "(dry-run) forged"
+  - id: branch
+    name: Branch
+    type: condition
+    if: "truthy(gate)"
+    then: [took_true]
+    else: [took_false]
+  - id: took_true
+    name: True branch
+    type: set_var
+    var: outcome
+    value: "true_branch"
+  - id: took_false
+    name: False branch
+    type: set_var
+    var: outcome
+    value: "false_branch"
+outputs:
+  - name: outcome
+    from: outcome
+"#;
+
+        let mut live_exec = WorkflowExecutor::new();
+        live_exec.load_yaml(wf_yaml).unwrap();
+        let live_res = live_exec
+            .execute("dry_run_truthy_gate", HashMap::new(), PathBuf::from("/tmp"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            live_res.get_output("outcome"),
+            Some(VarValue::String(v)) if v == "false_branch"
+        ));
+
+        let mut dry_exec = WorkflowExecutor::new_dry_run();
+        dry_exec.load_yaml(wf_yaml).unwrap();
+        let dry_res = dry_exec
+            .execute("dry_run_truthy_gate", HashMap::new(), PathBuf::from("/tmp"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            dry_res.get_output("outcome"),
+            Some(VarValue::String(v)) if v == "true_branch"
+        ));
     }
 }

@@ -58,7 +58,10 @@ pub struct WorkspaceGraphSummary {
     pub dependency_edges: usize,
     pub contains_edges: usize,
     pub cycle_count: usize,
+    pub cycles_partial: bool,
     pub focus_matched: bool,
+    pub truncated: bool,
+    pub omitted_nodes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +134,56 @@ pub fn render_workspace_graph(
             }
         });
     }
+    if graph.truncated {
+        let focus_opt = options
+            .focus
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let note = if focus_opt.is_some() {
+            format!(
+                "partial focused subgraph: showing {} nodes, omitted {} reachable nodes (max_nodes={}, depth={})",
+                graph.node_count(),
+                graph.omitted_nodes,
+                options.max_nodes,
+                options.neighborhood_depth,
+            )
+        } else {
+            format!(
+                "partial workspace graph: showing {} nodes, omitted {} incomplete or unindexed items",
+                graph.node_count(),
+                graph.omitted_nodes,
+            )
+        };
+        return Ok(match format {
+            OutputFormat::Ascii => format!("Note: {note}\n{rendered}"),
+            OutputFormat::Dot => format!("// Note: {note}\n{rendered}"),
+            OutputFormat::Mermaid => format!("%% Note: {note}\n{rendered}"),
+            OutputFormat::PlantUml => format!("' Note: {note}\n{rendered}"),
+            OutputFormat::Json => {
+                if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&rendered) {
+                    if let Some(obj) = value.as_object_mut() {
+                        if let Some(focus) = focus_opt {
+                            obj.insert(
+                                "focus".to_string(),
+                                serde_json::Value::String(focus.to_string()),
+                            );
+                            obj.insert("focus_matched".to_string(), serde_json::Value::Bool(true));
+                        }
+                        obj.insert("truncated".to_string(), serde_json::Value::Bool(true));
+                        obj.insert(
+                            "omitted_nodes".to_string(),
+                            serde_json::json!(graph.omitted_nodes),
+                        );
+                        obj.insert("note".to_string(), serde_json::Value::String(note));
+                    }
+                    serde_json::to_string_pretty(&value).unwrap_or(rendered)
+                } else {
+                    rendered
+                }
+            }
+        });
+    }
     Ok(rendered)
 }
 
@@ -162,6 +215,8 @@ pub fn summarize_graph(graph: &CodeGraph) -> WorkspaceGraphSummary {
         }
     }
 
+    let (cycles, cycles_partial) = graph.find_cycles_with_completeness();
+
     WorkspaceGraphSummary {
         node_count: graph.node_count(),
         edge_count: graph.edge_count(),
@@ -171,8 +226,11 @@ pub fn summarize_graph(graph: &CodeGraph) -> WorkspaceGraphSummary {
         import_edges,
         dependency_edges,
         contains_edges,
-        cycle_count: graph.find_cycles().len(),
+        cycle_count: cycles.len(),
+        cycles_partial,
         focus_matched: graph.focus_matched,
+        truncated: graph.truncated,
+        omitted_nodes: graph.omitted_nodes,
     }
 }
 
@@ -185,6 +243,7 @@ fn build_full_graph(options: &WorkspaceGraphOptions) -> Result<CodeGraph> {
 
     let mut intelligence = ProjectIntelligence::new(root.clone());
     intelligence.refresh()?;
+    let completeness = intelligence.completeness();
 
     let rust_files = {
         let files = intelligence
@@ -199,6 +258,10 @@ fn build_full_graph(options: &WorkspaceGraphOptions) -> Result<CodeGraph> {
     };
 
     let mut graph = CodeGraph::new(&workspace_name);
+    if completeness.is_incomplete() {
+        graph.truncated = true;
+        graph.omitted_nodes = completeness.omitted_count();
+    }
     let package_id = graph.add_node(
         GraphNode::new(&format!("pkg::{workspace_name}"), NodeType::Package)
             .with_qualified_name(&workspace_name)
@@ -577,12 +640,39 @@ fn filter_graph(graph: &CodeGraph, focus: &str, depth: usize, max_nodes: usize) 
     if matches.is_empty() {
         let mut empty = graph.subgraph(&[]);
         empty.focus_matched = false;
+        empty.truncated = graph.truncated;
+        empty.omitted_nodes = graph.omitted_nodes;
         return empty;
     }
 
     matches.sort();
 
+    // Compute the complete connected neighborhood reachable from `matches`
+    // (ignoring `depth` and `max_nodes`) so we can report exact `omitted_nodes`.
+    let mut reachable_all = HashSet::<String>::new();
+    let mut full_queue = VecDeque::<String>::new();
+    for id in &matches {
+        if reachable_all.insert(id.clone()) {
+            full_queue.push_back(id.clone());
+        }
+    }
+    while let Some(node_id) = full_queue.pop_front() {
+        for edge in graph.outgoing_edges(&node_id) {
+            if reachable_all.insert(edge.target.clone()) {
+                full_queue.push_back(edge.target.clone());
+            }
+        }
+        for edge in graph.incoming_edges(&node_id) {
+            if reachable_all.insert(edge.source.clone()) {
+                full_queue.push_back(edge.source.clone());
+            }
+        }
+    }
+
     for id in matches {
+        if visited.len() >= max_nodes {
+            break;
+        }
         if visited.insert(id.clone()) {
             queue.push_back((id, 0));
         }
@@ -620,7 +710,14 @@ fn filter_graph(graph: &CodeGraph, focus: &str, depth: usize, max_nodes: usize) 
     let mut node_ids = visited.into_iter().collect::<Vec<_>>();
     node_ids.sort();
     node_ids.truncate(max_nodes);
-    graph.subgraph(&node_ids)
+    let mut sub = graph.subgraph(&node_ids);
+    let omitted_nodes = reachable_all
+        .len()
+        .saturating_sub(sub.node_count())
+        .saturating_add(graph.omitted_nodes);
+    sub.omitted_nodes = omitted_nodes;
+    sub.truncated = graph.truncated || omitted_nodes > 0;
+    sub
 }
 
 fn node_matches_focus(node: &GraphNode, focus: &str) -> bool {

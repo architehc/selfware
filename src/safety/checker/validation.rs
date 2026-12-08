@@ -239,18 +239,56 @@ pub(crate) fn is_denied_process_env_var(name: &str, value: Option<&str>) -> bool
         let Some(val) = value else {
             return true;
         };
-        return val.split(':').any(|entry| {
-            let trimmed = entry.trim();
-            trimmed == "/tmp"
-                || trimmed.starts_with("/tmp/")
-                || trimmed == "/var/tmp"
-                || trimmed.starts_with("/var/tmp/")
-                || trimmed == "/dev/shm"
-                || trimmed.starts_with("/dev/shm/")
-                || trimmed.split('/').any(|seg| seg == "..")
+        return split_path_list_portable(val).into_iter().any(|entry| {
+            let trimmed = entry.trim().trim_matches('"');
+            let lower = trimmed.to_ascii_lowercase().replace('\\', "/");
+            lower == "/tmp"
+                || lower.starts_with("/tmp/")
+                || lower == "/var/tmp"
+                || lower.starts_with("/var/tmp/")
+                || lower == "/dev/shm"
+                || lower.starts_with("/dev/shm/")
+                || lower.ends_with("/windows/temp")
+                || lower.contains("/windows/temp/")
+                || lower.ends_with("/appdata/local/temp")
+                || lower.contains("/appdata/local/temp/")
+                || lower == "%temp%"
+                || lower.starts_with("%temp%/")
+                || lower == "%tmp%"
+                || lower.starts_with("%tmp%/")
+                || trimmed.split(['/', '\\']).any(|seg| seg == "..")
         });
     }
     DENIED_ENV_VARS.contains(&upper.as_str())
+}
+
+/// Split a `PATH` / `PYTHONPATH` / `LD_LIBRARY_PATH` value across both `;` and `:`
+/// separators without splitting Windows drive-letter prefixes (`C:\...` or `C:/...`).
+fn split_path_list_portable(val: &str) -> Vec<&str> {
+    if val.contains(';') {
+        return val.split(';').collect();
+    }
+    let bytes = val.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            let seg_len = i - start;
+            let is_win_drive = seg_len == 1
+                && bytes[start].is_ascii_alphabetic()
+                && bytes
+                    .get(i + 1)
+                    .is_some_and(|&next| next == b'\\' || next == b'/');
+            if !is_win_drive {
+                parts.push(&val[start..i]);
+                start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    parts.push(&val[start..]);
+    parts
 }
 
 /// Programs whose `eval $(<program> …)` shell-integration line is a
@@ -717,8 +755,13 @@ impl SafetyChecker {
                     .or_else(|| args.get("file_path"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let is_mutation = matches!(tool_name, "file_write" | "file_edit" | "file_delete");
                 if !file_path.is_empty() {
-                    self.check_path(file_path)?;
+                    if is_mutation {
+                        self.check_path_for_write(file_path)?;
+                    } else {
+                        self.check_path(file_path)?;
+                    }
                 }
                 // Inspect the field the selected tool actually writes. Unknown fields
                 // must not shadow the executed payload (e.g. file_edit content:"ok"
@@ -1232,7 +1275,8 @@ impl SafetyChecker {
             // `..` escapes, and symlink escapes are rejected like `file_read`.
             "tool_search" | "process_list" | "process_logs"
             | "port_check" | "pip_list" | "container_list"
-            | "container_logs" | "container_images" | "knowledge_query" | "knowledge_stats" => {
+            | "container_logs" | "container_images" | "knowledge_query" | "knowledge_stats"
+            | "mobile_capability_matrix" | "mobile_app_compat_audit" => {
                 // These are read-only operations, safe to execute
             }
             // Search tools walk and read the filesystem (ripgrep / built-in
@@ -1614,6 +1658,58 @@ impl SafetyChecker {
                 if let Some(path) = args.get("file_path").and_then(|v| v.as_str()) {
                     if !path.is_empty() {
                         self.check_path(path)?;
+                    }
+                }
+            }
+            "subagent" => {
+                let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !matches!(
+                    action,
+                    "spawn"
+                        | "list"
+                        | "status"
+                        | "logs"
+                        | "pause"
+                        | "resume"
+                        | "steer"
+                        | "send"
+                        | "wait"
+                        | "abort"
+                        | "kill"
+                        | "reap"
+                ) {
+                    return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
+                        command: tool_name.to_string(),
+                        reason: format!("Invalid subagent action '{}'", action),
+                    }));
+                }
+                for path_key in ["workspace", "workspace_root", "path", "cwd"] {
+                    if let Some(p) = args.get(path_key).and_then(|v| v.as_str()) {
+                        if !p.is_empty() {
+                            self.check_path(p)?;
+                            let probe =
+                                std::path::Path::new(p).join("__subagent_workspace_probe__");
+                            if let Err(err) = self.check_path(&probe.to_string_lossy()) {
+                                if !matches!(
+                                    err,
+                                    SelfwareError::Safety(SafetyError::PathNotAllowed { .. })
+                                ) {
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
+                }
+                for text_key in ["task", "message", "role"] {
+                    if let Some(text) = args.get(text_key).and_then(|v| v.as_str()) {
+                        if !text.is_empty() {
+                            self.check_content_for_secrets(text)?;
+                        }
                     }
                 }
             }
@@ -2163,6 +2259,7 @@ impl SafetyChecker {
                     self.check_volume_mount(&spec)?;
                 }
             }
+            self.check_shell_container_subcommands(container_form, base)?;
         }
 
         // nc/ncat/netcat as a one-shot send (`-q`: quit after stdin EOF —
@@ -2208,7 +2305,7 @@ impl SafetyChecker {
                 }
                 if let Some(cmd_tok) = tokens.get(cmd_pos) {
                     if matches!(
-                        command_basename(cmd_tok),
+                        normalized_command_basename(cmd_tok).as_str(),
                         "env" | "export" | "readonly" | "declare" | "typeset"
                     ) {
                         for arg in &tokens[cmd_pos + 1..] {
@@ -2290,7 +2387,7 @@ impl SafetyChecker {
             // no-op error anyway. Quotes around the NAME are tolerated
             // (wave-158: `export "LD_PRELOAD"="/tmp/c.so"`).
             Regex::new(&format!(
-                r#"(?i)^\s*(?:(?:export|env|readonly|declare|typeset)(?:\s+-\w+)*\s+)?['"]?({})['"]?\s*="#,
+                r#"(?i)^\s*(?:(?:export|(?:\S*[/\\])?env(?:\.(?:exe|cmd|bat|com))?|readonly|declare|typeset)(?:\s+-\w+)*\s+)?['"]?({})['"]?\s*="#,
                 DENIED_ENV_VARS.join("|")
             ))
             .expect("Invalid regex")
@@ -2516,6 +2613,675 @@ impl SafetyChecker {
         Ok(())
     }
 
+    /// Gate raw shell container invocations (`docker`/`podman`/`nerdctl` `run`,
+    /// `exec`, `build`, `compose up`, plus `docker-compose` / `podman-compose`)
+    /// so shell commands cannot bypass the dedicated container tools' compose,
+    /// context, mount, and private-discovery protections.
+    fn check_shell_container_subcommands(
+        &self,
+        container_form: &str,
+        base: &std::path::Path,
+    ) -> Result<()> {
+        for command in split_shell_commands(container_form) {
+            for segment in split_shell_pipeline(command) {
+                let tokens = split_shell_tokens_fallback(segment);
+                let Some(cmd_idx) = command_word_index(&tokens) else {
+                    continue;
+                };
+                let bin = normalized_command_basename(&tokens[cmd_idx]);
+                match bin.as_str() {
+                    "docker-compose" | "podman-compose" => {
+                        self.check_shell_compose_args(&tokens[cmd_idx + 1..], base)?;
+                    }
+                    "docker" | "podman" | "nerdctl" => {
+                        let mut idx = cmd_idx + 1;
+                        while let Some(tok) = tokens.get(idx) {
+                            let s = tok.as_str();
+                            if matches!(
+                                s,
+                                "-H" | "--host"
+                                    | "-c"
+                                    | "--context"
+                                    | "--config"
+                                    | "-l"
+                                    | "--log-level"
+                                    | "--tlscacert"
+                                    | "--tlscert"
+                                    | "--tlskey"
+                            ) {
+                                idx += 2;
+                                continue;
+                            }
+                            if matches!(s, "-D" | "--debug" | "--tls" | "--tlsverify") {
+                                idx += 1;
+                                continue;
+                            }
+                            if s.starts_with('-') && s.contains('=') {
+                                idx += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        let Some(sub) = tokens.get(idx).map(|s| s.to_ascii_lowercase()) else {
+                            continue;
+                        };
+                        match sub.as_str() {
+                            "compose" => {
+                                self.check_shell_compose_args(&tokens[idx + 1..], base)?;
+                            }
+                            "build" => {
+                                self.check_shell_build_args(&tokens[idx + 1..], base)?;
+                            }
+                            "buildx" | "image"
+                                if tokens
+                                    .get(idx + 1)
+                                    .is_some_and(|t| t.eq_ignore_ascii_case("build")) =>
+                            {
+                                self.check_shell_build_args(&tokens[idx + 2..], base)?;
+                            }
+                            "run" => {
+                                self.check_shell_run_args(segment, &tokens[idx + 1..])?;
+                            }
+                            "exec" => {
+                                self.check_shell_exec_args(&tokens[idx + 1..], base)?;
+                            }
+                            "container" => {
+                                if let Some(next) = tokens.get(idx + 1) {
+                                    if next.eq_ignore_ascii_case("run") {
+                                        self.check_shell_run_args(segment, &tokens[idx + 2..])?;
+                                    } else if next.eq_ignore_ascii_case("exec") {
+                                        self.check_shell_exec_args(&tokens[idx + 2..], base)?;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_shell_run_args(&self, raw_segment: &str, args: &[String]) -> Result<()> {
+        for spec in extract_shell_volume_specs(raw_segment) {
+            self.check_volume_mount(&spec)?;
+        }
+        let mut i = 0usize;
+        while i < args.len() {
+            let tok = args[i].as_str();
+            if tok == "--privileged"
+                || tok
+                    .strip_prefix("--privileged=")
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("false") && v != "0")
+            {
+                return Err(SelfwareError::Safety(
+                    SafetyError::DangerousCommandPattern {
+                        description: "container run with --privileged".to_string(),
+                    },
+                ));
+            }
+            if matches!(tok, "-v" | "--volume") {
+                if let Some(spec) = args.get(i + 1) {
+                    self.check_volume_mount(spec)?;
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(spec) = tok
+                .strip_prefix("-v=")
+                .or_else(|| tok.strip_prefix("--volume="))
+            {
+                self.check_volume_mount(spec)?;
+            } else if tok == "--mount" || tok.starts_with("--mount=") {
+                let mount_str = if tok == "--mount" {
+                    i += 1;
+                    args.get(i).map(String::as_str).unwrap_or("")
+                } else {
+                    tok.strip_prefix("--mount=").unwrap_or("")
+                };
+                for field in mount_str.split(',') {
+                    if let Some(src) = field
+                        .strip_prefix("source=")
+                        .or_else(|| field.strip_prefix("src="))
+                    {
+                        self.check_volume_mount(src)?;
+                    }
+                }
+            }
+            if let Some(priv_dir) =
+                crate::tools::container::validation::command_arg_references_private_discovery(tok)
+            {
+                return Err(SelfwareError::Safety(
+                    SafetyError::DangerousCommandPattern {
+                        description: format!(
+                            "container run referencing private discovery directory '{priv_dir}'"
+                        ),
+                    },
+                ));
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn check_shell_exec_args(&self, args: &[String], base: &std::path::Path) -> Result<()> {
+        let mut i = 0usize;
+        while i < args.len() {
+            let tok = args[i].as_str();
+            if tok == "--privileged"
+                || tok
+                    .strip_prefix("--privileged=")
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("false") && v != "0")
+            {
+                return Err(SelfwareError::Safety(
+                    SafetyError::DangerousCommandPattern {
+                        description: "container exec with --privileged".to_string(),
+                    },
+                ));
+            }
+            if tok == "--env-file" {
+                if let Some(val) = args.get(i + 1) {
+                    if !val.contains('$') {
+                        self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+                    }
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(val) = tok.strip_prefix("--env-file=") {
+                if !val.contains('$') {
+                    self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+                }
+            }
+            if let Some(priv_dir) =
+                crate::tools::container::validation::command_arg_references_private_discovery(tok)
+            {
+                return Err(SelfwareError::Safety(
+                    SafetyError::DangerousCommandPattern {
+                        description: format!(
+                            "container exec referencing private discovery directory '{priv_dir}'"
+                        ),
+                    },
+                ));
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn check_shell_build_args(&self, args: &[String], base: &std::path::Path) -> Result<()> {
+        let mut explicit_dockerfile: Option<String> = None;
+        let mut contexts: Vec<String> = Vec::new();
+        let mut flags_done = false;
+        let mut i = 0usize;
+
+        while i < args.len() {
+            let tok = args[i].as_str();
+            if tok == "--" {
+                flags_done = true;
+                i += 1;
+                continue;
+            }
+            if let Some(priv_dir) =
+                crate::tools::container::validation::command_arg_references_private_discovery(tok)
+            {
+                return Err(SelfwareError::Safety(
+                    SafetyError::DangerousCommandPattern {
+                        description: format!(
+                            "container build referencing private discovery directory '{priv_dir}'"
+                        ),
+                    },
+                ));
+            }
+            if !flags_done && tok.starts_with('-') && tok != "-" {
+                if tok == "--privileged"
+                    || tok
+                        .strip_prefix("--privileged=")
+                        .is_some_and(|v| !v.eq_ignore_ascii_case("false") && v != "0")
+                {
+                    return Err(SelfwareError::Safety(
+                        SafetyError::DangerousCommandPattern {
+                            description: "container build with --privileged".to_string(),
+                        },
+                    ));
+                }
+                if tok.eq_ignore_ascii_case("--network=host")
+                    || (tok == "--network"
+                        && args
+                            .get(i + 1)
+                            .is_some_and(|v| v.eq_ignore_ascii_case("host")))
+                {
+                    return Err(SelfwareError::Safety(
+                        SafetyError::DangerousCommandPattern {
+                            description: "container build with --network=host".to_string(),
+                        },
+                    ));
+                }
+                if matches!(tok, "-f" | "--file") {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Some(priv_dir) = crate::tools::container::validation::command_arg_references_private_discovery(val) {
+                            return Err(SelfwareError::Safety(
+                                SafetyError::DangerousCommandPattern {
+                                    description: format!(
+                                        "container build referencing private discovery directory '{priv_dir}'"
+                                    ),
+                                },
+                            ));
+                        }
+                        if val != "-" && !val.contains('$') {
+                            self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+                            explicit_dockerfile = Some(val.clone());
+                        }
+                        i += 2;
+                        continue;
+                    }
+                } else if let Some(val) = tok
+                    .strip_prefix("-f=")
+                    .or_else(|| tok.strip_prefix("--file="))
+                    .or_else(|| {
+                        tok.strip_prefix("-f")
+                            .filter(|rest| !rest.is_empty() && !tok.starts_with("--"))
+                    })
+                {
+                    if val != "-" && !val.contains('$') {
+                        self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+                        explicit_dockerfile = Some(val.to_string());
+                    }
+                    i += 1;
+                    continue;
+                } else if tok == "--build-context" {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Some(priv_dir) = crate::tools::container::validation::command_arg_references_private_discovery(val) {
+                            return Err(SelfwareError::Safety(
+                                SafetyError::DangerousCommandPattern {
+                                    description: format!(
+                                        "container build referencing private discovery directory '{priv_dir}'"
+                                    ),
+                                },
+                            ));
+                        }
+                        let rhs = val.split_once('=').map(|(_, r)| r).unwrap_or(val.as_str());
+                        if !rhs.contains("://") && !rhs.contains('$') {
+                            self.check_shell_path_candidate(rhs, base, ShellPathMode::Read)?;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                } else if let Some(val) = tok.strip_prefix("--build-context=") {
+                    let rhs = val.split_once('=').map(|(_, r)| r).unwrap_or(val);
+                    if !rhs.contains("://") && !rhs.contains('$') {
+                        self.check_shell_path_candidate(rhs, base, ShellPathMode::Read)?;
+                    }
+                    i += 1;
+                    continue;
+                } else if tok == "--secret" || tok.starts_with("--secret=") {
+                    let spec = if tok == "--secret" {
+                        i += 1;
+                        args.get(i).map(String::as_str).unwrap_or("")
+                    } else {
+                        tok.strip_prefix("--secret=").unwrap_or("")
+                    };
+                    if let Some(priv_dir) = crate::tools::container::validation::command_arg_references_private_discovery(spec) {
+                        return Err(SelfwareError::Safety(
+                            SafetyError::DangerousCommandPattern {
+                                description: format!(
+                                    "container build referencing private discovery directory '{priv_dir}'"
+                                ),
+                            },
+                        ));
+                    }
+                    for part in spec.split(',') {
+                        if let Some(src) = part
+                            .strip_prefix("src=")
+                            .or_else(|| part.strip_prefix("source="))
+                        {
+                            if !src.contains('$') {
+                                self.check_shell_path_candidate(src, base, ShellPathMode::Read)?;
+                            }
+                        }
+                    }
+                    i += 1;
+                    continue;
+                } else if matches!(
+                    tok,
+                    "-t" | "--tag"
+                        | "--build-arg"
+                        | "--target"
+                        | "--platform"
+                        | "--progress"
+                        | "--cache-from"
+                        | "--cache-to"
+                        | "--label"
+                        | "--network"
+                        | "--add-host"
+                        | "--cgroup-parent"
+                        | "--cpu-period"
+                        | "--cpu-quota"
+                        | "--cpu-shares"
+                        | "-c"
+                        | "--cpuset-cpus"
+                        | "--cpuset-mems"
+                        | "-m"
+                        | "--memory"
+                        | "--memory-swap"
+                        | "--shm-size"
+                        | "--ulimit"
+                        | "--ssh"
+                        | "-o"
+                        | "--output"
+                        | "--iidfile"
+                        | "--metadata-file"
+                        | "--sbom"
+                        | "--provenance"
+                        | "--attest"
+                        | "--security-opt"
+                ) {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Some(priv_dir) = crate::tools::container::validation::command_arg_references_private_discovery(val) {
+                            return Err(SelfwareError::Safety(
+                                SafetyError::DangerousCommandPattern {
+                                    description: format!(
+                                        "container build referencing private discovery directory '{priv_dir}'"
+                                    ),
+                                },
+                            ));
+                        }
+                        if matches!(tok, "-o" | "--output" | "--iidfile" | "--metadata-file") {
+                            let dest = val
+                                .split(',')
+                                .find_map(|p| p.strip_prefix("dest="))
+                                .unwrap_or(val.as_str());
+                            if dest != "-" && !dest.contains('$') && !dest.contains('=') {
+                                self.check_shell_path_candidate(dest, base, ShellPathMode::Write)?;
+                            }
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            contexts.push(tok.to_string());
+            i += 1;
+        }
+
+        for ctx in &contexts {
+            if ctx == "-" || ctx.contains("://") || ctx.starts_with("git@") || ctx.contains('$') {
+                continue;
+            }
+            self.check_shell_path_candidate(ctx, base, ShellPathMode::Read)?;
+            let ctx_dir = if std::path::Path::new(ctx).is_absolute() {
+                std::path::PathBuf::from(ctx)
+            } else {
+                base.join(ctx)
+            };
+            let df_path = match explicit_dockerfile.as_deref() {
+                Some(df) => {
+                    if std::path::Path::new(df).is_absolute() {
+                        std::path::PathBuf::from(df)
+                    } else {
+                        base.join(df)
+                    }
+                }
+                None => ctx_dir.join("Dockerfile"),
+            };
+            crate::tools::container::validation::dockerfile_references_private_discovery(&df_path)
+                .map_err(|e| {
+                    SelfwareError::Safety(SafetyError::DangerousCommandPattern {
+                        description: e.to_string(),
+                    })
+                })?;
+        }
+
+        if contexts.is_empty() {
+            if let Some(df) = explicit_dockerfile.as_deref() {
+                let df_path = if std::path::Path::new(df).is_absolute() {
+                    std::path::PathBuf::from(df)
+                } else {
+                    base.join(df)
+                };
+                crate::tools::container::validation::dockerfile_references_private_discovery(
+                    &df_path,
+                )
+                .map_err(|e| {
+                    SelfwareError::Safety(SafetyError::DangerousCommandPattern {
+                        description: e.to_string(),
+                    })
+                })?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn check_shell_compose_args(&self, args: &[String], base: &std::path::Path) -> Result<()> {
+        let mut explicit_files: Vec<String> = Vec::new();
+        let mut explicit_proj_dir: Option<String> = None;
+        let mut compose_subcmd: Option<String> = None;
+
+        let mut i = 0usize;
+        while i < args.len() {
+            let tok = args[i].as_str();
+            if tok == "--privileged"
+                || tok
+                    .strip_prefix("--privileged=")
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("false") && v != "0")
+            {
+                return Err(SelfwareError::Safety(
+                    SafetyError::DangerousCommandPattern {
+                        description: "container compose with --privileged".to_string(),
+                    },
+                ));
+            }
+            if let Some(priv_dir) =
+                crate::tools::container::validation::command_arg_references_private_discovery(tok)
+            {
+                return Err(SelfwareError::Safety(
+                    SafetyError::DangerousCommandPattern {
+                        description: format!(
+                            "container compose referencing private discovery directory '{priv_dir}'"
+                        ),
+                    },
+                ));
+            }
+            if compose_subcmd.is_none() {
+                if matches!(tok, "-f" | "--file") {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Some(priv_dir) = crate::tools::container::validation::command_arg_references_private_discovery(val) {
+                            return Err(SelfwareError::Safety(
+                                SafetyError::DangerousCommandPattern {
+                                    description: format!(
+                                        "container compose referencing private discovery directory '{priv_dir}'"
+                                    ),
+                                },
+                            ));
+                        }
+                        if !val.contains('$') && val != "-" {
+                            self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+                        }
+                        explicit_files.push(val.clone());
+                        i += 2;
+                        continue;
+                    }
+                } else if let Some(val) = tok
+                    .strip_prefix("-f=")
+                    .or_else(|| tok.strip_prefix("--file="))
+                    .or_else(|| {
+                        tok.strip_prefix("-f")
+                            .filter(|rest| !rest.is_empty() && !tok.starts_with("--"))
+                    })
+                {
+                    if !val.contains('$') && val != "-" {
+                        self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+                    }
+                    explicit_files.push(val.to_string());
+                    i += 1;
+                    continue;
+                } else if tok == "--project-directory" {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Some(priv_dir) = crate::tools::container::validation::command_arg_references_private_discovery(val) {
+                            return Err(SelfwareError::Safety(
+                                SafetyError::DangerousCommandPattern {
+                                    description: format!(
+                                        "container compose referencing private discovery directory '{priv_dir}'"
+                                    ),
+                                },
+                            ));
+                        }
+                        if !val.contains('$') {
+                            self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+                        }
+                        explicit_proj_dir = Some(val.clone());
+                        i += 2;
+                        continue;
+                    }
+                } else if let Some(val) = tok.strip_prefix("--project-directory=") {
+                    if !val.contains('$') {
+                        self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+                    }
+                    explicit_proj_dir = Some(val.to_string());
+                    i += 1;
+                    continue;
+                } else if tok == "--env-file" {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Some(priv_dir) = crate::tools::container::validation::command_arg_references_private_discovery(val) {
+                            return Err(SelfwareError::Safety(
+                                SafetyError::DangerousCommandPattern {
+                                    description: format!(
+                                        "container compose referencing private discovery directory '{priv_dir}'"
+                                    ),
+                                },
+                            ));
+                        }
+                        if !val.contains('$') {
+                            self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                } else if let Some(val) = tok.strip_prefix("--env-file=") {
+                    if !val.contains('$') {
+                        self.check_shell_path_candidate(val, base, ShellPathMode::Read)?;
+                    }
+                    i += 1;
+                    continue;
+                } else if matches!(
+                    tok,
+                    "-p" | "--project-name"
+                        | "--profile"
+                        | "-H"
+                        | "--host"
+                        | "-c"
+                        | "--context"
+                        | "--ansi"
+                        | "--progress"
+                        | "--parallel"
+                ) {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Some(priv_dir) = crate::tools::container::validation::command_arg_references_private_discovery(val) {
+                            return Err(SelfwareError::Safety(
+                                SafetyError::DangerousCommandPattern {
+                                    description: format!(
+                                        "container compose referencing private discovery directory '{priv_dir}'"
+                                    ),
+                                },
+                            ));
+                        }
+                    }
+                    i += 2;
+                    continue;
+                } else if tok.starts_with('-') {
+                    i += 1;
+                    continue;
+                } else {
+                    compose_subcmd = Some(tok.to_ascii_lowercase());
+                }
+            } else if matches!(tok, "-v" | "--volume") {
+                if let Some(spec) = args.get(i + 1) {
+                    self.check_volume_mount(spec)?;
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(spec) = tok
+                .strip_prefix("-v=")
+                .or_else(|| tok.strip_prefix("--volume="))
+            {
+                self.check_volume_mount(spec)?;
+            }
+            i += 1;
+        }
+
+        if matches!(
+            compose_subcmd.as_deref(),
+            Some("up" | "run" | "create" | "start")
+        ) {
+            let proj_dir = match explicit_proj_dir.as_deref() {
+                Some(pd) if !pd.contains('$') => {
+                    let p = std::path::Path::new(pd);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        base.join(p)
+                    }
+                }
+                _ => base.to_path_buf(),
+            };
+
+            if !explicit_files.is_empty() {
+                for f in &explicit_files {
+                    if f.contains('$') {
+                        return Err(SelfwareError::Safety(
+                            SafetyError::DangerousCommandPattern {
+                                description: format!(
+                                    "compose up with variable-interpolated compose file '{f}'"
+                                ),
+                            },
+                        ));
+                    }
+                    let file_path = if std::path::Path::new(f).is_absolute() {
+                        std::path::PathBuf::from(f)
+                    } else {
+                        base.join(f)
+                    };
+                    let effective_proj_dir = if explicit_proj_dir.is_some() {
+                        proj_dir.clone()
+                    } else {
+                        file_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .map(std::path::Path::to_path_buf)
+                            .unwrap_or_else(|| proj_dir.clone())
+                    };
+                    let file_arg = file_path.to_string_lossy();
+                    crate::tools::container::validation::validate_compose_project(
+                        &effective_proj_dir,
+                        Some(&file_arg),
+                        &self.working_dir,
+                    )
+                    .map_err(|e| {
+                        SelfwareError::Safety(SafetyError::DangerousCommandPattern {
+                            description: format!("unsafe compose configuration: {e}"),
+                        })
+                    })?;
+                }
+            } else if crate::tools::container::validation::has_default_compose_file(&proj_dir) {
+                crate::tools::container::validation::validate_compose_project(
+                    &proj_dir,
+                    None,
+                    &self.working_dir,
+                )
+                .map_err(|e| {
+                    SelfwareError::Safety(SafetyError::DangerousCommandPattern {
+                        description: format!("unsafe compose configuration: {e}"),
+                    })
+                })?;
+            }
+        }
+
+        Ok(())
+    }
+
     /// Conservative `allowed_paths`/`denied_paths` check for shell command
     /// bodies (whole-repo review, Safety P1).
     ///
@@ -2604,7 +3370,8 @@ impl SafetyChecker {
             let Some(cmd_idx) = command_word_index(&tokens) else {
                 continue;
             };
-            let verb = command_basename(&tokens[cmd_idx]);
+            let verb_norm = normalized_command_basename(&tokens[cmd_idx]);
+            let verb = verb_norm.as_str();
 
             // Recursively inspect nested shell invocations: sh -c "...", bash -c '...', eval "..."
             // Closes the nested-sh -c gap for denied paths, output redirects, and tee writes.
@@ -2889,6 +3656,15 @@ impl SafetyChecker {
                     self.check_shell_path_candidate(tok, &cwd, file_verb_mode)?;
                     continue;
                 }
+                if matches!(verb, "ls" | "dir")
+                    && crate::safety::source_context::path_contains_private_discovery_state(
+                        std::path::Path::new(tok),
+                    )
+                {
+                    return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                        path: tok.clone(),
+                    }));
+                }
                 if looks_like_explicit_path(tok) {
                     self.check_shell_path_candidate(tok, &cwd, ShellPathMode::Read)?;
                 }
@@ -2969,7 +3745,8 @@ impl SafetyChecker {
             };
         let validate_path = |p: &str| match mode {
             ShellPathMode::DirCreate => self.check_path_for_dir_create(p),
-            ShellPathMode::Read | ShellPathMode::Write => self.check_path(p),
+            ShellPathMode::Write => self.check_path_for_write(p),
+            ShellPathMode::Read => self.check_path(p),
         };
         // If `base` is a subdirectory and `expanded` uses `..` traversal to
         // reference a path that does not exist on disk (`cat ../package.json`
@@ -4324,11 +5101,21 @@ impl SafetyChecker {
             &serde_json::Value::String(url.to_string()),
             "page_control URL",
         )?;
-        if url.starts_with("file://") {
-            let parsed = url::Url::parse(url)?;
+        let trimmed = url.trim();
+        if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("file:") {
+            let parsed = url::Url::parse(trimmed)?;
             let path = parsed
                 .to_file_path()
                 .map_err(|_| anyhow::anyhow!("file:// URL must point to a local absolute path"))?;
+            if crate::safety::source_context::path_contains_private_discovery_state(&path)
+                || std::fs::canonicalize(&path).is_ok_and(|canon| {
+                    crate::safety::source_context::path_contains_private_discovery_state(&canon)
+                })
+            {
+                return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                    path: path.display().to_string(),
+                }));
+            }
             let path_str = path.to_string_lossy();
             return self.check_path(&path_str);
         }
@@ -4452,11 +5239,24 @@ impl SafetyChecker {
         Ok(())
     }
 
-    /// Check file path
+    /// Check file path (read/inspect policy)
     pub fn check_path(&self, path: &str) -> Result<()> {
         use crate::safety::path_validator::PathValidator;
         let validator = PathValidator::new(&self.config, self.working_dir.clone());
         validator.validate(path).map_err(|e| match e {
+            crate::errors::SelfwareError::Safety(safety_err) => {
+                crate::errors::SelfwareError::Safety(safety_err)
+            }
+            other => other,
+        })
+    }
+
+    /// Check mutation target path (write/edit/delete/workspace-override policy;
+    /// also rejects `.selfware/tool_results/**`).
+    pub fn check_path_for_write(&self, path: &str) -> Result<()> {
+        use crate::safety::path_validator::PathValidator;
+        let validator = PathValidator::new(&self.config, self.working_dir.clone());
+        validator.validate_for_write(path).map_err(|e| match e {
             crate::errors::SelfwareError::Safety(safety_err) => {
                 crate::errors::SelfwareError::Safety(safety_err)
             }
@@ -5068,6 +5868,21 @@ pub(crate) fn command_basename(word: &str) -> &str {
     word.rsplit(['/', '\\']).next().unwrap_or(word)
 }
 
+/// Normalized basename of a command word: splits on `/` and `\`, folds to
+/// ASCII lowercase, and strips Windows executable extensions (`.exe`, `.cmd`,
+/// `.bat`, `.com`) when a non-empty stem precedes the extension.
+pub fn normalized_command_basename(word: &str) -> String {
+    let lower = command_basename(word).to_ascii_lowercase();
+    for ext in [".exe", ".cmd", ".bat", ".com"] {
+        if let Some(stem) = lower.strip_suffix(ext) {
+            if !stem.is_empty() {
+                return stem.to_string();
+            }
+        }
+    }
+    lower
+}
+
 /// Returns true if a shell token represents a command-string flag (e.g. `-c`, `--command`, `-lc`, `-ec`, `--command=...`, `-c=...`, `-c'...'`, `-lc'...'`).
 #[inline]
 pub(crate) fn is_shell_command_flag(token: &str) -> bool {
@@ -5254,7 +6069,8 @@ fn command_word_index(tokens: &[String]) -> Option<usize> {
         let Some(tok) = tokens.get(idx) else {
             break;
         };
-        let base = command_basename(tok);
+        let base_norm = normalized_command_basename(tok);
+        let base = base_norm.as_str();
         match base {
             "sudo" | "doas" => {
                 idx += 1;
@@ -5442,7 +6258,10 @@ fn command_word_index(tokens: &[String]) -> Option<usize> {
                 }
             }
             "bundle" => {
-                if tokens.get(idx + 1).map(|t| t.as_str()) == Some("exec") {
+                if tokens
+                    .get(idx + 1)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("exec"))
+                {
                     idx += 2;
                 } else {
                     break;
@@ -5568,7 +6387,7 @@ fn read_assigns_denied_env_var(segment: &str) -> bool {
     };
     let is_denied = |name: &str| DENIED_ENV_VARS.iter().any(|d| d.eq_ignore_ascii_case(name));
     let rest = &tokens[cmd_idx + 1..];
-    match command_basename(&tokens[cmd_idx]) {
+    match normalized_command_basename(&tokens[cmd_idx]).as_str() {
         "read" => {
             let mut skip_next = false;
             for tok in rest {
@@ -5669,7 +6488,10 @@ pub fn shell_tee_write_targets(cmd: &str) -> Vec<String> {
         let Some(cmd_idx) = command_word_index(&tokens) else {
             continue;
         };
-        if !matches!(command_basename(&tokens[cmd_idx]), "tee" | "sponge") {
+        if !matches!(
+            normalized_command_basename(&tokens[cmd_idx]).as_str(),
+            "tee" | "sponge"
+        ) {
             continue;
         }
         let mut flags_done = false;
@@ -5708,7 +6530,7 @@ fn expand_command_word_vars(cmd: &str) -> String {
         // No backreferences in rust-regex — the value alternation spells
         // single-quoted, double-quoted, and bare words out (groups 2/3/4).
         Regex::new(
-            r#"(?:^|[;|&()]|\|\||&&)\s*(?:export\s+|local\s+|declare\s+|readonly\s+)?([A-Za-z_][A-Za-z0-9_]*)=(?:'([\w./+-]+)'|"([\w./+-]+)"|([\w./+-]+))"#,
+            r#"(?:^|[;|&()]|\|\||&&)\s*(?:(?i:export|local|declare|readonly)\s+)?([A-Za-z_][A-Za-z0-9_]*)=(?:'([\w./+\\-]+)'|"([\w./+\\-]+)"|([\w./+\\-]+))"#,
         )
         .expect("Invalid regex")
     });
@@ -5721,11 +6543,10 @@ fn expand_command_word_vars(cmd: &str) -> String {
             .or_else(|| cap.get(4))
             .expect("value alternation always matches")
             .as_str();
-        // Case-folded like every other matching form in the checker (the
-        // expanded copy is normalized/lowercased before the batteries run).
-        if !DANGEROUS_COMMAND_WORD_VALUES
-            .contains(&command_basename(value).to_ascii_lowercase().as_str())
-        {
+        // Case-folded and extension-stripped like every other command-word
+        // check in the checker.
+        let norm_val = normalized_command_basename(value);
+        if !DANGEROUS_COMMAND_WORD_VALUES.contains(&norm_val.as_str()) {
             continue;
         }
         // Substitute the reference after any token boundary (start,
@@ -5750,7 +6571,7 @@ fn expand_command_word_vars(cmd: &str) -> String {
             })
             .clone();
         out = reference
-            .replace_all(&out, format!("${{1}}{value}"))
+            .replace_all(&out, format!("${{1}}{norm_val}"))
             .into_owned();
     }
     out
@@ -5797,7 +6618,10 @@ fn is_loopback_host(host: &str) -> bool {
 fn netcat_oneshot_remote_host(segment: &str) -> Option<String> {
     let tokens = split_shell_tokens_fallback(segment);
     let cmd_idx = command_word_index(&tokens)?;
-    if !matches!(command_basename(&tokens[cmd_idx]), "nc" | "ncat" | "netcat") {
+    if !matches!(
+        normalized_command_basename(&tokens[cmd_idx]).as_str(),
+        "nc" | "ncat" | "netcat"
+    ) {
         return None;
     }
     let mut has_q = false;
@@ -6270,7 +7094,8 @@ fn line_is_safe_file_write_heredoc_header(line: &str) -> bool {
         let Some(cmd_idx) = command_word_index(&tokens) else {
             return false;
         };
-        let verb = command_basename(&tokens[cmd_idx]);
+        let verb_norm = normalized_command_basename(&tokens[cmd_idx]);
+        let verb = verb_norm.as_str();
         if !matches!(verb, "mkdir" | "cd" | "chmod" | "touch" | "true" | ":") {
             return false;
         }
@@ -6287,7 +7112,8 @@ fn line_is_safe_file_write_heredoc_header(line: &str) -> bool {
         let Some(cmd_idx) = command_word_index(&tokens) else {
             return false;
         };
-        let verb = command_basename(&tokens[cmd_idx]);
+        let verb_norm = normalized_command_basename(&tokens[cmd_idx]);
+        let verb = verb_norm.as_str();
         if !matches!(verb, "cat" | "tee") {
             return false;
         }
@@ -6402,8 +7228,8 @@ fn line_is_shell_heredoc_header(line: &str) -> bool {
                 return true;
             };
             if let Some(cmd_idx) = command_word_index(&tokens) {
-                let verb = command_basename(&tokens[cmd_idx]);
-                if SHELL_HEREDOC_VERBS.contains(&verb) {
+                let verb = normalized_command_basename(&tokens[cmd_idx]);
+                if SHELL_HEREDOC_VERBS.contains(&verb.as_str()) {
                     return true;
                 }
             }
@@ -7265,12 +8091,11 @@ fn git_push_protected_branch_target(cmd: &str, protected_branches: &[String]) ->
     // `sudo`/`doas` wrapper (with its flags) — those prefixes must not defeat
     // the guard (`sudo git push origin main` pushes just as hard).
     let cmd_idx = command_word_index(&tokens)?;
-    let command = &tokens[cmd_idx];
-    if command != "git" && !command.ends_with("/git") {
+    if normalized_command_basename(&tokens[cmd_idx]) != "git" {
         return None;
     }
     let rest = &tokens[cmd_idx + 1..];
-    let push_pos = rest.iter().position(|t| t == "push")?;
+    let push_pos = rest.iter().position(|t| t.eq_ignore_ascii_case("push"))?;
     let args = &rest[push_pos + 1..];
 
     let mut delete_next = false;

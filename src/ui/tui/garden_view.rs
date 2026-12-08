@@ -1044,14 +1044,26 @@ impl GardenView {
                     }
                     GardenItem::Plant { plant, bed_path } => {
                         let indent = "    ";
-                        let type_icon = match plant.plant_type {
-                            PlantType::Flower => "🌺",
-                            PlantType::Herb => "🌿",
-                            PlantType::Vegetable => "🥬",
-                            PlantType::Fruit => "🍎",
-                            PlantType::Pollinator => "🐝",
-                            PlantType::Roots => "🥕",
-                            PlantType::Trellis => "🏗️",
+                        let type_icon = if crate::ui::style::is_ascii_mode() {
+                            match plant.plant_type {
+                                PlantType::Flower => "[*]",
+                                PlantType::Herb => "[^]",
+                                PlantType::Vegetable => "[v]",
+                                PlantType::Fruit => "[o]",
+                                PlantType::Pollinator => "[+]",
+                                PlantType::Roots => "[r]",
+                                PlantType::Trellis => "[#]",
+                            }
+                        } else {
+                            match plant.plant_type {
+                                PlantType::Flower => "🌺",
+                                PlantType::Herb => "🌿",
+                                PlantType::Vegetable => "🥬",
+                                PlantType::Fruit => "🍎",
+                                PlantType::Pollinator => "🐝",
+                                PlantType::Roots => "🥕",
+                                PlantType::Trellis => "🧱",
+                            }
                         };
 
                         let stage_color = match plant.growth_stage {
@@ -1315,21 +1327,9 @@ impl Default for GardenView {
 }
 
 /// Truncate `s` to at most `max_cols` Unicode display columns without splitting
-/// multi-byte codepoints or exceeding `max_cols`.
+/// multi-byte codepoints or grapheme clusters.
 fn truncate_to_display_width(s: &str, max_cols: usize) -> String {
-    use unicode_width::UnicodeWidthChar;
-
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in s.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + w > max_cols {
-            break;
-        }
-        used += w;
-        out.push(ch);
-    }
-    out
+    crate::ui::components::truncate_to_display_width(s, max_cols)
 }
 
 /// Choose a Garden View block title whose actual Unicode display width fits inside
@@ -1348,6 +1348,7 @@ pub(crate) fn select_garden_block_title(
     if max_cols == 0 {
         return String::new();
     }
+    let season_glyph = crate::ui::components::tui_safe_text(season_glyph);
 
     let candidates: Vec<String> = match (focused, scan_truncated) {
         (true, true) => vec![

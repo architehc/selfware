@@ -4,7 +4,7 @@
 //! `LspDocumentSymbolsTool`, and `LspHoverTool`, each backed by a shared
 //! [`LspClient`] that lazily starts language servers.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -145,15 +145,29 @@ const INDEXING_INCOMPLETE_MESSAGE: &str =
      is NOT a confirmed absence (the index may not cover it yet). Retry after indexing \
      finishes, or fall back to text search.";
 
+/// Message for an EMPTY result returned right after `didOpen` before the server
+/// acknowledged document analysis or completed indexing.
+const UNVERIFIED_OPEN_MESSAGE: &str =
+    "incomplete: the language server returned an empty result immediately after opening the \
+     document without acknowledging document analysis or completed indexing, so 0 items is \
+     NOT a confirmed absence.";
+
 /// Note attached to a NON-empty result produced while the server was indexing.
 const INDEXING_PARTIAL_NOTE: &str =
     "the language server was still indexing; results may be partial";
 
+/// Note attached when a server-side result cap truncated additional matches.
+const TRUNCATED_RESULTS_NOTE: &str =
+    "results were truncated at the server symbol limit; narrow the query for complete matches";
+
 /// Build the response for a list-valued LSP query (Rule 3: never a plain
-/// `ok`/`not_found` for an empty result the server could not vouch for).
+/// `ok`/`not_found` for an empty result the server could not vouch for, and
+/// never a plain `ok` when a server cap dropped matches).
 ///
-/// - empty while indexing -> `status: "incomplete"` (count 0, with message)
-/// - empty, indexing done -> `not_found` when `not_found_message` is given,
+/// - empty while indexing -> `status: "incomplete"` (`server_indexing: true`)
+/// - empty before open/index acknowledgment -> `status: "incomplete"` (`unverified_open: true`)
+/// - truncated -> `status: "partial"` (`truncated: true`, plus `total_matches` when known)
+/// - empty, indexing done & settled -> `not_found` when `not_found_message` is given,
 ///   otherwise `ok` with count 0 (a confirmed zero)
 /// - non-empty -> `ok` with count; flagged `server_indexing` + note when the
 ///   server was still indexing.
@@ -173,15 +187,45 @@ fn list_response<T: serde::Serialize>(
                 "message": INDEXING_INCOMPLETE_MESSAGE,
             });
         }
+        if outcome.unverified_open {
+            return json!({
+                "status": "incomplete",
+                "unverified_open": true,
+                "count": 0,
+                key: items,
+                "message": UNVERIFIED_OPEN_MESSAGE,
+            });
+        }
+        if outcome.truncated {
+            let mut partial = json!({
+                "status": "partial",
+                "truncated": true,
+                "count": 0,
+                key: items,
+                "note": TRUNCATED_RESULTS_NOTE,
+            });
+            if let Some(total) = outcome.total_matches {
+                partial["total_matches"] = json!(total);
+            }
+            return partial;
+        }
         if let Some(message) = not_found_message {
             return json!({ "status": "not_found", "message": message });
         }
     }
+    let status = if outcome.truncated { "partial" } else { "ok" };
     let mut response = json!({
-        "status": "ok",
+        "status": status,
         "count": items.len(),
         key: items,
     });
+    if outcome.truncated {
+        response["truncated"] = json!(true);
+        if let Some(total) = outcome.total_matches {
+            response["total_matches"] = json!(total);
+        }
+        response["note"] = json!(TRUNCATED_RESULTS_NOTE);
+    }
     if outcome.still_indexing {
         response["server_indexing"] = json!(true);
         response["note"] = json!(INDEXING_PARTIAL_NOTE);
@@ -189,7 +233,7 @@ fn list_response<T: serde::Serialize>(
     response
 }
 
-/// Build the `lsp_hover` response (same indexing honesty as [`list_response`]).
+/// Build the `lsp_hover` response (same indexing and open-verification honesty as [`list_response`]).
 fn hover_response(outcome: &LspQueryOutcome<Option<String>>) -> Value {
     match &outcome.value {
         Some(text) => json!({ "status": "ok", "hover": text }),
@@ -197,6 +241,11 @@ fn hover_response(outcome: &LspQueryOutcome<Option<String>>) -> Value {
             "status": "incomplete",
             "server_indexing": true,
             "message": INDEXING_INCOMPLETE_MESSAGE,
+        }),
+        None if outcome.unverified_open => json!({
+            "status": "incomplete",
+            "unverified_open": true,
+            "message": UNVERIFIED_OPEN_MESSAGE,
         }),
         None => json!({
             "status": "not_found",
@@ -248,17 +297,15 @@ impl Tool for LspGotoDefinitionTool {
         }
         let args: Args = serde_json::from_value(args)?;
         let file = validate_lsp_file(&args.file, self.handle.safety_config.as_ref())?;
-        let client = self.handle.get().await?;
-
-        // Ensure the file is open in the server.
-        let content = crate::tools::file::read_to_string_capped_async(
+        let _ = crate::tools::file::read_to_string_capped_async(
             std::path::Path::new(&file),
             crate::tools::file::MAX_SOURCE_READ_SIZE,
         )
         .await
-        .unwrap_or_default();
-        client.did_open(&file, &content).await?;
+        .with_context(|| format!("Failed to read source file '{file}' for LSP analysis"))?;
+        let client = self.handle.get().await?;
 
+        // `client.goto_definition` opens, verifies, queries, and closes `file` once.
         let outcome = client
             .goto_definition(&file, args.line, args.column)
             .await?;
@@ -304,19 +351,19 @@ impl Tool for LspFindReferencesTool {
         }
         let args: Args = serde_json::from_value(args)?;
         let file = validate_lsp_file(&args.file, self.handle.safety_config.as_ref())?;
-        let client = self.handle.get().await?;
-
         let content = crate::tools::file::read_to_string_capped_async(
             std::path::Path::new(&file),
             crate::tools::file::MAX_SOURCE_READ_SIZE,
         )
         .await
-        .unwrap_or_default();
+        .with_context(|| format!("Failed to read source file '{file}' for LSP analysis"))?;
+        let client = self.handle.get().await?;
+
         client.did_open(&file, &content).await?;
 
-        let outcome = client
-            .find_references(&file, args.line, args.column)
-            .await?;
+        let outcome = client.find_references(&file, args.line, args.column).await;
+        let _ = client.did_close(&file).await;
+        let outcome = outcome?;
 
         Ok(list_response("references", &outcome, None))
     }
@@ -353,17 +400,19 @@ impl Tool for LspDocumentSymbolsTool {
         }
         let args: Args = serde_json::from_value(args)?;
         let file = validate_lsp_file(&args.file, self.handle.safety_config.as_ref())?;
-        let client = self.handle.get().await?;
-
         let content = crate::tools::file::read_to_string_capped_async(
             std::path::Path::new(&file),
             crate::tools::file::MAX_SOURCE_READ_SIZE,
         )
         .await
-        .unwrap_or_default();
+        .with_context(|| format!("Failed to read source file '{file}' for LSP analysis"))?;
+        let client = self.handle.get().await?;
+
         client.did_open(&file, &content).await?;
 
-        let outcome = client.document_symbols(&file).await?;
+        let outcome = client.document_symbols(&file).await;
+        let _ = client.did_close(&file).await;
+        let outcome = outcome?;
 
         Ok(list_response("symbols", &outcome, None))
     }
@@ -402,17 +451,19 @@ impl Tool for LspHoverTool {
         }
         let args: Args = serde_json::from_value(args)?;
         let file = validate_lsp_file(&args.file, self.handle.safety_config.as_ref())?;
-        let client = self.handle.get().await?;
-
         let content = crate::tools::file::read_to_string_capped_async(
             std::path::Path::new(&file),
             crate::tools::file::MAX_SOURCE_READ_SIZE,
         )
         .await
-        .unwrap_or_default();
+        .with_context(|| format!("Failed to read source file '{file}' for LSP analysis"))?;
+        let client = self.handle.get().await?;
+
         client.did_open(&file, &content).await?;
 
-        let outcome = client.hover(&file, args.line, args.column).await?;
+        let outcome = client.hover(&file, args.line, args.column).await;
+        let _ = client.did_close(&file).await;
+        let outcome = outcome?;
 
         Ok(hover_response(&outcome))
     }
@@ -474,6 +525,12 @@ impl Tool for LspDiagnosticsTool {
         }
         let args: Args = serde_json::from_value(args)?;
         let file = validate_lsp_file(&args.file, self.handle.safety_config.as_ref())?;
+        let content = crate::tools::file::read_to_string_capped_async(
+            std::path::Path::new(&file),
+            crate::tools::file::MAX_SOURCE_READ_SIZE,
+        )
+        .await
+        .with_context(|| format!("Failed to read source file '{file}' for LSP analysis"))?;
         let client = self.handle.get().await?;
 
         // Diagnostics are push-based: the server only sends them as
@@ -481,12 +538,6 @@ impl Tool for LspDiagnosticsTool {
         // Previously this read the (usually empty) passive store without
         // opening the file, so it reported `status: ok, 0 errors` for files
         // the server had never analyzed — a false "clean" signal.
-        let content = crate::tools::file::read_to_string_capped_async(
-            std::path::Path::new(&file),
-            crate::tools::file::MAX_SOURCE_READ_SIZE,
-        )
-        .await
-        .unwrap_or_default();
         client.did_open(&file, &content).await?;
 
         // Wait for the server to publish, polling the store. A background

@@ -671,6 +671,7 @@ impl Agent {
                     });
             if !paths_allowed {
                 let removed = "[trust-gate: restored tool output withheld because its source path is no longer allowed]";
+                self.trust_gate_findings += 1;
                 message.content = if xml_body.is_some() {
                     format!("<tool_result>{removed}</tool_result>").into()
                 } else {
@@ -869,12 +870,22 @@ impl Agent {
         agent.loop_control = restored_loop;
         agent.current_checkpoint = Some(checkpoint.clone());
         agent.checkpoint_manager = Some(checkpoint_manager);
-        if agent.messages.len() > 80 {
-            let metrics = agent.compact_micro();
+        agent.sync_path_key_root();
+        agent.compressor.observe_work(&agent.messages);
+        if crate::token_count::estimate_messages_tokens(&agent.messages) > agent.max_context_tokens
+            || agent.compressor.over_message_cap(&agent.messages)
+        {
+            agent.trim_message_history();
+            if agent.compressor.over_message_cap(&agent.messages) {
+                agent.messages = agent
+                    .compressor
+                    .hard_compress_with_task(&agent.messages, agent.current_task_text());
+            }
             info!(
-                "Compacted large restored history on resume ({} msgs): {}",
+                "Trimmed oversized restored history on resume ({} msgs, ~{} tokens, budget {})",
                 agent.messages.len(),
-                metrics.summary()
+                agent.estimate_messages_tokens(),
+                agent.max_context_tokens
             );
         }
         // Restore the cumulative budget so the wall-clock / token caps continue
@@ -930,11 +941,13 @@ impl Agent {
             .last_failed_verification_summary
             .clone();
         agent.verification_failures = checkpoint.guard_counters.verification_failures.clone();
-        let discharged_false_positive = agent.verification_failures.normalize_restored(
+        let task_root_for_restore = agent.verification_task_root();
+        let discharged_false_positive = agent.verification_failures.normalize_restored_at(
             &checkpoint.tool_calls,
             checkpoint
                 .guard_counters
                 .last_successful_verification_mutation_sequence,
+            &task_root_for_restore,
         );
         // The rest of the per-run guard state (review finding: the D9
         // not-run waiver was lost, so a resume on a host without the
@@ -1050,15 +1063,12 @@ impl Agent {
                     )
                 })
                 .any(|call| {
-                    call.success
-                        && super::tool_dispatch::tool_call_is_verification(
-                            &call.tool_name,
-                            &call.arguments,
-                        )
-                        && !call
-                            .result
-                            .as_deref()
-                            .is_some_and(super::tool_dispatch::runner_output_proves_failure)
+                    agent.logged_call_proves_in_scope_verification_pass(
+                        &call.tool_name,
+                        &call.arguments,
+                        call.success,
+                        call.result.as_deref(),
+                    )
                 });
             if has_passing_trailing_check {
                 agent.last_successful_verification_mutation_sequence = agent.mutation_sequence;
@@ -1602,7 +1612,22 @@ impl Agent {
         let split = self.cumulative_token_split();
         let wall = self.budget_elapsed_secs();
         let cost = self.cumulative_cost_usd + self.client.pending_usage().cost.unwrap_or(0.0);
+        let memory_entries: Vec<crate::checkpoint::MemoryEntry> = self
+            .memory
+            .recent(self.memory.len())
+            .into_iter()
+            .rev()
+            .map(|e| crate::checkpoint::MemoryEntry {
+                timestamp: e.timestamp.clone(),
+                role: e.role.clone(),
+                content: e.content.clone(),
+                token_estimate: e.token_estimate,
+            })
+            .collect();
+        let evidence_ledger = self.evidence_ledger.clone();
         if let Some(checkpoint) = self.current_checkpoint.as_mut() {
+            checkpoint.evidence_ledger = evidence_ledger;
+            checkpoint.memory_entries = memory_entries;
             checkpoint.guard_counters = counters;
             checkpoint.cumulative_tokens = tokens;
             checkpoint.cumulative_token_split = Some(split);
@@ -1945,6 +1970,17 @@ impl Agent {
         // Save in background
         tokio::spawn(async move {
             match store.store(&records).await {
+                Ok(result) if !result.errors.is_empty() => {
+                    tracing::warn!(
+                        error_count = result.errors.len(),
+                        stored = result.stored,
+                        errors = ?result.errors,
+                        "Memory consolidation completed with {} error(s) ({} of {} tool calls stored)",
+                        result.errors.len(),
+                        result.stored,
+                        item_count
+                    );
+                }
                 Ok(result) => {
                     tracing::info!(
                         "Consolidated {} tool calls into {} records",
@@ -2133,6 +2169,10 @@ impl Agent {
         // so dynamically configured or already-switched profiles are evaluated accurately.
         Self::install_self_healing_fallback_handler(&self.self_healing, &self.config);
 
+        let messages_before = self.messages.len();
+        let tokens_before = self.estimate_messages_tokens();
+        let native_fc_before = self.config.agent.native_function_calling;
+
         let occurrence = ErrorOccurrence::new("agent_execution_error", error, context);
         let Some(execution) = self.self_healing.handle_error(occurrence).await else {
             return false;
@@ -2165,6 +2205,8 @@ impl Agent {
                     "Self-healing strategy '{}' emitted unapplied action '{}'",
                     execution.strategy, action
                 );
+                self.self_healing
+                    .confirm_recovery_outcome(&execution, false);
                 return false;
             }
         }
@@ -2191,6 +2233,8 @@ impl Agent {
                 "Self-healing strategy '{}' required checkpoint restore, but no valid checkpoint state was applied",
                 execution.strategy
             );
+            self.self_healing
+                .confirm_recovery_outcome(&execution, false);
             return false;
         }
 
@@ -2214,6 +2258,8 @@ impl Agent {
                         "Self-healing strategy '{}' signaled fallback without switching endpoint/profile",
                         execution.strategy
                     );
+                    self.self_healing
+                        .confirm_recovery_outcome(&execution, false);
                     return false;
                 }
             }
@@ -2224,12 +2270,21 @@ impl Agent {
             .iter()
             .any(|a| a == "compress_context");
         if requested_compress {
-            let target_tokens = (self.max_context_tokens / 2).max(1024);
-            self.compress_to_structured_summary(target_tokens);
-            info!(
-                "Self-healing recovery '{}' compressed context (target {} tokens)",
-                execution.strategy, target_tokens
-            );
+            let target_tokens = self.max_context_tokens.max(1024);
+            if self.compress_to_structured_summary(target_tokens) {
+                info!(
+                    "Self-healing recovery '{}' dropped older turns for codebase-map listing (target {} tokens)",
+                    execution.strategy, target_tokens
+                );
+            } else if execution.actions_executed.len() == 1 && !restored {
+                warn!(
+                    "Self-healing recovery '{}' requested compress_context, but history was already within {} tokens or had nothing to drop",
+                    execution.strategy, target_tokens
+                );
+                self.self_healing
+                    .confirm_recovery_outcome(&execution, false);
+                return false;
+            }
         }
 
         let requested_switch_parsing = execution
@@ -2248,8 +2303,24 @@ impl Agent {
                     "Self-healing recovery '{}' requested switch_parsing_mode, but native_function_calling was already false",
                     execution.strategy
                 );
+                self.self_healing
+                    .confirm_recovery_outcome(&execution, false);
                 return false;
             }
+        }
+
+        if !self.confirm_self_healing_outcome(
+            &execution,
+            messages_before,
+            tokens_before,
+            native_fc_before,
+            restored,
+        ) {
+            warn!(
+                "Self-healing recovery '{}' failed post-apply outcome confirmation",
+                execution.strategy
+            );
+            return false;
         }
 
         if restored {

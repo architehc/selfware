@@ -53,13 +53,16 @@ pub use animation::{
 use crate::safety::git_exec::{GitScope, SanitizedGitExt};
 use anyhow::Result;
 use crossterm::{
-    cursor::Show as ShowCursor,
+    cursor::{Hide as HideCursor, Show as ShowCursor},
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyModifiers,
+        Event, KeyCode, KeyModifiers, MouseEventKind,
     },
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    execute, queue,
+    terminal::{
+        disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, EndSynchronizedUpdate,
+        EnterAlternateScreen, LeaveAlternateScreen,
+    },
 };
 use ratatui::{
     backend::CrosstermBackend,
@@ -67,7 +70,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     Frame, Terminal,
 };
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -87,6 +90,7 @@ pub fn restore_terminal_state() {
     let _ = disable_raw_mode();
     let _ = execute!(
         io::stdout(),
+        EndSynchronizedUpdate,
         LeaveAlternateScreen,
         DisableMouseCapture,
         DisableBracketedPaste,
@@ -229,9 +233,32 @@ impl TuiPalette {
     }
 }
 
+/// 64 KiB buffered stdout writer that coalesces an entire synchronized TUI
+/// frame (including cursor hide/move/show and DECSET `?2026h`/`?2026l`) into a
+/// single flush so Linux PTYs never display mid-frame cursor teleportation.
+pub struct SyncBufferedStdout {
+    inner: io::BufWriter<Stdout>,
+    defer_flush: std::sync::Arc<AtomicBool>,
+}
+
+impl io::Write for SyncBufferedStdout {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.defer_flush.load(Ordering::Relaxed) {
+            Ok(())
+        } else {
+            self.inner.flush()
+        }
+    }
+}
+
 /// Terminal wrapper for TUI operations
 pub struct TuiTerminal {
-    terminal: Terminal<CrosstermBackend<Stdout>>,
+    terminal: Terminal<CrosstermBackend<SyncBufferedStdout>>,
+    defer_flush: std::sync::Arc<AtomicBool>,
 }
 
 impl TuiTerminal {
@@ -243,7 +270,8 @@ impl TuiTerminal {
             stdout,
             EnterAlternateScreen,
             EnableMouseCapture,
-            EnableBracketedPaste
+            EnableBracketedPaste,
+            HideCursor
         ) {
             let _ = disable_raw_mode();
             return Err(e.into());
@@ -264,7 +292,12 @@ impl TuiTerminal {
             }));
         });
 
-        let backend = CrosstermBackend::new(stdout);
+        let defer_flush = std::sync::Arc::new(AtomicBool::new(false));
+        let buffered = SyncBufferedStdout {
+            inner: io::BufWriter::with_capacity(64 * 1024, stdout),
+            defer_flush: std::sync::Arc::clone(&defer_flush),
+        };
+        let backend = CrosstermBackend::new(buffered);
         let terminal = match Terminal::new(backend) {
             Ok(terminal) => terminal,
             Err(e) => {
@@ -273,12 +306,46 @@ impl TuiTerminal {
             }
         };
 
-        Ok(Self { terminal })
+        Ok(Self {
+            terminal,
+            defer_flush,
+        })
     }
 
     /// Get mutable reference to terminal
-    pub fn terminal(&mut self) -> &mut Terminal<CrosstermBackend<Stdout>> {
+    pub fn terminal(&mut self) -> &mut Terminal<CrosstermBackend<SyncBufferedStdout>> {
         &mut self.terminal
+    }
+
+    /// Render a frame atomically inside `BeginSynchronizedUpdate` /
+    /// `EndSynchronizedUpdate` (`CSI ?2026h` / `?2026l`) with the cursor hidden
+    /// before drawing and flushed in one buffered write.
+    pub fn draw_synchronized<F>(&mut self, f: F) -> Result<()>
+    where
+        F: FnOnce(&mut Frame),
+    {
+        struct DeferReset<'a>(&'a AtomicBool);
+        impl Drop for DeferReset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Relaxed);
+            }
+        }
+
+        self.defer_flush.store(true, Ordering::Relaxed);
+        let reset = DeferReset(&self.defer_flush);
+        queue!(
+            self.terminal.backend_mut(),
+            BeginSynchronizedUpdate,
+            HideCursor
+        )?;
+        let draw_res = self.terminal.draw(f).map(|_| ());
+        let end_res = queue!(self.terminal.backend_mut(), EndSynchronizedUpdate);
+        drop(reset);
+        let flush_res = self.terminal.backend_mut().flush();
+        draw_res?;
+        end_res?;
+        flush_res?;
+        Ok(())
     }
 
     /// Get terminal size
@@ -290,6 +357,7 @@ impl TuiTerminal {
     /// When disabled (`false`), the user can natively drag-select and copy text
     /// anywhere on screen using their terminal's mouse cursor.
     pub fn set_mouse_capture(&mut self, enabled: bool) -> Result<()> {
+        self.defer_flush.store(false, Ordering::Relaxed);
         if enabled {
             execute!(self.terminal.backend_mut(), EnableMouseCapture)?;
         } else {
@@ -301,14 +369,17 @@ impl TuiTerminal {
     /// Restore terminal to normal state
     pub fn restore(&mut self) -> Result<()> {
         crate::output::set_tui_active(false);
+        self.defer_flush.store(false, Ordering::Relaxed);
         disable_raw_mode()?;
         execute!(
             self.terminal.backend_mut(),
+            EndSynchronizedUpdate,
             LeaveAlternateScreen,
             DisableMouseCapture,
             DisableBracketedPaste
         )?;
         self.terminal.show_cursor()?;
+        self.terminal.backend_mut().flush()?;
         Ok(())
     }
 }
@@ -345,10 +416,34 @@ pub fn split_layout(area: Rect, left_percent: u16) -> (Rect, Rect) {
     (chunks[0], chunks[1])
 }
 
-/// Read next terminal event with timeout, ignoring key-release events emitted
-/// by the Windows console backend (where crossterm reports both `Press` and
-/// `Release` for every keystroke).
+/// True for high-frequency terminal events that carry no actionable state in TUI
+/// loops (Windows key-release events and Linux `?1003h` mouse motion/drag/release).
+#[inline]
+pub(crate) fn is_ignorable_terminal_event(ev: &Event) -> bool {
+    match ev {
+        Event::Key(k) => k.kind == crossterm::event::KeyEventKind::Release,
+        Event::Mouse(m) => matches!(
+            m.kind,
+            MouseEventKind::Moved | MouseEventKind::Drag(_) | MouseEventKind::Up(_)
+        ),
+        _ => false,
+    }
+}
+
+/// Read next terminal event with timeout:
+/// - drops key-release events and high-frequency `?1003h` mouse motion/drag/up
+///   events immediately without starving keyboard/wheel input
+/// - coalesces back-to-back `Event::Resize` bursts into the latest size while
+///   preserving any subsequent actionable event for the next call
 pub fn read_event(timeout_ms: u64) -> Result<Option<Event>> {
+    static PENDING_EVENT: std::sync::Mutex<Option<Event>> = std::sync::Mutex::new(None);
+
+    if let Ok(mut pending) = PENDING_EVENT.lock() {
+        if let Some(ev) = pending.take() {
+            return Ok(Some(ev));
+        }
+    }
+
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -356,8 +451,26 @@ pub fn read_event(timeout_ms: u64) -> Result<Option<Event>> {
             return Ok(None);
         }
         let ev = event::read()?;
-        if matches!(&ev, Event::Key(k) if k.kind == crossterm::event::KeyEventKind::Release) {
+        if is_ignorable_terminal_event(&ev) {
             continue;
+        }
+        if let Event::Resize(mut w, mut h) = ev {
+            while event::poll(Duration::ZERO)? {
+                let next = event::read()?;
+                if is_ignorable_terminal_event(&next) {
+                    continue;
+                }
+                if let Event::Resize(nw, nh) = next {
+                    w = nw;
+                    h = nh;
+                } else {
+                    if let Ok(mut pending) = PENDING_EVENT.lock() {
+                        *pending = Some(next);
+                    }
+                    break;
+                }
+            }
+            return Ok(Some(Event::Resize(w, h)));
         }
         return Ok(Some(ev));
     }
@@ -649,11 +762,21 @@ pub(crate) fn write_clipboard_mirror_file(
         .map(|()| ".selfware/clipboard/last-clipboard.txt")
 }
 
-/// Read plain text from the OS clipboard as a fallback when the terminal
-/// emulator intercepts or does not emit bracketed paste events (`Ctrl+V`).
-pub(crate) fn read_system_clipboard() -> Option<String> {
+pub(crate) const CLIPBOARD_INVALID_UTF8_MSG: &str =
+    "📋 System clipboard contains non-UTF-8 bytes; paste rejected without modifying input.";
+
+pub(crate) fn decode_clipboard_stdout(
+    stdout: Vec<u8>,
+) -> std::result::Result<Option<String>, &'static str> {
+    let text = String::from_utf8(stdout).map_err(|_| CLIPBOARD_INVALID_UTF8_MSG)?;
+    Ok((!text.is_empty()).then_some(text))
+}
+
+/// Read plain text from the OS clipboard, distinguishing invalid UTF-8 bytes
+/// (`Err`) from an empty/unavailable clipboard (`Ok(None)`).
+pub(crate) fn read_system_clipboard_checked() -> std::result::Result<Option<String>, &'static str> {
     if is_clipboard_mirror_only() {
-        return None;
+        return Ok(None);
     }
     #[cfg(target_os = "macos")]
     let candidates: &[(&str, &[&str])] = &[("pbpaste", &[])];
@@ -669,6 +792,7 @@ pub(crate) fn read_system_clipboard() -> Option<String> {
         ("xsel", &["--clipboard", "--output"]),
     ];
 
+    let mut saw_invalid_utf8 = false;
     for (bin, args) in candidates {
         let mut cmd = std::process::Command::new(bin);
         crate::safety::process_env::sanitize_std_command_env_preserve(
@@ -677,14 +801,25 @@ pub(crate) fn read_system_clipboard() -> Option<String> {
         );
         if let Ok(output) = cmd.args(*args).output() {
             if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout).to_string();
-                if !text.is_empty() {
-                    return Some(text);
+                match decode_clipboard_stdout(output.stdout) {
+                    Ok(Some(text)) => return Ok(Some(text)),
+                    Ok(None) => {}
+                    Err(_) => saw_invalid_utf8 = true,
                 }
             }
         }
     }
-    None
+    if saw_invalid_utf8 {
+        Err(CLIPBOARD_INVALID_UTF8_MSG)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Read plain text from the OS clipboard as a fallback when the terminal
+/// emulator intercepts or does not emit bracketed paste events (`Ctrl+V`).
+pub(crate) fn read_system_clipboard() -> Option<String> {
+    read_system_clipboard_checked().ok().flatten()
 }
 
 /// Format an OSC 52 terminal clipboard escape sequence (`\x1b]52;c;<base64>\x07`)
@@ -779,7 +914,7 @@ pub(crate) fn write_system_clipboard(text: &str) -> std::result::Result<&'static
 /// (`candidate.is_file()` or `cwd.join(candidate).is_file()`).
 pub(crate) fn detect_image_path_in_text(text: &str, cwd: &std::path::Path) -> Option<String> {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.len() > 1024 {
+    if trimmed.is_empty() || trimmed.contains(['\n', '\r']) || trimmed.len() > 1024 {
         return None;
     }
     let unquoted_raw = trimmed.trim_matches('"').trim_matches('\'').trim();
@@ -1078,6 +1213,8 @@ pub(crate) fn resolve_forgiving_slash_command(cmd: &str) -> (&str, Option<&'stat
         "/save" | "/dump" | "/out" => ("/export", Some("/export")),
         "/load" | "/ingest" | "/in" | "/attach" => ("/import", Some("/import")),
         "/select" | "/selection" | "/cursor" => ("/mouse", Some("/mouse")),
+        "/orch" => ("/orchestrate", Some("/orchestrate")),
+        "/subagents" => ("/subagent", Some("/subagent")),
         _ => (cmd, None),
     }
 }
@@ -1380,6 +1517,15 @@ pub(crate) fn detect_container_runtime() -> Option<&'static str> {
     None
 }
 
+/// Shared session supervision handle passed from `run_live_agent_tui` so
+/// `/subagent` and `/agents` execute immediately and non-blockingly in the
+/// TUI even while `agent.run_task()` is running.
+#[derive(Clone)]
+pub struct TuiSupervisorHandle {
+    pub supervisor: std::sync::Arc<crate::supervision::RunSupervisor>,
+    pub config: crate::config::Config,
+}
+
 /// Run the TUI dashboard with shared state and event receiver
 ///
 /// This version allows external code (like the Agent) to send events that
@@ -1399,6 +1545,31 @@ pub fn run_tui_dashboard_with_events(
     permission_response_tx: std::sync::mpsc::Sender<crate::safety::confirm_view::PermissionAnswer>,
     cancel_token: std::sync::Arc<AtomicBool>,
     task_control: crate::lifecycle::control::TaskControl,
+) -> Result<()> {
+    run_tui_dashboard_with_events_and_supervisor(
+        model,
+        shared_state,
+        event_rx,
+        user_input_tx,
+        permission_response_tx,
+        cancel_token,
+        task_control,
+        None,
+    )
+}
+
+/// Run the TUI dashboard with shared state, event receiver, and optional
+/// session [`TuiSupervisorHandle`] for non-blocking `/subagent` & `/agents`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_tui_dashboard_with_events_and_supervisor(
+    model: &str,
+    shared_state: SharedDashboardState,
+    event_rx: std::sync::mpsc::Receiver<TuiEvent>,
+    user_input_tx: std::sync::mpsc::Sender<String>,
+    permission_response_tx: std::sync::mpsc::Sender<crate::safety::confirm_view::PermissionAnswer>,
+    cancel_token: std::sync::Arc<AtomicBool>,
+    task_control: crate::lifecycle::control::TaskControl,
+    supervisor_handle: Option<TuiSupervisorHandle>,
 ) -> Result<()> {
     let mut terminal = TuiTerminal::new()?;
     task_control.set_tui_clarification_enabled(true);
@@ -1450,6 +1621,8 @@ pub fn run_tui_dashboard_with_events(
 
     // Channel for receiving background git command results
     let (git_cmd_tx, git_cmd_rx) = std::sync::mpsc::channel::<String>();
+    // Channel for receiving non-blocking /subagent and /agents command results
+    let (subagent_cmd_tx, subagent_cmd_rx) = std::sync::mpsc::channel::<String>();
 
     // Scan current directory for garden view in the background so Frame 1 renders in <20ms.
     // Track `garden_scan_gen` so if the user runs `/garden rescan` or `GardenAction::Rescan`
@@ -1511,6 +1684,15 @@ pub fn run_tui_dashboard_with_events(
         // Drain background git command results (non-blocking)
         while let Ok(msg) = git_cmd_rx.try_recv() {
             app.add_system_message(&msg);
+            needs_redraw = true;
+        }
+
+        // Drain non-blocking /subagent & /agents results
+        while let Ok(msg) = subagent_cmd_rx.try_recv() {
+            app.add_system_message(&msg);
+            with_dashboard_state(&shared_state, |state| {
+                state.log(LogLevel::Info, &msg);
+            });
             needs_redraw = true;
         }
 
@@ -1579,17 +1761,29 @@ pub fn run_tui_dashboard_with_events(
             needs_redraw = true;
         }
         if phi_arena_refreshed.elapsed() >= Duration::from_millis(250) {
-            with_dashboard_state(&shared_state, |state| {
-                state.fox_tick = state.fox_tick.wrapping_add(1);
-            });
-            if let Some(pane) = phi_arena_pane.as_mut() {
-                pane.refresh();
-            }
-            if let Some(pane) = inline_arena_pane.as_mut() {
-                pane.refresh();
-            }
             phi_arena_refreshed = Instant::now();
-            needs_redraw = true;
+            let has_active_tools = shared_state
+                .lock()
+                .map(|s| !s.active_tools.is_empty())
+                .unwrap_or(false);
+            let animate = !paused
+                && (app.state == AppState::RunningTask
+                    || app.streaming_assistant.is_some()
+                    || has_active_tools
+                    || phi_arena_pane.is_some()
+                    || inline_arena_pane.is_some());
+            if animate {
+                with_dashboard_state(&shared_state, |state| {
+                    state.fox_tick = state.fox_tick.wrapping_add(1);
+                });
+                if let Some(pane) = phi_arena_pane.as_mut() {
+                    pane.refresh();
+                }
+                if let Some(pane) = inline_arena_pane.as_mut() {
+                    pane.refresh();
+                }
+                needs_redraw = true;
+            }
         }
 
         // Process any pending events from the agent (non-blocking)
@@ -1662,12 +1856,40 @@ pub fn run_tui_dashboard_with_events(
                         state.log_scroll = state.log_scroll.min(state.max_log_scroll(logs_h));
                     });
                 }
+                if let Some(chat_rect) = layouts.iter().find_map(|(id, r)| {
+                    layout_engine
+                        .get_pane(*id)
+                        .filter(|p| p.pane_type == PaneType::Chat)
+                        .map(|_| *r)
+                }) {
+                    let chat_inner = ratatui::widgets::Block::default()
+                        .borders(ratatui::widgets::Borders::ALL)
+                        .inner(chat_rect);
+                    let in_h = app::multiline_input_box_height(
+                        &app.input,
+                        chat_inner.width,
+                        chat_inner.height,
+                    );
+                    let chat_chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Min(3), Constraint::Length(in_h)])
+                        .split(chat_inner);
+                    app.sync_chat_viewport(
+                        chat_chunks[0].width as usize,
+                        chat_chunks[0].height as usize,
+                    );
+                }
             }
             // Get a copy of the dashboard state for rendering
             let dashboard_state = dashboard_state_snapshot(&shared_state);
 
-            // Render the dashboard
-            terminal.terminal().draw(|frame| {
+            // Render the dashboard atomically with synchronized output
+            let modal_blocks_chat_cursor = app.state == AppState::Palette
+                || show_help
+                || pending_permission.is_some()
+                || tasks_pane.is_some()
+                || phi_arena_pane.is_some();
+            terminal.draw_synchronized(|frame| {
                 let area = frame.area();
                 let pane_layouts = layout_engine.calculate_layout(area);
 
@@ -1678,7 +1900,12 @@ pub fn run_tui_dashboard_with_events(
                                 render_status_bar(frame, *pane_area, &dashboard_state);
                             }
                             PaneType::Chat => {
-                                render_chat_pane(frame, *pane_area, &app, pane.focused);
+                                render_chat_pane(
+                                    frame,
+                                    *pane_area,
+                                    &app,
+                                    pane.focused && !modal_blocks_chat_cursor,
+                                );
                             }
                             PaneType::GardenHealth => {
                                 render_garden_health_pane(
@@ -1752,12 +1979,14 @@ pub fn run_tui_dashboard_with_events(
                     render_pause_indicator(frame, area);
                 }
 
-                if let Some(pane) = &tasks_pane {
+                if let Some(pane) = tasks_pane.as_mut() {
                     let view = tasks_view::build_view(&tasks_inputs, &pane.nav);
+                    pane.sync_viewport(area, &view);
+                    let synced_view = tasks_view::build_view(&tasks_inputs, &pane.nav);
                     tasks_view::render(
                         frame,
                         area,
-                        &view,
+                        &synced_view,
                         pane.editor.as_ref(),
                         pane.status.as_deref(),
                     );
@@ -1775,13 +2004,30 @@ pub fn run_tui_dashboard_with_events(
             needs_redraw = false;
         } // end redraw throttle
 
-        // Handle events (bracketed paste + mouse + keyboard)
+        // Handle events (resize + bracketed paste + mouse + keyboard)
         let next_event = read_event(100)?;
+        if let Some(Event::Resize(_, _)) = next_event {
+            let _ = terminal.terminal().autoresize();
+            needs_redraw = true;
+            last_draw = Instant::now() - min_draw_interval;
+            continue;
+        }
         if let Some(Event::Paste(pasted)) = next_event {
-            if !show_help
-                && pending_permission.is_none()
-                && handle_bracketed_paste(&pasted, &cwd, &mut app, &shared_state)
-            {
+            let chat_focused = layout_engine
+                .focused()
+                .and_then(|id| layout_engine.get_pane(id))
+                .is_some_and(|p| p.pane_type == PaneType::Chat);
+            if dispatch_tui_paste_event(
+                &pasted,
+                &cwd,
+                show_help,
+                pending_permission.is_some(),
+                phi_arena_pane.is_some(),
+                tasks_pane.as_mut(),
+                chat_focused,
+                &mut app,
+                &shared_state,
+            ) {
                 needs_redraw = true;
             }
             continue;
@@ -1958,6 +2204,23 @@ pub fn run_tui_dashboard_with_events(
                 let ctrl_c =
                     key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL;
                 if !ctrl_c {
+                    if key.code == KeyCode::Char('v')
+                        && key.modifiers == KeyModifiers::CONTROL
+                        && pane.editor.is_some()
+                    {
+                        match read_system_clipboard_checked() {
+                            Ok(Some(clip)) => {
+                                let _ = pane.on_paste(&clip);
+                            }
+                            Err(err_msg) => {
+                                with_dashboard_state(&shared_state, |state| {
+                                    state.log(LogLevel::Warning, err_msg);
+                                });
+                            }
+                            Ok(None) => {}
+                        }
+                        continue;
+                    }
                     match pane.on_key(key, &tasks_inputs, &task_control) {
                         Some(tasks_view::PaneAction::Close) => tasks_pane = None,
                         Some(tasks_view::PaneAction::SubmitTask(task)) => {
@@ -2271,7 +2534,10 @@ pub fn run_tui_dashboard_with_events(
                 {
                     show_help = !show_help;
                 }
-                KeyCode::Char('v') if key.modifiers == KeyModifiers::CONTROL => {
+                KeyCode::Char('v')
+                    if key.modifiers == KeyModifiers::CONTROL
+                        && should_route_key_to_chat_input(chat_focused, &app.state, show_help) =>
+                {
                     paste_clipboard_or_image("", &cwd, &mut app, &shared_state);
                 }
                 KeyCode::Char('o') if key.modifiers == KeyModifiers::CONTROL => {
@@ -2554,16 +2820,41 @@ pub fn run_tui_dashboard_with_events(
                     });
                 }
                 KeyCode::Enter
-                    if should_route_key_to_chat_input(chat_focused, &app.state, show_help) =>
+                    if should_route_key_to_chat_input(chat_focused, &app.state, show_help)
+                        && app.state != AppState::Palette
+                        && app.is_input_editable()
+                        && key
+                            .modifiers
+                            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
                 {
-                    if let Some(input) = app.on_enter() {
-                        let first_token = input.split_whitespace().next().unwrap_or("");
-                        let treat_as_slash = input.starts_with('/')
-                            && (!task_control.has_pending_clarification()
-                                || is_known_tui_slash_command(
-                                    first_token,
-                                    app.skill_registry.as_ref(),
-                                ));
+                    app.on_char('\n');
+                }
+                KeyCode::Char('j')
+                    if key.modifiers == KeyModifiers::CONTROL
+                        && should_route_key_to_chat_input(chat_focused, &app.state, show_help)
+                        && app.state != AppState::Palette
+                        && app.is_input_editable() =>
+                {
+                    app.on_char('\n');
+                }
+                KeyCode::Enter
+                    if should_route_key_to_chat_input(chat_focused, &app.state, show_help)
+                        || (!show_help && matches!(app.state, AppState::Confirming(_))) =>
+                {
+                    let submitted = app.on_enter();
+                    if app.should_quit {
+                        cancel_token.store(true, Ordering::Relaxed);
+                        with_dashboard_state(&shared_state, |state| {
+                            state.log(LogLevel::Info, "Shutting down...");
+                        });
+                        break;
+                    }
+                    if let Some(input) = submitted {
+                        let treat_as_slash = should_treat_tui_input_as_slash(
+                            &input,
+                            task_control.has_pending_clarification(),
+                            app.skill_registry.as_ref(),
+                        );
                         if !treat_as_slash && task_control.has_pending_clarification() {
                             app.add_user_message(&input);
                             if task_control.submit_clarification_answer(&input) {
@@ -2583,7 +2874,7 @@ pub fn run_tui_dashboard_with_events(
                         }
                         if treat_as_slash {
                             // Handle slash commands locally (with forgiving typo/alias resolution)
-                            let parts: Vec<&str> = input.splitn(2, ' ').collect();
+                            let parts: Vec<&str> = input.trim_start().splitn(2, ' ').collect();
                             let raw_cmd = parts[0];
                             let arg = parts.get(1).copied().unwrap_or("");
                             let (cmd, corrected_to) = resolve_forgiving_slash_command(raw_cmd);
@@ -3806,11 +4097,90 @@ pub fn run_tui_dashboard_with_events(
                                         state.log(LogLevel::Info, "Plan mode cancelled");
                                     });
                                 }
+                                "/subagent" => {
+                                    match crate::cli::subagent_cmd::parse_subagent_slash(
+                                        &forwarded_input,
+                                    ) {
+                                        Ok(action) => {
+                                            if let Some(ref handle) = supervisor_handle {
+                                                if let Ok(rt) =
+                                                    tokio::runtime::Handle::try_current()
+                                                {
+                                                    let sup = handle.supervisor.clone();
+                                                    let cfg = handle.config.clone();
+                                                    let tx = subagent_cmd_tx.clone();
+                                                    rt.spawn(async move {
+                                                        let out = crate::cli::subagent_cmd::execute_subagent_slash_command(
+                                                            action,
+                                                            &sup,
+                                                            &cfg,
+                                                        )
+                                                        .await;
+                                                        let _ = tx.send(out);
+                                                    });
+                                                } else {
+                                                    let _ =
+                                                        user_input_tx.send(forwarded_input.clone());
+                                                }
+                                            } else {
+                                                let _ = user_input_tx.send(forwarded_input.clone());
+                                            }
+                                        }
+                                        Err(e) => {
+                                            app.add_system_message(&format!("❌ {e}"));
+                                            with_dashboard_state(&shared_state, |state| {
+                                                state.log(
+                                                    LogLevel::Warning,
+                                                    &format!("Invalid /subagent command: {e}"),
+                                                );
+                                            });
+                                        }
+                                    }
+                                }
+                                "/agents" => {
+                                    if let Some(ref handle) = supervisor_handle {
+                                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                                            let sup = handle.supervisor.clone();
+                                            let tx = subagent_cmd_tx.clone();
+                                            rt.spawn(async move {
+                                                let out = crate::cli::subagent_cmd::agents_and_subagents_status_text(&sup).await;
+                                                let _ = tx.send(out);
+                                            });
+                                        } else {
+                                            let _ = user_input_tx.send(forwarded_input.clone());
+                                        }
+                                    } else {
+                                        let _ = user_input_tx.send(forwarded_input.clone());
+                                    }
+                                }
+                                "/orchestrate" | "/swarm" => {
+                                    if arg.trim().is_empty() {
+                                        app.add_system_message(&format!(
+                                            "Usage: {cmd} <task> (spawns supervised tool-bearing subagents)"
+                                        ));
+                                    } else {
+                                        app.add_user_message(&forwarded_input);
+                                        let _ = user_input_tx.send(forwarded_input.clone());
+                                        app.add_system_message(&format!(
+                                            "🎛️ {} → multi-agent orchestrator",
+                                            cmd
+                                        ));
+                                        with_dashboard_state(&shared_state, |state| {
+                                            state.log(
+                                                LogLevel::Info,
+                                                &format!(
+                                                    "Forwarded orchestration command: {}",
+                                                    cmd
+                                                ),
+                                            );
+                                        });
+                                    }
+                                }
                                 // Agent-bridged slash commands handled in run_live_agent_tui
                                 "/doctor" | "/model" | "/endpoint" | "/undo" | "/redo"
                                 | "/resume" | "/review" | "/analyze" | "/explain" | "/scan"
-                                | "/mcp" | "/permissions" | "/bug" | "/agents" | "/journal"
-                                | "/memory" | "/tools" => {
+                                | "/mcp" | "/mobile" | "/guide" | "/permissions" | "/bug"
+                                | "/journal" | "/memory" | "/tools" => {
                                     if cmd == "/endpoint"
                                         && matches!(
                                             arg.trim().to_ascii_lowercase().as_str(),
@@ -3856,8 +4226,8 @@ pub fn run_tui_dashboard_with_events(
                                     });
                                 }
                                 // CLI-only commands that don't apply in TUI
-                                "/swarm" | "/spawn" | "/delegate" | "/pipe" | "/batch"
-                                | "/schedule" | "/cron" | "/webhook" => {
+                                "/spawn" | "/delegate" | "/pipe" | "/batch" | "/schedule"
+                                | "/cron" | "/webhook" => {
                                     app.add_system_message(
                                             &format!("{}: This command is only available in CLI interactive mode.", cmd)
                                         );
@@ -3964,7 +4334,10 @@ pub fn run_tui_dashboard_with_events(
                     app.toggle_palette();
                 }
                 KeyCode::Char(c)
-                    if should_route_key_to_chat_input(chat_focused, &app.state, show_help) =>
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && should_route_key_to_chat_input(chat_focused, &app.state, show_help) =>
                 {
                     app.on_char(c);
                 }
@@ -3972,6 +4345,11 @@ pub fn run_tui_dashboard_with_events(
                     if should_route_key_to_chat_input(chat_focused, &app.state, show_help) =>
                 {
                     app.on_backspace();
+                }
+                KeyCode::Delete
+                    if should_route_key_to_chat_input(chat_focused, &app.state, show_help) =>
+                {
+                    app.on_delete();
                 }
                 KeyCode::Left
                     if should_route_key_to_chat_input(chat_focused, &app.state, show_help) =>
@@ -4006,8 +4384,7 @@ pub fn run_tui_dashboard_with_events(
                         });
                     } else if app.state == AppState::RunningTask {
                         if !app.input.is_empty() {
-                            app.input.clear();
-                            app.cursor = 0;
+                            app.clear_input();
                             app.status = "Input cleared".into();
                         } else {
                             // Cancel the in-flight agent task for real: the token
@@ -4027,10 +4404,8 @@ pub fn run_tui_dashboard_with_events(
                                 state.log(LogLevel::Warning, "Task cancellation requested (Esc)");
                             });
                         }
-                    } else if app.state == AppState::Chatting && app.input.is_empty() {
-                        quit_armed_at = None;
-                        app.status = "Ready (press q twice or Ctrl+C to quit)".into();
                     } else {
+                        quit_armed_at = None;
                         app.on_escape();
                     }
                 }
@@ -4067,7 +4442,7 @@ pub(crate) fn is_known_tui_slash_command(
     first_token: &str,
     skill_registry: Option<&crate::skills::SkillRegistry>,
 ) -> bool {
-    if !first_token.starts_with('/') {
+    if first_token.contains(['\n', '\r']) || !first_token.starts_with('/') {
         return false;
     }
     let (canon, resolved) = resolve_forgiving_slash_command(first_token);
@@ -4121,9 +4496,14 @@ pub(crate) fn is_known_tui_slash_command(
             | "/explain"
             | "/scan"
             | "/mcp"
+            | "/mobile"
+            | "/guide"
             | "/permissions"
             | "/bug"
             | "/agents"
+            | "/orchestrate"
+            | "/swarm"
+            | "/subagent"
             | "/journal"
             | "/memory"
             | "/tools"
@@ -4131,6 +4511,30 @@ pub(crate) fn is_known_tui_slash_command(
         return true;
     }
     skill_registry.is_some_and(|r| r.get(&canon[1..]).is_some())
+}
+
+/// Decide whether an expanded TUI chat input submitted on `Enter` should be
+/// routed as a local slash command rather than forwarded as a chat/clarification
+/// message. Multiline inputs (including expanded `[Pasted text ...]` chips) and
+/// Unix paths like `/tmp/foo.rs` or `/etc/hosts` are never treated as slash
+/// commands.
+pub(crate) fn should_treat_tui_input_as_slash(
+    input: &str,
+    has_pending_clarification: bool,
+    skill_registry: Option<&crate::skills::SkillRegistry>,
+) -> bool {
+    if input.contains(['\n', '\r']) {
+        return false;
+    }
+    let trimmed = input.trim_start();
+    if !crate::agent::interactive::looks_like_slash_command(trimmed) {
+        return false;
+    }
+    if !has_pending_clarification {
+        return true;
+    }
+    let first_token = trimmed.split_whitespace().next().unwrap_or("");
+    is_known_tui_slash_command(first_token, skill_registry)
 }
 
 /// Poll `task_control` for an unnotified `ask_user` clarification question and surface
@@ -4461,6 +4865,34 @@ pub(crate) fn copy_target_to_clipboard(
     }
 }
 
+/// Route an `Event::Paste` cleanly with modal/pane isolation:
+/// - Blocked when `show_help`, `pending_permission`, or `phi_arena_modal` is active.
+/// - Routed to `TasksPane` (`TaskEditor`) when `tasks_pane` is open.
+/// - Routed to chat/palette only when `should_route_key_to_chat_input` is true.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_tui_paste_event(
+    pasted: &str,
+    cwd: &std::path::Path,
+    show_help: bool,
+    has_pending_permission: bool,
+    has_phi_arena_modal: bool,
+    tasks_pane: Option<&mut tasks_view::TasksPane>,
+    chat_focused: bool,
+    app: &mut App,
+    shared_state: &SharedDashboardState,
+) -> bool {
+    if show_help || has_pending_permission || has_phi_arena_modal {
+        return false;
+    }
+    if let Some(pane) = tasks_pane {
+        return pane.on_paste(pasted);
+    }
+    if !should_route_key_to_chat_input(chat_focused, &app.state, show_help) {
+        return false;
+    }
+    handle_bracketed_paste(pasted, cwd, app, shared_state)
+}
+
 /// Handle bracketed terminal paste (`Event::Paste`), distinguishing Command Palette
 /// filter pastes (`AppState::Palette`) from Chat input pastes so image attachment is
 /// NEVER announced unless `[Image: ...]` actually entered `app.input`.
@@ -4557,16 +4989,26 @@ pub(crate) fn paste_clipboard_or_image(
             });
             return msg;
         }
-        if let Some(clip) = read_system_clipboard() {
-            if let PasteTarget::PaletteFilter(inserted) = app.on_paste_target(&clip) {
-                if inserted > 0 {
-                    let msg = format!("📋 Pasted {inserted} filter char(s) into Command Palette.");
-                    with_dashboard_state(shared_state, |state| {
-                        state.log(LogLevel::Info, &msg);
-                    });
-                    return msg;
+        match read_system_clipboard_checked() {
+            Ok(Some(clip)) => {
+                if let PasteTarget::PaletteFilter(inserted) = app.on_paste_target(&clip) {
+                    if inserted > 0 {
+                        let msg =
+                            format!("📋 Pasted {inserted} filter char(s) into Command Palette.");
+                        with_dashboard_state(shared_state, |state| {
+                            state.log(LogLevel::Info, &msg);
+                        });
+                        return msg;
+                    }
                 }
             }
+            Err(err_msg) => {
+                with_dashboard_state(shared_state, |state| {
+                    state.log(LogLevel::Warning, err_msg);
+                });
+                return err_msg.to_string();
+            }
+            Ok(None) => {}
         }
         let msg = "📋 System clipboard is empty (Command Palette filter unchanged).".to_string();
         with_dashboard_state(shared_state, |state| {
@@ -4651,8 +5093,9 @@ pub(crate) fn paste_clipboard_or_image(
     }
 
     // 3. Default (`Ctrl+V` or `/paste` or `/paste text`): check text clipboard first, then image clipboard
-    if let Some(clip) = read_system_clipboard() {
-        if let Some(img_path) = detect_image_path_in_text(&clip, cwd) {
+    let clip_checked = read_system_clipboard_checked();
+    if let Ok(Some(clip)) = &clip_checked {
+        if let Some(img_path) = detect_image_path_in_text(clip, cwd) {
             let token = format!("[Image: {img_path}] ");
             if matches!(app.on_paste_target(&token), PasteTarget::ChatInput(n) if n > 0) {
                 let msg = format!("🖼️ Attached image `{img_path}` from clipboard into Chat input!");
@@ -4666,7 +5109,7 @@ pub(crate) fn paste_clipboard_or_image(
                 return msg;
             }
         }
-        if let PasteTarget::ChatInput(inserted) = app.on_paste_target(&clip) {
+        if let PasteTarget::ChatInput(inserted) = app.on_paste_target(clip) {
             if inserted > 0 {
                 let msg =
                     format!("📋 Pasted {inserted} char(s) from system clipboard into Chat input.");
@@ -4696,6 +5139,14 @@ pub(crate) fn paste_clipboard_or_image(
                 return msg;
             }
         }
+    }
+
+    if let Err(err_msg) = clip_checked {
+        app.add_system_message(err_msg);
+        with_dashboard_state(shared_state, |state| {
+            state.log(LogLevel::Warning, err_msg);
+        });
+        return err_msg.to_string();
     }
 
     let msg = "📋 System clipboard is empty (or try terminal paste `Ctrl+Shift+V` / `Cmd+V` / `/import <path>`).".to_string();
@@ -4967,6 +5418,7 @@ pub(crate) fn import_data_into_chat(
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("text");
+            app.clear_input();
             app.input = format!(
                 "Analyze the imported file `{display_path}`:\n```{ext}\n{}\n```",
                 content.trim_end()
@@ -5149,7 +5601,7 @@ pub(crate) fn handle_dashboard_mouse_event_with_gen(
                 .map(|p| p.pane_type);
             match pane_type {
                 Some(PaneType::GardenView | PaneType::GardenHealth) => {
-                    garden_view.select_prev();
+                    garden_view.page_up(1);
                     true
                 }
                 Some(PaneType::Logs | PaneType::Terminal) => {
@@ -5179,7 +5631,7 @@ pub(crate) fn handle_dashboard_mouse_event_with_gen(
                 .map(|p| p.pane_type);
             match pane_type {
                 Some(PaneType::GardenView | PaneType::GardenHealth) => {
-                    garden_view.select_next();
+                    garden_view.page_down(1);
                     true
                 }
                 Some(PaneType::Logs | PaneType::Terminal) => {
@@ -5319,27 +5771,20 @@ pub(crate) fn wrap_chat_message_lines(
     content: &str,
     width: usize,
 ) -> Vec<String> {
-    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    use unicode_width::UnicodeWidthStr;
 
     fn split_at_display_width(s: &str, max_width: usize) -> (&str, &str) {
-        if max_width == 0 {
+        if max_width == 0 || s.is_empty() {
             return ("", s);
         }
-
-        let mut width = 0usize;
-        let mut end = 0usize;
-        for (idx, ch) in s.char_indices() {
-            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if width + ch_width > max_width {
-                if end == 0 {
-                    end = idx + ch.len_utf8();
-                }
-                break;
-            }
-            width += ch_width;
-            end = idx + ch.len_utf8();
+        let head = crate::ui::components::truncate_to_display_width(s, max_width);
+        if !head.is_empty() {
+            let end = head.len();
+            return (&s[..end], &s[end..]);
         }
-
+        // Single wide glyph wider than `max_width` (e.g. `max_width == 1` with 2-col emoji):
+        // advance by at least 1 char so wrapping always makes forward progress.
+        let end = s.chars().next().map_or(s.len(), char::len_utf8);
         (&s[..end], &s[end..])
     }
 
@@ -5348,16 +5793,22 @@ pub(crate) fn wrap_chat_message_lines(
         return Vec::new();
     }
 
-    let prefix_width = UnicodeWidthStr::width(prefix_str);
+    let safe_prefix = crate::ui::components::tui_safe_text(prefix_str);
+    let prefix_width = UnicodeWidthStr::width(safe_prefix.as_str());
     let indent: String = " ".repeat(prefix_width);
     let cont_width = width.saturating_sub(prefix_width).max(1);
 
     let mut lines: Vec<String> = Vec::new();
 
-    // Previously the whole string was width-wrapped and `\n` (display width 0)
-    // was swallowed, collapsing multi-line messages into a run-on paragraph.
-    for (li, logical) in content.split('\n').enumerate() {
-        let first_lead = if li == 0 { prefix_str } else { indent.as_str() };
+    // Normalize CR/LF and sanitize raw ANSI, tabs, and VS-16 per logical line while
+    // preserving intentional blank lines between paragraphs.
+    for (li, raw_logical) in content.split('\n').enumerate() {
+        let logical = crate::ui::components::tui_safe_text(raw_logical.trim_end_matches('\r'));
+        let first_lead = if li == 0 {
+            safe_prefix.as_str()
+        } else {
+            indent.as_str()
+        };
         let first_avail = if li == 0 {
             width.saturating_sub(prefix_width).max(1)
         } else {
@@ -5365,12 +5816,11 @@ pub(crate) fn wrap_chat_message_lines(
         };
 
         if logical.is_empty() {
-            // Preserve blank lines between paragraphs.
             lines.push(first_lead.to_string());
             continue;
         }
 
-        let mut remaining = logical;
+        let mut remaining = logical.as_str();
         let mut is_first_seg = true;
         while !remaining.is_empty() {
             let (lead, avail) = if is_first_seg {
@@ -5390,34 +5840,65 @@ pub(crate) fn wrap_chat_message_lines(
 
 /// The visible chat rows, oldest at the top and NEWEST AT THE BOTTOM, like
 /// every chat UI: the last `height` wrapped rows of `entries` (given in
-/// chronological order). The pane used to list messages newest-first, so
-/// tool events sat above the user's own question (0.9.1 field finding).
+/// chronological order).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn chat_rows_chronological<T: Clone>(
     entries: &[(String, String, T)],
     width: usize,
     height: usize,
 ) -> Vec<(String, T)> {
-    let mut rows: Vec<(String, T)> = Vec::new();
-    // Walk newest → oldest and stop once the pane is full.
-    for (prefix, content, style) in entries.iter().rev() {
-        if rows.len() >= height {
-            break;
-        }
-        let wrapped = wrap_chat_message_lines(prefix, content, width);
-        for row in wrapped.into_iter().rev() {
-            rows.push((row, style.clone()));
-        }
-    }
-    rows.truncate(height);
-    rows.reverse();
-    rows
+    chat_rows_chronological_scrolled(entries, width, height, 0)
 }
 
-/// Chat entries (prefix, content, style) of `app` in chronological order,
-/// minus the `app.scroll` newest ones, plus the live streaming answer last.
-fn chat_entries(app: &App) -> Vec<(String, String, Style)> {
-    let visible = app.messages.len().saturating_sub(app.scroll);
-    let mut entries: Vec<(String, String, Style)> = app.messages[..visible]
+/// Chronological chat rows with a wrapped-row scroll offset (`row_scroll` rows
+/// up from the newest bottom row), clamped so scrolling past the top row keeps
+/// the oldest `height` rows visible instead of blanking the pane.
+pub(crate) fn chat_rows_chronological_scrolled<T: Clone>(
+    entries: &[(String, String, T)],
+    width: usize,
+    height: usize,
+    row_scroll: usize,
+) -> Vec<(String, T)> {
+    if width == 0 || height == 0 || entries.is_empty() {
+        return Vec::new();
+    }
+
+    if row_scroll == 0 {
+        let mut rows: Vec<(String, T)> = Vec::new();
+        for (prefix, content, style) in entries.iter().rev() {
+            if rows.len() >= height {
+                break;
+            }
+            let wrapped = wrap_chat_message_lines(prefix, content, width);
+            for row in wrapped.into_iter().rev() {
+                rows.push((row, style.clone()));
+            }
+        }
+        rows.truncate(height);
+        rows.reverse();
+        return rows;
+    }
+
+    let mut all_rows: Vec<(String, T)> = Vec::new();
+    for (prefix, content, style) in entries {
+        for row in wrap_chat_message_lines(prefix, content, width) {
+            all_rows.push((row, style.clone()));
+        }
+    }
+    let total = all_rows.len();
+    let max_scroll = total.saturating_sub(height);
+    let effective_scroll = row_scroll.min(max_scroll);
+    let end = total.saturating_sub(effective_scroll);
+    let start = end.saturating_sub(height);
+    all_rows[start..end].to_vec()
+}
+
+/// Chat entries `(prefix, content, style)` of `app` in chronological order,
+/// including any in-progress streaming assistant turn with a unified 9-column
+/// `"HH:MM 🦊 "` prefix so committing a turn never shifts columns or re-wraps.
+pub(crate) fn chat_entries(app: &App) -> Vec<(String, String, Style)> {
+    let mut entries: Vec<(String, String, Style)> = app
+        .messages
         .iter()
         .map(|msg| {
             let style = match msg.role {
@@ -5426,12 +5907,7 @@ fn chat_entries(app: &App) -> Vec<(String, String, Style)> {
                 MessageRole::System => TuiPalette::muted_style(),
                 MessageRole::Tool => Style::default().fg(TuiPalette::COPPER),
             };
-            let prefix = match msg.role {
-                MessageRole::User => "You",
-                MessageRole::Assistant => "🦊",
-                MessageRole::System => "📋",
-                MessageRole::Tool => "🔧",
-            };
+            let prefix = App::role_prefix(&msg.role);
             (
                 format!("{} {} ", msg.timestamp, prefix),
                 msg.content.clone(),
@@ -5439,14 +5915,17 @@ fn chat_entries(app: &App) -> Vec<(String, String, Style)> {
             )
         })
         .collect();
-    if app.scroll == 0 {
-        if let Some(live) = app.streaming_assistant.as_ref().filter(|s| !s.is_empty()) {
-            entries.push((
-                "🦊 ▌".to_string(),
-                live.clone(),
-                Style::default().fg(TuiPalette::GARDEN_GREEN),
-            ));
-        }
+    if let Some(live) = app.streaming_assistant.as_ref().filter(|s| !s.is_empty()) {
+        let ts = app
+            .streaming_started_at
+            .clone()
+            .unwrap_or_else(|| chrono::Local::now().format("%H:%M").to_string());
+        let prefix = App::role_prefix(&MessageRole::Assistant);
+        entries.push((
+            format!("{ts} {prefix} "),
+            format!("{live}▌"),
+            Style::default().fg(TuiPalette::GARDEN_GREEN),
+        ));
     }
     entries
 }
@@ -5454,7 +5933,7 @@ fn chat_entries(app: &App) -> Vec<(String, String, Style)> {
 /// Render a chat pane
 fn render_chat_pane(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
     use ratatui::text::{Line, Span};
-    use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
+    use ratatui::widgets::{Block, Borders, Clear, List, ListItem};
 
     // Wipe the pane area first so stale cells from a previous frame (e.g. a
     // taller streaming line that has since committed/shrunk) cannot ghost
@@ -5467,35 +5946,45 @@ fn render_chat_pane(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
         TuiPalette::border_style()
     };
 
+    let chat_title = if crate::ui::style::is_ascii_mode() {
+        " [>] Chat "
+    } else {
+        " 💬 Chat "
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style)
-        .title(Span::styled(" 💬 Chat ", TuiPalette::title_style()));
+        .title(Span::styled(chat_title, TuiPalette::title_style()));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    // Split inner area for messages and input
+    // Split inner area for messages and dynamic multiline input
+    let input_height = app::multiline_input_box_height(&app.input, inner.width, inner.height);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(3),    // Messages
-            Constraint::Length(3), // Input
+            Constraint::Min(3),               // Messages
+            Constraint::Length(input_height), // Input
         ])
         .split(inner);
 
     // Render messages with line wrapping — one ListItem per wrapped ROW (see
-    // chat_rows_chronological): a single multi-row item taller than the pane is
-    // skipped by ratatui entirely, which used to blank the chat pane for
-    // /help and long answers.
-    // Chronological, newest at the bottom (auto-scrolls as messages
-    // arrive); `app.scroll` hides the N newest to look back.
+    // chat_rows_chronological_scrolled): `app.scroll` offsets wrapped rows from
+    // the bottom rather than dropping whole messages.
     let msg_width = chunks[0].width as usize;
     let msg_height = chunks[0].height as usize;
-    let items: Vec<ListItem> = chat_rows_chronological(&chat_entries(app), msg_width, msg_height)
-        .into_iter()
-        .map(|(row, style)| ListItem::new(Line::from(Span::styled(row, style))))
-        .collect();
+    if msg_width > 0 {
+        app.chat_wrap_width.set(msg_width);
+    }
+    if msg_height > 0 {
+        app.chat_viewport_height.set(msg_height);
+    }
+    let items: Vec<ListItem> =
+        chat_rows_chronological_scrolled(&chat_entries(app), msg_width, msg_height, app.scroll)
+            .into_iter()
+            .map(|(row, style)| ListItem::new(Line::from(Span::styled(row, style))))
+            .collect();
 
     let messages = List::new(items);
     frame.render_widget(messages, chunks[0]);
@@ -5503,59 +5992,51 @@ fn render_chat_pane(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
     // Render input — remains editable while RunningTask so the user can type,
     // paste, run slash commands, or queue follow-up requests at any time.
     let input_title = if app.state == AppState::RunningTask {
-        " Input (⏳ Running — Enter to queue/steer, Ctrl+V paste, Ctrl+U unstuck, Esc cancel) "
+        " Input (⏳ Running — Enter to queue, Shift+Enter/Ctrl+J newline, Ctrl+V paste, Esc cancel) "
     } else {
-        " Input (Enter to send, /tips Guide, Ctrl+G Garden, Ctrl+F Phi Fox, Ctrl+P Palette, /help) "
+        " Input (Enter send, Shift+Enter/Ctrl+J newline, /tips Guide, Ctrl+G Garden, Ctrl+P Palette) "
     };
-    let input_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(if focused && app.is_input_editable() {
-            TuiPalette::title_style()
-        } else {
-            TuiPalette::muted_style()
-        })
-        .title(input_title);
-
-    let input_inner = input_block.inner(chunks[1]);
-    frame.render_widget(input_block, chunks[1]);
-
-    let single_line: String = app
-        .input
-        .chars()
-        .map(|ch| if ch == '\n' || ch == '\r' { '↵' } else { ch })
-        .collect();
-    let avail_cols = input_inner.width.saturating_sub(2) as usize;
-    let char_vec: Vec<char> = single_line.chars().collect();
-    let clamped_cursor = app.cursor.min(char_vec.len());
-    let h_offset = if avail_cols > 0 && clamped_cursor >= avail_cols {
-        clamped_cursor + 1 - avail_cols
+    let input_border = if focused && app.is_input_editable() {
+        TuiPalette::title_style()
     } else {
-        0
+        TuiPalette::muted_style()
     };
-    let visible_input: String = char_vec
-        .into_iter()
-        .skip(h_offset)
-        .take(avail_cols.max(1))
-        .collect();
+    app::render_multiline_input_box(
+        frame,
+        chunks[1],
+        &app.input,
+        app.cursor,
+        &app.paste_store,
+        input_title,
+        input_border,
+        focused,
+        app.is_input_editable(),
+        false,
+    );
+}
 
-    let input_text = Paragraph::new(format!("❯ {}", visible_input))
-        .style(Style::default().fg(TuiPalette::PARCHMENT));
-    frame.render_widget(input_text, input_inner);
-
-    // Show cursor if focused and editable (Chatting or RunningTask)
-    if focused && app.is_input_editable() && input_inner.width > 0 && input_inner.height > 0 {
-        let rel_cursor = clamped_cursor.saturating_sub(h_offset);
-        let cursor_x = input_inner
-            .x
-            .saturating_add(2)
-            .saturating_add(u16::try_from(rel_cursor).unwrap_or(u16::MAX))
-            .min(
-                input_inner
-                    .x
-                    .saturating_add(input_inner.width.saturating_sub(1)),
-            );
-        frame.set_cursor_position((cursor_x, input_inner.y));
+/// Render-boundary icon for `PaneType` (preserves `PaneType::icon()` test contract
+/// while stripping width-ambiguous `U+FE0F` on Linux and honoring `--ascii`).
+fn pane_render_icon(pane_type: PaneType) -> String {
+    if crate::ui::style::is_ascii_mode() {
+        return match pane_type {
+            PaneType::Chat => ">",
+            PaneType::Editor => "E",
+            PaneType::Terminal => "$",
+            PaneType::Explorer => "F",
+            PaneType::Diff => "D",
+            PaneType::Debug => "?",
+            PaneType::Help => "H",
+            PaneType::GardenHealth => "G",
+            PaneType::GardenView => "V",
+            PaneType::ActiveTools => "T",
+            PaneType::Logs => "L",
+            PaneType::StatusBar => "S",
+            PaneType::PhiArena => "P",
+        }
+        .to_string();
     }
+    crate::ui::components::tui_safe_text(pane_type.icon())
 }
 
 fn render_editor_pane(frame: &mut Frame, area: Rect, pane: &Pane) {
@@ -5572,7 +6053,7 @@ fn render_editor_pane(frame: &mut Frame, area: Rect, pane: &Pane) {
         .borders(Borders::ALL)
         .border_style(border_style)
         .title(Span::styled(
-            format!(" {} {} ", pane.pane_type.icon(), pane.title()),
+            format!(" {} {} ", pane_render_icon(pane.pane_type), pane.title()),
             TuiPalette::title_style(),
         ));
 
@@ -5600,15 +6081,11 @@ fn render_terminal_pane(frame: &mut Frame, area: Rect, pane: &Pane, state: &Dash
     let max_logs = probe_inner.height as usize;
     let skip = state.log_scroll.min(state.max_log_scroll(max_logs));
 
+    let icon = pane_render_icon(pane.pane_type);
     let title_str = if skip > 0 {
-        format!(
-            " {} {} (+{} scrolled) ",
-            pane.pane_type.icon(),
-            pane.title(),
-            skip
-        )
+        format!(" {} {} (+{} scrolled) ", icon, pane.title(), skip)
     } else {
-        format!(" {} {} ", pane.pane_type.icon(), pane.title())
+        format!(" {} {} ", icon, pane.title())
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -5631,9 +6108,13 @@ fn render_terminal_pane(frame: &mut Frame, area: Rect, pane: &Pane, state: &Dash
         .skip(skip)
         .take(max_logs)
         .map(|entry| {
+            let safe_msg = crate::ui::components::tui_safe_text(&entry.message);
             ListItem::new(Line::from(vec![
-                Span::styled(format!("{} ", entry.level.icon()), entry.level.style()),
-                Span::styled(&entry.message, TuiPalette::muted_style()),
+                Span::styled(
+                    format!("{} ", entry.level.render_icon()),
+                    entry.level.style(),
+                ),
+                Span::styled(safe_msg, TuiPalette::muted_style()),
             ]))
         })
         .collect();
@@ -5656,16 +6137,27 @@ fn cached_dir_entries() -> Vec<String> {
         }
     }
 
+    let ascii = crate::ui::style::is_ascii_mode();
     let mut entries = Vec::new();
     if let Ok(read_dir) = std::fs::read_dir(".") {
         for entry in read_dir.flatten() {
             let file_type = entry.file_type().ok();
-            let icon = match file_type {
-                Some(ft) if ft.is_dir() => "📁",
-                Some(ft) if ft.is_symlink() => "🔗",
-                _ => "📄",
+            let icon = if ascii {
+                match file_type {
+                    Some(ft) if ft.is_dir() => "[D]",
+                    Some(ft) if ft.is_symlink() => "[L]",
+                    _ => "[F]",
+                }
+            } else {
+                match file_type {
+                    Some(ft) if ft.is_dir() => "📁",
+                    Some(ft) if ft.is_symlink() => "🔗",
+                    _ => "📄",
+                }
             };
-            entries.push(format!("{} {}", icon, entry.file_name().to_string_lossy()));
+            let safe_name =
+                crate::ui::components::tui_safe_text(&entry.file_name().to_string_lossy());
+            entries.push(format!("{} {}", icon, safe_name));
         }
     }
     entries.sort();
@@ -5687,7 +6179,7 @@ fn render_explorer_pane(frame: &mut Frame, area: Rect, pane: &Pane) {
         .borders(Borders::ALL)
         .border_style(border_style)
         .title(Span::styled(
-            format!(" {} {} ", pane.pane_type.icon(), pane.title()),
+            format!(" {} {} ", pane_render_icon(pane.pane_type), pane.title()),
             TuiPalette::title_style(),
         ));
 
@@ -5723,7 +6215,7 @@ fn render_diff_pane(frame: &mut Frame, area: Rect, pane: &Pane, state: &Dashboar
         .borders(Borders::ALL)
         .border_style(border_style)
         .title(Span::styled(
-            format!(" {} {} ", pane.pane_type.icon(), pane.title()),
+            format!(" {} {} ", pane_render_icon(pane.pane_type), pane.title()),
             TuiPalette::title_style(),
         ));
 
@@ -5755,7 +6247,7 @@ fn render_debug_pane(frame: &mut Frame, area: Rect, pane: &Pane, state: &Dashboa
         .borders(Borders::ALL)
         .border_style(border_style)
         .title(Span::styled(
-            format!(" {} {} ", pane.pane_type.icon(), pane.title()),
+            format!(" {} {} ", pane_render_icon(pane.pane_type), pane.title()),
             TuiPalette::title_style(),
         ));
 
@@ -5768,7 +6260,7 @@ fn render_debug_pane(frame: &mut Frame, area: Rect, pane: &Pane, state: &Dashboa
         state.tokens_used,
         state.active_tools.len(),
         state.logs.len(),
-        state.status_message
+        crate::ui::components::tui_safe_text(&state.status_message)
     );
     frame.render_widget(
         Paragraph::new(content).style(TuiPalette::muted_style()),
@@ -5790,7 +6282,7 @@ fn render_help_pane(frame: &mut Frame, area: Rect, pane: &Pane) {
         .borders(Borders::ALL)
         .border_style(border_style)
         .title(Span::styled(
-            format!(" {} {} ", pane.pane_type.icon(), pane.title()),
+            format!(" {} {} ", pane_render_icon(pane.pane_type), pane.title()),
             TuiPalette::title_style(),
         ));
 
@@ -5807,7 +6299,7 @@ fn render_help_pane(frame: &mut Frame, area: Rect, pane: &Pane) {
 /// Render pause indicator
 fn render_pause_indicator(frame: &mut Frame, area: Rect) {
     use ratatui::text::Span;
-    use ratatui::widgets::{Block, Paragraph};
+    use ratatui::widgets::{Block, Clear, Paragraph};
 
     // Tiny terminals (< 20 wide / < 5 tall) previously panicked here on u16
     // subtract-overflow (`area.width - width`, `area.height - height - 2`),
@@ -5825,6 +6317,7 @@ fn render_pause_indicator(frame: &mut Frame, area: Rect) {
 
     let indicator_area = Rect::new(x, y, width, height);
 
+    frame.render_widget(Clear, indicator_area);
     let block = Block::default().style(Style::default().bg(TuiPalette::WILT));
 
     frame.render_widget(block, indicator_area);
@@ -5833,7 +6326,7 @@ fn render_pause_indicator(frame: &mut Frame, area: Rect) {
     // the best we can do.
     if height >= 2 {
         let text = Paragraph::new(Span::styled(
-            " ⏸ DISPLAY PAUSED ",
+            " || DISPLAY PAUSED  ",
             Style::default()
                 .fg(TuiPalette::PARCHMENT)
                 .add_modifier(Modifier::BOLD),

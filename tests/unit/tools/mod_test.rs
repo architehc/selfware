@@ -835,3 +835,51 @@ fn arc_dyn_tool_delegates_metadata_and_risk_methods() {
     assert!(meta.network_access);
     assert!(meta.shell_execution);
 }
+
+#[test]
+fn layer2_guard_truncate_output_preserves_head_and_tail_for_compiler_stderr() {
+    let middle = (0..120)
+        .map(|i| format!("   Compiling dependency_crate_{i:03} v0.1.{i} (🦀 utf8-safe)"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let stderr = format!(
+        "HEAD_BUILD_BANNER: workspace crate check\n{middle}\nerror[E0308]: mismatched types at src/main.rs:999\nerror: aborting due to 1 previous error; linker exit code 1"
+    );
+    let truncated = truncate_output(&stderr, 600);
+    assert!(
+        truncated.contains("HEAD_BUILD_BANNER"),
+        "head banner lost during truncation: {truncated}"
+    );
+    assert!(
+        truncated.contains("error[E0308]: mismatched types at src/main.rs:999"),
+        "trailing compiler error lost during truncation: {truncated}"
+    );
+    assert!(
+        truncated.contains("linker exit code 1"),
+        "trailing linker failure lost during truncation: {truncated}"
+    );
+    assert!(truncated.contains("total chars]"));
+}
+
+#[test]
+fn tool_registry_with_configs_registers_computer_window_policy() {
+    let policy = crate::config::WindowPolicy {
+        owned_title_prefix: Some("sw-".to_string()),
+        visible_region: Some(crate::config::VisibleRegion {
+            x_min: 0,
+            x_max: 7680,
+            y_min: 768,
+            y_max: 2928,
+        }),
+        request_scale: 2,
+        verify_after_move: true,
+    };
+    let comp = crate::config::ComputerConfig {
+        window_policy: Some(policy),
+    };
+    let registry = ToolRegistry::with_configs(None, Some(&comp));
+    assert!(
+        registry.get("computer_window").is_some(),
+        "computer_window must be registered when ComputerConfig is supplied"
+    );
+}

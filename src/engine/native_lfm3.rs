@@ -39,22 +39,24 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::compute_backend::{
-    ComputeBackendKind, ComputeDevicePreference, GpuComputeExecutor, GpuMatvecJob,
+    metal_single_cb_state_budget_bytes, ComputeBackendKind, ComputeDevicePreference,
+    GpuComputeExecutor, GpuMatvecJob,
 };
-use super::gguf_loader::{GgufArray, GgufModelFile, GgufTokenizer, GgufValue};
+use super::gguf_loader::{
+    sample_logits_with_scratch, GgufArray, GgufModelFile, GgufTokenizer, GgufValue,
+    IncrementalTokenState, RopeTableCache, SamplingScratch, SplitMix64, TokenBoundary,
+    DEFAULT_ROPE_CACHE_MAX_POS,
+};
 use super::gguf_preflight::GgmlType;
-use super::gpu_metal::{
-    kv_q2_rot_head_bytes, kv_q4_rot_head_bytes, kv_turboquant_k3_head_bytes, MetalBuffer,
-    MetalComputeBackend, MetalWeightRegion,
-};
+use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{
-    dequantize_row, matvec_batch_q8_0_with_acts, matvec_rows_q8_0, row_byte_size,
-    uses_q8_0_activation, Q8_0Activation,
+    dequantize_row, matvec_batch_q8_0, matvec_batch_q8_0_with_acts, matvec_rows_q8_0,
+    row_byte_size, uses_q8_0_activation, Q8_0Activation,
 };
 use super::kv_cache::{
-    resolve_auto_kv_plan, KvCache, KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint,
-    DEFAULT_KV_PAGE_TOKENS,
+    measured_available_ram_mb_for_auto_kv, resolve_auto_kv_plan_with_provenance, KvCache,
+    KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint, DEFAULT_KV_PAGE_TOKENS,
 };
 use super::native_server::{NativeCausalModel, NativeStreamResult};
 use super::quant_kernels::{
@@ -1176,6 +1178,8 @@ struct ScratchBuffers {
     act_q8: Q8_0Activation,
     // Final vocabulary logits
     logits: Vec<f32>,
+    sampling: SamplingScratch,
+    next_sc_cursors: Vec<(usize, u32)>,
 }
 
 impl ScratchBuffers {
@@ -1221,6 +1225,8 @@ impl ScratchBuffers {
             rope_sin_custom: vec![0.0f32; half_rope],
             act_q8,
             logits: vec![0.0f32; cfg.vocab_size],
+            sampling: SamplingScratch::new(),
+            next_sc_cursors: Vec::with_capacity(cfg.n_layers),
         })
     }
 }
@@ -1977,7 +1983,9 @@ fn matrix_resolvable_on_gpu(gpu: &GpuComputeExecutor, mat: &MatrixRef) -> bool {
         return false;
     }
     match gpu {
-        GpuComputeExecutor::Metal { weights, backend } => {
+        GpuComputeExecutor::Metal {
+            weights, backend, ..
+        } => {
             let page_size = weights.page_size().max(1);
             let max_buf = (backend.device_info().max_buffer_length as usize).max(page_size);
             let chunk_cap = (max_buf / page_size)
@@ -2006,6 +2014,9 @@ fn group_eligible_on_gpu(
     mats: &[&MatrixRef],
     batch_size: usize,
 ) -> bool {
+    if gpu.has_runtime_fallback() {
+        return false;
+    }
     let total_ops = mats
         .iter()
         .fold(0usize, |acc, m| acc.saturating_add(m.ops()))
@@ -2109,6 +2120,32 @@ fn cpu_matvec_batch_with_acts(
         out_batch.len()
     );
     let w = &raw_file[mat.range.clone()];
+    if batch_size <= CPU_PREFILL_BATCH_SIZE {
+        let mut xs: [&[f32]; CPU_PREFILL_BATCH_SIZE] = [&[]; CPU_PREFILL_BATCH_SIZE];
+        let mut outs: [&mut [f32]; CPU_PREFILL_BATCH_SIZE] = Default::default();
+        for (dst, chunk) in xs[..batch_size]
+            .iter_mut()
+            .zip(x_batch.chunks_exact(mat.in_cols))
+        {
+            *dst = chunk;
+        }
+        for (dst, chunk) in outs[..batch_size]
+            .iter_mut()
+            .zip(out_batch.chunks_exact_mut(mat.out_rows))
+        {
+            *dst = chunk;
+        }
+        return matvec_batch_q8_0(
+            mat.qtype,
+            w,
+            mat.out_rows,
+            mat.in_cols,
+            &xs[..batch_size],
+            &mut outs[..batch_size],
+            isa,
+            num_threads,
+        );
+    }
     let xs: Vec<&[f32]> = x_batch.chunks_exact(mat.in_cols).collect();
     let mut outs: Vec<&mut [f32]> = out_batch.chunks_exact_mut(mat.out_rows).collect();
     matvec_batch_q8_0_with_acts(
@@ -2611,6 +2648,9 @@ fn metal_range_within_single_chunk(
 enum Lfm3MetalKvPrecision {
     /// IEEE 754 `half` (`F16`, 2 bytes / element) with FlashAttention-2 decode.
     F16,
+    /// Group-Salient Quantization (`GsqQ4_0`, `42 B / 64`, ~3.05× smaller than
+    /// `F16`) preserving top-2 FP16 outlier channels per 64 dims + FWHT `Q4_0`.
+    GsqQ4_0,
     /// True 4-bit Sylvester-FWHT `RotatedQ4_0` (`18 B / 32`, ~3.56× smaller
     /// than `F16`) with direct 4-bit GPU FlashAttention-2 decode.
     RotatedQ4_0,
@@ -2618,6 +2658,12 @@ enum Lfm3MetalKvPrecision {
     /// Lloyd-Max Value (`18 B / 64`, `5.57x` smaller than `F16`, `11.13x` vs `F32`)
     /// with native Apple Metal GPU single-CB FlashAttention-2 decode.
     TurboQuantK3V2,
+    /// TurboQuant asymmetric 4-bit Key / 2-bit Lloyd-Max Value (`RotatedQ4K2V`,
+    /// ~4.74× smaller than `F16`).
+    RotatedQ4K2V,
+    /// TurboQuant extreme 2-bit Sylvester-FWHT Lloyd-Max (`RotatedQ2_0`,
+    /// ~7.11× smaller than `F16`).
+    RotatedQ2_0,
 }
 
 impl Lfm3MetalKvPrecision {
@@ -2625,27 +2671,31 @@ impl Lfm3MetalKvPrecision {
     /// decode.
     ///
     /// - Hardware-adaptive auto mode (`requested == None`): activates
-    ///   single-CB Metal automatically (`TurboQuantK3V2` / `RotatedQ4_0` on
-    ///   tight-RAM plans, `F16` otherwise) and reports the live GPU precision
-    ///   honestly via [`NativeLfm3Engine::kv_stats`].
+    ///   single-CB Metal automatically (`GsqQ4_0` / `RotatedQ4_0` /
+    ///   `RotatedQ4K2V` / `TurboQuantK3V2` / `RotatedQ2_0` on compressed plans,
+    ///   `F16` otherwise) and reports the live GPU precision honestly via
+    ///   [`NativeLfm3Engine::kv_stats`].
     /// - Explicit `F16` / `F32`: activates single-CB Metal `F16`.
-    /// - Explicit `RotatedQ4_0`: activates single-CB Metal 4-bit `RotatedQ4_0`.
-    /// - Explicit `TurboQuantK3V2`: activates single-CB Metal `TurboQuantK3V2`.
-    /// - Explicit `Q8_0` / `RotatedQ4K2V` / `RotatedQ2_0`: keeps the per-op
-    ///   Metal + CPU `KvCache` path so `kv_stats().precision` remains exact
-    ///   (`AGENTS.md` Rule 3).
+    /// - Explicit `GsqQ4_0` / `RotatedQ4_0` / `RotatedQ4K2V` / `TurboQuantK3V2` /
+    ///   `RotatedQ2_0`: activates single-CB Metal compressed KV directly on GPU.
+    /// - Explicit `Q8_0`: keeps the per-op Metal + CPU `Q8_0` `KvCache` path
+    ///   so `kv_stats().precision` remains exact `Q8_0` (`AGENTS.md` Rule 3).
     #[inline]
     fn resolve(requested: Option<KvPrecision>, chosen: KvPrecision) -> Option<Self> {
         match requested {
-            Some(KvPrecision::Q8_0 | KvPrecision::RotatedQ4K2V | KvPrecision::RotatedQ2_0) => None,
-            Some(KvPrecision::TurboQuantK3V2) => Some(Self::TurboQuantK3V2),
+            Some(KvPrecision::Q8_0) => None,
+            Some(KvPrecision::GsqQ4_0) => Some(Self::GsqQ4_0),
             Some(KvPrecision::RotatedQ4_0) => Some(Self::RotatedQ4_0),
+            Some(KvPrecision::RotatedQ4K2V) => Some(Self::RotatedQ4K2V),
+            Some(KvPrecision::TurboQuantK3V2) => Some(Self::TurboQuantK3V2),
+            Some(KvPrecision::RotatedQ2_0) => Some(Self::RotatedQ2_0),
             Some(KvPrecision::F16 | KvPrecision::F32) => Some(Self::F16),
             None => Some(match chosen {
+                KvPrecision::GsqQ4_0 => Self::GsqQ4_0,
+                KvPrecision::RotatedQ4_0 => Self::RotatedQ4_0,
+                KvPrecision::RotatedQ4K2V => Self::RotatedQ4K2V,
                 KvPrecision::TurboQuantK3V2 => Self::TurboQuantK3V2,
-                KvPrecision::RotatedQ4_0 | KvPrecision::RotatedQ4K2V | KvPrecision::RotatedQ2_0 => {
-                    Self::RotatedQ4_0
-                }
+                KvPrecision::RotatedQ2_0 => Self::RotatedQ2_0,
                 KvPrecision::F32 | KvPrecision::F16 | KvPrecision::Q8_0 => Self::F16,
             }),
         }
@@ -2655,27 +2705,22 @@ impl Lfm3MetalKvPrecision {
     fn as_kv_precision(self) -> KvPrecision {
         match self {
             Self::F16 => KvPrecision::F16,
+            Self::GsqQ4_0 => KvPrecision::GsqQ4_0,
             Self::RotatedQ4_0 => KvPrecision::RotatedQ4_0,
+            Self::RotatedQ4K2V => KvPrecision::RotatedQ4K2V,
             Self::TurboQuantK3V2 => KvPrecision::TurboQuantK3V2,
+            Self::RotatedQ2_0 => KvPrecision::RotatedQ2_0,
         }
     }
 
     #[inline]
-    fn key_bytes_per_head(self, head_dim: usize) -> usize {
-        match self {
-            Self::F16 => head_dim.saturating_mul(std::mem::size_of::<u16>()),
-            Self::RotatedQ4_0 => kv_q4_rot_head_bytes(head_dim),
-            Self::TurboQuantK3V2 => kv_turboquant_k3_head_bytes(head_dim),
-        }
+    fn is_compressed(self) -> bool {
+        !matches!(self, Self::F16)
     }
 
     #[inline]
-    fn val_bytes_per_head(self, head_dim: usize) -> usize {
-        match self {
-            Self::F16 => head_dim.saturating_mul(std::mem::size_of::<u16>()),
-            Self::RotatedQ4_0 => kv_q4_rot_head_bytes(head_dim),
-            Self::TurboQuantK3V2 => kv_q2_rot_head_bytes(head_dim),
-        }
+    fn kv_head_bytes(self, head_dim: usize) -> (usize, usize) {
+        self.as_kv_precision().kv_head_byte_sizes(head_dim)
     }
 }
 
@@ -2936,8 +2981,7 @@ impl Lfm3MetalDecodeState {
         }
 
         // 3. Measured GPU working-set budget check (AGENTS.md Rule 4).
-        let k_bytes_per_head = kv_precision.key_bytes_per_head(config.head_dim_k);
-        let v_bytes_per_head = kv_precision.val_bytes_per_head(config.head_dim_k);
+        let (k_head_bytes, v_head_bytes) = kv_precision.kv_head_bytes(config.head_dim_k);
         let info = metal.device_info();
         let d_conv = config.shortconv_l_cache - 1;
         let sc_state_elems = d_conv
@@ -2962,14 +3006,15 @@ impl Lfm3MetalDecodeState {
                     };
                     let k_buf_bytes = kv_capacity
                         .checked_mul(attn.n_head_kv)
-                        .and_then(|n| n.checked_mul(k_bytes_per_head))
+                        .and_then(|n| n.checked_mul(k_head_bytes))
                         .ok_or_else(|| anyhow::anyhow!("LFM3 GPU K buffer byte size overflow"))?;
                     let v_buf_bytes = kv_capacity
                         .checked_mul(attn.n_head_kv)
-                        .and_then(|n| n.checked_mul(v_bytes_per_head))
+                        .and_then(|n| n.checked_mul(v_head_bytes))
                         .ok_or_else(|| anyhow::anyhow!("LFM3 GPU V buffer byte size overflow"))?;
-                    let max_buf = k_buf_bytes.max(v_buf_bytes);
-                    if info.max_buffer_length > 0 && (max_buf as u64) > info.max_buffer_length {
+                    let max_buf_bytes = k_buf_bytes.max(v_buf_bytes);
+                    if info.max_buffer_length > 0 && (max_buf_bytes as u64) > info.max_buffer_length
+                    {
                         tracing::debug!(
                             layer = l,
                             k_buf_bytes,
@@ -2987,13 +3032,18 @@ impl Lfm3MetalDecodeState {
         }
 
         let total_state_bytes = total_shortconv_bytes.saturating_add(total_kv_bytes);
-        let max_state_budget = if info.recommended_max_working_set_bytes > 0 {
-            let remaining = info
-                .recommended_max_working_set_bytes
-                .saturating_sub(weight_region.byte_len() as u64);
-            (remaining.saturating_mul(7) / 10).max(64 * 1024 * 1024)
-        } else {
-            4u64 * 1024 * 1024 * 1024
+        let Some(max_state_budget) = metal_single_cb_state_budget_bytes(
+            info.recommended_max_working_set_bytes,
+            weight_region.byte_len() as u64,
+        ) else {
+            tracing::debug!(
+                recommended_max_working_set_bytes = info.recommended_max_working_set_bytes,
+                weight_bytes = weight_region.byte_len(),
+                max_context = config.max_context,
+                kv_precision = %kv_precision.as_kv_precision(),
+                "LFM3 Metal single-CB disabled: working-set size unmeasured or exhausted by weights"
+            );
+            return Ok(None);
         };
         if total_state_bytes > max_state_budget {
             tracing::debug!(
@@ -3028,8 +3078,8 @@ impl Lfm3MetalDecodeState {
                     } else {
                         config.max_context
                     };
-                    let k_buf_bytes = kv_capacity * attn.n_head_kv * k_bytes_per_head;
-                    let v_buf_bytes = kv_capacity * attn.n_head_kv * v_bytes_per_head;
+                    let k_buf_bytes = kv_capacity * attn.n_head_kv * k_head_bytes;
+                    let v_buf_bytes = kv_capacity * attn.n_head_kv * v_head_bytes;
                     let custom_inv_freq = match &attn.custom_inv_freq {
                         Some(inv) => {
                             let inv_f32: Vec<f32> = inv.iter().map(|&v| v as f32).collect();
@@ -3114,8 +3164,11 @@ impl Lfm3MetalDecodeState {
                     attn.k_cache = Some(match self.kv_precision {
                         Lfm3MetalKvPrecision::F16 => metal
                             .alloc_shared_f16(attn.kv_capacity * attn.n_head_kv * self.head_dim)?,
-                        Lfm3MetalKvPrecision::RotatedQ4_0
-                        | Lfm3MetalKvPrecision::TurboQuantK3V2 => {
+                        Lfm3MetalKvPrecision::GsqQ4_0
+                        | Lfm3MetalKvPrecision::RotatedQ4_0
+                        | Lfm3MetalKvPrecision::RotatedQ4K2V
+                        | Lfm3MetalKvPrecision::TurboQuantK3V2
+                        | Lfm3MetalKvPrecision::RotatedQ2_0 => {
                             metal.alloc_shared_bytes(attn.k_buf_bytes)?
                         }
                     });
@@ -3124,8 +3177,11 @@ impl Lfm3MetalDecodeState {
                     attn.v_cache = Some(match self.kv_precision {
                         Lfm3MetalKvPrecision::F16 => metal
                             .alloc_shared_f16(attn.kv_capacity * attn.n_head_kv * self.head_dim)?,
-                        Lfm3MetalKvPrecision::RotatedQ4_0
-                        | Lfm3MetalKvPrecision::TurboQuantK3V2 => {
+                        Lfm3MetalKvPrecision::GsqQ4_0
+                        | Lfm3MetalKvPrecision::RotatedQ4_0
+                        | Lfm3MetalKvPrecision::RotatedQ4K2V
+                        | Lfm3MetalKvPrecision::TurboQuantK3V2
+                        | Lfm3MetalKvPrecision::RotatedQ2_0 => {
                             metal.alloc_shared_bytes(attn.v_buf_bytes)?
                         }
                     });
@@ -3376,10 +3432,8 @@ impl Lfm3MetalDecodeState {
 
     fn kv_stats(&self, config: &Lfm3Config) -> KvCacheStats {
         let precision = self.kv_precision.as_kv_precision();
-        let kv_bytes_per_head_pair = self
-            .kv_precision
-            .key_bytes_per_head(config.head_dim_k)
-            .saturating_add(self.kv_precision.val_bytes_per_head(config.head_dim_k));
+        let (k_head_bytes, v_head_bytes) = self.kv_precision.kv_head_bytes(config.head_dim_k);
+        let pair_head_bytes = k_head_bytes.saturating_add(v_head_bytes);
         let mut kv_allocated_bytes = 0usize;
         let mut logical_kv_f32_bytes = 0usize;
         let mut swa_saved_bytes = 0usize;
@@ -3412,7 +3466,7 @@ impl Lfm3MetalDecodeState {
                     let evicted = self.gpu_seq_len.saturating_sub(attn.kv_capacity);
                     let saved = evicted
                         .saturating_mul(attn.n_head_kv)
-                        .saturating_mul(kv_bytes_per_head_pair);
+                        .saturating_mul(pair_head_bytes);
                     swa_saved_bytes = swa_saved_bytes.saturating_add(saved);
                 }
             }
@@ -3461,6 +3515,7 @@ pub struct NativeLfm3Engine {
     gguf: GgufModelFile,
     gpu_min_batch_ops: usize,
     gpu_dispatches_any: bool,
+    gpu_runtime_fallback: AtomicBool,
     model_id: String,
     config: Lfm3Config,
     tokenizer: GgufTokenizer,
@@ -3473,11 +3528,15 @@ pub struct NativeLfm3Engine {
     kv_cache: KvCache,
     inv_freq_swa: Vec<f64>,
     inv_freq_full: Vec<f64>,
+    rope_cache_swa: RopeTableCache,
+    rope_cache_full: RopeTableCache,
+    rope_cache_custom: Vec<Option<RopeTableCache>>,
     scratch: ScratchBuffers,
     prefill_scratch: PrefillScratch,
     pool: MatvecPool,
     /// Exact token IDs currently mirrored in live KV/ShortConv state (`len == active_seq_len()`).
     cached_prompt_tokens: Vec<u32>,
+    token_cache: IncrementalTokenState,
     /// Bounded ring (last `MAX_PREFIX_CHECKPOINTS`) of lossless turn-boundary
     /// checkpoints restoring `ShortConv` + SWA + `FullAttention` states exactly.
     prefix_checkpoints: Vec<Lfm3PrefixCheckpoint>,
@@ -3503,6 +3562,15 @@ impl NativeLfm3Engine {
         max_context: usize,
         kv_precision: Option<KvPrecision>,
     ) -> Result<Self> {
+        Self::load_with_kv_opts(path, max_context, kv_precision, false)
+    }
+
+    pub fn load_with_kv_opts(
+        path: &Path,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        context_explicit: bool,
+    ) -> Result<Self> {
         let gguf = GgufModelFile::open(path)?;
         let model_id = gguf
             .kv_str("general.name")
@@ -3517,7 +3585,7 @@ impl NativeLfm3Engine {
                     .map(str::to_string)
             })
             .unwrap_or_else(|| "lfm3".to_string());
-        Self::from_gguf_with_kv(gguf, max_context, kv_precision, model_id)
+        Self::from_gguf_with_kv_opts(gguf, max_context, kv_precision, model_id, context_explicit)
     }
 
     /// Build a [`NativeLfm3Engine`] from an already-parsed [`GgufModelFile`]
@@ -3537,25 +3605,40 @@ impl NativeLfm3Engine {
     /// explicit `model_id`.
     ///
     /// When `kv_precision` is `None`, queries [`probe_hardware`] and
-    /// [`resolve_auto_kv_plan`] to pick [`KvPrecision::Q8_0`] when plenty of
-    /// RAM is available, step down to [`KvPrecision::RotatedQ4_0`] on tight
-    /// low-end hosts, and cap `max_context` rather than allowing an OOM.
+    /// [`resolve_auto_kv_plan_with_provenance`] to pick [`KvPrecision::Q8_0`]
+    /// when plenty of RAM is available, step down to
+    /// [`KvPrecision::RotatedQ4_0`] on tight low-end hosts, and cap
+    /// `max_context` rather than allowing an OOM (unless `context_explicit` is
+    /// `true`).
     pub fn from_gguf_with_kv(
         gguf: GgufModelFile,
         max_context: usize,
         kv_precision: Option<KvPrecision>,
         model_id: String,
     ) -> Result<Self> {
-        Self::from_gguf_with_kv_and_device(
+        Self::from_gguf_with_kv_opts(gguf, max_context, kv_precision, model_id, false)
+    }
+
+    pub fn from_gguf_with_kv_opts(
+        gguf: GgufModelFile,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        model_id: String,
+        context_explicit: bool,
+    ) -> Result<Self> {
+        Self::from_gguf_with_kv_and_device_with_provenance(
             gguf,
             max_context,
             kv_precision,
             model_id,
             ComputeDevicePreference::resolve(None),
             resolve_metal_min_batch_ops(),
+            lfm3_metal_single_cb_enabled(),
+            context_explicit,
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn from_gguf_with_kv_and_device(
         gguf: GgufModelFile,
         max_context: usize,
@@ -3575,6 +3658,7 @@ impl NativeLfm3Engine {
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn from_gguf_with_kv_and_device_and_single_cb(
         gguf: GgufModelFile,
         max_context: usize,
@@ -3584,7 +3668,44 @@ impl NativeLfm3Engine {
         metal_min_batch_ops: usize,
         enable_metal_single_cb: bool,
     ) -> Result<Self> {
+        Self::from_gguf_with_kv_and_device_with_provenance(
+            gguf,
+            max_context,
+            kv_precision,
+            model_id,
+            device_pref,
+            metal_min_batch_ops,
+            enable_metal_single_cb,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_gguf_with_kv_and_device_with_provenance(
+        gguf: GgufModelFile,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        model_id: String,
+        device_pref: ComputeDevicePreference,
+        metal_min_batch_ops: usize,
+        enable_metal_single_cb: bool,
+        context_explicit: bool,
+    ) -> Result<Self> {
         let mut config = Lfm3Config::from_gguf(&gguf, max_context)?;
+        if max_context > config.context_length_train {
+            if context_explicit {
+                bail!(
+                    "Explicitly configured context_length ({max_context}) exceeds model GGUF training context ({}) — pass `--ctx-size <= {}` or remove the explicit override",
+                    config.context_length_train,
+                    config.context_length_train,
+                );
+            }
+            tracing::warn!(
+                requested_context = max_context,
+                effective_context = config.context_length_train,
+                "Clamping unpinned context window to model GGUF training context"
+            );
+        }
         let tokenizer = gguf.load_tokenizer()?;
         let cpu_isa = detect_cpu_isa();
 
@@ -3825,22 +3946,17 @@ impl NativeLfm3Engine {
             Some(explicit) => (explicit, config.max_context),
             None => {
                 let hw = probe_hardware();
-                let avail_mb = if hw.ram_available_measured && hw.ram_available_mb > 0 {
-                    hw.ram_available_mb
-                } else if hw.ram_total_mb > 0 {
-                    hw.ram_total_mb / 2
-                } else {
-                    4096
-                };
+                let avail_mb = measured_available_ram_mb_for_auto_kv(&hw)?;
                 let weight_bytes = gguf.file_len() as u64;
-                let auto = resolve_auto_kv_plan(
+                let auto = resolve_auto_kv_plan_with_provenance(
                     avail_mb,
                     weight_bytes,
                     gguf.is_mmap(),
                     &layer_specs,
                     config.max_context,
+                    context_explicit,
                 )?;
-                if auto.mmap_streaming_fallback {
+                if auto.mmap_streaming_fallback || auto.effective_context < config.max_context {
                     tracing::warn!("LFM3 native KV auto-sizing: {}", auto.reason);
                 }
                 (auto.precision, auto.effective_context)
@@ -3957,6 +4073,19 @@ impl NativeLfm3Engine {
             );
         }
 
+        let rope_cap = config.max_context.min(DEFAULT_ROPE_CACHE_MAX_POS);
+        let rope_cache_swa = RopeTableCache::new(half_rope, rope_cap);
+        let rope_cache_full = RopeTableCache::new(half_rope, rope_cap);
+        let rope_cache_custom = layers
+            .iter()
+            .map(|layer| match &layer.operator {
+                Lfm3OperatorWeights::Attention(attn) if attn.custom_inv_freq.is_some() => {
+                    Some(RopeTableCache::new(half_rope, rope_cap))
+                }
+                _ => None,
+            })
+            .collect();
+
         Ok(Self {
             metal_single_cb,
             metal_scratch,
@@ -3964,6 +4093,7 @@ impl NativeLfm3Engine {
             gguf,
             gpu_min_batch_ops: metal_min_batch_ops,
             gpu_dispatches_any,
+            gpu_runtime_fallback: AtomicBool::new(false),
             model_id: resolved_model_id,
             config,
             tokenizer,
@@ -3976,10 +4106,14 @@ impl NativeLfm3Engine {
             kv_cache,
             inv_freq_swa,
             inv_freq_full,
+            rope_cache_swa,
+            rope_cache_full,
+            rope_cache_custom,
             scratch,
             prefill_scratch: PrefillScratch::default(),
             pool,
             cached_prompt_tokens: Vec::new(),
+            token_cache: IncrementalTokenState::default(),
             prefix_checkpoints: Vec::new(),
             logits_seq_len: None,
         })
@@ -4005,9 +4139,15 @@ impl NativeLfm3Engine {
     /// dispatch gate (`gpu_dispatches_any`), otherwise honestly reports
     /// [`ComputeBackendKind::CpuSimd`] (`AGENTS.md` Rule 3).
     pub fn compute_backend(&self) -> ComputeBackendKind {
+        if self.gpu_runtime_fallback.load(Ordering::Acquire) {
+            return ComputeBackendKind::CpuSimd;
+        }
         self.gpu
             .as_ref()
-            .filter(|_| self.gpu_dispatches_any)
+            .filter(|exec| {
+                (self.metal_single_cb.is_some() || self.gpu_dispatches_any)
+                    && !exec.has_runtime_fallback()
+            })
             .map_or(ComputeBackendKind::CpuSimd, GpuComputeExecutor::kind)
     }
 
@@ -4017,7 +4157,12 @@ impl NativeLfm3Engine {
     /// `RotatedQ4_0` GPU KV caches.
     #[inline]
     pub fn uses_metal_single_cb(&self) -> bool {
-        self.metal_single_cb.is_some()
+        !self.gpu_runtime_fallback.load(Ordering::Acquire)
+            && self.metal_single_cb.is_some()
+            && self
+                .gpu
+                .as_ref()
+                .is_some_and(|exec| !exec.has_runtime_fallback())
     }
 
     /// Engine execution kind ([`EngineKind::InProcessRust`]).
@@ -4069,6 +4214,7 @@ impl NativeLfm3Engine {
         self.kv_cache.clear();
         self.kv_cache.shrink_to_fit();
         self.cached_prompt_tokens.clear();
+        self.token_cache.clear();
         self.prefix_checkpoints.clear();
         self.logits_seq_len = None;
     }
@@ -4092,6 +4238,7 @@ impl NativeLfm3Engine {
     pub fn forward_logits(&mut self, token_id: u32, pos: usize) -> Result<&[f32]> {
         // Direct low-level stepping bypasses prefix-cache token tracking.
         self.cached_prompt_tokens.clear();
+        self.token_cache.clear();
         self.prefix_checkpoints.clear();
         self.logits_seq_len = None;
         self.forward_step(token_id, pos, true)?;
@@ -4100,11 +4247,12 @@ impl NativeLfm3Engine {
 
     #[inline]
     fn uses_metal_gpu(&self) -> bool {
-        self.gpu_dispatches_any
+        !self.gpu_runtime_fallback.load(Ordering::Acquire)
+            && self.gpu_dispatches_any
             && self
                 .gpu
                 .as_ref()
-                .is_some_and(|exec| exec.as_metal().is_some())
+                .is_some_and(|exec| !exec.has_runtime_fallback() && exec.as_metal().is_some())
     }
 
     fn forward_step(&mut self, token_id: u32, pos: usize, compute_logits: bool) -> Result<()> {
@@ -4120,8 +4268,26 @@ impl NativeLfm3Engine {
             self.config.max_context
         );
 
-        if self.metal_single_cb.is_some() {
-            return self.forward_step_metal_single_cb(token_id, pos, compute_logits);
+        if self.uses_metal_single_cb() {
+            match self.forward_step_metal_single_cb(token_id, pos, compute_logits) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if let Some(gpu) = &self.gpu {
+                        gpu.latch_runtime_fallback();
+                    }
+                    self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    self.gpu_dispatches_any = false;
+                    self.metal_single_cb = None;
+                    tracing::warn!(
+                        pos,
+                        error = %err,
+                        "LFM3 Metal single-CB decode failed; latching CPU SIMD fallback"
+                    );
+                    if pos > 0 {
+                        return Err(err);
+                    }
+                }
+            }
         }
 
         let raw_file = self.gguf.raw_bytes();
@@ -4134,7 +4300,7 @@ impl NativeLfm3Engine {
         let rms_eps = self.config.rms_eps;
         let attn_scale = 1.0f32 / (head_dim_k as f32).sqrt();
         let isa = self.cpu_isa;
-        let gpu = if self.gpu_dispatches_any {
+        let gpu = if self.gpu_dispatches_any && !self.gpu_runtime_fallback.load(Ordering::Acquire) {
             self.gpu.as_ref()
         } else {
             None
@@ -4146,17 +4312,27 @@ impl NativeLfm3Engine {
         let emb_row = &raw_file[emb_start..emb_start + self.token_embd.row_bytes];
         dequantize_row(self.token_embd.qtype, emb_row, &mut self.scratch.x)?;
 
-        // Precompute NeoX RoPE cos/sin once per token for both SWA and full layers.
+        // Precompute/cache NeoX RoPE cos/sin once per position for both SWA and full layers.
         let pos_f = pos as f64;
-        for (i, &inv_f) in self.inv_freq_swa.iter().enumerate() {
-            let (s, c) = (pos_f * inv_f).sin_cos();
-            self.scratch.rope_sin_swa[i] = s as f32;
-            self.scratch.rope_cos_swa[i] = c as f32;
+        if !self
+            .rope_cache_swa
+            .ensure_pos_standard(pos, &self.inv_freq_swa)
+        {
+            for (i, &inv_f) in self.inv_freq_swa.iter().enumerate() {
+                let (s, c) = (pos_f * inv_f).sin_cos();
+                self.scratch.rope_sin_swa[i] = s as f32;
+                self.scratch.rope_cos_swa[i] = c as f32;
+            }
         }
-        for (i, &inv_f) in self.inv_freq_full.iter().enumerate() {
-            let (s, c) = (pos_f * inv_f).sin_cos();
-            self.scratch.rope_sin_full[i] = s as f32;
-            self.scratch.rope_cos_full[i] = c as f32;
+        if !self
+            .rope_cache_full
+            .ensure_pos_standard(pos, &self.inv_freq_full)
+        {
+            for (i, &inv_f) in self.inv_freq_full.iter().enumerate() {
+                let (s, c) = (pos_f * inv_f).sin_cos();
+                self.scratch.rope_sin_full[i] = s as f32;
+                self.scratch.rope_cos_full[i] = c as f32;
+            }
         }
 
         // 2. Hybrid LFM3 blocks 0..n_layers (ShortConv / SWA Attn / Full Attn).
@@ -4181,6 +4357,8 @@ impl NativeLfm3Engine {
                             ) {
                                 Ok(()) => in_proj_ran_gpu = true,
                                 Err(err) => {
+                                    exec.latch_runtime_fallback();
+                                    self.gpu_runtime_fallback.store(true, Ordering::Release);
                                     tracing::warn!(
                                         layer = l,
                                         error = %err,
@@ -4244,6 +4422,8 @@ impl NativeLfm3Engine {
                             ) {
                                 Ok(()) => out_proj_ran_gpu = true,
                                 Err(err) => {
+                                    exec.latch_runtime_fallback();
+                                    self.gpu_runtime_fallback.store(true, Ordering::Release);
                                     tracing::warn!(
                                         layer = l,
                                         error = %err,
@@ -4298,6 +4478,8 @@ impl NativeLfm3Engine {
                             ) {
                                 Ok(()) => qkvg_ran_gpu = true,
                                 Err(err) => {
+                                    exec.latch_runtime_fallback();
+                                    self.gpu_runtime_fallback.store(true, Ordering::Release);
                                     tracing::warn!(
                                         layer = l,
                                         error = %err,
@@ -4347,25 +4529,38 @@ impl NativeLfm3Engine {
 
                     // Per-head Q/K RMSNorm + NeoX half-split RoPE.
                     let (rope_cos, rope_sin): (&[f32], &[f32]) = if attn.is_swa {
-                        (
+                        self.rope_cache_swa.get(pos).unwrap_or((
                             &self.scratch.rope_cos_swa[..],
                             &self.scratch.rope_sin_swa[..],
-                        )
+                        ))
                     } else if let Some(custom_inv) = &attn.custom_inv_freq {
-                        for (i, &inv_f) in custom_inv.iter().enumerate() {
-                            let (s, c) = (pos_f * inv_f).sin_cos();
-                            self.scratch.rope_sin_custom[i] = s as f32;
-                            self.scratch.rope_cos_custom[i] = c as f32;
+                        let cached = self.rope_cache_custom[l]
+                            .as_mut()
+                            .is_some_and(|c| c.ensure_pos_standard(pos, custom_inv));
+                        if cached {
+                            self.rope_cache_custom[l]
+                                .as_ref()
+                                .and_then(|c| c.get(pos))
+                                .unwrap_or((
+                                    &self.scratch.rope_cos_custom[..],
+                                    &self.scratch.rope_sin_custom[..],
+                                ))
+                        } else {
+                            for (i, &inv_f) in custom_inv.iter().enumerate() {
+                                let (s, c) = (pos_f * inv_f).sin_cos();
+                                self.scratch.rope_sin_custom[i] = s as f32;
+                                self.scratch.rope_cos_custom[i] = c as f32;
+                            }
+                            (
+                                &self.scratch.rope_cos_custom[..],
+                                &self.scratch.rope_sin_custom[..],
+                            )
                         }
-                        (
-                            &self.scratch.rope_cos_custom[..],
-                            &self.scratch.rope_sin_custom[..],
-                        )
                     } else {
-                        (
+                        self.rope_cache_full.get(pos).unwrap_or((
                             &self.scratch.rope_cos_full[..],
                             &self.scratch.rope_sin_full[..],
-                        )
+                        ))
                     };
 
                     for h in 0..n_head {
@@ -4426,6 +4621,8 @@ impl NativeLfm3Engine {
                             ) {
                                 Ok(()) => attn_out_ran_gpu = true,
                                 Err(err) => {
+                                    exec.latch_runtime_fallback();
+                                    self.gpu_runtime_fallback.store(true, Ordering::Release);
                                     tracing::warn!(
                                         layer = l,
                                         error = %err,
@@ -4479,6 +4676,8 @@ impl NativeLfm3Engine {
                     ) {
                         Ok(()) => ffn_ran_gpu = true,
                         Err(err) => {
+                            exec.latch_runtime_fallback();
+                            self.gpu_runtime_fallback.store(true, Ordering::Release);
                             tracing::warn!(
                                 layer = l,
                                 error = %err,
@@ -4543,7 +4742,7 @@ impl NativeLfm3Engine {
         let raw_file = self.gguf.raw_bytes();
         let rms_eps = self.config.rms_eps;
         let isa = self.cpu_isa;
-        let gpu = if self.gpu_dispatches_any {
+        let gpu = if self.gpu_dispatches_any && !self.gpu_runtime_fallback.load(Ordering::Acquire) {
             self.gpu.as_ref()
         } else {
             None
@@ -4564,6 +4763,8 @@ impl NativeLfm3Engine {
                 ) {
                     Ok(()) => logits_ran_gpu = true,
                     Err(err) => {
+                        exec.latch_runtime_fallback();
+                        self.gpu_runtime_fallback.store(true, Ordering::Release);
                         tracing::warn!(
                             error = %err,
                             "GPU dispatch failed for LFM3 output logits; falling back cleanly to CPU"
@@ -4671,6 +4872,8 @@ impl NativeLfm3Engine {
         let rms_eps = self.config.rms_eps;
         let attn_scale = 1.0f32 / (head_dim_k as f32).sqrt();
         let metal_kv_prec = md.kv_precision;
+        let kv_prec = metal_kv_prec.as_kv_precision();
+        let is_compressed = metal_kv_prec.is_compressed();
 
         // 1. Dequantize token embedding directly into shared UMA `md.x` (LFM3 does NOT scale by sqrt(n_embd)).
         let tok_idx = token_id as usize;
@@ -4686,7 +4889,8 @@ impl NativeLfm3Engine {
         // 2. Encode ALL hybrid ShortConv / SWA / Full Attention layers + optional LM head in ONE command buffer.
         let mut batch = metal.begin_concurrent_batch()?;
         let end_pos = pos + 1;
-        let mut next_sc_cursors: Vec<(usize, u32)> = Vec::new();
+        let mut next_sc_cursors = std::mem::take(&mut self.scratch.next_sc_cursors);
+        next_sc_cursors.clear();
 
         for (l, (layer, gpu_layer)) in self.layers.iter().zip(md.layers.iter()).enumerate() {
             // 2a. Pre-operator RMSNorm (`attn_norm`).
@@ -4812,137 +5016,131 @@ impl NativeLfm3Engine {
                     } else {
                         &md.inv_freq_full
                     };
-                    match metal_kv_prec {
-                        Lfm3MetalKvPrecision::TurboQuantK3V2 => {
-                            batch.encode_lfm3_qkv_prep_and_kv_write_turboquant_k3v2(
-                                &md.q,
-                                0,
-                                &md.k,
-                                0,
-                                &md.v,
-                                0,
-                                weight_region,
-                                attn.attn_q_norm_ref.byte_offset,
-                                attn.attn_q_norm_ref.qtype,
-                                attn.attn_k_norm_ref.byte_offset,
-                                attn.attn_k_norm_ref.qtype,
-                                inv_freq_buf,
-                                0,
-                                k_cache,
-                                0,
-                                v_cache,
-                                0,
-                                n_head,
-                                gpu_attn.n_head_kv,
-                                head_dim_k,
-                                rope_dim,
-                                pos,
-                                gpu_attn.kv_capacity,
-                                rms_eps,
-                            )?;
-                        }
-                        Lfm3MetalKvPrecision::RotatedQ4_0 | Lfm3MetalKvPrecision::F16 => {
-                            batch.encode_lfm3_qkv_prep_and_kv_write(
-                                &md.q,
-                                0,
-                                &md.k,
-                                0,
-                                &md.v,
-                                0,
-                                weight_region,
-                                attn.attn_q_norm_ref.byte_offset,
-                                attn.attn_q_norm_ref.qtype,
-                                attn.attn_k_norm_ref.byte_offset,
-                                attn.attn_k_norm_ref.qtype,
-                                inv_freq_buf,
-                                0,
-                                k_cache,
-                                0,
-                                v_cache,
-                                0,
-                                n_head,
-                                gpu_attn.n_head_kv,
-                                head_dim_k,
-                                rope_dim,
-                                pos,
-                                gpu_attn.kv_capacity,
-                                rms_eps,
-                                metal_kv_prec == Lfm3MetalKvPrecision::RotatedQ4_0,
-                            )?;
-                        }
+                    if metal_kv_prec == Lfm3MetalKvPrecision::TurboQuantK3V2 {
+                        batch.encode_lfm3_qkv_prep_and_kv_write_turboquant_k3v2(
+                            &md.q,
+                            0,
+                            &md.k,
+                            0,
+                            &md.v,
+                            0,
+                            weight_region,
+                            attn.attn_q_norm_ref.byte_offset,
+                            attn.attn_q_norm_ref.qtype,
+                            attn.attn_k_norm_ref.byte_offset,
+                            attn.attn_k_norm_ref.qtype,
+                            inv_freq_buf,
+                            0,
+                            k_cache,
+                            0,
+                            v_cache,
+                            0,
+                            n_head,
+                            gpu_attn.n_head_kv,
+                            head_dim_k,
+                            rope_dim,
+                            pos,
+                            gpu_attn.kv_capacity,
+                            rms_eps,
+                        )?;
+                    } else {
+                        batch.encode_lfm3_qkv_prep_and_kv_write_precision(
+                            kv_prec,
+                            &md.q,
+                            0,
+                            &md.k,
+                            0,
+                            &md.v,
+                            0,
+                            weight_region,
+                            attn.attn_q_norm_ref.byte_offset,
+                            attn.attn_q_norm_ref.qtype,
+                            attn.attn_k_norm_ref.byte_offset,
+                            attn.attn_k_norm_ref.qtype,
+                            inv_freq_buf,
+                            0,
+                            k_cache,
+                            0,
+                            v_cache,
+                            0,
+                            n_head,
+                            gpu_attn.n_head_kv,
+                            head_dim_k,
+                            rope_dim,
+                            pos,
+                            gpu_attn.kv_capacity,
+                            rms_eps,
+                        )?;
                     }
                     batch.memory_barrier()?;
 
-                    // GPU FlashAttention-2 decode (F16, 4-bit RotatedQ4_0, or 2.875-bit TurboQuantK3V2).
+                    // GPU FlashAttention-2 decode (F16, GSQ, or TurboQuant+QJL compressed KV).
                     let start_pos = if gpu_attn.is_swa {
                         end_pos.saturating_sub(gpu_attn.kv_capacity)
                     } else {
                         0
                     };
-                    match metal_kv_prec {
-                        Lfm3MetalKvPrecision::TurboQuantK3V2 => {
-                            batch.encode_flash_attn_decode_turboquant_k3v2(
-                                &md.q,
-                                0,
-                                k_cache,
-                                0,
-                                v_cache,
-                                0,
-                                &md.attn_out,
-                                0,
-                                n_head,
-                                gpu_attn.n_head_kv,
-                                head_dim_k,
-                                start_pos,
-                                end_pos,
-                                gpu_attn.kv_capacity,
-                                attn_scale,
-                                0.0,
-                                false,
-                            )?;
-                        }
-                        Lfm3MetalKvPrecision::RotatedQ4_0 => {
-                            batch.encode_flash_attn_decode_q4_rot(
-                                &md.q,
-                                0,
-                                k_cache,
-                                0,
-                                v_cache,
-                                0,
-                                &md.attn_out,
-                                0,
-                                n_head,
-                                gpu_attn.n_head_kv,
-                                head_dim_k,
-                                start_pos,
-                                end_pos,
-                                gpu_attn.kv_capacity,
-                                attn_scale,
-                                0.0,
-                                false,
-                            )?;
-                        }
-                        Lfm3MetalKvPrecision::F16 => {
-                            batch.encode_flash_attn_decode_f16(
-                                &md.q,
-                                0,
-                                k_cache,
-                                0,
-                                v_cache,
-                                0,
-                                &md.attn_out,
-                                0,
-                                n_head,
-                                gpu_attn.n_head_kv,
-                                head_dim_k,
-                                start_pos,
-                                end_pos,
-                                gpu_attn.kv_capacity,
-                                attn_scale,
-                                0.0,
-                                false,
-                            )?;
-                        }
+                    if metal_kv_prec == Lfm3MetalKvPrecision::TurboQuantK3V2 {
+                        batch.encode_flash_attn_decode_turboquant_k3v2(
+                            &md.q,
+                            0,
+                            k_cache,
+                            0,
+                            v_cache,
+                            0,
+                            &md.attn_out,
+                            0,
+                            n_head,
+                            gpu_attn.n_head_kv,
+                            head_dim_k,
+                            start_pos,
+                            end_pos,
+                            gpu_attn.kv_capacity,
+                            attn_scale,
+                            0.0,
+                            false,
+                        )?;
+                    } else if is_compressed {
+                        batch.encode_flash_attn_decode_compressed(
+                            kv_prec,
+                            &md.q,
+                            0,
+                            k_cache,
+                            0,
+                            v_cache,
+                            0,
+                            &md.attn_out,
+                            0,
+                            n_head,
+                            gpu_attn.n_head_kv,
+                            head_dim_k,
+                            start_pos,
+                            end_pos,
+                            gpu_attn.kv_capacity,
+                            attn_scale,
+                            0.0,
+                            false,
+                        )?;
+                    } else {
+                        batch.encode_flash_attn_decode_f16(
+                            &md.q,
+                            0,
+                            k_cache,
+                            0,
+                            v_cache,
+                            0,
+                            &md.attn_out,
+                            0,
+                            n_head,
+                            gpu_attn.n_head_kv,
+                            head_dim_k,
+                            start_pos,
+                            end_pos,
+                            gpu_attn.kv_capacity,
+                            attn_scale,
+                            0.0,
+                            false,
+                        )?;
                     }
                     batch.memory_barrier()?;
 
@@ -5094,11 +5292,12 @@ impl NativeLfm3Engine {
         // 4. ONE GPU synchronization for the entire LFM3 forward pass.
         batch.commit_and_wait()?;
 
-        for (l, new_cur) in next_sc_cursors {
+        for &(l, new_cur) in &next_sc_cursors {
             if let Lfm3MetalLayerState::ShortConv(gpu_sc) = &mut md.layers[l] {
                 gpu_sc.cursor = new_cur;
             }
         }
+        self.scratch.next_sc_cursors = next_sc_cursors;
         md.record_written_pos(pos);
 
         if compute_logits {
@@ -5169,6 +5368,8 @@ impl NativeLfm3Engine {
         let rms_eps = self.config.rms_eps;
         let attn_scale = 1.0f32 / (head_dim_k as f32).sqrt();
         let metal_kv_prec = md.kv_precision;
+        let kv_prec = metal_kv_prec.as_kv_precision();
+        let is_compressed = metal_kv_prec.is_compressed();
         let f32_bytes = std::mem::size_of::<f32>();
 
         // 1. Dequantize all B token embeddings directly into UMA `pf.x[..B * n_embd]`.
@@ -5186,7 +5387,8 @@ impl NativeLfm3Engine {
         }
 
         let pf = md.prefill.as_ref().expect("prefill scratch allocated");
-        let mut next_sc_cursors: Vec<(usize, u32)> = Vec::new();
+        let mut next_sc_cursors = std::mem::take(&mut self.scratch.next_sc_cursors);
+        next_sc_cursors.clear();
 
         // 2. Encode ALL hybrid LFM3 blocks for the entire B-token chunk in ONE command buffer.
         let mut batch = metal.begin_concurrent_batch()?;
@@ -5336,64 +5538,61 @@ impl NativeLfm3Engine {
                     if can_batch_kv {
                         for t in 0..batch_size {
                             let pos = start_pos + t;
-                            match metal_kv_prec {
-                                Lfm3MetalKvPrecision::TurboQuantK3V2 => {
-                                    batch.encode_lfm3_qkv_prep_and_kv_write_turboquant_k3v2(
-                                        &pf.q,
-                                        t * q_dim * f32_bytes,
-                                        &pf.k,
-                                        t * kv_dim * f32_bytes,
-                                        &pf.v,
-                                        t * kv_dim * f32_bytes,
-                                        weight_region,
-                                        attn.attn_q_norm_ref.byte_offset,
-                                        attn.attn_q_norm_ref.qtype,
-                                        attn.attn_k_norm_ref.byte_offset,
-                                        attn.attn_k_norm_ref.qtype,
-                                        inv_freq_buf,
-                                        0,
-                                        k_cache,
-                                        0,
-                                        v_cache,
-                                        0,
-                                        n_head,
-                                        gpu_attn.n_head_kv,
-                                        head_dim_k,
-                                        rope_dim,
-                                        pos,
-                                        gpu_attn.kv_capacity,
-                                        rms_eps,
-                                    )?;
-                                }
-                                Lfm3MetalKvPrecision::RotatedQ4_0 | Lfm3MetalKvPrecision::F16 => {
-                                    batch.encode_lfm3_qkv_prep_and_kv_write(
-                                        &pf.q,
-                                        t * q_dim * f32_bytes,
-                                        &pf.k,
-                                        t * kv_dim * f32_bytes,
-                                        &pf.v,
-                                        t * kv_dim * f32_bytes,
-                                        weight_region,
-                                        attn.attn_q_norm_ref.byte_offset,
-                                        attn.attn_q_norm_ref.qtype,
-                                        attn.attn_k_norm_ref.byte_offset,
-                                        attn.attn_k_norm_ref.qtype,
-                                        inv_freq_buf,
-                                        0,
-                                        k_cache,
-                                        0,
-                                        v_cache,
-                                        0,
-                                        n_head,
-                                        gpu_attn.n_head_kv,
-                                        head_dim_k,
-                                        rope_dim,
-                                        pos,
-                                        gpu_attn.kv_capacity,
-                                        rms_eps,
-                                        metal_kv_prec == Lfm3MetalKvPrecision::RotatedQ4_0,
-                                    )?;
-                                }
+                            if metal_kv_prec == Lfm3MetalKvPrecision::TurboQuantK3V2 {
+                                batch.encode_lfm3_qkv_prep_and_kv_write_turboquant_k3v2(
+                                    &pf.q,
+                                    t * q_dim * f32_bytes,
+                                    &pf.k,
+                                    t * kv_dim * f32_bytes,
+                                    &pf.v,
+                                    t * kv_dim * f32_bytes,
+                                    weight_region,
+                                    attn.attn_q_norm_ref.byte_offset,
+                                    attn.attn_q_norm_ref.qtype,
+                                    attn.attn_k_norm_ref.byte_offset,
+                                    attn.attn_k_norm_ref.qtype,
+                                    inv_freq_buf,
+                                    0,
+                                    k_cache,
+                                    0,
+                                    v_cache,
+                                    0,
+                                    n_head,
+                                    gpu_attn.n_head_kv,
+                                    head_dim_k,
+                                    rope_dim,
+                                    pos,
+                                    gpu_attn.kv_capacity,
+                                    rms_eps,
+                                )?;
+                            } else {
+                                batch.encode_lfm3_qkv_prep_and_kv_write_precision(
+                                    kv_prec,
+                                    &pf.q,
+                                    t * q_dim * f32_bytes,
+                                    &pf.k,
+                                    t * kv_dim * f32_bytes,
+                                    &pf.v,
+                                    t * kv_dim * f32_bytes,
+                                    weight_region,
+                                    attn.attn_q_norm_ref.byte_offset,
+                                    attn.attn_q_norm_ref.qtype,
+                                    attn.attn_k_norm_ref.byte_offset,
+                                    attn.attn_k_norm_ref.qtype,
+                                    inv_freq_buf,
+                                    0,
+                                    k_cache,
+                                    0,
+                                    v_cache,
+                                    0,
+                                    n_head,
+                                    gpu_attn.n_head_kv,
+                                    head_dim_k,
+                                    rope_dim,
+                                    pos,
+                                    gpu_attn.kv_capacity,
+                                    rms_eps,
+                                )?;
                             }
                         }
                         batch.memory_barrier()?;
@@ -5405,70 +5604,67 @@ impl NativeLfm3Engine {
                             } else {
                                 0
                             };
-                            match metal_kv_prec {
-                                Lfm3MetalKvPrecision::TurboQuantK3V2 => {
-                                    batch.encode_flash_attn_decode_turboquant_k3v2(
-                                        &pf.q,
-                                        t * q_dim * f32_bytes,
-                                        k_cache,
-                                        0,
-                                        v_cache,
-                                        0,
-                                        &pf.attn_out,
-                                        t * q_dim * f32_bytes,
-                                        n_head,
-                                        gpu_attn.n_head_kv,
-                                        head_dim_k,
-                                        attn_start,
-                                        end_pos,
-                                        gpu_attn.kv_capacity,
-                                        attn_scale,
-                                        0.0,
-                                        false,
-                                    )?;
-                                }
-                                Lfm3MetalKvPrecision::RotatedQ4_0 => {
-                                    batch.encode_flash_attn_decode_q4_rot(
-                                        &pf.q,
-                                        t * q_dim * f32_bytes,
-                                        k_cache,
-                                        0,
-                                        v_cache,
-                                        0,
-                                        &pf.attn_out,
-                                        t * q_dim * f32_bytes,
-                                        n_head,
-                                        gpu_attn.n_head_kv,
-                                        head_dim_k,
-                                        attn_start,
-                                        end_pos,
-                                        gpu_attn.kv_capacity,
-                                        attn_scale,
-                                        0.0,
-                                        false,
-                                    )?;
-                                }
-                                Lfm3MetalKvPrecision::F16 => {
-                                    batch.encode_flash_attn_decode_f16(
-                                        &pf.q,
-                                        t * q_dim * f32_bytes,
-                                        k_cache,
-                                        0,
-                                        v_cache,
-                                        0,
-                                        &pf.attn_out,
-                                        t * q_dim * f32_bytes,
-                                        n_head,
-                                        gpu_attn.n_head_kv,
-                                        head_dim_k,
-                                        attn_start,
-                                        end_pos,
-                                        gpu_attn.kv_capacity,
-                                        attn_scale,
-                                        0.0,
-                                        false,
-                                    )?;
-                                }
+                            if metal_kv_prec == Lfm3MetalKvPrecision::TurboQuantK3V2 {
+                                batch.encode_flash_attn_decode_turboquant_k3v2(
+                                    &pf.q,
+                                    t * q_dim * f32_bytes,
+                                    k_cache,
+                                    0,
+                                    v_cache,
+                                    0,
+                                    &pf.attn_out,
+                                    t * q_dim * f32_bytes,
+                                    n_head,
+                                    gpu_attn.n_head_kv,
+                                    head_dim_k,
+                                    attn_start,
+                                    end_pos,
+                                    gpu_attn.kv_capacity,
+                                    attn_scale,
+                                    0.0,
+                                    false,
+                                )?;
+                            } else if is_compressed {
+                                batch.encode_flash_attn_decode_compressed(
+                                    kv_prec,
+                                    &pf.q,
+                                    t * q_dim * f32_bytes,
+                                    k_cache,
+                                    0,
+                                    v_cache,
+                                    0,
+                                    &pf.attn_out,
+                                    t * q_dim * f32_bytes,
+                                    n_head,
+                                    gpu_attn.n_head_kv,
+                                    head_dim_k,
+                                    attn_start,
+                                    end_pos,
+                                    gpu_attn.kv_capacity,
+                                    attn_scale,
+                                    0.0,
+                                    false,
+                                )?;
+                            } else {
+                                batch.encode_flash_attn_decode_f16(
+                                    &pf.q,
+                                    t * q_dim * f32_bytes,
+                                    k_cache,
+                                    0,
+                                    v_cache,
+                                    0,
+                                    &pf.attn_out,
+                                    t * q_dim * f32_bytes,
+                                    n_head,
+                                    gpu_attn.n_head_kv,
+                                    head_dim_k,
+                                    attn_start,
+                                    end_pos,
+                                    gpu_attn.kv_capacity,
+                                    attn_scale,
+                                    0.0,
+                                    false,
+                                )?;
                             }
                         }
                         batch.memory_barrier()?;
@@ -5477,130 +5673,124 @@ impl NativeLfm3Engine {
                             let pos = start_pos + t;
                             let end_pos = pos + 1;
                             let attn_start = end_pos.saturating_sub(gpu_attn.kv_capacity);
-                            match metal_kv_prec {
-                                Lfm3MetalKvPrecision::TurboQuantK3V2 => {
-                                    batch.encode_lfm3_qkv_prep_and_kv_write_turboquant_k3v2(
-                                        &pf.q,
-                                        t * q_dim * f32_bytes,
-                                        &pf.k,
-                                        t * kv_dim * f32_bytes,
-                                        &pf.v,
-                                        t * kv_dim * f32_bytes,
-                                        weight_region,
-                                        attn.attn_q_norm_ref.byte_offset,
-                                        attn.attn_q_norm_ref.qtype,
-                                        attn.attn_k_norm_ref.byte_offset,
-                                        attn.attn_k_norm_ref.qtype,
-                                        inv_freq_buf,
-                                        0,
-                                        k_cache,
-                                        0,
-                                        v_cache,
-                                        0,
-                                        n_head,
-                                        gpu_attn.n_head_kv,
-                                        head_dim_k,
-                                        rope_dim,
-                                        pos,
-                                        gpu_attn.kv_capacity,
-                                        rms_eps,
-                                    )?;
-                                }
-                                Lfm3MetalKvPrecision::RotatedQ4_0 | Lfm3MetalKvPrecision::F16 => {
-                                    batch.encode_lfm3_qkv_prep_and_kv_write(
-                                        &pf.q,
-                                        t * q_dim * f32_bytes,
-                                        &pf.k,
-                                        t * kv_dim * f32_bytes,
-                                        &pf.v,
-                                        t * kv_dim * f32_bytes,
-                                        weight_region,
-                                        attn.attn_q_norm_ref.byte_offset,
-                                        attn.attn_q_norm_ref.qtype,
-                                        attn.attn_k_norm_ref.byte_offset,
-                                        attn.attn_k_norm_ref.qtype,
-                                        inv_freq_buf,
-                                        0,
-                                        k_cache,
-                                        0,
-                                        v_cache,
-                                        0,
-                                        n_head,
-                                        gpu_attn.n_head_kv,
-                                        head_dim_k,
-                                        rope_dim,
-                                        pos,
-                                        gpu_attn.kv_capacity,
-                                        rms_eps,
-                                        metal_kv_prec == Lfm3MetalKvPrecision::RotatedQ4_0,
-                                    )?;
-                                }
+                            if metal_kv_prec == Lfm3MetalKvPrecision::TurboQuantK3V2 {
+                                batch.encode_lfm3_qkv_prep_and_kv_write_turboquant_k3v2(
+                                    &pf.q,
+                                    t * q_dim * f32_bytes,
+                                    &pf.k,
+                                    t * kv_dim * f32_bytes,
+                                    &pf.v,
+                                    t * kv_dim * f32_bytes,
+                                    weight_region,
+                                    attn.attn_q_norm_ref.byte_offset,
+                                    attn.attn_q_norm_ref.qtype,
+                                    attn.attn_k_norm_ref.byte_offset,
+                                    attn.attn_k_norm_ref.qtype,
+                                    inv_freq_buf,
+                                    0,
+                                    k_cache,
+                                    0,
+                                    v_cache,
+                                    0,
+                                    n_head,
+                                    gpu_attn.n_head_kv,
+                                    head_dim_k,
+                                    rope_dim,
+                                    pos,
+                                    gpu_attn.kv_capacity,
+                                    rms_eps,
+                                )?;
+                            } else {
+                                batch.encode_lfm3_qkv_prep_and_kv_write_precision(
+                                    kv_prec,
+                                    &pf.q,
+                                    t * q_dim * f32_bytes,
+                                    &pf.k,
+                                    t * kv_dim * f32_bytes,
+                                    &pf.v,
+                                    t * kv_dim * f32_bytes,
+                                    weight_region,
+                                    attn.attn_q_norm_ref.byte_offset,
+                                    attn.attn_q_norm_ref.qtype,
+                                    attn.attn_k_norm_ref.byte_offset,
+                                    attn.attn_k_norm_ref.qtype,
+                                    inv_freq_buf,
+                                    0,
+                                    k_cache,
+                                    0,
+                                    v_cache,
+                                    0,
+                                    n_head,
+                                    gpu_attn.n_head_kv,
+                                    head_dim_k,
+                                    rope_dim,
+                                    pos,
+                                    gpu_attn.kv_capacity,
+                                    rms_eps,
+                                )?;
                             }
                             batch.memory_barrier()?;
-                            match metal_kv_prec {
-                                Lfm3MetalKvPrecision::TurboQuantK3V2 => {
-                                    batch.encode_flash_attn_decode_turboquant_k3v2(
-                                        &pf.q,
-                                        t * q_dim * f32_bytes,
-                                        k_cache,
-                                        0,
-                                        v_cache,
-                                        0,
-                                        &pf.attn_out,
-                                        t * q_dim * f32_bytes,
-                                        n_head,
-                                        gpu_attn.n_head_kv,
-                                        head_dim_k,
-                                        attn_start,
-                                        end_pos,
-                                        gpu_attn.kv_capacity,
-                                        attn_scale,
-                                        0.0,
-                                        false,
-                                    )?;
-                                }
-                                Lfm3MetalKvPrecision::RotatedQ4_0 => {
-                                    batch.encode_flash_attn_decode_q4_rot(
-                                        &pf.q,
-                                        t * q_dim * f32_bytes,
-                                        k_cache,
-                                        0,
-                                        v_cache,
-                                        0,
-                                        &pf.attn_out,
-                                        t * q_dim * f32_bytes,
-                                        n_head,
-                                        gpu_attn.n_head_kv,
-                                        head_dim_k,
-                                        attn_start,
-                                        end_pos,
-                                        gpu_attn.kv_capacity,
-                                        attn_scale,
-                                        0.0,
-                                        false,
-                                    )?;
-                                }
-                                Lfm3MetalKvPrecision::F16 => {
-                                    batch.encode_flash_attn_decode_f16(
-                                        &pf.q,
-                                        t * q_dim * f32_bytes,
-                                        k_cache,
-                                        0,
-                                        v_cache,
-                                        0,
-                                        &pf.attn_out,
-                                        t * q_dim * f32_bytes,
-                                        n_head,
-                                        gpu_attn.n_head_kv,
-                                        head_dim_k,
-                                        attn_start,
-                                        end_pos,
-                                        gpu_attn.kv_capacity,
-                                        attn_scale,
-                                        0.0,
-                                        false,
-                                    )?;
-                                }
+                            if metal_kv_prec == Lfm3MetalKvPrecision::TurboQuantK3V2 {
+                                batch.encode_flash_attn_decode_turboquant_k3v2(
+                                    &pf.q,
+                                    t * q_dim * f32_bytes,
+                                    k_cache,
+                                    0,
+                                    v_cache,
+                                    0,
+                                    &pf.attn_out,
+                                    t * q_dim * f32_bytes,
+                                    n_head,
+                                    gpu_attn.n_head_kv,
+                                    head_dim_k,
+                                    attn_start,
+                                    end_pos,
+                                    gpu_attn.kv_capacity,
+                                    attn_scale,
+                                    0.0,
+                                    false,
+                                )?;
+                            } else if is_compressed {
+                                batch.encode_flash_attn_decode_compressed(
+                                    kv_prec,
+                                    &pf.q,
+                                    t * q_dim * f32_bytes,
+                                    k_cache,
+                                    0,
+                                    v_cache,
+                                    0,
+                                    &pf.attn_out,
+                                    t * q_dim * f32_bytes,
+                                    n_head,
+                                    gpu_attn.n_head_kv,
+                                    head_dim_k,
+                                    attn_start,
+                                    end_pos,
+                                    gpu_attn.kv_capacity,
+                                    attn_scale,
+                                    0.0,
+                                    false,
+                                )?;
+                            } else {
+                                batch.encode_flash_attn_decode_f16(
+                                    &pf.q,
+                                    t * q_dim * f32_bytes,
+                                    k_cache,
+                                    0,
+                                    v_cache,
+                                    0,
+                                    &pf.attn_out,
+                                    t * q_dim * f32_bytes,
+                                    n_head,
+                                    gpu_attn.n_head_kv,
+                                    head_dim_k,
+                                    attn_start,
+                                    end_pos,
+                                    gpu_attn.kv_capacity,
+                                    attn_scale,
+                                    0.0,
+                                    false,
+                                )?;
                             }
                             batch.memory_barrier()?;
                         }
@@ -5776,11 +5966,12 @@ impl NativeLfm3Engine {
         // 4. ONE GPU synchronization for the entire B-token prefill chunk.
         batch.commit_and_wait()?;
 
-        for (l, new_cur) in next_sc_cursors {
+        for &(l, new_cur) in &next_sc_cursors {
             if let Lfm3MetalLayerState::ShortConv(gpu_sc) = &mut md.layers[l] {
                 gpu_sc.cursor = new_cur;
             }
         }
+        self.scratch.next_sc_cursors = next_sc_cursors;
         md.record_written_pos(start_pos + batch_size - 1);
 
         if compute_last_logits {
@@ -5801,12 +5992,27 @@ impl NativeLfm3Engine {
         start_pos: usize,
         compute_last_logits: bool,
     ) -> Result<()> {
-        if self.metal_single_cb.is_some() {
-            return self.forward_prefill_chunk_metal_single_cb(
-                tokens,
-                start_pos,
-                compute_last_logits,
-            );
+        if self.uses_metal_single_cb() {
+            match self.forward_prefill_chunk_metal_single_cb(tokens, start_pos, compute_last_logits)
+            {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if let Some(gpu) = &self.gpu {
+                        gpu.latch_runtime_fallback();
+                    }
+                    self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    self.gpu_dispatches_any = false;
+                    self.metal_single_cb = None;
+                    tracing::warn!(
+                        start_pos,
+                        error = %err,
+                        "LFM3 Metal single-CB prefill failed; latching CPU SIMD fallback"
+                    );
+                    if start_pos > 0 {
+                        return Err(err);
+                    }
+                }
+            }
         }
         let batch_size = tokens.len();
         ensure!(
@@ -5849,7 +6055,7 @@ impl NativeLfm3Engine {
         let attn_scale = 1.0f32 / (head_dim_k as f32).sqrt();
         let isa = self.cpu_isa;
         let num_threads = self.pool.num_threads;
-        let gpu = if self.gpu_dispatches_any {
+        let gpu = if self.gpu_dispatches_any && !self.gpu_runtime_fallback.load(Ordering::Acquire) {
             self.gpu.as_ref()
         } else {
             None
@@ -5865,19 +6071,30 @@ impl NativeLfm3Engine {
             dequantize_row(self.token_embd.qtype, emb_row, dst)?;
         }
 
-        // Precompute NeoX RoPE cos/sin for all B token positions.
+        // Precompute/cache NeoX RoPE cos/sin for all B token positions.
         for t in 0..batch_size {
-            let pos_f = (start_pos + t) as f64;
+            let pos = start_pos + t;
+            let pos_f = pos as f64;
             let off = t * half_rope;
-            for (i, &inv_f) in self.inv_freq_swa.iter().enumerate() {
-                let (s, c) = (pos_f * inv_f).sin_cos();
-                self.prefill_scratch.rope_sin_swa[off + i] = s as f32;
-                self.prefill_scratch.rope_cos_swa[off + i] = c as f32;
+            if !self
+                .rope_cache_swa
+                .ensure_pos_standard(pos, &self.inv_freq_swa)
+            {
+                for (i, &inv_f) in self.inv_freq_swa.iter().enumerate() {
+                    let (s, c) = (pos_f * inv_f).sin_cos();
+                    self.prefill_scratch.rope_sin_swa[off + i] = s as f32;
+                    self.prefill_scratch.rope_cos_swa[off + i] = c as f32;
+                }
             }
-            for (i, &inv_f) in self.inv_freq_full.iter().enumerate() {
-                let (s, c) = (pos_f * inv_f).sin_cos();
-                self.prefill_scratch.rope_sin_full[off + i] = s as f32;
-                self.prefill_scratch.rope_cos_full[off + i] = c as f32;
+            if !self
+                .rope_cache_full
+                .ensure_pos_standard(pos, &self.inv_freq_full)
+            {
+                for (i, &inv_f) in self.inv_freq_full.iter().enumerate() {
+                    let (s, c) = (pos_f * inv_f).sin_cos();
+                    self.prefill_scratch.rope_sin_full[off + i] = s as f32;
+                    self.prefill_scratch.rope_cos_full[off + i] = c as f32;
+                }
             }
         }
 
@@ -5920,6 +6137,8 @@ impl NativeLfm3Engine {
                             ) {
                                 Ok(()) => in_proj_ran_gpu = true,
                                 Err(err) => {
+                                    exec.latch_runtime_fallback();
+                                    self.gpu_runtime_fallback.store(true, Ordering::Release);
                                     tracing::warn!(
                                         layer = l,
                                         batch_size,
@@ -5982,6 +6201,8 @@ impl NativeLfm3Engine {
                             ) {
                                 Ok(()) => out_proj_ran_gpu = true,
                                 Err(err) => {
+                                    exec.latch_runtime_fallback();
+                                    self.gpu_runtime_fallback.store(true, Ordering::Release);
                                     tracing::warn!(
                                         layer = l,
                                         batch_size,
@@ -6035,6 +6256,8 @@ impl NativeLfm3Engine {
                             ) {
                                 Ok(()) => qkvg_ran_gpu = true,
                                 Err(err) => {
+                                    exec.latch_runtime_fallback();
+                                    self.gpu_runtime_fallback.store(true, Ordering::Release);
                                     tracing::warn!(
                                         layer = l,
                                         batch_size,
@@ -6111,25 +6334,38 @@ impl NativeLfm3Engine {
                         let pos_f = pos as f64;
                         let r_off = t * half_rope;
                         let (rope_cos, rope_sin): (&[f32], &[f32]) = if attn.is_swa {
-                            (
+                            self.rope_cache_swa.get(pos).unwrap_or((
                                 &self.prefill_scratch.rope_cos_swa[r_off..r_off + half_rope],
                                 &self.prefill_scratch.rope_sin_swa[r_off..r_off + half_rope],
-                            )
+                            ))
                         } else if let Some(custom_inv) = &attn.custom_inv_freq {
-                            for (i, &inv_f) in custom_inv.iter().enumerate() {
-                                let (s, c) = (pos_f * inv_f).sin_cos();
-                                self.scratch.rope_sin_custom[i] = s as f32;
-                                self.scratch.rope_cos_custom[i] = c as f32;
+                            let cached = self.rope_cache_custom[l]
+                                .as_mut()
+                                .is_some_and(|c| c.ensure_pos_standard(pos, custom_inv));
+                            if cached {
+                                self.rope_cache_custom[l]
+                                    .as_ref()
+                                    .and_then(|c| c.get(pos))
+                                    .unwrap_or((
+                                        &self.scratch.rope_cos_custom[..],
+                                        &self.scratch.rope_sin_custom[..],
+                                    ))
+                            } else {
+                                for (i, &inv_f) in custom_inv.iter().enumerate() {
+                                    let (s, c) = (pos_f * inv_f).sin_cos();
+                                    self.scratch.rope_sin_custom[i] = s as f32;
+                                    self.scratch.rope_cos_custom[i] = c as f32;
+                                }
+                                (
+                                    &self.scratch.rope_cos_custom[..],
+                                    &self.scratch.rope_sin_custom[..],
+                                )
                             }
-                            (
-                                &self.scratch.rope_cos_custom[..],
-                                &self.scratch.rope_sin_custom[..],
-                            )
                         } else {
-                            (
+                            self.rope_cache_full.get(pos).unwrap_or((
                                 &self.prefill_scratch.rope_cos_full[r_off..r_off + half_rope],
                                 &self.prefill_scratch.rope_sin_full[r_off..r_off + half_rope],
-                            )
+                            ))
                         };
 
                         let q_t = &mut self.prefill_scratch.q[t * q_dim..(t + 1) * q_dim];
@@ -6196,6 +6432,8 @@ impl NativeLfm3Engine {
                             ) {
                                 Ok(()) => attn_out_ran_gpu = true,
                                 Err(err) => {
+                                    exec.latch_runtime_fallback();
+                                    self.gpu_runtime_fallback.store(true, Ordering::Release);
                                     tracing::warn!(
                                         layer = l,
                                         batch_size,
@@ -6263,6 +6501,8 @@ impl NativeLfm3Engine {
                     ) {
                         Ok(()) => ffn_ran_gpu = true,
                         Err(err) => {
+                            exec.latch_runtime_fallback();
+                            self.gpu_runtime_fallback.store(true, Ordering::Release);
                             tracing::warn!(
                                 layer = l,
                                 batch_size,
@@ -6400,7 +6640,12 @@ impl NativeLfm3Engine {
     /// Detect a leading ChatML system-turn prefix boundary (`...<|im_end|>\n` or
     /// `...<|im_end|>`) verified against `prompt_ids` so Turn 1 captures a
     /// lightweight checkpoint right after the shared system prompt.
-    fn find_system_prefix_boundary(&self, prompt: &str, prompt_ids: &[u32]) -> Option<usize> {
+    fn find_system_prefix_boundary(
+        &self,
+        prompt: &str,
+        prompt_ids: &[u32],
+        boundaries: Option<&[TokenBoundary]>,
+    ) -> Option<usize> {
         let sys_tag = "<|im_start|>system\n";
         let end_tag = "<|im_end|>";
         let sys_start = prompt.find(sys_tag)?;
@@ -6414,6 +6659,20 @@ impl NativeLfm3Engine {
         };
         if boundary_byte >= prompt.len() {
             return None;
+        }
+        if let Some(b_list) = boundaries {
+            if let Some(exact) = b_list.iter().find(|b| b.byte_end == boundary_byte) {
+                return (exact.token_len > 0 && exact.token_len < prompt_ids.len())
+                    .then_some(exact.token_len);
+            }
+            // Fast O(log N) ChatML case: `<|im_end|>` ends at `after_end`, followed by `\n`
+            // and immediately another special token (e.g. `<|im_start|>`) at `boundary_byte`.
+            if let Some(next_b) = b_list.iter().find(|b| b.byte_start == boundary_byte) {
+                let len = next_b.token_len.saturating_sub(1);
+                if len > 0 && len < prompt_ids.len() {
+                    return Some(len);
+                }
+            }
         }
         let sys_ids = self.tokenizer.encode(&prompt[..boundary_byte]);
         if !sys_ids.is_empty()
@@ -6590,7 +6849,19 @@ impl NativeLfm3Engine {
         on_piece: &mut dyn FnMut(&str) -> bool,
         mut logit_mask: Option<Lfm3LogitMask<'_>>,
     ) -> Result<(NativeStreamResult, usize)> {
-        let prompt_ids = self.tokenizer.encode(prompt);
+        let (prompt_ids, new_token_cache) = if reuse_prefix {
+            let prev = if !self.cached_prompt_tokens.is_empty()
+                && !self.token_cache.prompt_text.is_empty()
+            {
+                Some((&self.token_cache, self.cached_prompt_tokens.as_slice()))
+            } else {
+                None
+            };
+            let (ids, state, _) = self.tokenizer.encode_incremental(prompt, prev);
+            (ids, Some(state))
+        } else {
+            (self.tokenizer.encode(prompt), None)
+        };
         ensure!(!prompt_ids.is_empty(), "prompt encoded to zero tokens");
         ensure!(
             prompt_ids.len() <= self.config.max_context,
@@ -6614,7 +6885,11 @@ impl NativeLfm3Engine {
         let prefill_start = Instant::now();
         if reuse_len < prompt_tokens {
             let sys_boundary = self
-                .find_system_prefix_boundary(prompt, &prompt_ids)
+                .find_system_prefix_boundary(
+                    prompt,
+                    &prompt_ids,
+                    new_token_cache.as_ref().map(|s| s.boundaries.as_slice()),
+                )
                 .filter(|&b| b > reuse_len && b < prompt_tokens);
 
             if let Some(sys_len) = sys_boundary {
@@ -6651,6 +6926,9 @@ impl NativeLfm3Engine {
                 self.record_prefix_checkpoint();
             }
         }
+        if let Some(state) = new_token_cache {
+            self.token_cache = state;
+        }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         let prefilled_tokens = prompt_tokens.saturating_sub(reuse_len);
         let prompt_tps = if prefilled_tokens > 0 && prefill_ms > 0.0 {
@@ -6683,7 +6961,14 @@ impl NativeLfm3Engine {
             // Masked logits must not be replayed as unmasked cached logits on exact-prompt Case 0.
             self.logits_seq_len = None;
         }
-        let mut next_tok = sample_logits(&self.scratch.logits, temperature, top_k, top_p, &mut rng);
+        let mut next_tok = sample_logits_with_scratch(
+            &self.scratch.logits,
+            temperature,
+            top_k,
+            top_p,
+            &mut rng,
+            &mut self.scratch.sampling,
+        );
         let mut pos = prompt_tokens;
         let mut decoded_bytes: Vec<u8> = Vec::with_capacity(max_tokens * 4);
         let mut emitted_bytes = 0usize;
@@ -6722,7 +7007,14 @@ impl NativeLfm3Engine {
                 mask(&mut self.scratch.logits, Some(next_tok));
                 self.logits_seq_len = None;
             }
-            next_tok = sample_logits(&self.scratch.logits, temperature, top_k, top_p, &mut rng);
+            next_tok = sample_logits_with_scratch(
+                &self.scratch.logits,
+                temperature,
+                top_k,
+                top_p,
+                &mut rng,
+                &mut self.scratch.sampling,
+            );
         }
 
         if finish_reason != "cancelled" && emitted_bytes < decoded_bytes.len() {
@@ -6949,34 +7241,7 @@ fn emit_utf8_chunks(
     true
 }
 
-/// Deterministic 64-bit SplitMix64 PRNG (zero external dependencies, bit-identical
-/// across platforms).
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
-        }
-    }
-
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    #[inline]
-    fn next_f32(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32) * (1.0 / ((1u64 << 24) as f32))
-    }
-}
-
+#[cfg(test)]
 fn sample_logits(
     logits: &[f32],
     temperature: f32,
@@ -6984,91 +7249,8 @@ fn sample_logits(
     top_p: f32,
     rng: &mut SplitMix64,
 ) -> u32 {
-    if temperature <= 0.0 || !temperature.is_finite() {
-        let mut best_id = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (idx, &val) in logits.iter().enumerate() {
-            if val > best_val {
-                best_val = val;
-                best_id = idx;
-            }
-        }
-        return best_id as u32;
-    }
-
-    let inv_temp = 1.0 / temperature;
-    let mut candidates: Vec<(usize, f32)> = logits
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &v)| {
-            if v.is_finite() {
-                Some((i, v * inv_temp))
-            } else {
-                None
-            }
-        })
-        .collect();
-    if candidates.is_empty() {
-        return 0;
-    }
-
-    let k = if top_k > 0 && top_k < candidates.len() {
-        top_k
-    } else {
-        candidates.len()
-    };
-    if k < candidates.len() {
-        candidates.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-        candidates.truncate(k);
-    }
-    candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-
-    let max_l = candidates[0].1;
-    let mut prob_sum = 0.0f32;
-    for (_, score) in &mut candidates {
-        let p = (*score - max_l).exp();
-        *score = p;
-        prob_sum += p;
-    }
-    if prob_sum <= 0.0 || !prob_sum.is_finite() {
-        return candidates[0].0 as u32;
-    }
-
-    let inv_sum = 1.0 / prob_sum;
-    for (_, p) in &mut candidates {
-        *p *= inv_sum;
-    }
-
-    let clamped_p = top_p.clamp(1e-6, 1.0);
-    if clamped_p < 1.0 {
-        let mut cum = 0.0f32;
-        let mut keep = 1usize;
-        for (idx, &(_, p)) in candidates.iter().enumerate() {
-            cum += p;
-            keep = idx + 1;
-            if cum >= clamped_p {
-                break;
-            }
-        }
-        candidates.truncate(keep);
-        let renorm: f32 = candidates.iter().map(|&(_, p)| p).sum();
-        if renorm > 0.0 {
-            let inv_r = 1.0 / renorm;
-            for (_, p) in &mut candidates {
-                *p *= inv_r;
-            }
-        }
-    }
-
-    let u = rng.next_f32();
-    let mut cdf = 0.0f32;
-    for &(id, p) in &candidates {
-        cdf += p;
-        if u < cdf {
-            return id as u32;
-        }
-    }
-    candidates[candidates.len() - 1].0 as u32
+    let mut scratch = SamplingScratch::new();
+    sample_logits_with_scratch(logits, temperature, top_k, top_p, rng, &mut scratch)
 }
 
 // ============================================================================
@@ -9164,6 +9346,22 @@ mod tests {
                 .map(Lfm3MetalKvPrecision::as_kv_precision),
             Some(KvPrecision::RotatedQ4_0)
         );
+        for prec in [
+            KvPrecision::GsqQ4_0,
+            KvPrecision::RotatedQ4K2V,
+            KvPrecision::RotatedQ2_0,
+        ] {
+            assert_eq!(
+                Lfm3MetalKvPrecision::resolve(Some(prec), prec)
+                    .map(Lfm3MetalKvPrecision::as_kv_precision),
+                Some(prec)
+            );
+            assert_eq!(
+                Lfm3MetalKvPrecision::resolve(None, prec)
+                    .map(Lfm3MetalKvPrecision::as_kv_precision),
+                Some(prec)
+            );
+        }
 
         // Verify micro-LFM3 (head_dim=8):
         // 1. CPU F16 vs Metal single-CB F16 match token-for-token.
@@ -9662,6 +9860,95 @@ mod tests {
                     "Metal single-CB ({precision}) Turn 2B continuation diverged from cold"
                 );
                 assert_eq!(warm_2b.text, cold_2b.text);
+            }
+        }
+    }
+
+    #[test]
+    fn lfm3_rope_cache_custom_freq_bits_and_stochastic_sampling_parity() {
+        let bytes = build_micro_lfm3_gguf(true, true).raw_bytes().to_vec();
+        let mut warm = NativeLfm3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(bytes.clone()).unwrap(),
+            64,
+            Some(KvPrecision::F32),
+            "lfm3-warm".to_string(),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_METAL_MIN_BATCH_OPS,
+        )
+        .unwrap();
+        let mut cold = NativeLfm3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(bytes).unwrap(),
+            64,
+            Some(KvPrecision::F32),
+            "lfm3-cold".to_string(),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_METAL_MIN_BATCH_OPS,
+        )
+        .unwrap();
+
+        let sys = NativeChatMessage::new("system", "You are concise.");
+        let turn1 =
+            warm.format_chat_prompt(&[sys.clone(), NativeChatMessage::new("user", "hi")], None);
+        let turn2 =
+            warm.format_chat_prompt(&[sys, NativeChatMessage::new("user", "hello again")], None);
+
+        let (r1, _) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut warm,
+            &turn1,
+            5,
+            0.75,
+            8,
+            0.92,
+            123,
+            &mut |_| true,
+        )
+        .unwrap();
+        assert!(r1.prompt_tokens > 0);
+        let cap = warm.scratch.sampling.candidates.capacity();
+        assert!(cap >= warm.config().vocab_size);
+
+        let (warm_r2, reused) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut warm,
+            &turn2,
+            5,
+            0.75,
+            8,
+            0.92,
+            123,
+            &mut |_| true,
+        )
+        .unwrap();
+        assert!(reused > 0);
+        assert_eq!(warm.scratch.sampling.candidates.capacity(), cap);
+        let cold_r2 = NativeCausalModel::generate_streaming(
+            &mut cold,
+            &turn2,
+            5,
+            0.75,
+            8,
+            0.92,
+            123,
+            &mut |_| true,
+        )
+        .unwrap();
+        assert_eq!(warm_r2.token_ids, cold_r2.token_ids);
+
+        // Verify SWA, full, and custom per-layer RoPE caches match inline sin_cos() bits.
+        for pos in 0..8usize {
+            let pos_f = pos as f64;
+            if let Some((cos, sin)) = warm.rope_cache_swa.get(pos) {
+                for (i, &inv_f) in warm.inv_freq_swa.iter().enumerate() {
+                    let (s, c) = (pos_f * inv_f).sin_cos();
+                    assert_eq!(cos[i].to_bits(), (c as f32).to_bits());
+                    assert_eq!(sin[i].to_bits(), (s as f32).to_bits());
+                }
+            }
+            if let Some((cos, sin)) = warm.rope_cache_full.get(pos) {
+                for (i, &inv_f) in warm.inv_freq_full.iter().enumerate() {
+                    let (s, c) = (pos_f * inv_f).sin_cos();
+                    assert_eq!(cos[i].to_bits(), (c as f32).to_bits());
+                    assert_eq!(sin[i].to_bits(), (s as f32).to_bits());
+                }
             }
         }
     }

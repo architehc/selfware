@@ -116,14 +116,13 @@ pub struct StreamingToolCallProbe {
 /// exposes this route; other OpenAI-compatible backends 404 on it).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ServerInfo {
-    /// Server context window in tokens
-    /// (`max_total_num_tokens` / `max_model_len` / `context_length`).
+    /// Per-request server context window in tokens (`max_model_len` / `context_length`).
+    /// Never populated from `max_total_num_tokens` (which is the shared KV-cache pool).
     pub context_length: Option<u64>,
-    /// Which `/get_server_info` key `context_length` came from. SGLang's
-    /// `max_total_num_tokens` is the KV-cache token POOL shared by all
-    /// requests, not the per-request window `/models` reports — the two
-    /// disagree (0.9.1: 735,153 vs 1,000,000 on one screen, unlabelled).
+    /// Which `/get_server_info` key `context_length` came from (`max_model_len` or `context_length`).
     pub context_source: Option<&'static str>,
+    /// Shared KV-cache token pool across all concurrent requests (`max_total_num_tokens`).
+    pub kv_pool_tokens: Option<u64>,
     /// Concurrent request/stream limit
     /// (`max_running_requests` / `max_streams` / `max_concurrent_requests`).
     pub max_streams: Option<u64>,
@@ -1759,14 +1758,15 @@ fn parse_server_info(body: &str) -> ServerInfo {
     let Some(obj) = json.as_object() else {
         return ServerInfo::default();
     };
-    const CONTEXT_KEYS: [&str; 3] = ["max_total_num_tokens", "max_model_len", "context_length"];
-    let context_source = CONTEXT_KEYS
+    const WINDOW_KEYS: [&str; 2] = ["max_model_len", "context_length"];
+    let context_source = WINDOW_KEYS
         .iter()
         .copied()
         .find(|k| obj.get(*k).and_then(|v| v.as_u64()).is_some());
     ServerInfo {
-        context_length: first_u64(obj, &CONTEXT_KEYS),
+        context_length: first_u64(obj, &WINDOW_KEYS),
         context_source,
+        kv_pool_tokens: obj.get("max_total_num_tokens").and_then(|v| v.as_u64()),
         max_streams: first_u64(
             obj,
             &[
@@ -1836,7 +1836,7 @@ fn server_capacity_checks(
 ) -> Vec<(String, DoctorCheckStatus, String, Option<String>)> {
     let mut rows = Vec::new();
 
-    // Server context window vs configured context_length.
+    // Per-request server context window vs configured context_length.
     if let Some(server_ctx) = info.context_length {
         let server_ctx = server_ctx as usize;
         let source = server_context_source_label(info.context_source);
@@ -1863,6 +1863,29 @@ fn server_capacity_checks(
                     config.context_length
                 ),
                 None,
+            ));
+        }
+    }
+
+    // Shared KV-cache token pool (`max_total_num_tokens`): warn only when the
+    // entire pool cannot even hold a single configured `context_length` request;
+    // never emit a green "server context window" badge for the shared pool.
+    if let Some(pool_tokens) = info.kv_pool_tokens {
+        let pool_tokens = pool_tokens as usize;
+        let pool_source = server_context_source_label(Some("max_total_num_tokens"));
+        if pool_tokens < config.context_length {
+            rows.push((
+                "server KV-cache token pool (get_server_info)".to_string(),
+                DoctorCheckStatus::Warning,
+                format!(
+                    "server KV-cache pool {pool_tokens} tokens {pool_source} < configured context_length {}",
+                    config.context_length
+                ),
+                Some(
+                    "Raise the server's KV-cache pool (`--mem-fraction-static` / `--max-total-tokens`) or lower selfware.toml\n\
+                     context_length so a full request fits inside the KV pool."
+                        .to_string(),
+                ),
             ));
         }
     }
@@ -2037,11 +2060,7 @@ async fn fetch_llama_props_n_ctx(
         return None;
     }
     let json = resp.json::<Value>().await.ok()?;
-    json.get("default_generation_settings")
-        .and_then(|s| s.get("n_ctx"))
-        .or_else(|| json.get("n_ctx"))
-        .and_then(|v| v.as_u64())
-        .filter(|&v| v > 0)
+    crate::boot::model::extract_llama_props_n_ctx(&json).map(|v| v as u64)
 }
 
 /// Try to identify the backend purely from response headers / body contents,
@@ -2090,6 +2109,17 @@ fn detect_backend_from_headers(header_blob: &str, models_body: &Value) -> Option
     None
 }
 
+impl ModelInfo {
+    /// Training context metadata (`meta.n_ctx_train`), kept separate from active
+    /// served per-request `max_model_len` / `/props` `n_ctx`.
+    pub fn n_ctx_train(&self) -> Option<u64> {
+        self.raw
+            .get("meta")
+            .and_then(|m| m.get("n_ctx_train"))
+            .and_then(|v| v.as_u64())
+    }
+}
+
 fn parse_models(body: &Value) -> Vec<ModelInfo> {
     let mut models = Vec::new();
     if crate::boot::model::is_stub_json_value(body) {
@@ -2107,14 +2137,15 @@ fn parse_models(body: &Value) -> Vec<ModelInfo> {
                 .unwrap_or("unknown")
                 .to_string();
 
-            // Try various fields for context length (including llama.cpp /v1/models meta.n_ctx)
+            // Active per-request context window only (`max_model_len`, `context_length`,
+            // `meta.n_ctx`, `max_tokens`); never treat `meta.n_ctx_train` as live capacity.
             let max_model_len = item
                 .get("max_model_len")
                 .and_then(|v| v.as_u64())
                 .or_else(|| item.get("context_length").and_then(|v| v.as_u64()))
                 .or_else(|| {
                     item.get("meta")
-                        .and_then(|m| m.get("n_ctx").or_else(|| m.get("n_ctx_train")))
+                        .and_then(|m| m.get("n_ctx"))
                         .and_then(|v| v.as_u64())
                 })
                 .or_else(|| item.get("max_tokens").and_then(|v| v.as_u64()));
@@ -2395,6 +2426,12 @@ fn analyse_model(det: &DetectionResult, config: &Config) {
             } else {
                 println!("  {} Context length is sufficient", "ok".green().bold());
             }
+        } else if let Some(train_ctx) = model.n_ctx_train() {
+            println!(
+                "  {} Model training window metadata (n_ctx_train): {} tokens (active server n_ctx not verified; `/props` unavailable)",
+                "--".dimmed(),
+                train_ctx.to_string().bright_white()
+            );
         } else {
             println!(
                 "  {} Could not determine context length from model info",
@@ -3041,6 +3078,11 @@ fn print_recommendations(
     let ctx_str = model_info
         .and_then(|m| m.max_model_len)
         .map(|l| format!("{} tokens", l))
+        .or_else(|| {
+            model_info
+                .and_then(ModelInfo::n_ctx_train)
+                .map(|t| format!("unknown (n_ctx_train={t})"))
+        })
         .unwrap_or_else(|| "unknown".to_string());
 
     let backend_str = det.backend.to_string();

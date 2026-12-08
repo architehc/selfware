@@ -1,0 +1,247 @@
+# =============================================================================
+# Selfware Multi-OS CLI, MCP & PTY Chat Matrix Dockerfile
+# =============================================================================
+# Validates Selfware across 4 distinct Linux OS distributions and 2 C runtimes:
+#   - debian-12    (Debian Bookworm, apt, glibc 2.36)
+#   - ubuntu-24.04 (Ubuntu Noble LTS, apt, glibc 2.39)
+#   - fedora-41    (Fedora / RHEL family, dnf, glibc 2.40, /lib64)
+#   - alpine-3.21  (Alpine Linux, apk, musl libc, BusyBox /bin/sh — no bash)
+#
+# Usage:
+#   ./tests/run_docker_os_matrix.sh
+#   ./tests/run_docker_os_matrix.sh --os ubuntu-24.04 --os alpine-3.21
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Stage 1A: Shared glibc Builder (Debian 12 Bookworm baseline, glibc 2.36)
+# -----------------------------------------------------------------------------
+FROM rust:1.95-bookworm AS glibc-builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    libssl-dev \
+    cmake \
+    libdbus-1-dev \
+    libxcb1-dev \
+    libxcb-randr0-dev \
+    libxcb-shm0-dev \
+    libxcb-composite0-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY crates/selfware-mobile/Cargo.toml ./crates/selfware-mobile/Cargo.toml
+
+RUN mkdir -p src/bin crates/selfware-mobile/src system_tests experiments/context_select experiments/tool_verify benches tests/unit tests/integration && \
+    echo "fn main() {}" > src/main.rs && \
+    echo "// dummy lib" > src/lib.rs && \
+    echo "fn main() {}" > crates/selfware-mobile/build.rs && \
+    echo "// dummy mobile lib" > crates/selfware-mobile/src/lib.rs && \
+    echo "fn main() {}" > src/bin/vlm_gen_fixtures.rs && \
+    echo "fn main() {}" > src/bin/vlm_bench_run.rs && \
+    echo "fn main() {}" > system_tests/computer_control_test.rs && \
+    echo "fn main() {}" > experiments/context_select/main.rs && \
+    echo "fn main() {}" > experiments/tool_verify/main.rs && \
+    echo "fn main() {}" > benches/vlm_benchmark.rs && \
+    echo "fn main() {}" > benches/subagent_harness.rs && \
+    echo "fn main() {}" > benches/paste_input.rs && \
+    echo "fn main() {}" > benches/orchestrator_lifecycle.rs && \
+    echo "fn main() {}" > benches/native_engine.rs && \
+    echo "fn main() {}" > tests/visual_e2e.rs && \
+    echo "" > tests/unit/mod.rs && \
+    echo "" > tests/integration/mod.rs
+
+RUN cargo build --release && rm -rf src benches tests system_tests experiments crates
+
+COPY src ./src
+COPY crates ./crates
+COPY scripts ./scripts
+COPY tests ./tests
+COPY benches ./benches
+COPY examples ./examples
+COPY templates ./templates
+COPY formal ./formal
+COPY workflows ./workflows
+COPY selfware.example.toml ./
+COPY selfware-qa-schema.yaml ./selfware-qa-schema.yaml
+
+ARG SELFWARE_GIT_SHA=unknown
+
+RUN touch src/main.rs src/lib.rs && \
+    cargo build --release --bin selfware && \
+    strip /app/target/release/selfware
+
+# -----------------------------------------------------------------------------
+# Stage 1B: Native musl Builder (Alpine Linux, musl libc)
+# -----------------------------------------------------------------------------
+FROM rust:1.95-alpine AS musl-builder
+
+RUN apk add --no-cache \
+    build-base \
+    cmake \
+    linux-headers \
+    openssl-dev \
+    perl \
+    pkgconf \
+    zlib-dev
+
+# Link dynamically against musl (`ld-musl-*.so.1`) so proc-macros and
+# `libloading` (`dlopen`) work cleanly on both aarch64 and x86_64 musl.
+# Disable ThinLTO / single-codegen-unit under Alpine musl's allocator so builds
+# finish ~10x faster while sharing a single Cargo profile fingerprint.
+ENV RUSTFLAGS="-C target-feature=-crt-static" \
+    CARGO_PROFILE_RELEASE_LTO=false \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+
+WORKDIR /app
+
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY crates/selfware-mobile/Cargo.toml ./crates/selfware-mobile/Cargo.toml
+
+RUN mkdir -p src/bin crates/selfware-mobile/src system_tests experiments/context_select experiments/tool_verify benches tests/unit tests/integration && \
+    echo "fn main() {}" > src/main.rs && \
+    echo "// dummy lib" > src/lib.rs && \
+    echo "fn main() {}" > crates/selfware-mobile/build.rs && \
+    echo "// dummy mobile lib" > crates/selfware-mobile/src/lib.rs && \
+    echo "fn main() {}" > src/bin/vlm_gen_fixtures.rs && \
+    echo "fn main() {}" > src/bin/vlm_bench_run.rs && \
+    echo "fn main() {}" > system_tests/computer_control_test.rs && \
+    echo "fn main() {}" > experiments/context_select/main.rs && \
+    echo "fn main() {}" > experiments/tool_verify/main.rs && \
+    echo "fn main() {}" > benches/vlm_benchmark.rs && \
+    echo "fn main() {}" > benches/subagent_harness.rs && \
+    echo "fn main() {}" > benches/paste_input.rs && \
+    echo "fn main() {}" > benches/orchestrator_lifecycle.rs && \
+    echo "fn main() {}" > benches/native_engine.rs && \
+    echo "fn main() {}" > tests/visual_e2e.rs && \
+    echo "" > tests/unit/mod.rs && \
+    echo "" > tests/integration/mod.rs
+
+RUN cargo build --release && rm -rf src benches tests system_tests experiments crates
+
+COPY src ./src
+COPY crates ./crates
+COPY scripts ./scripts
+COPY tests ./tests
+COPY benches ./benches
+COPY examples ./examples
+COPY templates ./templates
+COPY formal ./formal
+COPY workflows ./workflows
+COPY selfware.example.toml ./
+COPY selfware-qa-schema.yaml ./selfware-qa-schema.yaml
+
+ARG SELFWARE_GIT_SHA=unknown
+
+RUN touch src/main.rs src/lib.rs && \
+    cargo build --release --bin selfware && \
+    strip /app/target/release/selfware
+
+# -----------------------------------------------------------------------------
+# Target OS 1: Debian 12 (Bookworm, glibc 2.36)
+# -----------------------------------------------------------------------------
+FROM debian:12 AS debian-12
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    git \
+    libc-bin \
+    python3 \
+    zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd -m -s /bin/bash validator
+COPY --from=glibc-builder /app/target/release/selfware /usr/local/bin/selfware
+COPY tests/docker_cli_e2e.py /usr/local/bin/docker_cli_e2e.py
+RUN chmod +x /usr/local/bin/selfware /usr/local/bin/docker_cli_e2e.py
+
+USER validator
+RUN git config --global user.email "validator@selfware.test" && \
+    git config --global user.name "Selfware Validator" && \
+    git config --global init.defaultBranch main
+WORKDIR /home/validator
+ENV SELFWARE_EXPECTED_OS_ID=debian \
+    SELFWARE_EXPECTED_LIBC=glibc
+ENTRYPOINT ["python3", "/usr/local/bin/docker_cli_e2e.py"]
+
+# -----------------------------------------------------------------------------
+# Target OS 2: Ubuntu 24.04 LTS (Noble, glibc 2.39)
+# -----------------------------------------------------------------------------
+FROM ubuntu:24.04 AS ubuntu-24.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    git \
+    libc-bin \
+    python3 \
+    zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd -m -s /bin/bash validator
+COPY --from=glibc-builder /app/target/release/selfware /usr/local/bin/selfware
+COPY tests/docker_cli_e2e.py /usr/local/bin/docker_cli_e2e.py
+RUN chmod +x /usr/local/bin/selfware /usr/local/bin/docker_cli_e2e.py
+
+USER validator
+RUN git config --global user.email "validator@selfware.test" && \
+    git config --global user.name "Selfware Validator" && \
+    git config --global init.defaultBranch main
+WORKDIR /home/validator
+ENV SELFWARE_EXPECTED_OS_ID=ubuntu \
+    SELFWARE_EXPECTED_LIBC=glibc
+ENTRYPOINT ["python3", "/usr/local/bin/docker_cli_e2e.py"]
+
+# -----------------------------------------------------------------------------
+# Target OS 3: Fedora 41 (RHEL / dnf family, glibc 2.40, /lib64)
+# -----------------------------------------------------------------------------
+FROM fedora:41 AS fedora-41
+
+RUN dnf install -y --setopt=install_weak_deps=False \
+    ca-certificates \
+    git-core \
+    glibc-common \
+    python3 \
+    zlib-ng-compat \
+    && dnf clean all
+
+RUN useradd -m -s /bin/bash validator
+COPY --from=glibc-builder /app/target/release/selfware /usr/local/bin/selfware
+COPY tests/docker_cli_e2e.py /usr/local/bin/docker_cli_e2e.py
+RUN chmod +x /usr/local/bin/selfware /usr/local/bin/docker_cli_e2e.py
+
+USER validator
+RUN git config --global user.email "validator@selfware.test" && \
+    git config --global user.name "Selfware Validator" && \
+    git config --global init.defaultBranch main
+WORKDIR /home/validator
+ENV SELFWARE_EXPECTED_OS_ID=fedora \
+    SELFWARE_EXPECTED_LIBC=glibc
+ENTRYPOINT ["python3", "/usr/local/bin/docker_cli_e2e.py"]
+
+# -----------------------------------------------------------------------------
+# Target OS 4: Alpine 3.21 (musl libc + BusyBox /bin/sh, no GNU bash)
+# -----------------------------------------------------------------------------
+FROM alpine:3.21 AS alpine-3.21
+
+RUN apk add --no-cache \
+    ca-certificates \
+    git \
+    libgcc \
+    musl-utils \
+    python3 \
+    zlib
+
+RUN adduser -D -s /bin/sh validator
+COPY --from=musl-builder /app/target/release/selfware /usr/local/bin/selfware
+COPY tests/docker_cli_e2e.py /usr/local/bin/docker_cli_e2e.py
+RUN chmod +x /usr/local/bin/selfware /usr/local/bin/docker_cli_e2e.py
+
+USER validator
+RUN git config --global user.email "validator@selfware.test" && \
+    git config --global user.name "Selfware Validator" && \
+    git config --global init.defaultBranch main
+WORKDIR /home/validator
+ENV SELFWARE_EXPECTED_OS_ID=alpine \
+    SELFWARE_EXPECTED_LIBC=musl
+ENTRYPOINT ["python3", "/usr/local/bin/docker_cli_e2e.py"]

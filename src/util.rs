@@ -66,7 +66,7 @@ pub async fn copy_to_clipboard(text: &str) -> anyhow::Result<()> {
                 "Clipboard tool '{}' exited with {}: {}",
                 bin,
                 output.status,
-                stderr.trim()
+                crate::safety::redact::redact_secrets(stderr.trim())
             );
         }
         return Ok(());

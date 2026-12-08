@@ -384,6 +384,9 @@ impl VerificationRecord {
             comparable_id(&self.check_id),
             comparable_id(&other.check_id),
         );
+        if check_id_skips_requested_tests(&self.check_id) {
+            return mine == theirs && check_id_skips_requested_tests(&other.check_id);
+        }
         if mine == theirs {
             return true;
         }
@@ -1027,22 +1030,55 @@ mod tests {
             "verify_guide.sh"
         );
         let mut ledger = VerificationLedger::default();
-        let mut stale_fail = record("verify_guide.sh", Some(&parent), &parent, false, 57);
+        let mut stale_fail = record("verify_guide.sh", Some(&parent), &parent, false, 1);
         stale_fail.check_id = pre_099_check_id.to_string();
         stale_fail.command = compound.to_string();
         ledger.record(stale_fail);
-        let tool_calls = vec![crate::checkpoint::ToolCallLog {
-            timestamp: chrono::Utc::now(),
-            tool_name: "shell_exec".to_string(),
-            arguments: r#"{"command":"cd /Users/ivo/first && ./verify_guide.sh"}"#.to_string(),
-            result: Some("passed=14 failed=0".to_string()),
-            success: true,
-            duration_ms: Some(100),
-        }];
-        ledger.normalize_restored(&tool_calls, 58);
+        let parent_str = parent.to_string_lossy();
+        let tool_calls = vec![
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_write".to_string(),
+                arguments: serde_json::json!({
+                    "path": parent.join("verify_guide.sh").to_string_lossy(),
+                    "content": "#!/bin/sh\necho 'passed=14 failed=0'\n"
+                })
+                .to_string(),
+                result: Some(r#"{"success":true}"#.to_string()),
+                success: true,
+                duration_ms: Some(10),
+            },
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({
+                    "command": format!("cd \"{parent_str}\" && {compound}")
+                })
+                .to_string(),
+                result: Some(
+                    r#"{"exit_code":1,"stdout":"passed=12 failed=2","stderr":""}"#.to_string(),
+                ),
+                success: false,
+                duration_ms: Some(50),
+            },
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({
+                    "command": format!("cd \"{parent_str}\" && ./verify_guide.sh")
+                })
+                .to_string(),
+                result: Some(
+                    r#"{"exit_code":0,"stdout":"passed=14 failed=0","stderr":""}"#.to_string(),
+                ),
+                success: true,
+                duration_ms: Some(100),
+            },
+        ];
+        ledger.normalize_restored_at(&tool_calls, 1, &parent);
         assert!(
             ledger.is_empty(),
-            "restored pre-0.9.9 garbled check_id must normalize and discharge against later passing tool call"
+            "restored pre-0.9.9 garbled check_id must normalize and discharge against later in-scope passing tool call"
         );
     }
 
@@ -1515,6 +1551,312 @@ mod tests {
         assert!(!pass("jest -c jest.config.js").clears(&fail("jest")));
         assert!(!pass("go test -c").clears(&fail("go test")));
     }
+
+    #[test]
+    fn env_and_export_skip_and_narrowing_flags_fold_into_check_id_and_block_clearance() {
+        let (_tmp, parent, _py) = nested();
+        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
+        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
+
+        for (skipped, unrestricted) in [
+            ("GOFLAGS=-c go test", "go test"),
+            ("export GOFLAGS=-c && go test", "go test"),
+            ("export GOFLAGS=\"-c -v\"; go test ./...", "go test ./..."),
+            ("PYTEST_ADDOPTS=--ignore=e2e pytest", "pytest"),
+            ("PYTEST_ADDOPTS=\"--ignore=e2e -q\" pytest", "pytest"),
+            (
+                "export PYTEST_ADDOPTS=\"--collect-only\" && pytest",
+                "pytest",
+            ),
+            ("pytest -o addopts=--ignore=e2e", "pytest"),
+            ("pytest -o \"addopts=--co -q\"", "pytest"),
+            ("pytest --override-ini=addopts=--ignore=e2e", "pytest"),
+            ("MAVEN_OPTS=-DskipTests mvn test", "mvn test"),
+            (
+                "JAVA_TOOL_OPTIONS=\"-Dsurefire.skip=true -Xmx1g\" mvn test",
+                "mvn test",
+            ),
+            ("GRADLE_OPTS=-DskipTests gradle test", "gradle test"),
+            (
+                "NODE_OPTIONS=--test-skip-pattern=e2e node --test",
+                "node --test",
+            ),
+            ("cargo test --no-run", "cargo test"),
+        ] {
+            let id = check_id_for("shell_exec", skipped);
+            assert_ne!(
+                id,
+                check_id_for("shell_exec", unrestricted),
+                "`{skipped}` must not collapse onto `{unrestricted}`"
+            );
+            assert!(
+                check_id_skips_requested_tests(&id),
+                "`{skipped}` (`{id}`) must be flagged by check_id_skips_requested_tests"
+            );
+            assert!(
+                !pass(skipped).clears(&fail(unrestricted)),
+                "skip-flagged `{skipped}` (`{id}`) must NOT clear `{unrestricted}`"
+            );
+            assert!(
+                pass(unrestricted).clears(&fail(skipped)),
+                "unrestricted `{unrestricted}` must cover `{skipped}` (`{id}`)"
+            );
+        }
+
+        // Exported RUSTFLAGS with quoted spaces folds into cargo check identity
+        // and round-trips cleanly through `cargo_shape`.
+        let rustflags_id = check_id_for(
+            "shell_exec",
+            "export RUSTFLAGS=\"-D warnings\" && cargo check",
+        );
+        assert!(
+            rustflags_id.contains("RUSTFLAGS=\"-D warnings\""),
+            "{rustflags_id}"
+        );
+        assert!(
+            !pass("cargo check").clears(&fail("export RUSTFLAGS=\"-D warnings\" && cargo check"))
+        );
+
+        // Narrowing-only env/addopts flags do not skip tests, never clear the
+        // unrestricted suite, and ARE cleared by an unrestricted pass.
+        for (narrow, unrestricted) in [
+            ("PYTEST_ADDOPTS=\"-k login -q\" pytest", "pytest"),
+            ("pytest -o \"addopts=-k login\"", "pytest"),
+            ("GOFLAGS=\"-run TestAuth\" go test ./...", "go test ./..."),
+        ] {
+            let id = check_id_for("shell_exec", narrow);
+            assert!(
+                !check_id_skips_requested_tests(&id),
+                "`{narrow}` (`{id}`) runs filtered tests, not a skip flag"
+            );
+            assert!(!pass(narrow).clears(&fail(unrestricted)));
+            assert!(pass(unrestricted).clears(&fail(narrow)));
+        }
+    }
+
+    #[test]
+    fn normalize_restored_rejects_out_of_scope_prefailure_nonzero_exit_zero_test_and_skip_passes() {
+        let (_tmp, parent, py) = nested();
+        let compound = r#"bash -n verify_guide.sh; echo "syntax exit: $?"; ./verify_guide.sh; echo "EXIT: $?""#;
+        let pre_099_check_id =
+            r#"bash verify_guide.sh echo "syntax exit: $?"; ./verify_guide.sh; echo "EXIT: $?""#;
+        let parent_str = parent.to_string_lossy().into_owned();
+        let other_str = py.to_string_lossy().into_owned();
+
+        let make_ledger = |seq: usize| {
+            let mut ledger = VerificationLedger::default();
+            let mut stale_fail = record("verify_guide.sh", Some(&parent), &parent, false, seq);
+            stale_fail.check_id = pre_099_check_id.to_string();
+            stale_fail.command = compound.to_string();
+            ledger.record(stale_fail);
+            ledger
+        };
+        let write_call = || crate::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "file_write".to_string(),
+            arguments: serde_json::json!({
+                "path": parent.join("verify_guide.sh").to_string_lossy(),
+                "content": "#!/bin/sh\n"
+            })
+            .to_string(),
+            result: Some(r#"{"success":true}"#.to_string()),
+            success: true,
+            duration_ms: Some(5),
+        };
+        let fail_call = || crate::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "shell_exec".to_string(),
+            arguments: serde_json::json!({
+                "command": format!("cd \"{parent_str}\" && {compound}")
+            })
+            .to_string(),
+            result: Some(
+                r#"{"exit_code":1,"stdout":"passed=10 failed=1","stderr":""}"#.to_string(),
+            ),
+            success: false,
+            duration_ms: Some(20),
+        };
+
+        // 1. Out-of-scope pass (`py` instead of `parent`) must NOT discharge.
+        let mut ledger = make_ledger(1);
+        let calls = vec![
+            write_call(),
+            fail_call(),
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({
+                    "command": format!("cd \"{other_str}\" && ./verify_guide.sh")
+                })
+                .to_string(),
+                result: Some(
+                    r#"{"exit_code":0,"stdout":"passed=14 failed=0","stderr":""}"#.to_string(),
+                ),
+                success: true,
+                duration_ms: Some(20),
+            },
+        ];
+        assert!(!ledger.normalize_restored_at(&calls, 1, &parent));
+        assert!(
+            !ledger.is_empty(),
+            "out-of-scope pass must not clear failure"
+        );
+
+        // 2. Pre-failure pass (logged BEFORE the failure, with a different check raising global seq).
+        let mut ledger = make_ledger(1);
+        let calls = vec![
+            write_call(),
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({
+                    "command": format!("cd \"{parent_str}\" && ./verify_guide.sh")
+                })
+                .to_string(),
+                result: Some(
+                    r#"{"exit_code":0,"stdout":"passed=14 failed=0","stderr":""}"#.to_string(),
+                ),
+                success: true,
+                duration_ms: Some(20),
+            },
+            fail_call(),
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({
+                    "command": format!("cd \"{parent_str}\" && cargo check")
+                })
+                .to_string(),
+                result: Some(r#"{"exit_code":0,"stdout":"Finished","stderr":""}"#.to_string()),
+                success: true,
+                duration_ms: Some(20),
+            },
+        ];
+        assert!(!ledger.normalize_restored_at(&calls, 1, &parent));
+        assert!(
+            !ledger.is_empty(),
+            "pre-failure pass must not clear later failure"
+        );
+
+        // 3. Earlier-mutation pass (`pass_seq < failed.mutation_sequence`).
+        let mut ledger = make_ledger(2);
+        let calls = vec![
+            write_call(),
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({
+                    "command": format!("cd \"{parent_str}\" && ./verify_guide.sh")
+                })
+                .to_string(),
+                result: Some(
+                    r#"{"exit_code":0,"stdout":"passed=14 failed=0","stderr":""}"#.to_string(),
+                ),
+                success: true,
+                duration_ms: Some(20),
+            },
+            write_call(),
+            fail_call(),
+        ];
+        assert!(!ledger.normalize_restored_at(&calls, 2, &parent));
+        assert!(
+            !ledger.is_empty(),
+            "pass from older mutation sequence must not clear failure"
+        );
+
+        // 4. Non-zero JSON exit_code or missing JSON exit_code must NOT discharge.
+        for bad_res in [
+            r#"{"exit_code":1,"stdout":"passed=14 failed=0","stderr":""}"#,
+            "passed=14 failed=0",
+        ] {
+            let mut ledger = make_ledger(1);
+            let calls = vec![
+                write_call(),
+                fail_call(),
+                crate::checkpoint::ToolCallLog {
+                    timestamp: chrono::Utc::now(),
+                    tool_name: "shell_exec".to_string(),
+                    arguments: serde_json::json!({
+                        "command": format!("cd \"{parent_str}\" && ./verify_guide.sh")
+                    })
+                    .to_string(),
+                    result: Some(bad_res.to_string()),
+                    success: true,
+                    duration_ms: Some(20),
+                },
+            ];
+            assert!(!ledger.normalize_restored_at(&calls, 1, &parent));
+            assert!(
+                !ledger.is_empty(),
+                "bad result `{bad_res}` must not clear failure"
+            );
+        }
+
+        // 5. Zero-test output must NOT discharge.
+        for zero_res in [
+            r#"{"exit_code":0,"stdout":"passed=0 failed=0","stderr":""}"#,
+            r#"{"exit_code":0,"stdout":"no tests ran in 0.01s","stderr":""}"#,
+        ] {
+            let mut ledger = make_ledger(1);
+            let calls = vec![
+                write_call(),
+                fail_call(),
+                crate::checkpoint::ToolCallLog {
+                    timestamp: chrono::Utc::now(),
+                    tool_name: "shell_exec".to_string(),
+                    arguments: serde_json::json!({
+                        "command": format!("cd \"{parent_str}\" && ./verify_guide.sh")
+                    })
+                    .to_string(),
+                    result: Some(zero_res.to_string()),
+                    success: true,
+                    duration_ms: Some(20),
+                },
+            ];
+            assert!(!ledger.normalize_restored_at(&calls, 1, &parent));
+            assert!(
+                !ledger.is_empty(),
+                "zero-test result `{zero_res}` must not clear failure"
+            );
+        }
+
+        // 6. Skip-flagged pass (`PYTEST_ADDOPTS=--ignore=e2e pytest`) must NOT discharge `pytest`.
+        let mut py_ledger = VerificationLedger::default();
+        let mut py_fail = record("pytest", Some(&parent), &parent, false, 1);
+        py_fail.check_id = "echo run && pytest".to_string();
+        py_fail.command = "echo run && pytest".to_string();
+        py_ledger.record(py_fail);
+        let py_calls = vec![
+            write_call(),
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({
+                    "command": format!("cd \"{parent_str}\" && echo run && pytest")
+                })
+                .to_string(),
+                result: Some(r#"{"exit_code":1,"stdout":"1 failed","stderr":""}"#.to_string()),
+                success: false,
+                duration_ms: Some(20),
+            },
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({
+                    "command": format!("cd \"{parent_str}\" && PYTEST_ADDOPTS=--ignore=e2e pytest")
+                })
+                .to_string(),
+                result: Some(r#"{"exit_code":0,"stdout":"3 passed","stderr":""}"#.to_string()),
+                success: true,
+                duration_ms: Some(20),
+            },
+        ];
+        assert!(!py_ledger.normalize_restored_at(&py_calls, 1, &parent));
+        assert!(
+            !py_ledger.is_empty(),
+            "skip-flagged pass must not clear unrestricted pytest failure"
+        );
+    }
 }
 
 /// Boolean flags of non-cargo runners that select a SUBSET of the suite
@@ -1610,21 +1952,189 @@ fn split_unquoted_check_segments(text: &str) -> Vec<&str> {
     segments
 }
 
+const NON_CARGO_FOLDED_ENV_VARS: &[&str] = &[
+    "GOFLAGS",
+    "PYTEST_ADDOPTS",
+    "MAVEN_OPTS",
+    "JAVA_TOOL_OPTIONS",
+    "GRADLE_OPTS",
+    "NODE_OPTIONS",
+    "RUSTFLAGS",
+];
+
+fn is_valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn format_env_assignment(name: &str, val: &str) -> String {
+    if val
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ';' | '|' | '&'))
+    {
+        let escaped = val.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("{name}=\"{escaped}\"")
+    } else {
+        format!("{name}={val}")
+    }
+}
+
+fn unquote_assignment_val(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next_c) = chars.next() {
+                    out.push(next_c);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn split_shell_words(seg: &str) -> Vec<(String, bool)> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut was_quoted = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = seg.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                if let Some(&next_c) = chars.peek() {
+                    if matches!(next_c, '"' | '\\' | '$' | '`') {
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        cur.push('\\');
+                    }
+                } else {
+                    cur.push('\\');
+                }
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_single = true;
+                in_word = true;
+                was_quoted = true;
+            }
+            '"' => {
+                in_double = true;
+                in_word = true;
+                was_quoted = true;
+            }
+            '\\' => {
+                in_word = true;
+                was_quoted = true;
+                if let Some(next_c) = chars.next() {
+                    cur.push(next_c);
+                }
+            }
+            w if w.is_whitespace() => {
+                if in_word {
+                    words.push((std::mem::take(&mut cur), was_quoted));
+                    in_word = false;
+                    was_quoted = false;
+                }
+            }
+            other => {
+                in_word = true;
+                cur.push(other);
+            }
+        }
+    }
+    if in_word {
+        words.push((cur, was_quoted));
+    }
+    words
+}
+
+fn split_shell_words_unquoted(seg: &str) -> Vec<String> {
+    split_shell_words(seg).into_iter().map(|(w, _)| w).collect()
+}
+
+fn upsert_env_assignment(assignments: &mut Vec<String>, name: &str, val: &str) {
+    let formatted = format_env_assignment(name, val);
+    if let Some(existing) = assignments
+        .iter_mut()
+        .find(|entry| entry.split('=').next() == Some(name))
+    {
+        *existing = formatted;
+    } else {
+        assignments.push(formatted);
+    }
+}
+
+fn remove_env_assignment(assignments: &mut Vec<String>, name: &str) {
+    assignments.retain(|entry| entry.split('=').next() != Some(name));
+}
+
+fn folded_non_cargo_env_flags(assignments: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in assignments {
+        if let Some((name, val)) = entry.split_once('=') {
+            if NON_CARGO_FOLDED_ENV_VARS.contains(&name) {
+                let unquoted = unquote_assignment_val(val);
+                let trimmed = unquoted.trim();
+                if !trimmed.is_empty() {
+                    out.push(format_env_assignment(name, trimmed));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_folded_env_token(tok: &str) -> bool {
+    tok.split_once('=')
+        .is_some_and(|(name, _)| NON_CARGO_FOLDED_ENV_VARS.contains(&name))
+}
+
 /// The words of the segment that actually runs the check: leading setup
 /// segments (`cd sub && …`, `export X=1; …`, `chmod +x …`, banner `echo …`)
-/// are skipped, as are leading `sudo`/`env` wrappers, and a path prefix on
-/// the program is removed. When a compound command pairs a shell syntax
-/// pre-check (`bash -n s.sh`) with an actual run (`./s.sh`), the actual run
-/// segment is selected. Leading `NAME=value` assignments are returned
-/// separately. Redirections and their targets are removed (`2>&1`, `> out.log`).
-fn check_segment_words(text: &str) -> (Vec<&str>, Vec<&str>) {
-    let raw_segments: Vec<Vec<&str>> = split_unquoted_check_segments(text)
+/// are skipped (while `export`/`unset` environment mutations are harvested),
+/// as are leading `sudo`/`env` wrappers, and a path prefix on the program is
+/// removed. When a compound command pairs a shell syntax pre-check
+/// (`bash -n s.sh`) with an actual run (`./s.sh`), the actual run segment is
+/// selected. Effective `NAME=value` assignments are returned separately.
+/// Redirections and their targets are removed (`2>&1`, `> out.log`).
+fn check_segment_words(text: &str) -> (Vec<String>, Vec<String>) {
+    let raw_segments: Vec<Vec<(String, bool)>> = split_unquoted_check_segments(text)
         .into_iter()
-        .map(|seg| seg.split_whitespace().collect::<Vec<&str>>())
+        .map(split_shell_words)
         .filter(|seg| !seg.is_empty())
         .collect();
-    let is_setup_or_banner = |segment: &[&str]| -> bool {
-        let first = segment.first().copied().unwrap_or("");
+    if raw_segments.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let is_setup_or_banner = |segment: &[(String, bool)]| -> bool {
+        let first = segment.first().map(|(w, _)| w.as_str()).unwrap_or("");
         matches!(
             first,
             "cd" | "pushd"
@@ -1643,58 +2153,103 @@ fn check_segment_words(text: &str) -> (Vec<&str>, Vec<&str>) {
                 | "printf"
         )
     };
-    let is_shell_syntax_precheck = |segment: &[&str]| -> bool {
-        matches!(segment.first().copied(), Some("bash" | "sh" | "zsh"))
-            && (segment.get(1).copied() == Some("-n")
-                || (segment.get(2).copied() == Some("echo")
-                    && segment.iter().any(|w| w.contains("syntax"))))
+    let is_shell_syntax_precheck = |segment: &[(String, bool)]| -> bool {
+        matches!(
+            segment.first().map(|(w, _)| w.as_str()),
+            Some("bash" | "sh" | "zsh")
+        ) && (segment.get(1).map(|(w, _)| w.as_str()) == Some("-n")
+            || (segment.get(2).map(|(w, _)| w.as_str()) == Some("echo")
+                && segment.iter().any(|(w, _)| w.contains("syntax"))))
     };
-    let candidates: Vec<&[&str]> = raw_segments
+    let candidate_indices: Vec<usize> = raw_segments
         .iter()
-        .map(Vec::as_slice)
-        .filter(|seg| !is_setup_or_banner(seg))
+        .enumerate()
+        .filter(|(_, seg)| !is_setup_or_banner(seg))
+        .map(|(idx, _)| idx)
         .collect();
-    let chosen: &[&str] = candidates
+    let chosen_idx = candidate_indices
         .iter()
         .copied()
-        .find(|seg| !is_shell_syntax_precheck(seg))
-        .or_else(|| candidates.first().copied())
-        .or_else(|| raw_segments.first().map(Vec::as_slice))
-        .unwrap_or(&[]);
+        .find(|&idx| !is_shell_syntax_precheck(&raw_segments[idx]))
+        .or_else(|| candidate_indices.first().copied())
+        .unwrap_or(0);
+
     let mut assignments = Vec::new();
+    for seg in &raw_segments[..chosen_idx] {
+        let first = seg.first().map(|(w, _)| w.as_str()).unwrap_or("");
+        if first == "export" {
+            let unexport = seg.get(1).map(|(w, _)| w.as_str()) == Some("-n");
+            for (word, _) in &seg[1..] {
+                if word.starts_with('-') {
+                    continue;
+                }
+                if unexport {
+                    let name = word.split('=').next().unwrap_or(word.as_str());
+                    remove_env_assignment(&mut assignments, name);
+                } else if let Some((name, val)) = word.split_once('=') {
+                    if is_valid_env_name(name) {
+                        upsert_env_assignment(&mut assignments, name, val);
+                    }
+                }
+            }
+        } else if first == "unset" {
+            for (word, _) in &seg[1..] {
+                if !word.starts_with('-') {
+                    remove_env_assignment(&mut assignments, word);
+                }
+            }
+        }
+    }
+
+    let chosen = &raw_segments[chosen_idx];
     let mut words = Vec::new();
     let mut skip_next = false;
-    for (i, word) in chosen.iter().copied().enumerate() {
+    let mut skip_unset_name = false;
+    for (i, (word, was_quoted)) in chosen.iter().enumerate() {
         if skip_next {
             skip_next = false;
             continue;
         }
+        if skip_unset_name {
+            skip_unset_name = false;
+            remove_env_assignment(&mut assignments, word);
+            continue;
+        }
         if words.is_empty() {
-            if matches!(word, "sudo" | "env") {
+            let basename = word.rsplit('/').next().unwrap_or(word.as_str());
+            if matches!(basename, "sudo" | "env") {
                 continue;
             }
-            if word.split_once('=').is_some_and(|(name, _)| {
-                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            }) {
-                assignments.push(word);
+            if word == "-u" || word == "--unset" {
+                skip_unset_name = i + 1 < chosen.len();
                 continue;
+            }
+            if let Some(unset_var) = word.strip_prefix("--unset=") {
+                remove_env_assignment(&mut assignments, unset_var);
+                continue;
+            }
+            if let Some((name, val)) = word.split_once('=') {
+                if is_valid_env_name(name) {
+                    upsert_env_assignment(&mut assignments, name, val);
+                    continue;
+                }
             }
             let program = word
                 .rsplit('/')
                 .next()
                 .filter(|p| !p.is_empty())
-                .unwrap_or(word);
-            words.push(program);
+                .unwrap_or(word.as_str());
+            words.push(program.to_string());
             continue;
         }
-        if is_bare_redirect_operator(word) {
+        if !*was_quoted && is_bare_redirect_operator(word) {
             skip_next = i + 1 < chosen.len();
             continue;
         }
-        if word.contains('>') || word.contains('<') {
+        if !*was_quoted && (word.contains('>') || word.contains('<')) {
             continue;
         }
-        words.push(word);
+        words.push(word.clone());
     }
     (words, assignments)
 }
@@ -1736,9 +2291,12 @@ impl CargoCheckShape {
         ];
         let mut shape = CargoCheckShape::default();
         for a in assignments {
-            let name = a.split('=').next().unwrap_or("");
-            if !DROP_ENV.contains(&name) {
-                shape.scope.insert((*a).to_string());
+            if let Some((name, val)) = a.split_once('=') {
+                if !DROP_ENV.contains(&name) {
+                    shape
+                        .scope
+                        .insert(format_env_assignment(name, &unquote_assignment_val(val)));
+                }
             }
         }
         let mut iter = args.iter().copied().peekable();
@@ -1771,6 +2329,23 @@ impl CargoCheckShape {
                 continue;
             }
             if !word.starts_with('-') || word == "-" {
+                if let Some((name, val)) = (!after_dashdash)
+                    .then(|| word.split_once('='))
+                    .flatten()
+                    .filter(|(name, _)| {
+                        is_valid_env_name(name)
+                            && name
+                                .chars()
+                                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                    })
+                {
+                    if !DROP_ENV.contains(&name) {
+                        shape
+                            .scope
+                            .insert(format_env_assignment(name, &unquote_assignment_val(val)));
+                    }
+                    continue;
+                }
                 if is_test {
                     shape.filters.insert(word.to_string());
                 } else {
@@ -1826,7 +2401,7 @@ impl CargoCheckShape {
                 "--lib" | "--bins" => {
                     shape.narrowing.insert(flag.to_string());
                 }
-                "--doc" | "--tests" if is_test => {
+                "--doc" | "--tests" | "--no-run" if is_test => {
                     shape.narrowing.insert(flag.to_string());
                 }
                 "--bin" => {
@@ -1943,8 +2518,10 @@ impl CargoCheckShape {
 /// Parse a check identity (or command) as a cargo invocation.
 fn cargo_shape(check: &str) -> Option<CargoCheckShape> {
     let (words, assignments) = check_segment_words(check.trim());
-    match words.split_first() {
-        Some((&"cargo", rest)) => CargoCheckShape::parse(rest, &assignments),
+    let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let assign_refs: Vec<&str> = assignments.iter().map(String::as_str).collect();
+    match word_refs.split_first() {
+        Some((&"cargo", rest)) => CargoCheckShape::parse(rest, &assign_refs),
         _ => None,
     }
 }
@@ -2015,7 +2592,11 @@ pub fn check_id_for(tool: &str, command: &str) -> String {
     if let Some(shape) = cargo_shape(text) {
         return shape.render();
     }
-    let (segment_words, _assignments) = check_segment_words(text);
+    let (segment_words_owned, assignments) = check_segment_words(text);
+    let segment_words: Vec<&str> = segment_words_owned.iter().map(String::as_str).collect();
+    let mut env_flags = folded_non_cargo_env_flags(&assignments);
+    env_flags.sort();
+    env_flags.dedup();
     match segment_words.as_slice() {
         [] => match tool {
             "cargo_test" => "cargo test".to_string(),
@@ -2027,11 +2608,14 @@ pub fn check_id_for(tool: &str, command: &str) -> String {
         // Shell syntax checks (`bash -n s.sh`) keep `-n` in place before the
         // script path so `VerificationRecord::clears` matches `bash -n <script>`.
         [shell, ..] if matches!(*shell, "bash" | "sh" | "zsh" | "dash") => {
-            let words: Vec<&str> = segment_words
+            let mut words: Vec<&str> = segment_words
                 .iter()
                 .copied()
                 .filter(|w| !w.starts_with('-') || SUBSET_BOOL_FLAGS.contains(w))
                 .collect();
+            for env_tok in &env_flags {
+                words.push(env_tok.as_str());
+            }
             words.join(" ")
         }
         // `python3 -m pytest` / `python3 -m unittest` / `node --test` / `node --check app.js`.
@@ -2052,6 +2636,7 @@ pub fn check_id_for(tool: &str, command: &str) -> String {
                     remaining.push(w);
                 }
                 let (positionals, mut kept_flags) = collect_non_cargo_tokens(module, &remaining);
+                kept_flags.extend(env_flags);
                 kept_flags.sort();
                 kept_flags.dedup();
                 let mut out = format!("{interp} -m {module}");
@@ -2063,6 +2648,7 @@ pub fn check_id_for(tool: &str, command: &str) -> String {
             }
             if *interp == "node" && rest.contains(&"--test") {
                 let (positionals, mut kept_flags) = collect_non_cargo_tokens("node", rest);
+                kept_flags.extend(env_flags);
                 kept_flags.sort();
                 kept_flags.dedup();
                 let mut out = (*interp).to_string();
@@ -2077,7 +2663,7 @@ pub fn check_id_for(tool: &str, command: &str) -> String {
                 .copied()
                 .filter(|w| !w.starts_with('-') || SUBSET_BOOL_FLAGS.contains(w))
                 .collect();
-            match words.as_slice() {
+            let mut out = match words.as_slice() {
                 [single] => (*single).to_string(),
                 [first, second, tail @ ..] => {
                     if tail.is_empty() {
@@ -2087,10 +2673,16 @@ pub fn check_id_for(tool: &str, command: &str) -> String {
                     }
                 }
                 [] => interp.to_string(),
+            };
+            for env_tok in env_flags {
+                out.push(' ');
+                out.push_str(&env_tok);
             }
+            out
         }
         [first, rest @ ..] => {
             let (positionals, mut kept_flags) = collect_non_cargo_tokens(first, rest);
+            kept_flags.extend(env_flags);
             kept_flags.sort();
             kept_flags.dedup();
             let mut out = (*first).to_string();
@@ -2104,16 +2696,16 @@ pub fn check_id_for(tool: &str, command: &str) -> String {
 }
 
 /// Split a non-cargo comparable check identity into leading non-flag tokens
-/// (program, subcommand, positional targets) and trailing flag tokens.
-fn split_non_cargo_id(id: &str) -> (Vec<&str>, std::collections::BTreeSet<&str>) {
+/// (program, subcommand, positional targets) and trailing flag/env tokens.
+fn split_non_cargo_id(id: &str) -> (Vec<String>, std::collections::BTreeSet<String>) {
     let mut positionals = Vec::new();
     let mut flags = std::collections::BTreeSet::new();
     let mut in_flags = false;
-    for tok in id.split_whitespace() {
-        if !in_flags && tok.starts_with('-') && tok != "-" {
+    for tok in split_shell_words_unquoted(id) {
+        if !in_flags && ((tok.starts_with('-') && tok != "-") || is_folded_env_token(&tok)) {
             in_flags = true;
         }
-        if in_flags {
+        if in_flags || is_folded_env_token(&tok) {
             flags.insert(tok);
         } else {
             positionals.push(tok);
@@ -2135,8 +2727,8 @@ fn non_cargo_covers_narrowed(mine: &str, theirs: &str) -> bool {
     if !mine_flags.is_subset(&their_flags) {
         return false;
     }
-    let mut extra = their_flags.difference(&mine_flags).copied().peekable();
-    extra.peek().is_some() && extra.all(is_known_narrowing_token)
+    let mut extra = their_flags.difference(&mine_flags).peekable();
+    extra.peek().is_some() && extra.all(|tok| is_known_narrowing_token(tok))
 }
 
 fn maven_prop_enabled(lower_tok: &str, prop: &str) -> bool {
@@ -2214,6 +2806,32 @@ fn gradle_excluded_task_skips_tests(raw_task: &str) -> bool {
         || stripped.ends_with("check")
 }
 
+fn unpack_embedded_runner_flags(token: &str) -> Option<(&'static str, String)> {
+    if let Some((name, raw_val)) = token.split_once('=') {
+        let runner = match name {
+            "GOFLAGS" => Some("go"),
+            "PYTEST_ADDOPTS" => Some("pytest"),
+            "MAVEN_OPTS" | "JAVA_TOOL_OPTIONS" => Some("mvn"),
+            "GRADLE_OPTS" => Some("gradle"),
+            "NODE_OPTIONS" => Some("node"),
+            _ => None,
+        };
+        if let Some(runner) = runner {
+            return Some((runner, unquote_assignment_val(raw_val)));
+        }
+    }
+    let opt_raw = token
+        .strip_prefix("-o=")
+        .or_else(|| token.strip_prefix("--override-ini="))?;
+    let inner = unquote_assignment_val(opt_raw);
+    let after_addopts = inner
+        .trim_start()
+        .strip_prefix("addopts")?
+        .trim_start()
+        .strip_prefix('=')?;
+    Some(("pytest", unquote_assignment_val(after_addopts)))
+}
+
 /// Whether `token` strictly narrows a non-cargo test suite (so a passing
 /// unrestricted run covers a failure carrying only narrowing tokens, while a
 /// narrowed pass never clears the unrestricted suite). Positional package /
@@ -2221,9 +2839,59 @@ fn gradle_excluded_task_skips_tests(raw_task: &str) -> bool {
 /// workspace flags (`--workspaces`, `--recursive`, `--filter=…`,
 /// `--projects=…`) are NOT narrowers.
 fn is_known_narrowing_token(token: &str) -> bool {
+    is_known_narrowing_token_at_depth(token, 0)
+}
+
+fn is_known_narrowing_token_at_depth(token: &str, depth: usize) -> bool {
+    if let Some((sub_runner, raw_flags)) = (depth < 4)
+        .then(|| unpack_embedded_runner_flags(token))
+        .flatten()
+    {
+        let raw_words = split_shell_words_unquoted(&raw_flags);
+        if raw_words.is_empty() {
+            return false;
+        }
+        let inner_words: Vec<String> = raw_words
+            .into_iter()
+            .filter(|w| {
+                !matches!(sub_runner, "mvn" | "gradle")
+                    || !(w.starts_with("-Xmx")
+                        || w.starts_with("-Xms")
+                        || w.starts_with("-Xss")
+                        || w.starts_with("-XX:")
+                        || matches!(w.as_str(), "-ea" | "-da" | "-server" | "-client"))
+            })
+            .collect();
+        if inner_words.is_empty() {
+            return true;
+        }
+        let inner_refs: Vec<&str> = inner_words.iter().map(String::as_str).collect();
+        let (inner_pos, inner_kept) = collect_non_cargo_tokens(sub_runner, &inner_refs);
+        if !inner_pos.is_empty() {
+            return false;
+        }
+        if inner_kept.is_empty() {
+            // Only cosmetic runner flags were inside the env/addopts value;
+            // if gradle/java carried JVM `-D` flags, verify those too.
+            if sub_runner == "gradle" {
+                return inner_words.iter().all(|w| {
+                    let lower = w.to_ascii_lowercase();
+                    !w.starts_with("-D")
+                        || lower.starts_with("-dtest=")
+                        || lower.starts_with("-dtest.single=")
+                        || lower.starts_with("-dit.test=")
+                        || maven_skip_or_ignore_prop(&lower)
+                });
+            }
+            return true;
+        }
+        return inner_kept
+            .iter()
+            .all(|f| is_known_narrowing_token_at_depth(f, depth + 1));
+    }
     if matches!(
         token,
-        "--lf"
+        "-c" | "--lf"
             | "--last-failed"
             | "--ff"
             | "--failed-first"
@@ -2294,77 +2962,99 @@ fn is_known_narrowing_token(token: &str) -> bool {
     }
     let lower = token.to_ascii_lowercase();
     lower.starts_with("-dtest=")
+        || lower.starts_with("-dtest.single=")
         || lower.starts_with("-dit.test=")
         || lower.starts_with("-dgroups=")
         || lower.starts_with("-dexcludedgroups=")
         || maven_skip_or_ignore_prop(&lower)
 }
 
-/// Whether `check_id` carries compile-only / skipped-test / test-exclusion /
-/// dry-run flags that prevented requested tests from running (`go test -c`,
-/// `mvn test -DskipTests`, `mvn verify -DskipITs`,
-/// `mvn test -Dsurefire.skip=true`, `gradle test -x=:test`,
-/// `pytest --ignore=e2e`, `jest --testPathIgnorePatterns=e2e`,
-/// `pytest --collect-only`, `--no-run`, `--dry-run`).
-pub fn check_id_skips_requested_tests(check_id: &str) -> bool {
-    let mut tokens = check_id.split_whitespace();
-    let runner = tokens.next().unwrap_or("");
+fn token_skips_requested_tests(runner: &str, tok: &str, depth: usize) -> bool {
+    if let Some((sub_runner, raw_flags)) = (depth < 4)
+        .then(|| unpack_embedded_runner_flags(tok))
+        .flatten()
+    {
+        let inner_words = split_shell_words_unquoted(&raw_flags);
+        let inner_refs: Vec<&str> = inner_words.iter().map(String::as_str).collect();
+        let (_inner_pos, inner_kept) = collect_non_cargo_tokens(sub_runner, &inner_refs);
+        if inner_words
+            .iter()
+            .any(|w| token_skips_requested_tests(sub_runner, w, depth + 1))
+            || inner_kept
+                .iter()
+                .any(|f| token_skips_requested_tests(sub_runner, f, depth + 1))
+        {
+            return true;
+        }
+    }
     let is_go = runner == "go";
     let is_make = matches!(runner, "make" | "gmake");
     let is_dotnet = runner == "dotnet";
-    tokens.any(|tok| {
-        if is_go
-            && (tok == "-c"
-                || (tok.starts_with("-c=") && !tok.eq_ignore_ascii_case("-c=false"))
-                || tok == "-n"
-                || tok.starts_with("-list="))
-        {
-            return true;
-        }
-        if is_make && matches!(tok, "-n" | "--just-print" | "--recon") {
-            return true;
-        }
-        if is_dotnet && tok == "-t" {
-            return true;
-        }
-        if matches!(
-            tok,
-            "--no-run"
-                | "--collect-only"
-                | "--collectonly"
-                | "--co"
-                | "--dry-run"
-                | "--listTests"
-                | "--list-tests"
-                | "--list"
-                | "--clearCache"
-        ) {
-            return true;
-        }
-        if tok
-            .strip_prefix("-x=")
-            .or_else(|| tok.strip_prefix("--exclude-task="))
-            .is_some_and(gradle_excluded_task_skips_tests)
-        {
-            return true;
-        }
-        if matches!(
-            tok,
-            "--ignore" | "--ignore-glob" | "--deselect" | "--testPathIgnorePatterns"
-        ) || tok.starts_with("--ignore=")
-            || tok.starts_with("--ignore-glob=")
-            || tok.starts_with("--deselect=")
-            || tok.starts_with("--testPathIgnorePatterns=")
-            || tok.starts_with("--exclude=")
-            || tok.starts_with("--test-skip-pattern=")
-            || tok.starts_with("-skip=")
-            || tok.starts_with("--skip=")
-        {
-            return true;
-        }
-        let lower = tok.to_ascii_lowercase();
-        maven_skip_or_ignore_prop(&lower)
-    })
+    if is_go
+        && (tok == "-c"
+            || (tok.starts_with("-c=") && !tok.eq_ignore_ascii_case("-c=false"))
+            || tok == "-n"
+            || tok.starts_with("-list="))
+    {
+        return true;
+    }
+    if is_make && matches!(tok, "-n" | "--just-print" | "--recon") {
+        return true;
+    }
+    if is_dotnet && tok == "-t" {
+        return true;
+    }
+    if matches!(
+        tok,
+        "--no-run"
+            | "--collect-only"
+            | "--collectonly"
+            | "--co"
+            | "--dry-run"
+            | "--listTests"
+            | "--list-tests"
+            | "--list"
+            | "--clearCache"
+    ) {
+        return true;
+    }
+    if tok
+        .strip_prefix("-x=")
+        .or_else(|| tok.strip_prefix("--exclude-task="))
+        .is_some_and(gradle_excluded_task_skips_tests)
+    {
+        return true;
+    }
+    if matches!(
+        tok,
+        "--ignore" | "--ignore-glob" | "--deselect" | "--testPathIgnorePatterns"
+    ) || tok.starts_with("--ignore=")
+        || tok.starts_with("--ignore-glob=")
+        || tok.starts_with("--deselect=")
+        || tok.starts_with("--testPathIgnorePatterns=")
+        || tok.starts_with("--exclude=")
+        || tok.starts_with("--test-skip-pattern=")
+        || tok.starts_with("-skip=")
+        || tok.starts_with("--skip=")
+    {
+        return true;
+    }
+    let lower = tok.to_ascii_lowercase();
+    maven_skip_or_ignore_prop(&lower)
+}
+
+/// Whether `check_id` carries compile-only / skipped-test / test-exclusion /
+/// dry-run flags that prevented requested tests from running (`go test -c`,
+/// `GOFLAGS=-c go test`, `mvn test -DskipTests`, `mvn verify -DskipITs`,
+/// `mvn test -Dsurefire.skip=true`, `gradle test -x=:test`,
+/// `pytest --ignore=e2e`, `PYTEST_ADDOPTS=--ignore=e2e pytest`,
+/// `pytest -o addopts=--ignore=e2e`, `jest --testPathIgnorePatterns=e2e`,
+/// `pytest --collect-only`, `--no-run`, `--dry-run`).
+pub fn check_id_skips_requested_tests(check_id: &str) -> bool {
+    let tokens = split_shell_words_unquoted(check_id);
+    let mut iter = tokens.iter().map(String::as_str);
+    let runner = iter.next().unwrap_or("");
+    iter.any(|tok| token_skips_requested_tests(runner, tok, 0))
 }
 
 /// Partition non-cargo runner arguments into positional targets/subcommands and
@@ -2697,7 +3387,7 @@ fn collect_non_cargo_tokens(runner: &str, args: &[&str]) -> (Vec<String>, Vec<St
             }
             "-o" | "--override-ini" if effective_runner == "pytest" => {
                 let v = flag_value(inline_value, &mut iter);
-                kept_flags.push(format!("-o={v}"));
+                kept_flags.push(format_env_assignment("-o", v));
             }
             "--color" | "--tb" | "--capture" | "--show-capture" | "--verbosity" | "--junitxml"
             | "--junit-xml" | "--html" | "--basetemp" | "--log-level" | "--log-cli-level"
@@ -2912,6 +3602,22 @@ impl VerificationLedger {
         tool_calls: &[crate::checkpoint::ToolCallLog],
         last_successful_verification_mutation_sequence: usize,
     ) -> bool {
+        let fallback_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        self.normalize_restored_at(
+            tool_calls,
+            last_successful_verification_mutation_sequence,
+            &fallback_root,
+        )
+    }
+
+    /// Scope-aware variant of [`Self::normalize_restored`] resolving relative
+    /// tool-call working directories against `task_root`.
+    pub fn normalize_restored_at(
+        &mut self,
+        tool_calls: &[crate::checkpoint::ToolCallLog],
+        last_successful_verification_mutation_sequence: usize,
+        task_root: &Path,
+    ) -> bool {
         let before_len = self.outstanding.len();
         self.outstanding.retain(|record| {
             if record.summary.contains(
@@ -2956,38 +3662,181 @@ impl VerificationLedger {
         if !had_compound_id || self.outstanding.is_empty() {
             return self.outstanding.len() < before_len;
         }
-        for call in tool_calls.iter().rev() {
-            if !call.success
-                || !super::tool_dispatch::tool_call_is_verification(
-                    &call.tool_name,
-                    &call.arguments,
-                )
-                || call
-                    .result
-                    .as_deref()
-                    .is_some_and(super::tool_dispatch::runner_output_proves_failure)
+
+        let mut running_sequence = 0usize;
+        let mut logged_failures: Vec<(usize, VerificationRecord)> = Vec::new();
+        let mut logged_passes: Vec<(usize, usize, VerificationRecord)> = Vec::new();
+
+        for (idx, call) in tool_calls.iter().enumerate() {
+            let args = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                .unwrap_or(serde_json::Value::Null);
+            if call.success && super::tool_dispatch::tool_call_is_mutating(&call.tool_name, &args) {
+                running_sequence += 1;
+            }
+            let cmd_opt = args.get("command").and_then(|v| v.as_str());
+            let is_structured_cargo = matches!(
+                call.tool_name.as_str(),
+                "cargo_test" | "cargo_check" | "cargo_clippy"
+            );
+            if cmd_opt.is_none() && !is_structured_cargo {
+                continue;
+            }
+            let cmd = cmd_opt.unwrap_or("");
+            let working_dir = resolve_logged_working_dir(&args, cmd, task_root);
+            let scope = scope_for_command(&call.tool_name, cmd, &working_dir);
+            let call_id = check_id_for(&call.tool_name, cmd);
+            let parsed_res = call
+                .result
+                .as_deref()
+                .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok());
+            let exit_code_opt = parsed_res
+                .as_ref()
+                .and_then(|v| v.get("exit_code").and_then(|c| c.as_i64()));
+            let structured_success_zero = is_structured_cargo
+                && exit_code_opt.is_none()
+                && parsed_res
+                    .as_ref()
+                    .and_then(|v| v.get("success").and_then(|b| b.as_bool()))
+                    == Some(true);
+            let json_exit_zero = exit_code_opt == Some(0) || structured_success_zero;
+            let output_failed = call
+                .result
+                .as_deref()
+                .is_some_and(super::tool_dispatch::runner_output_proves_failure);
+
+            if !call.success || output_failed || exit_code_opt.is_some_and(|c| c != 0) {
+                logged_failures.push((
+                    idx,
+                    VerificationRecord {
+                        check_id: call_id,
+                        command: cmd.to_string(),
+                        scope,
+                        passed: false,
+                        mutation_sequence: running_sequence,
+                        summary: String::new(),
+                        diagnostics: Vec::new(),
+                        rerun: None,
+                        attribution: None,
+                    },
+                ));
+                continue;
+            }
+
+            if !super::tool_dispatch::tool_call_is_verification(&call.tool_name, &call.arguments)
+                || !json_exit_zero
+                || check_id_skips_requested_tests(&call_id)
             {
                 continue;
             }
-            let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.arguments) else {
-                continue;
-            };
-            let Some(cmd) = args.get("command").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let pass_id = check_id_for(&call.tool_name, cmd);
-            if check_id_skips_requested_tests(&pass_id) {
-                continue;
-            }
-            let pass_comp = comparable_id(&pass_id);
-            self.outstanding.retain(|failed| {
-                !(last_successful_verification_mutation_sequence >= failed.mutation_sequence
-                    && comparable_id(&failed.check_id) == pass_comp)
+
+            let ran_zero_tests = call.result.as_deref().is_none_or(|res_str| {
+                super::tool_dispatch::verification_call_ran_no_tests(
+                    &call.tool_name,
+                    &args,
+                    res_str,
+                ) || super::tool_dispatch::runner_output_proves_no_tests_ran(res_str)
             });
-            if self.outstanding.is_empty() {
-                break;
+            if ran_zero_tests {
+                continue;
             }
+
+            logged_passes.push((
+                idx,
+                running_sequence,
+                VerificationRecord {
+                    check_id: call_id,
+                    command: cmd.to_string(),
+                    scope,
+                    passed: true,
+                    mutation_sequence: running_sequence,
+                    summary: String::new(),
+                    diagnostics: Vec::new(),
+                    rerun: None,
+                    attribution: None,
+                },
+            ));
         }
+
+        self.outstanding.retain(|failed| {
+            if last_successful_verification_mutation_sequence < failed.mutation_sequence {
+                return true;
+            }
+            let last_fail_idx = logged_failures
+                .iter()
+                .rev()
+                .find(|(_, f_rec)| {
+                    f_rec.same_scope_as(failed)
+                        && comparable_id(&f_rec.check_id) == comparable_id(&failed.check_id)
+                })
+                .map(|(idx, _)| *idx);
+
+            let covered_by_later_pass =
+                logged_passes.iter().any(|(pass_idx, pass_seq, pass_rec)| {
+                    if *pass_seq < failed.mutation_sequence {
+                        return false;
+                    }
+                    let post_failure_ordered = match last_fail_idx {
+                        Some(f_idx) => *pass_idx > f_idx,
+                        None => *pass_seq > failed.mutation_sequence,
+                    };
+                    post_failure_ordered && pass_rec.clears(failed)
+                });
+            !covered_by_later_pass
+        });
         self.outstanding.len() < before_len
     }
+}
+
+fn resolve_logged_working_dir(
+    args: &serde_json::Value,
+    command: &str,
+    default_dir: &Path,
+) -> PathBuf {
+    let mut dir = if let Some(cwd_str) = args.get("cwd").and_then(|c| c.as_str()) {
+        let p = Path::new(cwd_str);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            default_dir.join(p)
+        }
+    } else {
+        default_dir.to_path_buf()
+    };
+
+    let trimmed = command.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("cd ") {
+        let end = rest
+            .find("&&")
+            .or_else(|| rest.find(';'))
+            .unwrap_or(rest.len());
+        let cd_arg = rest[..end].trim().trim_matches(|c| c == '"' || c == '\'');
+        let resolved_arg = if let Some(inner) = cd_arg
+            .strip_prefix("$(dirname ")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let target = inner.trim().trim_matches(|c| c == '"' || c == '\'');
+            if !target.contains('$') && !target.contains('`') {
+                Path::new(target)
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        } else if cd_arg.contains('$') || cd_arg.contains('`') || cd_arg == "." || cd_arg == "./" {
+            String::new()
+        } else {
+            cd_arg.to_string()
+        };
+        if !resolved_arg.is_empty() && resolved_arg != "." {
+            let p = Path::new(&resolved_arg);
+            if p.is_absolute() {
+                dir = p.to_path_buf();
+            } else {
+                dir = dir.join(p);
+            }
+        }
+    }
+
+    dir
 }

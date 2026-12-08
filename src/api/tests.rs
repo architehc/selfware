@@ -1490,6 +1490,58 @@ async fn test_api_client_chat_thinking_budget() {
 
     let config = crate::config::Config {
         endpoint: format!("http://127.0.0.1:{}/v1", addr.port()),
+        model: "claude-sonnet-4".to_string(),
+        ..Default::default()
+    };
+
+    let client = ApiClient::new(&config).unwrap();
+    let result = client
+        .chat(
+            vec![Message::user("think")],
+            None,
+            ThinkingMode::Budget(4096),
+        )
+        .await;
+    assert!(result.is_ok());
+
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn test_api_client_chat_thinking_budget_omitted_on_non_anthropic_endpoint() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 16384];
+        let n = socket.read(&mut buf).await.unwrap();
+        let request_str = String::from_utf8_lossy(&buf[..n]);
+
+        if let Some(body_start) = request_str.find("\r\n\r\n") {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&request_str[body_start + 4..]).unwrap();
+            assert!(
+                parsed.get("thinking").is_none(),
+                "Anthropic-proprietary `thinking` payload must NOT be emitted on non-Anthropic endpoint/model: {parsed}"
+            );
+        }
+
+        let body = r#"{"id":"c-4b","object":"chat.completion","created":123,"model":"test","choices":[{"index":0,"message":{"role":"assistant","content":"thought"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    });
+
+    let config = crate::config::Config {
+        endpoint: format!("http://127.0.0.1:{}/v1", addr.port()),
+        model: "qwen3-32b".to_string(),
         ..Default::default()
     };
 
@@ -2504,7 +2556,6 @@ fn test_merge_extra_body_allows_openrouter_routing_keys() {
         "models".to_string(),
         serde_json::json!(["z-ai/glm-5.2", "z-ai/glm-4.7"]),
     );
-    extra.insert("transforms".to_string(), serde_json::json!(["middle-out"]));
 
     merge_extra_body(&mut body, Some(&extra), "openrouter routing", None)
         .expect("OpenRouter routing keys must be allowed in extra_body");
@@ -2512,7 +2563,86 @@ fn test_merge_extra_body_allows_openrouter_routing_keys() {
     assert_eq!(body["provider"]["only"][0], "fireworks");
     assert_eq!(body["route"], "fallback");
     assert_eq!(body["models"][1], "z-ai/glm-4.7");
-    assert_eq!(body["transforms"][0], "middle-out");
+
+    // Rule 2 update: OpenRouter `transforms: ["middle-out"]` silently deletes
+    // middle prompt tokens server-side and must be rejected.
+    let mut with_transforms = extra.clone();
+    with_transforms.insert("transforms".to_string(), serde_json::json!(["middle-out"]));
+    let err = merge_extra_body(
+        &mut body,
+        Some(&with_transforms),
+        "openrouter routing",
+        None,
+    )
+    .expect_err("transforms must be rejected to prevent middle-out prompt deletion");
+    assert!(
+        err.to_string().contains("transforms") && err.to_string().contains("middle-out"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn test_resolve_output_token_budget_uses_uncalibrated_raw_before_overflow_and_records_clamp() {
+    use super::client::resolve_output_token_budget;
+
+    // 29,500 raw tokens calibrated +10% to 32,450 on a 32,768 window must NOT false-overflow.
+    let fit = resolve_output_token_budget(16_384, 29_500, 32_450, 32_768, 512, "test")
+        .expect("raw tokens + 512 <= 32,768 must not trigger false ContextOverflow");
+    assert_eq!(fit.requested_max_tokens, 16_384);
+    assert_eq!(fit.effective_max_tokens, 3_268);
+    assert!(fit.clamped);
+
+    // True raw overflow still triggers ContextOverflow.
+    let overflow = resolve_output_token_budget(16_384, 32_500, 35_750, 32_768, 512, "test")
+        .expect_err("raw tokens + 512 > 32,768 must return ContextOverflow");
+    assert!(
+        overflow.to_string().contains("CONTEXT OVERFLOW")
+            || overflow.to_string().contains("context_length")
+    );
+
+    // Ample window preserves requested_max_tokens unclamped.
+    let unclamped = resolve_output_token_budget(8_192, 4_000, 4_400, 32_768, 512, "test").unwrap();
+    assert_eq!(unclamped.effective_max_tokens, 8_192);
+    assert!(!unclamped.clamped);
+}
+
+#[test]
+fn test_attempt_guard_verifies_prompt_floor_and_cached_tokens() {
+    use super::usage::{UsageCoverage, UsageLedger};
+
+    let ledger = UsageLedger::default();
+    let guard = ledger.begin("qwen3.5");
+    guard.set_expected_prompt_floor(Some(5_000));
+    guard.record_with_coverage(
+        &Usage {
+            prompt_tokens: 52,
+            completion_tokens: 100,
+            total_tokens: 152,
+            ..Default::default()
+        },
+        UsageCoverage::all(),
+    );
+    let attempts = ledger.attempts();
+    assert_eq!(attempts[0].expected_prompt_floor, Some(5_000));
+    assert_eq!(attempts[0].prompt_floor_verified, Some(false));
+
+    // Separate cached_tokens accounting satisfies the prompt floor without false alarm.
+    let cached_guard = ledger.begin("claude");
+    cached_guard.set_expected_prompt_floor(Some(5_000));
+    cached_guard.record_with_coverage(
+        &Usage {
+            prompt_tokens: 300,
+            completion_tokens: 100,
+            total_tokens: 400,
+            prompt_tokens_details: Some(crate::api::types::PromptTokensDetails {
+                cached_tokens: Some(6_000),
+            }),
+            ..Default::default()
+        },
+        UsageCoverage::all(),
+    );
+    let attempts = ledger.attempts();
+    assert_eq!(attempts[1].prompt_floor_verified, Some(true));
 }
 
 #[test]
@@ -2958,32 +3088,54 @@ fn test_canonicalize_already_ordered() {
         Message::user("hello".to_string()),
         Message::assistant("hi".to_string()),
     ];
+    // Non-Anthropic default: trailing assistant message is preserved untouched.
     canonicalize_message_order(&mut msgs);
+    assert_eq!(msgs.len(), 3);
     assert_eq!(msgs[0].role, "system");
     assert_eq!(msgs[1].role, "user");
     assert_eq!(msgs[2].role, "assistant");
-    // Anthropic prefill guard: a trailing assistant message is no longer a
-    // valid end-state — a user continuation closes the turn instead.
-    assert_eq!(msgs.len(), 4);
-    assert_eq!(msgs[3].role, "user");
-    assert_eq!(msgs[3].content, "Continue with the task.");
+    assert_eq!(msgs[2].content, "hi");
+
+    // Anthropic prefill guard: when enabled, a user continuation closes the turn.
+    let mut anthropic_msgs = vec![
+        Message::system("sys".to_string()),
+        Message::user("hello".to_string()),
+        Message::assistant("hi".to_string()),
+    ];
+    canonicalize_message_order_with_options(&mut anthropic_msgs, true);
+    assert_eq!(anthropic_msgs.len(), 4);
+    assert_eq!(anthropic_msgs[3].role, "user");
+    assert_eq!(anthropic_msgs[3].content, "Continue with the task.");
 }
 
 #[test]
 fn test_canonicalize_trailing_assistant_gets_user_continuation() {
     // The measured claude-fable-5/opus-5 failure: recovery left the history
     // ending on assistant and Anthropic 400'd every request ("This model does
-    // not support assistant message prefill").
+    // not support assistant message prefill"). With guard_assistant_prefill=true,
+    // Anthropic gets the user continuation; with guard_assistant_prefill=false
+    // (local/OpenAI), trailing assistant is untouched.
     let mut msgs = vec![
         Message::system("sys".to_string()),
         Message::user("task".to_string()),
         Message::assistant("partial answer".to_string()),
     ];
-    canonicalize_message_order(&mut msgs);
+    canonicalize_message_order_with_options(&mut msgs, true);
     assert_eq!(msgs.last().unwrap().role, "user");
+    assert_eq!(msgs.last().unwrap().content, "Continue with the task.");
     // Mid-conversation assistant messages are untouched.
     assert_eq!(msgs[2].role, "assistant");
     assert_eq!(msgs[2].content, "partial answer");
+
+    let mut non_anthropic = vec![
+        Message::system("sys".to_string()),
+        Message::user("task".to_string()),
+        Message::assistant("partial answer".to_string()),
+    ];
+    canonicalize_message_order_with_options(&mut non_anthropic, false);
+    assert_eq!(non_anthropic.len(), 3);
+    assert_eq!(non_anthropic.last().unwrap().role, "assistant");
+    assert_eq!(non_anthropic.last().unwrap().content, "partial answer");
 }
 
 #[test]
@@ -3030,15 +3182,25 @@ fn test_canonicalize_multiple_misplaced_system() {
         Message::system("sys3".to_string()),
     ];
     canonicalize_message_order(&mut msgs);
-    // All system messages merged into one at position 0
-    assert_eq!(msgs.len(), 4);
+    // All system messages merged into one at position 0; trailing assistant kept for non-Anthropic.
+    assert_eq!(msgs.len(), 3);
     assert_eq!(msgs[0].role, "system");
     assert_eq!(msgs[0].content, "sys1\n\nsys2\n\nsys3");
     assert_eq!(msgs[1].role, "user");
     assert_eq!(msgs[2].role, "assistant");
-    // Prefill guard: trailing assistant is closed with a user continuation.
-    assert_eq!(msgs[3].role, "user");
-    assert_eq!(msgs[3].content, "Continue with the task.");
+
+    // With Anthropic prefill guard enabled, trailing assistant is closed with user continuation.
+    let mut anthropic_msgs = vec![
+        Message::system("sys1".to_string()),
+        Message::user("u1".to_string()),
+        Message::system("sys2".to_string()),
+        Message::assistant("a1".to_string()),
+        Message::system("sys3".to_string()),
+    ];
+    canonicalize_message_order_with_options(&mut anthropic_msgs, true);
+    assert_eq!(anthropic_msgs.len(), 4);
+    assert_eq!(anthropic_msgs[3].role, "user");
+    assert_eq!(anthropic_msgs[3].content, "Continue with the task.");
 }
 
 #[test]
@@ -4074,16 +4236,27 @@ fn test_canonicalize_skips_continuation_after_open_tool_pair() {
     assert_eq!(msgs.last().unwrap().role, "assistant");
     assert!(msgs.last().unwrap().tool_calls.is_some());
 
-    // Control: a plain trailing assistant still gets its continuation.
+    // Control: with Anthropic prefill guard enabled, a plain trailing assistant
+    // gets its continuation; without it (non-Anthropic), it stays untouched.
     let mut control = vec![
         Message::system("sys".to_string()),
         Message::user("task".to_string()),
         Message::assistant("plain text".to_string()),
     ];
-    canonicalize_message_order(&mut control);
+    canonicalize_message_order_with_options(&mut control, true);
     assert_eq!(control.len(), 4);
     assert_eq!(control.last().unwrap().role, "user");
     assert_eq!(control.last().unwrap().content, "Continue with the task.");
+
+    let mut non_anthropic = vec![
+        Message::system("sys".to_string()),
+        Message::user("task".to_string()),
+        Message::assistant("plain text".to_string()),
+    ];
+    canonicalize_message_order(&mut non_anthropic);
+    assert_eq!(non_anthropic.len(), 3);
+    assert_eq!(non_anthropic.last().unwrap().role, "assistant");
+    assert_eq!(non_anthropic.last().unwrap().content, "plain text");
 }
 
 #[test]
@@ -6049,7 +6222,7 @@ async fn side_chat_response_byte_limit_rejects_oversized_unterminated_sse() {
 }
 
 #[tokio::test]
-async fn side_chat_ngrok_503_is_retried_once_with_reduced_budget_then_typed() {
+async fn side_chat_ngrok_503_is_retried_once_at_exact_caller_budget_then_typed() {
     use crate::testing::mock_api::MockLlmServer;
     let server = MockLlmServer::builder()
         .with_error(503, NGROK_3004_BODY)
@@ -6078,14 +6251,16 @@ async fn side_chat_ngrok_503_is_retried_once_with_reduced_budget_then_typed() {
     assert_eq!(
         bodies.len(),
         2,
-        "one attempt plus ONE reduced-budget retry, not max_retries identical re-sends"
+        "one attempt plus ONE retry, not max_retries identical re-sends"
     );
     let first: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
     let second: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
     assert_eq!(first["max_tokens"], 8192);
+    // Rule 2 update (Slice 7 Issue 4): gateway-timeout retry must preserve the
+    // caller's configured SideCall max_tokens instead of silently halving it.
     assert_eq!(
-        second["max_tokens"], 4096,
-        "the retry must carry a reduced budget"
+        second["max_tokens"], 8192,
+        "the retry must preserve the caller's exact max_tokens budget"
     );
     server.stop().await;
 }
@@ -6923,5 +7098,834 @@ async fn test_chat_with_profile_allows_local_http_when_base_endpoint_is_https() 
         .content
         .text()
         .contains("local profile ok"));
+    server.stop().await;
+}
+
+#[test]
+fn test_is_anthropic_endpoint_or_model_classification() {
+    assert!(is_anthropic_endpoint_or_model(
+        "https://api.anthropic.com/v1",
+        "custom-model"
+    ));
+    assert!(is_anthropic_endpoint_or_model(
+        "https://openrouter.ai/api/v1",
+        "anthropic/claude-3.7-sonnet"
+    ));
+    assert!(is_anthropic_endpoint_or_model(
+        "http://127.0.0.1:8080/v1",
+        "claude-sonnet-4"
+    ));
+    assert!(!is_anthropic_endpoint_or_model(
+        "http://127.0.0.1:8080/v1",
+        "qwen3-32b"
+    ));
+    assert!(!is_anthropic_endpoint_or_model(
+        "https://api.openai.com/v1",
+        "gpt-4o"
+    ));
+    // Substring spoof must not match Anthropic host
+    assert!(!is_anthropic_endpoint_or_model(
+        "https://evil-anthropic.com.attacker.invalid/v1",
+        "qwen3-32b"
+    ));
+}
+
+#[tokio::test]
+async fn test_api_client_preserves_trailing_assistant_on_local_endpoint_and_latches_on_prefill_400()
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn read_http_json(socket: &mut TcpStream) -> serde_json::Value {
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = socket.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP request");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+        let content_length = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        while buf.len() < body_start + content_length {
+            let n = socket.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading HTTP body");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        serde_json::from_slice(&buf[body_start..body_start + content_length]).unwrap()
+    }
+
+    // 1. Local non-Anthropic endpoint preserves trailing assistant message without mutating it.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let body = read_http_json(&mut socket).await;
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.last().unwrap()["role"], "assistant");
+        assert_eq!(msgs.last().unwrap()["content"], "partial response");
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| m["content"] == "Continue with the task."),
+            "local endpoint must not receive Anthropic continuation: {msgs:?}"
+        );
+        let ok = r#"{"id":"c-local","object":"chat.completion","created":123,"model":"qwen3","choices":[{"index":0,"message":{"role":"assistant","content":"completed"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            ok.len(),
+            ok
+        );
+        socket.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let cfg = crate::config::Config {
+        endpoint: format!("http://127.0.0.1:{}/v1", addr.port()),
+        model: "qwen3-32b".to_string(),
+        ..Default::default()
+    };
+    let client = ApiClient::new(&cfg).unwrap();
+    let res = client
+        .chat(
+            vec![
+                Message::system("sys"),
+                Message::user("task"),
+                Message::assistant("partial response"),
+            ],
+            None,
+            ThinkingMode::Enabled,
+        )
+        .await;
+    assert!(res.is_ok(), "{:?}", res.err());
+    let _ = server.await;
+
+    // 2. If a non-Anthropic gateway returns HTTP 400 prefill rejection, latch and retry once.
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let server2 = tokio::spawn(async move {
+        // Attempt 1: receives trailing assistant, responds 400 prefill rejection.
+        let (mut s1, _) = listener2.accept().await.unwrap();
+        let body1 = read_http_json(&mut s1).await;
+        assert_eq!(
+            body1["messages"].as_array().unwrap().last().unwrap()["role"],
+            "assistant"
+        );
+        let err_body =
+            r#"{"error":{"message":"This model does not support assistant message prefill"}}"#;
+        let resp1 = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        s1.write_all(resp1.as_bytes()).await.unwrap();
+        let _ = s1.shutdown().await;
+        drop(s1);
+
+        // Attempt 2 (retry): receives "Continue with the task." user continuation.
+        let (mut s2, _) = listener2.accept().await.unwrap();
+        let body2 = read_http_json(&mut s2).await;
+        let last2 = body2["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last2["role"], "user");
+        assert_eq!(last2["content"], "Continue with the task.");
+        let ok = r#"{"id":"c-retry","object":"chat.completion","created":123,"model":"proxy-model","choices":[{"index":0,"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+        let resp2 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            ok.len(),
+            ok
+        );
+        s2.write_all(resp2.as_bytes()).await.unwrap();
+        let _ = s2.shutdown().await;
+    });
+
+    let cfg2 = crate::config::Config {
+        endpoint: format!("http://127.0.0.1:{}/v1", addr2.port()),
+        model: "proxy-model".to_string(),
+        ..Default::default()
+    };
+    let client2 = ApiClient::new(&cfg2).unwrap();
+    let res2 = client2
+        .chat(
+            vec![
+                Message::system("sys"),
+                Message::user("task"),
+                Message::assistant("partial"),
+            ],
+            None,
+            ThinkingMode::Enabled,
+        )
+        .await;
+    assert!(res2.is_ok(), "{:?}", res2.err());
+    let _ = server2.await;
+}
+
+#[tokio::test]
+async fn test_thinking_disabled_preserves_system_byte0_prefix_and_uses_switch_when_supported() {
+    use crate::config::{TurnWorkload, WorkloadQuotas};
+    use crate::testing::mock_api::MockLlmServer;
+
+    // 1. When endpoint_takes_thinking_switch() == true:
+    //    - DISABLED_THINKING_SYSTEM_MESSAGE is NOT injected into messages (system prompt is 100% byte-identical)
+    //    - chat_template_kwargs.enable_thinking = false is emitted
+    let server = MockLlmServer::builder().with_response("ok").build().await;
+    let mut quotas = WorkloadQuotas::default();
+    quotas.get_mut(TurnWorkload::Planning).enable_thinking = Some(true);
+    let cfg_switch = crate::config::Config {
+        endpoint: format!("{}/v1", server.url()),
+        model: "qwen3-32b".to_string(),
+        workloads: quotas,
+        ..Default::default()
+    };
+    let client_switch = ApiClient::new(&cfg_switch).unwrap();
+    client_switch
+        .chat(
+            vec![
+                Message::system("CACHED_SYSTEM_PREFIX"),
+                Message::user("hello"),
+            ],
+            None,
+            ThinkingMode::Disabled,
+        )
+        .await
+        .unwrap();
+    let bodies = server.captured_request_bodies().await;
+    server.stop().await;
+    let body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+    assert_eq!(body["messages"][0]["content"], "CACHED_SYSTEM_PREFIX");
+
+    // 2. When endpoint_takes_thinking_switch() == false:
+    //    - DISABLED_THINKING_SYSTEM_MESSAGE is appended at the TAIL of the existing system prompt
+    //      so byte 0 of messages[0] still begins with "CACHED_SYSTEM_PREFIX".
+    let server2 = MockLlmServer::builder().with_response("ok").build().await;
+    let cfg_plain = crate::config::Config {
+        endpoint: format!("{}/v1", server2.url()),
+        model: "plain-model".to_string(),
+        ..Default::default()
+    };
+    let client_plain = ApiClient::new(&cfg_plain).unwrap();
+    client_plain
+        .chat(
+            vec![
+                Message::system("CACHED_SYSTEM_PREFIX"),
+                Message::user("hello"),
+            ],
+            None,
+            ThinkingMode::Disabled,
+        )
+        .await
+        .unwrap();
+    let bodies2 = server2.captured_request_bodies().await;
+    server2.stop().await;
+    let body2: serde_json::Value = serde_json::from_str(&bodies2[0]).unwrap();
+    let sys_content = body2["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        sys_content.starts_with("CACHED_SYSTEM_PREFIX"),
+        "byte-0 prefix must be preserved: {sys_content}"
+    );
+    assert!(
+        sys_content.contains("CRITICAL INSTRUCTION"),
+        "tail disabled-thinking instruction expected: {sys_content}"
+    );
+}
+
+// ============================================================================
+// Layer 1: Pre-Send Request & Wire Non-Mutation Guards
+// ============================================================================
+
+#[tokio::test]
+async fn layer1_guard_non_anthropic_never_injects_prefill_continuation_across_backends() {
+    use crate::testing::mock_api::MockLlmServer;
+
+    let non_anthropic_profiles = [
+        ("vLLM", "Qwen/Qwen3-32B"),
+        ("llama.cpp", "qwen3-coder-30b"),
+        ("SGLang", "deepseek-v3"),
+        ("Ollama", "llama3.3:70b"),
+        ("native_server", "functiongemma-270m-it"),
+    ];
+
+    let tool_defs = vec![ToolDefinition {
+        def_type: "function".to_string(),
+        function: FunctionDefinition {
+            name: "file_read".to_string(),
+            description: "Read a file".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            }),
+        },
+    }];
+
+    let plain_prefill = vec![
+        Message::system("BASE_SYS_PROMPT"),
+        Message::user("Audit src/lib.rs"),
+        Message::assistant("Reading src/lib.rs..."),
+    ];
+    let xml_recovery = vec![
+        Message::system("BASE_SYS_PROMPT"),
+        Message::user("Inspect Cargo.toml"),
+        Message::assistant(
+            "<tool>\n<name>file_read</name>\n<arguments>{\"path\":\"Cargo.toml\"}</arguments>\n</tool>",
+        ),
+    ];
+
+    for (backend, model) in non_anthropic_profiles {
+        let server = MockLlmServer::builder()
+            .with_default_response(crate::testing::mock_api::MockResponse::Text(
+                "ok".to_string(),
+            ))
+            .build()
+            .await;
+        let endpoint = format!("{}/v1", server.url());
+
+        for (case_name, msgs) in [
+            ("plain_prefill", &plain_prefill),
+            ("xml_tool_assistant", &xml_recovery),
+        ] {
+            // 1. Direct `prepare_request_messages_for`
+            let prepared = prepare_request_messages_for(
+                msgs.clone(),
+                ThinkingMode::Enabled,
+                &endpoint,
+                model,
+                false,
+                false,
+            );
+            assert_eq!(
+                prepared.last().map(|m| m.role.as_str()),
+                Some("assistant"),
+                "{backend}/{case_name}: prepare_request_messages_for must preserve trailing assistant"
+            );
+            assert!(
+                !prepared
+                    .iter()
+                    .any(|m| m.content.text_all().contains("Continue with the task.")),
+                "{backend}/{case_name}: must not inject Continue with the task."
+            );
+
+            // 2. Both native FC and XML (`convert_body_to_xml`) `build_chat_body` (non-stream + stream)
+            for native_fc in [true, false] {
+                let mut cfg = crate::config::Config {
+                    endpoint: endpoint.clone(),
+                    model: model.to_string(),
+                    ..Default::default()
+                };
+                cfg.agent.native_function_calling = native_fc;
+                let client = ApiClient::new(&cfg).unwrap();
+
+                for stream in [false, true] {
+                    let body = client
+                        .build_chat_body(
+                            msgs.clone(),
+                            Some(tool_defs.clone()),
+                            ThinkingMode::Enabled,
+                            stream,
+                        )
+                        .unwrap();
+                    let wire_msgs = body["messages"].as_array().unwrap();
+                    assert_eq!(
+                        wire_msgs.last().unwrap()["role"],
+                        "assistant",
+                        "{backend}/{case_name}/native_fc={native_fc}/stream={stream}: trailing assistant mutated"
+                    );
+                    assert!(
+                        !wire_msgs.iter().any(|m| m["content"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("Continue with the task."))),
+                        "{backend}/{case_name}/native_fc={native_fc}/stream={stream}: injected Continue with the task."
+                    );
+                }
+
+                // 3. Real `chat_stream_with_meta` wire capture
+                let (stream_resp, meta) = client
+                    .chat_stream_with_meta(
+                        msgs.clone(),
+                        Some(tool_defs.clone()),
+                        ThinkingMode::Enabled,
+                    )
+                    .await
+                    .unwrap();
+                let _ = stream_resp.collect().await.unwrap();
+                let meta_msgs = meta.request_body["messages"].as_array().unwrap();
+                assert_eq!(
+                    meta_msgs.last().unwrap()["role"],
+                    "assistant",
+                    "{backend}/{case_name}/native_fc={native_fc}: stream meta mutated trailing assistant"
+                );
+                assert!(
+                    !meta_msgs.iter().any(|m| m["content"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("Continue with the task."))),
+                    "{backend}/{case_name}/native_fc={native_fc}: stream meta injected continuation"
+                );
+            }
+        }
+
+        let captured = server.captured_request_bodies().await;
+        server.stop().await;
+        assert_eq!(captured.len(), 4);
+        for raw in captured {
+            let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let msgs = body["messages"].as_array().unwrap();
+            assert_eq!(msgs.last().unwrap()["role"], "assistant");
+            assert!(!raw.contains("Continue with the task."));
+        }
+    }
+
+    // Positive control: Anthropic/Claude endpoint or model DOES apply prefill continuation.
+    let anthropic_prepared = prepare_request_messages_for(
+        plain_prefill.clone(),
+        ThinkingMode::Enabled,
+        "https://api.anthropic.com/v1",
+        "claude-sonnet-4",
+        false,
+        false,
+    );
+    assert_eq!(
+        anthropic_prepared.last().map(|m| m.role.as_str()),
+        Some("user")
+    );
+    assert_eq!(
+        anthropic_prepared.last().unwrap().content.text_all(),
+        "Continue with the task."
+    );
+}
+
+#[tokio::test]
+async fn layer1_guard_non_anthropic_never_injects_anthropic_thinking_budget_json() {
+    use crate::testing::mock_api::MockLlmServer;
+
+    let non_anthropic_models = [
+        ("vLLM", "Qwen/Qwen3-32B"),
+        ("llama.cpp", "qwen3-coder-30b"),
+        ("SGLang", "deepseek-v3"),
+        ("Ollama", "llama3.3:70b"),
+        ("native_server", "functiongemma-270m-it"),
+    ];
+
+    for (backend, model) in non_anthropic_models {
+        let server = MockLlmServer::builder()
+            .with_default_response(crate::testing::mock_api::MockResponse::Text(
+                "ok".to_string(),
+            ))
+            .build()
+            .await;
+        let cfg = crate::config::Config {
+            endpoint: format!("{}/v1", server.url()),
+            model: model.to_string(),
+            ..Default::default()
+        };
+        let client = ApiClient::new(&cfg).unwrap();
+        let msgs = vec![Message::system("SYS"), Message::user("hello")];
+
+        for stream in [false, true] {
+            let body = client
+                .build_chat_body(msgs.clone(), None, ThinkingMode::Budget(4096), stream)
+                .unwrap();
+            assert!(
+                body.get("thinking").is_none(),
+                "{backend}/stream={stream} must not receive Anthropic thinking JSON: {body}"
+            );
+        }
+
+        let (stream_resp, meta) = client
+            .chat_stream_with_meta(msgs, None, ThinkingMode::Budget(4096))
+            .await
+            .unwrap();
+        let _ = stream_resp.collect().await.unwrap();
+        assert!(
+            meta.request_body.get("thinking").is_none(),
+            "{backend} stream meta must not receive Anthropic thinking JSON"
+        );
+
+        let captured = server.captured_request_bodies().await;
+        server.stop().await;
+        let wire: serde_json::Value = serde_json::from_str(&captured[0]).unwrap();
+        assert!(
+            wire.get("thinking").is_none(),
+            "{backend} wire JSON must not receive Anthropic thinking field: {wire}"
+        );
+    }
+
+    // Positive control: Anthropic endpoint/model receives `thinking` JSON.
+    let claude_cfg = crate::config::Config {
+        endpoint: "https://api.anthropic.com/v1".to_string(),
+        model: "claude-sonnet-4".to_string(),
+        ..Default::default()
+    };
+    let claude_client = ApiClient::new(&claude_cfg).unwrap();
+    let claude_body = claude_client
+        .build_chat_body(
+            vec![Message::user("hello")],
+            None,
+            ThinkingMode::Budget(4096),
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        claude_body["thinking"],
+        serde_json::json!({"type": "enabled", "budget_tokens": 4096})
+    );
+}
+
+#[tokio::test]
+async fn layer1_guard_thinking_disabled_never_mutates_system_prompt_prefix_bytes() {
+    use crate::config::{TurnWorkload, WorkloadQuotas};
+    use crate::testing::mock_api::MockLlmServer;
+
+    let original_system_prompt = "You are Selfware.\nKeep KV prefix bytes 0..N exact.\nTool rules: follow repository conventions.";
+
+    // Case A: banner suppressed via workload thinking switch (`chat_template_kwargs.enable_thinking = false`).
+    let server_switch = MockLlmServer::builder()
+        .with_default_response(crate::testing::mock_api::MockResponse::Text(
+            "ok".to_string(),
+        ))
+        .build()
+        .await;
+    let mut quotas = WorkloadQuotas::default();
+    quotas.get_mut(TurnWorkload::Planning).enable_thinking = Some(true);
+    let cfg_switch = crate::config::Config {
+        endpoint: format!("{}/v1", server_switch.url()),
+        model: "qwen3-32b".to_string(),
+        workloads: quotas,
+        ..Default::default()
+    };
+    let client_switch = ApiClient::new(&cfg_switch).unwrap();
+    let msgs = vec![
+        Message::system(original_system_prompt),
+        Message::user("inspect src/lib.rs"),
+    ];
+    for stream in [false, true] {
+        let body = client_switch
+            .build_chat_body(msgs.clone(), None, ThinkingMode::Disabled, stream)
+            .unwrap();
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(body["messages"][0]["content"], original_system_prompt);
+    }
+    let (stream_resp, _) = client_switch
+        .chat_stream_with_meta(msgs.clone(), None, ThinkingMode::Disabled)
+        .await
+        .unwrap();
+    let _ = stream_resp.collect().await.unwrap();
+    let captured_switch = server_switch.captured_request_bodies().await;
+    server_switch.stop().await;
+    let wire_switch: serde_json::Value = serde_json::from_str(&captured_switch[0]).unwrap();
+    assert_eq!(
+        wire_switch["chat_template_kwargs"]["enable_thinking"],
+        false
+    );
+    assert_eq!(
+        wire_switch["messages"][0]["content"],
+        original_system_prompt
+    );
+
+    // Case B: banner suppressed via `extra_body.chat_template_kwargs`.
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        "chat_template_kwargs".to_string(),
+        serde_json::json!({"enable_thinking": false}),
+    );
+    let cfg_extra = crate::config::Config {
+        endpoint: "http://127.0.0.1:8080/v1".to_string(),
+        model: "qwen3-coder".to_string(),
+        extra_body: Some(extra),
+        ..Default::default()
+    };
+    let client_extra = ApiClient::new(&cfg_extra).unwrap();
+    let body_extra = client_extra
+        .build_chat_body(msgs.clone(), None, ThinkingMode::Disabled, false)
+        .unwrap();
+    assert_eq!(body_extra["messages"][0]["content"], original_system_prompt);
+
+    // Case C: plain endpoint without thinking switch tail-appends AFTER `original_system_prompt`,
+    // preserving exact prefix bytes `0..original_system_prompt.len()`.
+    let server_plain = MockLlmServer::builder()
+        .with_default_response(crate::testing::mock_api::MockResponse::Text(
+            "ok".to_string(),
+        ))
+        .build()
+        .await;
+    let cfg_plain = crate::config::Config {
+        endpoint: format!("{}/v1", server_plain.url()),
+        model: "llama3.3-70b".to_string(),
+        ..Default::default()
+    };
+    let client_plain = ApiClient::new(&cfg_plain).unwrap();
+
+    let prepared_plain = prepare_request_messages_for(
+        msgs.clone(),
+        ThinkingMode::Disabled,
+        &cfg_plain.endpoint,
+        &cfg_plain.model,
+        false,
+        false,
+    );
+    let prep_sys = prepared_plain[0].content.text_all();
+    assert!(
+        prep_sys.starts_with(original_system_prompt),
+        "prepare_request_messages_for mutated byte 0..len of system prompt: {prep_sys}"
+    );
+    assert_eq!(
+        &prep_sys.as_bytes()[..original_system_prompt.len()],
+        original_system_prompt.as_bytes()
+    );
+
+    for stream in [false, true] {
+        let body = client_plain
+            .build_chat_body(msgs.clone(), None, ThinkingMode::Disabled, stream)
+            .unwrap();
+        let sys = body["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            sys.starts_with(original_system_prompt),
+            "build_chat_body(stream={stream}) mutated byte 0..len: {sys}"
+        );
+    }
+
+    let (stream_resp, _) = client_plain
+        .chat_stream_with_meta(msgs, None, ThinkingMode::Disabled)
+        .await
+        .unwrap();
+    let _ = stream_resp.collect().await.unwrap();
+    let captured_plain = server_plain.captured_request_bodies().await;
+    server_plain.stop().await;
+    let wire_plain: serde_json::Value = serde_json::from_str(&captured_plain[0]).unwrap();
+    let wire_sys = wire_plain["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        wire_sys.starts_with(original_system_prompt),
+        "streaming wire body mutated byte 0..len: {wire_sys}"
+    );
+    assert_eq!(
+        &wire_sys.as_bytes()[..original_system_prompt.len()],
+        original_system_prompt.as_bytes()
+    );
+}
+
+#[test]
+fn canonicalize_system_messages_preserves_multimodal_image_blocks() {
+    use crate::api::types::{ContentBlock, ImageUrl, MessageContent};
+
+    let mut sys_multimodal = Message::system("");
+    sys_multimodal.content = MessageContent::Blocks(vec![
+        ContentBlock::Text {
+            text: "Reference architecture diagram:".to_string(),
+        },
+        ContentBlock::ImageUrl {
+            image_url: ImageUrl {
+                url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==".to_string(),
+                detail: Some("high".to_string()),
+            },
+        },
+    ]);
+
+    let prepared = prepare_request_messages_for(
+        vec![sys_multimodal, Message::user("explain diagram")],
+        ThinkingMode::Disabled,
+        "http://127.0.0.1:8080/v1",
+        "vision-model",
+        false,
+        false,
+    );
+    assert_eq!(prepared.len(), 2);
+    assert_eq!(prepared[0].role, "system");
+    match &prepared[0].content {
+        MessageContent::Blocks(blocks) => {
+            assert!(
+                blocks.iter().any(|b| matches!(b, ContentBlock::ImageUrl { image_url } if image_url.url.starts_with("data:image/png;base64,"))),
+                "canonicalized system message must retain ImageUrl block: {blocks:?}"
+            );
+            assert!(
+                blocks.iter().any(|b| matches!(b, ContentBlock::Text { text } if text.contains("Reference architecture diagram:"))),
+                "canonicalized system message must retain original text block: {blocks:?}"
+            );
+        }
+        other => panic!("expected MessageContent::Blocks, got {other:?}"),
+    }
+}
+
+#[test]
+fn usage_verifies_prompt_floor_rejects_subset_cached_tokens_double_count() {
+    // OpenAI-style accounting reports cached_tokens as a subset of prompt_tokens
+    // (prompt=3000, cached=2900, completion=10, total=3010). Effective prompt
+    // tokens are 3000, NOT 5900, so a 5000-token floor must fail.
+    let subset_cached = Usage {
+        prompt_tokens: 3_000,
+        completion_tokens: 10,
+        total_tokens: 3_010,
+        prompt_tokens_details: Some(crate::api::types::PromptTokensDetails {
+            cached_tokens: Some(2_900),
+        }),
+        ..Default::default()
+    };
+    assert_eq!(subset_cached.effective_prompt_tokens_for_floor(), 3_000);
+    assert!(
+        !subset_cached.verifies_prompt_floor(5_000),
+        "subset cached_tokens inside prompt_tokens must not double-count across the floor"
+    );
+
+    // Disjoint cached_tokens accounting (cached > prompt_tokens) still crosses the floor.
+    let disjoint_cached = Usage {
+        prompt_tokens: 300,
+        completion_tokens: 10,
+        total_tokens: 6_310,
+        prompt_tokens_details: Some(crate::api::types::PromptTokensDetails {
+            cached_tokens: Some(6_000),
+        }),
+        ..Default::default()
+    };
+    assert_eq!(disjoint_cached.effective_prompt_tokens_for_floor(), 6_300);
+    assert!(disjoint_cached.verifies_prompt_floor(5_000));
+}
+
+#[tokio::test]
+async fn prompt_floor_violation_fails_chat_stream_collect_and_side_chat_unless_degraded() {
+    use crate::errors::ApiError;
+    use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+    let server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text("ok".to_string()))
+        .with_usage(52, 10, 62)
+        .build()
+        .await;
+    let config = crate::config::Config {
+        endpoint: format!("{}/v1", server.url()),
+        context_length: 65_536,
+        max_tokens: 4_096,
+        ..Default::default()
+    };
+    let client = ApiClient::new(&config).unwrap();
+    let large_prompt = vec![Message::user(
+        (0..1200)
+            .map(|i| format!("token_segment_{i} "))
+            .collect::<String>(),
+    )];
+
+    // 1. Non-streaming chat fails closed with PromptFloorViolation.
+    let chat_err = client
+        .chat(large_prompt.clone(), None, ThinkingMode::Disabled)
+        .await
+        .expect_err("chat must fail when reported prompt tokens collapse below floor");
+    assert!(
+        matches!(
+            chat_err.downcast_ref::<ApiError>(),
+            Some(ApiError::PromptFloorViolation {
+                effective_prompt_tokens: 52,
+                ..
+            })
+        ),
+        "expected PromptFloorViolation on chat, got: {chat_err:?}"
+    );
+
+    // 2. chat_with_meta_allowing_degraded_floor retains Ok with prompt_floor_verified == Some(false).
+    let (_degraded_resp, degraded_meta) = client
+        .chat_with_meta_allowing_degraded_floor(large_prompt.clone(), None, ThinkingMode::Disabled)
+        .await
+        .expect("explicit degraded-floor opt-in must retain response and metadata");
+    assert_eq!(degraded_meta.prompt_floor_verified, Some(false));
+
+    // 3. StreamingResponse::collect fails closed with PromptFloorViolation.
+    let stream = client
+        .chat_stream(large_prompt.clone(), None, ThinkingMode::Disabled)
+        .await
+        .unwrap();
+    let stream_err = stream
+        .collect()
+        .await
+        .expect_err("StreamingResponse::collect must fail on prompt-floor violation");
+    assert!(
+        matches!(
+            stream_err.downcast_ref::<ApiError>(),
+            Some(ApiError::PromptFloorViolation {
+                effective_prompt_tokens: 52,
+                ..
+            })
+        ),
+        "expected PromptFloorViolation on collect, got: {stream_err:?}"
+    );
+
+    // 4. Default side_chat fails closed, while degrade_on_prompt_floor_violation retains Ok.
+    let side_err = client
+        .side_chat(
+            large_prompt.clone(),
+            client::SideCall::new("done_check").single_attempt(),
+        )
+        .await
+        .expect_err("default side_chat must fail on prompt-floor violation");
+    assert!(
+        side_err.chain().any(|c| matches!(
+            c.downcast_ref::<ApiError>(),
+            Some(ApiError::PromptFloorViolation { .. })
+        )),
+        "expected PromptFloorViolation on side_chat, got: {side_err:?}"
+    );
+
+    let degraded_side = client
+        .side_chat(
+            large_prompt,
+            client::SideCall::new("artifact_primitive")
+                .single_attempt()
+                .degrade_on_prompt_floor_violation(),
+        )
+        .await
+        .expect("artifact_primitive degraded opt-in must retain Ok");
+    assert_eq!(degraded_side.choices[0].message.content.text_all(), "ok");
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn chat_response_surfaces_max_tokens_clamped_and_side_call_can_require_unclamped() {
+    use crate::errors::ApiError;
+    use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+    let server = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text("bounded".to_string()))
+        .build()
+        .await;
+    let config = crate::config::Config {
+        endpoint: format!("{}/v1", server.url()),
+        context_length: 4_096,
+        max_tokens: 4_096,
+        ..Default::default()
+    };
+    let client = ApiClient::new(&config).unwrap();
+    let resp = client
+        .chat(
+            vec![Message::user("hello clamped budget")],
+            None,
+            ThinkingMode::Disabled,
+        )
+        .await
+        .unwrap();
+    assert!(
+        resp.max_tokens_clamped,
+        "ChatResponse must surface max_tokens_clamped when context window reduced max_tokens"
+    );
+    assert!(resp.effective_max_tokens.unwrap() < 4_096);
+
+    let side_err = client
+        .side_chat(
+            vec![Message::user("hello clamped side call")],
+            client::SideCall::new("strict_side_call")
+                .max_tokens(4_096)
+                .require_unclamped_max_tokens(),
+        )
+        .await
+        .expect_err("require_unclamped_max_tokens must reject clamped side call");
+    assert!(
+        matches!(
+            side_err.downcast_ref::<ApiError>(),
+            Some(ApiError::ContextOverflow(_))
+        ),
+        "expected ContextOverflow when require_unclamped_max_tokens fails, got: {side_err:?}"
+    );
+
     server.stop().await;
 }

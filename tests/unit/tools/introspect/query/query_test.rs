@@ -74,3 +74,30 @@ async fn discovered_reads_skip_hard_links_and_keep_a_singly_linked_neighbor() {
         "{exact_rendered}"
     );
 }
+
+#[tokio::test]
+async fn find_related_symbols_with_meta_reports_total_matches_and_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("many.rs");
+    let mut src = String::new();
+    for i in 0..6 {
+        src.push_str(&format!("pub fn target_match_{i}() {{}}\n"));
+    }
+    std::fs::write(&file, src).unwrap();
+
+    let files = vec![file];
+    let (kept, total, truncated) = find_related_symbols_with_meta("target_match", &files, 3)
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), 3);
+    assert_eq!(total, 6);
+    assert!(truncated);
+
+    let (all_kept, all_total, not_truncated) =
+        find_related_symbols_with_meta("target_match", &files, 10)
+            .await
+            .unwrap();
+    assert_eq!(all_kept.len(), 6);
+    assert_eq!(all_total, 6);
+    assert!(!not_truncated);
+}

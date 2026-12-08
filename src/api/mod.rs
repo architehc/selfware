@@ -68,7 +68,39 @@ fn sanitize_assistant_content(messages: &mut [Message]) {
     }
 }
 
+/// Return `true` when the configured endpoint or model targets Anthropic/Claude.
+///
+/// Used to gate Anthropic-specific wire workarounds (trailing assistant prefill
+/// guard and top-level `"thinking": {"type": "enabled", "budget_tokens": ...}`)
+/// so non-Anthropic / local OpenAI-compatible backends (`vLLM`, `llama.cpp`,
+/// `SGLang`, `Ollama`, `native_server`) are not mutated or HTTP-400'd.
+pub(crate) fn is_anthropic_endpoint_or_model(endpoint: &str, model: &str) -> bool {
+    let endpoint_is_anthropic = url::Url::parse(endpoint.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|host| host == "api.anthropic.com" || host.ends_with(".anthropic.com"));
+    if endpoint_is_anthropic {
+        return true;
+    }
+
+    let m = model.trim().to_ascii_lowercase();
+    m == "claude"
+        || m.starts_with("claude-")
+        || m.starts_with("claude_")
+        || m.starts_with("anthropic/")
+        || m.contains("/claude")
+        || m.contains(".claude-")
+}
+
+#[allow(dead_code)]
 fn canonicalize_message_order(messages: &mut Vec<Message>) {
+    canonicalize_message_order_with_options(messages, false);
+}
+
+fn canonicalize_message_order_with_options(
+    messages: &mut Vec<Message>,
+    guard_assistant_prefill: bool,
+) {
     // Every send path canonicalizes order here, so also guarantee no empty
     // assistant message reaches providers that reject them (Moonshot/Kimi).
     sanitize_assistant_content(messages);
@@ -81,17 +113,50 @@ fn canonicalize_message_order(messages: &mut Vec<Message>) {
         .collect();
 
     if sys_indices.len() > 1 {
-        let merged_content: String = sys_indices
-            .iter()
-            .map(|&i| messages[i].content.to_string())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let has_non_text = sys_indices.iter().any(|&i| match &messages[i].content {
+            MessageContent::Text(_) => false,
+            MessageContent::Blocks(blocks) => blocks
+                .iter()
+                .any(|b| !matches!(b, ContentBlock::Text { .. })),
+        });
+        let merged_content = if has_non_text {
+            let mut merged_blocks = Vec::new();
+            for &i in &sys_indices {
+                match &messages[i].content {
+                    MessageContent::Text(text) => {
+                        merged_blocks.push(ContentBlock::Text { text: text.clone() });
+                    }
+                    MessageContent::Blocks(blocks) => {
+                        merged_blocks.extend(blocks.iter().cloned());
+                    }
+                }
+            }
+            MessageContent::Blocks(merged_blocks)
+        } else {
+            MessageContent::Text(
+                sys_indices
+                    .iter()
+                    .map(|&i| messages[i].content.text_all())
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+            )
+        };
 
         for &i in sys_indices.iter().rev() {
             messages.remove(i);
         }
 
-        messages.insert(0, Message::system(merged_content));
+        messages.insert(
+            0,
+            Message {
+                role: "system".to_string(),
+                content: merged_content,
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+        );
     }
 
     // Mid-conversation system pushes (hoisted above) and interrupted turns
@@ -114,8 +179,10 @@ fn canonicalize_message_order(messages: &mut Vec<Message>) {
     // Anthropic rejects assistant prefill: the conversation must not END with
     // an assistant message (measured live 2026-09-01: claude-fable-5/opus-5 via
     // OpenRouter 400'd on every request once a recovery path left the history
-    // trailing on assistant). Ending on a user message is accepted by every
-    // provider, so close the turn with a minimal continuation.
+    // trailing on assistant). Gate this workaround to Anthropic/Claude
+    // endpoints/models (or after an explicit prefill 400 latch) so local and
+    // OpenAI-compatible servers keep intentional trailing assistant turns and
+    // XML recovery states intact.
     //
     // Exception: an assistant that still carries `tool_calls` is an OPEN pair —
     // its role=tool results arrive on the next dispatch step. Wedging a user
@@ -123,15 +190,15 @@ fn canonicalize_message_order(messages: &mut Vec<Message>) {
     // "messages with role 'tool' must immediately follow an assistant message
     // with 'tool_calls'" rejection OpenAI-compatible endpoints raise (HTTP
     // 400); skip the continuation so the results can land right behind the
-    // call. (A dangling call is dropped upstream by the caller's pair
-    // invariants before this point; the provider still rejects a genuinely
-    // orphaned tail pair either way.)
-    let tail_is_open_pair = messages
-        .last()
-        .map(|m| m.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty()))
-        .unwrap_or(false);
-    if !tail_is_open_pair && messages.last().map(|m| m.role.as_str()) == Some("assistant") {
-        messages.push(Message::user("Continue with the task."));
+    // call.
+    if guard_assistant_prefill {
+        let tail_is_open_pair = messages
+            .last()
+            .map(|m| m.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty()))
+            .unwrap_or(false);
+        if !tail_is_open_pair && messages.last().map(|m| m.role.as_str()) == Some("assistant") {
+            messages.push(Message::user("Continue with the task."));
+        }
     }
 }
 
@@ -192,26 +259,32 @@ fn coalesce_adjacent_plain_turns(messages: &mut Vec<Message>) {
     *messages = out;
 }
 
-fn maybe_prepend_disabled_thinking_instruction(
+fn maybe_append_disabled_thinking_instruction(
     messages: &mut Vec<Message>,
     thinking: &ThinkingMode,
 ) {
     if matches!(thinking, ThinkingMode::Disabled) {
-        messages.insert(0, Message::system(DISABLED_THINKING_SYSTEM_MESSAGE));
+        // Append after any existing system messages so byte 0 of the cached
+        // system prefix stays intact for local KV prefix-cache reuse.
+        if let Some(last_sys_idx) = messages.iter().rposition(|m| m.role == "system") {
+            messages.insert(
+                last_sys_idx + 1,
+                Message::system(DISABLED_THINKING_SYSTEM_MESSAGE),
+            );
+        } else {
+            messages.insert(0, Message::system(DISABLED_THINKING_SYSTEM_MESSAGE));
+        }
     }
 }
 
-/// Return the exact normalized message list placed in a chat request body.
-///
-/// Callers that reserve or report prompt tokens must measure this list rather
-/// than their pre-wire input: disabled-thinking mode injects a system message,
-/// and canonicalization can merge adjacent plain turns.
+/// Return the exact normalized message list placed in a chat request body
+/// (preserving legacy Anthropic-guarded contract for formal/policy tests).
 pub(crate) fn prepare_request_messages(
     mut messages: Vec<Message>,
     thinking: ThinkingMode,
 ) -> Vec<Message> {
-    maybe_prepend_disabled_thinking_instruction(&mut messages, &thinking);
-    canonicalize_message_order(&mut messages);
+    maybe_append_disabled_thinking_instruction(&mut messages, &thinking);
+    canonicalize_message_order_with_options(&mut messages, true);
     messages
 }
 
@@ -220,6 +293,43 @@ pub(crate) fn estimate_request_message_tokens(
     thinking: ThinkingMode,
 ) -> usize {
     let prepared = prepare_request_messages(messages.to_vec(), thinking);
+    crate::token_count::estimate_messages_tokens(&prepared)
+}
+
+/// Endpoint- and model-aware message normalization used by all [`ApiClient`]
+/// send and token-estimation paths.
+pub(crate) fn prepare_request_messages_for(
+    mut messages: Vec<Message>,
+    thinking: ThinkingMode,
+    endpoint: &str,
+    model: &str,
+    force_prefill_guard: bool,
+    suppress_disabled_thinking_system_msg: bool,
+) -> Vec<Message> {
+    if !suppress_disabled_thinking_system_msg {
+        maybe_append_disabled_thinking_instruction(&mut messages, &thinking);
+    }
+    let guard_prefill = force_prefill_guard || is_anthropic_endpoint_or_model(endpoint, model);
+    canonicalize_message_order_with_options(&mut messages, guard_prefill);
+    messages
+}
+
+pub(crate) fn estimate_request_message_tokens_for(
+    messages: &[Message],
+    thinking: ThinkingMode,
+    endpoint: &str,
+    model: &str,
+    force_prefill_guard: bool,
+    suppress_disabled_thinking_system_msg: bool,
+) -> usize {
+    let prepared = prepare_request_messages_for(
+        messages.to_vec(),
+        thinking,
+        endpoint,
+        model,
+        force_prefill_guard,
+        suppress_disabled_thinking_system_msg,
+    );
     crate::token_count::estimate_messages_tokens(&prepared)
 }
 
@@ -283,10 +393,11 @@ const ALLOWED_EXTRA_BODY_KEYS: &[&str] = &[
     // OpenRouter routing directives (control which upstream provider serves the
     // request; e.g. pin providers that offer the full context window and honor
     // tool calls). These steer routing, not output content, so they are safe.
+    // NOTE: `"transforms"` (e.g. OpenRouter `["middle-out"]`) is intentionally
+    // DISALLOWED because it silently deletes middle prompt tokens server-side.
     "provider",
     "models",
     "route",
-    "transforms",
     // Reasoning-effort control (OpenRouter `reasoning_effort` / `reasoning`):
     // steers how much the model thinks, not output content — same class as
     // best_of/provider above. Needed so hosted reasoning models (GLM 5.3)
@@ -315,6 +426,12 @@ pub(crate) fn merge_extra_body(
         let k = key.as_str();
         if RESERVED_EXTRA_BODY_KEYS.contains(&k) {
             bail!("{} extra_body cannot override reserved key: {}", context, k);
+        }
+        if k == "transforms" {
+            bail!(
+                "{} extra_body cannot set 'transforms' (such as OpenRouter 'middle-out'): silent server-side prompt compression/deletion is prohibited",
+                context
+            );
         }
         if !ALLOWED_EXTRA_BODY_KEYS.contains(&k) {
             bail!(

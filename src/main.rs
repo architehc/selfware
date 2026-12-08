@@ -53,7 +53,9 @@ async fn async_main() -> ExitCode {
         selfware::request_shutdown_with_reason(reason);
         match reason {
             selfware::ShutdownReason::SignalTerminate => {
-                eprintln!("\nReceived SIGTERM, winding down...");
+                if !selfware::output::is_tui_active() {
+                    eprintln!("\nReceived SIGTERM, winding down...");
+                }
                 if let selfware::FirstSignalAction::DrainSessionThenExit { code } =
                     selfware::first_signal_action(reason, selfware::is_repl_waiting_for_input())
                 {
@@ -65,25 +67,33 @@ async fn async_main() -> ExitCode {
                     let budget = selfware::resources::teardown::signal_drain_budget(
                         std::time::Duration::from_secs(SHUTDOWN_GRACE_SECS),
                     );
+                    let mut forced_second = false;
+                    let mut drain_note = None;
                     tokio::select! {
                         line = selfware::resources::teardown::end_process_session_within(budget) => {
-                            if let Some(line) = line {
-                                eprintln!("{line}");
-                            }
+                            drain_note = line;
                         }
                         _ = signals.recv() => {
-                            eprintln!("\nSecond signal received, forcing immediate exit.");
+                            forced_second = true;
                         }
                     }
                     selfware::output::restore_terminal_before_exit();
+                    if let Some(line) = drain_note {
+                        eprintln!("{line}");
+                    }
+                    if forced_second {
+                        eprintln!("\nSecond signal received, forcing immediate exit.");
+                    }
                     std::process::exit(code);
                 }
             }
             _ => {
-                eprintln!(
-                    "\nReceived shutdown signal, winding down... \
-                     (press Ctrl-C again to force quit)"
-                );
+                if !selfware::output::is_tui_active() {
+                    eprintln!(
+                        "\nReceived shutdown signal, winding down... \
+                         (press Ctrl-C again to force quit)"
+                    );
+                }
             }
         }
 
@@ -93,23 +103,23 @@ async fn async_main() -> ExitCode {
         // so an active run could hang for the whole window).
         tokio::select! {
             second = signals.recv() => {
-                eprintln!("\nSecond signal received, forcing immediate exit.");
                 let code = match second {
                     selfware::ShutdownReason::SignalTerminate => 143, // 128 + SIGTERM
                     _ => 130, // 128 + SIGINT
                 };
                 selfware::boot::model::shutdown_background_boot_server();
                 selfware::output::restore_terminal_before_exit();
+                eprintln!("\nSecond signal received, forcing immediate exit.");
                 std::process::exit(code);
             }
             _ = tokio::time::sleep(std::time::Duration::from_secs(SHUTDOWN_GRACE_SECS)) => {
-                eprintln!("Shutdown grace period expired, forcing exit.");
                 let code = match reason {
                     selfware::ShutdownReason::SignalTerminate => 143,
                     _ => 1,
                 };
                 selfware::boot::model::shutdown_background_boot_server();
                 selfware::output::restore_terminal_before_exit();
+                eprintln!("Shutdown grace period expired, forcing exit.");
                 std::process::exit(code);
             }
         }

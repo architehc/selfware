@@ -98,12 +98,16 @@ impl HostToolchain {
     /// The operator's toolchain for `repo`: the sysroot `rustc --print
     /// sysroot` reports there (honouring `rust-toolchain.toml`).
     pub fn detect(repo: &Path) -> Result<Self> {
+        Self::detect_with_rustc(repo, std::ffi::OsStr::new("rustc"))
+    }
+
+    pub(crate) fn detect_with_rustc(repo: &Path, rustc_bin: &std::ffi::OsStr) -> Result<Self> {
         let parent_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
         let home = dirs::home_dir().context("no home directory")?;
         let cargo_home = std::env::var_os("CARGO_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".cargo"));
-        let mut cmd = std::process::Command::new("rustc");
+        let mut cmd = std::process::Command::new(rustc_bin);
         crate::safety::process_env::sanitize_std_command_env(&mut cmd);
         crate::safety::process_env::pin_std_rustup_toolchain(&mut cmd);
         let out = cmd
@@ -113,9 +117,10 @@ impl HostToolchain {
             .output()
             .context("running `rustc --print sysroot`")?;
         if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
             bail!(
                 "`rustc --print sysroot` failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::safety::redact::redact_secrets(stderr.trim())
             );
         }
         let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
@@ -433,6 +438,10 @@ pub struct QuarantinedOutput {
     pub killed_descendants: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// True iff stdout exceeded `max_output_bytes` and its tail was discarded.
+    pub stdout_truncated: bool,
+    /// True iff stderr exceeded `max_output_bytes` and its tail was discarded.
+    pub stderr_truncated: bool,
     /// Measured wall time of the process (spawn to exit).
     pub wall: Duration,
 }
@@ -744,7 +753,14 @@ impl ArmQuarantine {
         let started = Instant::now();
         let result = run_command_bounded(cmd, timeout, max_output_bytes).await;
         let wall = started.elapsed();
-        let base = |success, exit_code, timed_out, killed, stdout, stderr| QuarantinedOutput {
+        let base = |success,
+                    exit_code,
+                    timed_out,
+                    killed,
+                    stdout,
+                    stderr,
+                    stdout_truncated,
+                    stderr_truncated| QuarantinedOutput {
             program: program.to_string(),
             args: args.iter().map(|a| a.to_string()).collect(),
             success,
@@ -753,6 +769,8 @@ impl ArmQuarantine {
             killed_descendants: killed,
             stdout,
             stderr,
+            stdout_truncated,
+            stderr_truncated,
             wall,
         };
         match result {
@@ -763,10 +781,19 @@ impl ArmQuarantine {
                 out.killed_descendants,
                 out.stdout,
                 out.stderr,
+                out.stdout_truncated,
+                out.stderr_truncated,
             )),
-            Err(CommandRunError::Timeout(_)) => {
-                Ok(base(false, None, true, true, Vec::new(), Vec::new()))
-            }
+            Err(CommandRunError::Timeout(_)) => Ok(base(
+                false,
+                None,
+                true,
+                true,
+                Vec::new(),
+                Vec::new(),
+                false,
+                false,
+            )),
             Err(e) => Err(anyhow::anyhow!(
                 "{program} in arm {}: {e}",
                 self.root.display()
@@ -849,9 +876,10 @@ fn export_snapshot(
             .output()
             .context("running git archive")?;
     if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
         bail!(
             "git archive {rev} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::safety::redact::redact_secrets(stderr.trim())
         );
     }
     let mut tar = std::process::Command::new("tar");
@@ -985,3 +1013,31 @@ pub fn sandbox_profile(root: &Path, operator_home: &Path, sysroot: &Path) -> Str
 #[cfg(test)]
 #[path = "../../tests/unit/safety/quarantine/quarantine_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod stderr_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn host_toolchain_detect_redacts_secrets_in_rustc_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let stub_dir = tempfile::tempdir().unwrap();
+        let stub_rustc = stub_dir.path().join("rustc");
+        std::fs::write(
+            &stub_rustc,
+            "#!/bin/sh\necho 'error fetching https://u:ghp_1234567890abcdefghijklmnop@example.com' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = HostToolchain::detect_with_rustc(stub_dir.path(), stub_rustc.as_os_str())
+            .expect_err("failing rustc must return Err");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("rustc --print sysroot"), "{msg}");
+        assert!(
+            !msg.contains("ghp_1234567890"),
+            "unredacted token in: {msg}"
+        );
+    }
+}

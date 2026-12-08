@@ -734,13 +734,24 @@ async fn container_run_and_compose_up_fail_before_spawn_when_registry_persist_fa
         "docker run must not be spawned when resource registration fails"
     );
 
-    let compose_err = ComposeUp
-        .execute_with_registry(
-            serde_json::json!({"path": ".", "runtime": "docker"}),
-            &failing_registry,
-        )
-        .await
-        .expect_err("compose_up must fail when resource registry persist fails");
+    let compose_ws = tempfile::tempdir().unwrap();
+    std::fs::write(
+        compose_ws.path().join("compose.yaml"),
+        "services:\n  web:\n    image: alpine\n",
+    )
+    .unwrap();
+    let compose_root =
+        crate::tools::workspace_root::WorkspaceRoot::fixed(compose_ws.path().to_path_buf());
+    let compose_err = crate::tools::workspace_root::scope(compose_root, async {
+        ComposeUp
+            .execute_with_registry(
+                serde_json::json!({"path": ".", "runtime": "docker"}),
+                &failing_registry,
+            )
+            .await
+    })
+    .await
+    .expect_err("compose_up must fail when resource registry persist fails");
     assert!(
         format!("{compose_err:#}").contains("Failed to persist compose_up resource entry"),
         "unexpected error: {compose_err:#}"
@@ -797,4 +808,325 @@ async fn container_run_removes_started_container_when_post_spawn_set_handle_fail
         calls.lines().any(|line| line == format!("rm -f {cid}")),
         "expected `docker rm -f {cid}` cleanup invocation, got:\n{calls}"
     );
+}
+
+#[test]
+fn compose_project_validation_rejects_privileged_host_ns_unsafe_mounts_devices_and_includes() {
+    use crate::tools::container::validation::validate_compose_project;
+
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(ws.join(".claude")).unwrap();
+    std::fs::create_dir_all(ws.join("sub")).unwrap();
+    std::fs::create_dir_all(ws.join("data")).unwrap();
+
+    // 1. Missing compose file fails closed.
+    assert!(validate_compose_project(&ws, None, &ws).is_err());
+
+    let cases = [
+        ("invalid yaml", "services: [\n"),
+        (
+            "privileged true",
+            "services:\n  app:\n    image: alpine\n    privileged: true\n",
+        ),
+        (
+            "network_mode host",
+            "services:\n  app:\n    image: alpine\n    network_mode: host\n",
+        ),
+        (
+            "pid host",
+            "services:\n  app:\n    image: alpine\n    pid: host\n",
+        ),
+        (
+            "ipc host",
+            "services:\n  app:\n    image: alpine\n    ipc: host\n",
+        ),
+        (
+            "userns_mode host",
+            "services:\n  app:\n    image: alpine\n    userns_mode: host\n",
+        ),
+        (
+            "docker.sock short volume",
+            "services:\n  app:\n    image: alpine\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n",
+        ),
+        (
+            "root long bind volume",
+            "services:\n  app:\n    image: alpine\n    volumes:\n      - type: bind\n        source: /\n        target: /host\n",
+        ),
+        (
+            "private .claude volume",
+            "services:\n  app:\n    image: alpine\n    volumes:\n      - ./.claude:/mnt\n",
+        ),
+        (
+            "driver_opts.device /etc",
+            "volumes:\n  sneaky:\n    driver: local\n    driver_opts:\n      type: none\n      o: bind\n      device: /etc\nservices:\n  app:\n    image: alpine\n    volumes:\n      - sneaky:/mnt\n",
+        ),
+        (
+            "host device mapping",
+            "services:\n  app:\n    image: alpine\n    devices:\n      - /dev/sda:/dev/sda\n",
+        ),
+        (
+            "denied env_file .env",
+            "services:\n  app:\n    image: alpine\n    env_file: .env\n",
+        ),
+        (
+            "outside build context",
+            "services:\n  app:\n    build:\n      context: ../outside\n",
+        ),
+        (
+            "private discovery command",
+            "services:\n  app:\n    image: alpine\n    command: [\"cat\", \"/work/.claude/secret.txt\"]\n",
+        ),
+    ];
+
+    for (label, yaml) in cases {
+        std::fs::write(ws.join("compose.yaml"), yaml).unwrap();
+        let err = validate_compose_project(&ws, None, &ws)
+            .expect_err(&format!("{label} must be rejected"));
+        assert!(!err.to_string().is_empty(), "{label}");
+    }
+
+    // Recursive `include` and `extends.file` inspection.
+    std::fs::write(
+        ws.join("sub/evil.yaml"),
+        "services:\n  helper:\n    image: alpine\n    volumes:\n      - /var/run/docker.sock:/sock\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("compose.yaml"),
+        "include:\n  - ./sub/evil.yaml\nservices:\n  web:\n    image: alpine\n",
+    )
+    .unwrap();
+    assert!(
+        validate_compose_project(&ws, None, &ws).is_err(),
+        "unsafe include must fail closed"
+    );
+
+    std::fs::write(
+        ws.join("compose.yaml"),
+        "services:\n  web:\n    extends:\n      file: ./sub/evil.yaml\n      service: helper\n",
+    )
+    .unwrap();
+    assert!(
+        validate_compose_project(&ws, None, &ws).is_err(),
+        "unsafe extends.file must fail closed"
+    );
+
+    // Valid compose file with declared named volume + clean workspace bind mount succeeds.
+    std::fs::write(
+        ws.join("compose.yaml"),
+        "volumes:\n  db_data: {}\nservices:\n  db:\n    image: postgres:16\n    volumes:\n      - db_data:/var/lib/postgresql/data\n      - ./data:/data:ro\n",
+    )
+    .unwrap();
+    let ok = validate_compose_project(&ws, None, &ws).expect("clean compose file must pass");
+    assert_eq!(ok.bind_mounts.len(), 1);
+    assert_eq!(ok.bind_mounts[0].service, "db");
+    assert_eq!(ok.bind_mounts[0].target, "/data");
+}
+
+#[tokio::test]
+async fn container_tools_enforce_session_ownership_in_execute() {
+    use crate::resources::{
+        NewResource, ResourceHandle, ResourceKind, ResourceRegistry, SessionRecord,
+    };
+
+    let own_reg = ResourceRegistry::in_memory();
+    let foreign_session = SessionRecord {
+        id: "foreign-session-999".to_string(),
+        pid: 999_999,
+        start_time: None,
+        started_at: chrono::Utc::now(),
+    };
+    let foreign_reg = ResourceRegistry::in_memory_as(foreign_session);
+
+    // Register a container in `foreign_reg`, NOT in `own_reg`.
+    foreign_reg
+        .register(NewResource::new(
+            ResourceKind::Container,
+            ResourceHandle::Container {
+                runtime: "docker".into(),
+                id: "1122334455667788".into(),
+                task_label: "t1".into(),
+                run_label: None,
+            },
+            "alpine foreign-c",
+        ))
+        .unwrap();
+
+    // Unregistered / foreign containers are refused BEFORE spawning any runtime.
+    for cid in [
+        "unregistered-c",
+        "1122334455667788",
+        "112233445566",
+        "foreign-c",
+    ] {
+        assert!(ContainerExec
+            .execute_with_registry(json!({"container": cid, "command": ["id"]}), &own_reg)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not registered by this session"));
+        assert!(ContainerStop
+            .execute_with_registry(json!({"container": cid}), &own_reg)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not registered by this session"));
+        assert!(ContainerLogs
+            .execute_with_registry(json!({"container": cid}), &own_reg)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not registered by this session"));
+        assert!(ContainerRemove
+            .execute_with_registry(json!({"container": cid}), &own_reg)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not registered by this session"));
+    }
+
+    // ComposeDown also refuses unregistered compose projects.
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws_tmp.path().to_path_buf());
+    let down_err = crate::tools::workspace_root::scope(ws_root, async {
+        ComposeDown
+            .execute_with_registry(json!({"path": "."}), &own_reg)
+            .await
+    })
+    .await
+    .expect_err("unregistered compose_down must be refused");
+    assert!(down_err
+        .to_string()
+        .contains("not registered by this session"));
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn container_build_stages_filtered_context_and_container_run_masks_private_dirs_and_blocks_private_argv(
+) {
+    let ws_tmp = tempfile::tempdir().unwrap();
+    let ws = ws_tmp.path().canonicalize().unwrap();
+    let outside_tmp = tempfile::tempdir().unwrap();
+
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(ws.join("Dockerfile"), "FROM scratch\nCOPY src /src\n").unwrap();
+    std::fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+    for priv_dir in [
+        ".git",
+        ".selfware",
+        ".claude",
+        ".codex",
+        ".agents",
+        ".qwen",
+        ".superpowers",
+    ] {
+        std::fs::create_dir_all(ws.join(priv_dir)).unwrap();
+        std::fs::write(ws.join(priv_dir).join("secret.txt"), "private\n").unwrap();
+    }
+    let ext_file = outside_tmp.path().join("ext.txt");
+    std::fs::write(&ext_file, "hardlinked\n").unwrap();
+    std::fs::hard_link(&ext_file, ws.join("hardlinked.txt")).unwrap();
+    std::os::unix::fs::symlink(&ext_file, ws.join("symlinked.txt")).unwrap();
+
+    let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone());
+    crate::tools::workspace_root::sync_scope(ws_root.clone(), || {
+        let (staged, _) = stage_filtered_build_context(".", None).unwrap();
+        let sp = staged.path();
+        assert!(sp.join("src/main.rs").is_file());
+        assert!(sp.join("Dockerfile").is_file());
+        assert!(!sp.join(".env").exists(), ".env must be omitted");
+        assert!(
+            !sp.join("hardlinked.txt").exists(),
+            "nlink!=1 hardlink must be omitted"
+        );
+        assert!(
+            !sp.join("symlinked.txt").exists(),
+            "symlink must be omitted"
+        );
+        for priv_dir in [
+            ".git",
+            ".selfware",
+            ".claude",
+            ".codex",
+            ".agents",
+            ".qwen",
+            ".superpowers",
+        ] {
+            assert!(
+                !sp.join(priv_dir).exists(),
+                "{priv_dir} must be omitted from staged build context"
+            );
+        }
+    });
+
+    // ContainerRun and ContainerExec reject private discovery argv (including python -c payloads).
+    for bad_cmd in [
+        vec!["cat", "/work/.claude/secret.txt"],
+        vec!["python3", ".codex/script.py"],
+        vec!["tar", "-cf", "-", "./.superpowers"],
+    ] {
+        let run_err = crate::tools::workspace_root::scope(ws_root.clone(), async {
+            ContainerRun
+                .execute(json!({
+                    "image": "alpine",
+                    "volumes": [".:/work"],
+                    "command": bad_cmd
+                }))
+                .await
+        })
+        .await
+        .expect_err("private discovery argv in container_run must be refused");
+        assert!(
+            run_err.to_string().contains("private discovery"),
+            "{run_err}"
+        );
+
+        let exec_err = ContainerExec
+            .execute(json!({
+                "container": "any",
+                "command": bad_cmd
+            }))
+            .await
+            .expect_err("private discovery argv in container_exec must be refused");
+        assert!(
+            exec_err.to_string().contains("private discovery"),
+            "{exec_err}"
+        );
+    }
+
+    // ContainerRun with workspace mount masks all existing private discovery directories.
+    let stub = stub_docker(Some("feedbeef12345678"));
+    let reg = crate::resources::ResourceRegistry::in_memory();
+    let out = crate::tools::workspace_root::scope(ws_root, async {
+        ContainerRun
+            .execute_with_registry(
+                json!({
+                    "image": "alpine",
+                    "runtime": "docker",
+                    "volumes": [".:/work"]
+                }),
+                &reg,
+            )
+            .await
+    })
+    .await
+    .expect("clean container_run with workspace mount must succeed");
+    assert_eq!(out["success"], true);
+    let argv = std::fs::read_to_string(&stub.args_file).unwrap();
+    for priv_dir in [
+        ".git",
+        ".selfware",
+        ".claude",
+        ".codex",
+        ".agents",
+        ".qwen",
+        ".superpowers",
+    ] {
+        assert!(
+            argv.contains(&format!(":/work/{priv_dir}:ro")),
+            "expected read-only mask mount for {priv_dir} in docker argv:\n{argv}"
+        );
+    }
 }

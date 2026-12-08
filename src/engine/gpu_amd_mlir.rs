@@ -2023,14 +2023,6 @@ __device__ __forceinline__ void selfware_smem_fwht_inplace(
     __syncthreads();
 }
 
-__device__ __forceinline__ float selfware_dequant_q4_0_elem(const u8* blk18, u32 in_blk) {
-    float d = selfware_f16_to_f32(selfware_load_u16_le(blk18));
-    u32 byte_idx = 2u + (in_blk & 15u);
-    u32 shift = (in_blk >> 4) << 2;
-    i32 q = (i32)((blk18[byte_idx] >> shift) & 0x0Fu) - 8;
-    return (float)q * d;
-}
-
 __device__ __forceinline__ float selfware_bf16_to_f32(u16 b) {
     return __uint_as_float((u32)b << 16);
 }
@@ -2041,6 +2033,14 @@ __device__ __forceinline__ u16 selfware_load_u16_le(const u8* p) {
 
 __device__ __forceinline__ u32 selfware_load_u32_le(const u8* p) {
     return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+__device__ __forceinline__ float selfware_dequant_q4_0_elem(const u8* blk18, u32 in_blk) {
+    float d = selfware_f16_to_f32(selfware_load_u16_le(blk18));
+    u32 byte_idx = 2u + (in_blk & 15u);
+    u32 shift = (in_blk >> 4) << 2;
+    i32 q = (i32)((blk18[byte_idx] >> shift) & 0x0Fu) - 8;
+    return (float)q * d;
 }
 
 // Wavefront-agnostic reduction supporting both RDNA Wave32 and CDNA Wave64.
@@ -3114,7 +3114,383 @@ __global__ void selfware_prism_hadamard_128(
     }
 }
 
-// FlashAttention-2 Online-Softmax & 4-Bit RotatedQ4_0 GPU KV Kernels (Wave32 & Wave64)
+// FlashAttention-2 Online-Softmax, GSQ-Q4 & TurboQuant Compressed GPU KV Kernels (Wave32 & Wave64)
+
+__device__ __forceinline__ float selfware_dequant_q2_0_lloyd_elem(
+    const u8* blk18,
+    u32 in_blk64
+) {
+    float d = selfware_f16_to_f32(selfware_load_u16_le(blk18));
+    u32 q = (u32)((blk18[2u + (in_blk64 >> 2)] >> ((in_blk64 & 3u) * 2u)) & 3u);
+    float c = (q == 0u) ? -1.5104f : ((q == 1u) ? -0.4528f : ((q == 2u) ? 0.4528f : 1.5104f));
+    return d * c;
+}
+
+__device__ __forceinline__ u64 selfware_compressed_kv_head_bytes(
+    u32 padded_dim,
+    u32 kv_mode,
+    u32 is_key
+) {
+    if (kv_mode == 3u) {
+        return (u64)(padded_dim >> 6) * 42u;
+    }
+    if (kv_mode == 2u || (kv_mode == 1u && is_key == 0u)) {
+        return (u64)(padded_dim >> 6) * 18u;
+    }
+    return (u64)(padded_dim >> 5) * 18u;
+}
+
+__global__ void selfware_kv_write_compressed(
+    const float* __restrict__ k_cur,
+    const float* __restrict__ v_cur,
+    u8* __restrict__ k_cache_q4,
+    u8* __restrict__ v_cache_q4,
+    u32 n_head_kv,
+    u32 head_dim,
+    u32 padded_head_dim,
+    u32 rot_block_size,
+    u32 pos,
+    u32 kv_capacity,
+    u32 kv_mode
+) {
+    __shared__ float smem[512];
+    u32 blk = hipBlockIdx_x;
+    u32 tid = hipThreadIdx_x;
+    u32 bdim = hipBlockDim_x;
+    if (blk >= 2u * n_head_kv || padded_head_dim > 512u || kv_capacity == 0u) return;
+
+    u32 is_key = (blk < n_head_kv) ? 1u : 0u;
+    u32 kh = is_key ? blk : (blk - n_head_kv);
+    u32 slot = pos % kv_capacity;
+    u64 head_bytes = selfware_compressed_kv_head_bytes(padded_head_dim, kv_mode, is_key);
+    u64 dst_off = ((u64)slot * (u64)n_head_kv + (u64)kh) * head_bytes;
+
+    const float* src = (is_key ? k_cur : v_cur) + (u64)kh * (u64)head_dim;
+    u8* dst = (is_key ? k_cache_q4 : v_cache_q4) + dst_off;
+
+    for (u32 d = tid; d < padded_head_dim; d += bdim) {
+        smem[d] = (d < head_dim) ? src[d] : 0.0f;
+    }
+    __syncthreads();
+
+    u32 n_q4_blocks = padded_head_dim >> 5;
+    u32 n_groups = padded_head_dim >> 6;
+    if (kv_mode == 3u) {
+        u8* trailer_base = dst + (u64)n_q4_blocks * 18u;
+        for (u32 g = tid; g < n_groups; g += bdim) {
+            float* grp = smem + g * 64u;
+            u32 idx0 = 0u, idx1 = 1u;
+            float val0 = grp[0], val1 = grp[1];
+            float abs0 = fabsf(val0), abs1 = fabsf(val1);
+            if (abs1 > abs0) {
+                idx0 = 1u; val0 = grp[1]; abs0 = abs1;
+                idx1 = 0u; val1 = grp[0]; abs1 = fabsf(val1);
+            }
+            for (u32 i = 2u; i < 64u; ++i) {
+                float v = grp[i];
+                float a = fabsf(v);
+                if (a > abs0) {
+                    idx1 = idx0; val1 = val0; abs1 = abs0;
+                    idx0 = i;    val0 = v;    abs0 = a;
+                } else if (a > abs1) {
+                    idx1 = i;    val1 = v;    abs1 = a;
+                }
+            }
+            u16 h0 = selfware_f32_to_f16(val0);
+            u16 h1 = selfware_f32_to_f16(val1);
+            grp[idx0] -= selfware_f16_to_f32(h0);
+            grp[idx1] -= selfware_f16_to_f32(h1);
+            u8* tr = trailer_base + (u64)g * 6u;
+            tr[0] = (u8)idx0;
+            tr[1] = (u8)idx1;
+            tr[2] = (u8)(h0 & 0xFFu);
+            tr[3] = (u8)(h0 >> 8);
+            tr[4] = (u8)(h1 & 0xFFu);
+            tr[5] = (u8)(h1 >> 8);
+        }
+        __syncthreads();
+    }
+
+    selfware_smem_fwht_inplace(smem, padded_head_dim, rot_block_size, tid, bdim);
+
+    u32 use_q2 = (kv_mode == 2u || (kv_mode == 1u && is_key == 0u)) ? 1u : 0u;
+    if (use_q2 != 0u) {
+        for (u32 g = tid; g < n_groups; g += bdim) {
+            const float* sb = smem + g * 64u;
+            float sum_sq = 0.0f;
+            float amax = 0.0f;
+            for (u32 k = 0u; k < 64u; ++k) {
+                float v = sb[k];
+                sum_sq = fmaf(v, v, sum_sq);
+                amax = fmaxf(amax, fabsf(v));
+            }
+            float rms = sqrtf(sum_sq * 0.015625f);
+            float d = fmaxf(rms, amax * 0.56f);
+            u8* blk_out = dst + (u64)g * 18u;
+            u16 d_bits = selfware_f32_to_f16(d);
+            blk_out[0] = (u8)(d_bits & 0xFFu);
+            blk_out[1] = (u8)(d_bits >> 8);
+            float d_f32 = selfware_f16_to_f32(d_bits);
+            float inv_d = (d_f32 > 1.0e-20f) ? (1.0f / d_f32) : 0.0f;
+            for (u32 j = 0u; j < 16u; ++j) {
+                u8 packed = 0u;
+                if (inv_d > 0.0f) {
+                    for (u32 s = 0u; s < 4u; ++s) {
+                        float z = sb[j * 4u + s] * inv_d;
+                        u8 q = (z < 0.0f) ? ((z < -0.9816f) ? 0u : 1u) : ((z < 0.9816f) ? 2u : 3u);
+                        packed |= (u8)(q << (2u * s));
+                    }
+                } else {
+                    packed = 0xAAu;
+                }
+                blk_out[2u + j] = packed;
+            }
+        }
+    } else {
+        for (u32 b = tid; b < n_q4_blocks; b += bdim) {
+            const float* sb = smem + b * 32u;
+            float amax = 0.0f;
+            float max_signed = 0.0f;
+            for (u32 k = 0u; k < 32u; ++k) {
+                float v = sb[k];
+                float av = fabsf(v);
+                if (av > amax) {
+                    amax = av;
+                    max_signed = v;
+                }
+            }
+            float d = (amax > 0.0f) ? (max_signed * -0.125f) : 0.0f;
+            float inv_d = (d != 0.0f) ? (1.0f / d) : 0.0f;
+            u8* blk_out = dst + (u64)b * 18u;
+            u16 d_bits = selfware_f32_to_f16(d);
+            blk_out[0] = (u8)(d_bits & 0xFFu);
+            blk_out[1] = (u8)(d_bits >> 8);
+            for (u32 j = 0u; j < 16u; ++j) {
+                i32 q0 = (i32)floorf(sb[j] * inv_d + 8.5f);
+                i32 q1 = (i32)floorf(sb[j + 16u] * inv_d + 8.5f);
+                q0 = q0 < 0 ? 0 : (q0 > 15 ? 15 : q0);
+                q1 = q1 < 0 ? 0 : (q1 > 15 ? 15 : q1);
+                blk_out[2u + j] = (u8)(q0 | (q1 << 4));
+            }
+        }
+    }
+}
+
+__global__ void selfware_flash_attn_decode_compressed(
+    const float* __restrict__ q,
+    const u8* __restrict__ k_cache_q4,
+    const u8* __restrict__ v_cache_q4,
+    float* __restrict__ attn_out,
+    u32 n_head,
+    u32 n_head_kv,
+    u32 head_dim,
+    u32 padded_head_dim,
+    u32 rot_block_size,
+    u32 start_pos,
+    u32 end_pos,
+    u32 kv_capacity,
+    float scale,
+    float logit_softcap,
+    u32 has_gate,
+    u32 kv_mode
+) {
+    __shared__ float smem_o[8 * 512];
+    __shared__ float smem_m[8];
+    __shared__ float smem_l[8];
+
+    u32 h = hipBlockIdx_x;
+    u32 tid = hipThreadIdx_x;
+    u32 bdim = hipBlockDim_x;
+    u32 wave_sz = (u32)warpSize;
+    u32 n_waves = bdim / wave_sz;
+    if (h >= n_head || padded_head_dim > 512u || kv_capacity == 0u || start_pos >= end_pos || n_waves == 0u || n_waves > 8u) {
+        return;
+    }
+
+    u32 lane = tid & (wave_sz - 1u);
+    u32 wave_id = tid / wave_sz;
+    u32 gqa_group = n_head / n_head_kv;
+    u32 kv_h = h / gqa_group;
+    u64 q_stride = (has_gate != 0u) ? ((u64)head_dim * 2u) : (u64)head_dim;
+    const float* q_h = q + (u64)h * q_stride;
+    const float* gate_h = q_h + head_dim;
+
+    u32 n_q4_blocks = padded_head_dim >> 5;
+    u32 n_groups = padded_head_dim >> 6;
+    u64 k_head_bytes = selfware_compressed_kv_head_bytes(padded_head_dim, kv_mode, 1u);
+    u64 v_head_bytes = selfware_compressed_kv_head_bytes(padded_head_dim, kv_mode, 0u);
+    u64 gsq_bulk_bytes = (u64)n_q4_blocks * 18u;
+    u32 n_chunks = (padded_head_dim + wave_sz - 1u) / wave_sz;
+
+    for (u32 d = tid; d < padded_head_dim; d += bdim) {
+        smem_o[d] = (d < head_dim) ? q_h[d] : 0.0f;
+    }
+    __syncthreads();
+    selfware_smem_fwht_inplace(smem_o, padded_head_dim, rot_block_size, tid, bdim);
+
+    float q_reg[16];
+    float o_reg[16];
+    float o_sal_reg[16];
+    for (u32 k = 0u; k < 16u; ++k) {
+        u32 d = k * wave_sz + lane;
+        q_reg[k] = (k < n_chunks && d < padded_head_dim) ? smem_o[d] : 0.0f;
+        o_reg[k] = 0.0f;
+        o_sal_reg[k] = 0.0f;
+    }
+    __syncthreads();
+
+    float m_sg = -3.402823466e+38f;
+    float l_sg = 0.0f;
+    float inv_cap = (logit_softcap > 0.0f) ? (1.0f / logit_softcap) : 0.0f;
+
+    for (u32 t = start_pos + wave_id; t < end_pos; t += n_waves) {
+        u32 slot = t % kv_capacity;
+        const u8* kt = k_cache_q4 + ((u64)slot * (u64)n_head_kv + (u64)kv_h) * k_head_bytes;
+        float dot_p = 0.0f;
+        if (kv_mode == 2u) {
+            for (u32 k = 0u; k < n_chunks; ++k) {
+                u32 d = k * wave_sz + lane;
+                if (d < padded_head_dim) {
+                    dot_p = fmaf(q_reg[k], selfware_dequant_q2_0_lloyd_elem(kt + (u64)(d >> 6) * 18u, d & 63u), dot_p);
+                }
+            }
+        } else {
+            for (u32 k = 0u; k < n_chunks; ++k) {
+                u32 d = k * wave_sz + lane;
+                if (d < padded_head_dim) {
+                    dot_p = fmaf(q_reg[k], selfware_dequant_q4_0_elem(kt + (u64)(d >> 5) * 18u, d & 31u), dot_p);
+                }
+            }
+            if (kv_mode == 3u && lane < n_groups) {
+                const u8* tr = kt + gsq_bulk_bytes + (u64)lane * 6u;
+                u32 idx0 = lane * 64u + ((u32)tr[0] & 63u);
+                u32 idx1 = lane * 64u + ((u32)tr[1] & 63u);
+                float q0_u = (idx0 < head_dim) ? q_h[idx0] : 0.0f;
+                float q1_u = (idx1 < head_dim) ? q_h[idx1] : 0.0f;
+                dot_p = fmaf(q0_u, selfware_f16_to_f32(selfware_load_u16_le(tr + 2u)),
+                        fmaf(q1_u, selfware_f16_to_f32(selfware_load_u16_le(tr + 4u)), dot_p));
+            }
+        }
+        float score = selfware_wave_sum(dot_p) * scale;
+        score = __shfl(score, 0);
+        if (logit_softcap > 0.0f) {
+            float x = fminf(fmaxf(score * inv_cap, -15.0f), 15.0f);
+            score = logit_softcap * tanhf(x);
+        }
+        float m_new = fmaxf(m_sg, score);
+        float alpha = (l_sg > 0.0f) ? expf(m_sg - m_new) : 0.0f;
+        float w = expf(score - m_new);
+        l_sg = fmaf(l_sg, alpha, w);
+        m_sg = m_new;
+
+        const u8* vt = v_cache_q4 + ((u64)slot * (u64)n_head_kv + (u64)kv_h) * v_head_bytes;
+        if (kv_mode == 1u || kv_mode == 2u) {
+            for (u32 k = 0u; k < n_chunks; ++k) {
+                u32 d = k * wave_sz + lane;
+                if (d < padded_head_dim) {
+                    o_reg[k] = fmaf(o_reg[k], alpha, w * selfware_dequant_q2_0_lloyd_elem(vt + (u64)(d >> 6) * 18u, d & 63u));
+                }
+            }
+        } else {
+            for (u32 k = 0u; k < n_chunks; ++k) {
+                u32 d = k * wave_sz + lane;
+                if (d < padded_head_dim) {
+                    o_reg[k] = fmaf(o_reg[k], alpha, w * selfware_dequant_q4_0_elem(vt + (u64)(d >> 5) * 18u, d & 31u));
+                }
+            }
+            if (kv_mode == 3u) {
+                for (u32 k = 0u; k < n_chunks; ++k) {
+                    u32 d = k * wave_sz + lane;
+                    if (d < padded_head_dim) {
+                        u32 g = d >> 6;
+                        u32 in_g = d & 63u;
+                        const u8* tr = vt + gsq_bulk_bytes + (u64)g * 6u;
+                        u32 i0 = (u32)tr[0] & 63u;
+                        u32 i1 = (u32)tr[1] & 63u;
+                        float s0 = selfware_f16_to_f32(selfware_load_u16_le(tr + 2u));
+                        float s1 = selfware_f16_to_f32(selfware_load_u16_le(tr + 4u));
+                        float add = ((i0 == in_g) ? (w * s0) : 0.0f) + ((i1 == in_g) ? (w * s1) : 0.0f);
+                        o_sal_reg[k] = fmaf(o_sal_reg[k], alpha, add);
+                    }
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        smem_m[wave_id] = m_sg;
+        smem_l[wave_id] = l_sg;
+    }
+    __syncthreads();
+
+    float m_global = smem_m[0];
+    for (u32 s = 1u; s < n_waves; ++s) m_global = fmaxf(m_global, smem_m[s]);
+    float w_sg = (l_sg > 0.0f) ? expf(m_sg - m_global) : 0.0f;
+    if (lane == 0u) {
+        smem_l[wave_id] = l_sg * w_sg;
+    }
+    float* dst_o = smem_o + wave_id * padded_head_dim;
+    for (u32 k = 0u; k < n_chunks; ++k) {
+        u32 d = k * wave_sz + lane;
+        if (d < padded_head_dim) {
+            dst_o[d] = o_reg[k] * w_sg;
+        }
+    }
+    __syncthreads();
+
+    float l_global = 0.0f;
+    for (u32 s = 0u; s < n_waves; ++s) l_global += smem_l[s];
+    float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+
+    for (u32 d = tid; d < padded_head_dim; d += bdim) {
+        float acc = 0.0f;
+        for (u32 s = 0u; s < n_waves; ++s) {
+            acc += smem_o[s * padded_head_dim + d];
+        }
+        smem_o[d] = acc * inv_l;
+    }
+    __syncthreads();
+
+    selfware_smem_fwht_inplace(smem_o, padded_head_dim, rot_block_size, tid, bdim);
+
+    float* out_h = attn_out + (u64)h * (u64)head_dim;
+    if (kv_mode == 3u) {
+        for (u32 d = tid; d < head_dim; d += bdim) {
+            out_h[d] = smem_o[d];
+        }
+        __syncthreads();
+        for (u32 k = 0u; k < n_chunks; ++k) {
+            u32 d = k * wave_sz + lane;
+            if (d < padded_head_dim) {
+                dst_o[d] = o_sal_reg[k] * w_sg;
+            }
+        }
+        __syncthreads();
+        for (u32 d = tid; d < head_dim; d += bdim) {
+            float sal_acc = 0.0f;
+            for (u32 s = 0u; s < n_waves; ++s) {
+                sal_acc += smem_o[s * padded_head_dim + d];
+            }
+            float val = out_h[d] + sal_acc * inv_l;
+            if (has_gate != 0u) {
+                float g = gate_h[d];
+                float sig = (g >= -80.0f) ? (1.0f / (1.0f + expf(-g))) : 0.0f;
+                val *= sig;
+            }
+            out_h[d] = val;
+        }
+    } else {
+        for (u32 d = tid; d < head_dim; d += bdim) {
+            float val = smem_o[d];
+            if (has_gate != 0u) {
+                float g = gate_h[d];
+                float sig = (g >= -80.0f) ? (1.0f / (1.0f + expf(-g))) : 0.0f;
+                val *= sig;
+            }
+            out_h[d] = val;
+        }
+    }
+}
 
 __global__ void selfware_kv_write_q4_rot(
     const float* __restrict__ k_cur,
@@ -3494,32 +3870,37 @@ fn check_hiprtc(code: HiprtcResult, op: &str) -> Result<()> {
     }
 }
 
-/// Platform-ordered shared library candidates for the ROCm HIP runtime.
+/// Platform-ordered shared library candidates for the ROCm HIP runtime (ROCm 6.x–7.x+).
 pub fn hip_library_candidates() -> &'static [&'static str] {
     #[cfg(target_os = "windows")]
     {
-        &["amdhip64_6.dll", "amdhip64.dll"]
+        &["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"]
     }
     #[cfg(target_os = "linux")]
     {
         &[
+            "libamdhip64.so.7",
             "libamdhip64.so.6",
             "libamdhip64.so",
+            "/opt/rocm/lib/libamdhip64.so.7",
             "/opt/rocm/lib/libamdhip64.so.6",
             "/opt/rocm/lib/libamdhip64.so",
         ]
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        &["libamdhip64.dylib", "libamdhip64.so.6"]
+        &["libamdhip64.dylib", "libamdhip64.so.7", "libamdhip64.so.6"]
     }
 }
 
-/// Platform-ordered shared library candidates for ROCm HIPRTC runtime JIT.
+/// Platform-ordered shared library candidates for ROCm HIPRTC runtime JIT (ROCm 6.x–7.x+).
 pub fn hiprtc_library_candidates() -> &'static [&'static str] {
     #[cfg(target_os = "windows")]
     {
         &[
+            "hiprtc0702.dll",
+            "hiprtc0701.dll",
+            "hiprtc0700.dll",
             "hiprtc0604.dll",
             "hiprtc0603.dll",
             "hiprtc0602.dll",
@@ -3531,16 +3912,68 @@ pub fn hiprtc_library_candidates() -> &'static [&'static str] {
     #[cfg(target_os = "linux")]
     {
         &[
+            "libhiprtc.so.7",
             "libhiprtc.so.6",
             "libhiprtc.so",
+            "/opt/rocm/lib/libhiprtc.so.7",
             "/opt/rocm/lib/libhiprtc.so.6",
             "/opt/rocm/lib/libhiprtc.so",
         ]
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        &["libhiprtc.dylib", "libhiprtc.so.6"]
+        &["libhiprtc.dylib", "libhiprtc.so.7", "libhiprtc.so.6"]
     }
+}
+
+/// Expand ROCm library search candidates across `ROCM_PATH`, `HIP_PATH`, and `/opt/rocm-*`.
+fn expand_rocm_library_candidates(base_candidates: &[&str], lib_basenames: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |s: String| {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    for env_key in ["ROCM_PATH", "HIP_PATH"] {
+        if let Ok(root) = std::env::var(env_key) {
+            let trimmed = root.trim();
+            if !trimmed.is_empty() {
+                for subdir in ["lib", "lib64", "bin"] {
+                    let dir = std::path::Path::new(trimmed).join(subdir);
+                    for base in lib_basenames {
+                        let p = dir.join(base);
+                        if p.is_file() {
+                            push_unique(p.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &c in base_candidates {
+        push_unique(c.to_string());
+    }
+    if let Ok(entries) = std::fs::read_dir("/opt") {
+        let mut rocm_dirs: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("rocm-"))
+            })
+            .collect();
+        rocm_dirs.sort_by(|a, b| b.cmp(a));
+        for dir in rocm_dirs {
+            for base in lib_basenames {
+                let p = dir.join("lib").join(base);
+                if p.is_file() {
+                    push_unique(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Official ROCm `hipDeviceAttribute_t` enum discriminants (`hip/hip_runtime_api.h`).
@@ -3666,10 +4099,21 @@ impl HipDriverApi {
     /// required HIP Driver API symbols.
     pub fn load() -> Result<Self> {
         let mut errors = Vec::new();
-        for &candidate in hip_library_candidates() {
+        let candidates = expand_rocm_library_candidates(
+            hip_library_candidates(),
+            &[
+                "libamdhip64.so.7",
+                "libamdhip64.so.6",
+                "libamdhip64.so",
+                "amdhip64_7.dll",
+                "amdhip64_6.dll",
+                "amdhip64.dll",
+            ],
+        );
+        for candidate in &candidates {
             // SAFETY: Probing standard platform ROCm HIP runtime library names.
-            match unsafe { libloading::Library::new(candidate) } {
-                Ok(lib) => match Self::from_library(candidate.to_string(), lib) {
+            match unsafe { libloading::Library::new(candidate.as_str()) } {
+                Ok(lib) => match Self::from_library(candidate.clone(), lib) {
                     Ok(api) => return Ok(api),
                     Err(err) => errors.push(format!("{candidate}: {err}")),
                 },
@@ -3803,7 +4247,7 @@ impl HipDriverApi {
                 unsafe { (self.hip_device_total_mem)(&mut total_mem, dev) },
                 "hipDeviceTotalMem",
             )?;
-            free_mem = total_mem;
+            free_mem = 0;
         }
 
         let get_attr = |attr_id: c_int| -> Option<i32> {
@@ -3879,6 +4323,7 @@ impl HipDriverApi {
             arch,
             total_mem_bytes: total_mem as u64,
             free_mem_bytes: free_mem as u64,
+            free_mem_measured: mem_info_ok,
             compute_units,
             wavefront_size,
             max_threads_per_block,
@@ -3991,10 +4436,24 @@ impl std::fmt::Debug for HiprtcApi {
 impl HiprtcApi {
     /// Probe and dynamically load `libhiprtc` if installed on the host.
     pub fn try_load() -> Option<Self> {
-        for &candidate in hiprtc_library_candidates() {
+        let candidates = expand_rocm_library_candidates(
+            hiprtc_library_candidates(),
+            &[
+                "libhiprtc.so.7",
+                "libhiprtc.so.6",
+                "libhiprtc.so",
+                "hiprtc0702.dll",
+                "hiprtc0701.dll",
+                "hiprtc0700.dll",
+                "hiprtc0604.dll",
+                "hiprtc0600.dll",
+                "hiprtc.dll",
+            ],
+        );
+        for candidate in &candidates {
             // SAFETY: Probing standard ROCm HIPRTC runtime library names.
-            if let Ok(lib) = unsafe { libloading::Library::new(candidate) } {
-                if let Ok(api) = Self::from_library(candidate.to_string(), lib) {
+            if let Ok(lib) = unsafe { libloading::Library::new(candidate.as_str()) } {
+                if let Ok(api) = Self::from_library(candidate.clone(), lib) {
                     return Some(api);
                 }
             }
@@ -4621,9 +5080,12 @@ pub struct AmdDeviceInfo {
     pub arch: AmdGpuArch,
     /// Total global VRAM (or UMA carveout) in bytes from `hipMemGetInfo` / `hipDeviceTotalMem`.
     pub total_mem_bytes: u64,
-    /// Free global VRAM in bytes reported by `hipMemGetInfo` (defaults to `total_mem_bytes` when unavailable).
+    /// Free global VRAM in bytes reported by `hipMemGetInfo` (`0` when unmeasured).
     #[serde(default)]
     pub free_mem_bytes: u64,
+    /// `true` iff `free_mem_bytes` was genuinely measured via `hipMemGetInfo`.
+    #[serde(default)]
+    pub free_mem_measured: bool,
     /// Compute Unit (CU / WGP) count from `hipDeviceGetAttribute`.
     pub compute_units: u32,
     /// Hardware wavefront size derived from validated [`AmdGpuArch`] (`32` on RDNA, `64` on CDNA).
@@ -4634,6 +5096,19 @@ pub struct AmdDeviceInfo {
     pub max_grid_dim_x: u32,
     /// Whether host-pinned memory can be mapped zero-copy into GPU address space.
     pub can_map_host_memory: bool,
+}
+
+impl AmdDeviceInfo {
+    /// Honest usable VRAM in bytes: returns `min(free_mem_bytes, total_mem_bytes)`
+    /// when free VRAM was measured via `hipMemGetInfo`, else `0` (`AGENTS.md`
+    /// Rule 4: never claim total VRAM is free when occupancy was not measured).
+    pub fn usable_vram_bytes(&self) -> u64 {
+        if self.free_mem_measured {
+            self.free_mem_bytes.min(self.total_mem_bytes)
+        } else {
+            0
+        }
+    }
 }
 
 /// Honest probe outcome for AMD MLIR / ROCm HIP acceleration (`AGENTS.md` Rule 3).
@@ -6076,20 +6551,25 @@ mod tests {
         );
 
         // Probe status with empty active_compile_paths is never reported available.
+        let mut dev = AmdDeviceInfo {
+            ordinal: 0,
+            name: "Test GPU".into(),
+            gcn_arch_name: "gfx1100".into(),
+            arch: AmdGpuArch::Gfx1100,
+            total_mem_bytes: 16 * 1024 * 1024 * 1024,
+            free_mem_bytes: 12 * 1024 * 1024 * 1024,
+            free_mem_measured: true,
+            compute_units: 60,
+            wavefront_size: 32,
+            max_threads_per_block: 1024,
+            max_grid_dim_x: 65535,
+            can_map_host_memory: false,
+        };
+        assert_eq!(dev.usable_vram_bytes(), 12 * 1024 * 1024 * 1024);
+        dev.free_mem_measured = false;
+        assert_eq!(dev.usable_vram_bytes(), 0);
         let bogus_status = AmdMlirProbeStatus::Available {
-            devices: vec![AmdDeviceInfo {
-                ordinal: 0,
-                name: "Test GPU".into(),
-                gcn_arch_name: "gfx1100".into(),
-                arch: AmdGpuArch::Gfx1100,
-                total_mem_bytes: 16 * 1024 * 1024 * 1024,
-                free_mem_bytes: 16 * 1024 * 1024 * 1024,
-                compute_units: 60,
-                wavefront_size: 32,
-                max_threads_per_block: 1024,
-                max_grid_dim_x: 65535,
-                can_map_host_memory: false,
-            }],
+            devices: vec![dev],
             active_compile_paths: vec![],
         };
         assert!(!bogus_status.is_gpu_available());
@@ -6318,15 +6798,19 @@ mod tests {
     #[test]
     fn amd_hip_flash_attn_and_q4_rot_kv_kernels_present_and_wave_agnostic() {
         for sym in [
+            "selfware_kv_write_compressed",
+            "selfware_flash_attn_decode_compressed",
             "selfware_kv_write_q4_rot",
             "selfware_flash_attn_decode_f16",
             "selfware_flash_attn_decode_q4_rot",
         ] {
             assert!(
                 AMD_HIP_QUANT_KERNELS.contains(&format!("__global__ void {sym}(")),
-                "AMD_HIP_QUANT_KERNELS missing FlashAttention/Q4_0 kernel `{sym}`"
+                "AMD_HIP_QUANT_KERNELS missing FlashAttention/compressed-KV kernel `{sym}`"
             );
         }
+        assert!(AMD_HIP_QUANT_KERNELS.contains("selfware_dequant_q2_0_lloyd_elem"));
+        assert!(AMD_HIP_QUANT_KERNELS.contains("42u"));
         assert!(!AMD_HIP_QUANT_KERNELS.contains("#include"));
 
         let kv_src = AMD_HIP_QUANT_KERNELS

@@ -380,12 +380,18 @@ fn test_tdd_template_variable_substitution_in_prompts() {
     if let StepType::Llm {
         ref prompt,
         ref context,
+        ref tools,
+        ..
     } = wf.steps[0].step_type
     {
         let substituted = ctx.substitute(prompt);
         assert_eq!(substituted, "Write a failing test for: user login");
         let ctx_sub = ctx.substitute(&context[0]);
         assert_eq!(ctx_sub, "tests/login_test.rs");
+        assert!(
+            tools.contains(&"file_read".to_string()) && tools.contains(&"file_write".to_string()),
+            "tdd template write_test step must declare file tools: {tools:?}"
+        );
     } else {
         panic!("Expected LLM step type for write_test");
     }

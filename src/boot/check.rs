@@ -225,6 +225,18 @@ async fn check_round_trip(plan: RoundTripPlan) -> BootCheck {
     }
 }
 
+/// Retarget an unconfigured default config (e.g. `deepseek-v4.1-flash`) cleanly
+/// onto the local `boot-assistant` FunctionGemma endpoint, clearing prior
+/// profile overrides (`max_tokens = 65_536`, `temperature = 0.6`, `extra_body`).
+pub(crate) fn retarget_default_config_to_boot_assistant(effective_config: &mut Config) {
+    effective_config.endpoint = format!("http://127.0.0.1:{}/v1", model::SERVER_PORT);
+    effective_config.apply_cli_model_override(model::SHIPPED_BOOT_MODEL_ID.to_string());
+    if !crate::config::unpack::provenance_is_user_set(effective_config, "context_length") {
+        effective_config.context_length = model::FUNCTIONGEMMA_CTX_32K;
+    }
+    effective_config.sync_default_model_profile();
+}
+
 /// Check 4: the CURRENT config (the one this invocation loaded) passes
 /// llm-doctor.
 async fn check_current_config(config: &Config) -> BootCheck {
@@ -234,19 +246,24 @@ async fn check_current_config(config: &Config) -> BootCheck {
         && effective_config.source_of("model") == crate::config::ConfigSource::Default
         && model::find_llama_server().is_some()
     {
-        effective_config.endpoint = format!("http://127.0.0.1:{}/v1", model::SERVER_PORT);
-        effective_config.model = model::SHIPPED_BOOT_MODEL_ID.to_string();
-        effective_config.context_length = model::FUNCTIONGEMMA_CTX_32K;
-        effective_config.sync_default_model_profile();
+        retarget_default_config_to_boot_assistant(&mut effective_config);
     }
     if model::is_boot_server_endpoint(&effective_config.endpoint) {
-        match model::ensure_background_boot_server_for_model_with_context(
+        let context_explicit =
+            crate::config::unpack::provenance_is_user_set(&effective_config, "context_length");
+        match model::ensure_background_boot_server_for_model_with_context_provenance(
             Some(&effective_config.model),
             Some(effective_config.context_length),
+            context_explicit,
         )
         .await
         {
             Ok(base_url) => {
+                if !context_explicit {
+                    if let Some(actual_ctx) = model::active_native_boot_server_context() {
+                        effective_config.context_length = actual_ctx;
+                    }
+                }
                 if model::active_boot_server_kind() == Some(crate::engine::EngineKind::StubHarness)
                 {
                     return BootCheck::fail(

@@ -247,3 +247,27 @@ async fn test_global_resource_pressure_shares_handle_with_manager() {
         &global_resource_pressure()
     ));
 }
+
+#[tokio::test]
+async fn test_unmeasured_usage_reports_unknown_pressure_not_idle_none() {
+    let config = ResourcesConfig::default();
+    let manager = ResourceManager::new(&config).await.unwrap();
+    // Before `update_usage()` runs, all subsystem totals in `ResourceUsage::default()` are 0.
+    // Pressure must be `Unknown` rather than `None` (idle).
+    assert_eq!(
+        manager.get_resource_pressure().await,
+        ResourcePressure::Unknown
+    );
+    assert!(!ResourcePressure::Unknown.is_measured());
+    assert!(!ResourcePressure::Unknown.is_critical());
+    assert!(!ResourcePressure::Unknown.requires_action());
+    assert!(ResourcePressure::None.is_measured());
+
+    // After `update_usage()` measures host RAM/disk (even without NVML), pressure becomes measured.
+    manager.update_usage().await;
+    let measured_pressure = manager.get_resource_pressure().await;
+    assert!(
+        measured_pressure.is_measured(),
+        "expected measured pressure when host RAM/disk is present, got {measured_pressure:?}"
+    );
+}

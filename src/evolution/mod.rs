@@ -104,6 +104,8 @@ pub struct LlmConfig {
     pub api_key: Option<String>,
     /// Max response tokens (default 16384)
     pub max_tokens: usize,
+    /// Model context window in tokens (default 32768)
+    pub context_length: usize,
     /// Sampling temperature (default 0.7)
     pub temperature: f32,
 }
@@ -117,6 +119,7 @@ impl std::fmt::Debug for LlmConfig {
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("max_tokens", &self.max_tokens)
+            .field("context_length", &self.context_length)
             .field("temperature", &self.temperature)
             .finish()
     }
@@ -129,6 +132,7 @@ impl Default for LlmConfig {
             model: String::from("default"),
             api_key: None,
             max_tokens: 16384,
+            context_length: crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH,
             temperature: 0.7,
         }
     }
@@ -303,6 +307,66 @@ pub struct MutationTargets {
     pub tool_code: Vec<PathBuf>,
     /// Source files containing cognitive architecture
     pub cognitive: Vec<PathBuf>,
+}
+
+impl MutationTargets {
+    /// Normalize a repository-relative path to clean `Normal` segments.
+    /// Rejects empty paths, absolute paths, and any `..` traversal.
+    pub fn normalize_repo_rel(path: &std::path::Path) -> Option<PathBuf> {
+        use std::path::Component;
+        if path.is_absolute() {
+            return None;
+        }
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                Component::Normal(seg) => out.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        (!out.as_os_str().is_empty()).then_some(out)
+    }
+
+    /// Deduplicated normalized allowlist of all configured source target files
+    /// (`prompt_logic` + `tool_code` + `cognitive`).
+    pub fn normalized_allowed_paths(&self) -> Vec<PathBuf> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for p in self
+            .prompt_logic
+            .iter()
+            .chain(self.tool_code.iter())
+            .chain(self.cognitive.iter())
+        {
+            if let Some(norm) = Self::normalize_repo_rel(p) {
+                if seen.insert(norm.clone()) {
+                    out.push(norm);
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns `true` iff `candidate` normalizes to one of the configured
+    /// `prompt_logic`, `tool_code`, or `cognitive` paths and is not protected.
+    pub fn allows_path(&self, candidate: &std::path::Path) -> bool {
+        if is_protected(candidate) {
+            return false;
+        }
+        let Some(norm_candidate) = Self::normalize_repo_rel(candidate) else {
+            return false;
+        };
+        if is_protected(&norm_candidate) {
+            return false;
+        }
+        self.prompt_logic
+            .iter()
+            .chain(self.tool_code.iter())
+            .chain(self.cognitive.iter())
+            .filter_map(|p| Self::normalize_repo_rel(p))
+            .any(|allowed| allowed == norm_candidate)
+    }
 }
 
 #[derive(Debug, Clone)]

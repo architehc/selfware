@@ -260,6 +260,12 @@ impl SecretScanner {
     }
 
     pub(crate) fn default_patterns() -> Vec<SecretPattern> {
+        static DEFAULT_PATTERNS: std::sync::LazyLock<Vec<SecretPattern>> =
+            std::sync::LazyLock::new(SecretScanner::build_default_patterns);
+        DEFAULT_PATTERNS.clone()
+    }
+
+    fn build_default_patterns() -> Vec<SecretPattern> {
         vec![
             SecretPattern::new(
                 "AWS Access Key",

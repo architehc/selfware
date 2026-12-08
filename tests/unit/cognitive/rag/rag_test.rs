@@ -805,6 +805,7 @@ fn test_context_builder_with_context() {
         token_count: 10,
         query: "test".to_string(),
         retrieval_time_ms: 5,
+        omitted_chunks: 0,
     };
 
     let builder = ContextBuilder::new()
@@ -1063,6 +1064,7 @@ fn test_retrieved_context_clone() {
         token_count: 100,
         query: "test query".to_string(),
         retrieval_time_ms: 50,
+        omitted_chunks: 0,
     };
 
     let cloned = context.clone();
@@ -1162,6 +1164,7 @@ fn test_context_builder_all_fields() {
         token_count: 5,
         query: "struct".to_string(),
         retrieval_time_ms: 10,
+        omitted_chunks: 0,
     };
 
     let builder = ContextBuilder::new()
@@ -1217,8 +1220,67 @@ fn test_retrieved_context_debug() {
         token_count: 10,
         query: "query".to_string(),
         retrieval_time_ms: 5,
+        omitted_chunks: 0,
     };
 
     let debug_str = format!("{:?}", context);
     assert!(debug_str.contains("query"));
+}
+
+#[tokio::test]
+async fn test_retrieve_within_assembles_whole_chunks_and_counts_omitted() {
+    let dir = tempdir().unwrap();
+    for i in 0..5 {
+        let body: String = (0..18)
+            .map(|l| {
+                format!("pub fn alpha_handler_{i}_{l}(input: usize) -> usize {{ input + {l} }}\n")
+            })
+            .collect();
+        std::fs::write(dir.path().join(format!("mod_{i}.rs")), body).unwrap();
+    }
+
+    let provider = Arc::new(EmbeddingBackend::Mock(MockEmbeddingProvider::default()));
+    let mut config = RagConfig::rust();
+    config.min_score = -1.0;
+    config.top_k = 10;
+
+    let mut engine = RagEngine::new(dir.path(), provider, config);
+    engine.build_index().await.unwrap();
+
+    let generous = engine
+        .retrieve_within("alpha_handler", 50_000)
+        .await
+        .unwrap();
+    assert!(
+        generous.sources.len() >= 2,
+        "expected multiple retrieved chunks, got {}",
+        generous.sources.len()
+    );
+    assert_eq!(generous.omitted_chunks, 0);
+
+    // Budget tight enough to fit at least one whole chunk while omitting the rest.
+    let tight_budget = generous.token_count / 2;
+    let tight = engine
+        .retrieve_within("alpha_handler", tight_budget)
+        .await
+        .unwrap();
+    assert!(
+        tight.token_count <= tight_budget,
+        "measured tokens {} exceeded budget {}",
+        tight.token_count,
+        tight_budget
+    );
+    assert!(
+        tight.omitted_chunks > 0,
+        "expected omitted_chunks > 0 under tight budget"
+    );
+    assert_eq!(
+        tight.sources.len() + tight.omitted_chunks,
+        generous.sources.len()
+    );
+
+    let zero = engine.retrieve_within("alpha_handler", 0).await.unwrap();
+    assert!(zero.context.is_empty());
+    assert_eq!(zero.token_count, 0);
+    assert_eq!(zero.omitted_chunks, generous.sources.len());
 }

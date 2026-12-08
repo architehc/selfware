@@ -97,12 +97,22 @@ const SUPPRESSED_TAGS: &[(&str, &str)] = &[
     ("<|tool_calls_begin|>", "<|tool_calls_end|>"),
     ("<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>"),
     ("<|tool_call_begin|>", "<|tool_call_end|>"),
+    // FunctionGemma / Gemma 3-4 function calls & reasoning blocks.
+    ("<start_function_call>", "<end_function_call>"),
+    ("<thought>", "</thought>"),
+    // Llama 3 python_tag tool calls & Mistral [TOOL_CALLS] sections.
+    ("<|python_tag|>", "<|eom_id|>"),
+    ("[TOOL_CALLS]", "[/TOOL_CALLS]"),
 ];
 
 /// Whether a [`SUPPRESSED_TAGS`] index is a reasoning region (its inner text
 /// is reasoning, not a tool call).
 fn is_think_tag(idx: usize) -> bool {
     matches!(idx, 2..=4)
+        || matches!(
+            SUPPRESSED_TAGS.get(idx),
+            Some(&(open, _)) if open == "<thought>"
+        )
 }
 
 /// Wrapper / closing tokens that carry nothing displayable on their own and
@@ -117,6 +127,7 @@ const STRAY_MARKUP: &[&str] = &[
     "</function>",
     "</think>",
     "</thinking>",
+    "</thought>",
     "<channel|>",
     "<|close|>tools",
     "<|close|>call",
@@ -131,6 +142,9 @@ const STRAY_MARKUP: &[&str] = &[
     "<|tool_calls_end|>",
     "<｜tool▁call▁end｜>",
     "<|tool_call_end|>",
+    "<end_function_call>",
+    "<|eom_id|>",
+    "[/TOOL_CALLS]",
 ];
 
 /// Find the earliest opening tag from `SUPPRESSED_TAGS` in `buf`.
@@ -288,6 +302,18 @@ fn extract_display_name(xml: &str) -> Option<String> {
             }
         }
     }
+    // FunctionGemma: <start_function_call>call:tool_name{...}<end_function_call>
+    if let Some(pos) = xml.find("call:") {
+        let after = &xml[pos + "call:".len()..];
+        let candidate = after
+            .trim_start()
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.')
+            .next()
+            .unwrap_or("");
+        if !candidate.is_empty() {
+            return Some(candidate.to_string());
+        }
+    }
     Agent::extract_tool_name(xml)
 }
 
@@ -407,6 +433,7 @@ impl StreamDisplayFilter {
         if self.inside.is_none() {
             Self::push_text(&mut out, &self.buf);
         }
+        self.inside = None;
         self.buf.clear();
         out
     }
@@ -508,7 +535,7 @@ impl TextProse {
 /// Print rendered prose lines to a (possibly raw-mode) terminal.
 fn print_prose(rendered: &str) {
     use std::io::Write;
-    if rendered.is_empty() {
+    if rendered.is_empty() || output::should_suppress_output() {
         return;
     }
     // Replace \n with \r\n so every newline resets to col 0
@@ -921,6 +948,7 @@ impl Agent {
         // Boxed: keeps the large request future out of this (already deep)
         // async frame — inlining it overflowed the test-thread stack.
         let cancel = self.cancel_token();
+        let attempts_before = self.client.usage_attempts().len();
         let mut send_fut = Box::pin(self.client.chat_stream_with_meta(messages, tools, thinking));
         let (stream, request_meta) = loop {
             tokio::select! {
@@ -1632,6 +1660,36 @@ impl Agent {
         // Recorded before the meta block consumes it below.
         let provider_explained_itself = captured_finish_reason.is_some();
 
+        let expected_prompt_floor =
+            crate::api::types::expected_prompt_floor_for(prompt_tokens_estimate);
+        let ledger_attempt = self
+            .client
+            .usage_attempts()
+            .into_iter()
+            .skip(attempts_before)
+            .last();
+        let ledger_floor_verified = ledger_attempt
+            .as_ref()
+            .and_then(|a| a.prompt_floor_verified);
+        let effective_prompt_for_floor = reported_usage.effective_prompt_tokens_for_floor();
+        let prompt_floor_verified = ledger_floor_verified.or_else(|| {
+            let _ = captured_prompt_tokens.filter(|&p| p > 0)?;
+            if effective_prompt_for_floor == 0 {
+                return None;
+            }
+            let floor = expected_prompt_floor?;
+            let ok = reported_usage.verifies_prompt_floor(floor);
+            if !ok {
+                warn!(
+                    reported_prompt_tokens = reported_usage.prompt_tokens,
+                    effective_prompt_tokens = effective_prompt_for_floor,
+                    expected_prompt_floor = floor,
+                    "Streaming response failed prompt-floor verification"
+                );
+            }
+            Some(ok)
+        });
+
         if let Some(slot) = meta_out {
             *slot = crate::api::types::ChatMetadata {
                 request_body: request_meta.request_body,
@@ -1644,6 +1702,10 @@ impl Agent {
                 cost: captured_cost,
                 accounted_usage: None,
                 logprobs: captured_logprobs,
+                requested_max_tokens: request_meta.requested_max_tokens,
+                effective_max_tokens: request_meta.effective_max_tokens,
+                max_tokens_clamped: request_meta.max_tokens_clamped,
+                prompt_floor_verified,
             };
         }
 
@@ -1669,6 +1731,25 @@ impl Agent {
 
         if cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::is_shutdown_requested() {
             return Err(crate::errors::AgentError::for_current_shutdown().into());
+        }
+
+        if prompt_floor_verified == Some(false) {
+            let effective_prompt_tokens = ledger_attempt
+                .as_ref()
+                .and_then(|a| a.raw_usage.as_ref().or(a.usage.as_ref()))
+                .map(|u| u.effective_prompt_tokens_for_floor())
+                .filter(|&p| p > 0)
+                .unwrap_or(effective_prompt_for_floor);
+            let expected_floor = ledger_attempt
+                .as_ref()
+                .and_then(|a| a.expected_prompt_floor)
+                .or(expected_prompt_floor)
+                .unwrap_or(0);
+            return Err(crate::errors::ApiError::PromptFloorViolation {
+                effective_prompt_tokens,
+                expected_floor,
+            }
+            .into());
         }
 
         Ok((

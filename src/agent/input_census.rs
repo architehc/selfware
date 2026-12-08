@@ -493,6 +493,12 @@ fn collect_key_paths(value: &serde_json::Value, prefix: &str, out: &mut Vec<Stri
 /// Scan output files for exact suspicious identifiers — the sourcemap class:
 /// a private-* module name copied into a published artifact. Exact substring
 /// match, no heuristics.
+const LEAK_SCAN_CHUNK_BYTES: usize = 1024 * 1024; // 1 MiB
+const LEAK_SCAN_MIN_OVERLAP_BYTES: usize = 4 * 1024; // 4 KiB
+
+/// Check whether any census-discovered suspicious identifier appears verbatim
+/// in the run's output artifacts, streaming files of arbitrary size (`> 8 MB`
+/// sourcemaps/bundles included) in 1 MiB chunks with >= 4 KiB overlap.
 pub(crate) fn leak_check_identifiers(
     suspicious_identifiers: &[String],
     outputs: &GateOutputs,
@@ -502,54 +508,133 @@ pub(crate) fn leak_check_identifiers(
         return hits;
     }
     for path in &outputs.paths {
-        let Some(content) = read_gate_output(path, outputs.discovered) else {
-            continue;
-        };
-        for ident in suspicious_identifiers {
-            if content.contains(ident.as_str()) {
-                hits.push(format!(
-                    "{} contains {} (an input-side identifier that must not leak into outputs)",
-                    crate::safety::source_context::quote_untrusted_label(
-                        &path.display().to_string()
-                    ),
-                    crate::safety::source_context::quote_untrusted_label(ident),
-                ));
-            }
-        }
+        scan_gate_output_for_leaks(path, outputs.discovered, suspicious_identifiers, &mut hits);
     }
     hits
 }
 
-/// Git diff paths stay on the pathname read. Walked output files are read
-/// from the descriptor checked for `nlink == 1` — a second open by name can
-/// follow a hard-link swap or a final symlink.
-fn read_gate_output(path: &Path, discovered: bool) -> Option<String> {
-    if discovered {
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    if let (Ok(h_str), Ok(n_str)) = (std::str::from_utf8(haystack), std::str::from_utf8(needle)) {
+        return h_str.contains(n_str);
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Git diff paths stay on the pathname read (skipping deleted/non-regular
+/// entries, failing closed on real I/O read errors). Walked output files are
+/// read from the descriptor checked for `nlink == 1` — a second open by name
+/// can follow a hard-link swap or a final symlink. Streamed in overlapping
+/// chunks so `> 8 MB` sourcemaps/bundles are scanned completely instead of
+/// skipped (`AGENTS.md` Rule 3).
+fn scan_gate_output_for_leaks(
+    path: &Path,
+    discovered: bool,
+    suspicious_identifiers: &[String],
+    hits: &mut Vec<String>,
+) {
+    let mut file = if discovered {
         if crate::safety::source_context::path_contains_private_discovery_state(path) {
-            return None;
+            return;
         }
-        let mut file = crate::safety::source_context::open_broad_discovery_regular(path).ok()?;
-        let meta = file.metadata().ok()?;
-        if meta.len() > CENSUS_MAX_FILE_BYTES * 4 {
-            return None;
+        let Ok(f) = crate::safety::source_context::open_broad_discovery_regular(path) else {
+            return;
+        };
+        f
+    } else {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                hits.push(format!(
+                    "{} could not be inspected by the leak check ({e})",
+                    crate::safety::source_context::quote_untrusted_label(
+                        &path.display().to_string()
+                    )
+                ));
+                return;
+            }
         }
-        let mut content = String::new();
-        file.read_to_string(&mut content).ok()?;
-        return Some(content);
-    }
-    let Ok(meta) = std::fs::metadata(path) else {
-        return None;
+        match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                hits.push(format!(
+                    "{} could not be opened by the leak check ({e})",
+                    crate::safety::source_context::quote_untrusted_label(
+                        &path.display().to_string()
+                    )
+                ));
+                return;
+            }
+        }
     };
-    if meta.len() > CENSUS_MAX_FILE_BYTES * 4 {
-        return None;
+
+    let overlap = suspicious_identifiers
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .max(LEAK_SCAN_MIN_OVERLAP_BYTES);
+    let mut found = vec![false; suspicious_identifiers.len()];
+    let mut chunk = vec![0u8; LEAK_SCAN_CHUNK_BYTES];
+    let mut window = Vec::with_capacity(overlap + LEAK_SCAN_CHUNK_BYTES);
+
+    loop {
+        let read_n = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                hits.push(format!(
+                    "{} failed I/O midway through the leak check ({e})",
+                    crate::safety::source_context::quote_untrusted_label(
+                        &path.display().to_string()
+                    )
+                ));
+                break;
+            }
+        };
+        window.extend_from_slice(&chunk[..read_n]);
+        for (idx, ident) in suspicious_identifiers.iter().enumerate() {
+            if !found[idx] && !ident.is_empty() && contains_bytes(&window, ident.as_bytes()) {
+                found[idx] = true;
+            }
+        }
+        if found.iter().all(|&f| f) {
+            break;
+        }
+        if window.len() > overlap {
+            let drain_to = window.len() - overlap;
+            window.drain(..drain_to);
+        }
     }
-    crate::tools::file::read_to_string_capped(path, CENSUS_MAX_FILE_BYTES * 4).ok()
+
+    let quoted_path =
+        crate::safety::source_context::quote_untrusted_label(&path.display().to_string());
+    for (idx, ident) in suspicious_identifiers.iter().enumerate() {
+        if found[idx] {
+            hits.push(format!(
+                "{quoted_path} contains {} (an input-side identifier that must not leak into outputs)",
+                crate::safety::source_context::quote_untrusted_label(ident),
+            ));
+        }
+    }
 }
 
 /// Conventional output directories scanned when no git diff is available
 /// (TB task containers have no .git — the leak check must not go blind).
 const OUTPUT_DIRS: &[&str] = &["dist", "build", "out", "output", "target"];
-const MAX_GATE_OUTPUT_FILES: usize = 100;
+const MAX_GATE_OUTPUT_FILES: usize = 10_000;
 
 /// Paths the completion-time leak check scans, plus whether they were
 /// discovered by walking output directories (as opposed to an explicit git diff).
@@ -675,3 +760,42 @@ pub(crate) fn census_directive(note: &str) -> String {
 #[cfg(test)]
 #[path = "../../tests/unit/agent/input_census_test.rs"]
 mod input_census_test;
+
+#[cfg(test)]
+mod stream_leak_tests {
+    use super::*;
+
+    #[test]
+    fn leak_check_streams_files_over_8mb_and_catches_chunk_boundary_identifiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let map_path = dir.path().join("dist/huge_bundle.js.map");
+        std::fs::create_dir_all(map_path.parent().unwrap()).unwrap();
+
+        // Place a leaked identifier straddling the exact 8 MiB + 1 MiB chunk
+        // boundary (> CENSUS_MAX_FILE_BYTES * 4 = 8 MB, where the old reader
+        // returned None and skipped the file silently).
+        let secret = "private-sourcemap-boundary-secret";
+        let prefix_len = 9 * 1024 * 1024 - 10; // straddles the 9 MiB (9th 1 MiB) boundary
+        let mut payload = vec![b'a'; prefix_len];
+        payload.extend_from_slice(secret.as_bytes());
+        payload.extend_from_slice(&vec![b'z'; 64 * 1024]);
+        assert!(payload.len() as u64 > CENSUS_MAX_FILE_BYTES * 4);
+        std::fs::write(&map_path, &payload).unwrap();
+
+        let discovered = collect_gate_outputs(dir.path(), None);
+        let hits = leak_check_identifiers(&[secret.to_string()], &discovered);
+        assert_eq!(
+            hits.len(),
+            1,
+            "oversized discovered artifact must be scanned: {hits:?}"
+        );
+        assert!(hits[0].contains(secret), "{hits:?}");
+
+        let explicit = collect_gate_outputs(
+            dir.path(),
+            Some(vec!["dist/huge_bundle.js.map".to_string()]),
+        );
+        let explicit_hits = leak_check_identifiers(&[secret.to_string()], &explicit);
+        assert_eq!(explicit_hits.len(), 1, "{explicit_hits:?}");
+    }
+}

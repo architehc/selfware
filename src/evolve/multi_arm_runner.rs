@@ -671,7 +671,8 @@ fn describe_failure(step: &str, out: &QuarantinedOutput) -> String {
     if out.timed_out {
         return format!("{step} timed out");
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let raw_stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = crate::safety::redact::redact_secrets(&raw_stderr);
     let tail: String = stderr
         .lines()
         .rev()
@@ -682,6 +683,35 @@ fn describe_failure(step: &str, out: &QuarantinedOutput) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!("{step} failed (exit {:?}): {tail}", out.exit_code)
+}
+
+/// Validate a quarantined `cargo test` output before accepting its `(passed, failed)`
+/// counts. Any stream truncation or missing `test result:` summary line fails closed
+/// so neither a truncated baseline (`0 passed / 0 failed`) nor a truncated arm can
+/// look regression-free or pass `passes_consensus_gate`.
+pub(crate) fn interpret_test_run_output(out: &QuarantinedOutput) -> Result<(usize, usize), String> {
+    if out.timed_out {
+        return Err("cargo test timed out".into());
+    }
+    if out.stdout_truncated || out.stderr_truncated {
+        return Err(format!(
+            "cargo test output truncated (stdout_truncated={}, stderr_truncated={}); test summary incomplete",
+            out.stdout_truncated, out.stderr_truncated
+        ));
+    }
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    if !stdout_str.lines().any(|line| line.contains("test result:")) {
+        if !out.success {
+            return Err(describe_failure("cargo test", out));
+        }
+        return Err("cargo test output contained no `test result:` summary line".into());
+    }
+    let (passed, total) = crate::evolution::daemon::parse_test_summary(&stdout_str);
+    let failed = total.saturating_sub(passed);
+    if !out.success && failed == 0 {
+        return Err(describe_failure("cargo test", out));
+    }
+    Ok((passed, failed))
 }
 
 /// Build, test and benchmark in `q`; with `arm`, write its source first and
@@ -780,6 +810,13 @@ async fn measure_in(
                 if out.timed_out {
                     bail!("cargo check timed out");
                 }
+                if out.stdout_truncated || out.stderr_truncated {
+                    bail!(
+                        "cargo check output truncated (stdout_truncated={}, stderr_truncated={})",
+                        out.stdout_truncated,
+                        out.stderr_truncated
+                    );
+                }
                 Ok(report_from_cargo_output(
                     AnalysisKind::Check,
                     check_args.iter().map(|a| a.to_string()).collect(),
@@ -827,6 +864,13 @@ async fn measure_in(
 
     let build_args = cargo_args(&["test", "--no-run"], &config.cargo_args);
     match q.run("cargo", &build_args, timeout, MAX_OUTPUT_BYTES).await {
+        Ok(out) if out.stdout_truncated || out.stderr_truncated => {
+            m.error = Some(format!(
+                "cargo test --no-run output truncated (stdout_truncated={}, stderr_truncated={})",
+                out.stdout_truncated, out.stderr_truncated
+            ));
+            return m;
+        }
         Ok(out) if out.success => m.compiled = true,
         Ok(out) => {
             m.error = Some(describe_failure("cargo test --no-run", &out));
@@ -840,20 +884,16 @@ async fn measure_in(
 
     let test_args = cargo_args(&["test"], &config.cargo_args);
     match q.run("cargo", &test_args, timeout, MAX_OUTPUT_BYTES).await {
-        Ok(out) if out.timed_out => {
-            m.error = Some("cargo test timed out".into());
-            return m;
-        }
-        Ok(out) => {
-            let (passed, total) =
-                crate::evolution::daemon::parse_test_summary(&String::from_utf8_lossy(&out.stdout));
-            m.tests_passed = passed;
-            m.tests_failed = total - passed;
-            if !out.success && m.tests_failed == 0 {
-                m.error = Some(describe_failure("cargo test", &out));
+        Ok(out) => match interpret_test_run_output(&out) {
+            Ok((passed, failed)) => {
+                m.tests_passed = passed;
+                m.tests_failed = failed;
+            }
+            Err(err) => {
+                m.error = Some(err);
                 return m;
             }
-        }
+        },
         Err(e) => {
             m.error = Some(format!("{e:#}"));
             return m;
@@ -869,6 +909,14 @@ async fn measure_in(
         // One unmeasured warm-up run (builds the bench, warms caches).
         for i in 0..=config.replicates {
             match q.run(program, &rest, timeout, MAX_OUTPUT_BYTES).await {
+                Ok(out) if out.stdout_truncated || out.stderr_truncated => {
+                    m.bench_samples_ns.clear();
+                    m.error = Some(format!(
+                        "benchmark output truncated (stdout_truncated={}, stderr_truncated={})",
+                        out.stdout_truncated, out.stderr_truncated
+                    ));
+                    break;
+                }
                 Ok(out) if out.success => {
                     if i > 0 {
                         m.bench_samples_ns
@@ -912,3 +960,30 @@ fn remove_tree(path: &Path) {
 #[cfg(test)]
 #[path = "../../tests/unit/evolve/multi_arm_runner_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod redact_tests {
+    use super::*;
+
+    #[test]
+    fn describe_failure_redacts_secrets_in_stderr() {
+        let out = QuarantinedOutput {
+            program: "cargo".to_string(),
+            args: vec!["test".to_string()],
+            success: false,
+            exit_code: Some(101),
+            stdout: Vec::new(),
+            stderr: b"error: Authorization: Bearer sk-live-secret-arm-token-999999\n".to_vec(),
+            timed_out: false,
+            killed_descendants: false,
+            stdout_truncated: false,
+            stderr_truncated: false,
+            wall: std::time::Duration::from_millis(10),
+        };
+        let msg = describe_failure("cargo test", &out);
+        assert!(
+            !msg.contains("sk-live-secret-arm-token-999999"),
+            "describe_failure must redact child stderr secrets: {msg}"
+        );
+    }
+}

@@ -611,3 +611,370 @@ async fn forced_cancel_continuation_drains_current_task_resources() {
         ResourceState::Released
     );
 }
+
+#[tokio::test]
+async fn panic_in_spawn_settles_to_failed_and_notifies_waiters() {
+    let sup = RunSupervisor::new();
+    let id = sup
+        .spawn("panic-unit".into(), async {
+            panic!("unit test panic");
+        })
+        .await;
+    let rx = sup.attach(&id).await.unwrap();
+    let mut events = Vec::new();
+    let status = tokio::time::timeout(
+        Duration::from_millis(250),
+        sup.wait_for_terminal(&id, rx, |ev| events.push(ev)),
+    )
+    .await
+    .expect("wait_for_terminal must unblock via Notify")
+    .expect("run must exist");
+    assert_eq!(status, RunStatus::Failed);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::Error { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn pause_resume_reap_and_max_concurrent_unit() {
+    let sup = RunSupervisor::with_max_concurrent(2);
+    let gate_hit = Arc::new(tokio::sync::Notify::new());
+    let gate_hit_c = Arc::clone(&gate_hit);
+    let proceed = Arc::new(tokio::sync::Notify::new());
+    let proceed_c = Arc::clone(&proceed);
+
+    let id = sup
+        .spawn_controlled("ctrl".into(), |gate| async move {
+            gate_hit_c.notify_one();
+            proceed_c.notified().await;
+            if gate.wait_if_paused().await {
+                anyhow::bail!("cancelled");
+            }
+            Ok(())
+        })
+        .await;
+
+    gate_hit.notified().await;
+    sup.pause(&id).await.unwrap();
+    assert_eq!(sup.status(&id).await, Some(RunStatus::Paused));
+    proceed.notify_one();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(sup.status(&id).await, Some(RunStatus::Paused));
+
+    let rx = sup.attach(&id).await.unwrap();
+    sup.resume(&id).await.unwrap();
+    assert_eq!(
+        sup.wait_for_terminal(&id, rx, |_| {}).await,
+        Some(RunStatus::Completed)
+    );
+    assert_eq!(sup.reap_terminal().await, vec![(id, RunStatus::Completed)]);
+    assert!(sup.list().await.is_empty());
+}
+
+#[tokio::test]
+async fn start_subagent_validates_depth_and_empty_task() {
+    let sup = RunSupervisor::new();
+    let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+
+    let empty_err = sup
+        .start_subagent(SubagentStartSpec::new("   ", cfg.clone()))
+        .await
+        .unwrap_err();
+    assert!(
+        empty_err.to_string().contains("empty"),
+        "unexpected error: {empty_err}"
+    );
+
+    let depth_err = sup
+        .start_subagent(SubagentStartSpec::new("work", cfg).with_depth(3, 2))
+        .await
+        .unwrap_err();
+    assert!(
+        depth_err.to_string().contains("depth"),
+        "unexpected depth error: {depth_err}"
+    );
+}
+
+#[tokio::test]
+async fn telemetry_logs_bounded_and_list_detailed_sorted() {
+    let sup = RunSupervisor::new();
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let hold_c = Arc::clone(&hold);
+
+    let id1 = sup
+        .spawn("first".into(), async move {
+            hold_c.notified().await;
+            Ok(())
+        })
+        .await;
+    let id2 = sup.spawn("second".into(), async { Ok(()) }).await;
+
+    for i in 0..(MAX_SUBAGENT_LOGS + 40) {
+        assert!(
+            sup.emit_event(
+                &id1,
+                AgentEvent::Status {
+                    message: format!("status-{i}"),
+                },
+            )
+            .await
+        );
+    }
+    assert!(
+        sup.emit_event(
+            &id1,
+            AgentEvent::TokenUsage {
+                prompt_tokens: 11,
+                completion_tokens: 7,
+            },
+        )
+        .await
+    );
+    assert!(
+        sup.emit_event(
+            &id1,
+            AgentEvent::ToolCompleted {
+                name: "file_write".to_string(),
+                success: true,
+                duration_ms: 4,
+            },
+        )
+        .await
+    );
+
+    let logs = sup.logs(&id1, MAX_SUBAGENT_LOGS + 100).await.unwrap();
+    assert_eq!(logs.len(), MAX_SUBAGENT_LOGS);
+    assert!(logs.last().unwrap().message.contains("file_write"));
+
+    let tail5 = sup.logs(&id1, 5).await.unwrap();
+    assert_eq!(tail5.len(), 5);
+    assert!(sup.logs(&id1, 0).await.unwrap().is_empty());
+    assert!(sup.logs(&RunId(999_999), 10).await.is_none());
+
+    let snap = sup.status_detailed(&id1).await.unwrap();
+    assert_eq!(snap.tool_calls, 1);
+    assert_eq!(snap.mutating_tool_calls, 1);
+    assert_eq!(snap.prompt_tokens, 11);
+    assert_eq!(snap.completion_tokens, 7);
+    assert_eq!(snap.total_tokens, 18);
+
+    hold.notify_one();
+    let outcomes = sup
+        .wait_all(None, Some(Duration::from_secs(2)))
+        .await
+        .unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(outcomes[0].id, id1);
+    assert_eq!(outcomes[1].id, id2);
+
+    let detailed = sup.list_detailed().await;
+    assert_eq!(detailed.len(), 2);
+    assert!(detailed[0].id < detailed[1].id);
+    assert_eq!(detailed[0].status, RunStatus::Completed);
+}
+
+#[tokio::test]
+async fn steer_and_abort_all_behaviors() {
+    let sup = RunSupervisor::new();
+    let proceed = Arc::new(tokio::sync::Notify::new());
+    let proceed_c = Arc::clone(&proceed);
+    let captured_msg = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let captured_c = Arc::clone(&captured_msg);
+
+    let active_id = sup
+        .spawn_controlled("controlled".into(), |gate| async move {
+            proceed_c.notified().await;
+            *captured_c.lock() = gate.take_steering_messages();
+            Ok(())
+        })
+        .await;
+
+    let empty_steer = sup.steer(&active_id, "   ".into()).await.unwrap_err();
+    assert!(empty_steer.to_string().contains("empty"));
+
+    let outcome = sup
+        .steer(&active_id, "focus on edge cases".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        SteerOutcome::Queued {
+            id: active_id,
+            queue_len: 1
+        }
+    );
+    proceed.notify_one();
+    let res = sup
+        .wait_result(&active_id, Some(Duration::from_secs(2)))
+        .await
+        .unwrap();
+    assert_eq!(res.status, RunStatus::Completed);
+    assert_eq!(
+        *captured_msg.lock(),
+        vec!["focus on edge cases".to_string()]
+    );
+
+    // Completed future-only run has no agent config, so steer fails honestly.
+    let err_completed = sup
+        .steer(&active_id, "more".into())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err_completed.contains("no agent configuration"));
+
+    // Failed and Aborted runs reject steering.
+    let failed_id = sup
+        .spawn("fail".into(), async { Err(anyhow::anyhow!("boom")) })
+        .await;
+    let _ = sup
+        .wait_result(&failed_id, Some(Duration::from_secs(2)))
+        .await
+        .unwrap();
+    assert!(sup.steer(&failed_id, "retry".into()).await.is_err());
+
+    let long_a = sup
+        .spawn("long-a".into(), async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(())
+        })
+        .await;
+    let long_b = sup
+        .spawn("long-b".into(), async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(())
+        })
+        .await;
+    let aborted = sup.abort_all().await;
+    assert_eq!(aborted, vec![long_a, long_b]);
+    assert_eq!(sup.status(&long_a).await, Some(RunStatus::Aborted));
+    assert_eq!(sup.status(&long_b).await, Some(RunStatus::Aborted));
+    assert!(sup.steer(&long_a, "nope".into()).await.is_err());
+}
+
+#[tokio::test]
+async fn start_subagent_with_mock_llm_captures_output_and_follows_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = crate::testing::mock_api::MockLlmServer::builder()
+        .with_route(
+            "Also check error handling",
+            vec![crate::testing::mock_api::MockResponse::Text(
+                "Follow-up subagent findings.".to_string(),
+            )],
+            crate::testing::mock_api::MockResponse::Text(
+                "Follow-up subagent findings.".to_string(),
+            ),
+        )
+        .with_default_response(crate::testing::mock_api::MockResponse::Text(
+            "Initial subagent findings.".to_string(),
+        ))
+        .build()
+        .await;
+
+    let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+    cfg.retry.max_retries = 0;
+
+    let sup = RunSupervisor::new();
+    let spec = SubagentStartSpec::new("Summarize 2 + 2 briefly.", cfg)
+        .with_role("reviewer")
+        .with_read_only(true)
+        .with_depth(1, 2)
+        .with_workspace_root(crate::tools::workspace_root::WorkspaceRoot::fixed(
+            dir.path(),
+        ));
+
+    let id = sup.start_subagent(spec).await.unwrap();
+    let outcome = sup
+        .wait_result(&id, Some(Duration::from_secs(15)))
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, RunStatus::Completed);
+    assert_eq!(outcome.role.as_deref(), Some("reviewer"));
+    assert_eq!(outcome.depth, 1);
+    assert_eq!(
+        outcome.final_output.as_deref(),
+        Some("Initial subagent findings.")
+    );
+
+    // Steering a completed agent run spawns a follow-up subagent run carrying prior output.
+    let steer_res = sup
+        .steer(&id, "Also check error handling".into())
+        .await
+        .unwrap();
+    let follow_up_id = match steer_res {
+        SteerOutcome::SpawnedFollowUp {
+            parent_id,
+            follow_up_id,
+        } => {
+            assert_eq!(parent_id, id);
+            follow_up_id
+        }
+        other => panic!("expected SpawnedFollowUp, got {other:?}"),
+    };
+    let follow_outcome = sup
+        .wait_result(&follow_up_id, Some(Duration::from_secs(15)))
+        .await
+        .unwrap();
+    assert_eq!(follow_outcome.status, RunStatus::Completed);
+    assert_eq!(
+        follow_outcome.final_output.as_deref(),
+        Some("Follow-up subagent findings.")
+    );
+
+    let captured = server.captured_request_bodies().await;
+    assert!(captured.len() >= 2);
+    assert!(captured[0].contains("code reviewer"));
+    let last_body = captured.last().unwrap();
+    assert!(last_body.contains("Initial subagent findings."));
+    assert!(last_body.contains("Also check error handling"));
+}
+
+#[tokio::test]
+async fn steer_queue_refuses_overflow_without_dropping_oldest_guidance() {
+    let sup = RunSupervisor::new();
+    let proceed = Arc::new(tokio::sync::Notify::new());
+    let proceed_c = Arc::clone(&proceed);
+    let captured = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let captured_c = Arc::clone(&captured);
+
+    let id = sup
+        .spawn_controlled("bounded-steer".into(), |gate| async move {
+            proceed_c.notified().await;
+            *captured_c.lock() = gate.take_steering_messages();
+            Ok(())
+        })
+        .await;
+
+    for idx in 0..100 {
+        let out = sup.steer(&id, format!("msg-{idx}")).await.unwrap();
+        assert_eq!(
+            out,
+            SteerOutcome::Queued {
+                id,
+                queue_len: idx + 1
+            }
+        );
+    }
+
+    let overflow_err = sup
+        .steer(&id, "msg-100-overflow".into())
+        .await
+        .expect_err("101st queued steering message must fail rather than drop msg-0");
+    assert!(
+        overflow_err.to_string().contains("steering queue is full"),
+        "{overflow_err}"
+    );
+
+    proceed.notify_one();
+    let _ = sup
+        .wait_result(&id, Some(Duration::from_secs(2)))
+        .await
+        .unwrap();
+    let msgs = captured.lock().clone();
+    assert_eq!(msgs.len(), 100);
+    assert_eq!(msgs.first().map(String::as_str), Some("msg-0"));
+    assert_eq!(msgs.last().map(String::as_str), Some("msg-99"));
+}

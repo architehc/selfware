@@ -2047,3 +2047,72 @@ fn a_shrink_rebases_the_summary_backoff_to_the_smaller_history() {
     let reason = capped.summary_skip_reason(&trimmed, None).unwrap();
     assert!(reason.contains("disabled"), "{reason}");
 }
+
+#[tokio::test]
+async fn compress_with_task_preserves_long_messages_within_budget_and_scales_head_tail() {
+    let server = crate::testing::mock_api::MockLlmServer::builder()
+        .with_response("FILES READ:\n- src/demo.rs: verified tail symbol")
+        .build()
+        .await;
+    let mut config = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+    config.context_length = 65_536;
+    let client = crate::api::ApiClient::new(&config).unwrap();
+
+    let long_file_content = format!(
+        "fn header_fn() {{}}\n{}\nfn tail_marker_fn_999() -> bool {{ true }}",
+        "// body padding line\n".repeat(80)
+    );
+    assert!(long_file_content.chars().count() > 1_500);
+
+    let mut messages = vec![Message::system("System prompt")];
+    messages.push(Message::user("Read src/demo.rs"));
+    messages.push(Message::assistant(&long_file_content));
+    for i in 0..8 {
+        messages.push(Message::user(format!("Follow-up {i}")));
+        messages.push(Message::assistant(format!("Reply {i}")));
+    }
+
+    let compressor = ContextCompressor::new(48_000);
+    compressor
+        .compress_with_task(&client, &messages, Some("Read src/demo.rs"))
+        .await
+        .unwrap();
+
+    let captured = server.captured_request_bodies().await;
+    server.stop().await;
+    let body: serde_json::Value = serde_json::from_str(&captured[0]).unwrap();
+    let user_prompt = body["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        user_prompt.contains("tail_marker_fn_999"),
+        "Stage-2 summarizer must receive >500-char content untruncated when within budget"
+    );
+
+    // Proportional shrinking when total tokens exceed budget still keeps head+tail.
+    let huge = vec![Message::assistant(format!(
+        "HEAD_SENTINEL\n{}\nTAIL_ERROR_SENTINEL",
+        "🦀 padding ".repeat(4_000)
+    ))];
+    let (formatted, was_truncated) =
+        crate::agent::context::format_messages_for_summarizer_with_meta(&huge, 600);
+    assert!(was_truncated);
+    assert!(formatted.contains("HEAD_SENTINEL"));
+    assert!(formatted.contains("TAIL_ERROR_SENTINEL"));
+    assert!(
+        crate::token_count::estimate_content_tokens(&formatted) <= 700,
+        "formatted output should obey proportional token budget"
+    );
+
+    // Many messages under a tight budget must still stay inside `summarizer_input_budget`
+    // (no `min_per_msg * n > budget` overflow).
+    let many: Vec<Message> = (0..80)
+        .map(|i| Message::user(format!("msg {i}: {}", "word ".repeat(200))))
+        .collect();
+    let (many_rendered, many_truncated) =
+        crate::agent::context::format_messages_for_summarizer_with_meta(&many, 2_048);
+    assert!(many_truncated);
+    let measured_many = crate::token_count::estimate_content_tokens(&many_rendered);
+    assert!(
+        measured_many <= 2_250,
+        "80-message summarizer prompt must obey 2048-token budget (got {measured_many})"
+    );
+}

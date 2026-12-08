@@ -57,7 +57,10 @@ use serde_json::{Map, Value};
 use super::compute_backend::{
     ComputeBackendKind, ComputeDevicePreference, GpuComputeExecutor, GpuMatvecJob,
 };
-use super::gguf_loader::{GgufArray, GgufModelFile, GgufTokenizer, GgufValue};
+use super::gguf_loader::{
+    sample_logits_with_scratch, GgufArray, GgufModelFile, GgufTokenizer, GgufValue,
+    IncrementalTokenState, SamplingScratch, SplitMix64,
+};
 use super::gguf_preflight::GgmlType;
 use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::hardware_probe::probe_hardware;
@@ -66,15 +69,16 @@ use super::k_quants::{
     Q8_0Activation,
 };
 use super::kv_cache::{
-    resolve_auto_kv_plan, KvCache, KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint,
-    PagedKvLayer, ShortConvState,
+    fwht_normalized_inplace_simd, measured_available_ram_mb_for_auto_kv,
+    resolve_auto_kv_plan_with_provenance, KvCache, KvCacheStats, KvLayerSpec, KvPrecision,
+    KvPrefixCheckpoint, PagedKvLayer, ShortConvState,
 };
 use super::moe_residency::{ExpertKey, MoeResidencyPlanner, ResidencyTelemetry};
 use super::native_gemma3::{NativeGenOptions, NativeGenResult};
 use super::native_server::{NativeCausalModel, NativeChatMessage, NativeStreamResult};
 use super::quant_kernels::{
-    detect_cpu_isa, dot_f32_slice, fwht_normalized_inplace, rms_norm_inplace, rms_norm_into,
-    rms_norm_unweighted_inplace, rms_norm_unweighted_into, scale_f32_slice, CpuIsa,
+    detect_cpu_isa, dot_f32_slice, rms_norm_inplace, rms_norm_into, rms_norm_unweighted_inplace,
+    rms_norm_unweighted_into, scale_f32_slice, CpuIsa,
 };
 use super::EngineKind;
 
@@ -1274,6 +1278,65 @@ impl Drop for MatvecPool {
 // Pre-Allocated Zero-Allocation Forward-Pass Scratch Buffers
 // ============================================================================
 
+/// Reusable pre-allocated stack of block vectors avoiding per-token/per-pass
+/// `Vec<f32>` heap allocations and drops in Attention Residuals & Loop Control.
+struct ReusableBlockStack {
+    blocks: Vec<Vec<f32>>,
+    len: usize,
+    dim: usize,
+}
+
+impl ReusableBlockStack {
+    fn new(cap: usize, dim: usize) -> Self {
+        Self {
+            blocks: (0..cap).map(|_| vec![0.0f32; dim]).collect(),
+            len: 0,
+            dim,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Vec<f32>] {
+        &self.blocks[..self.len]
+    }
+
+    #[inline]
+    fn push_slot_mut(&mut self) -> &mut [f32] {
+        if self.len == self.blocks.len() {
+            self.blocks.push(vec![0.0f32; self.dim]);
+        }
+        let idx = self.len;
+        self.len += 1;
+        &mut self.blocks[idx]
+    }
+
+    #[inline]
+    fn copy_from(&mut self, other: &Self) {
+        self.len = 0;
+        for blk in other.as_slice() {
+            self.push_slot_mut().copy_from_slice(blk);
+        }
+    }
+
+    #[inline]
+    fn copy_rev_from(&mut self, slice: &[Vec<f32>]) {
+        self.len = 0;
+        for blk in slice.iter().rev() {
+            self.push_slot_mut().copy_from_slice(blk);
+        }
+    }
+}
+
 struct ScratchBuffers {
     x: Vec<f32>,
     inp_sa: Vec<f32>,
@@ -1281,11 +1344,11 @@ struct ScratchBuffers {
     prelude_x: Vec<f32>,
     /// Pre-normalized block states `[norm(b_0), norm(b_1), ...]` pushed on each
     /// `ip % attn_res_block_size == 0` boundary.
-    norm_blocks: Vec<Vec<f32>>,
-    prelude_norm_blocks: Vec<Vec<f32>>,
+    norm_blocks: ReusableBlockStack,
+    prelude_norm_blocks: ReusableBlockStack,
     /// Normalized bank states for the current loop pass (`pass > 0`):
     /// `[norm(bank[last]), ..., norm(bank[0]), norm(bank_out)]`.
-    bank_norm_states: Vec<Vec<f32>>,
+    bank_norm_states: ReusableBlockStack,
     norm_cur: Vec<f32>,
     mix_scores: Vec<f32>,
     inputs_q: Vec<f32>,
@@ -1332,6 +1395,7 @@ struct ScratchBuffers {
     act_q8: Q8_0Activation,
     // Final unpadded vocabulary logits
     logits: Vec<f32>,
+    sampling: SamplingScratch,
 }
 
 impl ScratchBuffers {
@@ -1363,9 +1427,9 @@ impl ScratchBuffers {
             inp_sa: vec![0.0f32; cfg.n_embd],
             ffn_inp: vec![0.0f32; cfg.n_embd],
             prelude_x: vec![0.0f32; cfg.n_embd],
-            norm_blocks: Vec::with_capacity(max_blocks),
-            prelude_norm_blocks: Vec::with_capacity(max_blocks),
-            bank_norm_states: Vec::with_capacity(max_blocks),
+            norm_blocks: ReusableBlockStack::new(max_blocks, cfg.n_embd),
+            prelude_norm_blocks: ReusableBlockStack::new(max_blocks, cfg.n_embd),
+            bank_norm_states: ReusableBlockStack::new(max_blocks, cfg.n_embd),
             norm_cur: vec![0.0f32; cfg.n_embd],
             mix_scores: vec![0.0f32; max_blocks],
             inputs_q: vec![0.0f32; cfg.n_embd],
@@ -1407,6 +1471,7 @@ impl ScratchBuffers {
             active_experts: Vec::with_capacity(cfg.n_slot * max_expert_used),
             act_q8,
             logits: vec![0.0f32; cfg.vocab_size_unpadded],
+            sampling: SamplingScratch::new(),
         })
     }
 }
@@ -1587,7 +1652,8 @@ fn metal_range_within_single_chunk(
 /// format compiled for `gpu`, and is addressable in a single GPU buffer slice.
 #[inline]
 fn gpu_matrix_eligible(gpu: &GpuComputeExecutor, mat: &MatrixRef) -> bool {
-    if !gpu.supports_qtype(mat.qtype)
+    if gpu.has_runtime_fallback()
+        || !gpu.supports_qtype(mat.qtype)
         || mat.out_rows.saturating_mul(mat.in_cols) < GPU_MIN_MATVEC_OPS
     {
         return false;
@@ -1912,9 +1978,9 @@ struct PrefillBatchScratch {
     inp_sa: Vec<f32>,
     ffn_inp: Vec<f32>,
     prelude_x: Vec<f32>,
-    norm_blocks: Vec<Vec<Vec<f32>>>,
-    prelude_norm_blocks: Vec<Vec<Vec<f32>>>,
-    bank_norm_states: Vec<Vec<Vec<f32>>>,
+    norm_blocks: Vec<ReusableBlockStack>,
+    prelude_norm_blocks: Vec<ReusableBlockStack>,
+    bank_norm_states: Vec<ReusableBlockStack>,
     messages: Vec<[Vec<f32>; LOOP_CTRL_COUNT]>,
     inputs_q: Vec<f32>,
     inputs_k: Vec<f32>,
@@ -1961,13 +2027,13 @@ impl PrefillBatchScratch {
             ffn_inp: vec![0.0f32; max_batch * n_embd],
             prelude_x: vec![0.0f32; max_batch * n_embd],
             norm_blocks: (0..max_batch)
-                .map(|_| Vec::with_capacity(max_blocks))
+                .map(|_| ReusableBlockStack::new(max_blocks, n_embd))
                 .collect(),
             prelude_norm_blocks: (0..max_batch)
-                .map(|_| Vec::with_capacity(max_blocks))
+                .map(|_| ReusableBlockStack::new(max_blocks, n_embd))
                 .collect(),
             bank_norm_states: (0..max_batch)
-                .map(|_| Vec::with_capacity(max_blocks))
+                .map(|_| ReusableBlockStack::new(max_blocks, n_embd))
                 .collect(),
             messages: (0..max_batch)
                 .map(|_| core::array::from_fn(|_| vec![0.0f32; n_embd]))
@@ -2026,6 +2092,7 @@ pub struct NativeInkling2Engine {
     /// `true` iff `self.gpu` is `Some` AND at least one loaded projection
     /// passes GPU dispatch eligibility (ensuring honest `compute_backend()`).
     has_gpu_eligible_projection: bool,
+    gpu_runtime_fallback: AtomicBool,
     model_id: String,
     config: Inkling2Config,
     tokenizer: GgufTokenizer,
@@ -2048,6 +2115,7 @@ pub struct NativeInkling2Engine {
     /// Exact token IDs currently materialized in `self.kv_cache`.
     /// Invariant: `self.cached_prompt_tokens.len() == self.kv_cache.seq_len()`.
     cached_prompt_tokens: Vec<u32>,
+    token_cache: IncrementalTokenState,
     /// Bounded lossless KV + ShortConv checkpoints at turn/prefix boundaries
     /// (sorted by ascending `seq_len`).
     prefix_checkpoints: Vec<KvPrefixCheckpoint>,
@@ -2071,6 +2139,15 @@ impl NativeInkling2Engine {
         max_context: usize,
         kv_precision: Option<KvPrecision>,
     ) -> Result<Self> {
+        Self::load_with_kv_opts(path, max_context, kv_precision, false)
+    }
+
+    pub fn load_with_kv_opts(
+        path: &Path,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        context_explicit: bool,
+    ) -> Result<Self> {
         let gguf = GgufModelFile::open(path)?;
         let model_id = gguf
             .kv_str("general.name")
@@ -2085,7 +2162,7 @@ impl NativeInkling2Engine {
                     .map(str::to_string)
             })
             .unwrap_or_else(|| "inkling2_loop".to_string());
-        Self::from_gguf_with_kv(gguf, max_context, kv_precision, model_id)
+        Self::from_gguf_with_kv_opts(gguf, max_context, kv_precision, model_id, context_explicit)
     }
 
     /// Build a [`NativeInkling2Engine`] from an already-parsed [`GgufModelFile`]
@@ -2105,19 +2182,38 @@ impl NativeInkling2Engine {
     /// explicit `model_id`.
     ///
     /// When `kv_precision` is `None`, queries [`probe_hardware`] and
-    /// [`resolve_auto_kv_plan`] so ample-RAM hosts pick [`KvPrecision::Q8_0`]
-    /// while tight low-RAM hosts gracefully stream cold MoE experts over
-    /// demand-paged `mmap` and compress KV pages with
-    /// [`KvPrecision::RotatedQ4_0`].
+    /// [`resolve_auto_kv_plan_with_provenance`] so ample-RAM hosts pick
+    /// [`KvPrecision::Q8_0`] while tight low-RAM hosts gracefully stream cold
+    /// MoE experts over demand-paged `mmap` and compress KV pages with
+    /// [`KvPrecision::RotatedQ4_0`] (unless `context_explicit` is `true` and
+    /// context must shrink).
     pub fn from_gguf_with_kv(
         gguf: GgufModelFile,
         max_context: usize,
         kv_precision: Option<KvPrecision>,
         model_id: String,
     ) -> Result<Self> {
-        Self::from_gguf_with_kv_and_device(gguf, max_context, kv_precision, model_id, None)
+        Self::from_gguf_with_kv_opts(gguf, max_context, kv_precision, model_id, false)
     }
 
+    pub fn from_gguf_with_kv_opts(
+        gguf: GgufModelFile,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        model_id: String,
+        context_explicit: bool,
+    ) -> Result<Self> {
+        Self::from_gguf_with_kv_and_device_inner(
+            gguf,
+            max_context,
+            kv_precision,
+            model_id,
+            None,
+            context_explicit,
+        )
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn from_gguf_with_kv_and_device(
         gguf: GgufModelFile,
         max_context: usize,
@@ -2125,7 +2221,39 @@ impl NativeInkling2Engine {
         model_id: String,
         device_override: Option<ComputeDevicePreference>,
     ) -> Result<Self> {
+        Self::from_gguf_with_kv_and_device_inner(
+            gguf,
+            max_context,
+            kv_precision,
+            model_id,
+            device_override,
+            false,
+        )
+    }
+
+    fn from_gguf_with_kv_and_device_inner(
+        gguf: GgufModelFile,
+        max_context: usize,
+        kv_precision: Option<KvPrecision>,
+        model_id: String,
+        device_override: Option<ComputeDevicePreference>,
+        context_explicit: bool,
+    ) -> Result<Self> {
         let mut config = Inkling2Config::from_gguf(&gguf, max_context)?;
+        if max_context > config.context_length_train {
+            if context_explicit {
+                bail!(
+                    "Explicitly configured context_length ({max_context}) exceeds model GGUF training context ({}) — pass `--ctx-size <= {}` or remove the explicit override",
+                    config.context_length_train,
+                    config.context_length_train,
+                );
+            }
+            tracing::warn!(
+                requested_context = max_context,
+                effective_context = config.context_length_train,
+                "Clamping unpinned context window to model GGUF training context"
+            );
+        }
         let tokenizer = gguf.load_tokenizer()?;
         ensure!(
             tokenizer.vocab_size() == config.vocab_size_unpadded,
@@ -2494,26 +2622,20 @@ impl NativeInkling2Engine {
         }
 
         let hw = probe_hardware();
-        let avail_mb = if hw.ram_available_measured && hw.ram_available_mb > 0 {
-            hw.ram_available_mb
-        } else if hw.ram_total_mb > 0 {
-            hw.ram_total_mb / 2
-        } else {
-            4096
-        };
-
         let (chosen_precision, effective_context) = match kv_precision {
             Some(explicit) => (explicit, config.max_context),
             None => {
+                let avail_mb = measured_available_ram_mb_for_auto_kv(&hw)?;
                 let weight_bytes = gguf.file_len() as u64;
-                let auto = resolve_auto_kv_plan(
+                let auto = resolve_auto_kv_plan_with_provenance(
                     avail_mb,
                     weight_bytes,
                     gguf.is_mmap(),
                     &layer_specs,
                     config.max_context,
+                    context_explicit,
                 )?;
-                if auto.mmap_streaming_fallback {
+                if auto.mmap_streaming_fallback || auto.effective_context < config.max_context {
                     tracing::warn!("Inkling-2 native KV auto-sizing: {}", auto.reason);
                 }
                 (auto.precision, auto.effective_context)
@@ -2522,11 +2644,13 @@ impl NativeInkling2Engine {
         config.max_context = effective_context;
         let kv_cache = KvCache::new(layer_specs, config.max_context, chosen_precision)?;
 
-        // Initialize honest CPU-only MoE residency tracker (vram_budget = 0).
+        // Initialize honest CPU-only MoE residency tracker (vram_budget = 0; never
+        // feed an unmeasured or invented RAM budget into MoE residency).
         let total_expert_units = (config.n_phys * config.n_expert).max(1) as u64;
         let avg_expert_bytes = (total_moe_expert_bytes / total_expert_units).max(1);
         let non_moe_bytes = (gguf.file_len() as u64).saturating_sub(total_moe_expert_bytes);
-        let avail_bytes = avail_mb.saturating_mul(1024 * 1024);
+        let residency_avail_mb = measured_available_ram_mb_for_auto_kv(&hw).unwrap_or(0);
+        let avail_bytes = residency_avail_mb.saturating_mul(1024 * 1024);
         let ram_budget_bytes = avail_bytes
             .saturating_sub(non_moe_bytes)
             .saturating_sub(512 * 1024 * 1024);
@@ -2622,6 +2746,7 @@ impl NativeInkling2Engine {
             gpu,
             gguf,
             has_gpu_eligible_projection,
+            gpu_runtime_fallback: AtomicBool::new(false),
             model_id: resolved_model_id,
             config,
             tokenizer,
@@ -2637,6 +2762,7 @@ impl NativeInkling2Engine {
             user_msg_token_id,
             kv_cache,
             cached_prompt_tokens: Vec::new(),
+            token_cache: IncrementalTokenState::default(),
             prefix_checkpoints: Vec::new(),
             residency,
             scratch,
@@ -2663,9 +2789,14 @@ impl NativeInkling2Engine {
     /// a GPU executor is open AND at least one loaded projection passes GPU
     /// dispatch eligibility; otherwise honestly reports [`ComputeBackendKind::CpuSimd`].
     pub fn compute_backend(&self) -> ComputeBackendKind {
+        if self.gpu_runtime_fallback.load(Ordering::Acquire) {
+            return ComputeBackendKind::CpuSimd;
+        }
         if self.has_gpu_eligible_projection {
             if let Some(gpu) = self.gpu.as_ref() {
-                return gpu.kind();
+                if !gpu.has_runtime_fallback() {
+                    return gpu.kind();
+                }
             }
         }
         ComputeBackendKind::CpuSimd
@@ -2715,6 +2846,7 @@ impl NativeInkling2Engine {
         self.kv_cache.clear();
         self.kv_cache.shrink_to_fit();
         self.cached_prompt_tokens.clear();
+        self.token_cache.clear();
         self.prefix_checkpoints.clear();
     }
 
@@ -2783,6 +2915,7 @@ impl NativeInkling2Engine {
             self.cached_prompt_tokens.push(token_id);
         } else {
             self.cached_prompt_tokens.clear();
+            self.token_cache.clear();
             self.prefix_checkpoints.clear();
         }
         Ok(&self.scratch.logits)
@@ -2868,7 +3001,19 @@ impl NativeInkling2Engine {
         reuse_prefix: bool,
         on_piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(NativeStreamResult, bool, usize)> {
-        let prompt_ids = self.tokenizer.encode(prompt);
+        let (prompt_ids, new_token_cache) = if reuse_prefix {
+            let prev = if !self.cached_prompt_tokens.is_empty()
+                && !self.token_cache.prompt_text.is_empty()
+            {
+                Some((&self.token_cache, self.cached_prompt_tokens.as_slice()))
+            } else {
+                None
+            };
+            let (ids, state, _) = self.tokenizer.encode_incremental(prompt, prev);
+            (ids, Some(state))
+        } else {
+            (self.tokenizer.encode(prompt), None)
+        };
         ensure!(!prompt_ids.is_empty(), "prompt encoded to zero tokens");
         ensure!(
             prompt_ids.len() <= self.config.max_context,
@@ -2995,6 +3140,9 @@ impl NativeInkling2Engine {
             self.cached_prompt_tokens.extend_from_slice(&prompt_ids);
             debug_assert_eq!(self.cached_prompt_tokens.len(), self.kv_cache.seq_len());
         }
+        if let Some(state) = new_token_cache {
+            self.token_cache = state;
+        }
 
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         let prefilled_tokens = prompt_tokens.saturating_sub(reused_tokens);
@@ -3028,12 +3176,13 @@ impl NativeInkling2Engine {
             tok.is_eog(id) || extra.contains(&id)
         };
 
-        let mut next_tok = sample_logits(
+        let mut next_tok = sample_logits_with_scratch(
             &self.scratch.logits,
             opts.temperature,
             opts.top_k,
             opts.top_p,
             &mut rng,
+            &mut self.scratch.sampling,
         );
         let mut pos = prompt_tokens;
         let mut decoded_bytes: Vec<u8> = Vec::with_capacity(opts.max_tokens * 4);
@@ -3070,12 +3219,13 @@ impl NativeInkling2Engine {
             debug_assert_eq!(self.cached_prompt_tokens.len(), self.kv_cache.seq_len());
             decode_steps += 1;
             pos += 1;
-            next_tok = sample_logits(
+            next_tok = sample_logits_with_scratch(
                 &self.scratch.logits,
                 opts.temperature,
                 opts.top_k,
                 opts.top_p,
                 &mut rng,
+                &mut self.scratch.sampling,
             );
         }
 
@@ -3134,7 +3284,6 @@ impl NativeInkling2Engine {
             self.config.max_context
         );
 
-        let n_embd = self.config.n_embd;
         let rms_eps = self.config.rms_eps;
         let core_start = self.config.core_start;
         let core_end = self.config.core_end;
@@ -3164,10 +3313,9 @@ impl NativeInkling2Engine {
 
         // Save prelude state before executing `n_passes` over `[core_start, core_end)`.
         self.scratch.prelude_x.copy_from_slice(&self.scratch.x);
-        self.scratch.prelude_norm_blocks.clear();
-        for blk in &self.scratch.norm_blocks {
-            self.scratch.prelude_norm_blocks.push(blk.clone());
-        }
+        self.scratch
+            .prelude_norm_blocks
+            .copy_from(&self.scratch.norm_blocks);
         let prelude_block_count = self.scratch.prelude_norm_blocks.len();
 
         // 3. Looped core passes (`pass = 0..n_passes`).
@@ -3176,21 +3324,21 @@ impl NativeInkling2Engine {
                 // Build normalized bank from previous pass:
                 // `bank = blocks[prelude_blocks.len() + 1 ..]` (reversed to match `mix_stack`)
                 // followed by `norm(bank_out)` (`cur` at end of previous pass).
-                self.scratch.bank_norm_states.clear();
                 let bank_start = prelude_block_count + 1;
-                for blk in self.scratch.norm_blocks[bank_start..].iter().rev() {
-                    self.scratch.bank_norm_states.push(blk.clone());
-                }
-                let mut norm_bank_out = vec![0.0f32; n_embd];
-                rms_norm_unweighted_into(&self.scratch.x, MIX_AND_CTRL_RMS_EPS, &mut norm_bank_out);
-                self.scratch.bank_norm_states.push(norm_bank_out);
+                self.scratch
+                    .bank_norm_states
+                    .copy_rev_from(&self.scratch.norm_blocks.as_slice()[bank_start..]);
+                rms_norm_unweighted_into(
+                    &self.scratch.x,
+                    MIX_AND_CTRL_RMS_EPS,
+                    self.scratch.bank_norm_states.push_slot_mut(),
+                );
 
                 // Reset stream and block stack to prelude output.
                 self.scratch.x.copy_from_slice(&self.scratch.prelude_x);
-                self.scratch.norm_blocks.clear();
-                for blk in &self.scratch.prelude_norm_blocks {
-                    self.scratch.norm_blocks.push(blk.clone());
-                }
+                self.scratch
+                    .norm_blocks
+                    .copy_from(&self.scratch.prelude_norm_blocks);
             }
 
             for ip in core_start..core_end {
@@ -3226,7 +3374,7 @@ impl NativeInkling2Engine {
                 &mut self.scratch.norm_cur,
             );
             mix_normalized_into(
-                &self.scratch.norm_blocks,
+                self.scratch.norm_blocks.as_slice(),
                 &self.scratch.norm_cur,
                 &self.output_res_query,
                 &mut self.scratch.mix_scores,
@@ -3256,6 +3404,9 @@ impl NativeInkling2Engine {
                 ) {
                     Ok(()) => gpu_out_done = true,
                     Err(err) => {
+                        gpu.latch_runtime_fallback();
+                        self.gpu_runtime_fallback.store(true, Ordering::Release);
+                        self.has_gpu_eligible_projection = false;
                         tracing::warn!(
                             error = %err,
                             "Inkling-2 GPU output.weight dispatch failed; falling back to CPU"
@@ -3420,10 +3571,7 @@ impl NativeInkling2Engine {
         bscratch.prelude_x[..batch_size * n_embd]
             .copy_from_slice(&bscratch.x[..batch_size * n_embd]);
         for t in 0..batch_size {
-            bscratch.prelude_norm_blocks[t].clear();
-            for blk in &bscratch.norm_blocks[t] {
-                bscratch.prelude_norm_blocks[t].push(blk.clone());
-            }
+            bscratch.prelude_norm_blocks[t].copy_from(&bscratch.norm_blocks[t]);
         }
         let prelude_block_count = bscratch.prelude_norm_blocks[0].len();
 
@@ -3432,22 +3580,15 @@ impl NativeInkling2Engine {
             if pass > 0 {
                 let bank_start = prelude_block_count + 1;
                 for t in 0..batch_size {
-                    bscratch.bank_norm_states[t].clear();
-                    for blk in bscratch.norm_blocks[t][bank_start..].iter().rev() {
-                        bscratch.bank_norm_states[t].push(blk.clone());
-                    }
-                    let mut norm_bank_out = vec![0.0f32; n_embd];
+                    bscratch.bank_norm_states[t]
+                        .copy_rev_from(&bscratch.norm_blocks[t].as_slice()[bank_start..]);
                     rms_norm_unweighted_into(
                         &bscratch.x[t * n_embd..(t + 1) * n_embd],
                         MIX_AND_CTRL_RMS_EPS,
-                        &mut norm_bank_out,
+                        bscratch.bank_norm_states[t].push_slot_mut(),
                     );
-                    bscratch.bank_norm_states[t].push(norm_bank_out);
 
-                    bscratch.norm_blocks[t].clear();
-                    for blk in &bscratch.prelude_norm_blocks[t] {
-                        bscratch.norm_blocks[t].push(blk.clone());
-                    }
+                    bscratch.norm_blocks[t].copy_from(&bscratch.prelude_norm_blocks[t]);
                 }
                 bscratch.x[..batch_size * n_embd]
                     .copy_from_slice(&bscratch.prelude_x[..batch_size * n_embd]);
@@ -3500,7 +3641,7 @@ impl NativeInkling2Engine {
             let x_last = &bscratch.x[last * n_embd..(last + 1) * n_embd];
             rms_norm_unweighted_into(x_last, MIX_AND_CTRL_RMS_EPS, &mut self.scratch.norm_cur);
             mix_normalized_into(
-                &bscratch.norm_blocks[last],
+                bscratch.norm_blocks[last].as_slice(),
                 &self.scratch.norm_cur,
                 &self.output_res_query,
                 &mut self.scratch.mix_scores,
@@ -3530,6 +3671,9 @@ impl NativeInkling2Engine {
                 ) {
                     Ok(()) => gpu_out_done = true,
                     Err(err) => {
+                        gpu.latch_runtime_fallback();
+                        self.gpu_runtime_fallback.store(true, Ordering::Release);
+                        self.has_gpu_eligible_projection = false;
                         tracing::warn!(
                             error = %err,
                             "Inkling-2 GPU output.weight dispatch failed during batched prefill; falling back to CPU"
@@ -3612,7 +3756,7 @@ impl NativeInkling2Engine {
                 for ctrl in 0..LOOP_CTRL_COUNT {
                     let query = &loop_w.msg_query[ctrl * n_embd..(ctrl + 1) * n_embd];
                     mix_prestacked_into(
-                        &bscratch.bank_norm_states[t],
+                        bscratch.bank_norm_states[t].as_slice(),
                         query,
                         &mut self.scratch.mix_scores,
                         &mut bscratch.messages[t][ctrl],
@@ -3629,7 +3773,7 @@ impl NativeInkling2Engine {
                 rms_norm_unweighted_into(x_t, MIX_AND_CTRL_RMS_EPS, &mut self.scratch.norm_cur);
                 if is_swa {
                     mix_normalized_into(
-                        &bscratch.norm_blocks[t],
+                        bscratch.norm_blocks[t].as_slice(),
                         &self.scratch.norm_cur,
                         res_q,
                         &mut self.scratch.mix_scores,
@@ -3644,7 +3788,7 @@ impl NativeInkling2Engine {
                     }
                 } else {
                     mix_normalized_into(
-                        &bscratch.norm_blocks[t],
+                        bscratch.norm_blocks[t].as_slice(),
                         &self.scratch.norm_cur,
                         &res_q[0..n_embd],
                         &mut self.scratch.mix_scores,
@@ -3652,7 +3796,7 @@ impl NativeInkling2Engine {
                         isa,
                     );
                     mix_normalized_into(
-                        &bscratch.norm_blocks[t],
+                        bscratch.norm_blocks[t].as_slice(),
                         &self.scratch.norm_cur,
                         &res_q[n_embd..2 * n_embd],
                         &mut self.scratch.mix_scores,
@@ -3660,7 +3804,7 @@ impl NativeInkling2Engine {
                         isa,
                     );
                     mix_normalized_into(
-                        &bscratch.norm_blocks[t],
+                        bscratch.norm_blocks[t].as_slice(),
                         &self.scratch.norm_cur,
                         &res_q[2 * n_embd..3 * n_embd],
                         &mut self.scratch.mix_scores,
@@ -3960,6 +4104,11 @@ impl NativeInkling2Engine {
                         Ok(())
                     })();
                     if let Err(err) = metal_res {
+                        if let Some(gpu) = &self.gpu {
+                            gpu.latch_runtime_fallback();
+                        }
+                        self.gpu_runtime_fallback.store(true, Ordering::Release);
+                        self.has_gpu_eligible_projection = false;
                         tracing::warn!(
                             error = %err,
                             layer = ip,
@@ -4247,13 +4396,11 @@ impl NativeInkling2Engine {
         for t in 0..batch_size {
             let range = t * n_embd..(t + 1) * n_embd;
             if ip.is_multiple_of(block_size) {
-                let mut norm_inp_sa = vec![0.0f32; n_embd];
                 rms_norm_unweighted_into(
                     &bscratch.inp_sa[range.clone()],
                     MIX_AND_CTRL_RMS_EPS,
-                    &mut norm_inp_sa,
+                    bscratch.norm_blocks[t].push_slot_mut(),
                 );
-                bscratch.norm_blocks[t].push(norm_inp_sa);
                 bscratch.x[range.clone()].copy_from_slice(&bscratch.proj[range.clone()]);
             } else {
                 for ((dst, &prev), &delta) in bscratch.x[range.clone()]
@@ -4272,7 +4419,7 @@ impl NativeInkling2Engine {
                 &mut self.scratch.norm_cur,
             );
             mix_normalized_into(
-                &bscratch.norm_blocks[t],
+                bscratch.norm_blocks[t].as_slice(),
                 &self.scratch.norm_cur,
                 &layer.ffn_res_query,
                 &mut self.scratch.mix_scores,
@@ -4541,7 +4688,7 @@ impl NativeInkling2Engine {
             for ctrl in 0..LOOP_CTRL_COUNT {
                 let query = &loop_w.msg_query[ctrl * n_embd..(ctrl + 1) * n_embd];
                 mix_prestacked_into(
-                    &self.scratch.bank_norm_states,
+                    self.scratch.bank_norm_states.as_slice(),
                     query,
                     &mut self.scratch.mix_scores,
                     &mut self.scratch.messages[ctrl],
@@ -4559,7 +4706,7 @@ impl NativeInkling2Engine {
             );
             if is_swa {
                 mix_normalized_into(
-                    &self.scratch.norm_blocks,
+                    self.scratch.norm_blocks.as_slice(),
                     &self.scratch.norm_cur,
                     res_q,
                     &mut self.scratch.mix_scores,
@@ -4576,7 +4723,7 @@ impl NativeInkling2Engine {
                 }
             } else {
                 mix_normalized_into(
-                    &self.scratch.norm_blocks,
+                    self.scratch.norm_blocks.as_slice(),
                     &self.scratch.norm_cur,
                     &res_q[0..n_embd],
                     &mut self.scratch.mix_scores,
@@ -4584,7 +4731,7 @@ impl NativeInkling2Engine {
                     isa,
                 );
                 mix_normalized_into(
-                    &self.scratch.norm_blocks,
+                    self.scratch.norm_blocks.as_slice(),
                     &self.scratch.norm_cur,
                     &res_q[n_embd..2 * n_embd],
                     &mut self.scratch.mix_scores,
@@ -4592,7 +4739,7 @@ impl NativeInkling2Engine {
                     isa,
                 );
                 mix_normalized_into(
-                    &self.scratch.norm_blocks,
+                    self.scratch.norm_blocks.as_slice(),
                     &self.scratch.norm_cur,
                     &res_q[2 * n_embd..3 * n_embd],
                     &mut self.scratch.mix_scores,
@@ -4717,58 +4864,81 @@ impl NativeInkling2Engine {
                 } else {
                     &self.scratch.inputs_v[..]
                 };
-                let mut jobs: Vec<GpuMatvecJob<'_>> = Vec::with_capacity(5);
+                let empty_job = || GpuMatvecJob {
+                    qtype: GgmlType::F32,
+                    byte_offset: 0,
+                    out_rows: 0,
+                    in_cols: 0,
+                    x: &[],
+                    out: &mut [],
+                };
+                let mut jobs = [
+                    empty_job(),
+                    empty_job(),
+                    empty_job(),
+                    empty_job(),
+                    empty_job(),
+                ];
+                let mut n_jobs = 0usize;
                 if use_gpu_wq {
-                    jobs.push(GpuMatvecJob {
+                    jobs[n_jobs] = GpuMatvecJob {
                         qtype: layer.wq.qtype,
                         byte_offset: layer.wq.range.start,
                         out_rows: layer.wq.out_rows,
                         in_cols: layer.wq.in_cols,
                         x: &self.scratch.inputs_q,
                         out: &mut self.scratch.q[..q_len],
-                    });
+                    };
+                    n_jobs += 1;
                 }
                 if use_gpu_gate {
-                    jobs.push(GpuMatvecJob {
+                    jobs[n_jobs] = GpuMatvecJob {
                         qtype: layer.wqkv_gate.qtype,
                         byte_offset: layer.wqkv_gate.range.start,
                         out_rows: layer.wqkv_gate.out_rows,
                         in_cols: layer.wqkv_gate.in_cols,
                         x: &self.scratch.inputs_q,
                         out: &mut self.scratch.attn_gate[..q_len],
-                    });
+                    };
+                    n_jobs += 1;
                 }
                 if use_gpu_rel {
-                    jobs.push(GpuMatvecJob {
+                    jobs[n_jobs] = GpuMatvecJob {
                         qtype: layer.attn_rel.qtype,
                         byte_offset: layer.attn_rel.range.start,
                         out_rows: layer.attn_rel.out_rows,
                         in_cols: layer.attn_rel.in_cols,
                         x: &self.scratch.inputs_q,
                         out: &mut self.scratch.r[..r_len],
-                    });
+                    };
+                    n_jobs += 1;
                 }
                 if use_gpu_wk {
-                    jobs.push(GpuMatvecJob {
+                    jobs[n_jobs] = GpuMatvecJob {
                         qtype: layer.wk.qtype,
                         byte_offset: layer.wk.range.start,
                         out_rows: layer.wk.out_rows,
                         in_cols: layer.wk.in_cols,
                         x: k_in,
                         out: &mut self.scratch.k_raw[..kv_len_ch],
-                    });
+                    };
+                    n_jobs += 1;
                 }
                 if use_gpu_wv {
-                    jobs.push(GpuMatvecJob {
+                    jobs[n_jobs] = GpuMatvecJob {
                         qtype: layer.wv.qtype,
                         byte_offset: layer.wv.range.start,
                         out_rows: layer.wv.out_rows,
                         in_cols: layer.wv.in_cols,
                         x: v_in,
                         out: &mut self.scratch.v_raw[..kv_len_ch],
-                    });
+                    };
+                    n_jobs += 1;
                 }
-                if let Err(err) = gpu.matvec_quant_batch(&mut jobs) {
+                if let Err(err) = gpu.matvec_quant_batch(&mut jobs[..n_jobs]) {
+                    gpu.latch_runtime_fallback();
+                    self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    self.has_gpu_eligible_projection = false;
                     tracing::warn!(
                         error = %err,
                         layer = ip,
@@ -5045,6 +5215,9 @@ impl NativeInkling2Engine {
             ) {
                 Ok(()) => gpu_wo_done = true,
                 Err(err) => {
+                    gpu.latch_runtime_fallback();
+                    self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    self.has_gpu_eligible_projection = false;
                     tracing::warn!(
                         error = %err,
                         layer = ip,
@@ -5085,9 +5258,11 @@ impl NativeInkling2Engine {
 
         // Attention-residual block boundary vs residual add (`ref_inkling2.cpp` lines 398-405).
         if ip.is_multiple_of(block_size) {
-            let mut norm_inp_sa = vec![0.0f32; n_embd];
-            rms_norm_unweighted_into(&self.scratch.inp_sa, MIX_AND_CTRL_RMS_EPS, &mut norm_inp_sa);
-            self.scratch.norm_blocks.push(norm_inp_sa);
+            rms_norm_unweighted_into(
+                &self.scratch.inp_sa,
+                MIX_AND_CTRL_RMS_EPS,
+                self.scratch.norm_blocks.push_slot_mut(),
+            );
             self.scratch.x.copy_from_slice(&self.scratch.proj);
         } else {
             for (dst, (&prev, &delta)) in self
@@ -5108,7 +5283,7 @@ impl NativeInkling2Engine {
             &mut self.scratch.norm_cur,
         );
         mix_normalized_into(
-            &self.scratch.norm_blocks,
+            self.scratch.norm_blocks.as_slice(),
             &self.scratch.norm_cur,
             &layer.ffn_res_query,
             &mut self.scratch.mix_scores,
@@ -5156,6 +5331,9 @@ impl NativeInkling2Engine {
             ) {
                 Ok(()) => gpu_router_done = true,
                 Err(err) => {
+                    gpu.latch_runtime_fallback();
+                    self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    self.has_gpu_eligible_projection = false;
                     tracing::warn!(
                         error = %err,
                         layer = ip,
@@ -5369,6 +5547,7 @@ fn execute_moe_token(
                         shared_expert_handled = shexp_fused;
                     }
                     Err(err) => {
+                        g.latch_runtime_fallback();
                         tracing::warn!(
                             error = %err,
                             layer = layer_idx,
@@ -5438,6 +5617,7 @@ fn execute_moe_token(
                     }
                 }
                 if let Err(err) = g.matvec_quant_batch(&mut jobs) {
+                    g.latch_runtime_fallback();
                     tracing::warn!(
                         error = %err,
                         layer = layer_idx,
@@ -5530,6 +5710,7 @@ fn execute_moe_token(
                     }
                 }
                 if let Err(err) = g.matvec_quant_batch(&mut jobs) {
+                    g.latch_runtime_fallback();
                     tracing::warn!(
                         error = %err,
                         layer = layer_idx,
@@ -5692,7 +5873,34 @@ fn cpu_matvec_batch(
     isa: CpuIsa,
     num_threads: usize,
 ) -> Result<()> {
+    const STACK_BATCH_CAP: usize = 16;
     let w = &raw_file[mat.range.clone()];
+    if batch_size <= STACK_BATCH_CAP {
+        let mut xs: [&[f32]; STACK_BATCH_CAP] = [&[]; STACK_BATCH_CAP];
+        let mut outs: [&mut [f32]; STACK_BATCH_CAP] = Default::default();
+        for (dst, chunk) in xs[..batch_size]
+            .iter_mut()
+            .zip(x_flat.chunks_exact(mat.in_cols))
+        {
+            *dst = chunk;
+        }
+        for (dst, chunk) in outs[..batch_size]
+            .iter_mut()
+            .zip(out_flat.chunks_exact_mut(mat.out_rows))
+        {
+            *dst = chunk;
+        }
+        return matvec_batch_q8_0(
+            mat.qtype,
+            w,
+            mat.out_rows,
+            mat.in_cols,
+            &xs[..batch_size],
+            &mut outs[..batch_size],
+            isa,
+            num_threads,
+        );
+    }
     let xs: Vec<&[f32]> = x_flat.chunks_exact(mat.in_cols).take(batch_size).collect();
     let mut outs: Vec<&mut [f32]> = out_flat
         .chunks_exact_mut(mat.out_rows)
@@ -5771,6 +5979,7 @@ fn dispatch_matvec_batch(
             match metal_res {
                 Ok(()) => return Ok(()),
                 Err(err) => {
+                    g.latch_runtime_fallback();
                     tracing::warn!(
                         error = %err,
                         qtype = %mat.qtype.name(),
@@ -5798,6 +6007,7 @@ fn dispatch_matvec_batch(
             match g.matvec_quant_batch(&mut jobs) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
+                    g.latch_runtime_fallback();
                     tracing::warn!(
                         error = %err,
                         backend = %g.kind(),
@@ -5871,7 +6081,7 @@ fn inkling2_flash_attention_head(
         let run_rotated = |q_rot: &mut [f32], out_rot: &mut [f32]| -> Result<()> {
             q_rot.fill(0.0);
             q_rot[..head_dim].copy_from_slice(q_head);
-            fwht_normalized_inplace(q_rot, rot_block_size)?;
+            fwht_normalized_inplace_simd(q_rot, rot_block_size, isa)?;
             out_rot.fill(0.0);
 
             for past in valid_range {
@@ -5909,7 +6119,7 @@ fn inkling2_flash_attention_head(
 
             if l_sum > 0.0 {
                 scale_f32_slice(out_rot, 1.0 / l_sum, isa);
-                fwht_normalized_inplace(out_rot, rot_block_size)?;
+                fwht_normalized_inplace_simd(out_rot, rot_block_size, isa)?;
                 out_head.copy_from_slice(&out_rot[..head_dim]);
             } else {
                 out_head.fill(0.0);
@@ -6539,32 +6749,7 @@ fn emit_utf8_chunks(
     true
 }
 
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
-        }
-    }
-
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    #[inline]
-    fn next_f32(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32) * (1.0 / ((1u64 << 24) as f32))
-    }
-}
-
+#[cfg(test)]
 fn sample_logits(
     logits: &[f32],
     temperature: f32,
@@ -6572,91 +6757,8 @@ fn sample_logits(
     top_p: f32,
     rng: &mut SplitMix64,
 ) -> u32 {
-    if temperature <= 0.0 || !temperature.is_finite() {
-        let mut best_id = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (idx, &val) in logits.iter().enumerate() {
-            if val > best_val {
-                best_val = val;
-                best_id = idx;
-            }
-        }
-        return best_id as u32;
-    }
-
-    let inv_temp = 1.0 / temperature;
-    let mut candidates: Vec<(usize, f32)> = logits
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &v)| {
-            if v.is_finite() {
-                Some((i, v * inv_temp))
-            } else {
-                None
-            }
-        })
-        .collect();
-    if candidates.is_empty() {
-        return 0;
-    }
-
-    let k = if top_k > 0 && top_k < candidates.len() {
-        top_k
-    } else {
-        candidates.len()
-    };
-    if k < candidates.len() {
-        candidates.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-        candidates.truncate(k);
-    }
-    candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-
-    let max_l = candidates[0].1;
-    let mut prob_sum = 0.0f32;
-    for (_, score) in &mut candidates {
-        let p = (*score - max_l).exp();
-        *score = p;
-        prob_sum += p;
-    }
-    if prob_sum <= 0.0 || !prob_sum.is_finite() {
-        return candidates[0].0 as u32;
-    }
-
-    let inv_sum = 1.0 / prob_sum;
-    for (_, p) in &mut candidates {
-        *p *= inv_sum;
-    }
-
-    let clamped_p = top_p.clamp(1e-6, 1.0);
-    if clamped_p < 1.0 {
-        let mut cum = 0.0f32;
-        let mut keep = 1usize;
-        for (idx, &(_, p)) in candidates.iter().enumerate() {
-            cum += p;
-            keep = idx + 1;
-            if cum >= clamped_p {
-                break;
-            }
-        }
-        candidates.truncate(keep);
-        let renorm: f32 = candidates.iter().map(|&(_, p)| p).sum();
-        if renorm > 0.0 {
-            let inv_r = 1.0 / renorm;
-            for (_, p) in &mut candidates {
-                *p *= inv_r;
-            }
-        }
-    }
-
-    let u = rng.next_f32();
-    let mut cdf = 0.0f32;
-    for &(id, p) in &candidates {
-        cdf += p;
-        if u < cdf {
-            return id as u32;
-        }
-    }
-    candidates[candidates.len() - 1].0 as u32
+    let mut scratch = SamplingScratch::new();
+    sample_logits_with_scratch(logits, temperature, top_k, top_p, rng, &mut scratch)
 }
 
 // ============================================================================
@@ -8694,7 +8796,10 @@ mod tests {
             KvPrecision::F32,
             KvPrecision::F16,
             KvPrecision::Q8_0,
+            KvPrecision::GsqQ4_0,
             KvPrecision::RotatedQ4_0,
+            KvPrecision::RotatedQ4K2V,
+            KvPrecision::RotatedQ2_0,
         ] {
             for &(head_dim, window_opt, total_tokens) in &[
                 (32usize, None, 20usize),
@@ -8798,5 +8903,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn inkling2_reusable_block_stack_and_stochastic_prefix_reuse_parity() {
+        let bytes = build_micro_inkling2_gguf(&default_micro_spec());
+        let mut warm = NativeInkling2Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(bytes.clone()).unwrap(),
+            64,
+            Some(KvPrecision::F32),
+            "micro-warm".into(),
+            Some(ComputeDevicePreference::Cpu),
+        )
+        .unwrap();
+        let mut cold = NativeInkling2Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(bytes).unwrap(),
+            64,
+            Some(KvPrecision::F32),
+            "micro-cold".into(),
+            Some(ComputeDevicePreference::Cpu),
+        )
+        .unwrap();
+
+        let p1 = "Hello world!";
+        let p2 = "Hello world! Next.";
+        let (r1, _) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut warm,
+            p1,
+            4,
+            0.75,
+            8,
+            0.9,
+            19,
+            &mut |_| true,
+        )
+        .unwrap();
+        assert!(r1.prompt_tokens > 0);
+        let samp_cap = warm.scratch.sampling.candidates.capacity();
+        assert!(samp_cap >= warm.config().vocab_size_unpadded);
+        let blk_cap = warm.scratch.norm_blocks.blocks.len();
+        let blk_ptrs: Vec<*const f32> = warm
+            .scratch
+            .norm_blocks
+            .blocks
+            .iter()
+            .map(|v| v.as_ptr())
+            .collect();
+
+        let (warm_r2, reused) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut warm,
+            p2,
+            4,
+            0.75,
+            8,
+            0.9,
+            19,
+            &mut |_| true,
+        )
+        .unwrap();
+        assert!(reused > 0);
+        assert_eq!(warm.scratch.sampling.candidates.capacity(), samp_cap);
+        assert_eq!(warm.scratch.norm_blocks.blocks.len(), blk_cap);
+        for (i, ptr) in blk_ptrs.iter().enumerate() {
+            assert_eq!(
+                warm.scratch.norm_blocks.blocks[i].as_ptr(),
+                *ptr,
+                "ReusableBlockStack must keep inner Vec backing pointers stable"
+            );
+        }
+
+        let cold_r2 =
+            NativeCausalModel::generate_streaming(&mut cold, p2, 4, 0.75, 8, 0.9, 19, &mut |_| {
+                true
+            })
+            .unwrap();
+        assert_eq!(warm_r2.token_ids, cold_r2.token_ids);
     }
 }

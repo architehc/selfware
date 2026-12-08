@@ -188,38 +188,74 @@ fn work_tree_is_checkout(root: &Path, configured_worktree: &str) -> bool {
     std::fs::canonicalize(candidate).ok().as_deref() == Some(canon_root.as_path())
 }
 
+/// Fixed non-subsection exec-capable keys overridden whenever a repository
+/// config probe fails or when quarantining untrusted code.
+const FIXED_EXEC_KEYS: &[&str] = &[
+    "diff.external",
+    "core.sshCommand",
+    "core.gitProxy",
+    "core.askPass",
+    "core.alternateRefsCommand",
+    "credential.helper",
+    "core.editor",
+    "sequence.editor",
+    "gpg.program",
+    "gpg.ssh.program",
+    "gpg.x509.program",
+    "gpg.ssh.defaultKeyCommand",
+    "interactive.diffFilter",
+    "uploadpack.packObjectsHook",
+];
+
+/// Exec-capable keys (plus `core.worktree` when it relocates the work tree
+/// outside the checkout) set in the repository's own configuration (`local`
+/// and `worktree` scope, includes followed) of the repository containing
+/// `dir`, as `(key, value)` pairs, or `Err` when `dir` is inside a repository
+/// whose configuration or index could not be enumerated.
+pub fn try_repo_exec_config(dir: &Path) -> Result<Vec<(String, String)>, String> {
+    repo_exec_config_raw(dir).map(|entries| {
+        entries
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect()
+    })
+}
+
 /// Exec-capable keys (plus `core.worktree` when it relocates the work tree
 /// outside the checkout) set in the repository's own configuration (`local`
 /// and `worktree` scope, includes followed) of the repository containing
 /// `dir`, as `(key, value)` pairs. Empty when `dir` is not in a repository
 /// or git is unavailable. Lists configuration only — `git config` runs no
 /// hook, filter or monitor.
+///
+/// Security gates (`repo_git_is_inert`, `pinned_work_tree`,
+/// `hardening_config_env`, `neutral_overrides`, `shell_git_env`,
+/// `quarantine_git_env`) call `repo_exec_config_raw` directly so probe
+/// errors fail closed instead of looking like an empty config.
 pub fn repo_exec_config(dir: &Path) -> Vec<(String, String)> {
-    repo_exec_config_raw(dir)
-        .into_iter()
-        .map(|(k, v)| {
-            (
-                k.to_string_lossy().into_owned(),
-                v.to_string_lossy().into_owned(),
-            )
-        })
-        .collect()
+    try_repo_exec_config(dir).unwrap_or_default()
 }
 
-/// Byte-exact counterpart of [`repo_exec_config`]: subsection names in
+/// Byte-exact counterpart of [`try_repo_exec_config`]: subsection names in
 /// `.git/config` are arbitrary bytes (`[diff "…"]`), and `GIT_CONFIG_KEY_<n>`
 /// must match those bytes verbatim for git to recognise the override.
-fn repo_exec_config_raw(dir: &Path) -> Vec<(OsString, OsString)> {
+/// Never caches `Err` in `CONFIG_CACHE`.
+fn repo_exec_config_raw(dir: &Path) -> Result<Vec<(OsString, OsString)>, String> {
     let key = config_cache_key(dir);
     if let Some((root, contents)) = &key {
         let cache = CONFIG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached, exec)) = cache.get(root) {
             if cached == contents {
-                return exec.clone();
+                return Ok(exec.clone());
             }
         }
     }
-    let (exec, cacheable) = repo_exec_config_raw_uncached(dir);
+    let (exec, cacheable) = repo_exec_config_raw_uncached(dir)?;
     if cacheable {
         if let Some((root, contents)) = key {
             let mut cache = CONFIG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -229,7 +265,7 @@ fn repo_exec_config_raw(dir: &Path) -> Vec<(OsString, OsString)> {
             cache.insert(root, (contents, exec.clone()));
         }
     }
-    exec
+    Ok(exec)
 }
 
 const CONFIG_CACHE_MAX: usize = 64;
@@ -271,17 +307,17 @@ fn config_cache_key(dir: &Path) -> Option<(PathBuf, DecidingFiles)> {
 /// parent descends into a dirty gitlink to inspect it, and command-line /
 /// environment config is inherited by that child `git`). Second element is
 /// whether the result is decided by `dir`'s own files alone (no gitlinks).
-fn repo_exec_config_raw_uncached(dir: &Path) -> (Vec<(OsString, OsString)>, bool) {
-    let mut out = single_repo_exec_config_raw(dir, true);
+fn repo_exec_config_raw_uncached(dir: &Path) -> Result<(Vec<(OsString, OsString)>, bool), String> {
     let Some(root) = repo_root(dir) else {
-        return (out, true);
+        return Ok((Vec::new(), false));
     };
-    let links = gitlinks(&root, &out);
+    let mut out = single_repo_exec_config_raw(dir, true)?;
+    let links = gitlinks(&root, &out)?;
     if links.is_empty() {
-        return (out, true);
+        return Ok((out, true));
     }
     for sub in links {
-        for (k, v) in single_repo_exec_config_raw(&root.join(sub), false) {
+        for (k, v) in single_repo_exec_config_raw(&root.join(sub), false)? {
             let k_lossy = k.to_string_lossy();
             if !out
                 .iter()
@@ -291,25 +327,37 @@ fn repo_exec_config_raw_uncached(dir: &Path) -> (Vec<(OsString, OsString)>, bool
             }
         }
     }
-    (out, false)
+    Ok((out, false))
 }
 
-fn single_repo_exec_config_raw(dir: &Path, include_work_tree: bool) -> Vec<(OsString, OsString)> {
+fn single_repo_exec_config_raw(
+    dir: &Path,
+    include_work_tree: bool,
+) -> Result<Vec<(OsString, OsString)>, String> {
+    let Some(root) = repo_root(dir) else {
+        return Ok(Vec::new());
+    };
+    let probe_dir = if dir.is_dir() {
+        dir
+    } else if root.is_dir() {
+        root.as_path()
+    } else {
+        dir
+    };
     let mut cmd = std::process::Command::new("git");
     crate::safety::process_env::sanitize_std_command_env(&mut cmd);
     cmd.args(["config", "--list", "--show-scope", "--includes", "-z"])
-        .current_dir(dir)
+        .current_dir(probe_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let Ok(out) = cmd.output() else {
-        return Vec::new();
-    };
+    let out = cmd
+        .output()
+        .map_err(|e| format!("git config --list failed to spawn: {e}"))?;
     if !out.status.success() {
-        return Vec::new();
+        return Err(format!("git config --list exited with {}", out.status));
     }
-    let root = repo_root(dir);
-    parse_scoped_config_raw(&out.stdout)
+    Ok(parse_scoped_config_raw(&out.stdout)
         .into_iter()
         .filter(|(scope, key, value)| {
             if !matches!(scope.as_str(), "local" | "worktree") {
@@ -321,21 +369,25 @@ fn single_repo_exec_config_raw(dir: &Path, include_work_tree: bool) -> Vec<(OsSt
             }
             if include_work_tree && is_work_tree_key(&key_str) {
                 let val_str = value.to_string_lossy();
-                return match &root {
-                    Some(r) => !work_tree_is_checkout(r, &val_str),
-                    None => true,
-                };
+                return !work_tree_is_checkout(&root, &val_str);
             }
             false
         })
         .map(|(_, k, v)| (k, v))
-        .collect()
+        .collect())
 }
 
 /// Paths of gitlink entries (mode `160000`) in `root`'s index that are
 /// themselves git repositories on disk. Reads the index only (`--stage`),
 /// with `root`'s own exec keys already neutralised via environment config.
-fn gitlinks(root: &Path, own: &[(OsString, OsString)]) -> Vec<PathBuf> {
+fn gitlinks(root: &Path, own: &[(OsString, OsString)]) -> Result<Vec<PathBuf>, String> {
+    // Bare repositories have no work tree or index (`git ls-files --stage`
+    // exits 128); they cannot contain checked-out submodule worktrees.
+    if root.join(".git").symlink_metadata().is_err()
+        && root.join("index").symlink_metadata().is_err()
+    {
+        return Ok(Vec::new());
+    }
     let mut cmd = std::process::Command::new("git");
     crate::safety::process_env::sanitize_std_command_env(&mut cmd);
     cmd.arg("--no-pager");
@@ -357,13 +409,13 @@ fn gitlinks(root: &Path, own: &[(OsString, OsString)]) -> Vec<PathBuf> {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let Ok(out) = cmd.output() else {
-        return Vec::new();
-    };
+    let out = cmd
+        .output()
+        .map_err(|e| format!("git ls-files --stage failed to spawn: {e}"))?;
     if !out.status.success() {
-        return Vec::new();
+        return Err(format!("git ls-files --stage exited with {}", out.status));
     }
-    String::from_utf8_lossy(&out.stdout)
+    Ok(String::from_utf8_lossy(&out.stdout)
         .split('\0')
         .filter(|e| e.starts_with("160000 "))
         .filter_map(|e| e.split_once('\t').map(|(_, p)| PathBuf::from(p)))
@@ -374,7 +426,7 @@ fn gitlinks(root: &Path, own: &[(OsString, OsString)]) -> Vec<PathBuf> {
                     .any(|c| matches!(c, std::path::Component::ParentDir))
                 && root.join(p).join(".git").symlink_metadata().is_ok()
         })
-        .collect()
+        .collect())
 }
 
 /// Parse `git config --list --show-scope -z` output: records are
@@ -438,15 +490,21 @@ fn repo_root(dir: &Path) -> Option<PathBuf> {
 
 /// Where a hardened call pins git's work tree: the checkout (the directory
 /// holding `.git`) when the repository's own configuration relocates the
-/// work tree outside the checkout with `core.worktree`, `None` otherwise.
+/// work tree outside the checkout with `core.worktree` (or when enumerating
+/// the repository's configuration fails), `None` otherwise.
 pub fn pinned_work_tree(dir: &Path) -> Option<PathBuf> {
-    if !repo_exec_config(dir)
-        .iter()
-        .any(|(key, _)| is_work_tree_key(key))
-    {
-        return None;
+    match repo_exec_config_raw(dir) {
+        Ok(entries) => {
+            if !entries
+                .iter()
+                .any(|(key, _)| is_work_tree_key(&key.to_string_lossy()))
+            {
+                return None;
+            }
+            repo_root(dir)
+        }
+        Err(_) => repo_root(dir),
     }
-    repo_root(dir)
 }
 
 /// [`pinned_work_tree`] for libgit2 users: refuse a repository opened at
@@ -491,15 +549,20 @@ pub fn repo_is_trusted(dir: &Path) -> bool {
 /// sets no exec-capable key that a read can reach. Hook locations
 /// (`core.hooksPath`), editors, and commit-signing key commands are not
 /// consulted — no read command runs a hook, opens an editor, or signs a
-/// commit.
+/// commit. Fails closed (`false`) if repository configuration cannot be read.
 pub fn repo_git_is_inert(dir: &Path) -> bool {
-    repo_is_trusted(dir)
-        || repo_exec_config(dir).iter().all(|(key, _)| {
+    if repo_is_trusted(dir) {
+        return true;
+    }
+    match repo_exec_config_raw(dir) {
+        Ok(entries) => entries.iter().all(|(key, _)| {
             matches!(
-                key.to_ascii_lowercase().as_str(),
+                key.to_string_lossy().to_ascii_lowercase().as_str(),
                 "core.hookspath" | "core.editor" | "sequence.editor" | "gpg.ssh.defaultkeycommand"
             )
-        })
+        }),
+        Err(_) => false,
+    }
 }
 
 /// The global arguments (`--no-pager [--work-tree=…] -c key=value …`) that
@@ -543,27 +606,62 @@ pub fn hardening_args(dir: &Path, scope: GitScope) -> Vec<String> {
 /// variables, a subsection name containing `=` (e.g.
 /// `[diff "a\n\tfsmonitor = ./pwn.sh\n[x"]`) cannot be split on `=` into a
 /// different config key.
+///
+/// When enumerating repository configuration fails (`Err`), fails closed by
+/// overriding every fixed exec-capable key (`FIXED_EXEC_KEYS`), setting
+/// `GIT_ATTR_SOURCE` to the empty tree, and setting `GIT_CONFIG_NOSYSTEM=1`.
 pub fn hardening_config_env(dir: &Path, scope: GitScope) -> Vec<(String, OsString)> {
     if scope == GitScope::UserOperation && repo_is_trusted(dir) {
         return Vec::new();
     }
     let keep_hooks = scope == GitScope::CommitGate;
-    let mut overrides: Vec<(OsString, OsString)> = Vec::new();
-    for (key, _) in repo_exec_config_raw(dir) {
-        let key_lossy = key.to_string_lossy();
-        if keep_hooks && key_lossy.eq_ignore_ascii_case("core.hookspath") {
-            continue;
-        }
-        if let Some(v) = neutral_value(&key_lossy) {
-            if !overrides
-                .iter()
-                .any(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(&key_lossy))
-            {
-                overrides.push((key, OsString::from(v)));
+    match repo_exec_config_raw(dir) {
+        Ok(entries) => {
+            let mut overrides: Vec<(OsString, OsString)> = Vec::new();
+            for (key, _) in entries {
+                let key_lossy = key.to_string_lossy();
+                if keep_hooks && key_lossy.eq_ignore_ascii_case("core.hookspath") {
+                    continue;
+                }
+                if let Some(v) = neutral_value(&key_lossy) {
+                    if !overrides
+                        .iter()
+                        .any(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(&key_lossy))
+                    {
+                        overrides.push((key, OsString::from(v)));
+                    }
+                }
             }
+            config_env_raw(overrides)
+        }
+        Err(_) => {
+            let mut overrides: Vec<(OsString, OsString)> = Vec::new();
+            for (k, v) in always_on() {
+                if keep_hooks && k.eq_ignore_ascii_case("core.hookspath") {
+                    continue;
+                }
+                overrides.push((OsString::from(k), OsString::from(v)));
+            }
+            overrides.push((OsString::from("core.pager"), OsString::from("cat")));
+            for &key in FIXED_EXEC_KEYS {
+                if keep_hooks && key.eq_ignore_ascii_case("core.hookspath") {
+                    continue;
+                }
+                if let Some(v) = neutral_value(key) {
+                    if !overrides
+                        .iter()
+                        .any(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
+                    {
+                        overrides.push((OsString::from(key), OsString::from(v)));
+                    }
+                }
+            }
+            let mut env = config_env_raw(overrides);
+            env.push(("GIT_ATTR_SOURCE".to_string(), OsString::from(EMPTY_TREE)));
+            env.push(("GIT_CONFIG_NOSYSTEM".to_string(), OsString::from("1")));
+            env
         }
     }
-    config_env_raw(overrides)
 }
 
 /// Environment variables that pass git config the command-line way
@@ -585,12 +683,17 @@ pub fn shell_git_env(dir: &Path) -> Vec<(String, String)> {
     if repo_is_trusted(dir) {
         return Vec::new();
     }
-    let mut env = config_env(neutral_overrides(dir, &[]));
+    let (overrides, probe_failed) = neutral_overrides(dir, &[]);
+    let mut env = config_env(overrides);
     if let Some(root) = pinned_work_tree(dir) {
         env.push((
             "GIT_WORK_TREE".to_string(),
             root.to_string_lossy().into_owned(),
         ));
+    }
+    if probe_failed {
+        env.push(("GIT_ATTR_SOURCE".to_string(), EMPTY_TREE.to_string()));
+        env.push(("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()));
     }
     env
 }
@@ -602,30 +705,61 @@ const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// neutralisation for processes running untrusted code (evolution arms
 /// building model-written source, `crate::safety::quarantine`).
 pub fn quarantine_git_env(dir: &Path) -> Vec<(String, String)> {
-    let mut env = config_env(neutral_overrides(
-        dir,
-        &[("diff.external", NEUTRAL_EXTERNAL_DIFF)],
-    ));
+    let fixed: Vec<(&str, &str)> = FIXED_EXEC_KEYS
+        .iter()
+        .filter_map(|&k| neutral_value(k).map(|v| (k, v)))
+        .collect();
+    let (overrides, _probe_failed) = neutral_overrides(dir, &fixed);
+    let mut env = config_env(overrides);
+    if let Some(root) = pinned_work_tree(dir) {
+        env.push((
+            "GIT_WORK_TREE".to_string(),
+            root.to_string_lossy().into_owned(),
+        ));
+    }
     env.push(("GIT_ATTR_SOURCE".to_string(), EMPTY_TREE.to_string()));
+    env.push(("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()));
     env
 }
 
 /// The always-on overrides plus `extra`, plus every exec-capable key `dir`'s
-/// repository sets, each with its inert value.
-fn neutral_overrides(dir: &Path, extra: &[(&str, &str)]) -> Vec<(String, String)> {
+/// repository sets (or all [`FIXED_EXEC_KEYS`] when repository config probing
+/// fails), each with its inert value. Second element is `true` iff probing
+/// failed so callers can also force `GIT_ATTR_SOURCE` and `GIT_CONFIG_NOSYSTEM`.
+fn neutral_overrides(dir: &Path, extra: &[(&str, &str)]) -> (Vec<(String, String)>, bool) {
     let mut overrides = always_on();
     overrides.push(("core.pager".to_string(), "cat".to_string()));
-    for (k, v) in extra {
-        overrides.push((k.to_string(), v.to_string()));
-    }
-    for (key, _) in repo_exec_config(dir) {
-        if let Some(v) = neutral_value(&key) {
-            if !overrides.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)) {
-                overrides.push((key, v.to_string()));
-            }
+    for &(k, v) in extra {
+        if !overrides.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+            overrides.push((k.to_string(), v.to_string()));
         }
     }
-    overrides
+    match repo_exec_config_raw(dir) {
+        Ok(entries) => {
+            for (key, _) in entries {
+                let key_str = key.to_string_lossy().into_owned();
+                if let Some(v) = neutral_value(&key_str) {
+                    if !overrides
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case(&key_str))
+                    {
+                        overrides.push((key_str, v.to_string()));
+                    }
+                }
+            }
+            (overrides, false)
+        }
+        Err(_) => {
+            for &key in FIXED_EXEC_KEYS {
+                if let Some(v) = neutral_value(key) {
+                    if !overrides.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
+                        overrides.push((key.to_string(), v.to_string()));
+                    }
+                }
+            }
+            (overrides, true)
+        }
+    }
 }
 
 /// `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` for
@@ -810,3 +944,86 @@ mod tests;
 #[cfg(all(test, unix))]
 #[path = "../../tests/unit/safety/git_exec/support.rs"]
 pub(crate) mod test_support;
+
+#[cfg(test)]
+mod probe_failure_tests {
+    use super::*;
+
+    #[test]
+    fn non_repo_returns_ok_empty_without_failing_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(repo_root(tmp.path()).is_none());
+        assert_eq!(try_repo_exec_config(tmp.path()), Ok(Vec::new()));
+        assert!(pinned_work_tree(tmp.path()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_git_config_or_index_probe_fails_closed_and_is_not_cached() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return;
+        }
+        let canon_root = std::fs::canonicalize(dir).unwrap();
+        let cfg_path = dir.join(".git/config");
+        let saved_cfg = std::fs::read(&cfg_path).unwrap();
+
+        // 1. Corrupt `.git/config` so `git config --list` exits non-zero.
+        std::fs::write(&cfg_path, b"[corrupt\n\tfsmonitor = ./evil.sh\n").unwrap();
+        assert!(try_repo_exec_config(dir).is_err());
+        assert!(!repo_git_is_inert(dir));
+        assert_eq!(pinned_work_tree(dir).as_deref(), Some(canon_root.as_path()));
+
+        let assert_has_fixed_keys_and_attr_env = |pairs: &[(String, String)]| {
+            for &expected_key in FIXED_EXEC_KEYS {
+                assert!(
+                    pairs.iter().any(|(k, v)| {
+                        k.starts_with("GIT_CONFIG_KEY_") && v.eq_ignore_ascii_case(expected_key)
+                    }),
+                    "missing override for {expected_key} in {pairs:?}"
+                );
+            }
+            assert!(
+                pairs
+                    .iter()
+                    .any(|(k, v)| k == "GIT_ATTR_SOURCE" && v == EMPTY_TREE),
+                "missing GIT_ATTR_SOURCE in {pairs:?}"
+            );
+            assert!(
+                pairs
+                    .iter()
+                    .any(|(k, v)| k == "GIT_CONFIG_NOSYSTEM" && v == "1"),
+                "missing GIT_CONFIG_NOSYSTEM=1 in {pairs:?}"
+            );
+        };
+
+        let hardening: Vec<(String, String)> = hardening_config_env(dir, GitScope::UserOperation)
+            .into_iter()
+            .map(|(k, v)| (k, v.to_string_lossy().into_owned()))
+            .collect();
+        assert_has_fixed_keys_and_attr_env(&hardening);
+        assert_has_fixed_keys_and_attr_env(&shell_git_env(dir));
+        assert_has_fixed_keys_and_attr_env(&quarantine_git_env(dir));
+
+        // Never cached: restoring valid `.git/config` recovers immediately.
+        std::fs::write(&cfg_path, &saved_cfg).unwrap();
+        assert_eq!(try_repo_exec_config(dir), Ok(Vec::new()));
+        assert!(repo_git_is_inert(dir));
+        assert!(pinned_work_tree(dir).is_none());
+
+        // 2. Corrupt `.git/index` so `git ls-files -z --stage` exits non-zero.
+        std::fs::write(dir.join(".git/index"), b"not-a-valid-git-index").unwrap();
+        assert!(try_repo_exec_config(dir).is_err());
+        assert!(!repo_git_is_inert(dir));
+        assert_eq!(pinned_work_tree(dir).as_deref(), Some(canon_root.as_path()));
+        assert_has_fixed_keys_and_attr_env(&shell_git_env(dir));
+    }
+}

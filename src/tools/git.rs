@@ -1,4 +1,4 @@
-use super::file::{resolve_safety_config, validate_tool_path};
+use super::file::{resolve_safety_config, validate_tool_path_for_write};
 use super::workspace_root::CommandRootExt;
 use super::Tool;
 use crate::config::SafetyConfig;
@@ -241,10 +241,11 @@ fn write_commit_message_file(message: &str) -> Option<PathBuf> {
     None
 }
 
-/// Validate that a repo/working-directory path is within the allowed paths.
+/// Validate that a repo/working-directory or file path is within the allowed paths
+/// and does not target private discovery directories.
 fn validate_git_path(path: &str, safety_config: Option<&SafetyConfig>) -> Result<()> {
     let safety = resolve_safety_config(safety_config);
-    validate_tool_path(path, &safety)
+    validate_tool_path_for_write(path, &safety)
 }
 
 /// Cap on captured `git push` output.
@@ -265,6 +266,87 @@ async fn run_local_git_bounded(
     )
     .await
     .map_err(|e| anyhow::anyhow!("{context_msg}: {e}"))
+}
+
+fn redacted_stderr_trimmed(raw: &[u8]) -> String {
+    crate::safety::redact::redact_secrets(String::from_utf8_lossy(raw).trim()).into_owned()
+}
+
+fn path_has_private_discovery(rel: &str) -> bool {
+    let p = std::path::Path::new(rel);
+    crate::safety::source_context::path_contains_private_discovery_state(p)
+        || crate::safety::path_validator::path_has_forbidden_private_discovery_component(
+            p, false, false,
+        )
+}
+
+fn vet_name_only_diff_output(
+    names_out: &crate::tools::process_guard::BoundedCommandOutput,
+    fail_prefix: &str,
+    private_refusal_prefix: &str,
+) -> Result<()> {
+    if !names_out.status.success() {
+        anyhow::bail!(
+            "{fail_prefix}: {}",
+            redacted_stderr_trimmed(&names_out.stderr)
+        );
+    }
+    if names_out.stdout_truncated {
+        anyhow::bail!("Safety error: git diff changed-file list exceeded vetting cap");
+    }
+    for raw_entry in names_out.stdout.split(|&b| b == 0) {
+        if raw_entry.is_empty() {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(raw_entry);
+        if path_has_private_discovery(rel.as_ref()) {
+            anyhow::bail!("{private_refusal_prefix} '{rel}'");
+        }
+    }
+    Ok(())
+}
+
+/// Vet tracked modifications/deletions (`git add -u` candidates) and/or
+/// already-staged index entries so private discovery directories (`.git`,
+/// `.selfware`, `.claude`, `.codex`, `.agents`, `.qwen`, `.superpowers`)
+/// cannot be staged or committed by `git_checkpoint` or `git_commit`.
+async fn vet_commit_private_discovery_paths(
+    config_dir: &std::path::Path,
+    repo_path: Option<&str>,
+    check_unstaged_tracked: bool,
+    tool_name: &str,
+) -> Result<()> {
+    let scopes: &[bool] = if check_unstaged_tracked {
+        &[false, true]
+    } else {
+        &[true]
+    };
+    for &cached in scopes {
+        let mut cmd = crate::safety::git_exec::git_command_async(
+            config_dir,
+            crate::safety::git_exec::GitScope::UserOperation,
+        );
+        cmd.in_workspace_root();
+        if let Some(rp) = repo_path {
+            cmd.arg("-C").arg(rp);
+        }
+        cmd.arg("diff")
+            .arg("-z")
+            .arg("--name-only")
+            .args(crate::safety::git_exec::NO_EXTERNAL_DIFF)
+            .arg("--no-renames");
+        if cached {
+            cmd.arg("--cached");
+        }
+        let out =
+            run_local_git_bounded(cmd, &format!("Failed to vet {tool_name} tracked paths")).await?;
+        vet_name_only_diff_output(
+            &out,
+            "git add -u failed",
+            &format!("Safety error: {tool_name} refuses private discovery path"),
+        )?;
+    }
+    Ok(())
 }
 
 /// Cap on captured `git diff` output (10 MiB, matching `shell_exec`) so a
@@ -359,10 +441,12 @@ pub(crate) async fn check_remote_after_push(
         Err(e) => return unknown(Some(local), describe("git ls-remote", e)),
     };
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
         return unknown(
             Some(local),
-            format!("git ls-remote failed: {}", stderr.trim()),
+            format!(
+                "git ls-remote failed: {}",
+                redacted_stderr_trimmed(&out.stderr)
+            ),
         );
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -415,6 +499,7 @@ pub(crate) fn push_timeout_result(
             check.detail
         ),
     };
+    let total_bytes = message.len() as u64;
     serde_json::json!({
         "success": check.state == PushRemoteState::Pushed,
         "timed_out": true,
@@ -426,6 +511,9 @@ pub(crate) fn push_timeout_result(
         "branch": branch,
         "force": false,
         "output": message,
+        "truncated": false,
+        "total_bytes": total_bytes,
+        "omitted_bytes": 0_u64,
     })
 }
 
@@ -437,6 +525,8 @@ pub struct GitStatus {
 #[derive(Default)]
 pub struct GitDiff {
     pub safety_config: Option<SafetyConfig>,
+    #[cfg(test)]
+    pub(crate) git_program_override: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -472,7 +562,22 @@ impl GitDiff {
     pub fn with_safety_config(config: SafetyConfig) -> Self {
         Self {
             safety_config: Some(config),
+            #[cfg(test)]
+            git_program_override: None,
         }
+    }
+    fn build_git_command(&self, dir: &std::path::Path) -> tokio::process::Command {
+        #[cfg(test)]
+        if let Some(ref prog) = self.git_program_override {
+            use crate::safety::git_exec::SanitizedGitExt;
+            let mut cmd = tokio::process::Command::new(prog);
+            cmd.sanitized_git(dir, crate::safety::git_exec::GitScope::UserOperation);
+            return cmd;
+        }
+        crate::safety::git_exec::git_command_async(
+            dir,
+            crate::safety::git_exec::GitScope::UserOperation,
+        )
     }
 }
 
@@ -550,9 +655,14 @@ impl Tool for GitCheckpoint {
         // Validate cwd is within allowed paths
         validate_git_path(".", self.safety_config.as_ref())?;
 
+        // Refuse tracked/staged modifications inside private discovery directories
+        // before creating an agent branch or running `git add -u`.
+        let ws_root_path = crate::tools::workspace_root::current().path();
+        vet_commit_private_discovery_paths(&ws_root_path, None, true, "git_checkpoint").await?;
+
         // Check current branch
         let mut cmd = crate::safety::git_exec::git_command_async(
-            crate::tools::workspace_root::current().path(),
+            &ws_root_path,
             crate::safety::git_exec::GitScope::UserOperation,
         );
         cmd.in_workspace_root()
@@ -569,7 +679,7 @@ impl Tool for GitCheckpoint {
                 let agent_branch = format!("agent-{}", timestamp);
 
                 let mut cmd = crate::safety::git_exec::git_command_async(
-                    crate::tools::workspace_root::current().path(),
+                    &ws_root_path,
                     crate::safety::git_exec::GitScope::UserOperation,
                 );
                 cmd.in_workspace_root()
@@ -577,11 +687,10 @@ impl Tool for GitCheckpoint {
                 let checkout_output =
                     run_local_git_bounded(cmd, "Failed to create agent branch").await?;
                 if !checkout_output.status.success() {
-                    let stderr = String::from_utf8_lossy(&checkout_output.stderr);
                     anyhow::bail!(
                         "git checkout -b '{}' failed: {}",
                         agent_branch,
-                        stderr.trim()
+                        redacted_stderr_trimmed(&checkout_output.stderr)
                     );
                 }
 
@@ -595,14 +704,16 @@ impl Tool for GitCheckpoint {
         // `git add -A` would sweep in untracked `.env` files, build artifacts,
         // or spilled secrets into the checkpoint commit.
         let mut cmd = crate::safety::git_exec::git_command_async(
-            crate::tools::workspace_root::current().path(),
+            &ws_root_path,
             crate::safety::git_exec::GitScope::UserOperation,
         );
         cmd.in_workspace_root().args(["add", "-u"]);
         let add_output = run_local_git_bounded(cmd, "Failed to stage changes").await?;
         if !add_output.status.success() {
-            let stderr = String::from_utf8_lossy(&add_output.stderr);
-            anyhow::bail!("git add -u failed: {}", stderr.trim());
+            anyhow::bail!(
+                "git add -u failed: {}",
+                redacted_stderr_trimmed(&add_output.stderr)
+            );
         }
 
         // Commit with checkpoint marker
@@ -649,8 +760,11 @@ impl Tool for GitCheckpoint {
                 let tag_output =
                     run_local_git_bounded(cmd, "Failed to create checkpoint tag").await?;
                 if !tag_output.status.success() {
-                    let stderr = String::from_utf8_lossy(&tag_output.stderr);
-                    anyhow::bail!("git tag '{}' failed: {}", tag_name, stderr.trim());
+                    anyhow::bail!(
+                        "git tag '{}' failed: {}",
+                        tag_name,
+                        redacted_stderr_trimmed(&tag_output.stderr)
+                    );
                 }
             }
         }
@@ -795,10 +909,8 @@ impl Tool for GitDiff {
             }
         }
 
-        let mut cmd = crate::safety::git_exec::git_command_async(
-            git_config_dir(repo_path),
-            crate::safety::git_exec::GitScope::UserOperation,
-        );
+        let cfg_dir = git_config_dir(repo_path);
+        let mut cmd = self.build_git_command(&cfg_dir);
         cmd.in_workspace_root();
 
         let path_obj = std::path::Path::new(repo_path);
@@ -821,7 +933,45 @@ impl Tool for GitDiff {
             ) {
                 anyhow::bail!("Safety error: {why}");
             }
-            cmd.arg("-C").arg(repo_path).arg("diff");
+            // Also vet the actual changed paths this `git diff` invocation will
+            // print so tracked files under private discovery directories
+            // (`.claude`, `.codex`, `.agents`, `.qwen`, `.superpowers`,
+            // `.selfware`, `.git`) cannot leak via directory `git_diff`,
+            // without breaking clean diffs when another branch/stash in
+            // `.git/refs` once tracked a private directory.
+            // Run under the exact same `GitScope::UserOperation`, config dir,
+            // `-C repo_path`, `--no-ext-diff`, `--no-textconv`, `--no-renames`,
+            // `staged`, and `base` as `cmd`, and fail closed on non-zero exit
+            // or truncated output.
+            let mut names_cmd = self.build_git_command(&cfg_dir);
+            names_cmd.in_workspace_root();
+            names_cmd
+                .arg("-C")
+                .arg(repo_path)
+                .arg("diff")
+                .arg("-z")
+                .arg("--name-only")
+                .args(crate::safety::git_exec::NO_EXTERNAL_DIFF)
+                .arg("--no-renames");
+            if staged {
+                names_cmd.arg("--cached");
+            }
+            if let Some(base) = base {
+                names_cmd.arg(base);
+            }
+            let names_out =
+                run_local_git_bounded(names_cmd, "Failed to vet git diff paths").await?;
+            vet_name_only_diff_output(
+                &names_out,
+                "git diff failed",
+                "Safety error: git diff would print private discovery path",
+            )?;
+
+            cmd.arg("-C")
+                .arg(repo_path)
+                .arg("diff")
+                .args(crate::safety::git_exec::NO_EXTERNAL_DIFF)
+                .arg("--no-renames");
             if staged {
                 cmd.arg("--cached");
             }
@@ -842,7 +992,8 @@ impl Tool for GitDiff {
             cmd.arg("--literal-pathspecs")
                 .arg("-C")
                 .arg(work_dir)
-                .arg("diff");
+                .arg("diff")
+                .args(crate::safety::git_exec::NO_EXTERNAL_DIFF);
             if staged {
                 cmd.arg("--cached");
             }
@@ -862,16 +1013,20 @@ impl Tool for GitDiff {
         // A non-zero exit (bad revision, not a repo, ...) used to be reported
         // as `has_changes: false` with the error text silently dropped.
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("git diff failed: {}", stderr.trim());
+            anyhow::bail!(
+                "git diff failed: {}",
+                redacted_stderr_trimmed(&output.stderr)
+            );
         }
-        let truncated = output.stdout.len() >= MAX_DIFF_OUTPUT_BYTES;
+        let truncated = output.stdout_truncated;
         let diff = String::from_utf8_lossy(&output.stdout);
 
         Ok(serde_json::json!({
             "diff": diff.to_string(),
             "has_changes": !diff.is_empty(),
-            "truncated": truncated
+            "truncated": truncated,
+            "total_bytes": output.stdout_total_bytes,
+            "omitted_bytes": output.stdout_omitted_bytes()
         }))
     }
 
@@ -924,14 +1079,19 @@ impl Tool for GitCommit {
         }
 
         // Stage files
+        let cfg_dir = git_config_dir(repo_path);
         if files.is_empty() {
             // Empty list stages tracked modifications/deletions only (`-u`), NOT
             // new untracked files. `git add -A` would sweep in whatever happens
             // to be untracked in the tree — a stray .env, a build artifact, a
             // spilled secret — and (with push allowed by default) publish it.
             // To commit a NEW file, pass it explicitly in `files`.
+            // Vet tracked and pre-staged paths first so tracked files under
+            // private discovery directories cannot be staged or committed.
+            vet_commit_private_discovery_paths(&cfg_dir, Some(repo_path), true, "git_commit")
+                .await?;
             let mut cmd = crate::safety::git_exec::git_command_async(
-                git_config_dir(repo_path),
+                &cfg_dir,
                 crate::safety::git_exec::GitScope::UserOperation,
             );
             cmd.in_workspace_root()
@@ -942,8 +1102,10 @@ impl Tool for GitCommit {
             let add_output = run_local_git_bounded(cmd, "Failed to stage changes").await?;
             // A failed add must not silently become a partial commit below.
             if !add_output.status.success() {
-                let stderr = String::from_utf8_lossy(&add_output.stderr);
-                anyhow::bail!("git add -u failed: {}", stderr.trim());
+                anyhow::bail!(
+                    "git add -u failed: {}",
+                    redacted_stderr_trimmed(&add_output.stderr)
+                );
             }
         } else {
             for file in files {
@@ -952,7 +1114,7 @@ impl Tool for GitCommit {
                         anyhow::bail!("Invalid file path for git commit: {}", f);
                     }
                     let mut cmd = crate::safety::git_exec::git_command_async(
-                        git_config_dir(repo_path),
+                        &cfg_dir,
                         crate::safety::git_exec::GitScope::UserOperation,
                     );
                     cmd.in_workspace_root()
@@ -967,18 +1129,24 @@ impl Tool for GitCommit {
                     // ignoring it would produce a partial commit reported as
                     // success. Surface the real error instead.
                     if !add_output.status.success() {
-                        let stderr = String::from_utf8_lossy(&add_output.stderr);
-                        anyhow::bail!("git add failed for '{}': {}", f, stderr.trim());
+                        anyhow::bail!(
+                            "git add failed for '{}': {}",
+                            f,
+                            redacted_stderr_trimmed(&add_output.stderr)
+                        );
                     }
                 }
             }
+            // Also ensure no pre-staged private discovery path is swept into the commit.
+            vet_commit_private_discovery_paths(&cfg_dir, Some(repo_path), false, "git_commit")
+                .await?;
         }
 
         // Commit — write message to temp file for defense-in-depth against
         // shell metacharacters, falling back to -m if the write fails.
         let msg_file = write_commit_message_file(message);
         let mut cmd = crate::safety::git_exec::git_command_async(
-            git_config_dir(repo_path),
+            &cfg_dir,
             crate::safety::git_exec::GitScope::UserOperation,
         );
         cmd.in_workspace_root();
@@ -1003,18 +1171,36 @@ impl Tool for GitCommit {
 
         let success = output.status.success();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let raw_stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = crate::safety::redact::redact_secrets(&raw_stderr);
         // On failure git explains itself on stderr (hooks, identity, empty
         // staging area) — surface it instead of reporting a bare failure.
-        let combined = if success {
-            stdout.to_string()
+        let (combined, truncated, total_bytes, omitted_bytes) = if success {
+            (
+                stdout.to_string(),
+                output.stdout_truncated,
+                output.stdout_total_bytes,
+                output.stdout_omitted_bytes(),
+            )
         } else {
-            format!("{}{}", stdout, stderr)
+            (
+                format!("{}{}", stdout, stderr),
+                output.any_stream_truncated(),
+                output
+                    .stdout_total_bytes
+                    .saturating_add(output.stderr_total_bytes),
+                output
+                    .stdout_omitted_bytes()
+                    .saturating_add(output.stderr_omitted_bytes()),
+            )
         };
 
         Ok(serde_json::json!({
             "success": success,
             "output": combined,
+            "truncated": truncated,
+            "total_bytes": total_bytes,
+            "omitted_bytes": omitted_bytes,
             "repository_hooks": repository_hooks_note(&git_config_dir(repo_path)),
         }))
     }
@@ -1094,8 +1280,10 @@ impl Tool for GitPush {
                 .args(["rev-parse", "--abbrev-ref", "HEAD"]);
             let output = run_local_git_bounded(cmd, "Failed to get current branch").await?;
             if !output.status.success() {
-                let err = String::from_utf8_lossy(&output.stderr);
-                anyhow::bail!("Failed to detect current branch: {}", err.trim());
+                anyhow::bail!(
+                    "Failed to detect current branch: {}",
+                    redacted_stderr_trimmed(&output.stderr)
+                );
             }
             let current = String::from_utf8_lossy(&output.stdout).trim().to_string();
             // A detached HEAD reports "HEAD"; that is not a branch to push.
@@ -1126,8 +1314,10 @@ impl Tool for GitPush {
         remotes_cmd.in_workspace_root().arg("remote");
         let remotes_out = run_local_git_bounded(remotes_cmd, "Failed to list git remotes").await?;
         if !remotes_out.status.success() {
-            let err = String::from_utf8_lossy(&remotes_out.stderr);
-            anyhow::bail!("Failed to list git remotes: {}", err.trim());
+            anyhow::bail!(
+                "Failed to list git remotes: {}",
+                redacted_stderr_trimmed(&remotes_out.stderr)
+            );
         }
         let configured: Vec<String> = String::from_utf8_lossy(&remotes_out.stdout)
             .lines()
@@ -1184,7 +1374,16 @@ impl Tool for GitPush {
         // that lingered past git's exit (and was killed) does not undo it.
         let success = output.status.success();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let raw_stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = crate::safety::redact::redact_secrets(&raw_stderr);
+
+        let truncated = output.any_stream_truncated();
+        let total_bytes = output
+            .stdout_total_bytes
+            .saturating_add(output.stderr_total_bytes);
+        let omitted_bytes = output
+            .stdout_omitted_bytes()
+            .saturating_add(output.stderr_omitted_bytes());
 
         Ok(serde_json::json!({
             "success": success,
@@ -1192,7 +1391,10 @@ impl Tool for GitPush {
             "branch": branch,
             "force": force,
             "lingering_helpers_killed": output.killed_descendants,
-            "output": format!("{}{}", stdout, stderr)
+            "output": format!("{}{}", stdout, stderr),
+            "truncated": truncated,
+            "total_bytes": total_bytes,
+            "omitted_bytes": omitted_bytes
         }))
     }
 

@@ -9,6 +9,7 @@
 //! - Configurable sampling rate for non-error events
 //! - Log rotation with configurable entry limits
 
+#[cfg(feature = "telemetry")]
 use metrics_exporter_prometheus::PrometheusBuilder;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -216,6 +217,45 @@ impl<W: std::io::Write> Drop for RedactingWriter<W> {
     }
 }
 
+/// Stderr writer factory that suppresses raw terminal writes while the Ratatui
+/// alternate screen owns the terminal (`crate::output::is_tui_active()`), while
+/// leaving the daily rolling file log and OTLP layers completely active.
+struct TuiSafeStderr;
+
+struct TuiSafeStderrWriter {
+    suppress: bool,
+    stderr: std::io::Stderr,
+}
+
+impl std::io::Write for TuiSafeStderrWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.suppress {
+            Ok(buf.len())
+        } else {
+            self.stderr.write(buf)
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.suppress {
+            Ok(())
+        } else {
+            self.stderr.flush()
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TuiSafeStderr {
+    type Writer = TuiSafeStderrWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        TuiSafeStderrWriter {
+            suppress: crate::output::is_tui_active(),
+            stderr: std::io::stderr(),
+        }
+    }
+}
+
 /// Initialize global tracing subscriber with configurable output
 /// By default, only enables tracing if RUST_LOG is explicitly set
 pub fn init_tracing() {
@@ -249,7 +289,7 @@ pub fn init_tracing_with_filter(filter: &str) {
             .with_line_number(false)
             .with_level(true)
             .compact()
-            .with_writer(RedactingMakeWriter::new(std::io::stderr)); // Write to stderr, not stdout
+            .with_writer(RedactingMakeWriter::new(TuiSafeStderr)); // Write to stderr only outside TUI
 
         // Implement Log Rotation with daily rolling
         let log_dir = dirs::data_local_dir()
@@ -275,19 +315,31 @@ pub fn init_tracing_with_filter(filter: &str) {
             .with(file_layer);
 
         if let Ok(endpoint) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
-            use opentelemetry_otlp::WithExportConfig;
-            if let Ok(tracer) = opentelemetry_otlp::new_pipeline()
-                .tracing()
-                .with_exporter(
-                    opentelemetry_otlp::new_exporter()
-                        .tonic()
-                        .with_endpoint(endpoint),
-                )
-                .install_batch(opentelemetry_sdk::runtime::Tokio)
+            #[cfg(feature = "telemetry")]
             {
-                let telemetry = tracing_opentelemetry::layer().with_tracer(tracer);
-                let _ = subscriber.with(telemetry).try_init();
-                return; // Early return to avoid double init
+                use opentelemetry_otlp::WithExportConfig;
+                if let Ok(tracer) = opentelemetry_otlp::new_pipeline()
+                    .tracing()
+                    .with_exporter(
+                        opentelemetry_otlp::new_exporter()
+                            .tonic()
+                            .with_endpoint(endpoint),
+                    )
+                    .install_batch(opentelemetry_sdk::runtime::Tokio)
+                {
+                    let telemetry = tracing_opentelemetry::layer().with_tracer(tracer);
+                    let _ = subscriber.with(telemetry).try_init();
+                    return; // Early return to avoid double init
+                }
+            }
+            #[cfg(not(feature = "telemetry"))]
+            {
+                let _ = endpoint;
+                let _ = subscriber.try_init();
+                tracing::warn!(
+                    "OTEL_EXPORTER_OTLP_ENDPOINT is set, but selfware was built without `--features telemetry`; OTLP export is inactive"
+                );
+                return;
             }
         }
 
@@ -468,86 +520,95 @@ pub fn record_workflow_llm_call(
 /// After installation, every call to `increment_api_requests()` etc. is
 /// automatically captured and exported.
 pub fn start_prometheus_exporter(bind_addr: std::net::SocketAddr) -> anyhow::Result<()> {
-    PrometheusBuilder::new()
-        .with_http_listener(bind_addr)
-        .install()
-        .map_err(|e| anyhow::anyhow!("Failed to start Prometheus exporter: {}", e))?;
+    #[cfg(not(feature = "telemetry"))]
+    {
+        let _ = bind_addr;
+        anyhow::bail!("Prometheus exporter requires selfware built with `--features telemetry`");
+    }
 
-    // Register metric descriptions so Prometheus shows HELP text.
-    metrics::describe_counter!(
-        "selfware_api_requests_total",
-        "Total number of LLM API requests made"
-    );
-    metrics::describe_counter!(
-        "selfware_api_errors_total",
-        "Total number of LLM API errors"
-    );
-    metrics::describe_counter!(
-        "selfware_tool_executions_total",
-        "Total number of tool executions"
-    );
-    metrics::describe_counter!(
-        "selfware_tool_errors_total",
-        "Total number of tool execution errors"
-    );
-    metrics::describe_counter!(
-        "selfware_tokens_processed_total",
-        "Total number of tokens processed"
-    );
-    metrics::describe_counter!(
-        "selfware_workflow_runs_total",
-        "Total number of workflow executions"
-    );
-    metrics::describe_histogram!(
-        "selfware_workflow_duration_ms",
-        "Workflow execution duration in milliseconds"
-    );
-    metrics::describe_counter!(
-        "selfware_workflow_llm_calls_total",
-        "Total number of LLM calls made during workflow execution"
-    );
-    metrics::describe_counter!(
-        "selfware_workflow_llm_requests_total",
-        "Total number of workflow LLM requests"
-    );
-    metrics::describe_histogram!(
-        "selfware_workflow_llm_latency_ms",
-        "Workflow LLM request latency in milliseconds"
-    );
-    metrics::describe_counter!(
-        "selfware_workflow_prompt_tokens_total",
-        "Total prompt tokens consumed by workflows"
-    );
-    metrics::describe_counter!(
-        "selfware_workflow_completion_tokens_total",
-        "Total completion tokens generated by workflows"
-    );
-    metrics::describe_counter!(
-        "selfware_workflow_total_tokens_total",
-        "Total tokens consumed by workflows"
-    );
-    metrics::describe_histogram!(
-        "selfware_workflow_reported_cost_usd",
-        "Provider-reported workflow LLM cost in USD (runs where at least one call reported a cost)"
-    );
-    metrics::describe_histogram!(
-        "selfware_workflow_llm_reported_cost_usd",
-        "Provider-reported cost of one workflow LLM request in USD (only requests that reported one)"
-    );
+    #[cfg(feature = "telemetry")]
+    {
+        PrometheusBuilder::new()
+            .with_http_listener(bind_addr)
+            .install()
+            .map_err(|e| anyhow::anyhow!("Failed to start Prometheus exporter: {}", e))?;
 
-    // Guardrail metrics. Only the series that are actually incremented
-    // (by `swl/guardrails/enforcer.rs`) are described — never-recorded
-    // series must not be advertised with HELP text.
-    metrics::describe_counter!(
-        "swl_guardrail_checks_total",
-        "Total number of guardrail checks performed"
-    );
-    metrics::describe_counter!(
-        "swl_guardrail_violations_total",
-        "Total number of guardrail violations detected"
-    );
+        // Register metric descriptions so Prometheus shows HELP text.
+        metrics::describe_counter!(
+            "selfware_api_requests_total",
+            "Total number of LLM API requests made"
+        );
+        metrics::describe_counter!(
+            "selfware_api_errors_total",
+            "Total number of LLM API errors"
+        );
+        metrics::describe_counter!(
+            "selfware_tool_executions_total",
+            "Total number of tool executions"
+        );
+        metrics::describe_counter!(
+            "selfware_tool_errors_total",
+            "Total number of tool execution errors"
+        );
+        metrics::describe_counter!(
+            "selfware_tokens_processed_total",
+            "Total number of tokens processed"
+        );
+        metrics::describe_counter!(
+            "selfware_workflow_runs_total",
+            "Total number of workflow executions"
+        );
+        metrics::describe_histogram!(
+            "selfware_workflow_duration_ms",
+            "Workflow execution duration in milliseconds"
+        );
+        metrics::describe_counter!(
+            "selfware_workflow_llm_calls_total",
+            "Total number of LLM calls made during workflow execution"
+        );
+        metrics::describe_counter!(
+            "selfware_workflow_llm_requests_total",
+            "Total number of workflow LLM requests"
+        );
+        metrics::describe_histogram!(
+            "selfware_workflow_llm_latency_ms",
+            "Workflow LLM request latency in milliseconds"
+        );
+        metrics::describe_counter!(
+            "selfware_workflow_prompt_tokens_total",
+            "Total prompt tokens consumed by workflows"
+        );
+        metrics::describe_counter!(
+            "selfware_workflow_completion_tokens_total",
+            "Total completion tokens generated by workflows"
+        );
+        metrics::describe_counter!(
+            "selfware_workflow_total_tokens_total",
+            "Total tokens consumed by workflows"
+        );
+        metrics::describe_histogram!(
+            "selfware_workflow_reported_cost_usd",
+            "Provider-reported workflow LLM cost in USD (runs where at least one call reported a cost)"
+        );
+        metrics::describe_histogram!(
+            "selfware_workflow_llm_reported_cost_usd",
+            "Provider-reported cost of one workflow LLM request in USD (only requests that reported one)"
+        );
 
-    Ok(())
+        // Guardrail metrics. Only the series that are actually incremented
+        // (by `swl/guardrails/enforcer.rs`) are described — never-recorded
+        // series must not be advertised with HELP text.
+        metrics::describe_counter!(
+            "swl_guardrail_checks_total",
+            "Total number of guardrail checks performed"
+        );
+        metrics::describe_counter!(
+            "swl_guardrail_violations_total",
+            "Total number of guardrail violations detected"
+        );
+
+        Ok(())
+    }
 }
 
 /// Create a span for tracking tool execution with automatic duration and outcome logging

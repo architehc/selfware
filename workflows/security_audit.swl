@@ -82,12 +82,13 @@ agents:
       3. Threat Ranking
          - DREAD score (Damage, Reproducibility, Exploitability, Affected users, Discoverability)
          - 0-10 scale for each dimension
+         - Prefix every identified threat with `[CRITICAL]`, `[HIGH]`, `[MEDIUM]`, or `[LOW]` (never emit `[CRITICAL]` or `[HIGH]` when zero threats of that severity exist; if clean, write `THREAT_MODEL_CLEAN: No critical or high threats`)
       
       4. Mitigation Mapping
          - Specific countermeasures for each high-risk threat
          - Defense in depth strategy
       
-      Output: THREAT_MODEL.md with DFDs and ranked threat list
+      Output: THREAT_MODEL.md with DFDs and ranked `[CRITICAL|HIGH|MEDIUM|LOW]` threat list
     tools:
       - file_read
       - file_write
@@ -165,13 +166,14 @@ agents:
       
       Output Format per Finding:
       ```
-      [SEVERITY] OWASP Category: Title
+      [CRITICAL|HIGH|MEDIUM|LOW] OWASP Category: Title
       - File:Line reference
       - Confidence: X/10
       - Exploit Scenario: "An attacker could..."
       - Proof of Concept: <code example>
       - Remediation: <fixed code>
       ```
+      Use the exact severity tags `[CRITICAL]`, `[HIGH]`, `[MEDIUM]`, or `[LOW]` (never emit `[CRITICAL]` or `[HIGH]` when no finding of that severity exists; if clean, write `OWASP_CLEAN: No critical or high findings`).
       
       Output: OWASP_AUDIT.md with findings and remediation guide
     tools:
@@ -228,7 +230,7 @@ agents:
       - Secret management
       - Audit logging
       
-      Output: CODE_SECURITY.md with line-by-line findings
+      Output: CODE_SECURITY.md with line-by-line findings prefixed with `[CRITICAL]`, `[HIGH]`, `[MEDIUM]`, or `[LOW]` (if clean, write `CODE_SECURITY_CLEAN: No critical or high findings`)
     tools:
       - file_read
       - file_write
@@ -256,12 +258,12 @@ agents:
       4. Validate defense in depth
       
       Sign-off Criteria:
-      - No [CRITICAL] findings remain
-      - All [HIGH] findings have mitigations
+      - Zero critical severity findings remain
+      - All high severity findings have verified mitigations
       - Tests added for security fixes
       - Documentation updated
       
-      Output: SECURITY_SIGNOFF.md with final verdict
+      Output: SECURITY_SIGNOFF.md ending with the exact token `SECURITY_SIGNOFF: APPROVED` when approved, or `SECURITY_SIGNOFF: REJECTED` when rejected.
     tools:
       - file_read
       - git_diff
@@ -285,18 +287,21 @@ workflows:
           branches:
             - delegate: threat_modeler
               input:
-                strategy_doc: "SECURITY_STRATEGY.md"
+                strategy_doc: "{{security_strategy}}"
             - delegate: owasp_specialist
               input:
-                strategy_doc: "SECURITY_STRATEGY.md"
+                strategy_doc: "{{security_strategy}}"
             - delegate: code_security_reviewer
               input:
-                strategy_doc: "SECURITY_STRATEGY.md"
+                strategy_doc: "{{security_strategy}}"
       
       # Phase 3: Consolidate findings
       - delegate: security_validator
         input:
           mode: "consolidate"
+          threat_model: "{{threat_model}}"
+          owasp_findings: "{{owasp_findings}}"
+          code_security_review: "{{code_security_review}}"
           output_file: "SECURITY_AUDIT_REPORT.md"
 
   # Quick security scan - fast assessment
@@ -312,7 +317,8 @@ workflows:
           condition:
             language: rust
             content: |
-              // Block if critical vulnerabilities found
+              // Block if owasp_findings is unset/empty or critical vulnerabilities found
+              !args.owasp_findings.is_empty() &&
               !args.owasp_findings.contains("[CRITICAL]")
           on_violation: block
 
@@ -348,9 +354,13 @@ workflows:
           condition:
             language: rust
             content: |
-              // Deployment blocked if critical or high issues found
-              let findings = args.owasp_findings.clone() + &args.code_security_review;
-              !findings.contains("[CRITICAL]") && !findings.contains("[HIGH]")
+              // Deployment blocked if specialist findings are unset/empty or contain critical/high issues
+              !args.owasp_findings.is_empty() &&
+              !args.code_security_review.is_empty() &&
+              !args.owasp_findings.contains("[CRITICAL]") &&
+              !args.owasp_findings.contains("[HIGH]") &&
+              !args.code_security_review.contains("[CRITICAL]") &&
+              !args.code_security_review.contains("[HIGH]")
           on_violation: block
 
 state:
@@ -365,13 +375,15 @@ state:
     
     - name: owasp_findings
       type: string
-      description: "OWASP audit findings"
-      default: ""
+      description: "OWASP audit findings (must be populated by owasp_specialist)"
     
     - name: code_security_review
       type: string
-      description: "Code security review results"
-      default: ""
+      description: "Code security review results (must be populated by code_security_reviewer)"
+
+    - name: security_signoff
+      type: string
+      description: "Final security validator sign-off output"
     
     - name: critical_count
       type: integer
@@ -405,9 +417,12 @@ guardrails:
     condition:
       language: rust
       content: |
-        // Block workflow if critical vulnerabilities found
-        let findings = args.agent_outputs.owasp_findings.clone();
-        !findings.contains("[CRITICAL]")
+        // Fail closed on empty specialist output and block any [CRITICAL] finding immediately
+        if args.agent_name == "owasp_specialist" || args.agent_name == "code_security_reviewer" || args.agent_name == "threat_modeler" {
+          !args.agent_output.is_empty() && !args.agent_output.contains("[CRITICAL]")
+        } else {
+          !args.agent_output.is_empty()
+        }
     on_violation: block
   
   - name: require_security_signoff
@@ -415,9 +430,39 @@ guardrails:
     condition:
       language: rust
       content: |
-        // Require validator signoff for production
-        let signoff = args.state.security_signoff.clone();
-        signoff.contains("APPROVED") || !args.state.audit_passed
+        // Require non-empty specialist findings and unambiguous SECURITY_SIGNOFF: APPROVED verdict
+        if args.workflow_name == "full_audit" {
+          !args.state.security_strategy.is_empty() &&
+          !args.state.threat_model.is_empty() &&
+          !args.state.owasp_findings.is_empty() &&
+          !args.state.code_security_review.is_empty() &&
+          !args.state.owasp_findings.contains("[CRITICAL]") &&
+          !args.state.code_security_review.contains("[CRITICAL]") &&
+          args.state.security_signoff.matches("(?m)^\\s*SECURITY_SIGNOFF:\\s*APPROVED\\s*$") &&
+          !args.state.security_signoff.contains("NOT APPROVED") &&
+          !args.state.security_signoff.contains("UNAPPROVED") &&
+          !args.state.security_signoff.contains("REJECTED")
+        } else if args.workflow_name == "deployment_gate" {
+          !args.state.owasp_findings.is_empty() &&
+          !args.state.code_security_review.is_empty() &&
+          !args.state.owasp_findings.contains("[CRITICAL]") &&
+          !args.state.owasp_findings.contains("[HIGH]") &&
+          !args.state.code_security_review.contains("[CRITICAL]") &&
+          !args.state.code_security_review.contains("[HIGH]") &&
+          args.state.security_signoff.matches("(?m)^\\s*SECURITY_SIGNOFF:\\s*APPROVED\\s*$") &&
+          !args.state.security_signoff.contains("NOT APPROVED") &&
+          !args.state.security_signoff.contains("UNAPPROVED") &&
+          !args.state.security_signoff.contains("REJECTED")
+        } else if args.workflow_name == "quick_scan" {
+          !args.state.owasp_findings.is_empty() &&
+          !args.state.owasp_findings.contains("[CRITICAL]")
+        } else if args.workflow_name == "threat_model_only" {
+          !args.state.security_strategy.is_empty() &&
+          !args.state.threat_model.is_empty() &&
+          !args.state.threat_model.contains("[CRITICAL]")
+        } else {
+          false
+        }
     on_violation: block
   
   - name: no_secrets_in_output
@@ -430,4 +475,4 @@ guardrails:
         !output.contains("password:") &&
         !output.contains("api_key:") &&
         !output.contains("secret:")
-    on_violation: warn
+    on_violation: block

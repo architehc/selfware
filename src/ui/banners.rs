@@ -18,7 +18,11 @@ pub struct Banner {
 impl Banner {
     /// Create a new banner from lines
     pub fn new(lines: Vec<&str>) -> Self {
-        let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+        let width = lines
+            .iter()
+            .map(|l| crate::ui::components::visible_width(l))
+            .max()
+            .unwrap_or(0);
         Self {
             lines: lines.into_iter().map(String::from).collect(),
             width,
@@ -45,8 +49,9 @@ impl Banner {
         self.lines
             .iter()
             .map(|line| {
-                if total_width > line.chars().count() {
-                    let padding = (total_width - line.chars().count()) / 2;
+                let line_width = crate::ui::components::visible_width(line);
+                if total_width > line_width {
+                    let padding = (total_width - line_width) / 2;
                     format!("{}{}", " ".repeat(padding), line)
                 } else {
                     line.clone()
@@ -65,7 +70,9 @@ impl Banner {
 
         // Content with padding
         for line in &self.lines {
-            let padding = self.width - line.chars().count();
+            let padding = self
+                .width
+                .saturating_sub(crate::ui::components::visible_width(line));
             new_lines.push(format!("║ {}{} ║", line, " ".repeat(padding)));
         }
 
@@ -105,7 +112,7 @@ pub fn selfware_logo() -> Banner {
 pub fn selfware_compact() -> Banner {
     Banner::new(vec![
         "╭───────────────╮",
-        "│  SELFWARE    │",
+        "│  SELFWARE     │",
         "│  ╭─────────╮  │",
         "│  │ 🌱 → 🌳 │  │",
         "│  ╰─────────╯  │",
@@ -175,7 +182,7 @@ pub fn error_banner() -> Banner {
         "╔════════════════════════════════╗",
         "║    ✗ ERROR                     ║",
         "║    ═══════════════════════     ║",
-        "║    Something went wrong ❄️     ║",
+        "║    Something went wrong ❄      ║",
         "╚════════════════════════════════╝",
     ])
 }
@@ -243,22 +250,24 @@ pub fn divider_dashed(width: usize) -> String {
 
 /// Horizontal divider with center text
 pub fn divider_with_text(text: &str, width: usize) -> String {
-    let text_len = text.chars().count() + 2; // +2 for spaces
+    let safe = crate::ui::components::tui_safe_text(text);
+    let text_len = crate::ui::components::visible_width(&safe) + 2; // +2 for spaces
     if width <= text_len {
-        return format!(" {} ", text);
+        return format!(" {} ", safe);
     }
     let side_len = (width - text_len) / 2;
     let left = "─".repeat(side_len);
     let right = "─".repeat(width - side_len - text_len);
-    format!("{} {} {}", left, text, right)
+    format!("{} {} {}", left, safe, right)
 }
 
 /// Section header
 pub fn section_header(title: &str) -> Banner {
-    let width = title.chars().count() + 4;
+    let safe = crate::ui::components::tui_safe_text(title);
+    let width = crate::ui::components::visible_width(&safe) + 4;
     Banner::new(vec![
         &format!("╭{}╮", "─".repeat(width)),
-        &format!("│  {}  │", title),
+        &format!("│  {}  │", safe),
         &format!("╰{}╯", "─".repeat(width)),
     ])
 }
@@ -276,6 +285,7 @@ pub fn step_indicator(current: usize, total: usize) -> String {
 
 /// Task progress box
 pub fn task_progress(title: &str, current: usize, total: usize, status: &str) -> Banner {
+    let inner_width = 36;
     let progress_width = 20;
     let ratio = if total > 0 {
         (current as f64 / total as f64).clamp(0.0, 1.0)
@@ -286,27 +296,62 @@ pub fn task_progress(title: &str, current: usize, total: usize, status: &str) ->
     let empty = progress_width.saturating_sub(filled);
     let bar = format!("[{}{}]", "█".repeat(filled), "░".repeat(empty));
     let percent = format!("{:.0}%", ratio * 100.0);
-    let status_line: String = format!("│  Status: {}                        │", status)
-        .chars()
-        .take(38)
-        .collect();
+
+    let safe_title = crate::ui::components::truncate_to_display_width(
+        &crate::ui::components::tui_safe_text(title),
+        inner_width - 4,
+    );
+    let title_w = crate::ui::components::visible_width(&safe_title);
+    let top_line = format!(
+        "╭─ {} {}╮",
+        safe_title,
+        "─".repeat(inner_width.saturating_sub(title_w + 3))
+    );
+
+    let pad_row = |body: &str| -> String {
+        let clipped = crate::ui::components::truncate_to_display_width(body, inner_width - 1);
+        let w = crate::ui::components::visible_width(&clipped);
+        format!(
+            "│{}{} │",
+            clipped,
+            " ".repeat((inner_width - 1).saturating_sub(w))
+        )
+    };
+
+    let progress_line = pad_row(&format!("  Progress: {} {}", bar, percent));
+    let safe_status = crate::ui::components::tui_safe_text(status);
+    let status_line = pad_row(&format!("  Status: {}", safe_status));
+    let blank_line = format!("│{}│", " ".repeat(inner_width));
+    let bottom_line = format!("╰{}╯", "─".repeat(inner_width));
 
     Banner::new(vec![
-        &format!("╭─ {} ─────────────────────────╮", title),
-        "│                                    │",
-        &format!("│  Progress: {} {}       │", bar, percent),
+        &top_line,
+        &blank_line,
+        &progress_line,
         &status_line,
-        "│                                    │",
-        "╰────────────────────────────────────╯",
+        &blank_line,
+        &bottom_line,
     ])
 }
 
 /// Metric display
 pub fn metric_box(label: &str, value: &str, unit: &str) -> Banner {
+    let safe_label = crate::ui::components::truncate_to_display_width(
+        &crate::ui::components::tui_safe_text(label),
+        16,
+    );
+    let label_pad = 16usize.saturating_sub(crate::ui::components::visible_width(&safe_label));
+    let val_unit = format!(
+        "{} {}",
+        crate::ui::components::tui_safe_text(value),
+        crate::ui::components::tui_safe_text(unit)
+    );
+    let clipped_val = crate::ui::components::truncate_to_display_width(&val_unit, 16);
+    let val_pad = 16usize.saturating_sub(crate::ui::components::visible_width(&clipped_val));
     Banner::new(vec![
         "┌──────────────────┐",
-        &format!("│ {:<16} │", label),
-        &format!("│ {:>12} {} │", value, unit),
+        &format!("│ {}{} │", safe_label, " ".repeat(label_pad)),
+        &format!("│ {}{} │", " ".repeat(val_pad), clipped_val),
         "└──────────────────┘",
     ])
 }
@@ -333,13 +378,13 @@ pub fn garden_border(width: usize) -> Banner {
     Banner::new(vec![&vine_top, &vine_bottom])
 }
 
-/// Seasonal decorators
+/// Seasonal decorators (without U+FE0F VS-16 so terminal cell widths stay deterministic)
 pub fn seasonal_icon(month: u32) -> &'static str {
     match month {
         3..=5 => "🌸",  // Spring
-        6..=8 => "☀️",  // Summer
+        6..=8 => "☀",   // Summer
         9..=11 => "🍂", // Autumn
-        _ => "❄️",      // Winter
+        _ => "❄",       // Winter
     }
 }
 
@@ -350,8 +395,11 @@ pub fn seasonal_icon(month: u32) -> &'static str {
 /// Frame for tool output
 pub fn tool_output_frame(tool_name: &str, success: bool) -> (String, String) {
     let icon = if success { "✓" } else { "✗" };
-    let top = format!("╭─ {} {} ─────────────────────────────╮", icon, tool_name);
-    let bottom = "╰─────────────────────────────────────────╯".to_string();
+    let safe_tool = crate::ui::components::tui_safe_text(tool_name);
+    let inner_width = 41usize.max(crate::ui::components::visible_width(&safe_tool) + 6);
+    let fill = inner_width.saturating_sub(crate::ui::components::visible_width(&safe_tool) + 5);
+    let top = format!("╭─ {} {} {}╮", icon, safe_tool, "─".repeat(fill));
+    let bottom = format!("╰{}╯", "─".repeat(inner_width));
     (top, bottom)
 }
 
@@ -366,21 +414,25 @@ pub fn code_frame(language: &str) -> (String, String) {
 // Multi-line Text Formatting
 // ============================================================================
 
-/// Wrap text to fit width
+/// Wrap text to fit display width
 pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut current_line = String::new();
+    let mut current_width = 0usize;
 
-    #[allow(clippy::int_plus_one)]
     for word in text.split_whitespace() {
+        let word_w = crate::ui::components::visible_width(word);
         if current_line.is_empty() {
             current_line = word.to_string();
-        } else if current_line.len() + word.len() + 1 <= width {
+            current_width = word_w;
+        } else if current_width + word_w < width {
             current_line.push(' ');
             current_line.push_str(word);
+            current_width += word_w + 1;
         } else {
             lines.push(current_line);
             current_line = word.to_string();
+            current_width = word_w;
         }
     }
 
@@ -393,15 +445,21 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
 
 /// Create a text box with wrapped text
 pub fn text_box(text: &str, width: usize) -> Banner {
+    let safe = crate::ui::components::tui_safe_text(text);
     let inner_width = width.saturating_sub(4);
-    let wrapped = wrap_text(text, inner_width);
+    let wrapped = wrap_text(&safe, inner_width);
 
     let mut lines = Vec::new();
     lines.push(format!("╭{}╮", "─".repeat(width.saturating_sub(2))));
 
     for line in wrapped {
-        let padding = inner_width.saturating_sub(line.chars().count());
-        lines.push(format!("│ {}{} │", line, " ".repeat(padding)));
+        let clipped = if crate::ui::components::visible_width(&line) > inner_width {
+            crate::ui::components::truncate_to_display_width(&line, inner_width)
+        } else {
+            line
+        };
+        let padding = inner_width.saturating_sub(crate::ui::components::visible_width(&clipped));
+        lines.push(format!("│ {}{} │", clipped, " ".repeat(padding)));
     }
 
     lines.push(format!("╰{}╯", "─".repeat(width.saturating_sub(2))));

@@ -21,7 +21,7 @@ use crate::swl::types::schema::StateSchema;
 use crate::tools::ToolRegistry;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn, Span};
@@ -254,7 +254,7 @@ pub struct SwlRuntime {
     workflow_name: Option<String>,
     /// Gates every workflow-step tool call the same way the CLI/TUI agent
     /// loop and MCP server do. See `execute_tool_call`.
-    safety: crate::safety::SafetyChecker,
+    safety: Arc<crate::safety::SafetyChecker>,
     /// Optional guardrail enforcer shared with `GuardedSwlRuntime` (or created per
     /// workflow run by `SwlRuntime::execute_workflow`) so every checkpoint runs.
     pub(crate) enforcer: Option<Arc<Mutex<crate::swl::guardrails::GuardrailEnforcer>>>,
@@ -263,20 +263,112 @@ pub struct SwlRuntime {
     pub(crate) workflow_tool_guards: Arc<Mutex<Vec<(crate::swl::guardrails::GuardrailDef, u64)>>>,
     /// Counts `PreTool` and `PostTool` evaluations of `workflow_tool_guards`.
     pub(crate) workflow_tool_tracker: Arc<ToolGuardTracker>,
+    /// Run-scoped measured token counter for `workflow.budget.max_tokens`.
+    pub(crate) budget_tokens_used: Arc<AtomicU64>,
+    /// Latched when `budget_max_tokens` is set and an LLM call fails, times out,
+    /// or omits provider token usage.
+    pub(crate) budget_unmetered_tokens: Arc<AtomicBool>,
+    /// Optional token budget limit for the active workflow.
+    pub(crate) budget_max_tokens: Option<u64>,
+    /// Optional wall-clock deadline for the active workflow.
+    pub(crate) budget_deadline: Option<std::time::Instant>,
+    /// Optional wall-clock limit in seconds for error reporting.
+    pub(crate) budget_max_wall_secs: Option<u64>,
 }
 
-/// Load the safety config for an SWL runtime. Falls back to defaults (which
-/// are already conservative) if no config file is found or it fails to
-/// parse, rather than refusing to construct the runtime entirely.
-fn load_swl_safety_config() -> crate::config::SafetyConfig {
-    match crate::config::Config::load(None) {
-        Ok(config) => config.safety,
-        Err(e) => {
+const MIN_SWL_TOOL_ITERATIONS: usize = 24;
+
+pub(crate) fn resolve_swl_tool_iterations(agent: &crate::config::AgentConfig) -> usize {
+    agent.max_iterations.max(MIN_SWL_TOOL_ITERATIONS)
+}
+
+pub(crate) fn resolve_step_client(
+    base: &Arc<ApiClient>,
+    model: Option<&str>,
+    max_tokens: Option<usize>,
+    temperature: Option<f32>,
+) -> Arc<ApiClient> {
+    let base_cfg = base.config();
+    let mut cfg = base_cfg.clone();
+    let mut changed = false;
+
+    if let Some(raw_model) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        if let Some(profile) = base_cfg
+            .models
+            .get(raw_model)
+            .or_else(|| base_cfg.models.values().find(|p| p.model == raw_model))
+        {
+            if cfg.endpoint != profile.endpoint {
+                cfg.endpoint = profile.endpoint.clone();
+                changed = true;
+            }
+            if cfg.model != profile.model {
+                cfg.model = profile.model.clone();
+                changed = true;
+            }
+            if cfg.context_length != profile.context_length {
+                cfg.context_length = profile.context_length;
+                changed = true;
+            }
+            if cfg.max_tokens != profile.max_tokens {
+                cfg.max_tokens = profile.max_tokens;
+                changed = true;
+            }
+            if (cfg.temperature - profile.temperature).abs() > f32::EPSILON {
+                cfg.temperature = profile.temperature;
+                changed = true;
+            }
+            if profile.api_key.is_some() && cfg.api_key != profile.api_key {
+                cfg.api_key = profile.api_key.clone();
+                changed = true;
+            }
+            if profile.extra_body.is_some() && cfg.extra_body != profile.extra_body {
+                cfg.extra_body = profile.extra_body.clone();
+                changed = true;
+            }
+        } else {
+            let is_default_alias = raw_model.eq_ignore_ascii_case("default");
+            let is_stale_anthropic = crate::api::is_anthropic_endpoint_or_model("", raw_model)
+                && !crate::api::is_anthropic_endpoint_or_model(&base_cfg.endpoint, &base_cfg.model);
+            let is_single_model_local =
+                base_cfg.models.is_empty() && crate::config::is_local_endpoint(&base_cfg.endpoint);
+            if !is_default_alias
+                && !is_stale_anthropic
+                && !is_single_model_local
+                && cfg.model != raw_model
+            {
+                cfg.model = raw_model.to_string();
+                changed = true;
+            }
+        }
+    }
+
+    if let Some(mt) = max_tokens.filter(|&v| v > 0) {
+        if cfg.max_tokens != mt {
+            cfg.max_tokens = mt;
+            changed = true;
+        }
+    }
+
+    if let Some(temp) = temperature {
+        if (cfg.temperature - temp).abs() > f32::EPSILON {
+            cfg.temperature = temp;
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return Arc::clone(base);
+    }
+
+    match base.rebuild(&cfg) {
+        Ok(rebuilt) => Arc::new(rebuilt),
+        Err(err) => {
             tracing::warn!(
-                "SWL runtime: failed to load selfware config ({}), using default safety settings",
-                e
+                error = %err,
+                "Failed to rebuild ApiClient for workflow step overrides; using base client"
             );
-            crate::config::SafetyConfig::default()
+            Arc::clone(base)
         }
     }
 }
@@ -284,37 +376,54 @@ fn load_swl_safety_config() -> crate::config::SafetyConfig {
 impl SwlRuntime {
     /// Create a new runtime with API client
     pub fn new(client: Arc<ApiClient>) -> Self {
-        let safety_config = load_swl_safety_config();
-        let tool_registry = Arc::new(ToolRegistry::with_safety_config(Some(&safety_config)));
+        let safety_config = client.config().safety.clone();
+        let computer_config = client.config().computer.clone();
+        let tool_registry = Arc::new(ToolRegistry::with_configs(
+            Some(&safety_config),
+            Some(&computer_config),
+        ));
+        let max_tool_iterations = resolve_swl_tool_iterations(&client.config().agent);
         Self {
             client,
             tool_registry,
             context: Arc::new(Mutex::new(ExecutionContext::new())),
             dry_run: false,
             last_workflow_duration_ms: AtomicU64::new(0),
-            max_tool_iterations: 50,
+            max_tool_iterations,
             workflow_name: None,
-            safety: crate::safety::SafetyChecker::new(&safety_config),
+            safety: Arc::new(crate::safety::SafetyChecker::new(&safety_config)),
             enforcer: None,
             workflow_tool_guards: Arc::new(Mutex::new(Vec::new())),
             workflow_tool_tracker: Arc::new(ToolGuardTracker::default()),
+            budget_tokens_used: Arc::new(AtomicU64::new(0)),
+            budget_unmetered_tokens: Arc::new(AtomicBool::new(false)),
+            budget_max_tokens: None,
+            budget_deadline: None,
+            budget_max_wall_secs: None,
         }
     }
 
     /// Create a new runtime with a custom tool registry
     pub fn with_tool_registry(client: Arc<ApiClient>, tool_registry: Arc<ToolRegistry>) -> Self {
+        let max_tool_iterations = resolve_swl_tool_iterations(&client.config().agent);
+        let safety_checker = Arc::new(crate::safety::SafetyChecker::new(&client.config().safety));
         Self {
             client,
             tool_registry,
             context: Arc::new(Mutex::new(ExecutionContext::new())),
             dry_run: false,
             last_workflow_duration_ms: AtomicU64::new(0),
-            max_tool_iterations: 50,
+            max_tool_iterations,
             workflow_name: None,
-            safety: crate::safety::SafetyChecker::new(&load_swl_safety_config()),
+            safety: safety_checker,
             enforcer: None,
             workflow_tool_guards: Arc::new(Mutex::new(Vec::new())),
             workflow_tool_tracker: Arc::new(ToolGuardTracker::default()),
+            budget_tokens_used: Arc::new(AtomicU64::new(0)),
+            budget_unmetered_tokens: Arc::new(AtomicBool::new(false)),
+            budget_max_tokens: None,
+            budget_deadline: None,
+            budget_max_wall_secs: None,
         }
     }
 
@@ -323,19 +432,28 @@ impl SwlRuntime {
         // For dry-run, we create a minimal config
         let config = crate::config::Config::default();
         let client = Arc::new(ApiClient::new(&config).expect("Failed to create API client"));
-        let tool_registry = Arc::new(ToolRegistry::with_safety_config(Some(&config.safety)));
+        let tool_registry = Arc::new(ToolRegistry::with_configs(
+            Some(&config.safety),
+            Some(&config.computer),
+        ));
+        let max_tool_iterations = resolve_swl_tool_iterations(&config.agent);
         Self {
             client,
             tool_registry,
             context: Arc::new(Mutex::new(ExecutionContext::new())),
             dry_run: true,
             last_workflow_duration_ms: AtomicU64::new(0),
-            max_tool_iterations: 50,
+            max_tool_iterations,
             workflow_name: None,
-            safety: crate::safety::SafetyChecker::new(&config.safety),
+            safety: Arc::new(crate::safety::SafetyChecker::new(&config.safety)),
             enforcer: None,
             workflow_tool_guards: Arc::new(Mutex::new(Vec::new())),
             workflow_tool_tracker: Arc::new(ToolGuardTracker::default()),
+            budget_tokens_used: Arc::new(AtomicU64::new(0)),
+            budget_unmetered_tokens: Arc::new(AtomicBool::new(false)),
+            budget_max_tokens: None,
+            budget_deadline: None,
+            budget_max_wall_secs: None,
         }
     }
 
@@ -344,9 +462,14 @@ impl SwlRuntime {
         client: Arc<ApiClient>,
         workflow_name: &str,
     ) -> Result<Self> {
-        let safety_config = load_swl_safety_config();
-        let tool_registry = Arc::new(ToolRegistry::with_safety_config(Some(&safety_config)));
+        let safety_config = client.config().safety.clone();
+        let computer_config = client.config().computer.clone();
+        let tool_registry = Arc::new(ToolRegistry::with_configs(
+            Some(&safety_config),
+            Some(&computer_config),
+        ));
         let context = ExecutionContext::with_file_persistence(workflow_name).await?;
+        let max_tool_iterations = resolve_swl_tool_iterations(&client.config().agent);
 
         Ok(Self {
             client,
@@ -354,12 +477,17 @@ impl SwlRuntime {
             context: Arc::new(Mutex::new(context)),
             dry_run: false,
             last_workflow_duration_ms: AtomicU64::new(0),
-            max_tool_iterations: 50,
+            max_tool_iterations,
             workflow_name: Some(workflow_name.to_string()),
-            safety: crate::safety::SafetyChecker::new(&safety_config),
+            safety: Arc::new(crate::safety::SafetyChecker::new(&safety_config)),
             enforcer: None,
             workflow_tool_guards: Arc::new(Mutex::new(Vec::new())),
             workflow_tool_tracker: Arc::new(ToolGuardTracker::default()),
+            budget_tokens_used: Arc::new(AtomicU64::new(0)),
+            budget_unmetered_tokens: Arc::new(AtomicBool::new(false)),
+            budget_max_tokens: None,
+            budget_deadline: None,
+            budget_max_wall_secs: None,
         })
     }
 
@@ -367,6 +495,231 @@ impl SwlRuntime {
     pub(crate) fn reset_workflow_tool_guards(&mut self) {
         self.workflow_tool_guards = Arc::new(Mutex::new(Vec::new()));
         self.workflow_tool_tracker = Arc::new(ToolGuardTracker::default());
+    }
+
+    /// Configure run-scoped wall-clock and token budgets from `workflow.budget`.
+    pub(crate) fn configure_workflow_budget(&mut self, budget: &crate::workflows::WorkflowBudget) {
+        self.budget_tokens_used = Arc::new(AtomicU64::new(0));
+        self.budget_unmetered_tokens = Arc::new(AtomicBool::new(false));
+        self.budget_max_tokens = budget.max_tokens;
+        self.budget_max_wall_secs = budget.max_wall_secs;
+        self.budget_deadline = budget
+            .max_wall_secs
+            .map(|secs| std::time::Instant::now() + std::time::Duration::from_secs(secs));
+    }
+
+    /// Run a workflow body future bounded by `budget_max_wall_secs` if configured.
+    pub(crate) async fn run_with_wall_budget<F>(
+        &self,
+        workflow_name: &str,
+        fut: F,
+    ) -> Result<ExecutionResult>
+    where
+        F: std::future::Future<Output = Result<ExecutionResult>>,
+    {
+        if let Some(max_secs) = self.budget_max_wall_secs {
+            let remaining = self
+                .budget_deadline
+                .map(|d| d.saturating_duration_since(std::time::Instant::now()))
+                .unwrap_or_else(|| std::time::Duration::from_secs(max_secs));
+            match tokio::time::timeout(remaining, fut).await {
+                Ok(res) => res,
+                Err(_) => Err(crate::errors::SelfwareError::Internal(format!(
+                    "SWL workflow '{}' exceeded max_wall_secs budget ({}s)",
+                    workflow_name, max_secs
+                ))),
+            }
+        } else {
+            fut.await
+        }
+    }
+
+    /// Fail if either wall-clock or measured token budget is exhausted before starting work.
+    pub(crate) fn check_budget_before_step(&self) -> Result<()> {
+        if let (Some(deadline), Some(max_secs)) = (self.budget_deadline, self.budget_max_wall_secs)
+        {
+            if std::time::Instant::now() >= deadline {
+                return Err(crate::errors::SelfwareError::Internal(format!(
+                    "SWL workflow exceeded max_wall_secs budget ({}s)",
+                    max_secs
+                )));
+            }
+        }
+        if let Some(max_tokens) = self.budget_max_tokens {
+            if self.budget_unmetered_tokens.load(Ordering::Relaxed) {
+                return Err(crate::errors::SelfwareError::Internal(format!(
+                    "SWL workflow cannot continue under max_tokens budget ({}): prior LLM call failed, timed out, or did not report token usage",
+                    max_tokens
+                )));
+            }
+            let used = self.budget_tokens_used.load(Ordering::Relaxed);
+            if used >= max_tokens {
+                return Err(crate::errors::SelfwareError::Internal(format!(
+                    "SWL workflow exceeded max_tokens budget ({} >= {})",
+                    used, max_tokens
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Record the active wave concurrency width in state so `args.parallel_count` reflects reality.
+    pub(crate) async fn set_parallel_count(&self, count: usize) {
+        let mut ctx = self.context.lock().await;
+        ctx.set_json(
+            "parallel_count".to_string(),
+            serde_json::json!(count.max(1)),
+        );
+    }
+
+    /// Render `{{var}}`, `{{var | default('fallback')}}`, `{{agent.output...}}`, and `{{all_previous}}`.
+    pub(crate) fn render_template_string(
+        raw: &str,
+        state: &HashMap<String, serde_json::Value>,
+    ) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut rest = raw;
+        while let Some(start) = rest.find("{{") {
+            out.push_str(&rest[..start]);
+            let after_open = &rest[start + 2..];
+            let Some(end) = after_open.find("}}") else {
+                out.push_str(&rest[start..]);
+                return out;
+            };
+            let expr = after_open[..end].trim();
+            let replacement = Self::resolve_template_expr(expr, state);
+            out.push_str(&replacement);
+            rest = &after_open[end + 2..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    fn resolve_template_expr(expr: &str, state: &HashMap<String, serde_json::Value>) -> String {
+        if expr == "all_previous" {
+            let mut entries: Vec<(&String, &serde_json::Value)> = state
+                .iter()
+                .filter(|(k, _)| {
+                    !matches!(
+                        k.as_str(),
+                        "workflow_name" | "parallel_count" | "duration" | "duration_ms"
+                    )
+                })
+                .collect();
+            entries.sort_by_key(|(k, _)| *k);
+            return entries
+                .into_iter()
+                .map(|(k, v)| {
+                    let s = v
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string());
+                    format!("{k}: {s}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+        }
+
+        if let Some((var_part, rest)) = expr.split_once('|') {
+            let var_name = var_part.trim();
+            if let Some(val) = Self::lookup_state_string(var_name, state) {
+                return val;
+            }
+            let rest = rest.trim();
+            if let Some(inner) = rest
+                .strip_prefix("default(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                return inner
+                    .trim()
+                    .trim_matches('\'')
+                    .trim_matches('"')
+                    .to_string();
+            }
+        }
+
+        if let Some(val) = Self::lookup_state_string(expr, state) {
+            return val;
+        }
+
+        // Handle `agent.output` or `agent.output.field`
+        if let Some((agent_part, _)) = expr.split_once(".output") {
+            if let Some(val) = Self::lookup_state_string(agent_part.trim(), state) {
+                return val;
+            }
+        }
+
+        format!("{{{{{expr}}}}}")
+    }
+
+    fn lookup_state_string(
+        key: &str,
+        state: &HashMap<String, serde_json::Value>,
+    ) -> Option<String> {
+        state.get(key).map(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| v.to_string())
+        })
+    }
+
+    /// Render a `serde_yaml::Value` step input against workflow state.
+    pub(crate) fn render_step_input(
+        input: &serde_yaml::Value,
+        state: &HashMap<String, serde_json::Value>,
+    ) -> String {
+        match input {
+            serde_yaml::Value::String(s) => Self::render_template_string(s, state),
+            serde_yaml::Value::Sequence(seq) => seq
+                .iter()
+                .map(|item| Self::render_step_input(item, state))
+                .collect::<Vec<_>>()
+                .join(", "),
+            serde_yaml::Value::Mapping(map) => map
+                .iter()
+                .map(|(k, v)| {
+                    let key = k.as_str().map(str::to_string).unwrap_or_else(|| {
+                        serde_yaml::to_string(k)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string()
+                    });
+                    format!("{key}: {}", Self::render_step_input(v, state))
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            serde_yaml::Value::Bool(b) => b.to_string(),
+            serde_yaml::Value::Number(n) => n.to_string(),
+            serde_yaml::Value::Null => String::new(),
+            other => serde_yaml::to_string(other)
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        }
+    }
+
+    /// Prepare an `AggregateStage` (`reduce` or `merge`) agent + rendered input mapping.
+    pub(crate) fn prepare_aggregate_stage(
+        stage: &crate::swl::parser::ast::AggregateStage,
+        doc: &SwlDocument,
+    ) -> Option<(String, AgentDefinition, Option<serde_yaml::Value>)> {
+        let mut agent = doc.agents.get(&stage.agent)?.clone();
+        if let Some(instruction) = &stage.instruction {
+            agent.instruction = Some(instruction.clone());
+        }
+        let input = if stage.inputs.is_empty() {
+            None
+        } else {
+            let mut map = serde_yaml::Mapping::new();
+            for key in &stage.inputs {
+                map.insert(
+                    serde_yaml::Value::String(key.clone()),
+                    serde_yaml::Value::String(format!("{{{{{key}}}}}")),
+                );
+            }
+            Some(serde_yaml::Value::Mapping(map))
+        };
+        Some((stage.agent.clone(), agent, input))
     }
 
     /// Activate a standalone `PreTool` / `PostTool` step guard for subsequent tool calls.
@@ -500,6 +853,7 @@ impl SwlRuntime {
         run.workflow_name = Some(workflow_name.to_string());
         run.enforcer = Some(Arc::new(Mutex::new(raw_enforcer)));
         run.reset_workflow_tool_guards();
+        run.configure_workflow_budget(&workflow.budget);
 
         // Record workflow start time for telemetry
         let workflow_start = std::time::Instant::now();
@@ -525,13 +879,17 @@ impl SwlRuntime {
             run.enforce_guardrail_def(def, &pre_ctx).await?;
         }
 
-        // Execute based on workflow type
-        let result = match workflow.workflow_type {
-            WorkflowType::Sequential => run.execute_sequential(doc, workflow).await,
-            WorkflowType::Parallel => run.execute_parallel(doc, workflow).await,
-            WorkflowType::MapReduce => run.execute_map_reduce(doc, workflow).await,
-            WorkflowType::Conditional => run.execute_conditional(doc, workflow).await,
-        };
+        // Execute based on workflow type, bounded by workflow.budget.max_wall_secs if set
+        let result = run
+            .run_with_wall_budget(workflow_name, async {
+                match workflow.workflow_type {
+                    WorkflowType::Sequential => run.execute_sequential(doc, workflow).await,
+                    WorkflowType::Parallel => run.execute_parallel(doc, workflow).await,
+                    WorkflowType::MapReduce => run.execute_map_reduce(doc, workflow).await,
+                    WorkflowType::Conditional => run.execute_conditional(doc, workflow).await,
+                }
+            })
+            .await;
 
         // Record elapsed duration BEFORE post-workflow guardrails run
         let elapsed = workflow_start.elapsed();
@@ -719,6 +1077,10 @@ impl SwlRuntime {
             }
         }
         guard_ctx
+            .state
+            .entry("parallel_count".to_string())
+            .or_insert_with(|| serde_json::json!(1));
+        guard_ctx
     }
 
     async fn enforce_enforcer_checkpoint(
@@ -847,9 +1209,13 @@ impl SwlRuntime {
         agent_name: &str,
         agent: &AgentDefinition,
         step_guard: Option<&crate::swl::parser::ast::Guardrail>,
+        action: Option<&str>,
+        input: Option<&serde_yaml::Value>,
         dry_run_label: &str,
     ) -> Result<Option<String>> {
         use crate::swl::guardrails::GuardrailType;
+
+        self.check_budget_before_step()?;
 
         let step_guard_def = match step_guard {
             Some(guard) => Some(
@@ -894,7 +1260,13 @@ impl SwlRuntime {
                 dry_run_label, agent_name
             );
             let dry_out = self
-                .execute_agent_with_step_guard(agent_name, agent, step_tool_guard)
+                .execute_agent_with_step_guard_and_input(
+                    agent_name,
+                    agent,
+                    step_tool_guard,
+                    action,
+                    input,
+                )
                 .await?;
             let post_ctx = self
                 .build_step_guard_context(Some(agent_name), Some(&dry_out))
@@ -915,7 +1287,13 @@ impl SwlRuntime {
         }
 
         let output = self
-            .execute_agent_with_step_guard(agent_name, agent, step_tool_guard)
+            .execute_agent_with_step_guard_and_input(
+                agent_name,
+                agent,
+                step_tool_guard,
+                action,
+                input,
+            )
             .await?;
         {
             let mut ctx = self.context.lock().await;
@@ -971,6 +1349,14 @@ impl SwlRuntime {
                         } else {
                             GuardrailType::PostAgent
                         };
+                        if matches!(default_type, GuardrailType::PreAgent) {
+                            if let Some(guarded::ParallelStage::Wave(next_wave)) =
+                                stages.get(stage_idx + 1)
+                            {
+                                self.set_parallel_count(guarded::wave_branch_width(next_wave))
+                                    .await;
+                            }
+                        }
                         let next_agent = stages.get(stage_idx + 1).and_then(|s| match s {
                             guarded::ParallelStage::Wave(wave) if wave.len() == 1 => {
                                 match wave[0] {
@@ -992,15 +1378,26 @@ impl SwlRuntime {
                         .await?;
                     }
                     guarded::ParallelStage::Wave(wave_steps) => {
+                        self.set_parallel_count(guarded::wave_branch_width(wave_steps))
+                            .await;
+
                         if self.dry_run {
                             let mut wave_outputs = Vec::new();
                             for step in wave_steps {
                                 match step {
-                                    guarded::ResolvedStep::Agent { name, agent, guard } => {
+                                    guarded::ResolvedStep::Agent {
+                                        name,
+                                        agent,
+                                        guard,
+                                        action,
+                                        input,
+                                    } => {
                                         self.execute_resolved_agent_step(
                                             name,
                                             agent,
                                             guard.as_ref(),
+                                            action.as_deref(),
+                                            input.as_ref(),
                                             " (parallel)",
                                         )
                                         .await?;
@@ -1029,16 +1426,26 @@ impl SwlRuntime {
                         for step in wave_steps {
                             let runtime = self.clone();
                             match step {
-                                guarded::ResolvedStep::Agent { name, agent, guard } => {
+                                guarded::ResolvedStep::Agent {
+                                    name,
+                                    agent,
+                                    guard,
+                                    action,
+                                    input,
+                                } => {
                                     let agent_name = name.clone();
                                     let agent_def = (**agent).clone();
                                     let step_guard = guard.clone();
-                                    handles.push(tokio::spawn(async move {
+                                    let step_action = action.clone();
+                                    let step_input = input.clone();
+                                    handles.push(crate::tools::workspace_root::spawn(async move {
                                         let output = runtime
                                             .execute_resolved_agent_step(
                                                 &agent_name,
                                                 &agent_def,
                                                 step_guard.as_ref(),
+                                                step_action.as_deref(),
+                                                step_input.as_ref(),
                                                 " (parallel)",
                                             )
                                             .await?
@@ -1050,7 +1457,7 @@ impl SwlRuntime {
                                 }
                                 guarded::ResolvedStep::Parallel(branches) => {
                                     let cloned_branches = branches.clone();
-                                    handles.push(tokio::spawn(async move {
+                                    handles.push(crate::tools::workspace_root::spawn(async move {
                                         let (_, branch_outs) = runtime
                                             .execute_resolved_steps_parallel(&cloned_branches)
                                             .await?;
@@ -1084,9 +1491,23 @@ impl SwlRuntime {
         let mut last_agents: Vec<(String, String)> = Vec::new();
         for (idx, step) in steps.iter().enumerate() {
             match step {
-                guarded::ResolvedStep::Agent { name, agent, guard } => {
+                guarded::ResolvedStep::Agent {
+                    name,
+                    agent,
+                    guard,
+                    action,
+                    input,
+                } => {
+                    self.set_parallel_count(1).await;
                     if let Some(output) = self
-                        .execute_resolved_agent_step(name, agent, guard.as_ref(), "")
+                        .execute_resolved_agent_step(
+                            name,
+                            agent,
+                            guard.as_ref(),
+                            action.as_deref(),
+                            input.as_ref(),
+                            "",
+                        )
                         .await?
                     {
                         outputs.insert(name.clone(), output.clone());
@@ -1170,11 +1591,33 @@ impl SwlRuntime {
 
         let steps = guarded::resolve_workflow_steps(doc, workflow)?;
         let (status, ordered_outputs) = self.execute_resolved_steps_parallel(&steps).await?;
-        let outputs: HashMap<String, String> = if self.dry_run {
+        let mut outputs: HashMap<String, String> = if self.dry_run {
             HashMap::new()
         } else {
             ordered_outputs.into_iter().collect()
         };
+        if status == ExecutionStatus::Completed {
+            if let Some(merge) = &workflow.merge {
+                if let Some((merge_name, merge_agent, merge_input)) =
+                    Self::prepare_aggregate_stage(merge, doc)
+                {
+                    self.set_parallel_count(1).await;
+                    if let Some(merge_out) = self
+                        .execute_resolved_agent_step(
+                            &merge_name,
+                            &merge_agent,
+                            None,
+                            None,
+                            merge_input.as_ref(),
+                            " (merge)",
+                        )
+                        .await?
+                    {
+                        outputs.insert(merge_name, merge_out);
+                    }
+                }
+            }
+        }
         let duration_ms = if self.dry_run {
             0
         } else {
@@ -1207,17 +1650,36 @@ impl SwlRuntime {
             ordered_map_outputs.into_iter().collect()
         };
 
-        // Reduce phase: honor the configured reduce stage.
-        if let Some(reduce_agent_name) = guarded::select_reduce_agent(workflow, doc) {
-            if let Some(agent) = doc.agents.get(&reduce_agent_name) {
-                if map_status == ExecutionStatus::Completed {
-                    if let Some(reduce_output) = self
-                        .execute_resolved_agent_step(&reduce_agent_name, agent, None, " (reduce)")
-                        .await?
+        // Reduce phase: honor the configured reduce stage (`instruction` + `inputs`).
+        if map_status == ExecutionStatus::Completed {
+            match &workflow.reduce {
+                Some(crate::swl::parser::ast::ReduceStage::Aggregate(agg)) => {
+                    if let Some((reduce_name, reduce_agent, reduce_input)) =
+                        Self::prepare_aggregate_stage(agg, doc)
                     {
-                        map_outputs.insert(reduce_agent_name, reduce_output);
+                        self.set_parallel_count(1).await;
+                        if let Some(reduce_output) = self
+                            .execute_resolved_agent_step(
+                                &reduce_name,
+                                &reduce_agent,
+                                None,
+                                None,
+                                reduce_input.as_ref(),
+                                " (reduce)",
+                            )
+                            .await?
+                        {
+                            map_outputs.insert(reduce_name, reduce_output);
+                        }
                     }
                 }
+                Some(crate::swl::parser::ast::ReduceStage::Code(_)) => {
+                    return Err(crate::errors::SelfwareError::Internal(
+                        "ReduceStage::Code is not supported by SwlRuntime; use an aggregate reduce agent instead"
+                            .to_string(),
+                    ));
+                }
+                None => {}
             }
         }
 
@@ -1265,11 +1727,27 @@ impl SwlRuntime {
         }
 
         if idx < steps.len() {
+            let mut condition_key: Option<String> = None;
             let condition_result = match &steps[idx] {
-                guarded::ResolvedStep::Agent { name, agent, guard } => {
+                guarded::ResolvedStep::Agent {
+                    name,
+                    agent,
+                    guard,
+                    action,
+                    input,
+                } => {
+                    self.set_parallel_count(1).await;
                     let out = self
-                        .execute_resolved_agent_step(name, agent, guard.as_ref(), " (condition)")
+                        .execute_resolved_agent_step(
+                            name,
+                            agent,
+                            guard.as_ref(),
+                            action.as_deref(),
+                            input.as_ref(),
+                            " (condition)",
+                        )
                         .await?;
+                    condition_key = Some(name.clone());
                     if self.dry_run {
                         "true".to_string()
                     } else {
@@ -1278,6 +1756,9 @@ impl SwlRuntime {
                 }
                 guarded::ResolvedStep::Parallel(branches) => {
                     let (_, outs) = self.execute_resolved_steps_parallel(branches).await?;
+                    if let Some((k, _)) = outs.first() {
+                        condition_key = Some(k.clone());
+                    }
                     if self.dry_run {
                         "true".to_string()
                     } else {
@@ -1287,8 +1768,12 @@ impl SwlRuntime {
                 guarded::ResolvedStep::Guard(_) => String::new(),
             };
 
+            let mut outputs = HashMap::new();
+            if let Some(key) = condition_key {
+                outputs.insert(key, condition_result.clone());
+            }
+
             if guarded::condition_result_is_true(&condition_result) {
-                let mut outputs = HashMap::new();
                 let status = self
                     .execute_resolved_steps_sequential(&steps[idx + 1..], &mut outputs)
                     .await?;
@@ -1299,6 +1784,13 @@ impl SwlRuntime {
                     duration_ms,
                 });
             }
+
+            let duration_ms = workflow_start.elapsed().as_millis() as u64;
+            return Ok(ExecutionResult {
+                status: ExecutionStatus::Completed,
+                outputs,
+                duration_ms,
+            });
         }
 
         let duration_ms = workflow_start.elapsed().as_millis() as u64;
@@ -1311,18 +1803,45 @@ impl SwlRuntime {
     }
 
     /// Execute a single agent with tool support and optional step-level `PreTool`/`PostTool` guard.
+    #[allow(dead_code)]
     pub(crate) async fn execute_agent_with_step_guard(
         &self,
         name: &str,
         agent: &AgentDefinition,
         step_tool_guard: Option<&crate::swl::guardrails::GuardrailDef>,
     ) -> Result<String> {
+        self.execute_agent_with_step_guard_and_input(name, agent, step_tool_guard, None, None)
+            .await
+    }
+
+    /// Execute a single agent (or `action: echo` log step) with optional step input & tool guard.
+    pub(crate) async fn execute_agent_with_step_guard_and_input(
+        &self,
+        name: &str,
+        agent: &AgentDefinition,
+        step_tool_guard: Option<&crate::swl::guardrails::GuardrailDef>,
+        action: Option<&str>,
+        input: Option<&serde_yaml::Value>,
+    ) -> Result<String> {
         use crate::errors::{SafetyError, SelfwareError};
-        use crate::swl::guardrails::{GuardrailType, ViolationAction};
 
         info!("Executing agent: {}", name);
 
         let agent_tracker = ToolGuardTracker::default();
+
+        if action == Some("echo") {
+            let state_snapshot = { self.context.lock().await.state.clone() };
+            let echo_msg = input
+                .map(|val| Self::render_step_input(val, &state_snapshot))
+                .or_else(|| agent.instruction.clone())
+                .unwrap_or_default();
+            info!("[SWL echo] {}: {}", name, echo_msg);
+            self.verify_unhosted_step_tool_guard(name, step_tool_guard, &agent_tracker)
+                .await?;
+            return Ok(echo_msg);
+        }
+
+        self.check_budget_before_step()?;
 
         if self.dry_run {
             self.verify_unhosted_step_tool_guard(name, step_tool_guard, &agent_tracker)
@@ -1336,14 +1855,34 @@ impl SwlRuntime {
         // Build system prompt with tool definitions
         let system_prompt = self.build_system_prompt(agent, &available_tools);
 
-        // Build the initial user message from instruction
-        let instruction = agent
+        // Build the initial user message from instruction + rendered step input
+        let mut user_prompt = agent
             .instruction
             .clone()
             .unwrap_or_else(|| "Complete the task.".to_string());
+        if let Some(step_input) = input {
+            let state_snapshot = { self.context.lock().await.state.clone() };
+            let rendered_input = Self::render_step_input(step_input, &state_snapshot);
+            if !rendered_input.trim().is_empty() {
+                user_prompt.push_str("\n\nContext:\n");
+                user_prompt.push_str(&rendered_input);
+            }
+        }
+
+        // Resolve per-agent client (model, max_tokens, temperature) against user config
+        let (agent_model, agent_max_tokens, agent_temp) = match &agent.model {
+            crate::swl::parser::ast::ModelSpec::Simple(m) => (Some(m.as_str()), None, None),
+            crate::swl::parser::ast::ModelSpec::Detailed(cfg) => (
+                Some(cfg.name.as_str()),
+                cfg.max_tokens.map(|v| v as usize),
+                cfg.temperature.map(|t| t as f32),
+            ),
+        };
+        let step_client =
+            resolve_step_client(&self.client, agent_model, agent_max_tokens, agent_temp);
 
         // Initialize conversation
-        let mut messages = vec![Message::system(system_prompt), Message::user(instruction)];
+        let mut messages = vec![Message::system(system_prompt), Message::user(user_prompt)];
 
         // Tool execution loop
         let mut iteration = 0;
@@ -1355,14 +1894,22 @@ impl SwlRuntime {
                     "Agent {} reached maximum tool iterations ({})",
                     name, self.max_tool_iterations
                 );
-                // Iteration exhaustion is a typed failure, not a successful
-                // completion (review finding: the loop appended a note and
-                // returned ordinary success text, letting the workflow
-                // classify an unfinished agent as completed).
                 return Err(crate::errors::SelfwareError::Internal(format!(
                     "agent {name} exhausted max_tool_iterations ({}) without completing",
                     self.max_tool_iterations
                 )));
+            }
+
+            if iteration > 1 {
+                self.check_budget_before_step()?;
+            }
+
+            let is_final_round =
+                !available_tools.is_empty() && iteration >= self.max_tool_iterations;
+            if is_final_round {
+                messages.push(Message::user(
+                    "Final round: tools are now disabled. Do not output tool calls; synthesize your final response strictly from the tool results already gathered.",
+                ));
             }
 
             // Track inference latency
@@ -1380,17 +1927,34 @@ impl SwlRuntime {
             );
             let _enter = span.enter();
 
-            // Get tool definitions for the API call
-            let tool_definitions = if available_tools.is_empty() {
+            // Get tool definitions for the API call (strip on final synthesis round)
+            let tool_definitions = if available_tools.is_empty() || is_final_round {
                 None
             } else {
                 Some(self.build_tool_definitions(&available_tools))
             };
 
-            // Call LLM
-            let response = self
-                .client
-                .chat(messages.clone(), tool_definitions, ThinkingMode::Disabled)
+            // Call LLM (respect configured thinking mode without mutating byte-0 system prompt).
+            // Arm an RAII guard so any error, wall-budget timeout cancellation, or empty-choice
+            // return latches `budget_unmetered_tokens` when `budget_max_tokens` is active.
+            struct InFlightSwlTokenGuard<'a> {
+                latch_on_drop: bool,
+                unmetered: &'a AtomicBool,
+            }
+            impl Drop for InFlightSwlTokenGuard<'_> {
+                fn drop(&mut self) {
+                    if self.latch_on_drop {
+                        self.unmetered.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            let mut inflight_guard = InFlightSwlTokenGuard {
+                latch_on_drop: self.budget_max_tokens.is_some(),
+                unmetered: &self.budget_unmetered_tokens,
+            };
+
+            let response = step_client
+                .chat(messages.clone(), tool_definitions, ThinkingMode::Enabled)
                 .await?;
 
             let choice = response.choices.into_iter().next().ok_or_else(|| {
@@ -1399,6 +1963,14 @@ impl SwlRuntime {
 
             // Calculate inference latency
             let duration_ms = inference_start.elapsed().as_millis() as u64;
+
+            let provider_reported_usage = response.usage.total_tokens > 0
+                || response.usage.prompt_tokens > 0
+                || response.usage.completion_tokens > 0;
+            if self.budget_max_tokens.is_some() && !provider_reported_usage {
+                self.budget_unmetered_tokens.store(true, Ordering::Relaxed);
+            }
+            inflight_guard.latch_on_drop = false;
 
             // Record telemetry (fall back to measured token accounting when
             // provider usage is zero — AGENTS.md Rule 4).
@@ -1416,7 +1988,10 @@ impl SwlRuntime {
                 crate::token_count::estimate_content_tokens(&choice.message.content.text_all())
                     as u32
             };
-            let total_tokens = (tokens_in + tokens_out) as u64;
+            let total_tokens =
+                (response.usage.total_tokens as u64).max((tokens_in + tokens_out) as u64);
+            self.budget_tokens_used
+                .fetch_add(total_tokens, Ordering::Relaxed);
 
             // Update span with telemetry data
             Span::current().record("duration_ms", duration_ms);
@@ -1443,17 +2018,26 @@ impl SwlRuntime {
 
             // Use the shared extractor: native `tool_calls` if present
             // and non-empty, otherwise fall back to text-format parsing
-            // of `content`. This is the same policy used by the main
-            // agent and `chat_with_profile`. See `src/api/tool_calling.rs`.
-            //
-            // SWL doesn't carry a per-runtime native_function_calling
-            // flag — `extract_tool_calls` ignores that flag in practice
-            // (it always tries native first, then falls back to text),
-            // so we pass `true` to make the intent explicit.
-            let extracted = extract_tool_calls(&choice.message, true);
+            // of `content` (or `reasoning_content` when content is empty).
+            let mut extracted = extract_tool_calls(&choice.message, true);
             let text = choice.message.content.text_all();
+            let reasoning = choice
+                .reasoning_content
+                .clone()
+                .or_else(|| choice.message.reasoning_content.clone());
+            if extracted.is_empty() && text.trim().is_empty() {
+                if let Some(ref reasoning_text) = reasoning {
+                    extracted = crate::api::extract_tool_calls_from_text(reasoning_text);
+                }
+            }
 
             if !extracted.is_empty() {
+                if is_final_round {
+                    return Err(crate::errors::SelfwareError::Internal(format!(
+                        "agent {name} exhausted max_tool_iterations ({}) without completing",
+                        self.max_tool_iterations
+                    )));
+                }
                 // Add assistant message with the extracted tool calls.
                 messages.push(Message {
                     role: "assistant".to_string(),
@@ -1464,10 +2048,7 @@ impl SwlRuntime {
                     name: None,
                 });
 
-                // Execute each tool call. `extract_tool_calls` already
-                // normalized text-format calls into OpenAI-style ToolCall
-                // values with synthetic ids, so we have a single code
-                // path for both native and text-parsed calls.
+                // Execute each tool call.
                 for tool_call in &extracted {
                     let tool_result = self
                         .execute_tool_call_with_guards(
@@ -1494,20 +2075,49 @@ impl SwlRuntime {
                     )
                     .content;
 
-                    // Add tool response message — use the (possibly
-                    // synthetic) tool_call_id so backends that demand
-                    // matching ids accept the trace.
-                    messages.push(Message::tool(sanitized_content, &tool_call.id));
+                    let max_tool_tokens = crate::agent::tool_dispatch::max_tool_result_tokens(
+                        step_client.config().context_length,
+                    );
+                    let final_tool_content = if tool_call.function.name == "file_read"
+                        && crate::agent::tool_dispatch::is_tool_results_spill_path(
+                            &tool_call.function.arguments,
+                        ) {
+                        crate::agent::tool_dispatch::format_spill_read_for_context(
+                            &tool_call.function.arguments,
+                            &sanitized_content,
+                            max_tool_tokens,
+                        )
+                        .unwrap_or(sanitized_content)
+                    } else {
+                        let est = crate::token_count::estimate_content_tokens(&sanitized_content);
+                        if est > max_tool_tokens {
+                            crate::agent::tool_dispatch::summarize_and_spill(
+                                &tool_call.function.name,
+                                &tool_call.id,
+                                &sanitized_content,
+                                est,
+                            )
+                            .await
+                        } else {
+                            sanitized_content
+                        }
+                    };
+
+                    messages.push(Message::tool(final_tool_content, &tool_call.id));
                 }
 
-                // Continue the loop for the agent to process tool results
                 continue;
             }
 
             // No tool calls - verify any attached blocking pre_tool/post_tool guard ran.
             self.verify_unhosted_step_tool_guard(name, step_tool_guard, &agent_tracker)
                 .await?;
-            return Ok(text);
+            let final_text = if !text.trim().is_empty() {
+                text
+            } else {
+                reasoning.unwrap_or_default()
+            };
+            return Ok(final_text);
         }
     }
 
@@ -1619,17 +2229,22 @@ Wait for tool results before proceeding. When done, respond with plain text only
     ) -> Vec<crate::api::types::ToolDefinition> {
         tool_names
             .iter()
-            .filter_map(|name| {
-                self.tool_registry
-                    .get(name)
-                    .map(|tool| crate::api::types::ToolDefinition {
-                        def_type: "function".to_string(),
-                        function: crate::api::types::FunctionDefinition {
-                            name: tool.name().to_string(),
-                            description: tool.description().to_string(),
-                            parameters: tool.schema(),
-                        },
-                    })
+            .filter_map(|name| match self.tool_registry.get(name) {
+                Some(tool) => Some(crate::api::types::ToolDefinition {
+                    def_type: "function".to_string(),
+                    function: crate::api::types::FunctionDefinition {
+                        name: tool.name().to_string(),
+                        description: tool.description().to_string(),
+                        parameters: tool.schema(),
+                    },
+                }),
+                None => {
+                    tracing::warn!(
+                        tool = %name,
+                        "SWL agent requested unknown tool not found in ToolRegistry; skipping"
+                    );
+                    None
+                }
             })
             .collect()
     }
@@ -1691,7 +2306,8 @@ Wait for tool results before proceeding. When done, respond with plain text only
             .build_step_guard_context(agent_name, None)
             .await
             .with_current_tool(&tool_call.function.name)
-            .with_tool_input(&tool_call.function.arguments);
+            .with_tool_input(&tool_call.function.arguments)
+            .with_git_branch(crate::swl::guardrails::resolve_current_git_branch());
 
         if let Some(enforcer_arc) = &self.enforcer {
             let summary = {
@@ -1753,13 +2369,29 @@ Wait for tool results before proceeding. When done, respond with plain text only
             }
         }
 
-        // Parse arguments
-        let args: serde_json::Value = serde_json::from_str(&tool_call.function.arguments)?;
+        // Parse arguments (empty or `null` normalizes to `{}` matching workflow_cmd.rs)
+        let trimmed_args = tool_call.function.arguments.trim();
+        let args: serde_json::Value = if trimmed_args.is_empty() {
+            serde_json::json!({})
+        } else {
+            match serde_json::from_str(trimmed_args)? {
+                serde_json::Value::Null => serde_json::json!({}),
+                other => other,
+            }
+        };
+
+        if let Some(tool) = self.tool_registry.get(&tool_call.function.name) {
+            crate::tools::validate_tool_arguments_schema(
+                &tool_call.function.name,
+                &tool.schema(),
+                &args,
+            )?;
+        }
 
         // Execute the tool
         let result = self
             .tool_registry
-            .execute(&tool_call.function.name, args)
+            .execute_any(&tool_call.function.name, args)
             .await?;
 
         let post_ctx = pre_ctx.with_tool_output(result.to_string());
@@ -1770,11 +2402,8 @@ Wait for tool results before proceeding. When done, respond with plain text only
                 enforcer.check(GuardrailType::PostTool, &post_ctx).await?
             };
             if summary.should_block() {
-                return Err(anyhow::Error::new(SafetyError::BlockedCommand {
-                    command: format!(
-                        "Tool '{}' output blocked by post-tool guardrails",
-                        tool_call.function.name
-                    ),
+                return Err(anyhow::Error::new(SafetyError::PostToolOutputWithheld {
+                    tool: tool_call.function.name.clone(),
                     reason: format!("{} violation(s)", summary.blocking_violations().len()),
                 }));
             }
@@ -1795,12 +2424,13 @@ Wait for tool results before proceeding. When done, respond with plain text only
             for def in &wf_post_guards {
                 let summary = self.check_single_tool_guard(def, &post_ctx).await;
                 if summary.should_block() {
-                    return Err(anyhow::Error::new(SafetyError::BlockedCommand {
-                        command: format!(
-                            "Tool '{}' output blocked by post-tool step guard '{}'",
-                            tool_call.function.name, def.name
+                    return Err(anyhow::Error::new(SafetyError::PostToolOutputWithheld {
+                        tool: tool_call.function.name.clone(),
+                        reason: format!(
+                            "step guard '{}' ({} violation(s))",
+                            def.name,
+                            summary.blocking_violations().len()
                         ),
-                        reason: format!("{} violation(s)", summary.blocking_violations().len()),
                     }));
                 }
             }
@@ -1814,12 +2444,13 @@ Wait for tool results before proceeding. When done, respond with plain text only
             }
             let summary = self.check_single_tool_guard(def, &post_ctx).await;
             if summary.should_block() {
-                return Err(anyhow::Error::new(SafetyError::BlockedCommand {
-                    command: format!(
-                        "Tool '{}' output blocked by post-tool step guard '{}'",
-                        tool_call.function.name, def.name
+                return Err(anyhow::Error::new(SafetyError::PostToolOutputWithheld {
+                    tool: tool_call.function.name.clone(),
+                    reason: format!(
+                        "step guard '{}' ({} violation(s))",
+                        def.name,
+                        summary.blocking_violations().len()
                     ),
-                    reason: format!("{} violation(s)", summary.blocking_violations().len()),
                 }));
             }
         }
@@ -1968,10 +2599,15 @@ impl Clone for SwlRuntime {
             ),
             max_tool_iterations: self.max_tool_iterations,
             workflow_name: self.workflow_name.clone(),
-            safety: crate::safety::SafetyChecker::new(&self.safety.config),
+            safety: Arc::clone(&self.safety),
             enforcer: self.enforcer.as_ref().map(Arc::clone),
             workflow_tool_guards: Arc::clone(&self.workflow_tool_guards),
             workflow_tool_tracker: Arc::clone(&self.workflow_tool_tracker),
+            budget_tokens_used: Arc::clone(&self.budget_tokens_used),
+            budget_unmetered_tokens: Arc::clone(&self.budget_unmetered_tokens),
+            budget_max_tokens: self.budget_max_tokens,
+            budget_deadline: self.budget_deadline,
+            budget_max_wall_secs: self.budget_max_wall_secs,
         }
     }
 }

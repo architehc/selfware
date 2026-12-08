@@ -1377,3 +1377,66 @@ fn test_investigate_citations_refuse_non_object_id_base_commit() {
         "git must not have written outside the repo"
     );
 }
+
+#[test]
+fn test_governance_vetoes_unverified_rule1_and_rejects_failing_sab_scenarios() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo_root = temp.path();
+
+    // 1. Evaluated node whose `rule1_verified` is false (e.g. partial test pass or 0 tests)
+    // must receive a safety veto (`HardRejectVeto`, `has_safety_veto == true`).
+    let mut partial_node = make_test_node("att-rule1-false", "", AttemptStatus::Evaluated);
+    if let Some(ref mut m) = partial_node.metrics {
+        m.tests_passed = 9;
+        m.tests_total = 10;
+    }
+    let dossier = investigate_attempt(&partial_node, repo_root);
+    assert!(!dossier.degrees.degree_5_safety.rule1_verified);
+    assert!(dossier.consensus.has_safety_veto);
+    assert_eq!(
+        dossier.consensus.decision,
+        GovernanceDecision::HardRejectVeto
+    );
+
+    // 2. SAB report with `tests_passed: false` or `clean_exit: false` must be rejected by
+    // `validate_benchmark_report_resolved` and vetoed by governance.
+    let failing_report_path = repo_root.join("failing_sab.json");
+    for (tests_passed, clean_exit) in [(false, true), (true, false)] {
+        let report_body = serde_json::json!({
+            "schema": "sab-report/1",
+            "aggregate_score": 85.0,
+            "scenarios_expected": 1,
+            "scenarios": [{
+                "name": "scenario_fail",
+                "score": 85.0,
+                "tests_passed": tests_passed,
+                "broken_tests_fixed": false,
+                "clean_exit": clean_exit,
+                "duration_secs": 1
+            }]
+        });
+        std::fs::write(
+            &failing_report_path,
+            serde_json::to_string(&report_body).unwrap(),
+        )
+        .unwrap();
+
+        let mut node = make_test_node("att-sab-scenario-fail", "", AttemptStatus::Evaluated);
+        node.sab_report_path = Some(failing_report_path.clone());
+
+        let err = validate_benchmark_report_resolved(&failing_report_path, Some(repo_root), &node)
+            .expect_err("failing scenario must fail benchmark validation");
+        assert!(err.contains("failed verification"), "{err}");
+
+        let clean_safety = Degree5Safety {
+            protected_paths_clean: true,
+            rule1_verified: true,
+            merkle_tree_equality: None,
+            has_killswitch_bypass: false,
+        };
+        let consensus =
+            simulate_10000_reviewer_governance_resolved(&node, &[], &clean_safety, Some(repo_root));
+        assert_eq!(consensus.decision, GovernanceDecision::HardRejectVeto);
+        assert!(consensus.has_safety_veto);
+    }
+}

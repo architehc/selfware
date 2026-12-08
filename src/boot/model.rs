@@ -60,6 +60,7 @@ pub const BONSAI_27B_MODEL_ID: &str = "ternary-bonsai-2.5-27b-ptq1";
 pub const BONSAI_CTX_16K: usize = 16_384;
 pub const BONSAI_CTX_32K: usize = 32_768;
 pub const BONSAI_CTX_64K: usize = 65_536;
+pub const BONSAI_CTX_128K: usize = 131_072;
 
 /// ISTA-DASLab Inkling-2-Mini GSQ-RCO (`ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF` `Q2_K_XL`) —
 /// 9.12 GiB looped sparse MoE (24->48 layers, 128E/8A, 3.00 bpw across 15 upstream GGUF
@@ -265,8 +266,7 @@ pub fn find_boot_model_spec(id_or_file: &str) -> Option<&'static BootModelSpec> 
 /// - Other `lfm3-*` models default to `65_536` (64k)
 /// - `bonsai*` (`Ternary-Bonsai-2.5-27B-PTQ1_0`) defaults to `32_768` (32k `q8_0` KV < 8 GiB)
 /// - `inkling*` (`Inkling-2-Mini-GSQ-RCO-Q2_K_XL`) defaults to `32_768` (32k bounded SWA `LLAMA_ARG_SWA_FULL=0`)
-/// - `functiongemma*` aliases default to `32_768` (32k native context)
-/// - `boot-assistant` (`functiongemma-270m-it-UD-Q6_K_XL.gguf`) defaults to `8_192`
+/// - `functiongemma*` and `boot-assistant` (`functiongemma-270m-it-UD-Q6_K_XL.gguf`) default to `32_768` (32k native context)
 pub fn resolve_boot_model_context(model_id: Option<&str>, configured_ctx: Option<usize>) -> usize {
     if let Some(ctx) = configured_ctx.filter(|&c| c > 0) {
         return ctx;
@@ -288,7 +288,10 @@ pub fn resolve_boot_model_context(model_id: Option<&str>, configured_ctx: Option
         BONSAI_CTX_32K
     } else if lower.contains("inkling") {
         INKLING_CTX_32K
-    } else if lower.contains("functiongemma") {
+    } else if lower == "boot-assistant"
+        || lower.contains("boot-assistant")
+        || lower.contains("functiongemma")
+    {
         FUNCTIONGEMMA_CTX_32K
     } else {
         8_192
@@ -624,11 +627,13 @@ pub(crate) async fn ensure_llama_server_with_spec(
                 return Ok(expected_bin);
             }
             Some(spec) => {
-                eprintln!(
-                    "  Cached llama-server in {} predates pinned runtime {} — refreshing...",
-                    bin_dir.display(),
-                    spec.archive_name
-                );
+                if !crate::output::is_tui_active() {
+                    eprintln!(
+                        "  Cached llama-server in {} predates pinned runtime {} — refreshing...",
+                        bin_dir.display(),
+                        spec.archive_name
+                    );
+                }
             }
         }
     } else if legacy_root_bin.is_file() {
@@ -649,24 +654,30 @@ pub(crate) async fn ensure_llama_server_with_spec(
         Ok(installed) => Ok(installed),
         Err(err) => {
             if let Some(path_hit) = find_llama_server_in_path(path_env) {
-                eprintln!(
-                    "  Warning: could not refresh pinned llama-server runtime ({err:#}); falling back to PATH binary {}.",
-                    path_hit.display()
-                );
+                if !crate::output::is_tui_active() {
+                    eprintln!(
+                        "  Warning: could not refresh pinned llama-server runtime ({err:#}); falling back to PATH binary {}.",
+                        path_hit.display()
+                    );
+                }
                 return Ok(path_hit);
             }
             if is_usable_executable_file(&expected_bin) {
-                eprintln!(
-                    "  Warning: could not refresh pinned llama-server runtime ({err:#}); retaining cached binary {}.",
-                    expected_bin.display()
-                );
+                if !crate::output::is_tui_active() {
+                    eprintln!(
+                        "  Warning: could not refresh pinned llama-server runtime ({err:#}); retaining cached binary {}.",
+                        expected_bin.display()
+                    );
+                }
                 return Ok(expected_bin);
             }
             if is_usable_executable_file(&legacy_root_bin) {
-                eprintln!(
-                    "  Warning: could not refresh pinned llama-server runtime ({err:#}); retaining cached binary {}.",
-                    legacy_root_bin.display()
-                );
+                if !crate::output::is_tui_active() {
+                    eprintln!(
+                        "  Warning: could not refresh pinned llama-server runtime ({err:#}); retaining cached binary {}.",
+                        legacy_root_bin.display()
+                    );
+                }
                 return Ok(legacy_root_bin);
             }
             Err(err)
@@ -726,11 +737,13 @@ async fn download_verified_archive(
     use futures::StreamExt;
 
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    println!(
-        "  Downloading llama-server runtime {} ({} MB)...",
-        spec.archive_name,
-        spec.size_bytes / 1_000_000
-    );
+    if !crate::output::is_tui_active() {
+        println!(
+            "  Downloading llama-server runtime {} ({} MB)...",
+            spec.archive_name,
+            spec.size_bytes / 1_000_000
+        );
+    }
     let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(600));
     if spec
         .url
@@ -756,6 +769,7 @@ async fn download_verified_archive(
     }
     let (partial, mut file) = crate::session::checkpoint::create_atomic_temp_file(dest, 0o600)
         .with_context(|| format!("creating temporary archive beside {}", dest.display()))?;
+    let mut temp_guard = TempFileGuard::new(partial.clone());
     let download_result = async {
         let mut stream = resp.bytes_stream();
         let mut downloaded: u64 = 0;
@@ -770,22 +784,17 @@ async fn download_verified_archive(
     }
     .await;
     drop(file);
-    if let Err(error) = download_result {
-        let _ = std::fs::remove_file(&partial);
-        return Err(error);
-    }
+    download_result?;
     if sha256_file(&partial)? != spec.sha256 {
-        let _ = std::fs::remove_file(&partial);
         bail!(
             "downloaded llama-server archive {} failed sha256 verification (expected {})",
             spec.archive_name,
             spec.sha256
         );
     }
-    if let Err(error) = crate::session::checkpoint::replace_atomically(&partial, dest) {
-        let _ = std::fs::remove_file(&partial);
-        return Err(error).with_context(|| format!("moving {} into place", dest.display()));
-    }
+    crate::session::checkpoint::replace_atomically(&partial, dest)
+        .with_context(|| format!("moving {} into place", dest.display()))?;
+    temp_guard.disarm();
     Ok(())
 }
 
@@ -813,10 +822,12 @@ pub async fn ensure_model_spec(dir: &Path, spec: &BootModelSpec) -> Result<PathB
         if meta.file_type().is_file() && verify_model_file_spec(&path, spec)? {
             return Ok(path);
         }
-        eprintln!(
-            "  boot model at {} failed sha256 verification — deleting and re-downloading.",
-            path.display()
-        );
+        if !crate::output::is_tui_active() {
+            eprintln!(
+                "  boot model at {} failed sha256 verification — deleting and re-downloading.",
+                path.display()
+            );
+        }
         std::fs::remove_file(&path)?;
     }
     let exe_dir = std::env::current_exe()
@@ -866,10 +877,12 @@ pub async fn ensure_model(dir: &Path) -> Result<PathBuf> {
         if meta.file_type().is_file() && verify_model_file(&path)? {
             return Ok(path);
         }
-        eprintln!(
-            "  boot model at {} failed sha256 verification — deleting and re-downloading.",
-            path.display()
-        );
+        if !crate::output::is_tui_active() {
+            eprintln!(
+                "  boot model at {} failed sha256 verification — deleting and re-downloading.",
+                path.display()
+            );
+        }
         std::fs::remove_file(&path)?;
     }
     let lfm3_path = dir.join(LFM3_1GB_MODEL_FILE_NAME);
@@ -877,10 +890,12 @@ pub async fn ensure_model(dir: &Path) -> Result<PathBuf> {
         if meta.file_type().is_file() && verify_model_file(&lfm3_path)? {
             return Ok(lfm3_path);
         }
-        eprintln!(
-            "  boot model at {} failed sha256 verification — deleting and re-downloading.",
-            lfm3_path.display()
-        );
+        if !crate::output::is_tui_active() {
+            eprintln!(
+                "  boot model at {} failed sha256 verification — deleting and re-downloading.",
+                lfm3_path.display()
+            );
+        }
         std::fs::remove_file(&lfm3_path)?;
     }
     if let Some(bundled) = find_bundled_model() {
@@ -1048,6 +1063,26 @@ pub fn format_download_preflight_banner(
     lines.join("\n")
 }
 
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> Result<()> {
     use futures::StreamExt;
     use std::io::IsTerminal;
@@ -1065,10 +1100,12 @@ async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> R
         avail_disk_mb,
         disk_measured,
     );
-    println!(
-        "{}",
-        format_download_preflight_banner(spec, dest, &readiness)
-    );
+    if !crate::output::is_tui_active() {
+        println!(
+            "{}",
+            format_download_preflight_banner(spec, dest, &readiness)
+        );
+    }
     if readiness.disk_measured && !readiness.disk_ok {
         bail!(
             "insufficient disk space in {} to download {} (need {} MiB including temporary buffer, available {} MiB) — free disk space or set SELFWARE_BOOT_MODEL to an existing GGUF path",
@@ -1078,7 +1115,10 @@ async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> R
             readiness.available_disk_mb
         );
     }
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(3600));
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(3600));
     if spec
         .url
         .trim_start()
@@ -1109,7 +1149,9 @@ async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> R
     }
     let (partial, mut file) = crate::session::checkpoint::create_atomic_temp_file(dest, 0o600)
         .with_context(|| format!("creating a temporary model beside {}", dest.display()))?;
-    let is_tty = std::io::stdout().is_terminal();
+    let mut temp_guard = TempFileGuard::new(partial.clone());
+    let tui_active = crate::output::is_tui_active();
+    let is_tty = !tui_active && std::io::stdout().is_terminal();
     let start_instant = std::time::Instant::now();
     let step_bytes = (spec.size_bytes / 10).max(16 * 1024 * 1024);
     let download_result = async {
@@ -1133,7 +1175,7 @@ async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> R
                     let _ = std::io::stdout().flush();
                     last_tty_update = std::time::Instant::now();
                 }
-            } else if downloaded >= next_report || downloaded == spec.size_bytes {
+            } else if !tui_active && (downloaded >= next_report || downloaded == spec.size_bytes) {
                 println!(
                     "{}",
                     format_download_progress_bar(downloaded, spec.size_bytes, elapsed)
@@ -1150,19 +1192,17 @@ async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> R
     }
     .await;
     drop(file);
-    if let Err(error) = download_result {
-        let _ = std::fs::remove_file(&partial);
-        return Err(error);
+    download_result?;
+    crate::session::checkpoint::replace_atomically(&partial, dest)
+        .with_context(|| format!("moving {} into place", dest.display()))?;
+    temp_guard.disarm();
+    if !tui_active {
+        println!(
+            "  [PASS] Downloaded {} ({:.1} MiB) — verifying SHA256 integrity...",
+            spec.file_name,
+            spec.size_bytes as f64 / (1024.0 * 1024.0)
+        );
     }
-    if let Err(error) = crate::session::checkpoint::replace_atomically(&partial, dest) {
-        let _ = std::fs::remove_file(&partial);
-        return Err(error).with_context(|| format!("moving {} into place", dest.display()));
-    }
-    println!(
-        "  [PASS] Downloaded {} ({:.1} MiB) — verifying SHA256 integrity...",
-        spec.file_name,
-        spec.size_bytes as f64 / (1024.0 * 1024.0)
-    );
     Ok(())
 }
 
@@ -1193,44 +1233,19 @@ pub fn pick_boot_model_for_memory(available_ram_mb: u64) -> &'static BootModelSp
 /// inside a memory-bounded container, and never substituting `total_memory()`
 /// when `available_memory() == 0` (uses `total.saturating_sub(used)` instead).
 fn query_effective_memory_mb(sys: &sysinfo::System) -> (u64, u64, bool) {
-    let host_total = sys.total_memory();
-    let host_used = sys.used_memory();
-    let host_avail = sys.available_memory();
-
-    let mut total_bytes = host_total;
-    let mut avail_bytes = if host_avail > 0 {
-        host_avail
-    } else if host_total > 0 && host_used > 0 {
-        host_total.saturating_sub(host_used)
-    } else {
-        0
-    };
-    let mut measured = host_total > 0 && (host_avail > 0 || host_used > 0);
-
-    if let Some(cg) = sys.cgroup_limits() {
-        // Only apply cgroup ceiling when a real limit smaller than host RAM is active
-        // (unbounded cgroup v1/v2 hierarchies report u64::MAX / >= host_total).
-        if cg.total_memory > 0 && (total_bytes == 0 || cg.total_memory < total_bytes) {
-            total_bytes = cg.total_memory;
-            let cg_avail = if cg.free_memory > 0 {
-                cg.free_memory
-            } else {
-                cg.total_memory.saturating_sub(cg.rss)
-            };
-            avail_bytes = if measured {
-                avail_bytes.min(cg_avail)
-            } else {
-                cg_avail
-            };
-            measured = true;
-        }
-    }
-
-    (
-        avail_bytes / (1024 * 1024),
-        total_bytes / (1024 * 1024),
-        measured,
-    )
+    let (cg_total, cg_free, cg_rss) = sys
+        .cgroup_limits()
+        .map(|cg| (cg.total_memory, cg.free_memory, cg.rss))
+        .unwrap_or((0, 0, 0));
+    let (total_mb, avail_mb, measured) = crate::engine::clamp_memory_to_cgroup(
+        sys.total_memory(),
+        sys.available_memory(),
+        sys.used_memory(),
+        cg_total,
+        cg_free,
+        cg_rss,
+    );
+    (avail_mb, total_mb, measured)
 }
 
 /// Detect available system RAM in MiB via `sysinfo` (honoring Linux cgroup limits;
@@ -1352,7 +1367,7 @@ pub struct ModelResourceReadiness {
 impl ModelResourceReadiness {
     /// Whether both RAM and disk checks were measured and passed.
     pub fn is_ready(&self) -> bool {
-        self.ram_ok && self.disk_ok
+        self.ram_measured && self.disk_measured && self.ram_ok && self.disk_ok
     }
 
     /// Concise one-line status summary for `boot --check` and `llm-doctor`.
@@ -1379,11 +1394,7 @@ impl ModelResourceReadiness {
             )
         };
         let disk_status = if !self.disk_measured {
-            if self.model_already_downloaded {
-                "CACHED"
-            } else {
-                "UNMEASURED"
-            }
+            "UNMEASURED"
         } else if self.disk_ok {
             "OK"
         } else {
@@ -1499,11 +1510,7 @@ pub fn evaluate_model_resource_readiness_with_measurement(
         model_mb.saturating_add(64)
     };
     let ram_ok = ram_measured && available_ram_mb >= required_ram_mb;
-    let disk_ok = if disk_measured {
-        available_disk_mb >= required_disk_mb
-    } else {
-        model_already_downloaded
-    };
+    let disk_ok = disk_measured && available_disk_mb >= required_disk_mb;
 
     let (recommended_model_id, recommended_context_length) =
         if !ram_measured || available_ram_mb < 520 {
@@ -1559,11 +1566,18 @@ pub fn evaluate_model_resource_readiness_with_measurement(
             ));
         }
     }
-    if !disk_measured && !model_already_downloaded {
-        tips.push(format!(
-            "Disk space unmeasured for `{}` (need {} MiB; mount point returned 0 / unknown): verify free space or set `SELFWARE_BOOT_MODEL` to an existing GGUF path.",
-            spec.file_name, required_disk_mb
-        ));
+    if !disk_measured {
+        if model_already_downloaded {
+            tips.push(format!(
+                "Disk space unmeasured for cached `{}` (need {} MiB runtime scratch floor; mount point returned 0 / unknown): verify mount free space.",
+                spec.file_name, required_disk_mb
+            ));
+        } else {
+            tips.push(format!(
+                "Disk space unmeasured for `{}` (need {} MiB; mount point returned 0 / unknown): verify free space or set `SELFWARE_BOOT_MODEL` to an existing GGUF path.",
+                spec.file_name, required_disk_mb
+            ));
+        }
     } else if !disk_ok {
         tips.push(format!(
             "Disk space low (need {} MiB to store `{}`, have {} MiB): free disk space, use `boot-assistant` (`functiongemma-270m-it`, 273 MiB), or point `SELFWARE_BOOT_MODEL` to an external volume.",
@@ -1938,7 +1952,7 @@ pub(crate) fn has_llama_health_proof(v: &serde_json::Value) -> bool {
     has_slots || is_native_engine_health(v)
 }
 
-fn is_native_engine_health(v: &serde_json::Value) -> bool {
+pub(crate) fn is_native_engine_health(v: &serde_json::Value) -> bool {
     !is_stub_json_value(v)
         && v.get("engine").and_then(|s| s.as_str()).is_some_and(|s| {
             s.eq_ignore_ascii_case(crate::engine::native_server::NATIVE_ENGINE_LABEL)
@@ -1952,7 +1966,7 @@ fn is_native_engine_health(v: &serde_json::Value) -> bool {
 /// Return `true` when a single `/v1/models` `data` entry carries genuine
 /// `llama-server` or `selfware-rust-native` engine metadata rather than a
 /// bare flag-less placeholder catalog item (`{"id":"..."}`).
-fn has_llama_model_entry_proof(item: &serde_json::Value) -> bool {
+pub(crate) fn has_llama_model_entry_proof(item: &serde_json::Value) -> bool {
     if is_stub_json_value(item) {
         return false;
     }
@@ -2082,6 +2096,37 @@ async fn verify_boot_server_ready(
     })
 }
 
+/// Extract the active `llama-server` context window (`n_ctx`) from a `/props`
+/// JSON response (`default_generation_settings.n_ctx` or top-level `n_ctx`),
+/// ignoring non-neural stub payloads.
+pub(crate) fn extract_llama_props_n_ctx(json: &serde_json::Value) -> Option<usize> {
+    if is_stub_json_value(json) {
+        return None;
+    }
+    json.get("default_generation_settings")
+        .and_then(|s| s.get("n_ctx"))
+        .or_else(|| json.get("n_ctx"))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v > 0)
+}
+
+/// Query `http://127.0.0.1:<port>/props` for the live `n_ctx` window allocated
+/// by `llama-server` (`AGENTS.md` Rule 4: record measured active `-c` window
+/// rather than assuming the requested argument).
+pub(crate) async fn query_llama_server_props_n_ctx(
+    client: &reqwest::Client,
+    port: u16,
+) -> Option<usize> {
+    let url = format!("http://127.0.0.1:{}/props", port);
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json = resp.json::<serde_json::Value>().await.ok()?;
+    extract_llama_props_n_ctx(&json)
+}
+
 pub(crate) async fn is_boot_server_healthy_for_model(
     port: u16,
     expected_model: Option<&str>,
@@ -2095,6 +2140,15 @@ pub(crate) async fn is_boot_server_healthy_for_model(
         return false;
     };
     verify_boot_server_ready(&client, port, expected_model).await
+}
+
+pub(crate) async fn find_healthy_boot_server_port(expected_model: Option<&str>) -> Option<u16> {
+    for port in BOOT_PORT_RANGE {
+        if is_boot_server_healthy_for_model(port, expected_model).await {
+            return Some(port);
+        }
+    }
+    None
 }
 
 /// Fast health probe against a running local neural `llama-server` or
@@ -2166,6 +2220,40 @@ fn background_native_server_slot() -> &'static std::sync::Mutex<Option<NativeBoo
 /// (`0` when inactive).
 pub fn native_boot_server_port() -> u16 {
     BACKGROUND_NATIVE_PORT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Return the actual effective context window of the active boot server
+/// (either in-process pure-Rust `NativeBootServerGuard.ctx_size` or external
+/// `LlamaServerGuard.ctx_size` verified via `/props` `n_ctx`), if one is running.
+pub fn active_native_boot_server_context() -> Option<usize> {
+    if matches!(
+        active_boot_server_kind(),
+        Some(
+            crate::engine::EngineKind::ManagedLlamaUpstream
+                | crate::engine::EngineKind::ManagedLlamaPrism
+        )
+    ) {
+        return background_server_slot()
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|g| g.ctx_size))
+            .or_else(|| {
+                background_native_server_slot()
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().map(|g| g.ctx_size))
+            });
+    }
+    background_native_server_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|g| g.ctx_size))
+        .or_else(|| {
+            background_server_slot()
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|g| g.ctx_size))
+        })
 }
 
 fn take_native_boot_server() -> Option<NativeBootServerGuard> {
@@ -2956,9 +3044,121 @@ where
     cfg
 }
 
+/// Recommend the optimal sub-byte compressed [`crate::engine::KvPrecision`]
+/// (`GsqQ4_0` Group-Salient Quantization or `TurboQuant` `RotatedQ4K2V` /
+/// `RotatedQ2_0`) for a curated local model at `ctx_size`.
+pub fn recommended_compressed_kv_for_model(
+    model_id: &str,
+    ctx_size: usize,
+) -> crate::engine::KvPrecision {
+    use crate::engine::KvPrecision;
+
+    let lower = model_id.trim().to_ascii_lowercase();
+    if lower == "boot-assistant"
+        || lower.contains("boot-assistant")
+        || lower.contains("functiongemma")
+    {
+        KvPrecision::RotatedQ4K2V
+    } else if lower.starts_with("lfm3") && lower.contains("slq") {
+        if ctx_size >= LFM3_CTX_256K {
+            KvPrecision::RotatedQ4K2V
+        } else {
+            KvPrecision::GsqQ4_0
+        }
+    } else if lower.starts_with("lfm3") {
+        if ctx_size >= LFM3_CTX_256K {
+            KvPrecision::RotatedQ2_0
+        } else {
+            KvPrecision::RotatedQ4K2V
+        }
+    } else if lower.contains("bonsai") || lower.contains("ptq1") {
+        if ctx_size > BONSAI_CTX_32K {
+            KvPrecision::RotatedQ4K2V
+        } else {
+            KvPrecision::GsqQ4_0
+        }
+    } else if lower.contains("inkling") {
+        if ctx_size > INKLING_CTX_64K {
+            KvPrecision::RotatedQ4K2V
+        } else {
+            KvPrecision::GsqQ4_0
+        }
+    } else {
+        KvPrecision::GsqQ4_0
+    }
+}
+
+/// Resolve the adaptive expanded context window and compressed
+/// [`crate::engine::KvPrecision`] unlocked by `GSQ-Q4` / `TurboQuant` for
+/// `spec` given measured `usable_ram_mb` (always staying within each model's
+/// verified GGUF `n_ctx_train` ceiling).
+pub fn adaptive_compressed_context_for_spec(
+    spec: &BootModelSpec,
+    usable_ram_mb: u64,
+    ram_measured: bool,
+) -> (usize, crate::engine::KvPrecision) {
+    use crate::engine::KvPrecision;
+
+    if !ram_measured {
+        let base_ctx = resolve_boot_model_context(Some(spec.id), None);
+        return (
+            base_ctx,
+            recommended_compressed_kv_for_model(spec.id, base_ctx),
+        );
+    }
+
+    match spec.id {
+        "boot-assistant" => (FUNCTIONGEMMA_CTX_32K, KvPrecision::RotatedQ4K2V),
+        "lfm3-1.7b-gsq-1gb" => {
+            if usable_ram_mb >= 2_040 {
+                (LFM3_CTX_256K, KvPrecision::RotatedQ2_0)
+            } else if usable_ram_mb >= 1_720 {
+                (LFM3_CTX_128K, KvPrecision::RotatedQ4K2V)
+            } else {
+                (LFM3_CTX_64K, KvPrecision::RotatedQ4K2V)
+            }
+        }
+        "lfm3-1.7b-gsq-slq" => {
+            if usable_ram_mb >= 2_610 {
+                (LFM3_CTX_256K, KvPrecision::RotatedQ4K2V)
+            } else if usable_ram_mb >= 2_280 {
+                (LFM3_CTX_128K, KvPrecision::GsqQ4_0)
+            } else {
+                (LFM3_CTX_64K, KvPrecision::GsqQ4_0)
+            }
+        }
+        BONSAI_27B_MODEL_ID => {
+            if usable_ram_mb >= 8_400 {
+                (BONSAI_CTX_128K, KvPrecision::RotatedQ4K2V)
+            } else if usable_ram_mb >= 7_700 {
+                (BONSAI_CTX_64K, KvPrecision::RotatedQ4K2V)
+            } else {
+                (BONSAI_CTX_32K, KvPrecision::GsqQ4_0)
+            }
+        }
+        INKLING_2_MINI_MODEL_ID => {
+            if usable_ram_mb >= 11_600 {
+                (INKLING_CTX_128K, KvPrecision::RotatedQ4K2V)
+            } else if usable_ram_mb >= 11_450 {
+                (INKLING_CTX_64K, KvPrecision::GsqQ4_0)
+            } else {
+                (INKLING_CTX_32K, KvPrecision::GsqQ4_0)
+            }
+        }
+        _ => {
+            let base_ctx = resolve_boot_model_context(Some(spec.id), None);
+            (
+                base_ctx,
+                recommended_compressed_kv_for_model(spec.id, base_ctx),
+            )
+        }
+    }
+}
+
 /// Resolve an optional explicit [`crate::engine::KvPrecision`] override from
-/// `SELFWARE_KV_PRECISION` (`auto` -> `None`, `q4_rot`/`q4_0` -> `RotatedQ4_0`,
-/// `q8_0` -> `Q8_0`, `f16` -> `F16`, `f32` -> `F32`).
+/// `SELFWARE_KV_PRECISION` (`auto` -> `None`, `gsq` -> `GsqQ4_0`,
+/// `turboquant`/`q4k2v` -> `RotatedQ4K2V`, `q2_rot` -> `RotatedQ2_0`,
+/// `q4_rot`/`q4_0` -> `RotatedQ4_0`, `q8_0` -> `Q8_0`, `f16` -> `F16`, `f32` -> `F32`).
 pub(crate) fn resolve_kv_precision_override_from<F>(lookup: F) -> Option<crate::engine::KvPrecision>
 where
     F: Fn(&str) -> Option<String>,
@@ -3020,46 +3220,70 @@ pub(crate) fn should_use_in_process_rust_boot(
 /// Load a natively supported GGUF model in-process (on a blocking thread so the
 /// Tokio reactor stays responsive) and launch Selfware's pure-Rust OpenAI HTTP
 /// server on `127.0.0.1:<target_port>`, recording `EngineKind::InProcessRust`.
+#[allow(dead_code)]
 pub(crate) async fn spawn_native_boot_server(
     model_path: &Path,
     alias: &str,
     target_port: u16,
     effective_ctx: usize,
 ) -> Result<String> {
+    spawn_native_boot_server_with_provenance(model_path, alias, target_port, effective_ctx, false)
+        .await
+}
+
+pub(crate) async fn spawn_native_boot_server_with_provenance(
+    model_path: &Path,
+    alias: &str,
+    target_port: u16,
+    effective_ctx: usize,
+    context_explicit: bool,
+) -> Result<String> {
     shutdown_native_boot_server_async().await;
     let path_owned = model_path.to_path_buf();
-    let kv_override = resolve_kv_precision_override_from(|k| std::env::var(k).ok());
+    let kv_override = match std::env::var("SELFWARE_KV_PRECISION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => resolve_kv_precision_override_from(|_| Some(raw.clone())),
+        None => Some(recommended_compressed_kv_for_model(alias, effective_ctx)),
+    };
     let server_config = resolve_native_boot_server_config_from(|k| std::env::var(k).ok());
     let engine = tokio::task::spawn_blocking(move || -> Result<Box<dyn crate::engine::NativeCausalModel>> {
         let pf = crate::engine::inspect_gguf_file(&path_owned)?;
         match pf.architecture.trim().to_ascii_lowercase().as_str() {
-            "gemma3" => Ok(Box::new(crate::engine::NativeGemma3Engine::load_with_kv(
+            "gemma3" => Ok(Box::new(crate::engine::NativeGemma3Engine::load_with_kv_opts(
                 &path_owned,
                 effective_ctx,
                 kv_override,
+                context_explicit,
             )?)),
-            "lfm3" => Ok(Box::new(crate::engine::NativeLfm3Engine::load_with_kv(
+            "lfm3" => Ok(Box::new(crate::engine::NativeLfm3Engine::load_with_kv_opts(
                 &path_owned,
                 effective_ctx,
                 kv_override,
+                context_explicit,
             )?)),
-            "qwen35" => Ok(Box::new(crate::engine::NativeBonsaiEngine::load_with_kv(
+            "qwen35" => Ok(Box::new(crate::engine::NativeBonsaiEngine::load_with_kv_opts(
                 &path_owned,
                 effective_ctx,
                 kv_override,
+                context_explicit,
             )?)),
             "inkling2_loop" | "inkling2" => Ok(Box::new(
-                crate::engine::NativeInkling2Engine::load_with_kv(
+                crate::engine::NativeInkling2Engine::load_with_kv_opts(
                     &path_owned,
                     effective_ctx,
                     kv_override,
+                    context_explicit,
                 )?,
             )),
             "llama" | "qwen2" | "qwen3" | "mistral" => Ok(Box::new(
-                crate::engine::NativeLlamaEngine::load_with_kv(
+                crate::engine::NativeLlamaEngine::load_with_kv_opts(
                     &path_owned,
                     effective_ctx,
                     kv_override,
+                    context_explicit,
                 )?,
             )),
             other => bail!(
@@ -3070,6 +3294,15 @@ pub(crate) async fn spawn_native_boot_server(
     .await
     .context("in-process pure-Rust engine loader task panicked")??;
 
+    let actual_ctx = engine.max_context();
+    if actual_ctx < effective_ctx {
+        tracing::warn!(
+            alias = %alias,
+            requested_ctx = effective_ctx,
+            actual_ctx,
+            "In-process native boot server auto-capped context window to fit host RAM"
+        );
+    }
     let handle = crate::engine::spawn_native_openai_server_with_config(
         engine,
         "127.0.0.1",
@@ -3083,7 +3316,7 @@ pub(crate) async fn spawn_native_boot_server(
         *slot = Some(NativeBootServerGuard {
             handle,
             alias: alias.to_string(),
-            ctx_size: effective_ctx,
+            ctx_size: actual_ctx,
         });
     }
     BACKGROUND_NATIVE_PORT.store(bound_port, std::sync::atomic::Ordering::SeqCst);
@@ -3118,6 +3351,22 @@ pub async fn ensure_background_boot_server_for_model_with_context(
     model_id: Option<&str>,
     ctx_size: Option<usize>,
 ) -> Result<String> {
+    let env_explicit = std::env::var("SELFWARE_CONTEXT_LENGTH")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    ensure_background_boot_server_for_model_with_context_provenance(
+        model_id,
+        ctx_size,
+        env_explicit,
+    )
+    .await
+}
+
+pub async fn ensure_background_boot_server_for_model_with_context_provenance(
+    model_id: Option<&str>,
+    ctx_size: Option<usize>,
+    context_explicit: bool,
+) -> Result<String> {
     let target_ctx = resolve_boot_model_context(model_id, ctx_size);
     let requested_alias = model_id.map(str::trim).filter(|s| !s.is_empty());
     let force_native = env_flag_enabled("SELFWARE_NATIVE_ENGINE");
@@ -3137,7 +3386,8 @@ pub async fn ensure_background_boot_server_for_model_with_context(
         {
             let alias_mismatch =
                 requested_alias.is_some_and(|req| !native_alias.eq_ignore_ascii_case(req));
-            let ctx_mismatch = native_ctx != target_ctx;
+            let ctx_mismatch =
+                (requested_alias.is_some() || ctx_size.is_some()) && native_ctx != target_ctx;
             if !alias_mismatch && !ctx_mismatch {
                 set_active_boot_server_kind(Some(crate::engine::EngineKind::InProcessRust));
                 return Ok(format!("http://127.0.0.1:{}/v1", native_port));
@@ -3156,7 +3406,8 @@ pub async fn ensure_background_boot_server_for_model_with_context(
         if !force_native && is_boot_server_healthy_for_model(guard_port, Some(&guard_alias)).await {
             let alias_mismatch =
                 requested_alias.is_some_and(|req| !guard_alias.eq_ignore_ascii_case(req));
-            let ctx_mismatch = guard_ctx != target_ctx;
+            let ctx_mismatch =
+                (requested_alias.is_some() || ctx_size.is_some()) && guard_ctx != target_ctx;
             if !alias_mismatch && !ctx_mismatch {
                 return Ok(format!("http://127.0.0.1:{}/v1", guard_port));
             }
@@ -3219,8 +3470,14 @@ pub async fn ensure_background_boot_server_for_model_with_context(
             has_external_llama,
             arch_supported,
         ) {
-            let base_url =
-                spawn_native_boot_server(&model_path, alias, target_port, effective_ctx).await?;
+            let base_url = spawn_native_boot_server_with_provenance(
+                &model_path,
+                alias,
+                target_port,
+                effective_ctx,
+                context_explicit,
+            )
+            .await?;
             return Ok((base_url, crate::engine::EngineKind::InProcessRust));
         }
 
@@ -3250,9 +3507,14 @@ pub async fn ensure_background_boot_server_for_model_with_context(
             let bin = match bin_res {
                 Ok(bin) => bin,
                 Err(_) if arch_supported => {
-                    let base_url =
-                        spawn_native_boot_server(&model_path, alias, target_port, effective_ctx)
-                            .await?;
+                    let base_url = spawn_native_boot_server_with_provenance(
+                        &model_path,
+                        alias,
+                        target_port,
+                        effective_ctx,
+                        context_explicit,
+                    )
+                    .await?;
                     return Ok((base_url, crate::engine::EngineKind::InProcessRust));
                 }
                 Err(err) => return Err(err),
@@ -3273,9 +3535,14 @@ pub async fn ensure_background_boot_server_for_model_with_context(
             let bin = match ensure_llama_server(&boot_dir()).await {
                 Ok(bin) => bin,
                 Err(_) if arch_supported => {
-                    let base_url =
-                        spawn_native_boot_server(&model_path, alias, target_port, effective_ctx)
-                            .await?;
+                    let base_url = spawn_native_boot_server_with_provenance(
+                        &model_path,
+                        alias,
+                        target_port,
+                        effective_ctx,
+                        context_explicit,
+                    )
+                    .await?;
                     return Ok((base_url, crate::engine::EngineKind::InProcessRust));
                 }
                 Err(err) => return Err(err),
@@ -3290,11 +3557,12 @@ pub async fn ensure_background_boot_server_for_model_with_context(
             )
         };
 
-        let guard = match spawn_server_with_args(
+        let guard = match spawn_server_with_args_and_provenance(
             &server_bin,
             alias,
             target_port,
             effective_ctx,
+            context_explicit,
             &server_args,
             &extra_env,
         )
@@ -3302,9 +3570,14 @@ pub async fn ensure_background_boot_server_for_model_with_context(
         {
             Ok(guard) => guard,
             Err(_) if arch_supported => {
-                let base_url =
-                    spawn_native_boot_server(&model_path, alias, target_port, effective_ctx)
-                        .await?;
+                let base_url = spawn_native_boot_server_with_provenance(
+                    &model_path,
+                    alias,
+                    target_port,
+                    effective_ctx,
+                    context_explicit,
+                )
+                .await?;
                 return Ok((base_url, crate::engine::EngineKind::InProcessRust));
             }
             Err(err) => return Err(err),
@@ -3402,7 +3675,8 @@ pub async fn spawn_server_with_context(
         find_available_boot_port().unwrap_or(port)
     };
     let args = build_server_args_with_context(model, alias, actual_port, ctx_size);
-    spawn_server_with_args(binary, alias, actual_port, ctx_size, &args, &[]).await
+    spawn_server_with_args_and_provenance(binary, alias, actual_port, ctx_size, false, &args, &[])
+        .await
 }
 
 /// Read the last `max_lines` non-empty lines from `log_path` (bounded to the
@@ -3464,11 +3738,12 @@ pub(crate) fn format_llama_server_early_exit_error(
     )
 }
 
-async fn spawn_server_with_args(
+pub(crate) async fn spawn_server_with_args_and_provenance(
     binary: &Path,
     alias: &str,
     actual_port: u16,
     ctx_size: usize,
+    context_explicit: bool,
     args: &[String],
     extra_env: &[(String, String)],
 ) -> Result<LlamaServerGuard> {
@@ -3517,11 +3792,38 @@ async fn spawn_server_with_args(
             );
         }
         if verify_boot_server_ready(&client, actual_port, Some(alias)).await {
+            let Some(live_ctx) = query_llama_server_props_n_ctx(&client, actual_port).await else {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "llama-server for `{}` on port {} did not report a positive active `n_ctx` on `/props`",
+                    alias,
+                    actual_port
+                );
+            };
+            if live_ctx < ctx_size {
+                if context_explicit {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!(
+                        "llama-server for `{}` initialized with n_ctx={} (< explicitly requested context_length={}); increase VRAM/RAM or lower --ctx-size / context_length",
+                        alias,
+                        live_ctx,
+                        ctx_size
+                    );
+                }
+                tracing::warn!(
+                    alias = %alias,
+                    requested_ctx = ctx_size,
+                    live_ctx,
+                    "llama-server reported smaller active n_ctx on /props than requested -c; storing live n_ctx"
+                );
+            }
             return Ok(LlamaServerGuard {
                 child,
                 port: actual_port,
                 alias: alias.to_string(),
-                ctx_size,
+                ctx_size: live_ctx,
             });
         }
         if std::time::Instant::now() > deadline {

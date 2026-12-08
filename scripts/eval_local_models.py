@@ -688,7 +688,7 @@ def _translate_functiongemma_body_to_json(body: str) -> str:
             out.append(json.dumps(val))
 
     while i < n:
-        if trimmed[i].isspace():
+        if trimmed[i] in (" ", "\t", "\n", "\r", "\x0c"):
             i += 1
             continue
         if not stack:
@@ -714,7 +714,10 @@ def _translate_functiongemma_body_to_json(body: str) -> str:
                 stack[-1][1] = "colon"
             else:
                 start = i
-                while i < n and (trimmed[i].isalnum() or trimmed[i] in "_-."):
+                while i < n and (
+                    (trimmed[i].isascii() and trimmed[i].isalnum())
+                    or trimmed[i] in "_-."
+                ):
                     i += 1
                 key = trimmed[start:i]
                 if not key:
@@ -797,6 +800,75 @@ def _translate_functiongemma_body_to_json(body: str) -> str:
     return "".join(out)
 
 
+def _escape_raw_control_chars_in_json_strings(s: str) -> str | None:
+    """Escape raw control characters (including `\\` + raw `\\n`/`\\r`/`\\t`) inside JSON strings."""
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    changed = False
+
+    for ch in s:
+        if in_string:
+            if escaped:
+                escaped = False
+                if ch == "\n":
+                    out.append("\\")
+                    out.append("\\n")
+                    changed = True
+                elif ch == "\r":
+                    out.append("\\")
+                    out.append("\\r")
+                    changed = True
+                elif ch == "\t":
+                    out.append("\\")
+                    out.append("\\t")
+                    changed = True
+                elif ord(ch) < 0x20:
+                    out.append("\\")
+                    out.append(f"\\u{ord(ch):04x}")
+                    changed = True
+                else:
+                    out.append(ch)
+            else:
+                if ch == "\\":
+                    escaped = True
+                    out.append("\\")
+                elif ch == '"':
+                    in_string = False
+                    out.append('"')
+                elif ch == "\n":
+                    out.append("\\n")
+                    changed = True
+                elif ch == "\r":
+                    out.append("\\r")
+                    changed = True
+                elif ch == "\t":
+                    out.append("\\t")
+                    changed = True
+                elif ord(ch) < 0x20:
+                    out.append(f"\\u{ord(ch):04x}")
+                    changed = True
+                else:
+                    out.append(ch)
+        else:
+            if ch == '"':
+                in_string = True
+            out.append(ch)
+
+    return "".join(out) if changed else None
+
+
+def _parse_json_lenient(s: str) -> Any:
+    """Parse JSON strictly, falling back to escaping raw control chars in string literals."""
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        normalized = _escape_raw_control_chars_in_json_strings(s)
+        if normalized is not None:
+            return json.loads(normalized)
+        raise
+
+
 def parse_all_functiongemma_calls(content: str) -> list[tuple[str, dict[str, Any]]]:
     """Walk `content` left-to-right parsing FunctionGemma calls (with optional `<start_function_call>`)."""
     start_tag = "<start_function_call>"
@@ -824,37 +896,49 @@ def parse_all_functiongemma_calls(content: str) -> list[tuple[str, dict[str, Any
                 continue
             call_kw_pos = ws
         else:
-            if bc_pos > 0 and (content[bc_pos - 1].isalnum() or content[bc_pos - 1] == "_"):
+            if bc_pos > 0 and (
+                (content[bc_pos - 1].isascii() and content[bc_pos - 1].isalnum())
+                or content[bc_pos - 1] == "_"
+            ):
                 cursor = bc_pos + len("call:")
                 continue
             call_kw_pos = bc_pos
 
         name_start = call_kw_pos + len("call:")
         name_end = name_start
-        while name_end < n and (content[name_end].isalnum() or content[name_end] in "_-."):
+        while name_end < n and (
+            (content[name_end].isascii() and content[name_end].isalnum())
+            or content[name_end] in "_-."
+        ):
             name_end += 1
         tool_name = content[name_start:name_end]
-        if not tool_name or not (tool_name[0].isalpha() or tool_name[0] == "_"):
+        if not tool_name or not (
+            (tool_name[0].isascii() and tool_name[0].isalpha()) or tool_name[0] == "_"
+        ):
             cursor = name_start
             continue
 
-        extracted = _extract_functiongemma_braces(content[name_end:])
+        brace_pos = name_end
+        while brace_pos < n and content[brace_pos].isspace():
+            brace_pos += 1
+
+        extracted = _extract_functiongemma_braces(content[brace_pos:])
         if extracted is None:
-            cursor = name_end
+            cursor = brace_pos
             continue
         body, rel_after_brace = extracted
-        after_brace = name_end + rel_after_brace
+        after_brace = brace_pos + rel_after_brace
         ws_after = after_brace
         while ws_after < n and content[ws_after].isspace():
             ws_after += 1
         if not content.startswith(end_tag, ws_after):
-            cursor = name_end + 1
+            cursor = brace_pos + 1
             continue
 
         cursor = ws_after + len(end_tag)
         try:
             json_str = _translate_functiongemma_body_to_json(body)
-            parsed_fg = json.loads(json_str)
+            parsed_fg = _parse_json_lenient(json_str)
             if isinstance(parsed_fg, dict):
                 calls.append((tool_name, parsed_fg))
         except Exception:
@@ -923,12 +1007,23 @@ def parse_tool_call_from_response(msg: dict[str, Any]) -> tuple[str | None, dict
 
 
 def grade_bfcl_call(item: dict[str, Any], fn_name: str | None, fn_args: dict[str, Any]) -> bool:
-    """Verify tool name AND every expected argument pair in `expected_args` (or legacy `expected_arg`)."""
+    """Verify tool name, non-empty expected argument contract, exact key set, and string-equal values."""
     if fn_name != item["expected_name"] or not isinstance(fn_args, dict):
         return False
     expected_pairs: list[tuple[str, Any]] = list(item.get("expected_args") or [])
     if not expected_pairs and "expected_arg" in item:
         expected_pairs = [item["expected_arg"]]
+    if not expected_pairs:
+        if bool(item.get("allow_any_args", False)):
+            return True
+        if bool(item.get("allow_empty_args", False)):
+            return len(fn_args) == 0
+        return False
+    expected_keys = {exp_key for exp_key, _ in expected_pairs}
+    if not bool(item.get("allow_extra_args", False)) and any(
+        key not in expected_keys for key in fn_args
+    ):
+        return False
     for exp_key, exp_val in expected_pairs:
         if exp_key not in fn_args or str(fn_args[exp_key]) != str(exp_val):
             return False
@@ -1042,13 +1137,14 @@ def _build_memory_gate_status(
         vram_ok = False
         memory_gate_passed = False
         gate_failure_reason: str | None = "vram_unmeasured_with_gpu_offload"
-    elif unified_mem and peak_rss <= 0.0:
-        vram_ok = False
+    elif peak_rss <= 0.0:
+        vram_ok = False if unified_mem else vram_measured
         memory_gate_passed = False
-        gate_failure_reason = "unified_rss_unmeasured"
+        gate_failure_reason = "unified_rss_unmeasured" if unified_mem else "rss_unmeasured"
     else:
         vram_ok = vram_measured
-        peak_total_check = max(peak_rss, peak_vram if vram_ok else 0.0)
+        discrete_vram = peak_vram if (not unified_mem and vram_ok) else 0.0
+        peak_total_check = peak_rss + discrete_vram
         if peak_total_check <= gate_mib:
             memory_gate_passed = True
             gate_failure_reason = None
@@ -1056,7 +1152,8 @@ def _build_memory_gate_status(
             memory_gate_passed = False
             gate_failure_reason = f"peak_memory_exceeded ({round(peak_total_check, 1)} MiB > {gate_mib} MiB)"
 
-    peak_total = max(peak_rss, peak_vram if vram_ok else 0.0)
+    discrete_vram_total = peak_vram if (not unified_mem and vram_ok) else 0.0
+    peak_total = max(peak_rss, 0.0) + discrete_vram_total
     return {
         "gpu_layers": gpu_layers,
         "vram_unified_with_rss": unified_mem,
@@ -1675,6 +1772,7 @@ def check_eval_report_gates(report: dict[str, Any]) -> tuple[bool, list[str]]:
         unified_mem = bool(entry.get("vram_unified_with_rss", False))
         vram_measured = entry.get("vram_measured", True)
         peak_vram = entry.get("peak_vram_mib")
+        peak_rss = entry.get("peak_rss_mib")
         unmeasured_gpu_offload = (
             entry.get("gate_failure_reason") == "vram_unmeasured_with_gpu_offload"
             or (
@@ -1683,13 +1781,30 @@ def check_eval_report_gates(report: dict[str, Any]) -> tuple[bool, list[str]]:
                 and (not vram_measured or peak_vram is None or float(peak_vram) <= 0.0)
             )
         )
+        unmeasured_rss = (
+            entry.get("gate_failure_reason") in ("rss_unmeasured", "unified_rss_unmeasured")
+            or peak_rss is None
+            or float(peak_rss) <= 0.0
+        )
+        discrete_vram_val = (
+            float(peak_vram)
+            if (not unified_mem and vram_measured and peak_vram is not None)
+            else 0.0
+        )
+        computed_total_mib = (float(peak_rss) if peak_rss is not None else 0.0) + discrete_vram_val
+        gate_mib_val = entry.get("memory_gate_mib")
+        sum_exceeded = gate_mib_val is not None and computed_total_mib > float(gate_mib_val)
         if unmeasured_gpu_offload:
             failures.append(
                 f"{tk}: vram_unmeasured_with_gpu_offload (gpu_layers={gpu_layers} ran without measured discrete GPU VRAM)"
             )
-        elif not entry.get("memory_gate_passed", False):
+        elif unmeasured_rss:
+            failures.append(
+                f"{tk}: rss_unmeasured (peak_rss_mib={peak_rss} ran without measured host RSS)"
+            )
+        elif not entry.get("memory_gate_passed", False) or sum_exceeded:
             reason = entry.get("gate_failure_reason") or (
-                f"{entry.get('peak_total_memory_mib', entry.get('peak_rss_mib'))} MiB > {entry.get('memory_gate_mib')} MiB"
+                f"{round(computed_total_mib, 1)} MiB > {gate_mib_val} MiB"
             )
             failures.append(f"{tk}: exceeded memory gate ({reason})")
         for bench_key in ("bfcl_function_calling", "gsm8k", "humaneval_coding", "mmlu_cs"):

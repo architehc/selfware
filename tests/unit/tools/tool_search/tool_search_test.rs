@@ -64,6 +64,16 @@ async fn test_tool_search_limit() {
 
     let found = result.get("found_tools").unwrap().as_array().unwrap();
     assert_eq!(found.len(), 2);
+    assert_eq!(result["total_matches"], 3);
+    assert_eq!(result["truncated"], true);
+
+    let full = tool
+        .execute(json!({"query": "tool", "limit": 10}))
+        .await
+        .unwrap();
+    assert_eq!(full["count"], 3);
+    assert_eq!(full["total_matches"], 3);
+    assert_eq!(full["truncated"], false);
 }
 
 #[tokio::test]

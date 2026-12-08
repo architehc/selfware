@@ -82,7 +82,8 @@ enum class KvPrecision(val wireValue: Byte, val label: String) {
     F16(3, "F16 (16-bit)"),
     ROTATED_Q4K2V(4, "RotatedQ4K2V (4-bit K / 2-bit V)"),
     TURBOQUANT_K3V2(5, "TurboQuantK3V2 (3.5-bit QJL K / 2.25-bit V)"),
-    ROTATED_Q2_0(6, "RotatedQ2_0 (2.25-bit FWHT)");
+    ROTATED_Q2_0(6, "RotatedQ2_0 (2.25-bit FWHT)"),
+    GSQ_Q4_0(7, "GsqQ4_0 (3.05x GSQ 4-bit + FP16 salient)");
 
     companion object {
         fun fromWire(value: Int): KvPrecision =
@@ -92,12 +93,13 @@ enum class KvPrecision(val wireValue: Byte, val label: String) {
             is Number -> fromWire(raw.toInt())
             is String -> when (raw.lowercase()) {
                 "auto" -> AUTO
+                "gsqq4_0", "gsq_q4_0", "gsq-q4-0", "gsq" -> GSQ_Q4_0
                 "rotatedq4_0", "rotated_q4_0", "q4_0" -> ROTATED_Q4_0
                 "q8_0", "q8" -> Q8_0
                 "f16", "fp16" -> F16
-                "rotatedq4k2v", "rotated_q4k2v", "q4k2v", "k4v2" -> ROTATED_Q4K2V
-                "turboquantk3v2", "turboquant_k3v2", "turboquant", "tq32", "k3v2" -> TURBOQUANT_K3V2
-                "rotatedq2_0", "rotated_q2_0", "q2_0", "q2_rot" -> ROTATED_Q2_0
+                "rotatedq4k2v", "rotated_q4k2v", "q4k2v", "k4v2", "tq" -> ROTATED_Q4K2V
+                "turboquantk3v2", "turboquant_k3v2", "turboquant", "tq32", "k3v2", "qjl" -> TURBOQUANT_K3V2
+                "rotatedq2_0", "rotated_q2_0", "q2_0", "q2_rot", "tq2" -> ROTATED_Q2_0
                 else -> ROTATED_Q4_0
             }
             else -> ROTATED_Q4_0

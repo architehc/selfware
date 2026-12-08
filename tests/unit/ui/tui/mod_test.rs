@@ -2269,3 +2269,363 @@ fn test_phi_survey_upgrade_dispatch_palette_paste_and_garden_title_widths() {
         }
     }
 }
+
+#[test]
+fn tui_paste_modal_isolation_image_cr_check_and_dynamic_chat_pane() {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("shot.png"), b"png").unwrap();
+    assert_eq!(
+        detect_image_path_in_text("shot.png\rother.png", tmp.path()),
+        None,
+        "bare CR must disqualify image path detection"
+    );
+
+    let shared_state = std::sync::Arc::new(std::sync::Mutex::new(DashboardState::new("m")));
+    let mut app = App::new("m");
+
+    // Blocked when show_help, pending_permission, phi_arena_modal, or !chat_focused
+    assert!(!dispatch_tui_paste_event(
+        "leak",
+        tmp.path(),
+        true,
+        false,
+        false,
+        None,
+        true,
+        &mut app,
+        &shared_state,
+    ));
+    assert!(!dispatch_tui_paste_event(
+        "leak",
+        tmp.path(),
+        false,
+        true,
+        false,
+        None,
+        true,
+        &mut app,
+        &shared_state,
+    ));
+    assert!(!dispatch_tui_paste_event(
+        "leak",
+        tmp.path(),
+        false,
+        false,
+        true,
+        None,
+        true,
+        &mut app,
+        &shared_state,
+    ));
+    assert!(!dispatch_tui_paste_event(
+        "leak",
+        tmp.path(),
+        false,
+        false,
+        false,
+        None,
+        false,
+        &mut app,
+        &shared_state,
+    ));
+    assert!(app.input.is_empty());
+
+    // Routed into TasksPane editor when open
+    let mut pane = tasks_view::TasksPane::default();
+    pane.editor = Some(tasks_view::TaskEditor {
+        target: tasks_view::EditTarget::Fork {
+            parent: "t1".into(),
+        },
+        fields: vec![("description".into(), "orig ".into(), true)],
+        focus: 0,
+        error: None,
+        paste_store: crate::input::paste::PasteStore::new(),
+    });
+    assert!(dispatch_tui_paste_event(
+        "pasted\r\n",
+        tmp.path(),
+        false,
+        false,
+        false,
+        Some(&mut pane),
+        true,
+        &mut app,
+        &shared_state,
+    ));
+    assert!(app.input.is_empty());
+    assert_eq!(pane.editor.as_ref().unwrap().fields[0].1, "orig pasted");
+
+    // Dynamic render_chat_pane growth and tiny (24, 8) clamping
+    app.input = "line1\nline2\nline3".to_string();
+    app.cursor = app.input.chars().count();
+    let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
+    term.draw(|f| render_chat_pane(f, f.area(), &app, true))
+        .unwrap();
+    let text: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(text.contains("line1") && text.contains("line3"));
+
+    let mut tiny = Terminal::new(TestBackend::new(24, 8)).unwrap();
+    app.input = "1\n2\n3\n4\n5\n6".to_string();
+    app.cursor = app.input.chars().count();
+    tiny.draw(|f| render_chat_pane(f, f.area(), &app, true))
+        .unwrap();
+}
+
+#[test]
+fn tui_enter_slash_routing_preserves_multiline_pastes_and_unix_paths() {
+    // Multiline pastes (including expanded chips) and Unix paths must NEVER be
+    // treated as slash commands, regardless of pending clarification state.
+    for input in [
+        "/api/v1/users\nExplain 500",
+        "/fix\nHTTP 401",
+        "/README.md\nreview",
+        "/help\nexplain",
+        "/tmp/foo.rs",
+        "/etc/hosts",
+        "  /api/v1/users\nExplain 500",
+    ] {
+        assert!(
+            !should_treat_tui_input_as_slash(input, false, None),
+            "should not treat {input:?} as slash command in normal chat"
+        );
+        assert!(
+            !should_treat_tui_input_as_slash(input, true, None),
+            "should not treat {input:?} as slash command during clarification"
+        );
+    }
+
+    // Genuine single-line slash commands in normal chat still route as slash commands.
+    for cmd in ["/help", "/yolo", "/unknown_cmd", "  /help"] {
+        assert!(
+            should_treat_tui_input_as_slash(cmd, false, None),
+            "expected {cmd:?} to be treated as slash command in normal chat"
+        );
+    }
+
+    // During pending clarification, known commands route as slash while unknown
+    // single-line slash tokens pass through as clarification answers.
+    assert!(should_treat_tui_input_as_slash("/help", true, None));
+    assert!(should_treat_tui_input_as_slash("/yolo", true, None));
+    assert!(!should_treat_tui_input_as_slash("/unknown_cmd", true, None));
+    assert!(!is_known_tui_slash_command("/help\nexplain", None));
+
+    // End-to-end App chip paste starting with `/` -> on_enter() -> not a slash command.
+    let mut app = App::new("m");
+    app.on_paste_target("/api/v1/users\nline2\nline3\nExplain 500");
+    assert!(app.input.starts_with("[Pasted text #1"));
+    let submitted = app.on_enter().expect("submitted text");
+    assert_eq!(submitted, "/api/v1/users\nline2\nline3\nExplain 500");
+    assert!(!should_treat_tui_input_as_slash(&submitted, false, None));
+}
+
+#[test]
+fn import_data_into_chat_clears_stale_paste_store_chips() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file_path = tmp.path().join("notes.md");
+    std::fs::write(&file_path, "literal [Pasted text #1 +3 lines] marker\n").unwrap();
+
+    let mut app = App::new("m");
+    app.on_paste_target("a\nb\nc\nd");
+    assert!(!app.paste_store.is_empty());
+
+    let shared_state = std::sync::Arc::new(std::sync::Mutex::new(DashboardState::new("m")));
+    let _msg = import_data_into_chat("notes.md", tmp.path(), &mut app, &shared_state);
+
+    assert!(
+        app.paste_store.is_empty(),
+        "importing a file must clear orphaned paste_store chips"
+    );
+    let submitted = app.on_enter().expect("imported prompt");
+    assert!(
+        submitted.contains("literal [Pasted text #1 +3 lines] marker"),
+        "literal chip text in imported file must not be overwritten: {submitted}"
+    );
+    assert!(
+        !submitted.contains("a\nb\nc\nd"),
+        "stale paste chip payload leaked into imported file prompt: {submitted}"
+    );
+}
+
+#[test]
+fn tui_slash_routing_supports_orchestrate_swarm_and_subagent_while_preserving_guards() {
+    for known in ["/orchestrate", "/swarm", "/subagent", "/agents"] {
+        assert!(
+            is_known_tui_slash_command(known, None),
+            "TUI must recognize {known} as a known slash command"
+        );
+    }
+
+    // Forgiving aliases resolve cleanly.
+    assert_eq!(
+        resolve_forgiving_slash_command("/orch"),
+        ("/orchestrate", Some("/orchestrate"))
+    );
+    assert_eq!(
+        resolve_forgiving_slash_command("/subagents"),
+        ("/subagent", Some("/subagent"))
+    );
+    assert!(is_known_tui_slash_command("/orch", None));
+    assert!(is_known_tui_slash_command("/subagents", None));
+
+    // Single-line invocations route as slash commands even during clarification.
+    for cmd in [
+        "/orchestrate inspect repo",
+        "/swarm fix tests",
+        "/subagent list",
+        "/subagent spawn --role coder fix bug",
+    ] {
+        assert!(
+            should_treat_tui_input_as_slash(cmd, false, None),
+            "expected {cmd:?} to route as slash in normal chat"
+        );
+        assert!(
+            should_treat_tui_input_as_slash(cmd, true, None),
+            "expected {cmd:?} to route as slash during clarification"
+        );
+    }
+
+    // Multiline pastes and Unix paths are NEVER treated as slash commands.
+    for non_slash in [
+        "/orchestrate\nline2",
+        "/swarm\nline2",
+        "/subagent/path",
+        "/orchestrate/foo/bar",
+    ] {
+        assert!(
+            !should_treat_tui_input_as_slash(non_slash, false, None),
+            "must NOT treat {non_slash:?} as slash command"
+        );
+        assert!(
+            !should_treat_tui_input_as_slash(non_slash, true, None),
+            "must NOT treat {non_slash:?} as slash command during clarification"
+        );
+    }
+
+    // Multiline bracketed pastes starting with `/subagent ` or `/orchestrate `
+    // must collapse into a chip, expand losslessly, and NOT be treated as slash.
+    for pasted in [
+        "/subagent list\nline2\nline3\nline4\n",
+        "/orchestrate task\nline2\nline3\nline4\n",
+    ] {
+        let mut app = App::new("m");
+        app.on_paste_target(pasted);
+        assert!(app.input.starts_with("[Pasted text #1"));
+        let submitted = app.on_enter().expect("submitted text");
+        assert_eq!(submitted, pasted.trim_end_matches('\n'));
+        assert!(!should_treat_tui_input_as_slash(&submitted, false, None));
+        assert!(!should_treat_tui_input_as_slash(&submitted, true, None));
+    }
+}
+
+#[test]
+fn streaming_prefix_matches_committed_width_and_garden_wheel_clamps_at_zero() {
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+    use unicode_width::UnicodeWidthStr;
+
+    // 1. Live streaming prefix ("HH:MM 🦊 ") has exact same 9-column width as committed turn
+    let mut app = App::new("m");
+    app.append_streaming("hello streaming world");
+    let live_entries = chat_entries(&app);
+    let (live_prefix, _, _) = live_entries.last().expect("live entry");
+    let live_prefix_w = UnicodeWidthStr::width(live_prefix.as_str());
+    app.commit_streaming();
+    let committed_entries = chat_entries(&app);
+    let (committed_prefix, _, _) = committed_entries.last().expect("committed entry");
+    let committed_prefix_w = UnicodeWidthStr::width(committed_prefix.as_str());
+    assert_eq!(live_prefix_w, 9);
+    assert_eq!(live_prefix_w, committed_prefix_w);
+
+    // 2. Linux `?1003h` mouse motion / drag / button-up events are filtered out immediately
+    let moved = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: 10,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(is_ignorable_terminal_event(&moved));
+
+    // 3. Mouse wheel ScrollUp on GardenView at index 0 clamps at 0 instead of wrapping to bottom
+    let tmp = tempfile::tempdir().unwrap();
+    let mut layout_engine = LayoutEngine::new();
+    layout_engine.apply_preset(LayoutPreset::Dashboard);
+    let mut garden = crate::ui::garden::DigitalGarden::new("p");
+    for i in 0..5 {
+        garden.add_plant(crate::ui::garden::GardenPlant {
+            path: format!("src/f{i}.rs"),
+            name: format!("f{i}.rs"),
+            extension: "rs".into(),
+            lines: 10,
+            age_days: 1,
+            last_tended_days: 0,
+            growth_stage: crate::ui::garden::GrowthStage::Mature,
+            plant_type: crate::ui::garden::PlantType::Flower,
+        });
+    }
+    let mut garden_view = GardenView::new();
+    garden_view.set_garden(garden);
+    garden_view.toggle_expand();
+    assert!(
+        matches!(
+            garden_view.selected_item(),
+            Some(crate::ui::tui::garden_view::GardenItem::Bed { .. })
+        ),
+        "initial selection should be the top Bed at index 0"
+    );
+
+    let term_area = Rect::new(0, 0, 100, 30);
+    let garden_rect = layout_engine
+        .calculate_layout(term_area)
+        .into_iter()
+        .find_map(|(id, r)| {
+            layout_engine
+                .get_pane(id)
+                .filter(|p| p.pane_type == PaneType::GardenView)
+                .map(|_| r)
+        })
+        .unwrap();
+    let shared_state = std::sync::Arc::new(std::sync::Mutex::new(DashboardState::new("m")));
+    let wheel_up = MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: garden_rect.x + 2,
+        row: garden_rect.y + 2,
+        modifiers: KeyModifiers::NONE,
+    };
+    handle_dashboard_mouse_event(
+        wheel_up,
+        term_area,
+        tmp.path(),
+        &mut layout_engine,
+        &mut garden_view,
+        &mut app,
+        &shared_state,
+    );
+    assert!(
+        matches!(
+            garden_view.selected_item(),
+            Some(crate::ui::tui::garden_view::GardenItem::Bed { .. })
+        ),
+        "ScrollUp at index 0 must clamp at index 0 Bed instead of wrapping to bottom Plant"
+    );
+}
+
+#[test]
+fn decode_clipboard_stdout_rejects_invalid_utf8_instead_of_lossy_replacement() {
+    assert_eq!(decode_clipboard_stdout(Vec::new()), Ok(None));
+    assert_eq!(
+        decode_clipboard_stdout(b"clean text".to_vec()),
+        Ok(Some("clean text".to_string()))
+    );
+    let invalid = vec![0x66, 0x6f, 0xff, 0xfe, 0x6f];
+    assert_eq!(
+        decode_clipboard_stdout(invalid),
+        Err(CLIPBOARD_INVALID_UTF8_MSG)
+    );
+}

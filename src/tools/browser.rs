@@ -186,11 +186,15 @@ fn playwright_chromium_executable() -> Option<String> {
 
 fn configure_playwright_command(cmd: &mut Command) {
     if let Ok(node_path) = std::env::var("SELFWARE_PLAYWRIGHT_NODE_PATH") {
-        let merged = match std::env::var("NODE_PATH") {
-            Ok(existing) if !existing.is_empty() => format!("{}:{}", node_path, existing),
-            _ => node_path,
-        };
-        cmd.env("NODE_PATH", merged);
+        let mut paths = vec![std::path::PathBuf::from(&node_path)];
+        if let Some(existing) = std::env::var_os("NODE_PATH").filter(|v| !v.is_empty()) {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("NODE_PATH", joined);
+        } else {
+            cmd.env("NODE_PATH", node_path);
+        }
     }
 
     if let Some(executable) = playwright_chromium_executable() {
@@ -386,9 +390,114 @@ async fn finalize_chrome_output_path(
     Ok((file_exists, file_size))
 }
 
-// ============================================================================
-// Browser Fetch - Get page content
-// ============================================================================
+pub(crate) struct RawFetchResult {
+    pub success: bool,
+    pub browser: &'static str,
+    pub url: String,
+    pub resolved_ip: String,
+    pub html: String,
+    pub html_total_bytes: u64,
+    pub html_download_truncated: bool,
+    pub stderr: String,
+    pub stderr_total_bytes: u64,
+    pub stderr_stream_truncated: bool,
+    pub note: Option<&'static str>,
+}
+
+impl BrowserFetch {
+    pub(crate) async fn fetch_raw(&self, args: &Value) -> Result<RawFetchResult> {
+        // Enforce the outbound-content policy at request construction as
+        // well as in SafetyChecker so direct Tool invocations cannot bypass
+        // it. The user agent is an HTTP header; wait_for is forwarded into
+        // the remote page's browser process.
+        reject_browser_bound_credential_shapes(args, &["url", "user_agent", "wait_for"])?;
+        let url = args
+            .get("url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("url is required"))?;
+
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(30);
+        let user_agent = args.get("user_agent").and_then(|v| v.as_str());
+        let pinned_target = resolve_and_pin_target(url)?;
+        let proxy = guarded_proxy_for_target(&pinned_target).await?;
+
+        let browser = detect_browser().await?;
+
+        match browser {
+            BrowserType::Chrome(chrome_path) => {
+                fetch_with_chrome(
+                    &chrome_path,
+                    &pinned_target,
+                    timeout_secs,
+                    user_agent,
+                    args,
+                    &proxy,
+                )
+                .await
+            }
+            BrowserType::Playwright => {
+                fetch_with_playwright(&pinned_target, timeout_secs, user_agent, args, &proxy).await
+            }
+            BrowserType::Curl => {
+                fetch_with_curl(&pinned_target, timeout_secs, user_agent, &proxy).await
+            }
+            BrowserType::NativeHttp => {
+                fetch_with_native_http(&pinned_target, timeout_secs, user_agent).await
+            }
+        }
+    }
+}
+
+fn format_browser_fetch_json(raw: RawFetchResult) -> Value {
+    let text_content = extract_text_from_html(&raw.html);
+    let html_meta = crate::tools::truncate_output_meta(
+        &raw.html,
+        10_000,
+        raw.html_total_bytes,
+        raw.html_download_truncated,
+    );
+    let text_meta = crate::tools::truncate_output_meta(
+        &text_content,
+        5_000,
+        text_content.len() as u64,
+        raw.html_download_truncated,
+    );
+    let stderr_meta = crate::tools::truncate_output_meta(
+        &raw.stderr,
+        8_192,
+        raw.stderr_total_bytes,
+        raw.stderr_stream_truncated,
+    );
+    let truncated = html_meta.truncated || text_meta.truncated || stderr_meta.truncated;
+    let mut out = json!({
+        "success": raw.success,
+        "browser": raw.browser,
+        "url": raw.url,
+        "resolved_ip": raw.resolved_ip,
+        "html": html_meta.text,
+        "text": text_meta.text,
+        "html_length": html_meta.total_bytes,
+        "text_length": text_meta.total_bytes,
+        "truncated": truncated,
+        "html_truncated": html_meta.truncated,
+        "text_truncated": text_meta.truncated,
+        "stderr_truncated": stderr_meta.truncated,
+        "html_total_bytes": html_meta.total_bytes,
+        "html_omitted_bytes": html_meta.omitted_bytes,
+        "text_total_bytes": text_meta.total_bytes,
+        "text_omitted_bytes": text_meta.omitted_bytes,
+        "stderr_total_bytes": stderr_meta.total_bytes,
+        "stderr_omitted_bytes": stderr_meta.omitted_bytes,
+        "stderr": if raw.stderr.is_empty() && !stderr_meta.truncated { None } else { Some(stderr_meta.text) }
+    });
+    if let Some(note) = raw.note {
+        out["note"] = Value::String(note.to_string());
+    }
+    out
+}
 
 /// Fetch a web page and return its content
 pub struct BrowserFetch;
@@ -435,48 +544,8 @@ impl Tool for BrowserFetch {
     }
 
     async fn execute(&self, args: Value) -> Result<Value> {
-        // Enforce the outbound-content policy at request construction as
-        // well as in SafetyChecker so direct Tool invocations cannot bypass
-        // it. The user agent is an HTTP header; wait_for is forwarded into
-        // the remote page's browser process.
-        reject_browser_bound_credential_shapes(&args, &["url", "user_agent", "wait_for"])?;
-        let url = args
-            .get("url")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("url is required"))?;
-
-        let timeout_secs = args
-            .get("timeout_secs")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(30);
-        let user_agent = args.get("user_agent").and_then(|v| v.as_str());
-        let pinned_target = resolve_and_pin_target(url)?;
-        let proxy = guarded_proxy_for_target(&pinned_target).await?;
-
-        let browser = detect_browser().await?;
-
-        match browser {
-            BrowserType::Chrome(chrome_path) => {
-                fetch_with_chrome(
-                    &chrome_path,
-                    &pinned_target,
-                    timeout_secs,
-                    user_agent,
-                    &args,
-                    &proxy,
-                )
-                .await
-            }
-            BrowserType::Playwright => {
-                fetch_with_playwright(&pinned_target, timeout_secs, user_agent, &args, &proxy).await
-            }
-            BrowserType::Curl => {
-                fetch_with_curl(&pinned_target, timeout_secs, user_agent, &proxy).await
-            }
-            BrowserType::NativeHttp => {
-                fetch_with_native_http(&pinned_target, timeout_secs, user_agent).await
-            }
-        }
+        let raw = self.fetch_raw(&args).await?;
+        Ok(format_browser_fetch_json(raw))
     }
 }
 
@@ -487,7 +556,7 @@ async fn fetch_with_chrome(
     user_agent: Option<&str>,
     args: &Value,
     proxy: &GuardedProxy,
-) -> Result<Value> {
+) -> Result<RawFetchResult> {
     let _wait_for = args.get("wait_for").and_then(|v| v.as_str());
 
     // Create a temporary file for output
@@ -537,20 +606,22 @@ async fn fetch_with_chrome(
 
     // Clean up temp file if it exists
     let _ = tokio::fs::remove_file(&output_file).await;
+    let html_total_bytes = html.len() as u64;
+    let stderr_total_bytes = stderr.len() as u64;
 
-    // Extract text content from HTML for easier processing
-    let text_content = extract_text_from_html(&html);
-
-    Ok(json!({
-        "success": output.status.success(),
-        "browser": "chrome",
-        "url": target.url,
-        "resolved_ip": target.ip.to_string(),
-        "html": truncate_output(&html, 10000),
-        "text": truncate_output(&text_content, 5000),
-        "html_length": html.len(),
-        "stderr": if stderr.is_empty() { None } else { Some(truncate_output(&stderr, 500)) }
-    }))
+    Ok(RawFetchResult {
+        success: output.status.success(),
+        browser: "chrome",
+        url: target.url.clone(),
+        resolved_ip: target.ip.to_string(),
+        html,
+        html_total_bytes,
+        html_download_truncated: false,
+        stderr,
+        stderr_total_bytes,
+        stderr_stream_truncated: false,
+        note: None,
+    })
 }
 
 /// Escape a string for safe embedding in a JavaScript single-quoted string literal.
@@ -581,7 +652,7 @@ async fn fetch_with_playwright(
     user_agent: Option<&str>,
     _args: &Value,
     proxy: &GuardedProxy,
-) -> Result<Value> {
+) -> Result<RawFetchResult> {
     let safe_url = escape_js_string(&target.url);
     let ua_option = user_agent
         .map(|ua| format!("userAgent: '{}'", escape_js_string(ua)))
@@ -634,18 +705,22 @@ async fn fetch_with_playwright(
 
     let html = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let text_content = extract_text_from_html(&html);
+    let html_total_bytes = html.len() as u64;
+    let stderr_total_bytes = stderr.len() as u64;
 
-    Ok(json!({
-        "success": output.status.success(),
-        "browser": "playwright",
-        "url": target.url,
-        "resolved_ip": target.ip.to_string(),
-        "html": truncate_output(&html, 10000),
-        "text": truncate_output(&text_content, 5000),
-        "html_length": html.len(),
-        "stderr": if stderr.is_empty() { None } else { Some(truncate_output(&stderr, 500)) }
-    }))
+    Ok(RawFetchResult {
+        success: output.status.success(),
+        browser: "playwright",
+        url: target.url.clone(),
+        resolved_ip: target.ip.to_string(),
+        html,
+        html_total_bytes,
+        html_download_truncated: false,
+        stderr,
+        stderr_total_bytes,
+        stderr_stream_truncated: false,
+        note: None,
+    })
 }
 
 async fn fetch_with_curl(
@@ -653,7 +728,7 @@ async fn fetch_with_curl(
     timeout_secs: u64,
     user_agent: Option<&str>,
     proxy: &GuardedProxy,
-) -> Result<Value> {
+) -> Result<RawFetchResult> {
     let mut cmd = Command::new("curl");
     crate::safety::process_env::sanitize_command_env(&mut cmd);
     crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
@@ -707,26 +782,27 @@ async fn fetch_with_curl(
 
     let html = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let text_content = extract_text_from_html(&html);
 
-    Ok(json!({
-        "success": output.status.success(),
-        "browser": "curl",
-        "url": target.url,
-        "resolved_ip": target.ip.to_string(),
-        "html": truncate_output(&html, 10000),
-        "text": truncate_output(&text_content, 5000),
-        "html_length": html.len(),
-        "note": "JavaScript not rendered (curl fallback)",
-        "stderr": if stderr.is_empty() { None } else { Some(truncate_output(&stderr, 500)) }
-    }))
+    Ok(RawFetchResult {
+        success: output.status.success(),
+        browser: "curl",
+        url: target.url.clone(),
+        resolved_ip: target.ip.to_string(),
+        html,
+        html_total_bytes: output.stdout_total_bytes,
+        html_download_truncated: output.stdout_truncated,
+        stderr,
+        stderr_total_bytes: output.stderr_total_bytes,
+        stderr_stream_truncated: output.stderr_truncated,
+        note: Some("JavaScript not rendered (curl fallback)"),
+    })
 }
 
 async fn fetch_with_native_http(
     target: &PinnedTarget,
     timeout_secs: u64,
     user_agent: Option<&str>,
-) -> Result<Value> {
+) -> Result<RawFetchResult> {
     let parsed_url = reqwest::Url::parse(&target.url).context("Invalid URL")?;
     let allow_private = std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
     let policy = crate::tools::net_policy::validate_url_target(&parsed_url, allow_private)?;
@@ -771,32 +847,40 @@ async fn fetch_with_native_http(
     let status_ok = response.status().is_success();
 
     const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
+    let advertised_len = response.content_length().unwrap_or(0);
     let mut buf = Vec::new();
+    let mut observed_bytes: u64 = 0;
+    let mut html_download_truncated = false;
     while let Some(chunk) = response
         .chunk()
         .await
         .context("Failed reading HTTP response body")?
     {
+        observed_bytes = observed_bytes.saturating_add(chunk.len() as u64);
         if buf.len() + chunk.len() > MAX_HTML_BYTES {
             buf.extend_from_slice(&chunk[..MAX_HTML_BYTES - buf.len()]);
+            html_download_truncated = true;
             break;
         }
         buf.extend_from_slice(&chunk);
     }
 
     let html = String::from_utf8_lossy(&buf).into_owned();
-    let text_content = extract_text_from_html(&html);
+    let html_total_bytes = observed_bytes.max(advertised_len).max(html.len() as u64);
 
-    Ok(json!({
-        "success": status_ok,
-        "browser": "native_http",
-        "url": target.url,
-        "resolved_ip": target.ip.to_string(),
-        "html": truncate_output(&html, 10000),
-        "text": truncate_output(&text_content, 5000),
-        "html_length": html.len(),
-        "note": "JavaScript not rendered (native HTTP fallback)"
-    }))
+    Ok(RawFetchResult {
+        success: status_ok,
+        browser: "native_http",
+        url: target.url.clone(),
+        resolved_ip: target.ip.to_string(),
+        html,
+        html_total_bytes,
+        html_download_truncated,
+        stderr: String::new(),
+        stderr_total_bytes: 0,
+        stderr_stream_truncated: false,
+        note: Some("JavaScript not rendered (native HTTP fallback)"),
+    })
 }
 
 // ============================================================================
@@ -917,6 +1001,8 @@ impl Tool for BrowserScreenshot {
                 .context("Failed to take screenshot")?;
 
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                let stderr_meta =
+                    crate::tools::truncate_output_meta(&stderr, 8_192, stderr.len() as u64, false);
 
                 let (file_exists, file_size) =
                     finalize_chrome_output_path(output_path, staged_output_path.as_deref()).await?;
@@ -930,7 +1016,11 @@ impl Tool for BrowserScreenshot {
                     "file_exists": file_exists,
                     "file_size": file_size,
                     "dimensions": format!("{}x{}", width, height),
-                    "stderr": if stderr.is_empty() { None } else { Some(truncate_output(&stderr, 500)) }
+                    "truncated": stderr_meta.truncated,
+                    "stderr_truncated": stderr_meta.truncated,
+                    "stderr_total_bytes": stderr_meta.total_bytes,
+                    "stderr_omitted_bytes": stderr_meta.omitted_bytes,
+                    "stderr": if stderr.is_empty() { None } else { Some(stderr_meta.text) }
                 }))
             }
             BrowserType::Playwright => {
@@ -987,6 +1077,9 @@ impl Tool for BrowserScreenshot {
                 .context("Screenshot timed out")?
                 .context("Failed to take screenshot")?;
 
+                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                let stderr_meta =
+                    crate::tools::truncate_output_meta(&stderr, 8_192, stderr.len() as u64, false);
                 let file_exists = tokio::fs::metadata(output_path).await.is_ok();
                 let file_size = if file_exists {
                     tokio::fs::metadata(output_path).await.ok().map(|m| m.len())
@@ -1002,7 +1095,12 @@ impl Tool for BrowserScreenshot {
                     "output_path": output_path,
                     "file_exists": file_exists,
                     "file_size": file_size,
-                    "dimensions": format!("{}x{}", width, height)
+                    "dimensions": format!("{}x{}", width, height),
+                    "truncated": stderr_meta.truncated,
+                    "stderr_truncated": stderr_meta.truncated,
+                    "stderr_total_bytes": stderr_meta.total_bytes,
+                    "stderr_omitted_bytes": stderr_meta.omitted_bytes,
+                    "stderr": if stderr.is_empty() { None } else { Some(stderr_meta.text) }
                 }))
             }
             BrowserType::Curl | BrowserType::NativeHttp => Err(anyhow::anyhow!(
@@ -1116,6 +1214,8 @@ impl Tool for BrowserPdf {
                 .context("Failed to generate PDF")?;
 
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                let stderr_meta =
+                    crate::tools::truncate_output_meta(&stderr, 8_192, stderr.len() as u64, false);
                 let (file_exists, file_size) =
                     finalize_chrome_output_path(output_path, staged_output_path.as_deref()).await?;
 
@@ -1127,7 +1227,11 @@ impl Tool for BrowserPdf {
                     "output_path": output_path,
                     "file_exists": file_exists,
                     "file_size": file_size,
-                    "stderr": if stderr.is_empty() { None } else { Some(truncate_output(&stderr, 500)) }
+                    "truncated": stderr_meta.truncated,
+                    "stderr_truncated": stderr_meta.truncated,
+                    "stderr_total_bytes": stderr_meta.total_bytes,
+                    "stderr_omitted_bytes": stderr_meta.omitted_bytes,
+                    "stderr": if stderr.is_empty() { None } else { Some(stderr_meta.text) }
                 }))
             }
             BrowserType::Playwright => {
@@ -1178,6 +1282,8 @@ impl Tool for BrowserPdf {
                 .context("Failed to generate PDF")?;
 
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                let stderr_meta =
+                    crate::tools::truncate_output_meta(&stderr, 8_192, stderr.len() as u64, false);
                 let file_exists = tokio::fs::metadata(output_path).await.is_ok();
                 let file_size = if file_exists {
                     tokio::fs::metadata(output_path).await.ok().map(|m| m.len())
@@ -1193,7 +1299,11 @@ impl Tool for BrowserPdf {
                     "output_path": output_path,
                     "file_exists": file_exists,
                     "file_size": file_size,
-                    "stderr": if stderr.is_empty() { None } else { Some(truncate_output(&stderr, 500)) }
+                    "truncated": stderr_meta.truncated,
+                    "stderr_truncated": stderr_meta.truncated,
+                    "stderr_total_bytes": stderr_meta.total_bytes,
+                    "stderr_omitted_bytes": stderr_meta.omitted_bytes,
+                    "stderr": if stderr.is_empty() { None } else { Some(stderr_meta.text) }
                 }))
             }
             BrowserType::Curl | BrowserType::NativeHttp => Err(anyhow::anyhow!(
@@ -1320,6 +1430,8 @@ impl Tool for BrowserEval {
 
                 let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                let stderr_meta =
+                    crate::tools::truncate_output_meta(&stderr, 8_192, stderr.len() as u64, false);
 
                 // Try to parse result as JSON
                 let result: Value = serde_json::from_str(stdout.trim()).unwrap_or(json!(stdout.trim()));
@@ -1330,7 +1442,11 @@ impl Tool for BrowserEval {
                     "url": pinned_target.url,
                     "resolved_ip": pinned_target.ip.to_string(),
                     "result": result,
-                    "stderr": if stderr.is_empty() { None } else { Some(truncate_output(&stderr, 500)) }
+                    "truncated": stderr_meta.truncated,
+                    "stderr_truncated": stderr_meta.truncated,
+                    "stderr_total_bytes": stderr_meta.total_bytes,
+                    "stderr_omitted_bytes": stderr_meta.omitted_bytes,
+                    "stderr": if stderr.is_empty() { None } else { Some(stderr_meta.text) }
                 }))
             }
             BrowserType::Chrome(_) => {
@@ -1387,42 +1503,49 @@ impl Tool for BrowserLinks {
     }
 
     async fn execute(&self, args: Value) -> Result<Value> {
-        // First fetch the page
+        // Fetch un-truncated HTML directly via `BrowserFetch::fetch_raw` so links in the
+        // middle of pages > 10 KB are never dropped by `BrowserFetch`'s display truncation.
         let fetch_tool = BrowserFetch;
-        let fetch_result = fetch_tool.execute(args.clone()).await?;
-
-        let html = fetch_result
-            .get("html")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-
+        let raw = fetch_tool.fetch_raw(&args).await?;
         let filter = args.get("filter").and_then(|v| v.as_str());
-
-        // Extract links using precompiled regex.
-        let mut links: Vec<String> = LINK_HREF_REGEX
-            .captures_iter(html)
-            .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
-            .filter(|link| {
-                if let Some(f) = filter {
-                    link.contains(f)
-                } else {
-                    true
-                }
-            })
-            .collect();
-
-        // Deduplicate
-        links.sort();
-        links.dedup();
+        let links = extract_links_from_html(&raw.html, filter);
+        let stderr_meta = crate::tools::truncate_output_meta(
+            &raw.stderr,
+            8_192,
+            raw.stderr_total_bytes,
+            raw.stderr_stream_truncated,
+        );
 
         Ok(json!({
-            "success": fetch_result.get("success").and_then(|v| v.as_bool()).unwrap_or(false),
+            "success": raw.success,
             "url": args.get("url").and_then(|v| v.as_str()),
             "links": links,
             "count": links.len(),
-            "filter": filter
+            "filter": filter,
+            "truncated": raw.html_download_truncated || stderr_meta.truncated,
+            "html_download_truncated": raw.html_download_truncated,
+            "html_total_bytes": raw.html_total_bytes,
+            "stderr_truncated": stderr_meta.truncated,
+            "stderr": if raw.stderr.is_empty() && !stderr_meta.truncated { None } else { Some(stderr_meta.text) }
         }))
     }
+}
+
+pub(crate) fn extract_links_from_html(html: &str, filter: Option<&str>) -> Vec<String> {
+    let mut links: Vec<String> = LINK_HREF_REGEX
+        .captures_iter(html)
+        .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
+        .filter(|link| {
+            if let Some(f) = filter {
+                link.contains(f)
+            } else {
+                true
+            }
+        })
+        .collect();
+    links.sort();
+    links.dedup();
+    links
 }
 
 // ============================================================================
@@ -1535,7 +1658,8 @@ fn extract_text_from_html(html: &str) -> String {
         .to_string()
 }
 
-/// Truncate output to max length
+/// Truncate output to max length (kept for unit tests).
+#[cfg(test)]
 fn truncate_output(output: &str, max_len: usize) -> String {
     super::truncate_output(output, max_len)
 }

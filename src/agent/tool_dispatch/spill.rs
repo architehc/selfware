@@ -126,9 +126,262 @@ pub(crate) const RETRY_SUPPRESSION_ERROR_PREVIEW_CHARS: usize = 300;
 pub(crate) const RETRY_SUPPRESSED_BODY_BUDGET_CHARS: usize = 500;
 pub(crate) const FAILED_TOOL_ATTEMPT_WINDOW_SIZE: usize = 16;
 
-/// Maximum tokens allowed for a single tool result before it gets summarized.
-/// ~5% of a 1M context window — leaves room for many tool results in one session.
+/// Fallback/default maximum tokens allowed for a single tool result before it
+/// gets summarized. Prefer [`max_tool_result_tokens`] so budgets scale with
+/// `max_context_tokens`.
+#[allow(dead_code)]
 pub(crate) const MAX_TOOL_RESULT_TOKENS: usize = 50_000;
+
+/// Minimum per-tool-result token budget before spilling to disk.
+pub(crate) const MIN_TOOL_RESULT_TOKENS: usize = 8_192;
+
+/// Scale the per-tool-result spill threshold from `max_context_tokens`.
+///
+/// Aligned with `chunk_whole_read_for_context` (`room = (max_context_tokens - history) / 2`)
+/// so whole `file_read` JSON payloads approved for 160k–1M windows are not
+/// destroyed into a 150-line preview, while small windows (16k–32k) still spill
+/// oversized results before `ContextOverflow`.
+pub(crate) fn max_tool_result_tokens(max_context_tokens: usize) -> usize {
+    (max_context_tokens / 2).max(MIN_TOOL_RESULT_TOKENS)
+}
+
+/// Return `true` when `file_read` arguments point inside `.selfware/tool_results/`.
+pub(crate) fn is_tool_results_spill_path(args_str: &str) -> bool {
+    let Ok(args) = serde_json::from_str::<Value>(args_str) else {
+        return false;
+    };
+    let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let normalized = path.trim().replace('\\', "/");
+    normalized.starts_with(".selfware/tool_results/")
+        || normalized.contains("/.selfware/tool_results/")
+        || normalized == ".selfware/tool_results"
+        || normalized.ends_with("/.selfware/tool_results")
+}
+
+fn parse_spill_line_range(args: &Value) -> Option<(usize, usize)> {
+    let arr = args.get("line_range")?.as_array()?;
+    if arr.len() != 2 {
+        return None;
+    }
+    let start = arr[0].as_u64()? as usize;
+    let end = arr[1].as_u64()? as usize;
+    Some((start.max(1), end.max(start.max(1))))
+}
+
+fn render_spill_json_multiline(raw_spill: &str) -> String {
+    let Ok(val) = serde_json::from_str::<Value>(raw_spill) else {
+        return raw_spill.to_string();
+    };
+    let Some(obj) = val.as_object() else {
+        return serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw_spill.to_string());
+    };
+
+    if let Some(content) = obj.get("content").and_then(|v| v.as_str()) {
+        let mut meta = obj.clone();
+        meta.remove("content");
+        let meta_str = serde_json::to_string_pretty(&Value::Object(meta)).unwrap_or_default();
+        return format!("{meta_str}\n--- content ---\n{content}");
+    }
+    if obj.contains_key("stdout") || obj.contains_key("stderr") {
+        let stdout = obj.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
+        let stderr = obj.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
+        let mut meta = obj.clone();
+        meta.remove("stdout");
+        meta.remove("stderr");
+        let meta_str = serde_json::to_string_pretty(&Value::Object(meta)).unwrap_or_default();
+        let mut out = meta_str;
+        if !stdout.is_empty() {
+            out.push_str(&format!("\n--- stdout ---\n{stdout}"));
+        }
+        if !stderr.is_empty() {
+            out.push_str(&format!("\n--- stderr ---\n{stderr}"));
+        }
+        return out;
+    }
+    if let Some(diff) = obj.get("diff").and_then(|v| v.as_str()) {
+        let mut meta = obj.clone();
+        meta.remove("diff");
+        let meta_str = serde_json::to_string_pretty(&Value::Object(meta)).unwrap_or_default();
+        return format!("{meta_str}\n--- diff ---\n{diff}");
+    }
+
+    serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw_spill.to_string())
+}
+
+fn bound_spill_text_head_tail(text: &str, token_budget: usize) -> (String, bool) {
+    if crate::token_count::estimate_content_tokens(text) <= token_budget {
+        return (text.to_string(), false);
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() > 1 {
+        let mut head_count = 0usize;
+        let mut tail_count = 0usize;
+        let head_budget = (token_budget * 3) / 5;
+        let tail_budget = token_budget.saturating_sub(head_budget);
+        let mut head_acc = String::new();
+        for line in &lines {
+            let next_len = if head_acc.is_empty() {
+                line.len()
+            } else {
+                head_acc.len() + 1 + line.len()
+            };
+            let candidate_tokens = if head_acc.is_empty() {
+                crate::token_count::estimate_content_tokens(line)
+            } else {
+                crate::token_count::estimate_content_tokens(&head_acc)
+                    + crate::token_count::estimate_content_tokens(line)
+                    + 1
+            };
+            if candidate_tokens > head_budget && head_count > 0 {
+                break;
+            }
+            if next_len > 0 && !head_acc.is_empty() {
+                head_acc.push('\n');
+            }
+            head_acc.push_str(line);
+            head_count += 1;
+        }
+        let mut tail_lines = Vec::new();
+        let mut tail_tokens = 0usize;
+        for line in lines[head_count..].iter().rev() {
+            let line_tokens = crate::token_count::estimate_content_tokens(line) + 1;
+            if tail_tokens + line_tokens > tail_budget && tail_count > 0 {
+                break;
+            }
+            tail_tokens += line_tokens;
+            tail_lines.push(*line);
+            tail_count += 1;
+        }
+        tail_lines.reverse();
+        let omitted = lines.len().saturating_sub(head_count + tail_count);
+        if omitted > 0 {
+            let joined = format!(
+                "{}\n... [{} lines omitted] ...\n{}",
+                head_acc,
+                omitted,
+                tail_lines.join("\n")
+            );
+            if crate::token_count::estimate_content_tokens(&joined) <= token_budget {
+                return (joined, true);
+            }
+        }
+    }
+
+    // Single huge line or still over budget: char-boundary safe head+tail.
+    let total_chars = text.chars().count();
+    let mut lo = 0usize;
+    let mut hi = total_chars;
+    let mut best = String::new();
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let head_chars = (mid * 3) / 5;
+        let tail_chars = mid.saturating_sub(head_chars);
+        let head_end = text
+            .char_indices()
+            .nth(head_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(text.len());
+        let tail_start = if tail_chars == 0 {
+            text.len()
+        } else {
+            text.char_indices()
+                .nth(total_chars.saturating_sub(tail_chars))
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        let cand = if head_end >= tail_start {
+            text.to_string()
+        } else {
+            let omitted = total_chars.saturating_sub(head_chars + tail_chars);
+            format!(
+                "{}\n... [{} chars omitted] ...\n{}",
+                &text[..head_end],
+                omitted,
+                &text[tail_start..]
+            )
+        };
+        if crate::token_count::estimate_content_tokens(&cand) <= token_budget {
+            best = cand;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if best.is_empty() {
+        best = format!("... [{} chars omitted] ...", total_chars);
+    }
+    (best, true)
+}
+
+/// Format and paginate a `file_read` of `.selfware/tool_results/*.json` in-memory
+/// without writing another spill file on disk.
+pub(crate) fn format_spill_read_for_context(
+    args_str: &str,
+    result: &str,
+    token_budget: usize,
+) -> Option<String> {
+    if !is_tool_results_spill_path(args_str) {
+        return None;
+    }
+    let args: Value = serde_json::from_str(args_str).ok()?;
+    let path = args.get("path").and_then(|v| v.as_str())?;
+    let line_range = parse_spill_line_range(&args);
+    let result_val: Value = serde_json::from_str(result).ok()?;
+    let total_lines = result_val
+        .get("total_lines")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let result_tokens = crate::token_count::estimate_content_tokens(result);
+
+    if result_tokens <= token_budget && !(total_lines <= 1 && line_range.is_some()) {
+        return None;
+    }
+
+    let anchored = crate::tools::workspace_root::anchor(path);
+    let raw_spill = std::fs::read_to_string(&anchored).ok().or_else(|| {
+        let content = result_val.get("content").and_then(|v| v.as_str())?;
+        let numbered = result_val.get(crate::tools::line_numbers::LINE_NUMBERS_KEY)
+            == Some(&Value::Bool(true));
+        Some(if numbered {
+            content.strip_prefix("1\t").unwrap_or(content).to_string()
+        } else {
+            content.to_string()
+        })
+    })?;
+
+    let formatted = render_spill_json_multiline(&raw_spill);
+    let all_lines: Vec<&str> = formatted.lines().collect();
+    let total_formatted_lines = all_lines.len();
+
+    let selected = if let Some((start, end)) = line_range {
+        let start_idx = start.saturating_sub(1).min(total_formatted_lines);
+        let end_idx = end.min(total_formatted_lines).max(start_idx);
+        all_lines[start_idx..end_idx].join("\n")
+    } else {
+        formatted
+    };
+
+    let content_budget = token_budget.saturating_sub(128).max(256);
+    let (bounded_content, was_truncated) = bound_spill_text_head_tail(&selected, content_budget);
+
+    Some(
+        serde_json::json!({
+            "path": path,
+            "content": bounded_content,
+            "total_lines": total_formatted_lines,
+            "truncated": was_truncated,
+            "spill_inspection": true,
+            "note": format!(
+                "Inspected spill file in-memory ({total_formatted_lines} formatted lines, bounded to {token_budget} token budget; not re-spilled)."
+            )
+        })
+        .to_string(),
+    )
+}
 
 /// Directory where oversized raw tool results are spilled to disk.
 pub(crate) const TOOL_RESULTS_DIR: &str = ".selfware/tool_results";
@@ -278,14 +531,95 @@ fn is_truthy_json(v: &Value) -> bool {
     }
 }
 
+fn count_tree_node(node: &serde_json::Map<String, Value>) -> (usize, usize, u64) {
+    let etype = node.get("type").and_then(|v| v.as_str()).unwrap_or("file");
+    let size = node.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+    let mut files = usize::from(etype != "directory");
+    let mut dirs = usize::from(etype == "directory");
+    let mut total_size = size;
+
+    if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+        for child in children {
+            if let Some(child_obj) = child.as_object() {
+                let (cf, cd, cs) = count_tree_node(child_obj);
+                files += cf;
+                dirs += cd;
+                total_size += cs;
+            }
+        }
+    }
+    (files, dirs, total_size)
+}
+
+fn format_directory_tree_summary(
+    root: &str,
+    total: u64,
+    file_count: usize,
+    dir_count: usize,
+    top_level: &std::collections::BTreeMap<String, (usize, usize, u64)>,
+) -> String {
+    let mut summary = format!(
+        "Directory: {}\nTotal: {} entries ({} files, {} dirs)\n\nTop-level contents:\n",
+        root, total, file_count, dir_count
+    );
+    for (name, (files, dirs, size)) in top_level {
+        let size_str = if *size > 1_000_000 {
+            format!("{:.1}MB", *size as f64 / 1_000_000.0)
+        } else if *size > 1_000 {
+            format!("{:.1}KB", *size as f64 / 1_000.0)
+        } else {
+            format!("{}B", size)
+        };
+        summary.push_str(&format!(
+            "  {:<30} {:>4} files, {:>3} dirs, {}\n",
+            name, files, dirs, size_str
+        ));
+    }
+    summary
+}
+
 pub(crate) fn summarize_directory_tree(raw: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
     let root = v.get("root").and_then(|v| v.as_str()).unwrap_or(".");
-    let entries = v.get("entries").and_then(|v| v.as_array());
     let total = v.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
 
-    if let Some(entries) = entries {
-        // Count dirs vs files, group top-level
+    if let Some(tree) = v.get("tree").and_then(|v| v.as_object()) {
+        let mut dir_count = 0usize;
+        let mut file_count = 0usize;
+        let mut top_level: std::collections::BTreeMap<String, (usize, usize, u64)> =
+            std::collections::BTreeMap::new();
+
+        if let Some(children) = tree.get("children").and_then(|v| v.as_array()) {
+            for child in children {
+                let Some(child_obj) = child.as_object() else {
+                    continue;
+                };
+                let name = child_obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let (files, dirs, size) = count_tree_node(child_obj);
+                file_count += files;
+                dir_count += dirs;
+                if !name.is_empty() {
+                    let entry = top_level.entry(name).or_insert((0, 0, 0));
+                    entry.0 += files;
+                    entry.1 += dirs;
+                    entry.2 += size;
+                }
+            }
+        } else {
+            let (files, dirs, _) = count_tree_node(tree);
+            file_count = files;
+            dir_count = dirs;
+        }
+
+        return format_directory_tree_summary(root, total, file_count, dir_count, &top_level);
+    }
+
+    if let Some(entries) = v.get("entries").and_then(|v| v.as_array()) {
+        // Legacy flat `entries` fallback
         let mut dir_count = 0usize;
         let mut file_count = 0usize;
         let mut top_level: std::collections::BTreeMap<String, (usize, usize, u64)> =
@@ -318,24 +652,7 @@ pub(crate) fn summarize_directory_tree(raw: &str) -> String {
             }
         }
 
-        let mut summary = format!(
-            "Directory: {}\nTotal: {} entries ({} files, {} dirs)\n\nTop-level contents:\n",
-            root, total, file_count, dir_count
-        );
-        for (name, (files, dirs, size)) in &top_level {
-            let size_str = if *size > 1_000_000 {
-                format!("{:.1}MB", *size as f64 / 1_000_000.0)
-            } else if *size > 1_000 {
-                format!("{:.1}KB", *size as f64 / 1_000.0)
-            } else {
-                format!("{}B", size)
-            };
-            summary.push_str(&format!(
-                "  {:<30} {:>4} files, {:>3} dirs, {}\n",
-                name, files, dirs, size_str
-            ));
-        }
-        summary
+        format_directory_tree_summary(root, total, file_count, dir_count, &top_level)
     } else {
         format!(
             "Directory: {} — {} entries (parse failed, see raw file)",

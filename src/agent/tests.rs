@@ -1190,10 +1190,18 @@ async fn test_history_trim_compacts_huge_results_in_place_and_reports_it() {
     let after = crate::token_count::estimate_messages_tokens(&agent.messages);
     assert!(after <= agent.max_context_tokens, "{after}");
     assert!(agent.messages[1].content.text().contains(task));
-    assert!(agent.messages[3]
-        .content
-        .text()
-        .contains("NO LONGER in your context"));
+    assert!(
+        agent.messages[3]
+            .content
+            .text()
+            .contains("NO LONGER in your context")
+            || agent.messages[3]
+                .content
+                .text()
+                .contains("were cut to fit the context budget and are NOT in your context"),
+        "{}",
+        agent.messages[3].content.text()
+    );
     let detail = recorder
         .snapshot()
         .into_iter()
@@ -3032,7 +3040,7 @@ async fn test_apply_scouted_endpoint_switches_client_and_never_leaks_hosted_api_
         provider: "Local Ollama".to_string(),
         endpoint: "http://localhost:11434/v1".to_string(),
         model: "qwen2.5-coder:7b".to_string(),
-        context_length: 65536,
+        context_length: Some(65536),
         latency_ms: 4,
         profile_name: None,
     };
@@ -3052,7 +3060,7 @@ async fn test_apply_scouted_endpoint_switches_client_and_never_leaks_hosted_api_
         provider: "Profile [lan]".to_string(),
         endpoint: format!("{}/v1", server.url()),
         model: "qwen3.8-27b".to_string(),
-        context_length: 524288,
+        context_length: Some(524288),
         latency_ms: 2,
         profile_name: Some("lan".to_string()),
     };
@@ -3161,4 +3169,48 @@ async fn insert_missing_latest_assistant_tool_results_precedes_trailing_user_not
     assert_eq!(tail[2].tool_call_id.as_deref(), Some("call_missing"));
     assert_eq!(tail[3].role, "user");
     assert!(tail[3].content.text().contains("Stale citation notice"));
+}
+
+#[tokio::test]
+async fn subagent_agent_wiring_enforces_allowlist_and_non_git_delegated_mutation_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+    let mut config = mock_agent_config("http://127.0.0.1:1/v1".to_string(), false);
+    config.agent.native_function_calling = true;
+    config.agent.max_subagent_depth = 2;
+
+    let mut allowed = HashSet::new();
+    allowed.insert("file_read".to_string());
+    allowed.insert("subagent".to_string());
+
+    let mut agent = Agent::new(config)
+        .await
+        .expect("agent builds")
+        .with_allowed_tools(Some(allowed))
+        .with_role_system_prompt("Focus strictly on verification.");
+
+    assert!(agent.messages[0]
+        .content
+        .text()
+        .contains("Focus strictly on verification."));
+    let tools = agent.api_tools().expect("native FC returns tools");
+    let names: HashSet<String> = tools.into_iter().map(|t| t.function.name).collect();
+    assert!(names.contains("file_read"));
+    assert!(names.contains("subagent"));
+    assert!(!names.contains("file_write"));
+
+    // Policy violation blocks disallowed tools even if called directly.
+    assert!(agent
+        .current_task_tool_policy_violation("file_write")
+        .is_some());
+    assert!(agent
+        .current_task_tool_policy_violation("file_read")
+        .is_none());
+
+    // Non-git workspace mutation gate accepts delegated_mutating_calls > 0.
+    agent.current_task_context = "Implement feature x in src/lib.rs".to_string();
+    assert!(agent.mutation_completion_gate().await.is_some());
+    agent.record_delegated_mutating_calls(2);
+    assert_eq!(agent.total_mutating_tool_calls(), 2);
+    assert!(agent.mutation_completion_gate().await.is_none());
 }

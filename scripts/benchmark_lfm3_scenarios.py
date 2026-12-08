@@ -39,10 +39,32 @@ def default_boot_dir() -> Path:
     return home / ".local" / "share" / "selfware" / "boot"
 
 
+SAFE_ENV_KEYS: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "TERM",
+    "USER",
+    "SystemRoot",
+    "SYSTEMROOT",
+    "WINDIR",
+)
+
+
+def _scrubbed_env() -> dict[str, str]:
+    return {k: v for k in SAFE_ENV_KEYS if (v := os.environ.get(k)) is not None}
+
+
 def rss_mib(pid: int) -> float:
     try:
         out = subprocess.check_output(
-            ["ps", "-o", "rss=", "-p", str(pid)], text=True
+            ["ps", "-o", "rss=", "-p", str(pid)],
+            text=True,
+            env=_scrubbed_env(),
+            timeout=3,
         ).strip()
         return int(out) / 1024.0 if out else 0.0
     except Exception:
@@ -654,9 +676,10 @@ def main() -> int:
         results.append(res)
         passed_count = sum(1 for s in res["scenarios"] if s["passed"])
         total_count = len(res["scenarios"])
+        rss_within_gate = 0.0 < res["peak_rss_mib"] < 2048.0
         print(
             f"    Startup: {res['startup_ms']} ms | Idle RSS: {res['idle_rss_mib']} MiB | "
-            f"Peak RSS: {res['peak_rss_mib']} MiB (< 2048 MiB: {res['peak_rss_mib'] < 2048})"
+            f"Peak RSS: {res['peak_rss_mib']} MiB (measured & < 2048 MiB: {rss_within_gate})"
         )
         print(
             f"    Avg Prefill: {res['avg_prefill_tps']} tok/s | Avg Decode: {res['avg_decode_tps']} tok/s"
@@ -675,7 +698,7 @@ def main() -> int:
             passed_count != total_count
             or not res["doctor_passed"]
             or not res["zero_leak_after_exit"]
-            or res["peak_rss_mib"] >= 2048.0
+            or not rss_within_gate
         ):
             all_ok = False
 
@@ -691,6 +714,12 @@ def main() -> int:
             f"    Prefill: {fg_summary['avg_prefill_tps']} tok/s | Decode: {fg_summary['avg_decode_tps']} tok/s | "
             f"Function call: {'PASS' if fg_summary['function_call_passed'] else 'FAIL'}"
         )
+        if (
+            fg_summary["peak_rss_mib"] <= 0.0
+            or fg_summary["peak_rss_mib"] > 550.0
+            or not fg_summary["function_call_passed"]
+        ):
+            all_ok = False
 
     out_path = repo_root / "benchmarks" / "lfm3_device_benchmark_results.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)

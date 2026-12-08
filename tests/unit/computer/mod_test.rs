@@ -87,6 +87,28 @@ fn test_blocked_combos_whitespace_normalization() {
 }
 
 #[test]
+fn test_blocked_combos_order_independent_extra_modifiers_and_xdotool_keysyms() {
+    for blocked in [
+        "f4+alt",
+        "delete+ctrl+alt",
+        "alt+shift+f4",
+        "Alt_L+F4",
+        "Mod1+F4",
+        "Control_L+Alt_R+KP_Delete",
+        "Super_L+q",
+        "Control_R+Mod1+F2",
+        "XF86Switch_VT_1",
+    ] {
+        assert!(
+            is_blocked_combo(blocked),
+            "expected `{blocked}` to be blocked"
+        );
+    }
+    assert!(!is_blocked_combo("Alt_L+Tab"));
+    assert!(!is_blocked_combo("Control_L+Shift_L+t"));
+}
+
+#[test]
 fn test_movement_profile_default() {
     let profile = MovementProfile::default();
     assert!(matches!(profile, MovementProfile::Linear));

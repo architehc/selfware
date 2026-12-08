@@ -60,14 +60,25 @@ pub const BYTES_TURBOQUANT_K3_0: usize = BYTES_Q2_0 + 2 + (QK_Q2_0 / 8);
 /// 64-element normalized-FWHT residual sign projections.
 pub const TURBOQUANT_QJL_SCALE_64: f32 = 0.156_664_27;
 
+/// Group element count for Group-Salient Quantized KV ([`KvPrecision::GsqQ4_0`]).
+pub const QK_GSQ_Q4: usize = 64;
+
+/// Top-2 salient FP16 outlier trailer bytes per 64-element [`KvPrecision::GsqQ4_0`]
+/// group (`2 B` local indices `[i0, i1]` + `4 B` little-endian IEEE-754 `f16` values).
+pub const BYTES_GSQ_Q4_SALIENT: usize = 6;
+
+/// Total encoded bytes per 64-element [`KvPrecision::GsqQ4_0`] group
+/// (`2 * 18 B` FWHT-rotated `Q4_0` bulk + `6 B` exact FP16 salient outlier trailer = `42 B`).
+pub const BYTES_GSQ_Q4: usize = 2 * BYTES_Q4_0 + BYTES_GSQ_Q4_SALIENT;
+
 /// Maximum padded head dimension handled on the stack during zero-allocation
 /// FWHT rotation or partial-block quantization (`512 * 4 = 2 KiB`).
 const STACK_HEAD_SCRATCH_CAP: usize = 512;
 
 /// Maximum normalized Sylvester FWHT rotation block size applied to a head
-/// vector in rotated KV precisions ([`KvPrecision::RotatedQ4_0`],
-/// [`KvPrecision::RotatedQ4K2V`], [`KvPrecision::TurboQuantK3V2`],
-/// [`KvPrecision::RotatedQ2_0`]).
+/// vector in rotated KV precisions ([`KvPrecision::GsqQ4_0`],
+/// [`KvPrecision::RotatedQ4_0`], [`KvPrecision::RotatedQ4K2V`],
+/// [`KvPrecision::TurboQuantK3V2`], [`KvPrecision::RotatedQ2_0`]).
 const MAX_ROTATION_BLOCK_SIZE: usize = 256;
 
 const TURBOQUANT_D1_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -161,6 +172,12 @@ pub enum KvPrecision {
     /// Block-32 symmetric 8-bit quantization (`34 B / 32 elems = 1.0625 B/elem`;
     /// `3.76x` smaller than `F32`).
     Q8_0,
+    /// Group-Salient Quantization (`GSQ`, `42 B / 64 elems = 0.65625 B/elem = 5.25 bpw`;
+    /// `3.05x` smaller than `F16`, `6.10x` smaller than `F32`): extracts the top-2
+    /// salient outlier channels per 64-element group in exact IEEE-754 `F16` before
+    /// applying normalized Sylvester FWHT + 4-bit `Q4_0` quantization to the
+    /// outlier-scrubbed residual.
+    GsqQ4_0,
     /// Strata-style Sylvester FWHT-rotated `Q4_0` (`18 B / 32 elems = 0.5625 B/elem`;
     /// `3.56x` smaller than `F16`, `7.11x` smaller than `F32`) that spreads
     /// channel outliers uniformly before 4-bit quantization.
@@ -193,6 +210,7 @@ impl KvPrecision {
             Self::F32 => "f32",
             Self::F16 => "f16",
             Self::Q8_0 => "q8_0",
+            Self::GsqQ4_0 => "gsq_q4_0",
             Self::RotatedQ4_0 => "rotated_q4_0",
             Self::RotatedQ4K2V => "rotated_q4k2v",
             Self::TurboQuantK3V2 => "turboquant_k3v2",
@@ -200,27 +218,46 @@ impl KvPrecision {
         }
     }
 
+    /// Short marketing/guide badge label for UI and interactive guide tables.
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::F32 => "FP32 (1.0x)",
+            Self::F16 => "FP16 (2.0x vs F32)",
+            Self::Q8_0 => "Q8_0 (1.88x vs F16)",
+            Self::GsqQ4_0 => "GSQ-Q4 (3.05x vs F16, salient FP16 + FWHT 4b)",
+            Self::RotatedQ4_0 => "FWHT-Q4 (3.56x vs F16)",
+            Self::RotatedQ4K2V => "TurboQuant K4V2 (4.74x vs F16, 4b K + 2b Lloyd V)",
+            Self::TurboQuantK3V2 => "TurboQuant+QJL K3V2 (5.57x vs F16, 3.5b QJL K + 2.25b V)",
+            Self::RotatedQ2_0 => "TurboQuant Q2 (7.11x vs F16, 2.25 bpw)",
+        }
+    }
+
     /// Parse a user-supplied CLI or config string into a [`KvPrecision`].
     ///
-    /// Accepts `"f32"`, `"f16"`, `"q8_0"`, `"q4_0"`, `"q4_rot"`,
-    /// `"rotated_q4"`, `"rotated_q4k2v"` / `"k4v2"`, `"turboquant"` /
-    /// `"turboquant_k3v2"` / `"tq32"` / `"q3k2v"`, and `"rotated_q2_0"` /
-    /// `"q2_rot"` / `"q2_0"` / `"turboquant2"` (case-insensitive, surrounding
-    /// whitespace ignored).
+    /// Accepts `"f32"`, `"f16"`, `"q8_0"`, `"gsq"` / `"gsq_q4_0"`, `"q4_0"` /
+    /// `"q4_rot"` / `"rotated_q4"`, `"tq"` / `"rotated_q4k2v"` / `"k4v2"`,
+    /// `"turboquant"` / `"turboquant_k3v2"` / `"tq32"` / `"q3k2v"` / `"qjl"`,
+    /// and `"rotated_q2_0"` / `"q2_rot"` / `"q2_0"` / `"turboquant2"` / `"tq2"`
+    /// (case-insensitive, surrounding whitespace ignored).
     pub fn from_cli_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "f32" | "fp32" => Some(Self::F32),
             "f16" | "fp16" => Some(Self::F16),
             "q8_0" | "q8" => Some(Self::Q8_0),
+            "gsq" | "gsq_q4_0" | "gsq-q4-0" | "gsq_q4" | "gsq-q4" | "gsq_kv" | "gsq-kv" => {
+                Some(Self::GsqQ4_0)
+            }
             "q4_0" | "q4" | "q4_rot" | "rotated_q4" | "rotated_q4_0" | "rotated-q4"
             | "rotated-q4-0" => Some(Self::RotatedQ4_0),
-            "rotated_q4k2v" | "rotated-q4k2v" | "q4k2v" | "k4v2" | "k4_v2" | "k4-v2"
+            "tq" | "rotated_q4k2v" | "rotated-q4k2v" | "q4k2v" | "k4v2" | "k4_v2" | "k4-v2"
             | "turboquant_k4v2" | "turboquant42" => Some(Self::RotatedQ4K2V),
-            "turboquant" | "turboquant_k3v2" | "turboquant-k3v2" | "turboquant_prod"
-            | "turboquant-prod" | "tq32" | "tq_k3v2" | "q3k2v" | "k3v2" | "k3_v2" | "k3-v2"
-            | "qjl" | "qjl_k3v2" => Some(Self::TurboQuantK3V2),
+            "turboquant" | "turbo-quant" | "turbo_quant" | "turboquant_k3v2"
+            | "turboquant-k3v2" | "turboquant_prod" | "turboquant-prod" | "tq32" | "tq_k3v2"
+            | "q3k2v" | "k3v2" | "k3_v2" | "k3-v2" | "qjl" | "qjl_k3v2" => {
+                Some(Self::TurboQuantK3V2)
+            }
             "rotated_q2_0" | "rotated-q2-0" | "rotated_q2" | "rotated-q2" | "q2_rot" | "q2-rot"
-            | "q2_0" | "q2" | "turboquant2" | "turboquant_2" => Some(Self::RotatedQ2_0),
+            | "q2_0" | "q2" | "turboquant2" | "turboquant_2" | "tq2" => Some(Self::RotatedQ2_0),
             _ => None,
         }
     }
@@ -233,6 +270,7 @@ impl KvPrecision {
             Self::F32 => 4.0,
             Self::F16 => 2.0,
             Self::Q8_0 => (BYTES_Q8_0 as f32) / (QK_Q8_0 as f32),
+            Self::GsqQ4_0 => (BYTES_GSQ_Q4 as f32) / (QK_GSQ_Q4 as f32),
             Self::RotatedQ4_0 => (BYTES_Q4_0 as f32) / (QK_Q4_0 as f32),
             Self::RotatedQ4K2V => {
                 0.5 * ((BYTES_Q4_0 as f32) / (QK_Q4_0 as f32)
@@ -246,14 +284,24 @@ impl KvPrecision {
         }
     }
 
-    /// Returns `true` for Sylvester FWHT-rotated precisions
-    /// ([`Self::RotatedQ4_0`], [`Self::RotatedQ4K2V`],
+    /// Returns `true` for Sylvester FWHT-rotated compressed precisions
+    /// ([`Self::GsqQ4_0`], [`Self::RotatedQ4_0`], [`Self::RotatedQ4K2V`],
     /// [`Self::TurboQuantK3V2`], [`Self::RotatedQ2_0`]).
     pub fn is_rotated(self) -> bool {
         matches!(
             self,
-            Self::RotatedQ4_0 | Self::RotatedQ4K2V | Self::TurboQuantK3V2 | Self::RotatedQ2_0
+            Self::GsqQ4_0
+                | Self::RotatedQ4_0
+                | Self::RotatedQ4K2V
+                | Self::TurboQuantK3V2
+                | Self::RotatedQ2_0
         )
+    }
+
+    /// Returns `true` when KV cache uses sub-byte compressed GSQ or TurboQuant
+    /// storage (`< 1.0 B/elem`).
+    pub fn is_sub_byte_compressed(self) -> bool {
+        self.is_rotated()
     }
 
     /// Number of scalar elements allocated internally per head vector after
@@ -263,7 +311,7 @@ impl KvPrecision {
             Self::F32 | Self::F16 => head_dim,
             Self::Q8_0 => head_dim.div_ceil(QK_Q8_0).saturating_mul(QK_Q8_0),
             Self::RotatedQ4_0 => head_dim.div_ceil(QK_Q4_0).saturating_mul(QK_Q4_0),
-            Self::RotatedQ4K2V | Self::TurboQuantK3V2 | Self::RotatedQ2_0 => {
+            Self::GsqQ4_0 | Self::RotatedQ4K2V | Self::TurboQuantK3V2 | Self::RotatedQ2_0 => {
                 head_dim.div_ceil(QK_Q2_0).saturating_mul(QK_Q2_0)
             }
         }
@@ -278,6 +326,7 @@ impl KvPrecision {
             Self::F32 => head_dim.saturating_mul(4),
             Self::F16 => head_dim.saturating_mul(2),
             Self::Q8_0 => head_dim.div_ceil(QK_Q8_0).saturating_mul(BYTES_Q8_0),
+            Self::GsqQ4_0 => head_dim.div_ceil(QK_GSQ_Q4).saturating_mul(BYTES_GSQ_Q4),
             Self::RotatedQ4_0 => head_dim.div_ceil(QK_Q4_0).saturating_mul(BYTES_Q4_0),
             Self::RotatedQ4K2V => {
                 (self.padded_head_dim(head_dim) / QK_Q4_0).saturating_mul(BYTES_Q4_0)
@@ -298,11 +347,21 @@ impl KvPrecision {
             Self::F32 => head_dim.saturating_mul(4),
             Self::F16 => head_dim.saturating_mul(2),
             Self::Q8_0 => head_dim.div_ceil(QK_Q8_0).saturating_mul(BYTES_Q8_0),
+            Self::GsqQ4_0 => head_dim.div_ceil(QK_GSQ_Q4).saturating_mul(BYTES_GSQ_Q4),
             Self::RotatedQ4_0 => head_dim.div_ceil(QK_Q4_0).saturating_mul(BYTES_Q4_0),
             Self::RotatedQ4K2V | Self::TurboQuantK3V2 | Self::RotatedQ2_0 => {
                 head_dim.div_ceil(QK_Q2_0).saturating_mul(BYTES_Q2_0)
             }
         }
+    }
+
+    /// Exact `(k_bytes, v_bytes)` encoded byte sizes of one Key and one Value
+    /// head vector of length `head_dim`.
+    pub fn kv_head_byte_sizes(&self, head_dim: usize) -> (usize, usize) {
+        (
+            self.k_bytes_per_head_vec(head_dim),
+            self.v_bytes_per_head_vec(head_dim),
+        )
     }
 
     /// Exact combined encoded byte size of one Key + one Value head vector pair
@@ -373,11 +432,11 @@ impl KvPrecision {
     /// Precision-aware normalized Sylvester FWHT block size for `head_dim`.
     ///
     /// Guarantees a power of two in `[32, 256]` (for `RotatedQ4_0`) or
-    /// `[64, 256]` (for `RotatedQ4K2V` / `TurboQuantK3V2` / `RotatedQ2_0`)
+    /// `[64, 256]` (for `GsqQ4_0` / `RotatedQ4K2V` / `TurboQuantK3V2` / `RotatedQ2_0`)
     /// that evenly divides `self.padded_head_dim(head_dim)`.
     pub fn rotation_block_size_for(self, head_dim: usize) -> usize {
         match self {
-            Self::RotatedQ4K2V | Self::TurboQuantK3V2 | Self::RotatedQ2_0 => {
+            Self::GsqQ4_0 | Self::RotatedQ4K2V | Self::TurboQuantK3V2 | Self::RotatedQ2_0 => {
                 let padded = self.padded_head_dim(head_dim);
                 if padded == 0 {
                     return QK_Q2_0;
@@ -402,9 +461,11 @@ impl KvPrecision {
                     self.padded_head_dim(head_dim)
                 }
             }
-            Self::RotatedQ4_0 | Self::RotatedQ4K2V | Self::TurboQuantK3V2 | Self::RotatedQ2_0 => {
-                self.padded_head_dim(head_dim)
-            }
+            Self::GsqQ4_0
+            | Self::RotatedQ4_0
+            | Self::RotatedQ4K2V
+            | Self::TurboQuantK3V2
+            | Self::RotatedQ2_0 => self.padded_head_dim(head_dim),
         }
     }
 }
@@ -929,6 +990,7 @@ impl KvPage {
                 )
             }
             KvPrecision::Q8_0
+            | KvPrecision::GsqQ4_0
             | KvPrecision::RotatedQ4_0
             | KvPrecision::RotatedQ4K2V
             | KvPrecision::TurboQuantK3V2
@@ -1284,6 +1346,22 @@ impl PagedKvLayer {
                         encode_q8_0_into(src_k, &mut k[k_range]);
                         encode_q8_0_into(src_v, &mut v[v_range]);
                     }
+                    KvPrecision::GsqQ4_0 => {
+                        encode_gsq_q4_0_into(
+                            src_k,
+                            padded_dim,
+                            rot_block,
+                            &mut self.large_encode_scratch,
+                            &mut k[k_range],
+                        )?;
+                        encode_gsq_q4_0_into(
+                            src_v,
+                            padded_dim,
+                            rot_block,
+                            &mut self.large_encode_scratch,
+                            &mut v[v_range],
+                        )?;
+                    }
                     KvPrecision::RotatedQ4_0 => {
                         encode_rotated_q4_0_into(
                             src_k,
@@ -1440,6 +1518,27 @@ impl PagedKvLayer {
                         );
                     }
                 }
+                KvPrecision::GsqQ4_0 => {
+                    let packed = &k[range];
+                    if scratch.len() >= self.padded_head_dim {
+                        let buf = &mut scratch[..self.padded_head_dim];
+                        decode_gsq_q4_0_padded(packed, self.rot_block_size, buf)?;
+                        Ok(dot_f32_slice(q_head, &buf[..self.head_dim], isa))
+                    } else if scratch.len() >= self.head_dim
+                        && self.padded_head_dim <= STACK_HEAD_SCRATCH_CAP
+                    {
+                        let mut stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+                        let buf = &mut stack[..self.padded_head_dim];
+                        decode_gsq_q4_0_padded(packed, self.rot_block_size, buf)?;
+                        Ok(dot_f32_slice(q_head, &buf[..self.head_dim], isa))
+                    } else {
+                        bail!(
+                            "scratch length {} is smaller than padded_head_dim {} for GsqQ4_0 dot_q_k_head",
+                            scratch.len(),
+                            self.padded_head_dim
+                        );
+                    }
+                }
                 KvPrecision::RotatedQ4_0 | KvPrecision::RotatedQ4K2V => {
                     let packed = &k[range];
                     if scratch.len() >= self.padded_head_dim {
@@ -1563,6 +1662,31 @@ impl PagedKvLayer {
                     }
                     Ok(())
                 }
+                KvPrecision::GsqQ4_0 => {
+                    let packed = &v[range];
+                    if scratch.len() >= self.padded_head_dim {
+                        let buf = &mut scratch[..self.padded_head_dim];
+                        decode_gsq_q4_0_padded(packed, self.rot_block_size, buf)?;
+                        for (o, &val) in out.iter_mut().zip(buf[..self.head_dim].iter()) {
+                            *o += weight * val;
+                        }
+                        Ok(())
+                    } else if self.padded_head_dim <= STACK_HEAD_SCRATCH_CAP {
+                        let mut stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+                        let buf = &mut stack[..self.padded_head_dim];
+                        decode_gsq_q4_0_padded(packed, self.rot_block_size, buf)?;
+                        for (o, &val) in out.iter_mut().zip(buf[..self.head_dim].iter()) {
+                            *o += weight * val;
+                        }
+                        Ok(())
+                    } else {
+                        bail!(
+                            "scratch length {} is smaller than padded_head_dim {} for GsqQ4_0 axpy_v_head",
+                            scratch.len(),
+                            self.padded_head_dim
+                        );
+                    }
+                }
                 KvPrecision::RotatedQ4_0 => {
                     let packed = &v[range];
                     if scratch.len() >= self.padded_head_dim {
@@ -1674,6 +1798,9 @@ impl PagedKvLayer {
         );
         let (page, range) = self.locate_head(pos, kv_head, true)?;
         match (&page.data, self.precision) {
+            (KvPageData::Bytes { k, .. }, KvPrecision::GsqQ4_0) => {
+                vec_dot_gsq_q4_0_rotated(&k[range], q_rot_padded, self.rot_block_size, isa)
+            }
             (KvPageData::Bytes { k, .. }, KvPrecision::RotatedQ4_0 | KvPrecision::RotatedQ4K2V) => {
                 vec_dot_q4_0_f32(&k[range], q_rot_padded, isa)
             }
@@ -1689,9 +1816,9 @@ impl PagedKvLayer {
 
     /// Direct rotated-domain weighted Value accumulation
     /// (`out_rot_padded[i] += weight * v_rot[i]`) for rotated KV precisions
-    /// ([`KvPrecision::RotatedQ4_0`], [`KvPrecision::RotatedQ4K2V`],
-    /// [`KvPrecision::RotatedQ2_0`]), executed directly from packed quantized
-    /// bytes with zero per-token inverse FWHT.
+    /// ([`KvPrecision::GsqQ4_0`], [`KvPrecision::RotatedQ4_0`],
+    /// [`KvPrecision::RotatedQ4K2V`], [`KvPrecision::RotatedQ2_0`]), executed
+    /// directly from packed quantized bytes with zero per-token inverse FWHT.
     pub fn axpy_v_rotated_head(
         &self,
         pos: usize,
@@ -1716,6 +1843,9 @@ impl PagedKvLayer {
             return Ok(());
         }
         match (&page.data, self.precision) {
+            (KvPageData::Bytes { v, .. }, KvPrecision::GsqQ4_0) => {
+                axpy_gsq_q4_0_rotated(&v[range], weight, out_rot_padded, self.rot_block_size, isa)
+            }
             (KvPageData::Bytes { v, .. }, KvPrecision::RotatedQ4_0) => {
                 axpy_q4_0_f32(&v[range], weight, out_rot_padded, isa)
             }
@@ -1805,6 +1935,16 @@ impl PagedKvLayer {
                 isa,
             ),
             KvPrecision::Q8_0 => self.flash_attention_q8_0(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                scratch,
+                isa,
+            ),
+            KvPrecision::GsqQ4_0 => self.flash_attention_gsq_q4_0(
                 valid_range,
                 kv_head,
                 q_head,
@@ -2261,6 +2401,312 @@ impl PagedKvLayer {
 
         if l_sum > 0.0 {
             scale_f32_slice(out_head, 1.0 / l_sum, isa);
+        }
+        Ok(())
+    }
+
+    /// `O(1)`-FWHT streaming FlashAttention-2 for Group-Salient Quantization
+    /// ([`KvPrecision::GsqQ4_0`]):
+    /// - Rotates `q_head` ONCE into `q_rot` before the token loop (`O(1)` FWHT).
+    /// - Evaluates bulk `Q4_0` rotated Q·K and V-AXPY via 4-token-unrolled
+    ///   ARM64 NEON `sdot` or x86_64 AVX2 / AVX-512VNNI kernels while adding
+    ///   the exact FP16 top-2 salient outlier contributions directly in
+    ///   unrotated space (`2` FMAs per 64 dims, zero extra FWHTs).
+    /// - Normalizes and applies ONE inverse FWHT at the end (`out_head = H * (out_rot / l_sum) + out_salient / l_sum`).
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_gsq_q4_0(
+        &self,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_head: &[f32],
+        scale: f32,
+        softcap: Option<f32>,
+        out_head: &mut [f32],
+        scratch: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        let padded = self.padded_head_dim;
+        if padded <= STACK_HEAD_SCRATCH_CAP {
+            let mut q_pad = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+            let mut q_rot = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+            let mut o_rot = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+            let mut o_sal = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+            self.flash_attention_gsq_q4_0_with_bufs(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                &mut q_pad[..padded],
+                &mut q_rot[..padded],
+                &mut o_rot[..padded],
+                &mut o_sal[..padded],
+                isa,
+            )
+        } else {
+            let _ = scratch;
+            let mut heap = vec![0.0f32; 4 * padded];
+            let (q_pad, rest1) = heap.split_at_mut(padded);
+            let (q_rot, rest2) = rest1.split_at_mut(padded);
+            let (o_rot, o_sal) = rest2.split_at_mut(padded);
+            self.flash_attention_gsq_q4_0_with_bufs(
+                valid_range,
+                kv_head,
+                q_head,
+                scale,
+                softcap,
+                out_head,
+                q_pad,
+                q_rot,
+                o_rot,
+                o_sal,
+                isa,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_attention_gsq_q4_0_with_bufs(
+        &self,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_head: &[f32],
+        scale: f32,
+        softcap: Option<f32>,
+        out_head: &mut [f32],
+        q_pad: &mut [f32],
+        q_rot: &mut [f32],
+        out_rot: &mut [f32],
+        out_sal: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<()> {
+        q_pad[..self.head_dim].copy_from_slice(q_head);
+        q_pad[self.head_dim..].fill(0.0);
+        q_rot.copy_from_slice(q_pad);
+        out_rot.fill(0.0);
+        out_sal.fill(0.0);
+        fwht_normalized_inplace_simd(q_rot, self.rot_block_size, isa)?;
+
+        let n_groups = self.padded_head_dim / QK_GSQ_Q4;
+        let n_q4_blocks = n_groups * 2;
+        let bulk_bytes = n_q4_blocks * BYTES_Q4_0;
+
+        let mut m_max = f32::NEG_INFINITY;
+        let mut l_sum = 0.0f32;
+        let mut cur = valid_range.start;
+        let end = valid_range.end;
+
+        #[cfg(target_arch = "aarch64")]
+        let use_neon_sdot = matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
+            && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
+            && std::arch::is_aarch64_feature_detected!("neon")
+            && std::arch::is_aarch64_feature_detected!("dotprod");
+
+        #[cfg(target_arch = "aarch64")]
+        if use_neon_sdot {
+            let q_quant = QueryQ15Block32::from_f32_slice(q_rot);
+            while cur < end {
+                let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+                let KvPageData::Bytes { k, v } = &page.data else {
+                    unreachable!("typed page storage matches precision");
+                };
+                let head_stride = page.k_head_stride;
+                let tok_stride = page.n_kv_heads * head_stride;
+                let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
+                let k_base = k.as_ptr();
+                let v_base = v.as_ptr();
+
+                let mut t = 0usize;
+                while t + 4 <= run_len {
+                    // SAFETY: bounds verified by `locate_page_run` and `t + 4 <= run_len`.
+                    let mut dots = unsafe {
+                        if t + 8 <= run_len {
+                            let pf = off + 4 * tok_stride;
+                            prefetch_l1(k_base.add(pf));
+                            prefetch_l1(k_base.add(pf + tok_stride));
+                            prefetch_l1(k_base.add(pf + 2 * tok_stride));
+                            prefetch_l1(k_base.add(pf + 3 * tok_stride));
+                        }
+                        let k_ptrs = [
+                            k_base.add(off),
+                            k_base.add(off + tok_stride),
+                            k_base.add(off + 2 * tok_stride),
+                            k_base.add(off + 3 * tok_stride),
+                        ];
+                        dot4_q4_0_q15_neon_dotprod(k_ptrs, &q_quant)
+                    };
+                    for lane in 0..4 {
+                        let k_tok =
+                            &k[off + lane * tok_stride..off + lane * tok_stride + head_stride];
+                        dots[lane] += gsq_salient_dot(&k_tok[bulk_bytes..], q_pad, n_groups);
+                    }
+
+                    let s = [
+                        apply_logit_softcap(dots[0] * scale, softcap),
+                        apply_logit_softcap(dots[1] * scale, softcap),
+                        apply_logit_softcap(dots[2] * scale, softcap),
+                        apply_logit_softcap(dots[3] * scale, softcap),
+                    ];
+                    if let Some((alpha, w)) = online_softmax_step4(s, &mut m_max, &mut l_sum) {
+                        if alpha == 0.0 {
+                            out_sal.fill(0.0);
+                        } else if alpha != 1.0 {
+                            scale_f32_slice(out_sal, alpha, isa);
+                        }
+                        // SAFETY: `off + 3 * tok_stride + bulk_bytes <= v.len()`.
+                        unsafe {
+                            if t + 8 <= run_len {
+                                let pf = off + 4 * tok_stride;
+                                prefetch_l1(v_base.add(pf));
+                                prefetch_l1(v_base.add(pf + tok_stride));
+                                prefetch_l1(v_base.add(pf + 2 * tok_stride));
+                                prefetch_l1(v_base.add(pf + 3 * tok_stride));
+                            }
+                            let v_ptrs = [
+                                v_base.add(off),
+                                v_base.add(off + tok_stride),
+                                v_base.add(off + 2 * tok_stride),
+                                v_base.add(off + 3 * tok_stride),
+                            ];
+                            axpy4_q4_0_f32_neon(v_ptrs, alpha, w, out_rot, n_q4_blocks);
+                        }
+                        for (lane, &wt) in w.iter().enumerate() {
+                            if wt > 0.0 {
+                                let v_tok = &v[off + lane * tok_stride
+                                    ..off + lane * tok_stride + head_stride];
+                                gsq_salient_axpy(&v_tok[bulk_bytes..], wt, out_sal, n_groups);
+                            }
+                        }
+                    }
+
+                    off += 4 * tok_stride;
+                    t += 4;
+                }
+
+                while t < run_len {
+                    // SAFETY: `t < run_len` implies `off + head_stride <= k.len()`.
+                    let bulk_dot = unsafe { dot1_q4_0_q15_neon_dotprod(k_base.add(off), &q_quant) };
+                    let dot = bulk_dot
+                        + gsq_salient_dot(&k[off + bulk_bytes..off + head_stride], q_pad, n_groups);
+                    let s = apply_logit_softcap(dot * scale, softcap);
+                    if s > m_max {
+                        if l_sum > 0.0 {
+                            let alpha = (m_max - s).exp();
+                            if alpha == 0.0 {
+                                out_rot.fill(0.0);
+                                out_sal.fill(0.0);
+                            } else {
+                                scale_f32_slice(out_rot, alpha, isa);
+                                scale_f32_slice(out_sal, alpha, isa);
+                            }
+                            l_sum = l_sum * alpha + 1.0;
+                        } else {
+                            l_sum = 1.0;
+                        }
+                        m_max = s;
+                        axpy_q4_0_f32(&v[off..off + bulk_bytes], 1.0, out_rot, isa)?;
+                        gsq_salient_axpy(
+                            &v[off + bulk_bytes..off + head_stride],
+                            1.0,
+                            out_sal,
+                            n_groups,
+                        );
+                    } else if s.is_finite() || m_max.is_finite() {
+                        let w = (s - m_max).exp();
+                        if w > 0.0 {
+                            l_sum += w;
+                            axpy_q4_0_f32(&v[off..off + bulk_bytes], w, out_rot, isa)?;
+                            gsq_salient_axpy(
+                                &v[off + bulk_bytes..off + head_stride],
+                                w,
+                                out_sal,
+                                n_groups,
+                            );
+                        }
+                    }
+                    off += tok_stride;
+                    t += 1;
+                }
+                cur += run_len;
+            }
+
+            if l_sum > 0.0 {
+                let inv_l = 1.0 / l_sum;
+                scale_f32_slice(out_rot, inv_l, isa);
+                fwht_normalized_inplace_simd(out_rot, self.rot_block_size, isa)?;
+                for d in 0..self.head_dim {
+                    out_head[d] = out_rot[d] + out_sal[d] * inv_l;
+                }
+            } else {
+                out_head.fill(0.0);
+            }
+            return Ok(());
+        }
+
+        while cur < end {
+            let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+            let KvPageData::Bytes { k, v } = &page.data else {
+                unreachable!("typed page storage matches precision");
+            };
+            let head_stride = page.k_head_stride;
+            let tok_stride = page.n_kv_heads * head_stride;
+            let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
+
+            for _ in 0..run_len {
+                let bulk_dot = vec_dot_q4_0_f32(&k[off..off + bulk_bytes], q_rot, isa)?;
+                let dot = bulk_dot
+                    + gsq_salient_dot(&k[off + bulk_bytes..off + head_stride], q_pad, n_groups);
+                let s = apply_logit_softcap(dot * scale, softcap);
+                if s > m_max {
+                    if l_sum > 0.0 {
+                        let alpha = (m_max - s).exp();
+                        if alpha == 0.0 {
+                            out_rot.fill(0.0);
+                            out_sal.fill(0.0);
+                        } else {
+                            scale_f32_slice(out_rot, alpha, isa);
+                            scale_f32_slice(out_sal, alpha, isa);
+                        }
+                        l_sum = l_sum * alpha + 1.0;
+                    } else {
+                        l_sum = 1.0;
+                    }
+                    m_max = s;
+                    axpy_q4_0_f32(&v[off..off + bulk_bytes], 1.0, out_rot, isa)?;
+                    gsq_salient_axpy(
+                        &v[off + bulk_bytes..off + head_stride],
+                        1.0,
+                        out_sal,
+                        n_groups,
+                    );
+                } else if s.is_finite() || m_max.is_finite() {
+                    let w = (s - m_max).exp();
+                    if w > 0.0 {
+                        l_sum += w;
+                        axpy_q4_0_f32(&v[off..off + bulk_bytes], w, out_rot, isa)?;
+                        gsq_salient_axpy(
+                            &v[off + bulk_bytes..off + head_stride],
+                            w,
+                            out_sal,
+                            n_groups,
+                        );
+                    }
+                }
+                off += tok_stride;
+            }
+            cur += run_len;
+        }
+
+        if l_sum > 0.0 {
+            let inv_l = 1.0 / l_sum;
+            scale_f32_slice(out_rot, inv_l, isa);
+            fwht_normalized_inplace_simd(out_rot, self.rot_block_size, isa)?;
+            for d in 0..self.head_dim {
+                out_head[d] = out_rot[d] + out_sal[d] * inv_l;
+            }
+        } else {
+            out_head.fill(0.0);
         }
         Ok(())
     }
@@ -3496,6 +3942,22 @@ impl PagedKvLayer {
                         decode_q8_0_into(src, dst);
                         Ok(())
                     }
+                    KvPrecision::GsqQ4_0 => {
+                        if self.head_dim == self.padded_head_dim {
+                            decode_gsq_q4_0_padded(src, self.rot_block_size, dst)
+                        } else if self.padded_head_dim <= STACK_HEAD_SCRATCH_CAP {
+                            let mut stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+                            let buf = &mut stack[..self.padded_head_dim];
+                            decode_gsq_q4_0_padded(src, self.rot_block_size, buf)?;
+                            dst.copy_from_slice(&buf[..self.head_dim]);
+                            Ok(())
+                        } else {
+                            let mut tmp = vec![0.0f32; self.padded_head_dim];
+                            decode_gsq_q4_0_padded(src, self.rot_block_size, &mut tmp)?;
+                            dst.copy_from_slice(&tmp[..self.head_dim]);
+                            Ok(())
+                        }
+                    }
                     KvPrecision::RotatedQ4_0 => {
                         if self.head_dim == self.padded_head_dim {
                             decode_rotated_q4_0_padded(src, self.rot_block_size, dst)
@@ -3625,7 +4087,7 @@ fn apply_logit_softcap(score: f32, softcap: Option<f32>) -> f32 {
 /// `s`, returning `Some((alpha, [w0, w1, w2, w3]))` when the output accumulator
 /// needs rescaling or non-zero value accumulation, or `None` when the tile can
 /// be skipped cleanly without touching `V` memory.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline]
 fn online_softmax_step4(s: [f32; 4], m_max: &mut f32, l_sum: &mut f32) -> Option<(f32, [f32; 4])> {
     let mut m_tile = f32::NEG_INFINITY;
@@ -3669,8 +4131,9 @@ fn online_softmax_step4(s: [f32; 4], m_max: &mut f32, l_sum: &mut f32) -> Option
 
 /// Apply normalized in-place Sylvester Fast Walsh-Hadamard Transform
 /// (`H * x / sqrt(block_size)`) over every contiguous `block_size` chunk,
-/// dispatching to ARM64 NEON register-fused butterflies when `isa` supports
-/// NEON and falling back to scalar [`fwht_normalized_inplace`] otherwise.
+/// dispatching to ARM64 NEON, x86_64 AVX-512F, or x86_64 AVX2 register-fused
+/// butterflies when `isa` supports them and falling back to scalar
+/// [`fwht_normalized_inplace`] otherwise.
 pub fn fwht_normalized_inplace_simd(
     data: &mut [f32],
     block_size: usize,
@@ -3701,6 +4164,25 @@ pub fn fwht_normalized_inplace_simd(
             return Ok(());
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if isa == CpuIsa::X86Avx512Vnni
+            && block_size >= 16
+            && std::arch::is_x86_feature_detected!("avx512f")
+        {
+            // SAFETY: AVX-512F detected above and `block_size >= 16` power-of-two dividing `data.len()`.
+            unsafe { fwht_normalized_inplace_avx512(data, block_size) };
+            return Ok(());
+        }
+        if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
+            && block_size >= 8
+            && std::arch::is_x86_feature_detected!("avx2")
+        {
+            // SAFETY: AVX2 detected above and `block_size >= 8` power-of-two dividing `data.len()`.
+            unsafe { fwht_normalized_inplace_avx2(data, block_size) };
+            return Ok(());
+        }
+    }
     let _ = isa;
     fwht_normalized_inplace(data, block_size)
 }
@@ -3719,7 +4201,249 @@ fn fwht_normalized_inplace_auto(data: &mut [f32], block_size: usize) -> Result<(
             return Ok(());
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if block_size.is_power_of_two() && data.len().is_multiple_of(block_size) {
+            if block_size >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: AVX-512F detected above and `block_size` divides `data.len()`.
+                unsafe { fwht_normalized_inplace_avx512(data, block_size) };
+                return Ok(());
+            }
+            if block_size >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected above and `block_size` divides `data.len()`.
+                unsafe { fwht_normalized_inplace_avx2(data, block_size) };
+                return Ok(());
+            }
+        }
+    }
     fwht_normalized_inplace(data, block_size)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn fwht8_avx2(v: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    // Stage h = 1: [v0+v1, v0-v1, v2+v3, v2-v3, v4+v5, v4-v5, v6+v7, v6-v7]
+    let shuf1 = _mm256_permute_ps(v, 0b10_11_00_01);
+    let s1 = _mm256_blend_ps(
+        _mm256_add_ps(v, shuf1),
+        _mm256_sub_ps(shuf1, v),
+        0b1010_1010,
+    );
+    // Stage h = 2
+    let shuf2 = _mm256_permute_ps(s1, 0b01_00_11_10);
+    let s2 = _mm256_blend_ps(
+        _mm256_add_ps(s1, shuf2),
+        _mm256_sub_ps(shuf2, s1),
+        0b1100_1100,
+    );
+    // Stage h = 4 (cross 128-bit lanes)
+    let shuf4 = _mm256_permute2f128_ps(s2, s2, 0x01);
+    _mm256_blend_ps(
+        _mm256_add_ps(s2, shuf4),
+        _mm256_sub_ps(shuf4, s2),
+        0b1111_0000,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn fwht64_in_regs_avx2(ptr: *mut f32, vscale: Option<std::arch::x86_64::__m256>) {
+    use std::arch::x86_64::*;
+    let mut v = [_mm256_setzero_ps(); 8];
+    for (i, slot) in v.iter_mut().enumerate() {
+        *slot = fwht8_avx2(_mm256_loadu_ps(ptr.add(i * 8)));
+    }
+    // Stage h = 8 (stride = 1 ymm vector)
+    for g in (0..8).step_by(2) {
+        let a = v[g];
+        let b = v[g + 1];
+        v[g] = _mm256_add_ps(a, b);
+        v[g + 1] = _mm256_sub_ps(a, b);
+    }
+    // Stage h = 16 (stride = 2 ymm vectors)
+    for g in (0..8).step_by(4) {
+        for j in 0..2 {
+            let a = v[g + j];
+            let b = v[g + j + 2];
+            v[g + j] = _mm256_add_ps(a, b);
+            v[g + j + 2] = _mm256_sub_ps(a, b);
+        }
+    }
+    // Stage h = 32 (stride = 4 ymm vectors) + optional fused scale
+    match vscale {
+        Some(sc) => {
+            for j in 0..4 {
+                let a = v[j];
+                let b = v[j + 4];
+                _mm256_storeu_ps(ptr.add(j * 8), _mm256_mul_ps(_mm256_add_ps(a, b), sc));
+                _mm256_storeu_ps(ptr.add((j + 4) * 8), _mm256_mul_ps(_mm256_sub_ps(a, b), sc));
+            }
+        }
+        None => {
+            for j in 0..4 {
+                let a = v[j];
+                let b = v[j + 4];
+                _mm256_storeu_ps(ptr.add(j * 8), _mm256_add_ps(a, b));
+                _mm256_storeu_ps(ptr.add((j + 4) * 8), _mm256_sub_ps(a, b));
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fwht_normalized_inplace_avx2(data: &mut [f32], block_size: usize) {
+    use std::arch::x86_64::*;
+    let scale = 1.0f32 / (block_size as f32).sqrt();
+    let vscale = _mm256_set1_ps(scale);
+
+    for chunk in data.chunks_exact_mut(block_size) {
+        let ptr = chunk.as_mut_ptr();
+        match block_size {
+            64 => {
+                fwht64_in_regs_avx2(ptr, Some(vscale));
+            }
+            128 => {
+                fwht64_in_regs_avx2(ptr, None);
+                fwht64_in_regs_avx2(ptr.add(64), None);
+                let mut j = 0usize;
+                while j < 64 {
+                    let a = _mm256_loadu_ps(ptr.add(j));
+                    let b = _mm256_loadu_ps(ptr.add(j + 64));
+                    _mm256_storeu_ps(ptr.add(j), _mm256_mul_ps(_mm256_add_ps(a, b), vscale));
+                    _mm256_storeu_ps(ptr.add(j + 64), _mm256_mul_ps(_mm256_sub_ps(a, b), vscale));
+                    j += 8;
+                }
+            }
+            256 => {
+                fwht64_in_regs_avx2(ptr, None);
+                fwht64_in_regs_avx2(ptr.add(64), None);
+                fwht64_in_regs_avx2(ptr.add(128), None);
+                fwht64_in_regs_avx2(ptr.add(192), None);
+                for base in [0usize, 128usize] {
+                    let mut j = 0usize;
+                    while j < 64 {
+                        let a = _mm256_loadu_ps(ptr.add(base + j));
+                        let b = _mm256_loadu_ps(ptr.add(base + j + 64));
+                        _mm256_storeu_ps(ptr.add(base + j), _mm256_add_ps(a, b));
+                        _mm256_storeu_ps(ptr.add(base + j + 64), _mm256_sub_ps(a, b));
+                        j += 8;
+                    }
+                }
+                let mut j = 0usize;
+                while j < 128 {
+                    let a = _mm256_loadu_ps(ptr.add(j));
+                    let b = _mm256_loadu_ps(ptr.add(j + 128));
+                    _mm256_storeu_ps(ptr.add(j), _mm256_mul_ps(_mm256_add_ps(a, b), vscale));
+                    _mm256_storeu_ps(ptr.add(j + 128), _mm256_mul_ps(_mm256_sub_ps(a, b), vscale));
+                    j += 8;
+                }
+            }
+            _ => {
+                let mut base = 0usize;
+                while base < block_size {
+                    let r = fwht8_avx2(_mm256_loadu_ps(ptr.add(base)));
+                    if block_size == 8 {
+                        _mm256_storeu_ps(ptr.add(base), _mm256_mul_ps(r, vscale));
+                    } else {
+                        _mm256_storeu_ps(ptr.add(base), r);
+                    }
+                    base += 8;
+                }
+                let mut h = 8usize;
+                while h < block_size {
+                    let step = h * 2;
+                    let is_last = step == block_size;
+                    let mut b = 0usize;
+                    while b < block_size {
+                        let mut j = 0usize;
+                        while j < h {
+                            let u = _mm256_loadu_ps(ptr.add(b + j));
+                            let w = _mm256_loadu_ps(ptr.add(b + j + h));
+                            if is_last {
+                                _mm256_storeu_ps(
+                                    ptr.add(b + j),
+                                    _mm256_mul_ps(_mm256_add_ps(u, w), vscale),
+                                );
+                                _mm256_storeu_ps(
+                                    ptr.add(b + j + h),
+                                    _mm256_mul_ps(_mm256_sub_ps(u, w), vscale),
+                                );
+                            } else {
+                                _mm256_storeu_ps(ptr.add(b + j), _mm256_add_ps(u, w));
+                                _mm256_storeu_ps(ptr.add(b + j + h), _mm256_sub_ps(u, w));
+                            }
+                            j += 8;
+                        }
+                        b += step;
+                    }
+                    h = step;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn fwht_normalized_inplace_avx512(data: &mut [f32], block_size: usize) {
+    use std::arch::x86_64::*;
+    // Fuse stages h = 1, 2, 4 via AVX2 8-wide butterflies, then run 512-bit zmm
+    // stages for h >= 16 (and 256-bit stage for h = 8).
+    let scale = 1.0f32 / (block_size as f32).sqrt();
+    let zscale = _mm512_set1_ps(scale);
+
+    for chunk in data.chunks_exact_mut(block_size) {
+        let ptr = chunk.as_mut_ptr();
+        let mut base = 0usize;
+        while base < block_size {
+            let a = fwht8_avx2(_mm256_loadu_ps(ptr.add(base)));
+            let b = fwht8_avx2(_mm256_loadu_ps(ptr.add(base + 8)));
+            let sum = _mm256_add_ps(a, b);
+            let diff = _mm256_sub_ps(a, b);
+            if block_size == 16 {
+                let vsc = _mm256_set1_ps(scale);
+                _mm256_storeu_ps(ptr.add(base), _mm256_mul_ps(sum, vsc));
+                _mm256_storeu_ps(ptr.add(base + 8), _mm256_mul_ps(diff, vsc));
+            } else {
+                _mm256_storeu_ps(ptr.add(base), sum);
+                _mm256_storeu_ps(ptr.add(base + 8), diff);
+            }
+            base += 16;
+        }
+        let mut h = 16usize;
+        while h < block_size {
+            let step = h * 2;
+            let is_last = step == block_size;
+            let mut b = 0usize;
+            while b < block_size {
+                let mut j = 0usize;
+                while j < h {
+                    let u = _mm512_loadu_ps(ptr.add(b + j));
+                    let w = _mm512_loadu_ps(ptr.add(b + j + h));
+                    if is_last {
+                        _mm512_storeu_ps(
+                            ptr.add(b + j),
+                            _mm512_mul_ps(_mm512_add_ps(u, w), zscale),
+                        );
+                        _mm512_storeu_ps(
+                            ptr.add(b + j + h),
+                            _mm512_mul_ps(_mm512_sub_ps(u, w), zscale),
+                        );
+                    } else {
+                        _mm512_storeu_ps(ptr.add(b + j), _mm512_add_ps(u, w));
+                        _mm512_storeu_ps(ptr.add(b + j + h), _mm512_sub_ps(u, w));
+                    }
+                    j += 16;
+                }
+                b += step;
+            }
+            h = step;
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -3996,7 +4720,8 @@ pub fn dequantize_rotated_q2_0_block(block: &[u8; BYTES_Q2_0], out: &mut [f32; Q
 
 /// Dot product between a packed rotated Lloyd-Max `Q2_0` buffer
 /// (`n_blocks * 18` bytes) and an `f32` vector `x` (`n_blocks * 64` elements)
-/// with runtime-dispatched ARM64 NEON `vqtbl1q_u8` LUT acceleration.
+/// with runtime-dispatched ARM64 NEON `vqtbl1q_u8`, x86_64 AVX-512
+/// `vpermd`, and x86_64 AVX2 `vpermps` LUT acceleration.
 pub fn vec_dot_q2_0_lloyd_f32(q2_bytes: &[u8], x: &[f32], isa: CpuIsa) -> Result<f32> {
     ensure!(
         q2_bytes.len().is_multiple_of(BYTES_Q2_0),
@@ -4025,6 +4750,20 @@ pub fn vec_dot_q2_0_lloyd_f32(q2_bytes: &[u8], x: &[f32], isa: CpuIsa) -> Result
             return Ok(unsafe { vec_dot_q2_0_lloyd_f32_neon(q2_bytes, x, n_blocks) });
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if isa == CpuIsa::X86Avx512Vnni && std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F checked above and slice lengths verified for `n_blocks`.
+            return Ok(unsafe { vec_dot_q2_0_lloyd_f32_avx512(q2_bytes, x, n_blocks) });
+        }
+        if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2+FMA checked above and slice lengths verified for `n_blocks`.
+            return Ok(unsafe { vec_dot_q2_0_lloyd_f32_avx2(q2_bytes, x, n_blocks) });
+        }
+    }
     let _ = isa;
     Ok(vec_dot_q2_0_lloyd_f32_scalar(q2_bytes, x, n_blocks))
 }
@@ -4050,8 +4789,8 @@ fn vec_dot_q2_0_lloyd_f32_scalar(q2_bytes: &[u8], x: &[f32], n_blocks: usize) ->
 }
 
 /// Fused weighted accumulation (`out[i] += weight * deq_q2_lloyd[i]`) directly
-/// from packed Gaussian Lloyd-Max `Q2_0` bytes with ARM64 NEON `vqtbl1q_u8`
-/// 16-byte `f32` LUT acceleration.
+/// from packed Gaussian Lloyd-Max `Q2_0` bytes with ARM64 NEON, x86_64 AVX-512,
+/// and x86_64 AVX2 LUT acceleration.
 pub fn axpy_q2_0_lloyd_f32(
     q2_bytes: &[u8],
     weight: f32,
@@ -4080,27 +4819,42 @@ pub fn axpy_q2_0_lloyd_f32(
     let tail_len = out.len() - tail_offset;
 
     if full_blocks > 0 {
+        #[allow(unused_mut)]
+        let mut used_simd = false;
         #[cfg(target_arch = "aarch64")]
-        let used_neon = if matches!(
-            isa,
-            CpuIsa::Arm64Neon
-                | CpuIsa::Arm64NeonDotProd
-                | CpuIsa::Arm64NeonI8mm
-                | CpuIsa::Arm64Sme2
-        ) && std::arch::is_aarch64_feature_detected!("neon")
         {
-            // SAFETY: NEON checked above and `full_blocks` bounds verified.
-            unsafe { axpy_q2_0_lloyd_f32_neon(q2_bytes, weight, out, full_blocks) };
-            true
-        } else {
-            false
-        };
-        #[cfg(not(target_arch = "aarch64"))]
-        let used_neon = {
+            if matches!(
+                isa,
+                CpuIsa::Arm64Neon
+                    | CpuIsa::Arm64NeonDotProd
+                    | CpuIsa::Arm64NeonI8mm
+                    | CpuIsa::Arm64Sme2
+            ) && std::arch::is_aarch64_feature_detected!("neon")
+            {
+                // SAFETY: NEON checked above and `full_blocks` bounds verified.
+                unsafe { axpy_q2_0_lloyd_f32_neon(q2_bytes, weight, out, full_blocks) };
+                used_simd = true;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if isa == CpuIsa::X86Avx512Vnni && std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: AVX-512F checked above and `full_blocks` bounds verified.
+                unsafe { axpy_q2_0_lloyd_f32_avx512(q2_bytes, weight, out, full_blocks) };
+                used_simd = true;
+            } else if matches!(isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni)
+                && std::arch::is_x86_feature_detected!("avx2")
+            {
+                // SAFETY: AVX2 checked above and `full_blocks` bounds verified.
+                unsafe { axpy_q2_0_lloyd_f32_avx2(q2_bytes, weight, out, full_blocks) };
+                used_simd = true;
+            }
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
             let _ = isa;
-            false
-        };
-        if !used_neon {
+        }
+        if !used_simd {
             axpy_q2_0_lloyd_f32_scalar(q2_bytes, weight, out, full_blocks);
         }
     }
@@ -4117,6 +4871,170 @@ pub fn axpy_q2_0_lloyd_f32(
         }
     }
     Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vec_dot_q2_0_lloyd_f32_avx2(q2_bytes: &[u8], x: &[f32], n_blocks: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let [c0, c1, c2, c3] = LLOYD_MAX_Q2_CENTROIDS;
+    let lut = _mm256_setr_ps(c0, c1, c2, c3, c0, c1, c2, c3);
+    let mask_03 = _mm_set1_epi8(0x03);
+    let mut vtotal = _mm256_setzero_ps();
+    let mut w_ptr = q2_bytes.as_ptr();
+    let mut a_ptr = x.as_ptr();
+
+    for _ in 0..n_blocks {
+        let d = f16_to_f32(u16::from_le_bytes([*w_ptr, *w_ptr.add(1)]));
+        let raw = _mm_loadu_si128(w_ptr.add(2).cast::<__m128i>());
+        let planes = [
+            _mm_and_si128(raw, mask_03),
+            _mm_and_si128(_mm_srli_epi16(raw, 2), mask_03),
+            _mm_and_si128(_mm_srli_epi16(raw, 4), mask_03),
+            _mm_and_si128(_mm_srli_epi16(raw, 6), mask_03),
+        ];
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        for (p, &pb) in planes.iter().enumerate() {
+            let ap = a_ptr.add(p * 16);
+            let idx_lo = _mm256_cvtepu8_epi32(pb);
+            let idx_hi = _mm256_cvtepu8_epi32(_mm_srli_si128(pb, 8));
+            let f_lo = _mm256_permutevar8x32_ps(lut, idx_lo);
+            let f_hi = _mm256_permutevar8x32_ps(lut, idx_hi);
+            acc0 = _mm256_fmadd_ps(f_lo, _mm256_loadu_ps(ap), acc0);
+            acc1 = _mm256_fmadd_ps(f_hi, _mm256_loadu_ps(ap.add(8)), acc1);
+        }
+        vtotal = _mm256_fmadd_ps(_mm256_add_ps(acc0, acc1), _mm256_set1_ps(d), vtotal);
+        w_ptr = w_ptr.add(BYTES_Q2_0);
+        a_ptr = a_ptr.add(QK_Q2_0);
+    }
+
+    let lo = _mm256_castps256_ps128(vtotal);
+    let hi = _mm256_extractf128_ps(vtotal, 1);
+    let s4 = _mm_add_ps(lo, hi);
+    let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    _mm_cvtss_f32(s1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn vec_dot_q2_0_lloyd_f32_avx512(q2_bytes: &[u8], x: &[f32], n_blocks: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let [c0, c1, c2, c3] = LLOYD_MAX_Q2_CENTROIDS;
+    let lut = _mm512_setr_ps(
+        c0, c1, c2, c3, c0, c1, c2, c3, c0, c1, c2, c3, c0, c1, c2, c3,
+    );
+    let mask_03 = _mm_set1_epi8(0x03);
+    let mut vtotal = _mm512_setzero_ps();
+    let mut w_ptr = q2_bytes.as_ptr();
+    let mut a_ptr = x.as_ptr();
+
+    for _ in 0..n_blocks {
+        let d = crate::engine::quant_kernels::f16_to_f32_avx512(u16::from_le_bytes([
+            *w_ptr,
+            *w_ptr.add(1),
+        ]));
+        let raw = _mm_loadu_si128(w_ptr.add(2).cast::<__m128i>());
+        let planes = [
+            _mm_and_si128(raw, mask_03),
+            _mm_and_si128(_mm_srli_epi16(raw, 2), mask_03),
+            _mm_and_si128(_mm_srli_epi16(raw, 4), mask_03),
+            _mm_and_si128(_mm_srli_epi16(raw, 6), mask_03),
+        ];
+        let mut acc = _mm512_setzero_ps();
+        for (p, &pb) in planes.iter().enumerate() {
+            let idx = _mm512_cvtepu8_epi32(pb);
+            let vals = _mm512_permutexvar_ps(idx, lut);
+            acc = _mm512_fmadd_ps(vals, _mm512_loadu_ps(a_ptr.add(p * 16)), acc);
+        }
+        vtotal = _mm512_fmadd_ps(acc, _mm512_set1_ps(d), vtotal);
+        w_ptr = w_ptr.add(BYTES_Q2_0);
+        a_ptr = a_ptr.add(QK_Q2_0);
+    }
+
+    _mm512_reduce_add_ps(vtotal)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn axpy_q2_0_lloyd_f32_avx2(
+    q2_bytes: &[u8],
+    weight: f32,
+    out: &mut [f32],
+    full_blocks: usize,
+) {
+    use std::arch::x86_64::*;
+    let [c0, c1, c2, c3] = LLOYD_MAX_Q2_CENTROIDS;
+    let base_lut = _mm256_setr_ps(c0, c1, c2, c3, c0, c1, c2, c3);
+    let mask_03 = _mm_set1_epi8(0x03);
+    let mut w_ptr = q2_bytes.as_ptr();
+    let mut o_ptr = out.as_mut_ptr();
+
+    for _ in 0..full_blocks {
+        let wd = weight * f16_to_f32(u16::from_le_bytes([*w_ptr, *w_ptr.add(1)]));
+        let lut = _mm256_mul_ps(base_lut, _mm256_set1_ps(wd));
+        let raw = _mm_loadu_si128(w_ptr.add(2).cast::<__m128i>());
+        let planes = [
+            _mm_and_si128(raw, mask_03),
+            _mm_and_si128(_mm_srli_epi16(raw, 2), mask_03),
+            _mm_and_si128(_mm_srli_epi16(raw, 4), mask_03),
+            _mm_and_si128(_mm_srli_epi16(raw, 6), mask_03),
+        ];
+        for (p, &pb) in planes.iter().enumerate() {
+            let op = o_ptr.add(p * 16);
+            let idx_lo = _mm256_cvtepu8_epi32(pb);
+            let idx_hi = _mm256_cvtepu8_epi32(_mm_srli_si128(pb, 8));
+            let f_lo = _mm256_permutevar8x32_ps(lut, idx_lo);
+            let f_hi = _mm256_permutevar8x32_ps(lut, idx_hi);
+            _mm256_storeu_ps(op, _mm256_add_ps(_mm256_loadu_ps(op), f_lo));
+            _mm256_storeu_ps(op.add(8), _mm256_add_ps(_mm256_loadu_ps(op.add(8)), f_hi));
+        }
+        w_ptr = w_ptr.add(BYTES_Q2_0);
+        o_ptr = o_ptr.add(QK_Q2_0);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn axpy_q2_0_lloyd_f32_avx512(
+    q2_bytes: &[u8],
+    weight: f32,
+    out: &mut [f32],
+    full_blocks: usize,
+) {
+    use std::arch::x86_64::*;
+    let [c0, c1, c2, c3] = LLOYD_MAX_Q2_CENTROIDS;
+    let base_lut = _mm512_setr_ps(
+        c0, c1, c2, c3, c0, c1, c2, c3, c0, c1, c2, c3, c0, c1, c2, c3,
+    );
+    let mask_03 = _mm_set1_epi8(0x03);
+    let mut w_ptr = q2_bytes.as_ptr();
+    let mut o_ptr = out.as_mut_ptr();
+
+    for _ in 0..full_blocks {
+        let wd = weight
+            * crate::engine::quant_kernels::f16_to_f32_avx512(u16::from_le_bytes([
+                *w_ptr,
+                *w_ptr.add(1),
+            ]));
+        let lut = _mm512_mul_ps(base_lut, _mm512_set1_ps(wd));
+        let raw = _mm_loadu_si128(w_ptr.add(2).cast::<__m128i>());
+        let planes = [
+            _mm_and_si128(raw, mask_03),
+            _mm_and_si128(_mm_srli_epi16(raw, 2), mask_03),
+            _mm_and_si128(_mm_srli_epi16(raw, 4), mask_03),
+            _mm_and_si128(_mm_srli_epi16(raw, 6), mask_03),
+        ];
+        for (p, &pb) in planes.iter().enumerate() {
+            let op = o_ptr.add(p * 16);
+            let idx = _mm512_cvtepu8_epi32(pb);
+            let vals = _mm512_permutexvar_ps(idx, lut);
+            _mm512_storeu_ps(op, _mm512_add_ps(_mm512_loadu_ps(op), vals));
+        }
+        w_ptr = w_ptr.add(BYTES_Q2_0);
+        o_ptr = o_ptr.add(QK_Q2_0);
+    }
 }
 
 #[inline]
@@ -5678,6 +6596,269 @@ fn decode_turboquant_v2_padded(
     Ok(())
 }
 
+/// Deterministic top-2 salient channel finder within a 64-element group
+/// (tie-breaking to the smallest index in `0..64` so CPU and GPU MSL/CUDA/HIP
+/// shaders produce bit-identical salient outlier selections).
+#[inline]
+pub fn find_gsq_top2_salient_64(group: &[f32; QK_GSQ_Q4]) -> (u8, u8, u16, u16) {
+    let mut idx0 = 0usize;
+    let mut max0 = -1.0f32;
+    for (i, &raw) in group.iter().enumerate() {
+        let av = if raw.is_finite() { raw.abs() } else { 0.0 };
+        if av > max0 {
+            max0 = av;
+            idx0 = i;
+        }
+    }
+    let mut idx1 = if idx0 == 0 { 1usize } else { 0usize };
+    let mut max1 = -1.0f32;
+    for (i, &raw) in group.iter().enumerate() {
+        if i == idx0 {
+            continue;
+        }
+        let av = if raw.is_finite() { raw.abs() } else { 0.0 };
+        if av > max1 {
+            max1 = av;
+            idx1 = i;
+        }
+    }
+    let s0 = if group[idx0].is_finite() {
+        f32_to_f16(group[idx0])
+    } else {
+        0u16
+    };
+    let s1 = if group[idx1].is_finite() {
+        f32_to_f16(group[idx1])
+    } else {
+        0u16
+    };
+    (idx0 as u8, idx1 as u8, s0, s1)
+}
+
+/// Encode a head vector into [`KvPrecision::GsqQ4_0`] split-plane storage:
+/// - `[0 .. n_groups * 36]`: contiguous FWHT-rotated `Q4_0` residual blocks
+/// - `[n_groups * 36 .. n_groups * 42]`: 6-byte salient FP16 outlier trailers
+///   (`[i0, i1, s0_lo, s0_hi, s1_lo, s1_hi]`) per 64-element group.
+pub fn encode_gsq_q4_0_into(
+    src: &[f32],
+    padded_dim: usize,
+    rot_block_size: usize,
+    large_scratch: &mut [f32],
+    dst: &mut [u8],
+) -> Result<()> {
+    let n_groups = padded_dim / QK_GSQ_Q4;
+    let n_q4_blocks = n_groups * 2;
+    let bulk_bytes = n_q4_blocks * BYTES_Q4_0;
+    ensure!(
+        dst.len() == n_groups * BYTES_GSQ_Q4,
+        "GsqQ4_0 encode destination length {} does not match {} groups ({})",
+        dst.len(),
+        n_groups,
+        n_groups * BYTES_GSQ_Q4
+    );
+
+    let mut stack = [0.0f32; STACK_HEAD_SCRATCH_CAP];
+    let buf: &mut [f32] = if padded_dim <= STACK_HEAD_SCRATCH_CAP {
+        &mut stack[..padded_dim]
+    } else {
+        ensure!(
+            large_scratch.len() >= padded_dim,
+            "internal GsqQ4_0 encode scratch ({}) smaller than padded_dim ({padded_dim})",
+            large_scratch.len()
+        );
+        &mut large_scratch[..padded_dim]
+    };
+
+    buf[..src.len()].copy_from_slice(src);
+    buf[src.len()..].fill(0.0);
+
+    for g in 0..n_groups {
+        let base = g * QK_GSQ_Q4;
+        let grp: &[f32; QK_GSQ_Q4] = buf[base..base + QK_GSQ_Q4]
+            .try_into()
+            .expect("exact 64-elem GSQ group");
+        let (i0, i1, s0_bits, s1_bits) = find_gsq_top2_salient_64(grp);
+        buf[base + usize::from(i0)] -= f16_to_f32(s0_bits);
+        buf[base + usize::from(i1)] -= f16_to_f32(s1_bits);
+
+        let tr = &mut dst
+            [bulk_bytes + g * BYTES_GSQ_Q4_SALIENT..bulk_bytes + (g + 1) * BYTES_GSQ_Q4_SALIENT];
+        let b0 = s0_bits.to_le_bytes();
+        let b1 = s1_bits.to_le_bytes();
+        tr[0] = i0;
+        tr[1] = i1;
+        tr[2] = b0[0];
+        tr[3] = b0[1];
+        tr[4] = b1[0];
+        tr[5] = b1[1];
+    }
+
+    fwht_normalized_inplace_auto(buf, rot_block_size)?;
+
+    for b in 0..n_q4_blocks {
+        let chunk: &[f32; QK_Q4_0] = buf[b * QK_Q4_0..(b + 1) * QK_Q4_0]
+            .try_into()
+            .expect("exact Q4_0 rotated chunk");
+        let blk = quantize_q4_0_block(chunk);
+        dst[b * BYTES_Q4_0..(b + 1) * BYTES_Q4_0].copy_from_slice(&blk);
+    }
+    Ok(())
+}
+
+/// Decode a packed [`KvPrecision::GsqQ4_0`] head vector into `out_padded`.
+pub fn decode_gsq_q4_0_padded(
+    packed: &[u8],
+    rot_block_size: usize,
+    out_padded: &mut [f32],
+) -> Result<()> {
+    ensure!(
+        packed.len().is_multiple_of(BYTES_GSQ_Q4),
+        "GsqQ4_0 buffer length {} is not a multiple of {BYTES_GSQ_Q4}",
+        packed.len()
+    );
+    let n_groups = packed.len() / BYTES_GSQ_Q4;
+    ensure!(
+        out_padded.len() == n_groups * QK_GSQ_Q4,
+        "GsqQ4_0 decode buffer length {} does not match {} groups ({})",
+        out_padded.len(),
+        n_groups,
+        n_groups * QK_GSQ_Q4
+    );
+    let bulk_bytes = n_groups * 2 * BYTES_Q4_0;
+    decode_rotated_q4_0_padded(&packed[..bulk_bytes], rot_block_size, out_padded)?;
+    let trailer = &packed[bulk_bytes..];
+    for g in 0..n_groups {
+        let tr = &trailer[g * BYTES_GSQ_Q4_SALIENT..(g + 1) * BYTES_GSQ_Q4_SALIENT];
+        let base = g * QK_GSQ_Q4;
+        let idx0 = base + usize::from(tr[0] & 63);
+        let idx1 = base + usize::from(tr[1] & 63);
+        let s0 = f16_to_f32(u16::from_le_bytes([tr[2], tr[3]]));
+        let s1 = f16_to_f32(u16::from_le_bytes([tr[4], tr[5]]));
+        out_padded[idx0] += s0;
+        out_padded[idx1] += s1;
+    }
+    Ok(())
+}
+
+#[inline]
+fn gsq_salient_dot(trailer: &[u8], q_pad: &[f32], n_groups: usize) -> f32 {
+    let mut sum = 0.0f32;
+    for g in 0..n_groups {
+        let tr = &trailer[g * BYTES_GSQ_Q4_SALIENT..(g + 1) * BYTES_GSQ_Q4_SALIENT];
+        let base = g * QK_GSQ_Q4;
+        let idx0 = base + usize::from(tr[0] & 63);
+        let idx1 = base + usize::from(tr[1] & 63);
+        let s0 = f16_to_f32(u16::from_le_bytes([tr[2], tr[3]]));
+        let s1 = f16_to_f32(u16::from_le_bytes([tr[4], tr[5]]));
+        sum += q_pad[idx0] * s0 + q_pad[idx1] * s1;
+    }
+    sum
+}
+
+#[inline]
+fn gsq_salient_axpy(trailer: &[u8], weight: f32, out_sal: &mut [f32], n_groups: usize) {
+    for g in 0..n_groups {
+        let tr = &trailer[g * BYTES_GSQ_Q4_SALIENT..(g + 1) * BYTES_GSQ_Q4_SALIENT];
+        let base = g * QK_GSQ_Q4;
+        let idx0 = base + usize::from(tr[0] & 63);
+        let idx1 = base + usize::from(tr[1] & 63);
+        let s0 = f16_to_f32(u16::from_le_bytes([tr[2], tr[3]]));
+        let s1 = f16_to_f32(u16::from_le_bytes([tr[4], tr[5]]));
+        out_sal[idx0] += weight * s0;
+        out_sal[idx1] += weight * s1;
+    }
+}
+
+#[inline]
+fn fwht_eval_single_coord(rot_vec: &[f32], rot_block_size: usize, coord_idx: usize) -> f32 {
+    let blk_base = (coord_idx / rot_block_size) * rot_block_size;
+    let local_r = coord_idx % rot_block_size;
+    let blk = &rot_vec[blk_base..blk_base + rot_block_size];
+    let mut acc = 0.0f32;
+    for (c, &val) in blk.iter().enumerate() {
+        if ((local_r & c).count_ones() & 1) == 0 {
+            acc += val;
+        } else {
+            acc -= val;
+        }
+    }
+    acc / (rot_block_size as f32).sqrt()
+}
+
+#[inline]
+fn fwht_scatter_single_coord(
+    out_rot: &mut [f32],
+    rot_block_size: usize,
+    coord_idx: usize,
+    scaled_val: f32,
+) {
+    if scaled_val == 0.0 {
+        return;
+    }
+    let blk_base = (coord_idx / rot_block_size) * rot_block_size;
+    let local_r = coord_idx % rot_block_size;
+    let delta = scaled_val / (rot_block_size as f32).sqrt();
+    let blk = &mut out_rot[blk_base..blk_base + rot_block_size];
+    for (c, dst) in blk.iter_mut().enumerate() {
+        if ((local_r & c).count_ones() & 1) == 0 {
+            *dst += delta;
+        } else {
+            *dst -= delta;
+        }
+    }
+}
+
+fn vec_dot_gsq_q4_0_rotated(
+    packed: &[u8],
+    q_rot_padded: &[f32],
+    rot_block_size: usize,
+    isa: CpuIsa,
+) -> Result<f32> {
+    let n_groups = q_rot_padded.len() / QK_GSQ_Q4;
+    let bulk_bytes = n_groups * 2 * BYTES_Q4_0;
+    let mut dot = vec_dot_q4_0_f32(&packed[..bulk_bytes], q_rot_padded, isa)?;
+    let trailer = &packed[bulk_bytes..];
+    for g in 0..n_groups {
+        let tr = &trailer[g * BYTES_GSQ_Q4_SALIENT..(g + 1) * BYTES_GSQ_Q4_SALIENT];
+        let base = g * QK_GSQ_Q4;
+        let idx0 = base + usize::from(tr[0] & 63);
+        let idx1 = base + usize::from(tr[1] & 63);
+        let s0 = f16_to_f32(u16::from_le_bytes([tr[2], tr[3]]));
+        let s1 = f16_to_f32(u16::from_le_bytes([tr[4], tr[5]]));
+        if s0 != 0.0 {
+            dot += fwht_eval_single_coord(q_rot_padded, rot_block_size, idx0) * s0;
+        }
+        if s1 != 0.0 {
+            dot += fwht_eval_single_coord(q_rot_padded, rot_block_size, idx1) * s1;
+        }
+    }
+    Ok(dot)
+}
+
+fn axpy_gsq_q4_0_rotated(
+    packed: &[u8],
+    weight: f32,
+    out_rot_padded: &mut [f32],
+    rot_block_size: usize,
+    isa: CpuIsa,
+) -> Result<()> {
+    let n_groups = out_rot_padded.len() / QK_GSQ_Q4;
+    let bulk_bytes = n_groups * 2 * BYTES_Q4_0;
+    axpy_q4_0_f32(&packed[..bulk_bytes], weight, out_rot_padded, isa)?;
+    let trailer = &packed[bulk_bytes..];
+    for g in 0..n_groups {
+        let tr = &trailer[g * BYTES_GSQ_Q4_SALIENT..(g + 1) * BYTES_GSQ_Q4_SALIENT];
+        let base = g * QK_GSQ_Q4;
+        let idx0 = base + usize::from(tr[0] & 63);
+        let idx1 = base + usize::from(tr[1] & 63);
+        let s0 = f16_to_f32(u16::from_le_bytes([tr[2], tr[3]]));
+        let s1 = f16_to_f32(u16::from_le_bytes([tr[4], tr[5]]));
+        fwht_scatter_single_coord(out_rot_padded, rot_block_size, idx0, weight * s0);
+        fwht_scatter_single_coord(out_rot_padded, rot_block_size, idx1, weight * s1);
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Multi-Layer Hybrid KV Cache & Recurrent State Engine
 // ============================================================================
@@ -7086,6 +8267,22 @@ pub struct AutoKvSelection {
     pub reason: String,
 }
 
+/// Return measured available host RAM in MiB for automatic KV-cache or MoE
+/// residency sizing (`AGENTS.md` Rule 4).
+///
+/// Fails closed when `!hw.ram_available_measured` (never substituting
+/// `ram_total_mb / 2`, `4096`, or `8192`) and preserves a measured `0` MiB
+/// verbatim.
+pub fn measured_available_ram_mb_for_auto_kv(
+    hw: &super::hardware_probe::HardwareProfile,
+) -> Result<u64> {
+    ensure!(
+        hw.ram_available_measured,
+        "cannot auto-size native KV cache: host available RAM could not be measured (specify explicit KV precision via `--kv` and context window via `--ctx-size` / `context_length`)"
+    );
+    Ok(hw.ram_available_mb)
+}
+
 /// Resolve automatic KV-cache precision and safe context length for a native
 /// engine given measured available host RAM, weight file size, whether weights
 /// are zero-copy memory-mapped (`is_mmap`), and per-layer cache topology.
@@ -7096,10 +8293,17 @@ pub fn resolve_auto_kv_plan(
     layer_specs: &[KvLayerSpec],
     requested_ctx: usize,
 ) -> Result<AutoKvSelection> {
+    if requested_ctx > 0 {
+        ensure!(
+            available_ram_mb > 0,
+            "insufficient RAM to safely initialize KV cache: measured available host RAM is 0 MiB"
+        );
+    }
     let plan = recommend_kv_precision(available_ram_mb, weight_bytes, layer_specs, requested_ctx);
     if plan.fits_in_ram && (plan.effective_context > 0 || requested_ctx == 0) {
         let precision = match plan.recommended_precision {
             KvPrecision::F16 | KvPrecision::Q8_0 | KvPrecision::F32 => KvPrecision::Q8_0,
+            KvPrecision::GsqQ4_0 => KvPrecision::GsqQ4_0,
             KvPrecision::RotatedQ4_0 => KvPrecision::RotatedQ4_0,
             KvPrecision::RotatedQ4K2V => KvPrecision::RotatedQ4K2V,
             KvPrecision::TurboQuantK3V2 => KvPrecision::TurboQuantK3V2,
@@ -7124,7 +8328,11 @@ pub fn resolve_auto_kv_plan(
     // MapViewOfFile). Budget dirty memory (fixed recurrent state + rotated
     // KV pages) inside half of available RAM so the OS retains page-cache
     // headroom for weight streaming.
-    let dirty_budget_mb = (available_ram_mb / 2).max(1);
+    let dirty_budget_mb = available_ram_mb / 2;
+    ensure!(
+        dirty_budget_mb > 0 || requested_ctx == 0,
+        "insufficient RAM even for demand-paged mmap streaming + RotatedQ4_0 KV: available host RAM is {available_ram_mb} MiB"
+    );
     let streaming_plan = recommend_kv_precision(dirty_budget_mb, 0, layer_specs, requested_ctx);
     ensure!(
         streaming_plan.fits_in_ram && (streaming_plan.effective_context > 0 || requested_ctx == 0),
@@ -7148,6 +8356,136 @@ pub fn resolve_auto_kv_plan(
             bytes_to_mib_ceil(weight_bytes),
             streaming_plan.effective_context,
         ),
+    })
+}
+
+/// Resolve automatic KV-cache precision and context length while honoring
+/// explicit user context provenance (`context_explicit`).
+///
+/// When `context_explicit == true` and `effective_context < requested_ctx`,
+/// returns a typed error naming the maximum fitting context and `--ctx-size` /
+/// `RotatedQ4_0` options instead of silently shrinking an explicitly requested
+/// context window.
+pub fn resolve_auto_kv_plan_with_provenance(
+    available_ram_mb: u64,
+    weight_bytes: u64,
+    is_mmap: bool,
+    layer_specs: &[KvLayerSpec],
+    requested_ctx: usize,
+    context_explicit: bool,
+) -> Result<AutoKvSelection> {
+    let auto = resolve_auto_kv_plan(
+        available_ram_mb,
+        weight_bytes,
+        is_mmap,
+        layer_specs,
+        requested_ctx,
+    )?;
+    if auto.effective_context < requested_ctx && context_explicit {
+        bail!(
+            "explicitly configured context window ({requested_ctx} tokens) exceeds safe host RAM budget ({available_ram_mb} MiB available) even with RotatedQ4_0 KV compression: maximum fitting context is {} tokens ({}). Lower `--ctx-size` / `context_length` to <= {} or free host RAM (or use `RotatedQ4_0` / `--kv q4-rot` within <= {} tokens)",
+            auto.effective_context,
+            auto.reason,
+            auto.effective_context,
+            auto.effective_context,
+        );
+    }
+    Ok(auto)
+}
+
+/// Resolve a compressed-first (`GSQ` / `TurboQuant`) automatic KV-cache plan
+/// starting from `preferred_compressed` (`GsqQ4_0` or `RotatedQ4K2V`) rather
+/// than uncompressed/8-bit `F16`/`Q8_0`, stepping down along the sub-byte
+/// compressed ladder (`GsqQ4_0 -> RotatedQ4_0 -> RotatedQ4K2V -> RotatedQ2_0`)
+/// so curated local small models maximize both effective context window and
+/// memory-bandwidth-bound decode throughput.
+pub fn resolve_compressed_auto_kv_plan_with_provenance(
+    available_ram_mb: u64,
+    weight_bytes: u64,
+    is_mmap: bool,
+    layer_specs: &[KvLayerSpec],
+    requested_ctx: usize,
+    preferred_compressed: KvPrecision,
+    context_explicit: bool,
+) -> Result<AutoKvSelection> {
+    let base = resolve_auto_kv_plan_with_provenance(
+        available_ram_mb,
+        weight_bytes,
+        is_mmap,
+        layer_specs,
+        requested_ctx,
+        context_explicit,
+    )?;
+
+    let available_ram_bytes = available_ram_mb.saturating_mul(1024 * 1024);
+    let fifteen_pct = available_ram_bytes.saturating_mul(15) / 100;
+    let os_headroom_bytes = fifteen_pct
+        .clamp(MIN_OS_HEADROOM_BYTES, MAX_OS_HEADROOM_BYTES)
+        .min(available_ram_bytes / 2);
+    let usable_ram_bytes = available_ram_bytes.saturating_sub(os_headroom_bytes);
+    let kv_budget_bytes = if base.mmap_streaming_fallback {
+        let dirty_bytes = (available_ram_mb / 2).saturating_mul(1024 * 1024);
+        let dirty_headroom = (dirty_bytes.saturating_mul(15) / 100)
+            .clamp(MIN_OS_HEADROOM_BYTES, MAX_OS_HEADROOM_BYTES)
+            .min(dirty_bytes / 2);
+        dirty_bytes.saturating_sub(dirty_headroom)
+    } else {
+        usable_ram_bytes.saturating_sub(weight_bytes)
+    };
+    let recurrent_bytes = measure_recurrent_state_bytes(layer_specs);
+
+    // Build compressed-only candidate order starting from `preferred_compressed`.
+    let ladder: &[KvPrecision] = match preferred_compressed {
+        KvPrecision::RotatedQ2_0 => &[KvPrecision::RotatedQ2_0],
+        KvPrecision::TurboQuantK3V2 => &[KvPrecision::TurboQuantK3V2, KvPrecision::RotatedQ2_0],
+        KvPrecision::RotatedQ4K2V => &[
+            KvPrecision::RotatedQ4K2V,
+            KvPrecision::TurboQuantK3V2,
+            KvPrecision::RotatedQ2_0,
+        ],
+        KvPrecision::RotatedQ4_0 => &[
+            KvPrecision::RotatedQ4_0,
+            KvPrecision::RotatedQ4K2V,
+            KvPrecision::TurboQuantK3V2,
+            KvPrecision::RotatedQ2_0,
+        ],
+        _ => &[
+            KvPrecision::GsqQ4_0,
+            KvPrecision::RotatedQ4_0,
+            KvPrecision::RotatedQ4K2V,
+            KvPrecision::TurboQuantK3V2,
+            KvPrecision::RotatedQ2_0,
+        ],
+    };
+
+    for &cand in ladder {
+        let kv_bytes = measure_kv_bytes(layer_specs, cand, base.effective_context);
+        if recurrent_bytes.saturating_add(kv_bytes) <= kv_budget_bytes {
+            let f16_bytes = measure_kv_bytes(layer_specs, KvPrecision::F16, base.effective_context);
+            return Ok(AutoKvSelection {
+                precision: cand,
+                effective_context: base.effective_context,
+                mmap_streaming_fallback: base.mmap_streaming_fallback,
+                reason: format!(
+                    "Selected compressed {} KV ({} MiB vs {} MiB F16) at ctx={}",
+                    cand,
+                    bytes_to_mib_ceil(kv_bytes),
+                    bytes_to_mib_ceil(f16_bytes),
+                    base.effective_context,
+                ),
+            });
+        }
+    }
+
+    // Fallback to base compressed choice if budget was already tight.
+    let compressed_fallback = if base.precision.is_sub_byte_compressed() {
+        base.precision
+    } else {
+        KvPrecision::RotatedQ4K2V
+    };
+    Ok(AutoKvSelection {
+        precision: compressed_fallback,
+        ..base
     })
 }
 
@@ -8648,6 +9986,30 @@ mod tests {
     }
 
     #[test]
+    fn measured_available_ram_refuses_unmeasured_and_preserves_measured_zero() {
+        let unmeasured = crate::engine::HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":0,"ram_available_measured":false}"#,
+        )
+        .unwrap();
+        assert!(measured_available_ram_mb_for_auto_kv(&unmeasured).is_err());
+
+        let measured_zero = crate::engine::HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":0,"ram_available_measured":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            measured_available_ram_mb_for_auto_kv(&measured_zero).unwrap(),
+            0
+        );
+
+        let specs = vec![KvLayerSpec::full_attention(0, 4, 64)];
+        assert!(
+            resolve_auto_kv_plan(0, 1024 * 1024, true, &specs, 512).is_err(),
+            "measured 0 MiB must never invent a 1 MiB dirty budget"
+        );
+    }
+
+    #[test]
     #[ignore = "Release-mode KV compression + cosine fidelity + NEON sdot FlashAttention benchmark"]
     fn bench_kv_compression_and_flash_attention_matrix() {
         let head_dim = 64usize; // LFM3-1.7B head_dim
@@ -8790,7 +10152,11 @@ mod tests {
             KvPrecision::F32,
             KvPrecision::F16,
             KvPrecision::Q8_0,
+            KvPrecision::GsqQ4_0,
             KvPrecision::RotatedQ4_0,
+            KvPrecision::RotatedQ4K2V,
+            KvPrecision::TurboQuantK3V2,
+            KvPrecision::RotatedQ2_0,
         ] {
             // Include a head_dim > STACK_HEAD_SCRATCH_CAP (512) layer so `large_encode_scratch`
             // is allocated and exercised on RotatedQ4_0.
@@ -8917,7 +10283,11 @@ mod tests {
             KvPrecision::F32,
             KvPrecision::F16,
             KvPrecision::Q8_0,
+            KvPrecision::GsqQ4_0,
             KvPrecision::RotatedQ4_0,
+            KvPrecision::RotatedQ4K2V,
+            KvPrecision::TurboQuantK3V2,
+            KvPrecision::RotatedQ2_0,
         ] {
             let specs = vec![
                 KvLayerSpec::sliding_window(0, 2, 64, 4),
@@ -9197,5 +10567,169 @@ mod tests {
         assert_eq!(cache_tq.seq_len(), 0);
         assert_eq!(cache_tq.stats().pages_allocated, 0);
         assert_eq!(cache_tq.stats().allocated_bytes, 0);
+    }
+
+    #[test]
+    fn gsq_q4_0_and_turboquant_preserve_outlier_fidelity_and_isa_parity() {
+        assert_eq!(KvPrecision::from_cli_str("gsq"), Some(KvPrecision::GsqQ4_0));
+        assert_eq!(
+            KvPrecision::from_cli_str("gsq_q4_0"),
+            Some(KvPrecision::GsqQ4_0)
+        );
+        assert_eq!(
+            KvPrecision::from_cli_str("turboquant"),
+            Some(KvPrecision::TurboQuantK3V2)
+        );
+        assert_eq!(
+            KvPrecision::from_cli_str("tq"),
+            Some(KvPrecision::RotatedQ4K2V)
+        );
+        assert_eq!(
+            KvPrecision::from_cli_str("tq2"),
+            Some(KvPrecision::RotatedQ2_0)
+        );
+        assert_eq!(KvPrecision::GsqQ4_0.bytes_per_head_vec(128), 84);
+        assert_eq!(KvPrecision::GsqQ4_0.bytes_per_head_vec(256), 168);
+        assert!((KvPrecision::GsqQ4_0.compression_vs_f16(128) - (256.0 / 84.0)).abs() < 1e-4);
+
+        let head_dim = 128usize;
+        let n_kv = 2usize;
+        let seq_len = 24usize;
+        let specs = vec![KvLayerSpec::full_attention(0, n_kv, head_dim)];
+
+        let mut f32_cache = KvCache::new(specs.clone(), 64, KvPrecision::F32).unwrap();
+        let mut gsq_cache = KvCache::new(specs.clone(), 64, KvPrecision::GsqQ4_0).unwrap();
+        let mut q4_cache = KvCache::new(specs.clone(), 64, KvPrecision::RotatedQ4_0).unwrap();
+
+        // Inject realistic 35x RoPE/sink outlier channels into every 64-dim half.
+        for t in 0..seq_len {
+            let mut k = synthetic_vec(n_kv * head_dim, t + 11);
+            let mut v = synthetic_vec(n_kv * head_dim, t + 109);
+            for h in 0..n_kv {
+                let base = h * head_dim;
+                k[base + (t % 7)] = if t % 2 == 0 { 35.0 } else { -32.5 };
+                k[base + 64 + ((t * 3) % 11)] = -28.0;
+                v[base + 3] = 24.0;
+                v[base + 71] = -21.5;
+            }
+            f32_cache.append_kv(0, t, &k, &v).unwrap();
+            gsq_cache.append_kv(0, t, &k, &v).unwrap();
+            q4_cache.append_kv(0, t, &k, &v).unwrap();
+        }
+
+        let mut q = synthetic_vec(head_dim, 991);
+        q[0] = 12.0;
+        q[67] = -10.5;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let detected_isa = detect_cpu_isa();
+
+        let mut out_f32 = vec![0.0f32; head_dim];
+        let mut out_gsq_scalar = vec![0.0f32; head_dim];
+        let mut out_gsq_simd = vec![0.0f32; head_dim];
+        let mut out_q4 = vec![0.0f32; head_dim];
+        let mut scratch = vec![0.0f32; 4 * head_dim];
+
+        f32_cache
+            .flash_attention_head(
+                0,
+                0..seq_len,
+                1,
+                &q,
+                scale,
+                Some(30.0),
+                &mut out_f32,
+                &mut scratch,
+                CpuIsa::Scalar,
+            )
+            .unwrap();
+        gsq_cache
+            .flash_attention_head(
+                0,
+                0..seq_len,
+                1,
+                &q,
+                scale,
+                Some(30.0),
+                &mut out_gsq_scalar,
+                &mut scratch,
+                CpuIsa::Scalar,
+            )
+            .unwrap();
+        gsq_cache
+            .flash_attention_head(
+                0,
+                0..seq_len,
+                1,
+                &q,
+                scale,
+                Some(30.0),
+                &mut out_gsq_simd,
+                &mut scratch,
+                detected_isa,
+            )
+            .unwrap();
+        q4_cache
+            .flash_attention_head(
+                0,
+                0..seq_len,
+                1,
+                &q,
+                scale,
+                Some(30.0),
+                &mut out_q4,
+                &mut scratch,
+                detected_isa,
+            )
+            .unwrap();
+
+        // Scalar and detected SIMD ISA must match closely on GsqQ4_0.
+        for (&a, &b) in out_gsq_scalar.iter().zip(out_gsq_simd.iter()) {
+            assert!(
+                (a - b).abs() < 2e-3,
+                "GsqQ4_0 scalar vs SIMD mismatch: {a} vs {b}"
+            );
+        }
+
+        // GsqQ4_0 must beat standard RotatedQ4_0 cosine similarity & max error on outlier-heavy heads!
+        let cos_gsq = cosine_similarity(&out_f32, &out_gsq_simd);
+        let cos_q4 = cosine_similarity(&out_f32, &out_q4);
+        assert!(
+            cos_gsq > 0.998 && cos_gsq >= cos_q4,
+            "expected GsqQ4_0 cosine ({cos_gsq}) > 0.998 and >= RotatedQ4_0 ({cos_q4})"
+        );
+
+        // Verify `dot_q_k_rotated_head` and `axpy_v_rotated_head` match `dot_q_k_head` and `axpy_v_head` on GsqQ4_0.
+        let gsq_layer = gsq_cache.attention_layer(0).unwrap();
+        let padded = gsq_layer.padded_head_dim();
+        let rot_blk = gsq_layer.rot_block_size();
+        let mut q_rot = q.clone();
+        q_rot.resize(padded, 0.0);
+        fwht_normalized_inplace(&mut q_rot, rot_blk).unwrap();
+        let dot_unrot = gsq_layer
+            .dot_q_k_head(5, 1, &q, &mut scratch, detected_isa)
+            .unwrap();
+        let dot_rot = gsq_layer
+            .dot_q_k_rotated_head(5, 1, &q_rot, detected_isa)
+            .unwrap();
+        assert!(
+            (dot_unrot - dot_rot).abs() < 1e-3,
+            "GsqQ4_0 dot_q_k_head ({dot_unrot}) != dot_q_k_rotated_head ({dot_rot})"
+        );
+
+        let mut v_unrot = vec![0.0f32; head_dim];
+        gsq_layer
+            .axpy_v_head(5, 1, 0.75, &mut v_unrot, &mut scratch)
+            .unwrap();
+        let mut v_rot = vec![0.0f32; padded];
+        gsq_layer
+            .axpy_v_rotated_head(5, 1, 0.75, &mut v_rot, detected_isa)
+            .unwrap();
+        fwht_normalized_inplace(&mut v_rot, rot_blk).unwrap();
+        for (&a, &b) in v_unrot.iter().zip(v_rot[..head_dim].iter()) {
+            assert!(
+                (a - b).abs() < 1e-3,
+                "GsqQ4_0 axpy_v_head ({a}) != axpy_v_rotated_head ({b})"
+            );
+        }
     }
 }

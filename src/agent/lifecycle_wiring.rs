@@ -220,7 +220,13 @@ impl Agent {
     /// and started.
     pub(super) fn lifecycle_begin_task(&mut self, task_id: &str, task: &str) {
         self.lifecycle_supersede(task_id);
+        let preserve_pre_cancel = self.task_lifecycle.is_none()
+            && self.cancelled.load(std::sync::atomic::Ordering::Relaxed);
         self.task_control.begin_task();
+        if preserve_pre_cancel {
+            self.cancelled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.task_main_loop_base = Some(self.session_main_loop_tokens());
         let mut tracked: Tracked<TaskMachine> =
             Tracked::new(task_id, TaskState::Queued, self.event_log.clone())
@@ -265,7 +271,13 @@ impl Agent {
             return; // auto-continue chain: same run, same live task
         }
         self.lifecycle_supersede(&task_id);
+        let preserve_pre_cancel = self.task_lifecycle.is_none()
+            && self.cancelled.load(std::sync::atomic::Ordering::Relaxed);
         self.task_control.begin_task();
+        if preserve_pre_cancel {
+            self.cancelled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         // The restored usage includes earlier segments whose main/side split
         // was not recorded: report the total only.
         self.task_main_loop_base = None;

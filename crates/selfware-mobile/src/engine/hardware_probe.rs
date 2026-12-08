@@ -33,16 +33,21 @@ pub enum MobileThermalLevel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardwareProfile {
     /// Total physical RAM in MiB.
+    #[serde(default)]
     pub ram_total_mb: u64,
     /// Available RAM headroom in MiB (iOS Jetsam, Android/Linux `/proc/meminfo`,
-    /// or macOS Mach `host_statistics64(HOST_VM_INFO64)`).
+    /// macOS Mach `host_statistics64(HOST_VM_INFO64)`, or Windows `GlobalMemoryStatusEx`).
+    #[serde(default)]
     pub ram_available_mb: u64,
     /// Whether `ram_available_mb` was measured directly from the OS (`true` on
-    /// iOS Jetsam, Android/Linux `/proc/meminfo`, and macOS Mach VM).
+    /// iOS Jetsam, Android/Linux `/proc/meminfo`, macOS Mach VM, and Windows).
+    #[serde(default)]
     pub ram_available_measured: bool,
     /// Logical CPU core count.
+    #[serde(default)]
     pub cpu_cores: usize,
     /// Active mobile thermal level.
+    #[serde(default)]
     pub thermal_level: MobileThermalLevel,
     /// Measured Performance-core count (big/P-cores on Android/iOS/macOS).
     #[serde(default)]
@@ -68,6 +73,13 @@ pub struct HardwareProfile {
     /// Provenance tag identifying how `ram_available_mb` was obtained (`AGENTS.md` Rule 3 & 4).
     #[serde(default)]
     pub ram_measurement_source: String,
+}
+
+impl HardwareProfile {
+    /// Deserialize a [`HardwareProfile`] from JSON (used by shared `kv_cache` tests).
+    pub fn from_json_str(raw: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(raw)
+    }
 }
 
 /// Query live iOS Jetsam per-process available memory headroom in MiB via
@@ -499,7 +511,54 @@ fn detect_total_ram_mb() -> Option<u64> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinMemoryStatusEx {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_memory_mb() -> Option<(u64, u64)> {
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut WinMemoryStatusEx) -> i32;
+    }
+    let mut stat = WinMemoryStatusEx {
+        dw_length: std::mem::size_of::<WinMemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: `stat.dw_length` is initialized to the exact struct size expected by kernel32.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut stat) };
+    if ok != 0 && stat.ull_total_phys > 0 {
+        Some((
+            stat.ull_total_phys / (1024 * 1024),
+            stat.ull_avail_phys / (1024 * 1024),
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn detect_total_ram_mb() -> Option<u64> {
+    query_windows_memory_mb().map(|(total, _)| total)
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 fn detect_total_ram_mb() -> Option<u64> {
     None
 }
@@ -518,74 +577,53 @@ fn detect_available_ram_mb() -> Option<(u64, &'static str)> {
 
 #[cfg(target_os = "macos")]
 fn detect_available_ram_mb() -> Option<(u64, &'static str)> {
-    #[repr(C)]
-    #[derive(Default)]
-    struct MachVmStatistics64Rev1 {
-        free_count: u32,
-        active_count: u32,
-        inactive_count: u32,
-        wire_count: u32,
-        zero_fill_count: u64,
-        reactivations: u64,
-        pageins: u64,
-        pageouts: u64,
-        faults: u64,
-        cow_faults: u64,
-        lookups: u64,
-        hits: u64,
-        purges: u64,
-        purgeable_count: u32,
-        speculative_count: u32,
-        decompressions: u64,
-        compressions: u64,
-        swapins: u64,
-        swapouts: u64,
-        compressor_page_count: u32,
-        throttled_count: u32,
-        external_page_count: u32,
-        internal_page_count: u32,
-        total_uncompressed_pages_in_compressor: u64,
-    }
-    const HOST_VM_INFO64: i32 = 4;
     extern "C" {
-        fn mach_host_self() -> u32;
-        fn host_statistics64(
-            host_priv: u32,
-            flavor: i32,
-            host_info_out: *mut i32,
-            host_info_out_cnt: *mut u32,
-        ) -> i32;
+        static mach_task_self_: libc::mach_port_t;
+        fn mach_host_self() -> libc::mach_port_t;
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
     }
-    let mut stats = MachVmStatistics64Rev1::default();
-    let mut count =
-        (std::mem::size_of::<MachVmStatistics64Rev1>() / std::mem::size_of::<u32>()) as u32;
-    // SAFETY: `MachVmStatistics64Rev1` matches Apple's ABI-frozen `HOST_VM_INFO64_REV1_COUNT`
-    // (38 `natural_t` words) in `<mach/vm_statistics.h>`.
-    let kr = unsafe {
-        host_statistics64(
-            mach_host_self(),
-            HOST_VM_INFO64,
-            (&mut stats as *mut MachVmStatistics64Rev1).cast::<i32>(),
+    // SAFETY: Queries Mach `HOST_VM_INFO64` via libSystem and releases the `mach_host_self()` port right.
+    unsafe {
+        let host = mach_host_self();
+        let mut stats: libc::vm_statistics64 = std::mem::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        let kr = libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            (&mut stats as *mut libc::vm_statistics64).cast::<libc::integer_t>(),
             &mut count,
-        )
-    };
-    if kr != 0 {
-        return None;
-    }
-    let page_size = detect_page_size_bytes() as u64;
-    // Free + inactive + purgeable pages represent reclaimable memory headroom on macOS.
-    let avail_pages = u64::from(stats.free_count)
-        .saturating_add(u64::from(stats.inactive_count))
-        .saturating_add(u64::from(stats.purgeable_count));
-    let avail_mb = avail_pages.saturating_mul(page_size) / (1024 * 1024);
-    if avail_mb > 0 {
-        Some((avail_mb, "macos_mach_vm_statistics64"))
-    } else {
-        None
+        );
+        let _ = mach_port_deallocate(mach_task_self_, host);
+        if kr != libc::KERN_SUCCESS {
+            return None;
+        }
+        let page_bytes = (detect_page_size_bytes() as u64).max(4096);
+        let reclaimable_pages = u64::from(stats.free_count)
+            .saturating_add(u64::from(stats.inactive_count))
+            .saturating_add(u64::from(stats.purgeable_count));
+        let avail_mb = reclaimable_pages.saturating_mul(page_bytes) / (1024 * 1024);
+        if avail_mb > 0 {
+            Some((avail_mb, "macos_mach_vm_statistics64"))
+        } else {
+            None
+        }
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+#[cfg(target_os = "windows")]
+fn detect_available_ram_mb() -> Option<(u64, &'static str)> {
+    query_windows_memory_mb().map(|(_, avail)| (avail, "windows_global_memory_status_ex"))
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "windows"
+)))]
 fn detect_available_ram_mb() -> Option<(u64, &'static str)> {
     None
 }

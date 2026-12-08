@@ -31,10 +31,13 @@ fn valid_doc() -> SwlDocument {
                 input: None,
                 parallel: None,
             }),
-            reduce: Some(ReduceStage::Code(CodeBlock {
-                language: CodeLanguage::Rust,
-                code: "fn merge() {}".to_string(),
-            })),
+            reduce: Some(ReduceStage::Aggregate(
+                crate::swl::parser::ast::AggregateStage {
+                    agent: "architect".to_string(),
+                    instruction: None,
+                    inputs: vec![],
+                },
+            )),
             merge: None,
             budget: Default::default(),
         },
@@ -169,4 +172,109 @@ guardrails:
 "#;
     let good_doc = crate::swl::parser::parse_document(good_case_source).unwrap();
     assert!(validate_document(&good_doc).is_empty());
+}
+
+#[test]
+fn validate_document_allows_attached_step_guard_and_rejects_multiple_primary_kinds() {
+    let attached_source = r#"
+version: "1.0"
+name: attached_guard_valid
+agents:
+  worker:
+    model: mock-model
+workflows:
+  attached:
+    type: sequential
+    steps:
+      - name: guarded_delegate
+        delegate: worker
+        guard:
+          type: pre_agent
+          condition: "true"
+          on_violation: block
+      - name: guarded_echo
+        agent: worker
+        action: echo
+        input: "ok"
+        guard:
+          type: post_agent
+          condition: "true"
+          on_violation: warn
+      - name: guarded_parallel
+        parallel:
+          branches:
+            - delegate: worker
+        guard:
+          type: post_agent
+          condition: "true"
+          on_violation: block
+"#;
+    let doc = crate::swl::parser::parse_document(attached_source).unwrap();
+    assert!(validate_document(&doc).is_empty());
+
+    let invalid_combined_source = r#"
+version: "1.0"
+name: combined_primary_invalid
+agents:
+  worker:
+    model: mock-model
+workflows:
+  broken:
+    type: sequential
+    steps:
+      - name: both
+        delegate: worker
+        agent: worker
+        action: echo
+        guard:
+          type: pre_agent
+          condition: "true"
+          on_violation: block
+"#;
+    let err = crate::swl::parser::parse_document(invalid_combined_source)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("combine delegate, agent, and parallel"),
+        "expected combined primary step error, got: {err}"
+    );
+}
+
+#[test]
+fn validate_document_rejects_python_guardrails_and_code_reduce() {
+    let mut doc = valid_doc();
+    doc.guardrails.push(Guardrail {
+        name: Some("py_guard".to_string()),
+        guardrail_type: Some("post_agent".to_string()),
+        condition: GuardCondition::Code(CodeBlock {
+            language: CodeLanguage::Python,
+            code: "return True".to_string(),
+        }),
+        on_violation: "block".to_string(),
+    });
+    doc.workflows.get_mut("review").unwrap().reduce = Some(ReduceStage::Code(CodeBlock {
+        language: CodeLanguage::Python,
+        code: "def merge(x): return x".to_string(),
+    }));
+    let issues = validate_document(&doc);
+    assert!(
+        issues.iter().any(|i| i.message.contains("Python")),
+        "expected Python rejection, got: {issues:?}"
+    );
+    assert!(
+        issues.iter().any(|i| i.path.contains(".reduce")),
+        "expected reduce rejection, got: {issues:?}"
+    );
+
+    doc.workflows.get_mut("review").unwrap().reduce = Some(ReduceStage::Code(CodeBlock {
+        language: CodeLanguage::Rust,
+        code: "fn merge() {}".to_string(),
+    }));
+    let rust_reduce_issues = validate_document(&doc);
+    assert!(
+        rust_reduce_issues
+            .iter()
+            .any(|i| i.message.contains("inline code reduce")),
+        "expected Rust ReduceStage::Code rejection, got: {rust_reduce_issues:?}"
+    );
 }

@@ -320,3 +320,65 @@ fn workshop_header_has_no_width_ambiguous_glyph() {
     assert!(!header.contains('\u{2699}'), "{header}");
     assert!(header.contains("SELFWARE WORKSHOP"));
 }
+
+#[test]
+fn tui_safe_text_and_lines_strip_ansi_vs16_controls_and_expand_tabs() {
+    let raw = "\x1b[38;2;144;190;109m☀️\x1b[0m\t\x1b]8;;https://selfware.design\x1b\\link\x1b]8;;\x1b\\\r\n⚙️\x07";
+    let safe = tui_safe_text(raw);
+    assert_eq!(safe, "☀   link ⚙");
+    assert!(!safe.contains('\u{FE0F}'));
+    assert!(!safe.contains('\x1b'));
+    assert!(!safe.contains('\t'));
+
+    let lines = tui_safe_lines("col1\tcol2\r\n\x1b[31m❄️ winter\x1b[0m\r🖥️ term");
+    assert_eq!(lines, vec!["col1    col2", "❄ winter", "🖥 term"]);
+    assert!(tui_safe_lines("").is_empty());
+
+    // Incomplete/malformed CSI sequence must NOT swallow subsequent newlines or CJK text
+    let malformed = tui_safe_lines("ok\n\x1b[38;2\n漢字\nnext");
+    assert_eq!(malformed, vec!["ok", "", "漢字", "next"]);
+}
+
+#[test]
+fn truncate_to_display_width_respects_graphemes_and_wide_glyphs() {
+    use unicode_width::UnicodeWidthStr;
+
+    assert_eq!(truncate_to_display_width("", 5), "");
+    assert_eq!(truncate_to_display_width("🦊abc", 0), "");
+    assert_eq!(truncate_to_display_width("🦊abc", 1), "");
+    assert_eq!(truncate_to_display_width("🦊abc", 2), "🦊");
+    assert_eq!(truncate_to_display_width("🦊abc", 3), "🦊a");
+
+    // Combining accent stays attached to its base scalar
+    let accented = "e\u{0301}x";
+    assert_eq!(truncate_to_display_width(accented, 1), "e\u{0301}");
+
+    // ZWJ emoji cluster is never split mid-sequence
+    let zwj = "👨\u{200D}💻ok";
+    let t1 = truncate_to_display_width(zwj, 1);
+    assert_eq!(t1, "");
+    for max_w in 0..=8 {
+        let truncated = truncate_to_display_width(zwj, max_w);
+        assert!(UnicodeWidthStr::width(truncated.as_str()) <= max_w);
+        assert!(!truncated.ends_with('\u{200D}'));
+    }
+
+    // Regional indicator flag pair stays atomic
+    let flag = "🇺🇸go";
+    assert_eq!(truncate_to_display_width(flag, 1), "");
+    assert_eq!(truncate_to_display_width(flag, 2), "🇺🇸");
+
+    assert_eq!(truncate_with_ellipsis_width("🦊abcdef", 4), "🦊a…");
+    assert_eq!(truncate_with_ellipsis_width("🦊abcdef", 1), "…");
+    assert_eq!(truncate_with_ellipsis_width("🦊abcdef", 0), "");
+}
+
+#[test]
+fn render_box_aligns_borders_with_wide_glyphs_and_ansi() {
+    let boxed = render_box("🦊 Title ⚙️", "plain\n🌱 wide\n\x1b[32mcolored\x1b[0m");
+    let widths: Vec<usize> = boxed.lines().map(visible_width).collect();
+    assert!(
+        widths.windows(2).all(|w| w[0] == w[1]),
+        "all render_box lines must share equal display width: {widths:?}\n{boxed}"
+    );
+}

@@ -55,6 +55,11 @@ pub(crate) const UNATTRIBUTED_FAILURE_LOOP_MARKER: &str = "UNATTRIBUTED_FAILURE_
 /// Error lines kept per record (raw) — bounds checkpoint size.
 const MAX_DIAGNOSTIC_LINES: usize = 200;
 
+/// Sentinel carried in `VerificationRecord.diagnostics` / `DiagnosticCounts`
+/// when extracted diagnostics exceeded `MAX_DIAGNOSTIC_LINES`, so `attribute`
+/// never waves a truncated error list through as `PreExisting`.
+pub(crate) const DIAGNOSTIC_TRUNCATED_SENTINEL: &str = "\u{1f}selfware_diagnostics_truncated";
+
 /// Longest single diagnostic line kept. Generous on purpose: lines carry
 /// absolute paths (a temp checkout's is ~120 characters), and a path cut in
 /// half can no longer be normalised to `<root>`.
@@ -180,10 +185,8 @@ pub(crate) fn preexisting_note(check_id: &str, attribution: &Attribution) -> Str
 // ---------------------------------------------------------------------------
 
 /// Error-shaped lines of a check's output, raw (un-normalised), in order
-/// and bounded. Accepts a tool's JSON result (cargo tools: structured
-/// `errors`; shell: `stdout`/`stderr`) or plain text. Warnings are never
-/// diagnostics: they do not fail a check.
-pub(crate) fn diagnostic_lines(output: &str) -> Vec<String> {
+/// and bounded, plus whether lines past `MAX_DIAGNOSTIC_LINES` were omitted.
+pub(crate) fn diagnostic_lines_with_truncation(output: &str) -> (Vec<String>, bool) {
     let mut lines = Vec::new();
     match serde_json::from_str::<serde_json::Value>(output) {
         Ok(value) if value.is_object() || value.is_array() => {
@@ -196,7 +199,21 @@ pub(crate) fn diagnostic_lines(output: &str) -> Vec<String> {
     // NOT deduplicated: the comparison counts occurrences, so a second
     // `mismatched types` in the same file (line numbers are normalised away)
     // is a new error, not the old one again.
+    let truncated = lines.len() > MAX_DIAGNOSTIC_LINES;
     lines.truncate(MAX_DIAGNOSTIC_LINES);
+    (lines, truncated)
+}
+
+/// Error-shaped lines of a check's output, raw (un-normalised), in order
+/// and bounded. Accepts a tool's JSON result (cargo tools: structured
+/// `errors`; shell: `stdout`/`stderr`) or plain text. Warnings are never
+/// diagnostics: they do not fail a check. Appends [`DIAGNOSTIC_TRUNCATED_SENTINEL`]
+/// when truncated so [`attribute`] knows errors `#201+` were omitted.
+pub(crate) fn diagnostic_lines(output: &str) -> Vec<String> {
+    let (mut lines, truncated) = diagnostic_lines_with_truncation(output);
+    if truncated {
+        lines.push(DIAGNOSTIC_TRUNCATED_SENTINEL.to_string());
+    }
     lines
 }
 
@@ -428,6 +445,10 @@ pub(crate) type DiagnosticCounts = BTreeMap<String, usize>;
 pub(crate) fn normalized_counts(lines: &[String], roots: &[String]) -> DiagnosticCounts {
     let mut counts = DiagnosticCounts::new();
     for line in lines {
+        if line == DIAGNOSTIC_TRUNCATED_SENTINEL {
+            counts.insert(DIAGNOSTIC_TRUNCATED_SENTINEL.to_string(), 1);
+            continue;
+        }
         let norm = normalize_diagnostic(line, roots);
         if !norm.is_empty() {
             *counts.entry(norm).or_default() += 1;
@@ -453,6 +474,16 @@ pub(crate) enum BaselineRun {
 /// (occurrences, not just distinct lines: the same message in the same file
 /// is indistinguishable once line numbers are normalised away).
 pub(crate) fn attribute(current: &DiagnosticCounts, baseline: &BaselineRun) -> Attribution {
+    let current_truncated = current.contains_key(DIAGNOSTIC_TRUNCATED_SENTINEL);
+    attribute_with_truncation(current, current_truncated, baseline)
+}
+
+pub(crate) fn attribute_with_truncation(
+    current: &DiagnosticCounts,
+    current_truncated: bool,
+    baseline: &BaselineRun,
+) -> Attribution {
+    let is_real = |k: &&String| k.as_str() != DIAGNOSTIC_TRUNCATED_SENTINEL;
     let sample = |keys: Vec<&String>| keys.into_iter().take(3).cloned().collect::<Vec<_>>();
     let (passed, before) = match baseline {
         BaselineRun::Unavailable(reason) => {
@@ -465,17 +496,19 @@ pub(crate) fn attribute(current: &DiagnosticCounts, baseline: &BaselineRun) -> A
             diagnostics,
         } => (*passed, diagnostics),
     };
-    if current.is_empty() {
+    let current_keys: Vec<&String> = current.keys().filter(is_real).collect();
+    if current_keys.is_empty() {
         return Attribution::Unknown {
             reason: "the failing output has no recognisable error lines to compare".to_string(),
         };
     }
     if passed {
         return Attribution::New {
-            new_errors: sample(current.keys().collect()),
+            new_errors: sample(current_keys),
         };
     }
-    if before.is_empty() {
+    let before_keys: Vec<&String> = before.keys().filter(is_real).collect();
+    if before_keys.is_empty() {
         return Attribution::Unknown {
             reason: "the check fails on the pre-task tree too, but its output there has no \
                      recognisable error lines to compare"
@@ -484,13 +517,23 @@ pub(crate) fn attribute(current: &DiagnosticCounts, baseline: &BaselineRun) -> A
     }
     let new: Vec<&String> = current
         .iter()
+        .filter(|(line, _)| line.as_str() != DIAGNOSTIC_TRUNCATED_SENTINEL)
         .filter(|(line, n)| before.get(*line).copied().unwrap_or(0) < **n)
         .map(|(line, _)| line)
         .collect();
-    let shared = current.keys().any(|line| before.contains_key(line));
+    let shared = current_keys.iter().any(|line| before.contains_key(*line));
     if new.is_empty() {
-        Attribution::PreExisting {
-            sample: sample(current.keys().collect()),
+        if current_truncated {
+            Attribution::Unknown {
+                reason: format!(
+                    "the failing output exceeded {MAX_DIAGNOSTIC_LINES} error lines and was \
+                     truncated, so errors beyond the cap could not be compared"
+                ),
+            }
+        } else {
+            Attribution::PreExisting {
+                sample: sample(current_keys),
+            }
         }
     } else if shared {
         Attribution::New {
@@ -498,8 +541,8 @@ pub(crate) fn attribute(current: &DiagnosticCounts, baseline: &BaselineRun) -> A
         }
     } else {
         Attribution::Different {
-            before: sample(before.keys().collect()),
-            now: sample(current.keys().collect()),
+            before: sample(before_keys),
+            now: sample(current_keys),
         }
     }
 }

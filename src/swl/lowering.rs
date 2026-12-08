@@ -18,6 +18,10 @@ pub struct LoweredSwl {
     pub warnings: Vec<String>,
     /// Declared run budgets, by workflow name (unbounded ones omitted).
     pub budgets: Vec<(String, WorkflowBudget)>,
+    /// Document-level `PreTool` / `PostTool` guardrails evaluated at real tool-call boundaries.
+    pub tool_guardrails: Vec<Guardrail>,
+    /// Step-attached `PreTool` / `PostTool` guardrails keyed by lowered step ID.
+    pub step_tool_guardrails: HashMap<String, Vec<Guardrail>>,
 }
 
 impl LoweredSwl {
@@ -27,6 +31,7 @@ impl LoweredSwl {
             executor.set_budget(name, budget);
         }
         for workflow in self.workflows {
+            executor.enable_parallel_waves(workflow.name.clone());
             executor.register(workflow);
         }
     }
@@ -36,11 +41,20 @@ pub fn lower_document(doc: &SwlDocument) -> Result<LoweredSwl> {
     let mut lowered = Vec::new();
     let mut warnings = Vec::new();
     let mut budgets = Vec::new();
+    let mut step_tool_guardrails = HashMap::new();
+
+    let tool_guardrails = doc
+        .guardrails
+        .iter()
+        .filter(|g| is_tool_guardrail(g))
+        .cloned()
+        .collect();
 
     for (name, workflow) in &doc.workflows {
         let mut ctx = LoweringContext::new(doc, name, workflow);
         lowered.push(ctx.lower_workflow()?);
         warnings.extend(ctx.warnings);
+        step_tool_guardrails.extend(ctx.step_tool_guardrails);
         if !workflow.budget.is_unbounded() {
             budgets.push((name.clone(), workflow.budget));
         }
@@ -50,6 +64,8 @@ pub fn lower_document(doc: &SwlDocument) -> Result<LoweredSwl> {
         workflows: lowered,
         warnings,
         budgets,
+        tool_guardrails,
+        step_tool_guardrails,
     })
 }
 
@@ -117,6 +133,34 @@ fn is_standalone_guard_step(step: &SwlWorkflowStep) -> bool {
         && step.parallel.is_none()
 }
 
+fn is_tool_guardrail(guard: &Guardrail) -> bool {
+    matches!(
+        guard
+            .guardrail_type
+            .as_deref()
+            .and_then(GuardrailType::parse_str),
+        Some(GuardrailType::PreTool | GuardrailType::PostTool)
+    )
+}
+
+fn guardrail_references_parallel_count(guard: &Guardrail) -> bool {
+    let raw = match &guard.condition {
+        GuardCondition::Inline(s) => s.as_str(),
+        GuardCondition::Code(b) => b.code.as_str(),
+    };
+    raw.contains("parallel_count")
+}
+
+fn step_guard_references_parallel_count(step: &SwlWorkflowStep) -> bool {
+    step.guard
+        .as_ref()
+        .is_some_and(guardrail_references_parallel_count)
+        || step
+            .parallel
+            .as_ref()
+            .is_some_and(|p| p.branches.iter().any(step_guard_references_parallel_count))
+}
+
 fn condition_references_tool_target(condition: &GuardCondition) -> bool {
     let raw = match condition {
         GuardCondition::Inline(s) => s.as_str(),
@@ -132,15 +176,20 @@ struct LoweringContext<'a> {
     step_counter: usize,
     inputs: BTreeMap<String, WorkflowInput>,
     outputs: BTreeSet<String>,
+    known_step_vars: HashSet<String>,
     warnings: Vec<String>,
+    step_tool_guardrails: HashMap<String, Vec<Guardrail>>,
+    pending_parallel_tool_guards: Vec<Guardrail>,
 }
 
 impl<'a> LoweringContext<'a> {
     fn new(doc: &'a SwlDocument, workflow_name: &'a str, workflow: &'a WorkflowDefinition) -> Self {
         let mut inputs = BTreeMap::new();
+        let mut known_step_vars = HashSet::new();
 
         if let Some(state) = &doc.state {
             for field in &state.fields {
+                known_step_vars.insert(field.name.clone());
                 inputs.insert(
                     field.name.clone(),
                     WorkflowInput {
@@ -161,8 +210,49 @@ impl<'a> LoweringContext<'a> {
             step_counter: 0,
             inputs,
             outputs: BTreeSet::new(),
+            known_step_vars,
             warnings: Vec::new(),
+            step_tool_guardrails: HashMap::new(),
+            pending_parallel_tool_guards: Vec::new(),
         }
+    }
+
+    fn needs_parallel_count(&self) -> bool {
+        self.doc
+            .guardrails
+            .iter()
+            .any(guardrail_references_parallel_count)
+            || self
+                .workflow
+                .steps
+                .iter()
+                .any(step_guard_references_parallel_count)
+    }
+
+    fn emit_parallel_count(
+        &mut self,
+        count: usize,
+        incoming: Vec<String>,
+        steps: &mut Vec<WorkflowStep>,
+    ) -> Vec<String> {
+        if !self.needs_parallel_count() {
+            return incoming;
+        }
+        let step_id = self.next_step_id(&format!("set_parallel_count_{}", count));
+        steps.push(WorkflowStep {
+            id: step_id.clone(),
+            name: format!("Set parallel_count = {}", count),
+            description: format!("Record active wave width ({}) for guardrails", count),
+            step_type: StepType::SetVar {
+                name: "parallel_count".to_string(),
+                value: count.to_string(),
+            },
+            required: true,
+            retry: RetryConfig::default(),
+            timeout_secs: Some(30),
+            depends_on: incoming,
+        });
+        vec![step_id]
     }
 
     fn lower_workflow(&mut self) -> Result<Workflow> {
@@ -188,15 +278,38 @@ impl<'a> LoweringContext<'a> {
         let initial_incoming =
             self.lower_guardrail_refs(&pre_wf_guards, GuardTiming::Pre, Vec::new(), &mut steps);
 
+        let fallback_steps: Vec<SwlWorkflowStep>;
+        let effective_steps: &[SwlWorkflowStep] = if self.workflow.steps.is_empty()
+            && !matches!(self.workflow.workflow_type, WorkflowType::MapReduce)
+        {
+            fallback_steps = self
+                .doc
+                .agents
+                .keys()
+                .map(|agent_name| SwlWorkflowStep {
+                    name: Some(agent_name.clone()),
+                    delegate: Some(agent_name.clone()),
+                    agent: None,
+                    action: None,
+                    input: None,
+                    parallel: None,
+                    guard: None,
+                })
+                .collect();
+            &fallback_steps
+        } else {
+            &self.workflow.steps
+        };
+
         let exit_ids = match self.workflow.workflow_type {
             WorkflowType::Sequential => self.lower_sequential_steps(
-                &self.workflow.steps,
+                effective_steps,
                 &initial_incoming,
                 &mut available,
                 &mut steps,
             )?,
             WorkflowType::Parallel => self.lower_parallel_steps(
-                &self.workflow.steps,
+                effective_steps,
                 &initial_incoming,
                 &mut available,
                 &mut steps,
@@ -204,17 +317,12 @@ impl<'a> LoweringContext<'a> {
             WorkflowType::MapReduce => {
                 self.lower_map_reduce(&initial_incoming, &mut available, &mut steps)?
             }
-            WorkflowType::Conditional => {
-                // Conditional workflows are sequential with guard steps that can
-                // block downstream execution.  We reuse lower_sequential_steps
-                // which already handles per-step guards via lower_step.
-                self.lower_sequential_steps(
-                    &self.workflow.steps,
-                    &initial_incoming,
-                    &mut available,
-                    &mut steps,
-                )?
-            }
+            WorkflowType::Conditional => self.lower_conditional_steps(
+                effective_steps,
+                &initial_incoming,
+                &mut available,
+                &mut steps,
+            )?,
         };
 
         let mut current_exits = exit_ids;
@@ -295,14 +403,95 @@ impl<'a> LoweringContext<'a> {
             self.lower_parallel_steps(&synthetic_steps, incoming, available, steps)?
         };
 
-        if let Some(ReduceStage::Aggregate(stage)) = &self.workflow.reduce {
-            let reduce_exits =
-                self.lower_aggregate_stage(stage, exits, available, steps, "reduce")?;
-            self.record_agent_output(&stage.agent, available);
-            Ok(reduce_exits)
-        } else {
-            Ok(exits)
+        match &self.workflow.reduce {
+            Some(ReduceStage::Aggregate(stage)) => {
+                let reduce_exits =
+                    self.lower_aggregate_stage(stage, exits, available, steps, "reduce")?;
+                self.record_agent_output(&stage.agent, available);
+                Ok(reduce_exits)
+            }
+            Some(ReduceStage::Code(_)) => Err(SelfwareError::Internal(format!(
+                "SWL workflow '{}' uses an inline code reduce stage, which is not supported at runtime; use an aggregate reduce agent instead",
+                self.workflow_name
+            ))),
+            None => Ok(exits),
         }
+    }
+
+    fn lower_conditional_steps(
+        &mut self,
+        swl_steps: &[SwlWorkflowStep],
+        incoming: &[String],
+        available: &mut Vec<String>,
+        steps: &mut Vec<WorkflowStep>,
+    ) -> Result<Vec<String>> {
+        let mut current = incoming.to_vec();
+        let mut idx = 0;
+
+        while idx < swl_steps.len() && is_standalone_guard_step(&swl_steps[idx]) {
+            let has_downstream = swl_steps[idx + 1..]
+                .iter()
+                .any(|s| !is_standalone_guard_step(s));
+            current = self.lower_standalone_guard_step(
+                &swl_steps[idx],
+                idx > 0,
+                has_downstream,
+                &current,
+                steps,
+            )?;
+            idx += 1;
+        }
+
+        if idx >= swl_steps.len() {
+            return Ok(current);
+        }
+
+        let before_cond_avail_len = available.len();
+        if swl_steps[idx].parallel.is_none() {
+            current = self.emit_parallel_count(1, current, steps);
+        }
+        let cond_exits = self.lower_step(&swl_steps[idx], &current, available, steps)?;
+
+        let rest = &swl_steps[idx + 1..];
+        if rest.is_empty() {
+            return Ok(cond_exits);
+        }
+
+        let cond_var = available
+            .get(before_cond_avail_len)
+            .cloned()
+            .or_else(|| {
+                steps
+                    .iter()
+                    .rev()
+                    .find(|s| matches!(s.step_type, StepType::Llm { .. } | StepType::Log { .. }))
+                    .map(|s| s.id.clone())
+            })
+            .unwrap_or_else(|| "condition".to_string());
+
+        let mut branch_steps = Vec::new();
+        let _branch_exits =
+            self.lower_sequential_steps(rest, &cond_exits, available, &mut branch_steps)?;
+        let then_step_ids: Vec<String> = branch_steps.iter().map(|s| s.id.clone()).collect();
+
+        let cond_step_id = self.next_step_id("conditional_gate");
+        steps.push(WorkflowStep {
+            id: cond_step_id.clone(),
+            name: format!("Condition gate ({})", cond_var),
+            description: format!("Gate downstream steps on truthiness of '{}'", cond_var),
+            step_type: StepType::Condition {
+                condition: format!("truthy({})", cond_var),
+                then_steps: then_step_ids,
+                else_steps: None,
+            },
+            required: true,
+            retry: RetryConfig::default(),
+            timeout_secs: None,
+            depends_on: cond_exits,
+        });
+        steps.extend(branch_steps);
+
+        Ok(vec![cond_step_id])
     }
 
     fn lower_sequential_steps(
@@ -328,6 +517,9 @@ impl<'a> LoweringContext<'a> {
                     steps,
                 )?;
             } else {
+                if step.parallel.is_none() {
+                    current = self.emit_parallel_count(1, current, steps);
+                }
                 current = self.lower_step(step, &current, available, steps)?;
                 has_prior_step = true;
             }
@@ -360,11 +552,33 @@ impl<'a> LoweringContext<'a> {
                     steps,
                 )?;
                 idx += 1;
+            } else if swl_steps[idx].parallel.is_some() {
+                // Treat a nested `parallel:` block as its own wave boundary so
+                // trailing sequential/aggregator steps depend on all branches.
+                let step = &swl_steps[idx];
+                idx += 1;
+                let base_available = available.clone();
+                let mut branch_available = base_available.clone();
+                let wave_exits =
+                    self.lower_step(step, &current_incoming, &mut branch_available, steps)?;
+                for var in branch_available {
+                    if !base_available.contains(&var) && !available.contains(&var) {
+                        available.push(var);
+                    }
+                }
+                dedupe_strings(available);
+                current_incoming = wave_exits;
+                has_prior_wave = true;
             } else {
                 let wave_start = idx;
-                while idx < swl_steps.len() && !is_standalone_guard_step(&swl_steps[idx]) {
+                while idx < swl_steps.len()
+                    && !is_standalone_guard_step(&swl_steps[idx])
+                    && swl_steps[idx].parallel.is_none()
+                {
                     idx += 1;
                 }
+                let wave_width = idx - wave_start;
+                current_incoming = self.emit_parallel_count(wave_width, current_incoming, steps);
                 let base_available = available.clone();
                 let mut new_outputs = Vec::new();
                 let mut wave_exits = Vec::new();
@@ -485,7 +699,12 @@ impl<'a> LoweringContext<'a> {
 
         if let Some(parallel) = &step.parallel {
             let mut pre_exits = incoming.to_vec();
-            let guard_plan = step.guard.as_ref().map(classify_attached_step_guard);
+            let attached_tool_guard = step.guard.as_ref().filter(|g| is_tool_guardrail(g));
+            let guard_plan = if attached_tool_guard.is_some() {
+                None
+            } else {
+                step.guard.as_ref().map(classify_attached_step_guard)
+            };
             if let Some(AttachedStepGuardPlan::Pre {
                 ref condition,
                 on_violation,
@@ -500,7 +719,14 @@ impl<'a> LoweringContext<'a> {
                     steps,
                 );
             }
-            let mut exits = self.lower_parallel_branches(parallel, &pre_exits, available, steps)?;
+            if let Some(tool_guard) = attached_tool_guard {
+                self.pending_parallel_tool_guards.push(tool_guard.clone());
+            }
+            let branches_res = self.lower_parallel_branches(parallel, &pre_exits, available, steps);
+            if attached_tool_guard.is_some() {
+                self.pending_parallel_tool_guards.pop();
+            }
+            let mut exits = branches_res?;
             if let Some(AttachedStepGuardPlan::Post {
                 ref condition,
                 on_violation,
@@ -557,14 +783,20 @@ impl<'a> LoweringContext<'a> {
 
         let mut pre_exits = incoming.to_vec();
 
-        // Pre-step guardrails from document (`pre_agent` and `pre_tool`) run BEFORE the step.
-        let doc_pre_guards = self.guardrails_matching(|gt| {
-            matches!(gt, Some(GuardrailType::PreAgent | GuardrailType::PreTool))
-        });
+        // Pre-step guardrails from document (`pre_agent` only; `pre_tool` is
+        // recorded on LoweredSwl.tool_guardrails for real tool-call boundaries).
+        let doc_pre_guards =
+            self.guardrails_matching(|gt| matches!(gt, Some(GuardrailType::PreAgent)));
         pre_exits = self.lower_guardrail_refs(&doc_pre_guards, GuardTiming::Pre, pre_exits, steps);
 
         // Step-level pre-guard (or invalid-type fail-closed guard) runs BEFORE the step.
-        let guard_plan = step.guard.as_ref().map(classify_attached_step_guard);
+        // Step-attached `pre_tool`/`post_tool` guards are stored on `step_tool_guardrails`.
+        let attached_tool_guard = step.guard.as_ref().filter(|g| is_tool_guardrail(g));
+        let guard_plan = if attached_tool_guard.is_some() {
+            None
+        } else {
+            step.guard.as_ref().map(classify_attached_step_guard)
+        };
         if let Some(AttachedStepGuardPlan::Pre {
             ref condition,
             on_violation,
@@ -581,6 +813,19 @@ impl<'a> LoweringContext<'a> {
         }
 
         let step_id = self.next_step_id(step_hint);
+        if let Some(tool_guard) = attached_tool_guard {
+            self.step_tool_guardrails
+                .entry(step_id.clone())
+                .or_default()
+                .push(tool_guard.clone());
+        }
+        if !self.pending_parallel_tool_guards.is_empty() {
+            self.step_tool_guardrails
+                .entry(step_id.clone())
+                .or_default()
+                .extend(self.pending_parallel_tool_guards.iter().cloned());
+        }
+        let (model_name, model_max_tokens, model_temperature) = agent_model_params(agent);
         let llm_step = WorkflowStep {
             id: step_id.clone(),
             name: step
@@ -589,36 +834,40 @@ impl<'a> LoweringContext<'a> {
                 .unwrap_or_else(|| format!("Run {}", agent_name)),
             description: format!("Lowered SWL delegate step for '{}'", agent_name),
             step_type: StepType::Llm {
-                prompt: build_agent_prompt(agent, agent_name, &step.input),
+                prompt: build_agent_prompt(agent, agent_name, &step.input, available, self)?,
                 context: build_context_entries(&step.input, available, self, agent_name)?,
+                tools: agent.tools.clone(),
+                max_tokens: model_max_tokens,
+                temperature: model_temperature,
+                system_prompt: None,
+                model: Some(model_name),
             },
             required: true,
             retry: RetryConfig::default(),
-            timeout_secs: Some(240),
+            timeout_secs: None,
             depends_on: pre_exits,
         };
         steps.push(llm_step);
 
         let mut exits = vec![step_id.clone()];
 
-        // Always make the step_id available as an output so parallel workflows can capture results
-        if !available.contains(&step_id) {
-            available.push(step_id.clone());
-        }
+        self.known_step_vars.insert(step_id.clone());
         self.outputs.insert(step_id.clone());
 
         if let Some(output_key) = agent.output_key.as_deref() {
             exits = self.capture_output(output_key, &step_id, steps);
+            self.known_step_vars.insert(output_key.to_string());
             if !available.contains(&output_key.to_string()) {
                 available.push(output_key.to_string());
             }
             self.outputs.insert(output_key.to_string());
+        } else if !available.contains(&step_id) {
+            available.push(step_id.clone());
         }
 
-        // Document post-step guardrails (`post_tool`, `post_agent`) run IMMEDIATELY AFTER the step.
-        let doc_post_guards = self.guardrails_matching(|gt| {
-            matches!(gt, Some(GuardrailType::PostTool | GuardrailType::PostAgent))
-        });
+        // Document post-step guardrails (`post_agent` only; `post_tool` runs at tool boundaries).
+        let doc_post_guards =
+            self.guardrails_matching(|gt| matches!(gt, Some(GuardrailType::PostAgent)));
         exits = self.lower_guardrail_refs(&doc_post_guards, GuardTiming::Post, exits, steps);
 
         // Step-level post-guard (or untyped attached guard) runs IMMEDIATELY AFTER the step.
@@ -650,13 +899,17 @@ impl<'a> LoweringContext<'a> {
     ) -> Result<Vec<String>> {
         if step.action.as_deref() == Some("echo") {
             let mut pre_exits = incoming.to_vec();
-            let doc_pre_guards = self.guardrails_matching(|gt| {
-                matches!(gt, Some(GuardrailType::PreAgent | GuardrailType::PreTool))
-            });
+            let doc_pre_guards =
+                self.guardrails_matching(|gt| matches!(gt, Some(GuardrailType::PreAgent)));
             pre_exits =
                 self.lower_guardrail_refs(&doc_pre_guards, GuardTiming::Pre, pre_exits, steps);
 
-            let guard_plan = step.guard.as_ref().map(classify_attached_step_guard);
+            let attached_tool_guard = step.guard.as_ref().filter(|g| is_tool_guardrail(g));
+            let guard_plan = if attached_tool_guard.is_some() {
+                None
+            } else {
+                step.guard.as_ref().map(classify_attached_step_guard)
+            };
             if let Some(AttachedStepGuardPlan::Pre {
                 ref condition,
                 on_violation,
@@ -698,9 +951,30 @@ impl<'a> LoweringContext<'a> {
             });
 
             let mut exits = vec![step_id.clone()];
-            let doc_post_guards = self.guardrails_matching(|gt| {
-                matches!(gt, Some(GuardrailType::PostTool | GuardrailType::PostAgent))
-            });
+            if let Some(tool_guard) = attached_tool_guard {
+                let is_blocking = matches!(
+                    ViolationAction::parse_str(&tool_guard.on_violation),
+                    Some(ViolationAction::Block) | None
+                );
+                if is_blocking {
+                    exits = self.lower_guard_enforcement(
+                        &format!("{}_unhosted_tool_guard", step_id),
+                        &GuardCondition::Inline("false".to_string()),
+                        "block",
+                        GuardTiming::Post,
+                        exits,
+                        steps,
+                    );
+                } else {
+                    self.warnings.push(format!(
+                        "Echo step '{}' has non-blocking tool guardrail '{}' that will not execute any tools",
+                        step_id,
+                        tool_guard.name.as_deref().unwrap_or("unnamed")
+                    ));
+                }
+            }
+            let doc_post_guards =
+                self.guardrails_matching(|gt| matches!(gt, Some(GuardrailType::PostAgent)));
             exits = self.lower_guardrail_refs(&doc_post_guards, GuardTiming::Post, exits, steps);
             if let Some(AttachedStepGuardPlan::Post {
                 ref condition,
@@ -752,9 +1026,9 @@ impl<'a> LoweringContext<'a> {
             ))
         })?;
 
-        let doc_pre_guards = self.guardrails_matching(|gt| {
-            matches!(gt, Some(GuardrailType::PreAgent | GuardrailType::PreTool))
-        });
+        let incoming = self.emit_parallel_count(1, incoming, steps);
+        let doc_pre_guards =
+            self.guardrails_matching(|gt| matches!(gt, Some(GuardrailType::PreAgent)));
         let pre_exits =
             self.lower_guardrail_refs(&doc_pre_guards, GuardTiming::Pre, incoming, steps);
 
@@ -762,7 +1036,17 @@ impl<'a> LoweringContext<'a> {
         let mut context = stage
             .inputs
             .iter()
-            .map(|input| normalize_string(input, available, self))
+            .map(|input| {
+                let trimmed = input.trim();
+                if !trimmed.is_empty()
+                    && is_simple_identifier(trimmed)
+                    && available.iter().any(|v| v == trimmed)
+                {
+                    Ok(format!("{}: ${{{}}}", trimmed, trimmed))
+                } else {
+                    normalize_string(input, available, self)
+                }
+            })
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         if context.is_empty() {
@@ -772,20 +1056,32 @@ impl<'a> LoweringContext<'a> {
                 .collect();
         }
 
-        let prompt = if let Some(instruction) = &stage.instruction {
-            instruction.clone()
-        } else {
-            build_agent_prompt(agent, &stage.agent, &None)
-        };
+        let mut prompt = build_agent_prompt(agent, &stage.agent, &None, available, self)?;
+        if let Some(instruction) = &stage.instruction {
+            let normalized_instr = normalize_string(instruction.trim(), available, self)?;
+            if !normalized_instr.is_empty() {
+                prompt.push_str("\n\nStage instruction:\n");
+                prompt.push_str(&normalized_instr);
+            }
+        }
+        let (model_name, model_max_tokens, model_temperature) = agent_model_params(agent);
 
         steps.push(WorkflowStep {
             id: stage_id.clone(),
             name: format!("{} {}", capitalize(stage_kind), stage.agent),
             description: format!("Lowered SWL {} stage", stage_kind),
-            step_type: StepType::Llm { prompt, context },
+            step_type: StepType::Llm {
+                prompt,
+                context,
+                tools: agent.tools.clone(),
+                max_tokens: model_max_tokens,
+                temperature: model_temperature,
+                system_prompt: None,
+                model: Some(model_name),
+            },
             required: true,
             retry: RetryConfig::default(),
-            timeout_secs: Some(240),
+            timeout_secs: None,
             depends_on: pre_exits,
         });
 
@@ -795,9 +1091,8 @@ impl<'a> LoweringContext<'a> {
             self.outputs.insert(output_key.to_string());
         }
 
-        let doc_post_guards = self.guardrails_matching(|gt| {
-            matches!(gt, Some(GuardrailType::PostTool | GuardrailType::PostAgent))
-        });
+        let doc_post_guards =
+            self.guardrails_matching(|gt| matches!(gt, Some(GuardrailType::PostAgent)));
         exits = self.lower_guardrail_refs(&doc_post_guards, GuardTiming::Post, exits, steps);
 
         Ok(exits)
@@ -969,20 +1264,35 @@ impl<'a> LoweringContext<'a> {
     }
 }
 
+fn agent_model_params(agent: &AgentDefinition) -> (String, Option<usize>, Option<f32>) {
+    match &agent.model {
+        crate::swl::parser::ast::ModelSpec::Simple(name) => (name.clone(), None, None),
+        crate::swl::parser::ast::ModelSpec::Detailed(cfg) => (
+            cfg.name.clone(),
+            cfg.max_tokens.map(|v| v as usize),
+            cfg.temperature.map(|t| t as f32),
+        ),
+    }
+}
+
 fn build_agent_prompt(
     agent: &AgentDefinition,
     agent_name: &str,
     input: &Option<serde_yaml::Value>,
-) -> String {
+    available: &[String],
+    ctx: &mut LoweringContext<'_>,
+) -> Result<String> {
     let mut sections = Vec::new();
     sections.push(format!("SWL agent: {}", agent_name));
     sections.push(format!("Model: {}", agent.model.name()));
 
     if let Some(role) = &agent.role {
-        sections.push(format!("Role:\n{}", role.trim()));
+        let normalized_role = normalize_string(role.trim(), available, ctx)?;
+        sections.push(format!("Role:\n{}", normalized_role));
     }
     if let Some(instruction) = &agent.instruction {
-        sections.push(format!("Instruction:\n{}", instruction.trim()));
+        let normalized_instruction = normalize_string(instruction.trim(), available, ctx)?;
+        sections.push(format!("Instruction:\n{}", normalized_instruction));
     }
     if !agent.tools.is_empty() {
         sections.push(format!("Requested tools: {}", agent.tools.join(", ")));
@@ -993,7 +1303,7 @@ fn build_agent_prompt(
         sections.push("Execute the task and return only the task result.".to_string());
     }
 
-    sections.join("\n\n")
+    Ok(sections.join("\n\n"))
 }
 
 fn build_context_entries(
@@ -1150,7 +1460,10 @@ fn parse_agent_output_reference(expr: &str, doc: &SwlDocument) -> Option<String>
 }
 
 fn ensure_input_if_external(ctx: &mut LoweringContext<'_>, name: &str, available: &[String]) {
-    if available.contains(&name.to_string()) || ctx.inputs.contains_key(name) {
+    if available.contains(&name.to_string())
+        || ctx.known_step_vars.contains(name)
+        || ctx.inputs.contains_key(name)
+    {
         return;
     }
 
@@ -1188,6 +1501,7 @@ fn initial_available_vars(doc: &SwlDocument) -> Vec<String> {
             state
                 .fields
                 .iter()
+                .filter(|field| field.default.is_some())
                 .map(|field| field.name.clone())
                 .collect::<Vec<_>>()
         })

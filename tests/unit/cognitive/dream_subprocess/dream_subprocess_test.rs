@@ -31,8 +31,9 @@ async fn test_orient_phase() {
 #[tokio::test]
 async fn test_gather_phase_empty() {
     let files: Vec<PathBuf> = Vec::new();
-    let memories = gather_phase(&files, 5).await.unwrap();
+    let (memories, gather_errors) = gather_phase(&files, 5).await.unwrap();
     assert!(memories.is_empty());
+    assert!(gather_errors.is_empty());
 }
 
 #[tokio::test]
@@ -291,7 +292,8 @@ async fn test_gather_phase_parses_jsonl_and_md_and_skips_empty_json() {
     let files = orient_phase(dir.path()).await.unwrap();
     assert_eq!(files.len(), 2);
 
-    let memories = gather_phase(&files, 10).await.unwrap();
+    let (memories, gather_errors) = gather_phase(&files, 10).await.unwrap();
+    assert!(gather_errors.is_empty(), "{gather_errors:?}");
     assert_eq!(memories.len(), 2);
     assert!(memories.iter().any(|m| m.content == "JSONL memory entry"));
     assert!(memories
@@ -404,4 +406,290 @@ async fn test_autodream_timeout_and_kill_release_consolidation_lock() {
     // Calling kill() a second time on an already-stopped handle is a safe no-op.
     handle2.kill().await.unwrap();
     let _ = project;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn test_oversized_session_file_records_gather_error_and_preserves_watermarks() {
+    let _g = crate::test_support::ExecGuard::hold();
+    let project = tempdir().unwrap();
+    let memory_dir = tempdir().unwrap();
+    let sw_dir = project.path().join(".selfware");
+    tokio::fs::create_dir(&sw_dir).await.unwrap();
+
+    // Write a > 10 MiB (`MAX_SOURCE_READ_SIZE`) session file alongside a valid small one.
+    let oversized = vec![b'x'; crate::tools::file::MAX_SOURCE_READ_SIZE as usize + 1024];
+    tokio::fs::write(sw_dir.join("session_big.jsonl"), &oversized)
+        .await
+        .unwrap();
+    tokio::fs::write(
+        sw_dir.join("session_small.md"),
+        "- [2026-07-01] Valid fact from small session\n",
+    )
+    .await
+    .unwrap();
+
+    let dream_config = DreamConfig::new().with_base_dir(memory_dir.path());
+    let mut initial_state = DreamState::new();
+    initial_state.last_dream_timestamp = 1_700_000_000;
+    initial_state.sessions_since_last_dream = 6;
+    initial_state.dream_count = 3;
+    initial_state.save(&dream_config.state_path()).unwrap();
+
+    let server = crate::testing::mock_api::MockLlmServer::builder()
+        .with_response("## Facts (consolidated)\n- [2026-07-01] Valid fact from small session\n")
+        .build()
+        .await;
+    let auto_config = AutoDreamConfig::default()
+        .with_endpoint(format!("{}/v1", server.url()))
+        .with_model("mock-dream-model");
+
+    let result =
+        run_dream_consolidation(project.path(), "test_project", &auto_config, &dream_config)
+            .await
+            .unwrap();
+
+    assert!(
+        !result.success,
+        "skipping a > 10 MiB session file must set success == false (PA5): {result:?}"
+    );
+    assert!(
+        result.errors.iter().any(|e| e.starts_with("Gather:")),
+        "expected Gather error for oversized file: {:?}",
+        result.errors
+    );
+
+    let persisted = DreamState::load(&dream_config.state_path()).unwrap();
+    assert_eq!(persisted.last_dream_timestamp, 1_700_000_000);
+    assert_eq!(persisted.sessions_since_last_dream, 6);
+    assert_eq!(persisted.dream_count, 3);
+    server.stop().await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn test_consolidation_length_truncation_and_prose_only_zero_counters_and_keep_watermarks() {
+    let _g = crate::test_support::ExecGuard::hold();
+    for mode in ["length", "prose_only"] {
+        let project = tempdir().unwrap();
+        let memory_dir = tempdir().unwrap();
+        let sw_dir = project.path().join(".selfware");
+        tokio::fs::create_dir(&sw_dir).await.unwrap();
+        tokio::fs::write(
+            sw_dir.join("session_1.md"),
+            "- [2026-07-01] Important architectural decision\n",
+        )
+        .await
+        .unwrap();
+
+        let dream_config = DreamConfig::new().with_base_dir(memory_dir.path());
+        // Seed MEMORY.md with a stale fact (> 90 days old) to prove failed
+        // consolidation does NOT prune stale memories or report non-zero pruned count (PA5).
+        let mem_path = dream_config.memory_file_path("test_project");
+        std::fs::create_dir_all(mem_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &mem_path,
+            "# Project Memory\n\n## Facts (consolidated)\n- [2020-01-01] Ancient fact\n",
+        )
+        .unwrap();
+
+        let mut initial_state = DreamState::new();
+        initial_state.last_dream_timestamp = 42_000;
+        initial_state.sessions_since_last_dream = 5;
+        initial_state.dream_count = 1;
+        initial_state.save(&dream_config.state_path()).unwrap();
+
+        let server = if mode == "length" {
+            crate::testing::mock_api::MockLlmServer::builder()
+                .with_finished_response(
+                    "## Facts (consolidated)\n- [2026-07-01] Truncated mid-bullet",
+                    None,
+                    "length",
+                )
+                .build()
+                .await
+        } else {
+            crate::testing::mock_api::MockLlmServer::builder()
+                .with_response("Sorry, I cannot process this consolidation request right now.")
+                .build()
+                .await
+        };
+
+        let auto_config = AutoDreamConfig::default()
+            .with_endpoint(format!("{}/v1", server.url()))
+            .with_model("mock-dream-model");
+
+        let result =
+            run_dream_consolidation(project.path(), "test_project", &auto_config, &dream_config)
+                .await
+                .unwrap();
+
+        assert!(!result.success, "mode={mode}: {result:?}");
+        assert_eq!(
+            result.memories_consolidated, 0,
+            "mode={mode}: PA5 counter zeroed"
+        );
+        assert_eq!(
+            result.memories_pruned, 0,
+            "mode={mode}: PA5 pruned counter zeroed"
+        );
+        assert!(
+            result.errors.iter().any(|e| e.starts_with("Consolidate:")),
+            "mode={mode}: {:?}",
+            result.errors
+        );
+
+        // Existing stale memory was NOT pruned and watermarks did NOT advance.
+        let mem_after = std::fs::read_to_string(&mem_path).unwrap();
+        assert!(
+            mem_after.contains("Ancient fact"),
+            "mode={mode}: {mem_after}"
+        );
+        let persisted = DreamState::load(&dream_config.state_path()).unwrap();
+        assert_eq!(persisted.last_dream_timestamp, 42_000, "mode={mode}");
+        assert_eq!(persisted.sessions_since_last_dream, 5, "mode={mode}");
+        assert_eq!(persisted.dream_count, 1, "mode={mode}");
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn test_dream_gathers_all_sessions_parses_session_log_events_and_rejects_unrecognized_files()
+{
+    let _g = crate::test_support::ExecGuard::hold();
+    let project = tempdir().unwrap();
+    let memory_dir = tempdir().unwrap();
+    let session_logs = tempdir().unwrap();
+    let sw_sub = project.path().join(".selfware").join("session_logs");
+    tokio::fs::create_dir_all(&sw_sub).await.unwrap();
+
+    // Create 6 session files (> old cap of 5) across .selfware/session_logs and session_logs_dir,
+    // including real SessionLogEvent JSONL shapes (`event_type` + `input`/`result`).
+    for idx in 1..=5 {
+        tokio::fs::write(
+            sw_sub.join(format!("s_{idx}.md")),
+            format!("- [2026-07-0{idx}] Fact from session {idx}\n"),
+        )
+        .await
+        .unwrap();
+    }
+    tokio::fs::write(
+        session_logs.path().join("sess-6.jsonl"),
+        concat!(
+            "{\"timestamp\":\"2026-07-06T10:00:00Z\",\"session_id\":\"s6\",\"event_type\":\"session_start\"}\n",
+            "{\"timestamp\":\"2026-07-06T10:00:05Z\",\"session_id\":\"s6\",\"event_type\":\"task_end\",\"input\":\"Audit dream watermarks\",\"result\":\"Fixed gather cap\"}\n",
+            "{\"timestamp\":\"2026-07-06T10:00:10Z\",\"session_id\":\"s6\",\"event_type\":\"session_end\"}\n"
+        ),
+    )
+    .await
+    .unwrap();
+
+    let dream_config = DreamConfig::new()
+        .with_base_dir(memory_dir.path())
+        .with_session_logs_dir(session_logs.path());
+    let server = crate::testing::mock_api::MockLlmServer::builder()
+        .with_response("## Facts (consolidated)\n- [2026-07-06] Consolidated all 6 sessions\n")
+        .build()
+        .await;
+    let auto_config = AutoDreamConfig::default()
+        .with_endpoint(format!("{}/v1", server.url()))
+        .with_model("mock-dream-model");
+
+    let ok_res =
+        run_dream_consolidation(project.path(), "test_project", &auto_config, &dream_config)
+            .await
+            .unwrap();
+    assert!(ok_res.success, "{ok_res:?}");
+    let bodies = server.captured_request_bodies().await;
+    assert_eq!(bodies.len(), 1);
+    let body_str = bodies[0].to_string();
+    for idx in 1..=5 {
+        assert!(body_str.contains(&format!("Fact from session {idx}")));
+    }
+    assert!(body_str.contains("Audit dream watermarks"));
+    server.stop().await;
+
+    // Now test that gather_phase records an error when capped below session_files.len(),
+    // and that unrecognized JSONL objects withhold the dream clock and skip MEMORY.md pruning.
+    let (files, _) = orient_phase_detailed(project.path(), Some(session_logs.path()), 0)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 6);
+    let (_, capped_errs) = gather_phase(&files, 5).await.unwrap();
+    assert!(capped_errs
+        .iter()
+        .any(|e| e.contains("exceeded max_sessions cap")));
+
+    let bad_project = tempdir().unwrap();
+    let bad_mem_dir = tempdir().unwrap();
+    let bad_sw = bad_project.path().join(".selfware");
+    tokio::fs::create_dir_all(&bad_sw).await.unwrap();
+    tokio::fs::write(
+        bad_sw.join("session_bad.jsonl"),
+        "{\"unexpected_key\": 123}\n",
+    )
+    .await
+    .unwrap();
+
+    let bad_dream_cfg = DreamConfig::new().with_base_dir(bad_mem_dir.path());
+    let mem_path = bad_dream_cfg.memory_file_path("bad_proj");
+    std::fs::create_dir_all(mem_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mem_path,
+        "# Project Memory\n\n## Facts (consolidated)\n- [2020-01-01] Stale fact must survive failed dream\n",
+    )
+    .unwrap();
+    let mut st = DreamState::new();
+    st.last_dream_timestamp = 99_000;
+    st.sessions_since_last_dream = 5;
+    st.dream_count = 2;
+    st.save(&bad_dream_cfg.state_path()).unwrap();
+
+    let bad_res = run_dream_consolidation(
+        bad_project.path(),
+        "bad_proj",
+        &AutoDreamConfig::default(),
+        &bad_dream_cfg,
+    )
+    .await
+    .unwrap();
+    assert!(!bad_res.success, "{bad_res:?}");
+    assert_eq!(bad_res.memories_pruned, 0);
+    let after_st = DreamState::load(&bad_dream_cfg.state_path()).unwrap();
+    assert_eq!(after_st.sessions_since_last_dream, 5);
+    assert_eq!(after_st.last_dream_timestamp, 99_000);
+    assert!(std::fs::read_to_string(&mem_path)
+        .unwrap()
+        .contains("Stale fact must survive failed dream"));
+
+    // Known SessionLogEvents carrying only `arguments` or `details` are extracted with secret
+    // redaction, while empty `null` / `{}` / `[]` payloads stay ignored (`Ok(None)`).
+    let ev_dir = tempdir().unwrap();
+    let ev_file = ev_dir.path().join("events.jsonl");
+    tokio::fs::write(
+        &ev_file,
+        concat!(
+            "{\"timestamp\":\"2026-07-07T01:00:00Z\",\"event_type\":\"session_start\",\"arguments\":\"{}\",\"details\":null}\n",
+            "{\"timestamp\":\"2026-07-07T01:00:01Z\",\"event_type\":\"tool_call\",\"tool_name\":\"file_write\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\",\\\"token\\\":\\\"sk-secretkey1234567890abcdef\\\"}\"}\n",
+            "{\"timestamp\":\"2026-07-07T01:00:02Z\",\"event_type\":\"context_compression\",\"details\":{\"strategy\":\"micro_compact\",\"after_tokens\":4096}}\n"
+        ),
+    )
+    .await
+    .unwrap();
+
+    let (ev_memories, ev_errs) = gather_phase(&[ev_file], 10).await.unwrap();
+    assert!(ev_errs.is_empty(), "{ev_errs:?}");
+    assert_eq!(ev_memories.len(), 2);
+    assert!(ev_memories[0].content.contains("[tool_call:file_write]"));
+    assert!(ev_memories[0].content.contains("src/lib.rs"));
+    assert!(
+        !ev_memories[0]
+            .content
+            .contains("sk-secretkey1234567890abcdef"),
+        "secrets in session arguments must be redacted: {}",
+        ev_memories[0].content
+    );
+    assert!(ev_memories[1].content.contains("[context_compression]"));
+    assert!(ev_memories[1].content.contains("micro_compact"));
 }

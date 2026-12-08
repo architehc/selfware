@@ -80,7 +80,7 @@ pub struct EvolveServer {
     fit_budget: FitBudget,
     last_fit: Arc<RwLock<Option<FitOutcome>>>,
     envelope: Arc<RwLock<Option<ContextEnvelope>>>,
-    evidence_char_budget: usize,
+    evidence_token_budget: usize,
     session_token: Arc<String>,
     write_lock: Arc<AsyncMutex<()>>,
     analysis_lock: Arc<AsyncMutex<()>>,
@@ -139,11 +139,23 @@ impl EvolveServer {
                 config.context_fit_ratio
             );
         }
-        let fit_budget = FitBudget::new(
-            config.context_length,
-            config.max_tokens,
-            config.context_fit_ratio,
-        );
+        let review_overhead_tokens = compute_review_framing_overhead_tokens();
+        let fit_budget = if !config.sources.is_empty()
+            && !crate::config::unpack::provenance_is_user_set(config, "context_fit_ratio")
+        {
+            FitBudget::from_measured_overhead(
+                config.context_length,
+                config.max_tokens,
+                review_overhead_tokens,
+                None,
+            )
+        } else {
+            FitBudget::new(
+                config.context_length,
+                config.max_tokens,
+                config.context_fit_ratio,
+            )
+        };
         let mut composer = ContextComposer::with_root(graph.clone(), &project_root);
         let (initial_mode, initial_fit) = fit_mode(&requested, &graph, &project_root, &fit_budget);
         composer.set_mode(initial_mode);
@@ -151,13 +163,15 @@ impl EvolveServer {
             .ok()
             .and_then(|url| url.host_str().map(str::to_string))
             .unwrap_or_else(|| "configured endpoint".to_string());
-        let output_reserve = config.max_tokens.min(config.context_length / 4);
-        let evidence_char_budget = config
+        let review_max_tokens = config
+            .max_tokens
+            .max(super::assistant::REVIEW_MIN_COMPLETION_TOKENS)
+            .min((config.context_length / 2).max(256));
+        let evidence_token_budget = config
             .context_length
-            .saturating_sub(output_reserve)
-            .saturating_sub(16_384)
-            .saturating_mul(2)
-            .clamp(32_000, 2_000_000);
+            .saturating_sub(review_max_tokens)
+            .saturating_sub(review_overhead_tokens)
+            .max(256);
 
         let concept_index = super::ConceptIndex::build(project_root.join("src"))
             .unwrap_or_else(|_| super::ConceptIndex::empty());
@@ -185,7 +199,7 @@ impl EvolveServer {
             fit_budget,
             last_fit: Arc::new(RwLock::new(initial_fit)),
             envelope: Arc::new(RwLock::new(None)),
-            evidence_char_budget,
+            evidence_token_budget,
             session_token: Arc::new(uuid::Uuid::new_v4().to_string()),
             write_lock: Arc::new(AsyncMutex::new(())),
             analysis_lock: Arc::new(AsyncMutex::new(())),
@@ -195,7 +209,10 @@ impl EvolveServer {
             speech: speech::SpeechBridge::from_env()?,
             friction: friction::FrictionFeed::default(),
         };
-        server.rebuild_envelope()?;
+        let initial_envelope = server.rebuild_envelope()?;
+        if matches!(server.requested_mode()?, RequestedMode::Fixed(_)) {
+            validate_pinned_envelope(&initial_envelope, server.fit_budget.usable())?;
+        }
         Ok(server)
     }
 
@@ -441,15 +458,7 @@ impl EvolveServer {
         let read_root = root.clone();
         let envelope =
             build_envelope_with_root(&graph, &mode, &included, &revision, &root, move |rel| {
-                let rel_path = Path::new(rel);
-                if rel_path.is_absolute()
-                    || !rel_path
-                        .components()
-                        .all(|c| matches!(c, std::path::Component::Normal(_)))
-                {
-                    return None;
-                }
-                super::graph::read_broad_discovery_utf8(&read_root.join(rel_path)).ok()
+                read_envelope_source_under_root(&read_root, rel)
             });
         *self
             .envelope
@@ -468,7 +477,7 @@ impl EvolveServer {
             .graph
             .write()
             .map_err(|_| anyhow::anyhow!("graph lock poisoned"))? = refreshed.clone();
-        let requested = self.requested_mode()?;
+        let mut requested = self.requested_mode()?;
         let mut current = self
             .composer
             .write()
@@ -483,12 +492,41 @@ impl EvolveServer {
         };
         let mut composer =
             ContextComposer::with_root(refreshed.clone(), self.project_root.as_ref());
-        let (mode, outcome) =
+        let (mode, mut outcome) =
             fit_mode(&requested, &refreshed, &self.project_root, &self.fit_budget);
         if let Some(ids) = custom_selection {
             composer.set_custom(ids);
         } else {
             composer.set_mode(mode);
+        }
+        if matches!(requested, RequestedMode::Fixed(_)) {
+            let root = self.project_root.as_ref().clone();
+            let read_root = root.clone();
+            let candidate = build_envelope_with_root(
+                &refreshed,
+                composer.mode(),
+                &composer.included_nodes(),
+                &revision,
+                &root,
+                move |rel| read_envelope_source_under_root(&read_root, rel),
+            );
+            if let Err(err) = validate_pinned_envelope(&candidate, self.fit_budget.usable()) {
+                tracing::warn!(
+                    "refresh_graph: pinned context mode '{}' no longer valid ({err:#}); falling back to auto",
+                    candidate.mode.name()
+                );
+                requested = RequestedMode::Auto;
+                let (auto_mode, auto_outcome) =
+                    fit_mode(&requested, &refreshed, &self.project_root, &self.fit_budget);
+                composer =
+                    ContextComposer::with_root(refreshed.clone(), self.project_root.as_ref());
+                composer.set_mode(auto_mode);
+                outcome = auto_outcome;
+                *self
+                    .requested_mode
+                    .write()
+                    .map_err(|_| anyhow::anyhow!("context lock poisoned"))? = RequestedMode::Auto;
+            }
         }
         *current = composer;
         drop(current);
@@ -497,6 +535,43 @@ impl EvolveServer {
         self.save_graph()?;
         Ok(revision)
     }
+}
+
+fn read_envelope_source_under_root(read_root: &Path, raw_path: &str) -> Option<String> {
+    let raw = Path::new(raw_path);
+    let rel_path = if raw.is_absolute() {
+        raw.strip_prefix(read_root).ok()?
+    } else {
+        raw
+    };
+    if rel_path.as_os_str().is_empty()
+        || !rel_path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    super::graph::read_broad_discovery_utf8(&read_root.join(rel_path)).ok()
+}
+
+fn validate_pinned_envelope(envelope: &ContextEnvelope, budget: usize) -> Result<()> {
+    if !envelope.is_complete() {
+        anyhow::bail!(
+            "pinned context mode '{}' has an incomplete envelope (omitted_nodes={}, had_unreadable_nodes={})",
+            envelope.mode.name(),
+            envelope.omitted_nodes,
+            envelope.had_unreadable_nodes
+        );
+    }
+    if envelope.total_tokens > budget {
+        anyhow::bail!(
+            "pinned context mode '{}' exceeds usable context budget ({} > {} tokens)",
+            envelope.mode.name(),
+            envelope.total_tokens,
+            budget
+        );
+    }
+    Ok(())
 }
 
 /// Resolve a requested mode against the current graph. `Auto` measures the
@@ -563,19 +638,19 @@ fn reject_over_budget(
         &composer.included_nodes(),
         &revision,
         &root,
-        move |rel| {
-            let rel_path = Path::new(rel);
-            if rel_path.is_absolute()
-                || !rel_path
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))
-            {
-                return None;
-            }
-            super::graph::read_broad_discovery_utf8(&read_root.join(rel_path)).ok()
-        },
+        move |rel| read_envelope_source_under_root(&read_root, rel),
     );
     let budget = server.fit_budget.usable();
+    if !candidate.is_complete() {
+        return Err(unprocessable(json!({
+            "error": "context_incomplete",
+            "mode": candidate.mode.name(),
+            "omitted_nodes": candidate.omitted_nodes,
+            "had_unreadable_nodes": candidate.had_unreadable_nodes,
+            "measured_tokens": candidate.total_tokens,
+            "budget_tokens": budget,
+        })));
+    }
     if candidate.total_tokens > budget {
         return Err(unprocessable(json!({
             "error": "context_over_budget",
@@ -630,6 +705,7 @@ async fn workspace_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult
     let context_value = context_json(
         &context,
         server.context_length,
+        server.fit_budget.usable(),
         &server.requested_mode().map_err(internal_error)?,
         fit.as_ref(),
         envelope.as_ref(),
@@ -673,10 +749,13 @@ async fn context_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult<J
     let summary = server.context_summary().map_err(internal_error)?;
     let fit = server.last_fit().map_err(internal_error)?;
     let envelope = server.cached_envelope().map_err(internal_error)?;
+    let requested = server.requested_mode().map_err(internal_error)?;
+    let usable_budget = server.fit_budget.usable();
     let mut value = context_json(
         &summary,
         server.context_length,
-        &server.requested_mode().map_err(internal_error)?,
+        usable_budget,
+        &requested,
         fit.as_ref(),
         envelope.as_ref(),
     )
@@ -686,22 +765,37 @@ async fn context_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult<J
     if matches!(summary.mode, ContextMode::Map) {
         let graph = server.graph_snapshot().map_err(internal_error)?;
         let root = server.project_root.as_ref().clone();
-        let map_tokens =
-            tokio::task::spawn_blocking(move || super::build_map(&graph, &root).map_tokens)
-                .await
-                .map_err(join_error)?;
+        let map = tokio::task::spawn_blocking(move || super::build_map(&graph, &root))
+            .await
+            .map_err(join_error)?;
+        let env_complete =
+            envelope.as_ref().is_none_or(ContextEnvelope::is_complete) && !map.had_unreadable_nodes;
+        let ceiling = match requested {
+            RequestedMode::Fixed(_) => usable_budget.min(server.context_length),
+            RequestedMode::Auto => server.context_length,
+        };
         if let Some(obj) = value.as_object_mut() {
-            obj.insert("estimated_tokens".into(), json!(map_tokens));
+            obj.insert("estimated_tokens".into(), json!(map.map_tokens));
+            obj.insert("envelope_complete".into(), json!(env_complete));
+            obj.insert(
+                "envelope_had_unreadable_nodes".into(),
+                json!(
+                    envelope
+                        .as_ref()
+                        .is_some_and(|env| env.had_unreadable_nodes)
+                        || map.had_unreadable_nodes
+                ),
+            );
             obj.insert(
                 "fits_context_window".into(),
-                json!(!summary.used_fallback && map_tokens <= server.context_length),
+                json!(!summary.used_fallback && env_complete && map.map_tokens <= ceiling),
             );
             obj.insert(
                 "overflow_tokens".into(),
-                json!(map_tokens.saturating_sub(server.context_length)),
+                json!(map.map_tokens.saturating_sub(ceiling)),
             );
             if let Some(prod) = obj.get_mut("production").and_then(|p| p.as_object_mut()) {
-                prod.insert("tokens".into(), json!(map_tokens));
+                prod.insert("tokens".into(), json!(map.map_tokens));
             }
         }
     }
@@ -1220,7 +1314,7 @@ async fn context_sizes_handler(State(server): State<Arc<EvolveServer>>) -> ApiRe
             mode: "map".to_string(),
             nodes: map.components,
             tokens: map.map_tokens,
-            used_fallback: false,
+            used_fallback: map.had_unreadable_nodes,
         },
     );
     let used_fallback = sizes.iter().any(|size| size.used_fallback);
@@ -1481,6 +1575,7 @@ async fn context_mode_handler(
         context_json(
             &summary,
             server.context_length,
+            server.fit_budget.usable(),
             &requested,
             fit.as_ref(),
             Some(&envelope),
@@ -1543,6 +1638,7 @@ async fn context_custom_handler(
         context_json(
             &summary,
             server.context_length,
+            server.fit_budget.usable(),
             &requested,
             fit.as_ref(),
             Some(&envelope),
@@ -1554,6 +1650,7 @@ async fn context_custom_handler(
 fn context_json(
     summary: &super::ContextSummary,
     context_length: usize,
+    usable_budget: usize,
     requested: &RequestedMode,
     auto_fit: Option<&FitOutcome>,
     envelope: Option<&ContextEnvelope>,
@@ -1572,19 +1669,41 @@ fn context_json(
             _ => Value::Null,
         };
         object.insert("auto_fit".to_string(), fit_value);
-        let (env_tokens, env_hash) = match envelope {
-            Some(env) => (json!(env.total_tokens), json!(env.content_hash)),
-            None => (Value::Null, Value::Null),
-        };
+        let (env_tokens, env_hash, env_complete, env_omitted, env_unreadable, effective_tokens) =
+            match envelope {
+                Some(env) => (
+                    json!(env.total_tokens),
+                    json!(env.content_hash),
+                    env.is_complete(),
+                    json!(env.omitted_nodes),
+                    json!(env.had_unreadable_nodes),
+                    summary.estimated_tokens.max(env.total_tokens),
+                ),
+                None => (
+                    Value::Null,
+                    Value::Null,
+                    true,
+                    json!(0),
+                    json!(false),
+                    summary.estimated_tokens,
+                ),
+            };
         object.insert("envelope_tokens".to_string(), env_tokens);
         object.insert("envelope_hash".to_string(), env_hash);
+        object.insert("envelope_complete".to_string(), json!(env_complete));
+        object.insert("envelope_omitted_nodes".to_string(), env_omitted);
+        object.insert("envelope_had_unreadable_nodes".to_string(), env_unreadable);
+        let budget_ceiling = match requested {
+            RequestedMode::Fixed(_) => usable_budget.min(context_length),
+            RequestedMode::Auto => context_length,
+        };
         object.insert(
             "fits_context_window".to_string(),
-            json!(!summary.used_fallback && summary.estimated_tokens <= context_length),
+            json!(!summary.used_fallback && env_complete && effective_tokens <= budget_ceiling),
         );
         object.insert(
             "overflow_tokens".to_string(),
-            json!(summary.estimated_tokens.saturating_sub(context_length)),
+            json!(effective_tokens.saturating_sub(budget_ceiling)),
         );
     }
     Ok(value)
@@ -2032,6 +2151,11 @@ async fn assistant_evidence_preview_handler(
         .iter()
         .map(|item| item.excerpt.len())
         .sum::<usize>();
+    let evidence_tokens = selection
+        .evidence
+        .iter()
+        .map(chunk_token_cost)
+        .sum::<usize>();
     let manifest = selection
         .evidence
         .iter()
@@ -2042,7 +2166,8 @@ async fn assistant_evidence_preview_handler(
                 "start_line": item.start_line,
                 "end_line": item.end_line,
                 "content_hash": item.content_hash,
-                "excerpt_chars": item.excerpt.len()
+                "excerpt_chars": item.excerpt.len(),
+                "excerpt_tokens": crate::token_count::estimate_content_tokens(&item.excerpt),
             })
         })
         .collect::<Vec<_>>();
@@ -2065,7 +2190,9 @@ async fn assistant_evidence_preview_handler(
         "evidence_files": selection.evidence_files,
         "evidence_chunks": selection.evidence.len(),
         "evidence_chars": evidence_chars,
-        "evidence_char_budget": server.evidence_char_budget,
+        "evidence_tokens": evidence_tokens,
+        "evidence_token_budget": server.evidence_token_budget,
+        "truncated": !selection.complete,
         "evidence_complete": selection.complete,
         "omitted_files": selection.omitted_files,
         "read_failures": selection.read_failures,
@@ -2239,7 +2366,8 @@ async fn run_review_job(
                 "partition_failures": selection.partition_failures,
                 "excluded_test_ranges": selection.excluded_test_ranges,
                 "excluded_test_lines": selection.excluded_test_lines,
-                "evidence_char_budget": server.evidence_char_budget,
+                "evidence_token_budget": server.evidence_token_budget,
+                "truncated": !selection.complete,
                 "evidence_complete": selection.complete
             }
         }),
@@ -2322,13 +2450,39 @@ async fn assistant_task_handler(
     let compact = body.compact;
     let orient = body.orient;
     let include_map = body.include_map;
+    let question_tokens = crate::token_count::estimate_content_tokens(&body.question);
+    let evidence_token_budget = server.evidence_token_budget;
 
-    let (selected, mut evidence, complete, orientation) =
+    let (selected, mut evidence, complete, orientation, effective_include_map) =
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             // Whole-tree navigation context (taxonomy + optional component map),
-            // built once and shared as non-citeable background for the review.
-            let orientation =
+            // bounded against the measured window so a ~28K map never starves
+            // or overflows a smaller model context window.
+            let mut used_include_map = include_map;
+            let mut orientation =
                 orient.then(|| super::workspace_orientation(&graph, &root, include_map));
+            if let Some(ref text) = orientation {
+                if crate::token_count::estimate_content_tokens(text) > evidence_token_budget / 2
+                    && include_map
+                {
+                    used_include_map = false;
+                    orientation = Some(super::workspace_orientation(&graph, &root, false));
+                }
+            }
+            if let Some(ref text) = orientation {
+                if crate::token_count::estimate_content_tokens(text) > evidence_token_budget / 2 {
+                    orientation = None;
+                }
+            }
+            let orient_tokens = orientation
+                .as_deref()
+                .map(crate::token_count::estimate_content_tokens)
+                .unwrap_or(0);
+            let remaining_budget = evidence_token_budget
+                .saturating_sub(orient_tokens)
+                .saturating_sub(question_tokens)
+                .max(128);
+
             let selection = super::select_context(kind, &target, &graph, &root)?;
             let mut files = selection.files;
             // Seeds first, then findings, then dependents/dependencies.
@@ -2341,6 +2495,7 @@ async fn assistant_task_handler(
             let mut evidence = Vec::new();
             let mut complete = files.len() <= max_files;
             let mut used = Vec::new();
+            let mut used_tokens = 0usize;
             for file in files.into_iter().take(max_files) {
                 let Ok(doc) = ide.read_document(&file.path) else {
                     // A selected file that can't be read means the evidence is
@@ -2357,10 +2512,36 @@ async fn assistant_task_handler(
                 };
                 let (ev, is_complete) = evidence_from_document(&doc.path, &content, &doc.hash, 120);
                 complete &= is_complete;
-                evidence.extend(ev);
-                used.push(file);
+                let mut file_included = false;
+                for chunk in ev {
+                    let cost = chunk_token_cost(&chunk);
+                    if used_tokens.saturating_add(cost) <= remaining_budget {
+                        used_tokens += cost;
+                        evidence.push(chunk);
+                        file_included = true;
+                    } else if evidence.is_empty() {
+                        if let Some(sliced) = slice_chunk_to_token_budget(
+                            chunk,
+                            remaining_budget.saturating_sub(used_tokens),
+                        ) {
+                            used_tokens += chunk_token_cost(&sliced);
+                            evidence.push(sliced);
+                            file_included = true;
+                        }
+                        complete = false;
+                        break;
+                    } else {
+                        complete = false;
+                        break;
+                    }
+                }
+                if file_included {
+                    used.push(file);
+                } else {
+                    complete = false;
+                }
             }
-            Ok((used, evidence, complete, orientation))
+            Ok((used, evidence, complete, orientation, used_include_map))
         })
         .await
         .map_err(internal_error)?
@@ -2372,6 +2553,7 @@ async fn assistant_task_handler(
         ));
     }
     renumber_evidence(&mut evidence);
+    let evidence_tokens: usize = evidence.iter().map(chunk_token_cost).sum();
     let orientation_tokens = orientation
         .as_deref()
         .map(crate::token_count::estimate_content_tokens)
@@ -2388,9 +2570,12 @@ async fn assistant_task_handler(
         "target": body.target,
         "content_hash": Value::Null,
         "selected_files": selected,
+        "evidence_tokens": evidence_tokens,
+        "evidence_token_budget": server.evidence_token_budget,
+        "truncated": !complete,
         "orientation": {
             "enabled": orientation.is_some(),
-            "included_map": orientation.is_some() && include_map,
+            "included_map": orientation.is_some() && effective_include_map,
             "tokens": orientation_tokens,
         },
         "review": review,
@@ -2632,13 +2817,25 @@ async fn evolve_pair_suggest_handler(
             .await
             .map_err(join_error)?
     };
-    let context = super::assistant::redact_secrets(&raw_context);
+    let full_context = super::assistant::redact_secrets(&raw_context);
+    let suggest_overhead = crate::token_count::estimate_content_tokens(super::SUGGEST_SYSTEM)
+        .saturating_add(crate::token_count::estimate_content_tokens(
+            &super::suggest_prompt(""),
+        ))
+        .saturating_add(128);
+    let pair_token_budget = server
+        .evidence_token_budget
+        .saturating_sub(suggest_overhead)
+        .max(128);
+    let (context, truncated) = slice_text_to_token_budget(&full_context, pair_token_budget);
     let context_tokens = crate::token_count::estimate_content_tokens(&context);
 
     if body.dry_run {
         return Ok(Json(json!({
             "pair": pair,
             "context_tokens": context_tokens,
+            "context_token_budget": pair_token_budget,
+            "truncated": truncated,
             "context": context,
             "dry_run": true,
         })));
@@ -2660,6 +2857,8 @@ async fn evolve_pair_suggest_handler(
         "model": model,
         "usage": usage,
         "context_tokens": context_tokens,
+        "context_token_budget": pair_token_budget,
+        "truncated": truncated,
         "suggestions": suggestions,
         "raw": text,
     })))
@@ -2740,6 +2939,62 @@ fn revalidate_document_hash(server: &EvolveServer, path: &str, expected: &str) -
     validate_expected_document_hash(expected, &current.hash)
 }
 
+fn compute_review_framing_overhead_tokens() -> usize {
+    const SYSTEM_SCHEMA_PROMPT: &str = "You are a code-review engine. Use only the supplied evidence for claims. A `Workspace orientation` section may precede the question: it is a non-citeable map of the codebase's architecture and public symbols, for navigation only — never cite it, and ground every claim in a supplied evidence ID. Return one JSON object and no markdown. Schema: {\"claims\":[{\"text\":string,\"evidence_ids\":[string]}],\"recommendations\":[{\"title\":string,\"rationale\":string,\"evidence_ids\":[string],\"hops\":[{\"order\":number,\"action\":string,\"target\":string,\"evidence_ids\":[string],\"verification\":string}]}]}. Every item and hop must cite at least one supplied evidence ID. Every recommendation must contain at least two valid action hops numbered contiguously from 1. If evidence is insufficient, omit the item.";
+    crate::token_count::estimate_content_tokens(SYSTEM_SCHEMA_PROMPT).saturating_add(512)
+}
+
+fn chunk_token_cost(chunk: &super::assistant::GroundingEvidence) -> usize {
+    crate::token_count::estimate_content_tokens(&chunk.excerpt)
+        .saturating_add(crate::token_count::estimate_content_tokens(&chunk.path))
+        .saturating_add(24)
+}
+
+fn slice_text_to_token_budget(text: &str, token_budget: usize) -> (String, bool) {
+    if crate::token_count::estimate_content_tokens(text) <= token_budget {
+        return (text.to_string(), false);
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() || token_budget == 0 {
+        return (String::new(), !text.is_empty());
+    }
+    let mut lo = 0usize;
+    let mut hi = lines.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let candidate = lines[..mid].join("\n");
+        if crate::token_count::estimate_content_tokens(&candidate) <= token_budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        (String::new(), true)
+    } else {
+        (lines[..lo].join("\n"), true)
+    }
+}
+
+fn slice_chunk_to_token_budget(
+    mut chunk: super::assistant::GroundingEvidence,
+    token_budget: usize,
+) -> Option<super::assistant::GroundingEvidence> {
+    let meta_cost = crate::token_count::estimate_content_tokens(&chunk.path).saturating_add(24);
+    if token_budget <= meta_cost {
+        return None;
+    }
+    let excerpt_budget = token_budget - meta_cost;
+    let (sliced, _) = slice_text_to_token_budget(&chunk.excerpt, excerpt_budget);
+    let kept_lines = sliced.lines().count();
+    if kept_lines == 0 {
+        return None;
+    }
+    chunk.end_line = chunk.start_line + kept_lines - 1;
+    chunk.excerpt = sliced;
+    Some(chunk)
+}
+
 fn select_review_evidence(
     server: &EvolveServer,
     context: &super::ContextSummary,
@@ -2774,7 +3029,7 @@ fn select_review_evidence(
                 Vec::new()
             };
         let excluded_test_ranges = excluded_ranges.len();
-        let (mut evidence, chunk_complete, excluded_test_lines) =
+        let (raw_chunks, chunk_complete, excluded_test_lines) =
             evidence_from_document_excluding_ranges(
                 &selected.path,
                 &selected.content,
@@ -2782,10 +3037,32 @@ fn select_review_evidence(
                 800,
                 &excluded_ranges,
             );
+        let mut evidence = Vec::new();
+        let mut used_tokens = 0usize;
+        let mut budget_complete = true;
+        for chunk in raw_chunks {
+            let cost = chunk_token_cost(&chunk);
+            if used_tokens.saturating_add(cost) <= server.evidence_token_budget {
+                used_tokens += cost;
+                evidence.push(chunk);
+            } else if evidence.is_empty() {
+                if let Some(sliced) = slice_chunk_to_token_budget(
+                    chunk,
+                    server.evidence_token_budget.saturating_sub(used_tokens),
+                ) {
+                    evidence.push(sliced);
+                }
+                budget_complete = false;
+                break;
+            } else {
+                budget_complete = false;
+                break;
+            }
+        }
         renumber_evidence(&mut evidence);
         return Ok(EvidenceSelection {
             evidence,
-            complete: complete && chunk_complete,
+            complete: complete && chunk_complete && budget_complete,
             candidate_files: 1,
             evidence_files: 1,
             omitted_files: Vec::new(),
@@ -2928,7 +3205,7 @@ fn select_review_evidence(
     let candidate_files = documents.len() + read_failures.len();
     let mut evidence = Vec::new();
     let mut evidence_files = 0usize;
-    let mut used_chars = 0usize;
+    let mut used_tokens = 0usize;
     let mut omitted_files = Vec::new();
     let mut complete = read_failures.is_empty();
     let mut partition_failures = Vec::new();
@@ -2962,20 +3239,32 @@ fn select_review_evidence(
         excluded_test_lines += document_excluded_lines;
         let chunk_count = chunks.len();
         let mut included_chunks = 0usize;
+        let mut sliced_partial = false;
         for chunk in chunks {
-            let chunk_chars = chunk.excerpt.len();
-            if used_chars.saturating_add(chunk_chars) > server.evidence_char_budget {
+            let chunk_tokens = chunk_token_cost(&chunk);
+            if used_tokens.saturating_add(chunk_tokens) > server.evidence_token_budget {
+                if evidence.is_empty() {
+                    if let Some(sliced) = slice_chunk_to_token_budget(
+                        chunk,
+                        server.evidence_token_budget.saturating_sub(used_tokens),
+                    ) {
+                        used_tokens += chunk_token_cost(&sliced);
+                        included_chunks += 1;
+                        sliced_partial = true;
+                        evidence.push(sliced);
+                    }
+                }
                 complete = false;
                 break;
             }
-            used_chars += chunk_chars;
+            used_tokens += chunk_tokens;
             included_chunks += 1;
             evidence.push(chunk);
         }
         if included_chunks > 0 {
             evidence_files += 1;
         }
-        if !document_complete || included_chunks < chunk_count {
+        if !document_complete || included_chunks < chunk_count || sliced_partial {
             complete = false;
             omitted_files.push(document.path);
         }

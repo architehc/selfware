@@ -395,3 +395,48 @@ fn sync_chat_dir_succeeds_for_valid_dir_and_errors_for_missing_dir() {
         );
     }
 }
+
+#[test]
+fn encrypted_save_verifies_read_back_decryption_and_rejects_corrupt_on_disk_bytes() {
+    let (store, _dir) = test_store();
+    let mgr = EncryptionManager::new_for_test("chat-store-readback-secret");
+    let messages = vec![
+        Message::system("system secret".to_string()),
+        Message::user("hello encrypted world".to_string()),
+    ];
+
+    let status = store
+        .save_with_encryption("enc-chat", &messages, "gpt-test", Some(&mgr))
+        .expect("encrypted save with matching read-back decryption must succeed");
+    assert_eq!(status, ChatSaveStatus::Encrypted);
+
+    let path = store.chat_path("enc-chat");
+    let raw_bytes = std::fs::read(&path).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&raw_bytes).contains("hello encrypted world"),
+        "persisted chat file must be ciphertext on disk"
+    );
+
+    let loaded = store
+        .load_with_encryption("enc-chat", Some(&mgr))
+        .expect("encrypted chat must load cleanly");
+    assert_eq!(loaded.name, "enc-chat");
+    assert_eq!(loaded.messages.len(), 2);
+
+    // Wrong key or tampered ciphertext fails verify_encrypted_chat_on_disk.
+    let other_mgr = EncryptionManager::new_for_test("wrong-password");
+    assert!(
+        super::verify_encrypted_chat_on_disk(&path, &other_mgr, b"{}").is_err(),
+        "decryption failure must reject read-back verification"
+    );
+    assert!(
+        super::verify_encrypted_chat_on_disk(&path, &mgr, b"{\"mismatched\":true}").is_err(),
+        "decrypted plaintext mismatch must reject read-back verification"
+    );
+
+    std::fs::write(&path, b"corrupt-not-ciphertext").unwrap();
+    assert!(
+        super::verify_encrypted_chat_on_disk(&path, &mgr, b"{}").is_err(),
+        "corrupt on-disk bytes must reject read-back verification"
+    );
+}

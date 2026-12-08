@@ -1,9 +1,8 @@
 use super::*;
-use crate::swl::parser::parse_document;
 
 #[test]
 fn check_codegen_compatibility_accepts_rust_reduce_blocks() {
-    let doc = parse_document(
+    let doc: crate::swl::SwlDocument = serde_yaml::from_str(
         r#"
 version: "2.0"
 name: review
@@ -28,7 +27,7 @@ workflows:
 
 #[test]
 fn check_codegen_compatibility_flags_python_reduce_blocks() {
-    let doc = parse_document(
+    let doc: crate::swl::SwlDocument = serde_yaml::from_str(
         r#"
 version: "2.0"
 name: review

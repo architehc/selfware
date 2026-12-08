@@ -2338,3 +2338,314 @@ async fn test_resources_read_refuses_private_discovery_trees_and_symlinks() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_project_files_resource_reports_depth_and_count_truncation() {
+    let root = tempfile::tempdir().unwrap();
+    // Depth 9 file: root/d1/d2/d3/d4/d5/d6/d7/d8/deep.rs (depth 9 > max_depth 8)
+    let deep_dir = root.path().join("d1/d2/d3/d4/d5/d6/d7/d8");
+    std::fs::create_dir_all(&deep_dir).unwrap();
+    std::fs::write(deep_dir.join("deep.rs"), "pub fn deep() {}\n").unwrap();
+    std::fs::write(root.path().join("top.rs"), "pub fn top() {}\n").unwrap();
+
+    let server = McpServer::with_project_root_and_safety_config(
+        root.path().to_path_buf(),
+        crate::config::SafetyConfig {
+            allowed_paths: vec!["/**".to_string()],
+            ..crate::config::SafetyConfig::default()
+        },
+    );
+    initialize_server(&server).await;
+
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: Some(Value::from(201)),
+        method: "resources/read".to_string(),
+        params: Some(serde_json::json!({"uri": "selfware://project/files"})),
+    };
+    let resp = server.handle_request(&req).await.unwrap();
+    let text = resp.result.unwrap()["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let payload: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(payload["truncated"], true);
+    assert_eq!(payload["max_depth"], 8);
+    assert_eq!(payload["max_files"], 10_000);
+    assert_eq!(payload["stop_reason"], "max_depth");
+    assert_eq!(payload["total_returned"], 1);
+
+    let count_capped = server.list_project_files_with_limits(16, 1);
+    assert!(count_capped.truncated);
+    assert_eq!(count_capped.total_returned, 1);
+    assert_eq!(count_capped.stop_reason.as_deref(), Some("max_files"));
+}
+
+#[tokio::test]
+async fn test_project_structure_resource_appends_truncation_footer_on_depth_or_entry_cap() {
+    let root = tempfile::tempdir().unwrap();
+    let deep_dir = root.path().join("a/b/c/d");
+    std::fs::create_dir_all(&deep_dir).unwrap();
+    std::fs::write(deep_dir.join("leaf.rs"), "pub fn leaf() {}\n").unwrap();
+
+    let server = McpServer::with_project_root_and_safety_config(
+        root.path().to_path_buf(),
+        crate::config::SafetyConfig {
+            allowed_paths: vec!["/**".to_string()],
+            ..crate::config::SafetyConfig::default()
+        },
+    );
+    initialize_server(&server).await;
+
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: Some(Value::from(202)),
+        method: "resources/read".to_string(),
+        params: Some(serde_json::json!({"uri": "selfware://project/structure"})),
+    };
+    let resp = server.handle_request(&req).await.unwrap();
+    let tree = resp.result.unwrap()["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        tree.contains("... [truncated: omitted 2 entries (max_depth=4, max_entries=2000)]"),
+        "expected truncation footer for depth-cut subtree, got:\n{tree}"
+    );
+
+    let entry_capped = server.build_directory_tree_with_limits(root.path(), 0, 10, 2);
+    assert!(
+        entry_capped.contains("... [truncated: omitted ")
+            && entry_capped.contains("(max_depth=10, max_entries=2)]"),
+        "expected entry-cap truncation footer, got:\n{entry_capped}"
+    );
+}
+
+#[test]
+fn test_project_structure_reports_capped_omitted_count_and_unreadable_dirs() {
+    let root = tempfile::tempdir().unwrap();
+    let sub = root.path().join("cut");
+    std::fs::create_dir_all(&sub).unwrap();
+    for idx in 0..5 {
+        std::fs::write(sub.join(format!("f{idx}.rs")), "pub fn f() {}\n").unwrap();
+    }
+
+    let server = McpServer::with_project_root_and_safety_config(
+        root.path().to_path_buf(),
+        crate::config::SafetyConfig {
+            allowed_paths: vec!["/**".to_string()],
+            ..crate::config::SafetyConfig::default()
+        },
+    );
+
+    // 1. Hitting MAX_OMITTED_SCAN (10000) renders "omitted at least 10000 entries"
+    // rather than claiming an exact count of 10000.
+    let mut seeded_omitted = 9_998usize;
+    let mut capped = false;
+    let mut unreadable = 0usize;
+    server.count_omitted_tree_entries(
+        &sub,
+        10_000,
+        &mut seeded_omitted,
+        &mut capped,
+        &mut unreadable,
+    );
+    assert_eq!(seeded_omitted, 10_000);
+    assert!(capped, "reaching MAX_OMITTED_SCAN must set omitted_capped");
+    assert_eq!(unreadable, 0);
+
+    let capped_tree = server.build_directory_tree_with_scan_cap(root.path(), 0, 1, 2_000, 3);
+    assert!(
+        capped_tree.contains(
+            "... [truncated: omitted at least 3 entries (max_depth=1, max_entries=2000)]"
+        ),
+        "expected 'omitted at least' phrasing when scan cap is reached, got:\n{capped_tree}"
+    );
+
+    // Also verify the default 10000 cap phrasing directly when >= 10000 entries are omitted:
+    let mut remaining = 0usize;
+    let mut omitted_10k = 9_999usize;
+    let mut capped_10k = false;
+    let mut unreadable_10k = 0usize;
+    let _ = server.build_directory_tree_bounded(
+        &sub,
+        1,
+        1,
+        10_000,
+        &mut remaining,
+        &mut omitted_10k,
+        &mut capped_10k,
+        &mut unreadable_10k,
+    );
+    assert!(capped_10k && omitted_10k == 10_000);
+
+    // 2. Unreadable directories inside or beyond max_depth surface `unreadable_entries`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked_in_depth = root.path().join("locked_in_depth");
+        let locked_beyond_depth = sub.join("locked_beyond");
+        std::fs::create_dir_all(&locked_in_depth).unwrap();
+        std::fs::create_dir_all(&locked_beyond_depth).unwrap();
+        std::fs::write(locked_in_depth.join("secret.rs"), "fn s() {}\n").unwrap();
+        std::fs::write(locked_beyond_depth.join("secret2.rs"), "fn s2() {}\n").unwrap();
+
+        let orig_in = std::fs::metadata(&locked_in_depth).unwrap().permissions();
+        let orig_beyond = std::fs::metadata(&locked_beyond_depth)
+            .unwrap()
+            .permissions();
+        let mut none_in = orig_in.clone();
+        none_in.set_mode(0o000);
+        let mut none_beyond = orig_beyond.clone();
+        none_beyond.set_mode(0o000);
+        std::fs::set_permissions(&locked_in_depth, none_in).unwrap();
+        std::fs::set_permissions(&locked_beyond_depth, none_beyond).unwrap();
+
+        let still_locked = std::fs::read_dir(&locked_in_depth).is_err();
+        let in_depth_tree = server.build_directory_tree_with_limits(root.path(), 0, 4, 2_000);
+        let beyond_depth_tree = server.build_directory_tree_with_limits(root.path(), 0, 1, 2_000);
+
+        let _ = std::fs::set_permissions(&locked_in_depth, orig_in);
+        let _ = std::fs::set_permissions(&locked_beyond_depth, orig_beyond);
+
+        if still_locked {
+            assert!(
+                in_depth_tree.contains("unreadable_entries=2"),
+                "both unreadable directories must be surfaced, got:\n{in_depth_tree}"
+            );
+            assert!(
+                beyond_depth_tree.contains("unreadable_entries=2"),
+                "unreadable directories inside omitted subtrees must also be surfaced, got:\n{beyond_depth_tree}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_mcp_mobile_prompts_and_tools_roundtrip_and_budget_enforcement() {
+    let server = McpServer::with_explicit_safety_config(crate::config::SafetyConfig::default());
+    let init_resp = server
+        .handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(Value::from(1)),
+            method: "initialize".to_string(),
+            params: Some(serde_json::json!({"protocolVersion": "2024-11-05"})),
+        })
+        .await
+        .unwrap();
+    assert!(init_resp.error.is_none());
+    assert!(init_resp.result.as_ref().unwrap()["capabilities"]["prompts"].is_object());
+
+    // 1. prompts/list exposes `mobile_substrate_capabilities`.
+    let list_resp = server
+        .handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(Value::from(2)),
+            method: "prompts/list".to_string(),
+            params: None,
+        })
+        .await
+        .unwrap();
+    assert!(list_resp.error.is_none());
+    let prompts = list_resp.result.unwrap()["prompts"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert!(prompts
+        .iter()
+        .any(|p| p["name"] == "mobile_substrate_capabilities"));
+
+    // 2. prompts/get returns measured prompt for selected phones.
+    let get_ok = server
+        .handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(Value::from(3)),
+            method: "prompts/get".to_string(),
+            params: Some(serde_json::json!({
+                "name": "mobile_substrate_capabilities",
+                "arguments": {
+                    "devices": "solana_seeker,iphone_16_pro",
+                    "max_tokens": 8000
+                }
+            })),
+        })
+        .await
+        .unwrap();
+    assert!(get_ok.error.is_none());
+    let get_res = get_ok.result.unwrap();
+    assert!(get_res["measuredTokens"].as_u64().unwrap() > 200);
+    let msg_text = get_res["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(msg_text.contains("Solana Seeker (Chapter 2)"));
+    assert!(msg_text.contains("iPhone 16 Pro"));
+
+    // 3. prompts/get fails closed with INVALID_PARAMS when max_tokens is exceeded.
+    let get_over = server
+        .handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(Value::from(4)),
+            method: "prompts/get".to_string(),
+            params: Some(serde_json::json!({
+                "name": "mobile_substrate_capabilities",
+                "arguments": { "max_tokens": 40 }
+            })),
+        })
+        .await
+        .unwrap();
+    assert!(get_over.result.is_none());
+    let err = get_over.error.unwrap();
+    assert_eq!(err.code, INVALID_PARAMS);
+    assert!(err.data.unwrap()["shortfall_tokens"].as_u64().unwrap() > 0);
+
+    // 4. tools/call activates deferred `mobile_capability_matrix` & `mobile_app_compat_audit`.
+    let matrix_call = server
+        .handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(Value::from(5)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "mobile_capability_matrix",
+                "arguments": {
+                    "mode": "fleet",
+                    "devices": ["solana_seeker", "iphone_se_2022"]
+                }
+            })),
+        })
+        .await
+        .unwrap();
+    assert!(matrix_call.error.is_none());
+    assert_eq!(matrix_call.result.as_ref().unwrap()["isError"], false);
+
+    let audit_call = server
+        .handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(Value::from(6)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "mobile_app_compat_audit",
+                "arguments": {
+                    "spec": {
+                        "app_id": "seeker-vault-tracker",
+                        "router_tools": ["create_micro_app", "check_privacy_ledger"],
+                        "ui_nodes": [{"kind": "HStack", "children_count": 3, "wrap_on_compact": true}],
+                        "swl_actions": ["AppendRecord", "ComputeSummary"],
+                        "peripheral_commands": [{"cmd": "probe_inventory"}],
+                        "solana_features": ["seed_vault_tee"],
+                        "fallbacks": ["biometric_challenge"]
+                    }
+                }
+            })),
+        })
+        .await
+        .unwrap();
+    assert!(audit_call.error.is_none());
+    let audit_body: Value = serde_json::from_str(
+        audit_call.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(audit_body["overall_ok"], true);
+    assert_eq!(audit_body["device_count"], 10);
+}

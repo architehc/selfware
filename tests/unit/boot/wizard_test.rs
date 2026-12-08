@@ -1,5 +1,6 @@
 use super::{
-    emit_config, interview, verify_loop, DetectedModel, DoctorOutcome, ScriptedIo, WizardPlan,
+    emit_config, interview, interview_with_readiness, verify_loop, DetectedModel, DoctorOutcome,
+    ScriptedIo, WizardPlan,
 };
 use crate::boot::cards::find_card;
 
@@ -191,6 +192,35 @@ fn nothing_branch_accept_recommends_openrouter_free() {
     assert!(io.said.iter().any(|l| l.contains("openrouter.ai")));
 }
 
+#[test]
+fn nothing_branch_withholds_local_bundled_and_labels_unmeasured_when_readiness_fails() {
+    let unready = crate::boot::model::evaluate_model_resource_readiness_with_measurement(
+        crate::boot::model::shipped_boot_model_spec(),
+        32_768,
+        false,
+        0,
+        false,
+        0,
+        false,
+    );
+    assert!(!unready.is_ready());
+
+    let mut io = ScriptedIo::new(["3", "l"]);
+    let res = interview_with_readiness(&mut io, &no_detect(), Some(unready)).unwrap();
+    assert!(
+        res.is_none(),
+        "`[l]` must not select `local-bundled` when readiness failed: {:?}",
+        res.as_ref().map(|p| p.card.name)
+    );
+    let joined = io.said.join("\n");
+    assert!(joined.contains("unmeasured"), "{joined}");
+    assert!(
+        !joined.contains("recommended zero-key local card"),
+        "{joined}"
+    );
+    assert!(!joined.contains("[l] Zero-key local"), "{joined}");
+}
+
 // ── Emit ────────────────────────────────────────────────────────────────────
 
 #[test]
@@ -343,4 +373,38 @@ fn emit_config_refuses_symlink_destination() {
     let err = emit_config(&plan).expect_err("emit_config must refuse symlink destination");
     assert!(err.to_string().contains("symlink"), "unexpected: {err}");
     assert_eq!(std::fs::read_to_string(&real).unwrap(), "original");
+}
+
+#[tokio::test]
+async fn onboarding_advisory_decouples_slow_prepare_from_bounded_boot_timeout() {
+    use std::time::Duration;
+
+    // 1. Slow prepare (120ms > 50ms boot_timeout) + fast boot (5ms) succeeds!
+    let ok_res = super::run_bounded_onboarding_advisory_with(
+        Duration::from_millis(50),
+        false,
+        || async {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(())
+        },
+        || async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok("http://127.0.0.1:8787/v1".to_string())
+        },
+    )
+    .await;
+    assert_eq!(ok_res.unwrap(), "http://127.0.0.1:8787/v1");
+
+    // 2. Fast prepare + stalled boot (120ms > 50ms boot_timeout) fails with "timeout" cleanly.
+    let timeout_res = super::run_bounded_onboarding_advisory_with(
+        Duration::from_millis(50),
+        false,
+        || async { Ok(()) },
+        || async {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok("http://127.0.0.1:8787/v1".to_string())
+        },
+    )
+    .await;
+    assert!(matches!(timeout_res, Err(("timeout", _))));
 }

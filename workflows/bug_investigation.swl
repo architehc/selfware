@@ -189,7 +189,7 @@ agents:
          - Review dependent code
          - Performance impact assessment
       
-      Output: FIX.md with implementation details and test results
+      Output: FIX.md with implementation details and test results (end with a standalone line "REGRESSION_TEST: ADDED" once the regression test is added and verified)
     tools:
       - file_read
       - file_write
@@ -254,25 +254,28 @@ workflows:
       # Phase 2: Make it reproducible
       - delegate: reproduction_specialist
         input:
-          incident_report: "INCIDENT_REPORT.md"
+          incident_report: "{{incident_report}}"
           output_file: "REPRODUCTION_CASE.md"
       
       # Phase 3: Find root cause
       - delegate: root_cause_analyzer
         input:
-          reproduction_case: "REPRODUCTION_CASE.md"
+          incident_report: "{{incident_report}}"
+          reproduction_case: "{{reproduction_case}}"
           output_file: "ROOT_CAUSE_ANALYSIS.md"
       
       # Phase 4: Fix it
       - delegate: fix_developer
         input:
-          root_cause: "ROOT_CAUSE_ANALYSIS.md"
+          reproduction_case: "{{reproduction_case}}"
+          root_cause: "{{root_cause_analysis}}"
           output_file: "FIX.md"
       
       # Phase 5: Verify
       - delegate: verification_engineer
         input:
-          fix_doc: "FIX.md"
+          reproduction_case: "{{reproduction_case}}"
+          fix_doc: "{{fix_implementation}}"
           output_file: "VERIFICATION_REPORT.md"
 
   # Quick debug - fast path for simple bugs
@@ -394,30 +397,34 @@ guardrails:
     condition:
       language: rust
       content: |
-        // Ensure we have reproduction before attempting fix
-        if args.agent_name == "fix_developer" {
-          args.state.reproduction_case.is_some()
+        // Ensure we have reproduction before attempting fix in sequential reproduction-first workflows
+        if args.agent_name == "fix_developer" && args.workflow_name != "war_room" && args.workflow_name != "regression_hunt" {
+          !args.state.reproduction_case.is_empty()
         } else {
           true
         }
-    on_violation: warn
+    on_violation: block
   
   - name: verify_before_close
     type: post_workflow
     condition:
       language: rust
       content: |
-        // Require verification before considering done
-        args.state.fix_verified || args.workflow_name != "full_investigation"
-    on_violation: warn
+        // Require explicit fix_verified == true for every workflow that closes a fix
+        if args.workflow_name == "analyze_only" {
+          !args.state.root_cause_analysis.is_empty()
+        } else {
+          args.state.fix_verified == true
+        }
+    on_violation: block
   
   - name: require_regression_test
     type: post_agent
     condition:
       language: rust
       content: |
-        // Require regression test for P0/P1 bugs
+        // Block P0/P1 fixes that finish without an added regression test
         let is_high_severity = args.state.severity == "P0" || args.state.severity == "P1";
         let is_fixer = args.agent_name == "fix_developer";
-        !is_high_severity || !is_fixer || args.output.contains("regression test")
-    on_violation: warn
+        !is_high_severity || !is_fixer || args.state.regression_test_added == true || args.output.matches("(?m)^\\s*REGRESSION_TEST:\\s*ADDED\\s*$")
+    on_violation: block

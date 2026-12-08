@@ -213,26 +213,42 @@ impl EventLog {
     }
 
     /// Every readable record, oldest first (the rotated generation, then the
-    /// current file), and the number of lines that did not parse.
-    pub fn read_all(&self) -> (Vec<TransitionRecord>, usize) {
+    /// current file), the number of lines that did not parse, and any file
+    /// open/read errors other than a missing generation (`ErrorKind::NotFound`).
+    pub fn read_all_detailed(&self) -> (Vec<TransitionRecord>, usize, Vec<String>) {
         let Some(path) = &self.path else {
-            return (Vec::new(), 0);
+            return (Vec::new(), 0, Vec::new());
         };
         let mut records = Vec::new();
         let mut skipped = 0;
+        let mut read_errors = Vec::new();
         for p in [rotated_path(path), path.clone()] {
-            let Ok(text) =
-                crate::tools::file::read_to_string_capped(&p, crate::tools::file::MAX_READ_SIZE)
-            else {
-                continue;
-            };
-            for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                match serde_json::from_str::<TransitionRecord>(line) {
-                    Ok(r) => records.push(r),
-                    Err(_) => skipped += 1,
+            match crate::tools::file::read_to_string_capped(&p, crate::tools::file::MAX_READ_SIZE) {
+                Ok(text) => {
+                    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                        match serde_json::from_str::<TransitionRecord>(line) {
+                            Ok(r) => records.push(r),
+                            Err(_) => skipped += 1,
+                        }
+                    }
+                }
+                Err(err) => {
+                    let is_not_found = err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound);
+                    if !is_not_found {
+                        read_errors.push(format!("{}: {err}", p.display()));
+                    }
                 }
             }
         }
+        (records, skipped, read_errors)
+    }
+
+    /// Every readable record, oldest first (the rotated generation, then the
+    /// current file), and the number of lines that did not parse.
+    pub fn read_all(&self) -> (Vec<TransitionRecord>, usize) {
+        let (records, skipped, _) = self.read_all_detailed();
         (records, skipped)
     }
 

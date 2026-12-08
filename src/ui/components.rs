@@ -59,28 +59,254 @@ impl WorkshopContext {
     }
 }
 
+/// Strip ANSI terminal escape sequences (CSI, OSC, DCS/SOS/PM/APC, charset,
+/// and 2-byte ESC sequences) from `s`.
+fn strip_ansi_escapes(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('\u{1b}') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek().copied() {
+                // CSI: ESC [ parameter/intermediate bytes (0x20..=0x3F) then final byte (0x40..=0x7E)
+                Some('[') => {
+                    chars.next();
+                    while let Some(p) = chars.peek().copied() {
+                        if (' '..='?').contains(&p) {
+                            chars.next();
+                        } else {
+                            if ('@'..='~').contains(&p) {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                // OSC / DCS / SOS / PM / APC: terminated by BEL (\x07) or ST (ESC \)
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(f) = chars.next() {
+                        if f == '\u{07}' {
+                            break;
+                        }
+                        if f == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Charset designation: ESC ( / ) / * / + followed by designator byte
+                Some('(' | ')' | '*' | '+') => {
+                    chars.next();
+                    chars.next();
+                }
+                // Standard 2-byte Fe/Fs escape sequence
+                Some(next) if (' '..='~').contains(&next) => {
+                    chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Display width of `s` as a terminal shows it: ANSI escape sequences take
 /// no columns, wide and emoji characters take two.
 pub fn visible_width(s: &str) -> usize {
     use unicode_width::UnicodeWidthStr;
-    let mut plain = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
+    let plain = strip_ansi_escapes(s);
+    UnicodeWidthStr::width(plain.as_ref())
+}
+
+/// Sanitize a single-line fragment before feeding it into a Ratatui `Span`:
+/// - strips raw ANSI CSI/OSC/ESC sequences so escape bytes never render as literal
+///   characters or shift border columns inward
+/// - strips `U+FE0F` (VS-16) / `U+FE0E` (VS-15) on width-ambiguous symbols so
+///   `ratatui` `Span` cell widths match Linux `wcwidth`/VTE/Alacritty/Kitty/tmux
+/// - normalizes `\r\n`, `\r`, and `\n` to a single `' '`
+/// - expands `\t` to spaces aligned to 4-column display tab stops
+/// - strips remaining C0/C1 control characters
+pub fn tui_safe_text(s: &str) -> String {
+    let stripped = strip_ansi_escapes(s);
+    sanitize_tui_segment(stripped.as_ref(), true)
+}
+
+/// Sanitize multi-line text into individual TUI-safe lines (each free of ANSI
+/// escapes, `\r`/`\n`, raw `\t`, C0/C1 controls, and width-ambiguous `U+FE0F`).
+pub fn tui_safe_lines(s: &str) -> Vec<String> {
+    let stripped = strip_ansi_escapes(s);
+    let mut normalized = String::with_capacity(stripped.len());
+    let mut chars = stripped.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            // CSI: ESC [ … final byte in @..~
-            if chars.peek() == Some(&'[') {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
                 chars.next();
-                for f in chars.by_ref() {
-                    if ('@'..='~').contains(&f) {
-                        break;
-                    }
-                }
             }
-            continue;
+            normalized.push('\n');
+        } else {
+            normalized.push(c);
         }
-        plain.push(c);
     }
-    UnicodeWidthStr::width(plain.as_str())
+    normalized
+        .lines()
+        .map(|line| sanitize_tui_segment(line, false))
+        .collect()
+}
+
+fn sanitize_tui_segment(s: &str, collapse_newlines: bool) -> String {
+    use unicode_width::UnicodeWidthChar;
+
+    const TAB_STOP: usize = 4;
+
+    let mut out = String::with_capacity(s.len());
+    let mut col = 0usize;
+    let mut prev_narrow = false;
+    let mut has_base = false;
+    let mut chars = s.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' if collapse_newlines => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+                col += 1;
+                prev_narrow = true;
+                has_base = true;
+            }
+            '\n' if collapse_newlines => {
+                out.push(' ');
+                col += 1;
+                prev_narrow = true;
+                has_base = true;
+            }
+            '\t' => {
+                let spaces = TAB_STOP - (col % TAB_STOP);
+                for _ in 0..spaces {
+                    out.push(' ');
+                }
+                col += spaces;
+                prev_narrow = true;
+                has_base = true;
+            }
+            '\u{FE0F}' | '\u{FE0E}' => {
+                // Drop VS-16 / VS-15 when standalone or following a narrow (width-1)
+                // text-presentation symbol so Ratatui and Linux wcwidth agree on 1 cell.
+                if !has_base || prev_narrow {
+                    prev_narrow = false;
+                    continue;
+                }
+                out.push(c);
+            }
+            ch if ch.is_control() => {
+                prev_narrow = false;
+                has_base = false;
+            }
+            ch => {
+                let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+                if w > 0 {
+                    prev_narrow = w == 1;
+                    has_base = true;
+                    col += w;
+                }
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
+#[inline]
+fn is_regional_indicator(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+}
+
+#[inline]
+fn is_emoji_modifier(c: char) -> bool {
+    ('\u{1F3FB}'..='\u{1F3FF}').contains(&c)
+}
+
+/// Return the byte end index of the grapheme-like cluster starting at `s[start..]`.
+/// Preserves combining marks, variation selectors, emoji skin-tone modifiers,
+/// ZWJ (`U+200D`) sequences, and Regional Indicator flag pairs intact.
+fn next_cluster_end(s: &str, start: usize) -> usize {
+    use unicode_width::UnicodeWidthChar;
+
+    let mut iter = s[start..].char_indices().peekable();
+    let Some((_, first)) = iter.next() else {
+        return start;
+    };
+
+    let mut prev = first;
+    let mut ri_count = usize::from(is_regional_indicator(first));
+
+    while let Some(&(rel_idx, next)) = iter.peek() {
+        let next_zero_width = UnicodeWidthChar::width(next).unwrap_or(0) == 0;
+        let zwj_join = prev == '\u{200D}' || next == '\u{200D}';
+        let skin_tone = is_emoji_modifier(next);
+        let flag_pair = ri_count == 1 && is_regional_indicator(next);
+
+        if next_zero_width || zwj_join || skin_tone || flag_pair {
+            iter.next();
+            if is_regional_indicator(next) {
+                ri_count += 1;
+            } else if next != '\u{200D}' {
+                ri_count = 0;
+            }
+            prev = next;
+        } else {
+            return start + rel_idx;
+        }
+    }
+    s.len()
+}
+
+/// Grapheme-safe display-width truncation measured with `UnicodeWidthStr::width`.
+/// Never splits multi-byte codepoints, combining marks, variation selectors,
+/// ZWJ emoji sequences, or flag pairs, and guarantees
+/// `UnicodeWidthStr::width(&result) <= max_width`.
+pub fn truncate_to_display_width(s: &str, max_width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+
+    if max_width == 0 || s.is_empty() {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(s) <= max_width {
+        return s.to_string();
+    }
+
+    let mut last_valid_end = 0usize;
+    let mut pos = 0usize;
+    while pos < s.len() {
+        let cluster_end = next_cluster_end(s, pos);
+        if UnicodeWidthStr::width(&s[..cluster_end]) > max_width {
+            break;
+        }
+        last_valid_end = cluster_end;
+        pos = cluster_end;
+    }
+    s[..last_valid_end].to_string()
+}
+
+/// Truncate `s` to at most `max_width` display columns, appending `…` (1 column)
+/// when truncation occurs.
+pub fn truncate_with_ellipsis_width(s: &str, max_width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+
+    if UnicodeWidthStr::width(s) <= max_width {
+        return s.to_string();
+    }
+    match max_width {
+        0 => String::new(),
+        1 => "…".to_string(),
+        n => format!("{}…", truncate_to_display_width(s, n - 1)),
+    }
 }
 
 /// Make `s` safe to measure inside a frame: drop an emoji variation
@@ -439,20 +665,27 @@ pub fn render_thinking() -> String {
 
 /// Box drawing for important content
 pub fn render_box(title: &str, content: &str) -> String {
-    let lines: Vec<&str> = content.lines().collect();
+    let safe_title = frame_safe(title);
+    let lines: Vec<String> = content
+        .lines()
+        .map(|l| frame_safe(l).into_owned())
+        .collect();
+    let title_w = visible_width(&safe_title);
     let max_width = lines
         .iter()
-        .map(|l| l.len())
+        .map(|l| visible_width(l))
         .max()
         .unwrap_or(40)
-        .max(title.len() + 4);
-    let width = max_width + 4;
+        .max(title_w + 4);
+    let width = max_width + 2;
 
+    let top_fill = width.saturating_sub(title_w + 3);
     let top = format!(
-        "{} {} {}",
+        "{} {}{}{}",
         Glyphs::corner_tl(),
-        format!(" {} ", title).emphasis(),
-        Glyphs::horiz().repeat(width.saturating_sub(title.len() + 5)),
+        format!(" {} ", safe_title).emphasis(),
+        Glyphs::horiz().repeat(top_fill),
+        Glyphs::corner_tr()
     );
 
     let bottom = format!(
@@ -464,12 +697,13 @@ pub fn render_box(title: &str, content: &str) -> String {
 
     let mut result = format!("{}\n", top);
     for line in lines {
+        let pad = max_width.saturating_sub(visible_width(&line));
         result.push_str(&format!(
-            "{} {:<width$} {}\n",
+            "{} {}{} {}\n",
             Glyphs::vert(),
             line,
-            Glyphs::vert(),
-            width = max_width
+            " ".repeat(pad),
+            Glyphs::vert()
         ));
     }
     result.push_str(&bottom);

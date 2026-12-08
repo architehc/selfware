@@ -205,9 +205,18 @@ fn b2_shape_few_huge_reads_compact_below_budget_keeping_anchor_pairs_and_recent_
     assert_eq!(messages.len(), before_len, "no message is dropped");
     assert_eq!(messages[1].content.text(), TASK, "task anchor untouched");
     assert_pairs_valid(&messages);
-    // Oldest first: the first read went, the two most recent are intact.
-    assert!(report.stubbed[0].contains("src/agent/task_policy.rs"));
-    assert!(report.truncated.is_empty());
+    // Oldest first: `task_policy.rs` and `task_policy_test.rs` become stubs to pay
+    // the bulk of the ~12.8k excess, and `turn_artifacts.rs` shrinks by ONLY the
+    // small remaining excess rather than losing its whole body to a 500-token stub,
+    // while the most recent reads stay completely intact.
+    assert_eq!(
+        report.stubbed,
+        vec![
+            "file_read src/agent/task_policy.rs",
+            "file_read tests/unit/agent/task_policy/task_policy_test.rs",
+        ]
+    );
+    assert!(report.truncated[0].contains("src/agent/turn_artifacts.rs"));
     let recent_after: Vec<String> = messages[messages.len() - 3..]
         .iter()
         .map(|m| m.content.text().to_string())
@@ -507,7 +516,7 @@ fn replay_rendered_request_tells_the_model_which_content_is_gone() {
         history,
         vec![],
         &|h, cap| compressor.render_work_ledger_for(cap, h),
-        budget + 4_000,
+        budget + 6_000,
         None,
         &compressor.path_keys(),
     )
@@ -524,13 +533,24 @@ fn replay_rendered_request_tells_the_model_which_content_is_gone() {
     assert!(line_of("src/agent/task_policy.rs").contains("[content NOT in context]"));
     assert!(line_of("src/agent/loop_control.rs").contains("[content in context]"));
     assert!(line_of("src/agent/progress.rs").contains("[content in context]"));
-    // Every item by kind and name (the full signatures of all of them do
-    // not fit the per-file digest; completeness wins over signatures).
+    // With 6,000 tokens of ledger room, full signatures fit across all three
+    // gone files without any fixed 200-token per-file cap; under a tighter
+    // budget, the digest falls back to kind-and-name.
     let digest = tail
         .lines()
         .find(|l| l.contains("symbols (index, not code; [doc] = documented): 4: pub fn f0_0"))
         .unwrap_or_else(|| panic!("a gone file carries its digest with line numbers:\n{tail}"));
-    assert!(digest.contains(": pub fn f0_1 [doc];"), "{digest}");
+    assert!(
+        digest.contains("pub fn f0_1(input: &str) -> usize [doc]"),
+        "6,000-token room must preserve full signatures: {digest}"
+    );
+    let tight_ledger = compressor
+        .render_work_ledger_for(950, &request[..request.len() - 1])
+        .expect("tight ledger renders");
+    assert!(
+        tight_ledger.contains(": pub fn f") && tight_ledger.contains(" [doc];"),
+        "tight ledger budget must fall back to kind+name digest: {tight_ledger}"
+    );
     assert!(tail.contains("re-read just the line range you need"));
     assert!(
         tail.contains("Your context cannot hold every file at once"),
@@ -541,7 +561,7 @@ fn replay_rendered_request_tells_the_model_which_content_is_gone() {
         !tail.contains("Do not re-read a file listed here"),
         "must never forbid re-reading content that is gone"
     );
-    assert!(crate::token_count::estimate_messages_tokens(&request) <= budget + 4_000);
+    assert!(crate::token_count::estimate_messages_tokens(&request) <= budget + 6_000);
 }
 
 /// `trim_messages` (the request-fitting and history trim) compacts results
@@ -730,10 +750,14 @@ fn old_stubs_are_slimmed_before_a_recent_read_is_stubbed() {
     compact_tool_results_to_budget(&mut messages, 20_000, 2, 500, &finding).expect("stubbed");
     let stubs_before = (2..messages.len())
         .filter(|&i| {
-            messages[i].role == "user" && payload_of(&messages[i]).get("symbols").is_some()
+            messages[i].role == "user"
+                && payload_of(&messages[i])
+                    .get(COMPACTED_RESULT_KEY)
+                    .and_then(Value::as_str)
+                    == Some("stub")
         })
         .count();
-    assert!(stubs_before >= 8, "{stubs_before}");
+    assert!(stubs_before >= 6, "{stubs_before}");
     // Findings go only into the stub of a path's LAST result.
     let with_findings: Vec<String> = (2..messages.len())
         .filter(|&i| messages[i].role == "user")
@@ -786,7 +810,13 @@ fn old_stubs_are_slimmed_before_a_recent_read_is_stubbed() {
             .all(|l| !l.contains("checkpointing.rs")),
         "no recent read stubbed: {report:?}"
     );
-    assert!(report.truncated.is_empty(), "{report:?}");
+    assert!(
+        report
+            .truncated
+            .iter()
+            .all(|l| !l.contains("checkpointing.rs")),
+        "no recent read truncated: {report:?}"
+    );
     assert!(payload_of(&messages[n - 4]).get("content").is_some());
     assert!(payload_of(&messages[n - 2]).get("content").is_some());
     let slim = (2..n - 5)
@@ -921,9 +951,13 @@ fn c24_whole_read_is_delivered_as_a_numbered_first_chunk_with_an_index_of_the_re
 fn a_whole_read_that_fits_is_left_alone_and_tiny_rooms_get_the_floor() {
     let small = read_payload(&rust_source("s", 800));
     assert!(chunk_whole_read(&small, 5_000).is_none(), "fits");
-    // No room left at all: the chunk is the floor size, not empty.
+    // Zero real room produces no over-budget chunk; an explicit 1,024-token room bounds the chunk to <= 1,024 tokens.
     let big = read_payload(&rust_source("b", 6_000));
-    let chunk = chunk_whole_read(&big, 0).expect("chunked");
+    assert!(
+        chunk_whole_read(&big, 0).is_none(),
+        "zero room must not invent a 1,024-token floor"
+    );
+    let chunk = chunk_whole_read(&big, MIN_WHOLE_READ_CHUNK_TOKENS).expect("chunked");
     let tokens = estimate_content_tokens(&chunk);
     assert!(
         tokens <= MIN_WHOLE_READ_CHUNK_TOKENS && tokens > MIN_WHOLE_READ_CHUNK_TOKENS / 2,
@@ -1245,15 +1279,48 @@ fn stubbed_review_history(live: &mut WorkLedger) -> Vec<Message> {
     live.begin_turn(Some("review"));
     live.observe(&messages, None);
     live.absorb_summary("- src/a.rs: the parser entry point and its error recovery");
-    let old = estimate_content_tokens(messages[3].content.text())
-        + estimate_content_tokens(messages[5].content.text());
-    let budget = estimate_messages_tokens(&messages) - old + 1_500;
     let live_ref = &*live;
+    let s1_initial = build_stub(
+        "file_read",
+        r#"{"path":"src/a.rs"}"#,
+        messages[3].content.text(),
+        400,
+        live_ref.file_finding("src/a.rs").as_deref(),
+    );
+    let s2_initial = build_stub(
+        "file_read",
+        r#"{"path":"src/b.rs","line_range":[1,40]}"#,
+        messages[5].content.text(),
+        400,
+        None,
+    );
+    let stub_cap = estimate_content_tokens(&s1_initial)
+        .max(estimate_content_tokens(&s2_initial))
+        .max(400)
+        + 16;
+    let s1 = build_stub(
+        "file_read",
+        r#"{"path":"src/a.rs"}"#,
+        messages[3].content.text(),
+        stub_cap,
+        live_ref.file_finding("src/a.rs").as_deref(),
+    );
+    let s2 = build_stub(
+        "file_read",
+        r#"{"path":"src/b.rs","line_range":[1,40]}"#,
+        messages[5].content.text(),
+        stub_cap,
+        None,
+    );
+    let mut probe = messages.clone();
+    probe[3] = Message::tool(s1, "r1");
+    probe[5] = Message::tool(s2, "r2");
+    let budget = estimate_messages_tokens(&probe);
     compact_tool_results_to_budget_opts(
         &mut messages,
         budget,
         1,
-        400,
+        stub_cap,
         &|p| live_ref.file_finding(p),
         true,
         &crate::agent::context::PathKeys::default(),
@@ -1706,12 +1773,29 @@ fn the_ledger_keeps_a_one_file_searchs_hits_after_its_result_is_gone() {
         .lines()
         .find(|l| l.contains("hits (line: text):"))
         .unwrap_or_else(|| panic!("{rendered}"));
-    assert!(hits_line.contains("50: pub fn f0;"), "{hits_line}");
+    assert!(
+        hits_line.contains("50: pub fn f0(&self, messages: &[Message], budget: usize) -> Vec<Message>"),
+        "2,000-token ledger room must retain full hit signatures without a 320-token cap: {hits_line}"
+    );
     assert!(
         hits_line.contains(&format!("{}: pub fn f32", 50 + 32 * 20)),
         "all 33 hits: {hits_line}"
     );
     assert!(!hits_line.contains("more)"), "{hits_line}");
+
+    let tight_rendered = ledger.render(520).unwrap();
+    let tight_hits_line = tight_rendered
+        .lines()
+        .find(|l| l.contains("hits (line: text):"))
+        .unwrap_or_else(|| panic!("{tight_rendered}"));
+    assert!(
+        tight_hits_line.contains("50: pub fn f0;"),
+        "genuinely tight ledger budget falls back to kind+name hits: {tight_hits_line}"
+    );
+    assert!(
+        tight_hits_line.contains(&format!("{}: pub fn f32", 50 + 32 * 20)),
+        "all 33 hits in tight mode: {tight_hits_line}"
+    );
     // Several files: no hits recorded (the count only, as before).
     let mut two = serde_json::from_str::<serde_json::Value>(&grep_payload("src/a.rs", 2)).unwrap();
     two["matches"][1]["file"] = serde_json::json!("src/b.rs");
@@ -1762,4 +1846,132 @@ fn xml_envelope_round_trip_is_byte_faithful() {
         assert_eq!(env.payload, payload);
         assert_eq!(close_envelope(&env, &env.payload, true), wrapped);
     }
+}
+
+#[test]
+fn compact_reference_overviews_evicts_both_honest_and_legacy_headers() {
+    let mut messages = vec![
+        Message::user(format!(
+            "{REFERENCE_OVERVIEW_MARKER}\n\n\
+             ## Codebase Overview (12 Rust files, function/struct signatures)\n\
+             Loaded signatures for 12 of 20 Rust files (4 non-Rust files in workspace; 8 Rust files omitted for budget — use directory_tree / symbol_search / file_read for the rest).\n\n\
+             // src/lib.rs\n\
+             L1: pub fn entry_one(x: usize) -> usize\n\
+             L9: pub struct ConfigState\n\n\
+             Actual user follow-up instruction stays intact."
+        )),
+        Message::user(format!(
+            "{REFERENCE_OVERVIEW_MARKER}\n\n\
+             ## Codebase Overview (2 Rust files, function/struct signatures)\n\
+             You already have the full project structure below. Use `file_read` only for files you need to see in full detail.\n\n\
+             // src/old.rs\n\
+             L1: pub fn legacy_fn() -> bool\n\n\
+             Legacy user tail stays intact."
+        )),
+    ];
+
+    let removed = compact_reference_overviews(&mut messages);
+    assert_eq!(removed, 2);
+    assert!(messages[0]
+        .content
+        .text()
+        .contains(REFERENCE_OVERVIEW_REMOVED_NOTE));
+    assert!(!messages[0].content.text().contains("entry_one"));
+    assert!(messages[0]
+        .content
+        .text()
+        .contains("Actual user follow-up instruction stays intact."));
+    assert!(messages[1]
+        .content
+        .text()
+        .contains(REFERENCE_OVERVIEW_REMOVED_NOTE));
+    assert!(!messages[1].content.text().contains("legacy_fn"));
+    assert!(messages[1]
+        .content
+        .text()
+        .contains("Legacy user tail stays intact."));
+}
+
+#[test]
+fn one_token_over_budget_trims_excess_without_collapsing_to_stub() {
+    let mut messages = native_history(&[
+        ("src/agent/huge_read.rs", 6_000),
+        ("src/agent/recent_a.rs", 1_000),
+        ("src/agent/recent_b.rs", 1_000),
+    ]);
+    let before = estimate_messages_tokens(&messages);
+    let budget = before - 1;
+    let report = compact_tool_results_to_budget(
+        &mut messages,
+        budget,
+        RECENT_RESULTS_KEPT_INTACT,
+        stub_token_budget(budget),
+        &|_| None,
+    )
+    .expect("1 token over budget must compact");
+
+    let after = estimate_messages_tokens(&messages);
+    assert!(after <= budget, "{after} > {budget}");
+    assert!(
+        after + 600 >= budget,
+        "1-token overflow must trim only the excess, not drop thousands of tokens: before={before}, budget={budget}, after={after}"
+    );
+    assert!(report.stubbed.is_empty(), "{report:?}");
+    assert_eq!(report.truncated, vec!["file_read src/agent/huge_read.rs"]);
+}
+
+#[test]
+fn partial_keep_within_old_128_slack_band_head_trims_instead_of_collapsing_to_stub() {
+    let mut messages = native_history(&[
+        ("src/agent/target_read.rs", 2_000),
+        ("src/agent/recent_a.rs", 1_000),
+        ("src/agent/recent_b.rs", 1_000),
+    ]);
+    let total = estimate_messages_tokens(&messages);
+    let candidate_tokens = estimate_content_tokens(messages[3].content.text());
+    let stub_tokens = 300; // >= MIN_TRUNCATED_RESULT_TOKENS (256)
+                           // Put `candidate_tokens - excess` at `stub_tokens + 64` (inside the retired `+ 128` band).
+    let excess = candidate_tokens - (stub_tokens + 64);
+    let budget = total - excess;
+
+    let report = compact_tool_results_to_budget(
+        &mut messages,
+        budget,
+        RECENT_RESULTS_KEPT_INTACT,
+        stub_tokens,
+        &|_| None,
+    )
+    .expect("compacted");
+    assert!(
+        report.stubbed.is_empty(),
+        "must head-trim rather than collapsing to stub when partial keep > stub_tokens: {report:?}"
+    );
+    assert_eq!(report.truncated, vec!["file_read src/agent/target_read.rs"]);
+}
+
+#[test]
+fn manual_compact_on_roomy_window_does_not_blame_context_window_in_ledger_header() {
+    let compressor = ContextCompressor::new(128_000);
+    let mut messages = native_history(&[("src/agent/old_read.rs", 1_500)]);
+    for i in 0..14 {
+        messages.push(Message::user(format!("Follow-up question {i}")));
+        messages.push(Message::assistant(format!("Follow-up answer {i}")));
+    }
+    compressor.begin_ledger_turn(Some(TASK));
+    compressor.observe_work(&messages);
+
+    // Manual `/compact micro` drops `old_read.rs` without budget pressure.
+    crate::agent::compression::micro_compact(&mut messages);
+
+    let ledger = compressor
+        .render_work_ledger_for(4_000, &messages)
+        .expect("ledger renders");
+    assert!(
+        ledger.contains("[content NOT in context]"),
+        "file should be reported as not in context: {ledger}"
+    );
+    assert!(
+        !ledger.contains("Your context cannot hold every file at once"),
+        "manual /compact on a roomy window must not falsely blame the context window: {ledger}"
+    );
 }

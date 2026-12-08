@@ -66,20 +66,21 @@ pub(crate) fn available_backend() -> Option<KeyboardBackend> {
     detect_backend()
 }
 
-/// Keyboard controller with rate limiting and typing profiles.
+/// Keyboard controller with rate limiting, typing profiles, and held-modifier tracking.
 pub struct KeyboardController {
     rate_limiter: ActionRateLimiter,
     typing_profile: TypingProfile,
+    held_modifiers: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// Map common key names to xdotool key names.
 fn map_key_name(key: &str) -> &str {
     match key.to_lowercase().as_str() {
-        "enter" | "return" => "Return",
+        "enter" | "return" | "kp_enter" => "Return",
         "tab" => "Tab",
         "escape" | "esc" => "Escape",
         "backspace" => "BackSpace",
-        "delete" | "del" => "Delete",
+        "delete" | "del" | "kp_delete" => "Delete",
         "space" => "space",
         "up" => "Up",
         "down" => "Down",
@@ -102,10 +103,11 @@ fn map_key_name(key: &str) -> &str {
         "f10" => "F10",
         "f11" => "F11",
         "f12" => "F12",
-        "shift" => "shift",
-        "ctrl" | "control" => "ctrl",
-        "alt" => "alt",
-        "super" | "meta" | "cmd" | "command" => "super",
+        "shift" | "shift_l" | "shift_r" | "lshift" | "rshift" => "shift",
+        "ctrl" | "control" | "ctl" | "control_l" | "control_r" | "lctrl" | "rctrl" => "ctrl",
+        "alt" | "option" | "opt" | "alt_l" | "alt_r" | "meta_l" | "meta_r" | "mod1" | "lalt"
+        | "ralt" => "alt",
+        "super" | "meta" | "cmd" | "command" | "win" | "super_l" | "super_r" | "mod4" => "super",
         _ => key,
     }
 }
@@ -279,14 +281,30 @@ async fn run_powershell_sendkeys(_sendkeys_sequence: &str) -> Result<()> {
     Ok(())
 }
 
-/// Run an AppleScript `keystroke` snippet via `osascript` (System Events).
+/// Build `osascript` argv that passes `text` as data (`item 1 of argv`) rather
+/// than interpolating untrusted characters into AppleScript source.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_macos_keystroke_args(text: &str) -> Vec<String> {
+    vec![
+        "-e".to_string(),
+        "on run argv".to_string(),
+        "-e".to_string(),
+        "tell application \"System Events\" to keystroke (item 1 of argv)".to_string(),
+        "-e".to_string(),
+        "end run".to_string(),
+        "--".to_string(),
+        text.to_string(),
+    ]
+}
+
+/// Run an AppleScript `keystroke` invocation via `osascript` `on run argv`.
 #[cfg(all(target_os = "macos", not(test)))]
-async fn run_macos_keystroke(script: &str) -> Result<()> {
+async fn run_macos_keystroke(text: &str) -> Result<()> {
     let mut cmd = tokio::process::Command::new("osascript");
     crate::safety::process_env::sanitize_command_env_preserve(&mut cmd, super::SESSION_ENV_VARS);
+    let args = build_macos_keystroke_args(text);
     let output = cmd
-        .arg("-e")
-        .arg(script)
+        .args(&args)
         .output()
         .await
         .context("failed to run osascript for macOS keyboard typing")?;
@@ -306,7 +324,8 @@ async fn run_macos_keystroke(script: &str) -> Result<()> {
 /// Without this, `cargo test` on macOS really types the test strings
 /// ("hello world", "hi", 10,000 × "x") into whichever window is focused.
 #[cfg(all(target_os = "macos", test))]
-async fn run_macos_keystroke(_script: &str) -> Result<()> {
+async fn run_macos_keystroke(text: &str) -> Result<()> {
+    let _ = build_macos_keystroke_args(text);
     Ok(())
 }
 
@@ -315,7 +334,61 @@ impl KeyboardController {
         Self {
             rate_limiter: ActionRateLimiter::default(),
             typing_profile: TypingProfile::default(),
+            held_modifiers: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
+    }
+
+    fn ensure_chord_allowed(&self, raw: &str, kind: &str) -> Result<Vec<String>> {
+        if is_blocked_combo(raw) {
+            bail!(
+                "{} '{}' is blocked for safety. Blocked combos cannot be executed.",
+                kind,
+                raw
+            );
+        }
+        let mut tokens: Vec<String> = raw
+            .split('+')
+            .map(super::normalize_key_token)
+            .filter(|t| !t.is_empty())
+            .collect();
+        let held = self
+            .held_modifiers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !held.is_empty() {
+            let mut combined = tokens.clone();
+            combined.extend(held.iter().cloned());
+            if super::is_blocked_normalized_tokens(&combined) {
+                bail!(
+                    "{} '{}' combined with held modifier(s) is blocked for safety. Blocked combos cannot be executed.",
+                    kind,
+                    raw
+                );
+            }
+        }
+        drop(held);
+        tokens.retain(|t| super::is_modifier_token(t));
+        Ok(tokens)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_held_modifier_for_test(&self, modifier: &str) {
+        let norm = super::normalize_key_token(modifier);
+        if super::is_modifier_token(&norm) {
+            self.held_modifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(norm);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_held_modifier_for_test(&self, modifier: &str) {
+        let norm = super::normalize_key_token(modifier);
+        self.held_modifiers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&norm);
     }
 
     pub fn with_typing_profile(mut self, profile: TypingProfile) -> Self {
@@ -382,12 +455,7 @@ impl KeyboardController {
         #[cfg(target_os = "macos")]
         {
             if !text.is_empty() {
-                let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
-                let script = format!(
-                    "tell application \"System Events\" to keystroke \"{}\"",
-                    escaped
-                );
-                run_macos_keystroke(&script).await?;
+                run_macos_keystroke(text).await?;
             }
         }
 
@@ -408,12 +476,7 @@ impl KeyboardController {
             bail!("Keyboard action rate limit exceeded");
         }
 
-        if is_blocked_combo(key) {
-            bail!(
-                "Key '{}' is blocked for safety. Blocked combos cannot be executed.",
-                key
-            );
-        }
+        self.ensure_chord_allowed(key, "Key")?;
 
         let mapped = map_key_name(key);
         debug!("Key press: {} (mapped: {})", key, mapped);
@@ -457,13 +520,8 @@ impl KeyboardController {
             bail!("Keyboard action rate limit exceeded");
         }
 
-        // Safety check for dangerous combos
-        if is_blocked_combo(combo) {
-            bail!(
-                "Key combo '{}' is blocked for safety. Blocked combos cannot be executed.",
-                combo
-            );
-        }
+        // Safety check for dangerous combos (including any held modifiers)
+        self.ensure_chord_allowed(combo, "Key combo")?;
 
         let xdotool_combo = build_xdotool_combo(combo);
         debug!("Key combo: {} (xdotool: {})", combo, xdotool_combo);
@@ -506,12 +564,7 @@ impl KeyboardController {
             bail!("Keyboard action rate limit exceeded");
         }
 
-        if is_blocked_combo(key) {
-            bail!(
-                "Key '{}' is blocked for safety. Blocked combos cannot be executed.",
-                key
-            );
-        }
+        let new_modifiers = self.ensure_chord_allowed(key, "Key")?;
 
         let mapped = map_key_name(key);
         debug!("Key down: {} (mapped: {})", key, mapped);
@@ -530,10 +583,19 @@ impl KeyboardController {
                     );
                 }
             }
+            if !new_modifiers.is_empty() {
+                let mut held = self
+                    .held_modifiers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                held.extend(new_modifiers);
+            }
+            Ok(())
         }
 
         #[cfg(target_os = "macos")]
         {
+            let _ = new_modifiers;
             bail!(
                 "keyboard key_down('{}') is not supported on macOS: no key-code backend implemented (requires Accessibility permissions)",
                 key
@@ -542,11 +604,9 @@ impl KeyboardController {
 
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
+            let _ = new_modifiers;
             bail!("keyboard key_down is not supported on this platform");
         }
-
-        #[cfg(target_os = "linux")]
-        Ok(())
     }
 
     /// Release a held key.
@@ -571,6 +631,13 @@ impl KeyboardController {
                         key
                     );
                 }
+            }
+            let mut held = self
+                .held_modifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for tok in key.split('+').map(super::normalize_key_token) {
+                held.remove(&tok);
             }
         }
 

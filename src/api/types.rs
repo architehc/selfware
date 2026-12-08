@@ -608,7 +608,7 @@ pub struct FunctionDefinition {
 /// //   "usage": {...}
 /// // }
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatResponse {
     /// Unique identifier for this chat completion.
     pub id: String,
@@ -623,6 +623,12 @@ pub struct ChatResponse {
     /// Token usage statistics for this request.
     #[serde(default)]
     pub usage: Usage,
+    /// Effective `max_tokens` sent on the wire after context-window fitting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_max_tokens: Option<usize>,
+    /// True when `effective_max_tokens` was clamped below the caller's requested `max_tokens`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub max_tokens_clamped: bool,
 }
 
 /// A single completion choice within a chat response.
@@ -808,12 +814,49 @@ impl Usage {
         self.prompt_tokens + self.completion_tokens == self.total_tokens
     }
 
-    /// Check against silent prompt compression/shrinking:
-    /// If an expected minimum prompt token count is known, verify that reported `prompt_tokens`
-    /// does not drop below it (catching silent SGLang N-gram prefill dropping or truncation).
-    pub fn verifies_prompt_floor(&self, min_expected_prompt_tokens: usize) -> bool {
-        self.prompt_tokens >= min_expected_prompt_tokens
+    /// Effective prompt tokens evaluated by the provider for floor verification.
+    /// OpenAI/OpenRouter/vLLM/SGLang report `prompt_tokens_details.cached_tokens` as
+    /// a subset of `prompt_tokens` (`cached <= prompt_tokens`, `prompt + completion == total`),
+    /// whereas some adapters report `cached_tokens` disjoint from uncached `prompt_tokens`.
+    pub fn effective_prompt_tokens_for_floor(&self) -> usize {
+        let cached = self
+            .prompt_tokens_details
+            .as_ref()
+            .and_then(|d| d.cached_tokens)
+            .unwrap_or(0);
+        let cached_is_disjoint = cached > self.prompt_tokens
+            || (self.total_tokens > 0
+                && cached > 0
+                && self
+                    .prompt_tokens
+                    .saturating_add(cached)
+                    .saturating_add(self.completion_tokens)
+                    == self.total_tokens);
+        if cached_is_disjoint {
+            self.prompt_tokens.saturating_add(cached)
+        } else {
+            self.prompt_tokens
+        }
     }
+
+    /// Check against silent prompt compression/shrinking:
+    /// If an expected minimum prompt token count is known, verify that effective `prompt_tokens`
+    /// does not drop below it (catching silent SGLang N-gram prefill dropping or middle-out truncation).
+    pub fn verifies_prompt_floor(&self, min_expected_prompt_tokens: usize) -> bool {
+        self.effective_prompt_tokens_for_floor() >= min_expected_prompt_tokens
+    }
+}
+
+/// Minimum estimated prompt size where automatic upstream prompt-floor verification
+/// activates (`>= 2_048` tokens), avoiding false positives on tiny canned mock
+/// test fixtures while catching SGLang N-gram prefill collapse or middle-out drops.
+pub const MIN_PROMPT_TOKENS_FOR_FLOOR_CHECK: usize = 2_048;
+
+/// Conservative minimum prompt token floor (`estimated_prompt_tokens / 2`) when
+/// `estimated_prompt_tokens >= MIN_PROMPT_TOKENS_FOR_FLOOR_CHECK`.
+pub fn expected_prompt_floor_for(estimated_prompt_tokens: usize) -> Option<usize> {
+    (estimated_prompt_tokens >= MIN_PROMPT_TOKENS_FOR_FLOOR_CHECK)
+        .then_some(estimated_prompt_tokens / 2)
 }
 
 /// Side-channel metadata produced alongside a chat call.
@@ -861,6 +904,16 @@ pub struct ChatMetadata {
     pub accounted_usage: Option<Usage>,
     /// Log probability information for tokens, when requested and returned.
     pub logprobs: Option<serde_json::Value>,
+    /// Requested `max_tokens` before context-window clamping, when computed.
+    pub requested_max_tokens: Option<usize>,
+    /// Effective `max_tokens` sent on the wire after context-window clamping.
+    pub effective_max_tokens: Option<usize>,
+    /// True when `effective_max_tokens < requested_max_tokens`.
+    pub max_tokens_clamped: bool,
+    /// `Some(true)` when provider-reported prompt tokens satisfied the expected
+    /// prompt floor, `Some(false)` when they dropped below it, or `None` when
+    /// unreported / below the floor activation threshold.
+    pub prompt_floor_verified: Option<bool>,
 }
 
 /// A streaming chunk of a chat completion response.

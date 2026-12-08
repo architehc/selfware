@@ -1361,7 +1361,10 @@ fn extract_served_models(json: &serde_json::Value) -> Vec<String> {
 
 enum LocalHealthHint {
     Stub,
+    UnverifiedNative(String),
     NativeRust(String),
+    LlamaCpp,
+    BareStatusOk,
     None,
 }
 
@@ -1387,7 +1390,10 @@ async fn probe_local_health_hint(
     if !resp.status().is_success() {
         return LocalHealthHint::None;
     }
-    let Ok(json) = resp.json::<serde_json::Value>().await else {
+    let Ok(body) = resp.text().await else {
+        return LocalHealthHint::None;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) else {
         return LocalHealthHint::None;
     };
     if model::is_stub_json_value(&json) {
@@ -1398,14 +1404,27 @@ async fn probe_local_health_hint(
         .and_then(|v| v.as_str())
         .is_some_and(|e| e.eq_ignore_ascii_case(crate::engine::native_server::NATIVE_ENGINE_LABEL))
     {
-        let model_label = json
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("local");
-        return LocalHealthHint::NativeRust(format!(
-            "{} ({model_label})",
-            crate::engine::native_server::NATIVE_ENGINE_LABEL
-        ));
+        if model::is_llama_health_json(&body) && model::is_native_engine_health(&json) {
+            let model_label = json
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .trim();
+            return LocalHealthHint::NativeRust(format!(
+                "{} ({model_label})",
+                crate::engine::native_server::NATIVE_ENGINE_LABEL
+            ));
+        }
+        return LocalHealthHint::UnverifiedNative(
+            "Local `/health` advertised `selfware-rust-native` without `status: \"ok\"`, `neural_inference: true`, and a non-empty `model`."
+                .to_string(),
+        );
+    }
+    if model::is_llama_health_json(&body) && model::has_llama_health_proof(&json) {
+        return LocalHealthHint::LlamaCpp;
+    }
+    if model::is_llama_health_json(&body) {
+        return LocalHealthHint::BareStatusOk;
     }
     LocalHealthHint::None
 }
@@ -1795,6 +1814,13 @@ pub async fn diagnose_endpoint_live(
             let served_models = extract_served_models(&json);
             let mut engine_suffix = String::new();
             if is_local {
+                let is_boot_port = parsed
+                    .port_or_known_default()
+                    .is_some_and(|p| model::BOOT_PORT_RANGE.contains(&p));
+                let models_have_llama_proof = json
+                    .get("data")
+                    .and_then(|d| d.as_array())
+                    .is_some_and(|arr| arr.iter().any(model::has_llama_model_entry_proof));
                 match probe_local_health_hint(&client, &parsed, timeout).await {
                     LocalHealthHint::Stub => {
                         return EndpointDiagnostic {
@@ -1812,10 +1838,45 @@ pub async fn diagnose_endpoint_live(
                             ),
                         };
                     }
+                    LocalHealthHint::UnverifiedNative(reason) => {
+                        return EndpointDiagnostic {
+                            endpoint: safe_endpoint,
+                            reachable: true,
+                            failure_class: EndpointFailureClass::StubNotNeural,
+                            http_status: Some(status),
+                            served_models,
+                            latency_ms,
+                            detail: reason,
+                            remediation: Some(
+                                "Verify local GGUF integrity (`selfware boot --check`) or restart the native engine (`selfware boot --auto`)."
+                                    .to_string(),
+                            ),
+                        };
+                    }
                     LocalHealthHint::NativeRust(label) => {
                         engine_suffix = format!(" [engine: {label}]");
                     }
-                    LocalHealthHint::None => {}
+                    LocalHealthHint::LlamaCpp => {
+                        engine_suffix = " [engine: llama-server]".to_string();
+                    }
+                    LocalHealthHint::BareStatusOk | LocalHealthHint::None => {
+                        if is_boot_port && !models_have_llama_proof {
+                            return EndpointDiagnostic {
+                                endpoint: safe_endpoint,
+                                reachable: true,
+                                failure_class: EndpointFailureClass::Unknown,
+                                http_status: Some(status),
+                                served_models,
+                                latency_ms,
+                                detail: "Loopback boot port lacked verified `/health` slot/native telemetry and `/v1/models` engine metadata."
+                                    .to_string(),
+                                remediation: Some(
+                                    "Ensure a real `selfware-rust-native` or `llama-server` engine owns this boot port (`selfware boot --check`)."
+                                        .to_string(),
+                                ),
+                            };
+                        }
+                    }
                 }
             }
 

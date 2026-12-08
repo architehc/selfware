@@ -222,6 +222,16 @@ pub static COMMANDS: &[CommandEntry] = &[
         category: CommandCategory::Tools,
     },
     CommandEntry {
+        name: "/guide",
+        description: "Interactive small-model picker, 4 GiB disk guard, live activation & chat tour",
+        category: CommandCategory::Session,
+    },
+    CommandEntry {
+        name: "/mobile",
+        description: "Probe ADB/Seeker devices, mobile capability fleet, prompt, or USB align",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
         name: "/analyze",
         description: "Analyze the current codebase",
         category: CommandCategory::Tools,
@@ -249,6 +259,81 @@ pub static COMMANDS: &[CommandEntry] = &[
     CommandEntry {
         name: "/swarm",
         description: "Launch multi-agent swarm",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/orchestrate",
+        description: "Run multi-agent orchestrated task with supervised subagents",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/subagent",
+        description: "Manage supervised subagents (spawn|list|status|logs|pause|resume|steer|wait|abort|reap)",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/subagent spawn",
+        description: "Spawn an isolated supervised subagent",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/subagent list",
+        description: "List active and completed subagents",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/subagent status",
+        description: "Show detailed status for a subagent",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/subagent logs",
+        description: "Show recent events and output for a subagent",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/subagent pause",
+        description: "Pause a running subagent",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/subagent resume",
+        description: "Resume a paused subagent",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/subagent steer",
+        description: "Send steering guidance to a subagent",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/subagent send",
+        description: "Send steering guidance to a subagent (alias for /subagent steer)",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/subagent wait",
+        description: "Wait for subagent(s) to finish",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/subagent abort",
+        description: "Cooperatively abort subagent(s)",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/subagent kill",
+        description: "Cooperatively abort subagent(s) (alias for /subagent abort)",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/subagent reap",
+        description: "Remove finished subagents from the session roster",
+        category: CommandCategory::Tools,
+    },
+    CommandEntry {
+        name: "/agents",
+        description: "List active subagents and configured swarm roster",
         category: CommandCategory::Tools,
     },
     CommandEntry {
@@ -398,7 +483,16 @@ pub fn is_exit_command(input: &str) -> bool {
 /// canonical entry that is listed (0.9.1: the menu showed /quit /exit /q,
 /// /ctx /context and /restore /timeline side by side, plus the bare words
 /// `exit`/`quit`).
-pub static MENU_HIDDEN_ALIASES: &[&str] = &["/exit", "/q", "/context", "/timeline", "exit", "quit"];
+pub static MENU_HIDDEN_ALIASES: &[&str] = &[
+    "/exit",
+    "/q",
+    "/context",
+    "/timeline",
+    "/subagent send",
+    "/subagent kill",
+    "exit",
+    "quit",
+];
 
 /// Whether the menu should offer `name` for what the user typed: hidden
 /// aliases only when typed out exactly (so `/q` + Enter still submits).

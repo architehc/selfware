@@ -46,6 +46,13 @@ pub struct DiskUsage {
     pub percent: f32,
 }
 
+impl DiskUsage {
+    /// True only when a non-zero filesystem capacity was measured.
+    pub fn is_measured(&self) -> bool {
+        self.total > 0
+    }
+}
+
 /// Storage estimate for planning
 #[derive(Debug, Clone)]
 pub struct StorageEstimate {
@@ -134,6 +141,9 @@ impl DiskManager {
                 disk.mount_point(),
             ) {
                 let total = disk.total_space();
+                if total == 0 {
+                    continue;
+                }
                 let available = disk.available_space();
                 let used = total.saturating_sub(available);
 
@@ -141,11 +151,7 @@ impl DiskManager {
                     used,
                     total,
                     available,
-                    percent: if total > 0 {
-                        used as f32 / total as f32
-                    } else {
-                        0.0
-                    },
+                    percent: used as f32 / total as f32,
                 });
             }
         }
@@ -158,6 +164,9 @@ impl DiskManager {
         for disk in disks.list() {
             if crate::boot::model::path_matches_disk_mount(&current, disk.mount_point()) {
                 let total = disk.total_space();
+                if total == 0 {
+                    continue;
+                }
                 let available = disk.available_space();
                 let used = total.saturating_sub(available);
 
@@ -165,11 +174,7 @@ impl DiskManager {
                     used,
                     total,
                     available,
-                    percent: if total > 0 {
-                        used as f32 / total as f32
-                    } else {
-                        0.0
-                    },
+                    percent: used as f32 / total as f32,
                 });
             }
         }

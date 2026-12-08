@@ -59,8 +59,8 @@ temperature = 0.1
 # shipping a five-figure default.
 max_iterations = 100
 step_timeout_secs = 600
-# Use XML/structured tool calling compatible with local llama-server & SGLang
-native_function_calling = false
+# Uncomment for non-native XML servers (the default `boot-assistant` profile enables native_function_calling = true)
+# native_function_calling = false
 
 [continuous_work]
 enabled = true

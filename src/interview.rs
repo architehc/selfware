@@ -433,19 +433,32 @@ enum LineInput {
     Line(String),
 }
 
-/// RAII guard that disables raw mode on drop. Ensures the terminal is
-/// restored even if the code between enable/disable panics.
-struct RawModeGuard;
+/// RAII guard that disables raw mode and bracketed paste on drop. Ensures the
+/// terminal is restored even if the code between enable/disable panics.
+struct RawModeGuard {
+    bracketed_paste: bool,
+}
 
 impl RawModeGuard {
     fn enable() -> Result<Self> {
         terminal::enable_raw_mode()?;
-        Ok(Self)
+        crate::agent::interactive::keep_tty_output_newlines();
+        let bracketed_paste = if io::stdout().is_terminal() {
+            let mut stdout = io::stdout();
+            crossterm::execute!(stdout, crossterm::event::EnableBracketedPaste).is_ok()
+        } else {
+            false
+        };
+        Ok(Self { bracketed_paste })
     }
 }
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
+        if self.bracketed_paste {
+            let mut stdout = io::stdout();
+            let _ = crossterm::execute!(stdout, crossterm::event::DisableBracketedPaste);
+        }
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -468,19 +481,43 @@ fn read_line_or_esc() -> Result<LineInput> {
 }
 
 /// Raw-mode line reader that recognises Esc and Ctrl+C/Ctrl+D as
-/// cancellation signals.
+/// cancellation signals and buffers bracketed paste without truncating on newlines.
 fn read_line_raw() -> Result<LineInput> {
     let mut buf = String::new();
     let mut stdout = io::stdout();
 
     loop {
         if event::poll(std::time::Duration::from_millis(5000))? {
-            if let Event::Key(key) = event::read()? {
-                if let Some(input) = handle_raw_key(key, &mut buf, &mut stdout)? {
-                    return Ok(input);
-                }
+            if let Some(input) = handle_raw_event(event::read()?, &mut buf, &mut stdout)? {
+                return Ok(input);
             }
         }
+    }
+}
+
+/// Process one terminal event (`Event::Key` or `Event::Paste`) during the interview prompt.
+fn handle_raw_event(
+    ev: Event,
+    buf: &mut String,
+    out: &mut impl io::Write,
+) -> Result<Option<LineInput>> {
+    match ev {
+        Event::Key(key) => handle_raw_key(key, buf, out),
+        Event::Paste(text) => {
+            let normalized = crate::input::paste::normalize_paste_payload(&text);
+            if !normalized.is_empty() {
+                buf.push_str(&normalized);
+                for (i, line) in normalized.split('\n').enumerate() {
+                    if i > 0 {
+                        write!(out, "\r\n")?;
+                    }
+                    write!(out, "{line}")?;
+                }
+                out.flush()?;
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -572,10 +609,16 @@ fn handle_raw_key(
             out.flush()?;
             None
         }
-        KeyCode::Backspace if buf.pop().is_some() => {
-            // Move cursor back, overwrite, move back again.
-            write!(out, "\x08 \x08")?;
-            out.flush()?;
+        KeyCode::Backspace => {
+            if let Some(ch) = buf.pop() {
+                let cols = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if cols > 0 {
+                    let bs = "\x08".repeat(cols);
+                    let sp = " ".repeat(cols);
+                    write!(out, "{bs}{sp}{bs}")?;
+                    out.flush()?;
+                }
+            }
             None
         }
         _ => None,

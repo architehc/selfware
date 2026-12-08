@@ -67,7 +67,7 @@ pub(crate) async fn build_activation_plan(
 
     let root = resolve_root(requested_root, safety)?;
     let graph = load_advisory_graph(&root, safety).await;
-    let census = localized_census(task, &root, safety).await?;
+    let (census, query_rewritten) = localized_census(task, &root, safety, max_artifacts).await?;
     let ordered = candidate_order(
         task,
         &root,
@@ -78,9 +78,19 @@ pub(crate) async fn build_activation_plan(
     );
 
     let mut warnings = Vec::new();
+    let mut omitted_warnings = 0usize;
+    let mut post_census_skips = 0usize;
+    if query_rewritten {
+        push_warning(
+            &mut warnings,
+            &mut omitted_warnings,
+            "activation localization query exceeded bounded query limits and was rewritten; ranking covers only the bounded query subset".to_string(),
+        );
+    }
     if census.truncated {
         push_warning(
             &mut warnings,
+            &mut omitted_warnings,
             format!(
                 "activation census stopped at a configured resource ceiling after admitting {} file(s) and reading {} bytes; graph suggestions remain confined to the admitted census",
                 census.files.len(), census.scanned_bytes
@@ -90,6 +100,7 @@ pub(crate) async fn build_activation_plan(
     if census.walk_errors > 0 || census.read_errors > 0 {
         push_warning(
             &mut warnings,
+            &mut omitted_warnings,
             format!(
                 "activation census was incomplete after {} walk error(s) and {} checked-read error(s); omitted source is not covered by this run",
                 census.walk_errors, census.read_errors
@@ -99,6 +110,7 @@ pub(crate) async fn build_activation_plan(
     if census.ranking_truncated {
         push_warning(
             &mut warnings,
+            &mut omitted_warnings,
             "activation ranking reached its measured token ceiling; selected artifacts cover only completely ranked census entries".to_string(),
         );
     }
@@ -108,8 +120,10 @@ pub(crate) async fn build_activation_plan(
             break;
         }
         if let Err(error) = validate_relative_artifact_path(&candidate.path) {
+            post_census_skips = post_census_skips.saturating_add(1);
             push_warning(
                 &mut warnings,
+                &mut omitted_warnings,
                 format!("skipped {}: {error}", candidate.path),
             );
             continue;
@@ -124,16 +138,20 @@ pub(crate) async fn build_activation_plan(
         let (content, bytes) = match read {
             Ok(value) => value,
             Err(error) => {
+                post_census_skips = post_census_skips.saturating_add(1);
                 push_warning(
                     &mut warnings,
+                    &mut omitted_warnings,
                     format!("skipped {}: {}", candidate.path, safe_error(&error, &root)),
                 );
                 continue;
             }
         };
         if std::str::from_utf8(&bytes).is_err() {
+            post_census_skips = post_census_skips.saturating_add(1);
             push_warning(
                 &mut warnings,
+                &mut omitted_warnings,
                 format!("skipped {}: source is not valid UTF-8", candidate.path),
             );
             continue;
@@ -180,7 +198,8 @@ pub(crate) async fn build_activation_plan(
     let working_set_sha256 = working_set_digest(&assignments);
     let repository_id = sha256(root.to_string_lossy().as_bytes());
     let task_sha256 = sha256(task.as_bytes());
-    let activation_census_complete = census.census_complete();
+    let activation_census_complete =
+        census.census_complete() && omitted_warnings == 0 && post_census_skips == 0;
     let selection_mode = match &graph.status {
         GraphStatus::Loaded { .. } => "trusted_census_plus_frozen_graph",
         GraphStatus::Missing => "trusted_census_graph_missing",
@@ -198,7 +217,7 @@ pub(crate) async fn build_activation_plan(
             graph_sha256: graph.digest,
             activation_census_sha256: census.manifest_sha256,
             activation_census_complete,
-            activation_ranking_complete: !census.ranking_truncated,
+            activation_ranking_complete: !census.ranking_truncated && !query_rewritten,
             working_set_sha256,
             plan_sha256: "0".repeat(64),
         },
@@ -266,23 +285,152 @@ fn reject_private_root(root: &Path, form: &str) -> Result<()> {
     Ok(())
 }
 
+const LOCALIZE_STOP_WORDS: &[&str] = &[
+    "the", "and", "for", "are", "but", "not", "you", "all", "can", "had", "her", "was", "one",
+    "our", "out", "day", "get", "has", "him", "his", "how", "its", "may", "new", "now", "old",
+    "see", "two", "who", "boy", "did", "she", "use", "her", "way", "many",
+];
+
+fn normalize_localize_term(raw: &str) -> Option<String> {
+    let norm = raw.trim_matches('_').to_lowercase();
+    (norm.len() > 2 && !LOCALIZE_STOP_WORDS.contains(&norm.as_str())).then_some(norm)
+}
+
+fn bounded_localization_query(task: &str) -> (String, bool) {
+    use crate::tools::localize_issue::{
+        MAX_LOCALIZE_QUERY_BYTES, MAX_LOCALIZE_QUERY_TOKENS, MAX_LOCALIZE_QUERY_UNIQUE_TERMS,
+    };
+
+    if task.len() <= MAX_LOCALIZE_QUERY_BYTES {
+        let mut total = 0usize;
+        let mut unique = HashSet::new();
+        let mut within_limits = true;
+        for norm in task
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter_map(normalize_localize_term)
+        {
+            total += 1;
+            unique.insert(norm);
+            if total > MAX_LOCALIZE_QUERY_TOKENS || unique.len() > MAX_LOCALIZE_QUERY_UNIQUE_TERMS {
+                within_limits = false;
+                break;
+            }
+        }
+        if within_limits {
+            return (task.to_string(), false);
+        }
+    }
+
+    // Collect bounded unique-term order and frequencies across normalized non-stopword tokens.
+    let mut unique_order: Vec<String> = Vec::new();
+    let mut freq: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut total_tokens = 0usize;
+    let mut unique_overflow = false;
+    for norm in task
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter_map(normalize_localize_term)
+    {
+        if norm.len() > MAX_LOCALIZE_QUERY_BYTES {
+            unique_overflow = true;
+            continue;
+        }
+        total_tokens = total_tokens.saturating_add(1);
+        if let Some(count) = freq.get_mut(&norm) {
+            *count = count.saturating_add(1);
+        } else if unique_order.len() < MAX_LOCALIZE_QUERY_UNIQUE_TERMS {
+            unique_order.push(norm.clone());
+            freq.insert(norm, 1);
+        } else {
+            unique_overflow = true;
+        }
+    }
+
+    let mut out = String::new();
+    let mut emitted_tokens = 0usize;
+    let push_term = |out: &mut String, emitted_tokens: &mut usize, term: &str| -> bool {
+        if *emitted_tokens >= MAX_LOCALIZE_QUERY_TOKENS {
+            return false;
+        }
+        let add_len = if out.is_empty() {
+            term.len()
+        } else {
+            term.len() + 1
+        };
+        if out.len() + add_len > MAX_LOCALIZE_QUERY_BYTES {
+            return false;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(term);
+        *emitted_tokens += 1;
+        true
+    };
+
+    if !unique_overflow {
+        // `unique <= MAX_LOCALIZE_QUERY_UNIQUE_TERMS`: preserve term frequencies!
+        // First guarantee every unique term appears once (while within byte/token limits),
+        // then distribute remaining token/byte capacity proportionally to extra occurrences.
+        let base = unique_order.len();
+        for term in &unique_order {
+            if !push_term(&mut out, &mut emitted_tokens, term) {
+                break;
+            }
+        }
+        let rem_slots = MAX_LOCALIZE_QUERY_TOKENS.saturating_sub(emitted_tokens);
+        let extra_total = total_tokens.saturating_sub(base);
+        if rem_slots > 0 && extra_total > 0 {
+            for term in &unique_order {
+                let extra = freq.get(term).copied().unwrap_or(1).saturating_sub(1);
+                if extra == 0 {
+                    continue;
+                }
+                let target_extra = if extra_total <= rem_slots {
+                    extra
+                } else {
+                    ((extra as u128 * rem_slots as u128) / extra_total as u128) as usize
+                };
+                for _ in 0..target_extra {
+                    if !push_term(&mut out, &mut emitted_tokens, term) {
+                        return (out, true);
+                    }
+                }
+            }
+        }
+        return (out, true);
+    }
+
+    for term in &unique_order {
+        if !push_term(&mut out, &mut emitted_tokens, term) {
+            break;
+        }
+    }
+    (out, true)
+}
+
 async fn localized_census(
     task: &str,
     root: &Path,
     safety: &SafetyConfig,
-) -> Result<crate::tools::localize_issue::LocalizationCensus> {
-    let task = task.to_string();
+    max_artifacts: usize,
+) -> Result<(crate::tools::localize_issue::LocalizationCensus, bool)> {
+    let (query, query_rewritten) = bounded_localization_query(task);
     let root_string = root.to_string_lossy().into_owned();
     let safety = safety.clone();
-    crate::tools::workspace_root::spawn_blocking(move || {
-        crate::tools::localize_issue::localize_issue_with_census_sync(
-            &task,
+    let max_candidates = max_artifacts
+        .saturating_mul(8)
+        .max(crate::tools::localize_issue::DEFAULT_LOCALIZE_CANDIDATES);
+    let census = crate::tools::workspace_root::spawn_blocking(move || {
+        crate::tools::localize_issue::localize_issue_with_census_and_limit_sync(
+            &query,
             &root_string,
             Some(&safety),
+            max_candidates,
         )
     })
     .await
-    .context("artifact localization task panicked")?
+    .context("artifact localization task panicked")??;
+    Ok((census, query_rewritten))
 }
 
 async fn recomputed_localization_census(
@@ -301,7 +449,7 @@ async fn recomputed_localization_census(
     .context("artifact localization census task panicked")?
 }
 
-async fn load_advisory_graph(root: &Path, safety: &SafetyConfig) -> AdvisoryGraph {
+async fn load_advisory_graph(root: &Path, _safety: &SafetyConfig) -> AdvisoryGraph {
     let path = crate::evolve::graph_cache::graph_path(root);
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -323,15 +471,8 @@ async fn load_advisory_graph(root: &Path, safety: &SafetyConfig) -> AdvisoryGrap
         }
         Ok(_) => {}
     }
-    let bytes = match super::safe_read::read_relative_regular(
-        root,
-        Path::new(".selfware/evolve-graph.yaml"),
-        safety,
-        MAX_GRAPH_BYTES,
-    )
-    .await
-    {
-        Ok((_text, bytes)) => bytes,
+    let bytes = match read_advisory_graph_bytes(root).await {
+        Ok(bytes) => bytes,
         Err(error) => {
             return AdvisoryGraph {
                 status: GraphStatus::Rejected {
@@ -422,6 +563,7 @@ fn candidate_order(
     graph: Option<&GraphIndex>,
     max_artifacts: usize,
 ) -> Vec<CandidateDraft> {
+    let terms = crate::evolve::graph_index::split_terms(task);
     let mut seeds = Vec::new();
     for candidate in localized {
         let Some(path) = normalize_candidate_path(root, &candidate.file) else {
@@ -435,12 +577,20 @@ fn candidate_order(
         }
         let node = graph.and_then(|index| file_node_for_path(index, &path));
         let classification = classification_from_path(&path);
+        let focus_symbol = valid_focus_symbol(&candidate.function)
+            .then(|| candidate.function.clone())
+            .or_else(|| {
+                node.and_then(|file_node| {
+                    graph.and_then(|index| {
+                        best_graph_focus_symbol(index, &file_node.id, None, &terms)
+                    })
+                })
+            });
         seeds.push(CandidateDraft {
             path,
             graph_node_id: node.map(|node| node.id.clone()),
             classification,
-            focus_symbol: valid_focus_symbol(&candidate.function)
-                .then(|| candidate.function.clone()),
+            focus_symbol,
             reasons: vec![candidate.reason.clone()],
         });
     }
@@ -474,6 +624,8 @@ fn candidate_order(
                     continue;
                 }
                 let classification = classification_from_path(&path);
+                let focus_symbol =
+                    best_graph_focus_symbol(index, &node.id, Some(&neighbor), &terms);
                 push_candidate(
                     &mut ordered,
                     &mut seen,
@@ -481,7 +633,7 @@ fn candidate_order(
                         path,
                         graph_node_id: Some(node.id.clone()),
                         classification,
-                        focus_symbol: None,
+                        focus_symbol,
                         reasons: vec![format!("graph neighbor of {node_id}")],
                     },
                 );
@@ -493,7 +645,6 @@ fn candidate_order(
     }
 
     if let Some(index) = graph {
-        let terms = crate::evolve::graph_index::split_terms(task);
         let mut lexical: Vec<(usize, &Node)> = index
             .graph
             .nodes
@@ -518,6 +669,7 @@ fn candidate_order(
                 continue;
             }
             let classification = classification_from_path(&path);
+            let focus_symbol = best_graph_focus_symbol(index, &node.id, None, &terms);
             push_candidate(
                 &mut ordered,
                 &mut seen,
@@ -525,7 +677,7 @@ fn candidate_order(
                     path,
                     graph_node_id: Some(node.id.clone()),
                     classification,
-                    focus_symbol: None,
+                    focus_symbol,
                     reasons: vec![format!("{hits} graph lexical match(es)")],
                 },
             );
@@ -533,6 +685,70 @@ fn candidate_order(
     }
     ordered.truncate(max_artifacts.saturating_mul(8));
     ordered
+}
+
+fn best_graph_focus_symbol(
+    index: &GraphIndex,
+    file_node_id: &str,
+    neighbor_id: Option<&str>,
+    terms: &[String],
+) -> Option<String> {
+    let neighbor_symbol = neighbor_id.and_then(|target_id| {
+        let target = index.node(target_id)?;
+        if target.layer != NodeLayer::Symbol || target.parent_id.as_deref() != Some(file_node_id) {
+            return None;
+        }
+        let sym = target.id.rsplit("::").next().unwrap_or(&target.id);
+        valid_focus_symbol(sym).then(|| (target, sym.to_string()))
+    });
+
+    if let Some((target, sym)) = &neighbor_symbol {
+        if !terms.is_empty() && crate::evolve::graph_index::lexical_hits(target, terms) > 0 {
+            return Some(sym.clone());
+        }
+    }
+
+    if !terms.is_empty() {
+        let mut best: Option<(usize, usize, &str, String)> = None;
+        for node in &index.graph.nodes {
+            if node.layer != NodeLayer::Symbol || node.parent_id.as_deref() != Some(file_node_id) {
+                continue;
+            }
+            let sym = node.id.rsplit("::").next().unwrap_or(&node.id);
+            if !valid_focus_symbol(sym) {
+                continue;
+            }
+            let sym_lower = sym.to_ascii_lowercase();
+            let mut score = crate::evolve::graph_index::lexical_hits(node, terms);
+            if terms.contains(&sym_lower) {
+                score = score.saturating_add(2);
+            }
+            if score == 0 {
+                continue;
+            }
+            let start_line = node
+                .line_range
+                .map(|(start, _)| start)
+                .unwrap_or(usize::MAX);
+            let replace = match &best {
+                None => true,
+                Some((best_score, best_line, best_id, _)) => {
+                    score > *best_score
+                        || (score == *best_score
+                            && (start_line < *best_line
+                                || (start_line == *best_line && node.id.as_str() < *best_id)))
+                }
+            };
+            if replace {
+                best = Some((score, start_line, node.id.as_str(), sym.to_string()));
+            }
+        }
+        if let Some((_, _, _, sym)) = best {
+            return Some(sym);
+        }
+    }
+
+    neighbor_symbol.map(|(_, sym)| sym)
 }
 
 fn push_candidate(
@@ -581,24 +797,63 @@ fn owning_file_node<'a>(index: &'a GraphIndex, id: &str) -> Option<&'a Node> {
     }
 }
 
+const MAX_ROUTES_PER_ARTIFACT: usize = 32;
+
 fn trusted_routes_for_assignments(
     assignments: &[PrimitiveAssignment],
     max_rounds: u8,
 ) -> BTreeSet<AllowedRoute> {
-    if max_rounds <= 1 {
+    if max_rounds <= 1 || assignments.len() <= 1 {
         return BTreeSet::new();
     }
 
     let mut routes = BTreeSet::new();
-    for source in assignments {
-        for destination in assignments {
-            if source.key == destination.key {
-                continue;
+    let n = assignments.len();
+    if n <= MAX_ROUTES_PER_ARTIFACT + 1 {
+        for source in assignments {
+            for destination in assignments {
+                if source.key == destination.key {
+                    continue;
+                }
+                routes.insert(AllowedRoute {
+                    from: source.key.clone(),
+                    to: destination.key.clone(),
+                });
             }
-            routes.insert(AllowedRoute {
-                from: source.key.clone(),
-                to: destination.key.clone(),
-            });
+        }
+        return routes;
+    }
+
+    for (idx, source) in assignments.iter().enumerate() {
+        let mut selected = HashSet::with_capacity(MAX_ROUTES_PER_ARTIFACT);
+        let mut try_add = |target_idx: usize| -> bool {
+            if selected.len() < MAX_ROUTES_PER_ARTIFACT
+                && target_idx != idx
+                && selected.insert(target_idx)
+            {
+                routes.insert(AllowedRoute {
+                    from: source.key.clone(),
+                    to: assignments[target_idx].key.clone(),
+                });
+            }
+            selected.len() >= MAX_ROUTES_PER_ARTIFACT
+        };
+
+        for offset in 1..=16 {
+            try_add((idx + offset) % n);
+        }
+        for offset in 1..=8 {
+            try_add((idx + n - (offset % n)) % n);
+        }
+        let mut chord = 32usize;
+        while chord < n {
+            try_add((idx + chord) % n);
+            chord = chord.saturating_mul(2);
+        }
+        for offset in 17..n {
+            if try_add((idx + offset) % n) {
+                break;
+            }
         }
     }
     routes
@@ -714,20 +969,99 @@ pub(crate) async fn binding_changes(
     changes
 }
 
-async fn current_graph_digest(root: &Path, safety: &SafetyConfig) -> Option<String> {
+async fn current_graph_digest(root: &Path, _safety: &SafetyConfig) -> Option<String> {
     let path = crate::evolve::graph_cache::graph_path(root);
     if std::fs::symlink_metadata(&path).is_err() {
         return None;
     }
-    super::safe_read::read_relative_regular(
-        root,
-        Path::new(".selfware/evolve-graph.yaml"),
-        safety,
-        MAX_GRAPH_BYTES,
-    )
-    .await
-    .ok()
-    .map(|(_text, bytes)| sha256(&bytes))
+    read_advisory_graph_bytes(root)
+        .await
+        .ok()
+        .map(|bytes| sha256(&bytes))
+}
+
+async fn read_advisory_graph_bytes(root: &Path) -> Result<Vec<u8>> {
+    let root = root.to_path_buf();
+    crate::tools::workspace_root::spawn_blocking(move || read_advisory_graph_bytes_sync(&root))
+        .await
+        .context("advisory graph read task panicked")?
+}
+
+#[cfg(unix)]
+fn read_advisory_graph_bytes_sync(root: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let meta = std::fs::symlink_metadata(root)
+        .with_context(|| format!("cannot pin artifact harness root: {}", root.display()))?;
+    anyhow::ensure!(!meta.file_type().is_symlink(), "root is a symlink");
+    let expected = std::fs::canonicalize(root)?;
+    let root_dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)?;
+    let real_root = crate::safety::path_validator::fd_real_path(&root_dir, &expected)?;
+    anyhow::ensure!(real_root == expected, "root changed during open");
+    let root_dev = root_dir.metadata()?.dev();
+
+    let openat_step =
+        |parent: &std::fs::File, name: &str, directory: bool| -> Result<std::fs::File> {
+            let c_name = std::ffi::CString::new(std::ffi::OsStr::new(name).as_bytes())?;
+            let flags = libc::O_RDONLY
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC
+                | if directory {
+                    libc::O_DIRECTORY
+                } else {
+                    libc::O_NONBLOCK
+                };
+            let fd = unsafe { libc::openat(parent.as_raw_fd(), c_name.as_ptr(), flags) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+        };
+
+    let dot_selfware = openat_step(&root_dir, ".selfware", true)?;
+    anyhow::ensure!(
+        dot_selfware.metadata()?.dev() == root_dev,
+        "graph directory crossed device"
+    );
+    let mut file = openat_step(&dot_selfware, "evolve-graph.yaml", false)?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(metadata.dev() == root_dev, "graph file crossed device");
+    anyhow::ensure!(metadata.is_file(), "graph entry is not a regular file");
+    anyhow::ensure!(metadata.nlink() == 1, "graph file has multiple hard links");
+    unsafe {
+        let fd = file.as_raw_fd();
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags != -1 {
+            libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+    }
+    let lexical = expected.join(".selfware/evolve-graph.yaml");
+    let real = crate::safety::path_validator::fd_real_path(&file, &lexical)?;
+    anyhow::ensure!(
+        real.starts_with(&real_root) && real != real_root,
+        "graph file resolved outside root"
+    );
+    anyhow::ensure!(metadata.len() <= MAX_GRAPH_BYTES, "graph file exceeds cap");
+    let mut bytes = Vec::with_capacity(metadata.len().min(MAX_GRAPH_BYTES) as usize);
+    file.by_ref()
+        .take(MAX_GRAPH_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_GRAPH_BYTES,
+        "graph file grew beyond cap"
+    );
+    Ok(bytes)
+}
+
+#[cfg(not(unix))]
+fn read_advisory_graph_bytes_sync(_root: &Path) -> Result<Vec<u8>> {
+    anyhow::bail!("advisory graph secure component-relative reads are unavailable on this platform")
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -762,9 +1096,28 @@ fn display_safe(value: &str) -> String {
         .collect()
 }
 
-fn push_warning(warnings: &mut Vec<String>, warning: String) {
-    if warnings.len() < 20 {
+const MAX_ACTIVATION_WARNINGS: usize = 20;
+
+fn push_warning(warnings: &mut Vec<String>, omitted_warnings: &mut usize, warning: String) {
+    if *omitted_warnings == 0 && warnings.len() < MAX_ACTIVATION_WARNINGS {
         warnings.push(warning);
+    } else if *omitted_warnings == 0 {
+        // Reserve the final slot for a non-droppable summary warning so callers
+        // never silently lose post-census skip notices past the 20-warning cap.
+        warnings.pop();
+        *omitted_warnings = 2;
+        warnings.push(format!(
+            "... and {} additional activation warnings omitted",
+            *omitted_warnings
+        ));
+    } else {
+        *omitted_warnings = omitted_warnings.saturating_add(1);
+        if let Some(last) = warnings.last_mut() {
+            *last = format!(
+                "... and {} additional activation warnings omitted",
+                *omitted_warnings
+            );
+        }
     }
 }
 

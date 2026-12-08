@@ -54,6 +54,23 @@ impl CommandCategory {
             Self::Settings => "⚙️",
         }
     }
+
+    fn render_icon(&self) -> &'static str {
+        if crate::ui::style::is_ascii_mode() {
+            return match self {
+                Self::Chat => ">",
+                Self::File => "F",
+                Self::Git => "G",
+                Self::Tool => "T",
+                Self::Navigation => "N",
+                Self::Settings => "S",
+            };
+        }
+        match self {
+            Self::Settings => "⚙",
+            other => other.icon(),
+        }
+    }
 }
 
 /// The command palette
@@ -363,6 +380,38 @@ impl CommandPalette {
             },
             // Tool commands
             PaletteCommand {
+                name: "Orchestrate multi-agent task".into(),
+                description:
+                    "Decompose and run a task with supervised tool-bearing subagents (`/orchestrate <task>`)"
+                        .into(),
+                command: "/orchestrate ".into(),
+                category: CommandCategory::Tool,
+                shortcut: None,
+            },
+            PaletteCommand {
+                name: "Launch multi-agent swarm".into(),
+                description:
+                    "Orchestrate a multi-agent swarm task with supervised subagents (`/swarm <task>`)"
+                        .into(),
+                command: "/swarm ".into(),
+                category: CommandCategory::Tool,
+                shortcut: None,
+            },
+            PaletteCommand {
+                name: "List live subagents".into(),
+                description: "Inspect active and completed subagents (`/subagent list`)".into(),
+                command: "/subagent list".into(),
+                category: CommandCategory::Tool,
+                shortcut: None,
+            },
+            PaletteCommand {
+                name: "List agents & subagents".into(),
+                description: "Show live subagents and configured swarm roster (`/agents`)".into(),
+                command: "/agents".into(),
+                category: CommandCategory::Tool,
+                shortcut: None,
+            },
+            PaletteCommand {
                 name: "List tools".into(),
                 description: "Show all available tools".into(),
                 command: "/tools".into(),
@@ -429,6 +478,12 @@ impl CommandPalette {
     /// Handle character input
     pub fn on_char(&mut self, c: char) {
         self.query.push(c);
+        self.filter();
+    }
+
+    /// Handle pasted filter text in a single pass.
+    pub fn on_paste(&mut self, text: &str) {
+        self.query.push_str(text);
         self.filter();
     }
 
@@ -516,11 +571,9 @@ impl CommandPalette {
         };
         frame.render_widget(query_text, query_area);
 
-        // Show cursor in palette input
-        let cursor_x = inner
-            .x
-            .saturating_add(2)
-            .saturating_add(self.query.chars().count() as u16);
+        // Show cursor in palette input (display columns, not char count)
+        let query_cols = unicode_width::UnicodeWidthStr::width(self.query.as_str()) as u16;
+        let cursor_x = inner.x.saturating_add(2).saturating_add(query_cols);
         frame.set_cursor_position((
             cursor_x.min(inner.x + inner.width.saturating_sub(1)),
             inner.y,
@@ -564,7 +617,7 @@ impl CommandPalette {
                     .unwrap_or_default();
 
                 let line = Line::from(vec![
-                    Span::raw(format!("{} ", cmd.category.icon())),
+                    Span::raw(format!("{} ", cmd.category.render_icon())),
                     Span::styled(&cmd.name, style.add_modifier(Modifier::BOLD)),
                     Span::styled(shortcut, TuiPalette::muted_style()),
                     Span::raw(" — "),

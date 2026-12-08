@@ -4,11 +4,15 @@
 
 pub(crate) mod args;
 mod bench_cmd;
-mod engine_cmd;
+pub(crate) mod engine_cmd;
+pub(crate) mod guide_cmd;
 pub(crate) mod headless;
 #[cfg(feature = "self-improvement")]
 mod improve_cmd;
 pub(crate) mod init_wizard;
+pub(crate) mod mobile_cmd;
+pub mod orchestrate_cmd;
+pub mod subagent_cmd;
 mod subcommands;
 mod task_cmd;
 mod workflow_cmd;
@@ -160,6 +164,18 @@ async fn load_async_config_with_provenance(
 /// Decide whether auto-calibration should be skipped for the current CLI
 /// invocation.
 ///
+/// Retarget a config (typically bare defaults or StubHarness fallback) onto
+/// the bundled `boot-assistant` profile while preserving any user-explicit
+/// fields and synchronizing `models["default"]`.
+pub(crate) fn retarget_config_to_boot_assistant(config: &mut Config, endpoint: String) {
+    config.endpoint = endpoint;
+    config.apply_cli_model_override(crate::boot::model::SHIPPED_BOOT_MODEL_ID.to_string());
+    if !crate::config::unpack::provenance_is_user_set(config, "context_length") {
+        config.context_length = crate::boot::model::FUNCTIONGEMMA_CTX_32K;
+    }
+    config.sync_default_model_profile();
+}
+
 /// Returns `true` (skip calibration) when:
 /// - The command is purely diagnostic (`config show`, `bench`, `doctor`, …).
 /// - The user explicitly pointed at a config file (`--config`) — they know
@@ -214,6 +230,8 @@ fn should_skip_calibration(cli: &Cli, config: &Config) -> bool {
                 | Commands::Trust { .. }
                 | Commands::Engine { .. }
                 | Commands::Models { .. }
+                | Commands::Mobile { .. }
+                | Commands::Guide { .. }
         )
     );
     if is_diagnostic {
@@ -288,9 +306,20 @@ fn artifact_harness_flag_conflict(cli: &Cli) -> Option<&'static str> {
         }
         return None;
     }
+    if matches!(cli.command, Some(Commands::Orchestrate { .. })) {
+        if cli.tui {
+            return Some(
+                "--tui cannot be combined with `orchestrate`; run `selfware` for the TUI dashboard or omit --tui",
+            );
+        }
+        return None;
+    }
     if cli.prompt.is_some()
         && cli.command.is_some()
-        && !matches!(cli.command, Some(Commands::MultiChat { .. }))
+        && !matches!(
+            cli.command,
+            Some(Commands::MultiChat { .. } | Commands::Orchestrate { .. })
+        )
     {
         return Some(
             "-p/--prompt cannot be combined with a subcommand; pass either `-p <PROMPT>` or a subcommand",
@@ -368,7 +397,7 @@ fn apply_session_model_overrides(cli: &Cli, config: &mut Config) -> Result<()> {
     }
 
     // ── Apply named configuration profile (if requested) ──
-    // `--profile architect|swarm-8|batch-16|batch-32|visual|quick` applies
+    // `--profile architect|swarm-8|batch-16|batch-32|visual|quick|mobile` applies
     // built-in overrides from `ProfileManager` and records `--profile <name>`
     // provenance for every modified field.
     if let Some(ref profile_name) = cli.profile {
@@ -386,7 +415,7 @@ fn apply_session_model_overrides(cli: &Cli, config: &mut Config) -> Result<()> {
             }
             Err(e) => {
                 anyhow::bail!(
-                    "Unknown --profile '{}': {}. Available profiles: architect, swarm-8, batch-16, batch-32, visual, quick.",
+                    "Unknown --profile '{}': {}. Available profiles: architect, swarm-8, batch-16, batch-32, visual, quick, mobile.",
                     profile_name, e
                 );
             }
@@ -828,7 +857,13 @@ pub async fn run() -> Result<()> {
                     };
                 }
                 args::TaskCommands::Edit { id, description } => {
-                    let (records, _) = log.read_all();
+                    let (records, _, read_errors) = log.read_all_detailed();
+                    if !read_errors.is_empty() {
+                        anyhow::bail!(
+                            "Failed to read lifecycle event log: {}",
+                            read_errors.join("; ")
+                        );
+                    }
                     let description_of = |task_id: &str| {
                         Agent::task_status(task_id).ok().map(|c| c.task_description)
                     };
@@ -849,7 +884,13 @@ pub async fn run() -> Result<()> {
                 args::TaskCommands::Resume { id } => (id, task_cmd::ControlVerb::Resume),
                 args::TaskCommands::Cancel { id } => (id, task_cmd::ControlVerb::Cancel),
             };
-            let (records, _) = log.read_all();
+            let (records, _, read_errors) = log.read_all_detailed();
+            if !read_errors.is_empty() {
+                anyhow::bail!(
+                    "Failed to read lifecycle event log: {}",
+                    read_errors.join("; ")
+                );
+            }
             return match task_cmd::control_output(&records, &log, verb.0, verb.1, &alive) {
                 Ok(out) => {
                     print!("{out}");
@@ -958,6 +999,36 @@ pub async fn run() -> Result<()> {
     }
     if let Some(Commands::Models { command }) = &cli.command {
         return engine_cmd::run_models_command(command);
+    }
+    if let Some(Commands::Mobile { command }) = &cli.command {
+        return mobile_cmd::run_mobile_command(command).await;
+    }
+    if let Some(Commands::Guide {
+        models,
+        tour,
+        disk,
+        clean,
+        use_model,
+        yes,
+        json,
+    }) = &cli.command
+    {
+        let active_model = guide_cmd::peek_configured_model_id(cli.config.as_deref());
+        let opts = guide_cmd::GuideCliOptions {
+            models_only: *models,
+            tour_only: *tour,
+            disk_only: *disk,
+            clean_target: clean.clone(),
+            use_model: use_model.clone(),
+            yes: *yes,
+            json: *json
+                || matches!(
+                    cli.output_format,
+                    HeadlessOutputFormat::Json | HeadlessOutputFormat::StreamJson
+                ),
+            config_path: cli.config.as_ref().map(std::path::PathBuf::from),
+        };
+        return guide_cmd::run_guide_cli(opts, active_model.as_deref()).await;
     }
 
     // Recovery must remain reachable even when the selected configuration
@@ -1076,6 +1147,7 @@ pub async fn run() -> Result<()> {
             cli.command,
             Some(
                 Commands::Boot { .. }
+                    | Commands::Guide { .. }
                     | Commands::Init { .. }
                     | Commands::Config { .. }
                     | Commands::Trust { .. }
@@ -1097,20 +1169,23 @@ pub async fn run() -> Result<()> {
         && std::io::IsTerminal::is_terminal(&std::io::stdin())
         && std::io::IsTerminal::is_terminal(&std::io::stdout());
     let mut retargeted_bare_defaults = false;
-    let prev_default_endpoint = config.endpoint.clone();
-    let prev_default_model = config.model.clone();
-    let prev_default_ctx = config.context_length;
+    let prev_config = config.clone();
+    let prev_default_endpoint = prev_config.endpoint.clone();
     if !skip_boot_autostart {
         if crate::boot::model::find_boot_model_spec(&config.model).is_some()
             && config.source_of("endpoint") == crate::config::ConfigSource::Default
         {
-            let target_ctx = if config.model.eq_ignore_ascii_case("boot-assistant") {
+            let user_explicit_ctx =
+                crate::config::unpack::provenance_is_user_set(&config, "context_length");
+            let target_ctx = if user_explicit_ctx {
+                config.context_length
+            } else if config.model.eq_ignore_ascii_case("boot-assistant") {
                 crate::boot::model::FUNCTIONGEMMA_CTX_32K
             } else {
                 crate::boot::model::resolve_boot_model_context(Some(&config.model), None)
             };
             config.endpoint = format!("http://127.0.0.1:{}/v1", crate::boot::model::SERVER_PORT);
-            if config.source_of("context_length") == crate::config::ConfigSource::Default {
+            if !user_explicit_ctx {
                 config.context_length = target_ctx;
             }
             config.sync_default_model_profile();
@@ -1120,24 +1195,34 @@ pub async fn run() -> Result<()> {
             && !should_skip_calibration(&cli, &config)
             && is_interactive_tui
         {
-            config.endpoint = format!("http://127.0.0.1:{}/v1", crate::boot::model::SERVER_PORT);
-            config.model = crate::boot::model::SHIPPED_BOOT_MODEL_ID.to_string();
-            config.context_length = crate::boot::model::FUNCTIONGEMMA_CTX_32K;
-            config.sync_default_model_profile();
+            retarget_config_to_boot_assistant(
+                &mut config,
+                format!("http://127.0.0.1:{}/v1", crate::boot::model::SERVER_PORT),
+            );
             retargeted_bare_defaults = true;
         }
     }
     let mut boot_server_started = false;
     let mut calibrated_during_boot_fallback = false;
     if !skip_boot_autostart && crate::boot::model::is_boot_server_endpoint(&config.endpoint) {
-        match crate::boot::model::ensure_background_boot_server_for_model_with_context(
+        let user_explicit_ctx =
+            crate::config::unpack::provenance_is_user_set(&config, "context_length");
+        match crate::boot::model::ensure_background_boot_server_for_model_with_context_provenance(
             Some(&config.model),
             Some(config.context_length),
+            user_explicit_ctx,
         )
         .await
         {
             Ok(base_url) => {
                 config.endpoint = base_url;
+                if !user_explicit_ctx {
+                    if let Some(actual_ctx) =
+                        crate::boot::model::active_native_boot_server_context()
+                    {
+                        config.context_length = actual_ctx;
+                    }
+                }
                 config.sync_default_model_profile();
                 boot_server_started = true;
             }
@@ -1147,10 +1232,7 @@ pub async fn run() -> Result<()> {
                     config.model
                 );
                 if retargeted_bare_defaults {
-                    config.endpoint = prev_default_endpoint.clone();
-                    config.model = prev_default_model.clone();
-                    config.context_length = prev_default_ctx;
-                    config.sync_default_model_profile();
+                    config = prev_config.clone();
                     if !should_skip_calibration(&cli, &config) {
                         calibrated_during_boot_fallback = true;
                         if let Err(cal_err) =
@@ -1169,10 +1251,7 @@ pub async fn run() -> Result<()> {
                                 "Falling back to non-neural offline StubHarness at {stub_url} \
                                  (EngineKind::StubHarness; run `selfware boot` to configure a neural model)"
                             );
-                            config.endpoint = stub_url;
-                            config.model = crate::boot::model::SHIPPED_BOOT_MODEL_ID.to_string();
-                            config.context_length = crate::boot::model::FUNCTIONGEMMA_CTX_32K;
-                            config.sync_default_model_profile();
+                            retarget_config_to_boot_assistant(&mut config, stub_url);
                             boot_server_started = true;
                         }
                         Err(stub_err) => {
@@ -1183,10 +1262,7 @@ pub async fn run() -> Result<()> {
                     }
                 }
                 if !boot_server_started && !discovered_live_local && retargeted_bare_defaults {
-                    config.endpoint = prev_default_endpoint;
-                    config.model = prev_default_model;
-                    config.context_length = prev_default_ctx;
-                    config.sync_default_model_profile();
+                    config = prev_config;
                 }
             }
         }
@@ -1282,6 +1358,44 @@ pub async fn run() -> Result<()> {
             "execution_mode",
             crate::config::ConfigSource::CliArg(flag.into()),
         );
+    }
+
+    if cli.sandbox {
+        config.yolo.sandbox = true;
+        config.sources.set(
+            "yolo.sandbox",
+            crate::config::ConfigSource::CliArg("--sandbox".into()),
+        );
+    }
+    if let Some(ref image) = cli.sandbox_image {
+        let trimmed = image.trim();
+        if !trimmed.is_empty() {
+            config.yolo.sandbox_image = Some(trimmed.to_string());
+            config.sources.set(
+                "yolo.sandbox_image",
+                crate::config::ConfigSource::CliArg("--sandbox-image".into()),
+            );
+        }
+    }
+    if cli.allow_destructive {
+        config.yolo.allow_destructive_shell = true;
+        config.sources.set(
+            "yolo.allow_destructive_shell",
+            crate::config::ConfigSource::CliArg("--allow-destructive".into()),
+        );
+    }
+    if cli.unattended {
+        config.yolo.unattended = true;
+        config.sources.set(
+            "yolo.unattended",
+            crate::config::ConfigSource::CliArg("--unattended".into()),
+        );
+    }
+    if config.yolo.sandbox {
+        crate::tools::shell_exec::set_container_sandbox_enabled(true);
+    }
+    if let Some(ref image) = config.yolo.sandbox_image {
+        crate::tools::shell_exec::set_container_sandbox_image(Some(image.clone()));
     }
 
     if config.execution_mode == ExecutionMode::Daemon {
@@ -1602,6 +1716,36 @@ pub async fn run() -> Result<()> {
             )
             .await;
         }
+        if let Some(Commands::Orchestrate {
+            task,
+            roles,
+            concurrency,
+            max_depth,
+            timeout,
+        }) = &cli.command
+        {
+            if let Some(positional) = task {
+                anyhow::bail!(
+                    "task supplied twice: via -p and as the `orchestrate` positional \
+                     argument ('{}'); pass it once",
+                    positional
+                );
+            }
+            return orchestrate_cmd::run_orchestrate_one_shot(
+                config,
+                &ctx,
+                &actual_prompt,
+                orchestrate_cmd::OrchestrateOptions {
+                    roles: roles.clone(),
+                    concurrency: *concurrency,
+                    max_depth: *max_depth,
+                    timeout_secs: *timeout,
+                },
+                cli.output_format,
+                cli.quiet,
+            )
+            .await;
+        }
 
         // Headless Normal mode runs read-only tools; the first call that
         // needs a confirmation nobody can give stops the run with the typed
@@ -1755,8 +1899,11 @@ pub async fn run() -> Result<()> {
             }
         }
         let is_multi_chat = matches!(cli.command, Some(Commands::MultiChat { .. }));
-        let should_use_tui =
-            !cli.quiet && !is_multi_chat && (cli.tui || (cli.command.is_none() && !cli.no_tui));
+        let is_orchestrate = matches!(cli.command, Some(Commands::Orchestrate { .. }));
+        let should_use_tui = !cli.quiet
+            && !is_multi_chat
+            && !is_orchestrate
+            && (cli.tui || (cli.command.is_none() && !cli.no_tui));
         if should_use_tui {
             // Fail loudly on a non-terminal launch: the interactive TUI needs
             // a TTY (crossterm raw mode), and previously a CI/pipe/script run
@@ -2153,8 +2300,12 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
 
     // Run TUI using spawn_blocking to properly integrate with tokio runtime
     let exit_cancel_token = cancel_token.clone();
+    let tui_supervisor_handle = crate::ui::tui::TuiSupervisorHandle {
+        supervisor: agent.run_supervisor(),
+        config: config.clone(),
+    };
     let mut tui_handle = tokio::task::spawn_blocking(move || {
-        crate::ui::tui::run_tui_dashboard_with_events(
+        crate::ui::tui::run_tui_dashboard_with_events_and_supervisor(
             &model,
             shared_state,
             event_rx,
@@ -2162,6 +2313,7 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
             permission_tx,
             cancel_token,
             tui_task_control,
+            Some(tui_supervisor_handle),
         )
     });
 
@@ -2180,272 +2332,392 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
             tui_exited_early = true;
             exit_cancel_token.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        _ = async {
-            loop {
-                let input = async_input_rx.recv().await;
+        _ = run_live_agent_tui_input_loop(
+            &mut async_input_rx,
+            &mut agent,
+            &task_control,
+            &bridge_event_tx,
+            &bridge_shared_state,
+            &skill_registry,
+        ) => {}
+    }
+    drop(async_input_rx);
+
+    exit_cancel_token.store(true, std::sync::atomic::Ordering::Relaxed);
+    if !tui_handle.is_finished() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut tui_handle).await;
+    }
+    crate::output::set_tui_active(false);
+
+    // If the TUI exited while a task was still running (its future was dropped
+    // by tokio::select! before run_task's epilogue could run), complete the
+    // interrupted lifecycle and drain task-owned resources cleanly.
+    let _ = tui_exited_early;
+    if agent
+        .task_lifecycle_state()
+        .is_some_and(|state| !state.is_terminal())
+    {
+        let cancel_result: Result<()> =
+            Err(crate::errors::AgentError::for_current_shutdown().into());
+        agent.finish_forced_cancel(&cancel_result).await;
+    }
+
+    // Session end: drain what the session still owns, printed after the TUI
+    // left the alternate screen so the line survives. Bound the outer backstop
+    // above `(deadline + force_grace)` per live session resource so sequential
+    // drains inside `teardown_session_resources` are never aborted mid-grace.
+    agent.run_supervisor().abort_all().await;
+    agent.run_supervisor().reap_terminal().await;
+    let live_session_resources = {
+        let registry = crate::resources::ResourceRegistry::global();
+        let session_id = registry.session().id.clone();
+        registry
+            .unreleased()
+            .into_iter()
+            .filter(|r| r.session == session_id && r.kind.is_drainable())
+            .count()
+    };
+    let teardown_budget = tui_session_teardown_backstop(
+        agent.config().resources.teardown_deadline_secs,
+        live_session_resources,
+    );
+    if tokio::time::timeout(teardown_budget, agent.teardown_session_resources())
+        .await
+        .is_err()
+    {
+        eprintln!(
+            "resources: session teardown exceeded {}s backstop on TUI exit",
+            teardown_budget.as_secs()
+        );
+    }
+
+    // Session-exit summary (claude prints usage on quit): the Round A run
+    // summary — outcome, iterations, files changed, verification, tokens.
+    println!(
+        "{}",
+        crate::output::hyperlink::linkify_for_terminal(&render_run_summary(
+            &agent.run_summary(),
+            None
+        ))
+    );
+
+    // Auto-save conversation/session on exit so history isn't lost — only
+    // when the session carried a user task (a "TUI session exit" placeholder
+    // entry would be picked up by `--continue` with nothing to do).
+    if let Some(task_desc) = agent.session_exit_task_description() {
+        if let Err(e) = agent.save_checkpoint(&task_desc) {
+            warn!("Failed to auto-save session on TUI exit: {}", e);
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "tui")]
+pub(crate) async fn run_live_agent_tui_input_loop(
+    async_input_rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    agent: &mut Agent,
+    task_control: &crate::lifecycle::control::TaskControl,
+    bridge_event_tx: &std::sync::mpsc::Sender<crate::ui::tui::TuiEvent>,
+    bridge_shared_state: &crate::ui::tui::SharedDashboardState,
+    skill_registry: &crate::skills::SkillRegistry,
+) {
+    loop {
+        let input = async_input_rx.recv().await;
 
         match input {
-            Some(ref input) if crate::input::command_registry::is_exit_command(input.trim()) => break,
+            Some(ref input)
+                if !input.contains(['\n', '\r'])
+                    && crate::input::command_registry::is_exit_command(input.trim()) =>
+            {
+                break
+            }
             Some(mut input) => {
                 // Log helper for the slash handlers below (TUI log panel).
+                // Sanitizes raw ANSI/tabs/VS-16 and splits multi-line payloads so
+                // TUI spans never drift or inject raw escape codes.
                 let log_line = |message: String| {
-                    let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::Log {
-                        level: crate::ui::tui::LogLevel::Info,
-                        message,
-                    });
+                    let safe_lines = crate::ui::components::tui_safe_lines(&message);
+                    if safe_lines.is_empty() {
+                        let safe = crate::ui::components::tui_safe_text(&message);
+                        if !safe.is_empty() {
+                            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::Log {
+                                level: crate::ui::tui::LogLevel::Info,
+                                message: safe,
+                            });
+                        }
+                    } else {
+                        for line in safe_lines {
+                            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::Log {
+                                level: crate::ui::tui::LogLevel::Info,
+                                message: line,
+                            });
+                        }
+                    }
                 };
 
-                // Shell passthrough (gemini/aider `!cmd`): run the command,
-                // show the output, and push it into the conversation as
-                // context so the next task sees it. When container sandbox
-                // isolation is enabled (`Ctrl+K` or `/sandbox on`), execute
-                // inside the isolated container instead of on the host.
-                if let Some(cmd) = input.strip_prefix('!').map(str::trim) {
-                    if cmd.is_empty() {
-                        log_line("usage: !<command>".to_string());
+                if !input.contains(['\n', '\r']) {
+                    // Shell passthrough (gemini/aider `!cmd`): run the command,
+                    // show the output, and push it into the conversation as
+                    // context so the next task sees it. When container sandbox
+                    // isolation is enabled (`Ctrl+K` or `/sandbox on`), execute
+                    // inside the isolated container instead of on the host.
+                    if let Some(cmd) = input.strip_prefix('!').map(str::trim) {
+                        if cmd.is_empty() {
+                            log_line("usage: !<command>".to_string());
+                            continue;
+                        }
+                        let rendered = if task_control.is_sandbox_enabled() {
+                            execute_container_sandbox_command(cmd).await
+                        } else {
+                            agent.shell_passthrough(cmd).await
+                        };
+                        log_line(rendered);
                         continue;
                     }
-                    let rendered = if task_control.is_sandbox_enabled() {
-                        execute_container_sandbox_command(cmd).await
-                    } else {
-                        agent.shell_passthrough(cmd).await
-                    };
-                    log_line(rendered);
-                    continue;
-                }
 
-                // /clear resets the model conversation so the next task starts
-                // fresh (the TUI already cleared the display).
-                if input == "/clear" {
-                    agent.clear_conversation();
-                    continue;
-                }
-                // Plan-mode commands drive the real agent state via the same
-                // public setters the interactive dispatcher uses; the
-                // execution gate keys off the `plan_mode` bool.
-                if input == "/plan" {
-                    agent.set_plan_mode(true);
-                    agent.enter_plan_mode();
-                    continue;
-                }
-                if input == "/execute" {
-                    agent.approve_plan();
-                    agent.set_plan_mode(false);
-                    continue;
-                }
-                if input == "/modify" {
-                    agent.clear_plan();
-                    agent.set_plan_mode(false);
-                    continue;
-                }
-                if input == "/yolo" || input.starts_with("/yolo ") {
-                    let arg = input.strip_prefix("/yolo").map(str::trim).unwrap_or("");
-                    let next_mode = match arg.to_ascii_lowercase().as_str() {
-                        "" | "toggle" => match agent.execution_mode() {
-                            crate::config::ExecutionMode::Yolo => {
-                                Some(crate::config::ExecutionMode::Normal)
-                            }
-                            _ => Some(crate::config::ExecutionMode::Yolo),
-                        },
-                        "on" | "true" | "1" | "enable" => Some(crate::config::ExecutionMode::Yolo),
-                        "off" | "false" | "0" | "disable" | "normal" => {
-                            Some(crate::config::ExecutionMode::Normal)
-                        }
-                        _ => None,
-                    };
-                    match next_mode {
-                        Some(mode) => {
-                            agent.set_execution_mode(mode);
-                            let _ = bridge_event_tx
-                                .send(crate::ui::tui::TuiEvent::ModeChangeRequested { mode });
-                        }
-                        None => {
-                            log_line("Usage: /yolo [on|off] — toggle or set YOLO mode".to_string())
-                        }
+                    // /clear resets the model conversation so the next task starts
+                    // fresh (the TUI already cleared the display).
+                    if input == "/clear" {
+                        agent.clear_conversation();
+                        continue;
                     }
-                    continue;
-                }
-                if input == "/mode" || input.starts_with("/mode ") {
-                    let arg = input.strip_prefix("/mode").map(str::trim).unwrap_or("");
-                    let next_mode = if arg.is_empty() {
-                        Some(agent.cycle_execution_mode())
-                    } else {
-                        crate::config::ExecutionMode::parse_user_arg(arg).inspect(|&m| {
-                            agent.set_execution_mode(m);
-                        })
-                    };
-                    match next_mode {
-                        Some(mode) => {
-                            let _ = bridge_event_tx
-                                .send(crate::ui::tui::TuiEvent::ModeChangeRequested { mode });
+                    // Plan-mode commands drive the real agent state via the same
+                    // public setters the interactive dispatcher uses; the
+                    // execution gate keys off the `plan_mode` bool.
+                    if input == "/plan" {
+                        agent.set_plan_mode(true);
+                        agent.enter_plan_mode();
+                        continue;
+                    }
+                    if let Some(plan_task) = input.strip_prefix("/plan ").map(str::trim) {
+                        if plan_task.is_empty() {
+                            agent.set_plan_mode(true);
+                            agent.enter_plan_mode();
+                            continue;
                         }
-                        None => log_line(format!(
+                        input = build_plan_task_prompt(plan_task);
+                    }
+                    if input == "/execute" {
+                        agent.approve_plan();
+                        agent.set_plan_mode(false);
+                        continue;
+                    }
+                    if input == "/modify" {
+                        agent.clear_plan();
+                        agent.set_plan_mode(false);
+                        continue;
+                    }
+                    if input == "/yolo" || input.starts_with("/yolo ") {
+                        let arg = input.strip_prefix("/yolo").map(str::trim).unwrap_or("");
+                        match agent.apply_yolo_slash_arg(arg) {
+                            Ok((mode, summary)) => {
+                                let _ = bridge_event_tx
+                                    .send(crate::ui::tui::TuiEvent::ModeChangeRequested { mode });
+                                log_line(format!("/yolo: {summary}"));
+                            }
+                            Err(usage) => log_line(usage.to_string()),
+                        }
+                        continue;
+                    }
+                    if input == "/mode" || input.starts_with("/mode ") {
+                        let arg = input.strip_prefix("/mode").map(str::trim).unwrap_or("");
+                        let next_mode = if arg.is_empty() {
+                            Some(agent.cycle_execution_mode())
+                        } else {
+                            crate::config::ExecutionMode::parse_user_arg(arg).inspect(|&m| {
+                                agent.set_execution_mode(m);
+                            })
+                        };
+                        match next_mode {
+                            Some(mode) => {
+                                let _ = bridge_event_tx
+                                    .send(crate::ui::tui::TuiEvent::ModeChangeRequested { mode });
+                            }
+                            None => log_line(format!(
                             "/mode: unknown mode '{arg}' (valid: normal, auto-edit, yolo, daemon)"
                         )),
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                // Session slash commands (harness-alignment round E). All of
-                // them answer in the TUI log panel; the same handlers serve
-                // the palette (its commands route through this loop).
-                if input == "/help" {
-                    for line in slash_help_text().lines() {
-                        log_line(line.to_string());
+                    // Session slash commands (harness-alignment round E). All of
+                    // them answer in the TUI log panel; the same handlers serve
+                    // the palette (its commands route through this loop).
+                    if input == "/help" {
+                        for line in slash_help_text().lines() {
+                            log_line(line.to_string());
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                if input == "/status" {
-                    log_line(session_status_text(&agent));
-                    continue;
-                }
-                if input == "/compact" {
-                    let before = agent.message_count();
-                    let target = agent.compaction_threshold();
-                    agent.compress_to_structured_summary(target);
-                    log_line(format!(
-                        "/compact: context compression pass complete — {} → {} messages (target ~{} tokens)",
-                        before,
-                        agent.message_count(),
-                        target
-                    ));
-                    continue;
-                }
-                if input == "/ctx" {
-                    // The REPL's measured label: current conversation tokens
-                    // of the model's window, plus the compaction threshold.
-                    log_line(agent.context_usage_text());
-                    continue;
-                }
-                if input == "/cost" {
-                    // Session scope (every task), same fold as the REPL's
-                    // /cost and /quit — the run summary is per task.
-                    for line in agent
-                        .session_usage()
-                        .render_cost_lines(agent.session_main_loop_tokens())
-                    {
-                        log_line(line);
+                    if input == "/status" {
+                        log_line(session_status_text(agent));
+                        continue;
                     }
-                    continue;
-                }
-                if input == "/model" {
-                    log_line(model_status_text(&agent));
-                    continue;
-                }
-                if let Some(name) = input.strip_prefix("/model ") {
-                    let name = name.trim();
-                    if name.is_empty() {
-                        log_line(model_status_text(&agent));
-                    } else {
-                        match agent.switch_model_with_local_boot(name).await {
-                            Ok(previous) => {
-                                if let Ok(mut state) = bridge_shared_state.lock() {
-                                    state.model = agent.config().model.clone();
-                                    state.connected = true;
-                                }
-                                log_line(format!(
+                    if input == "/compact" {
+                        let before = agent.message_count();
+                        let target = agent.compaction_threshold();
+                        let did_compact = agent.compress_to_structured_summary(target);
+                        if did_compact {
+                            log_line(format!(
+                                "/compact: dropped older messages to codebase-map listing — {} → {} messages (target ~{} tokens)",
+                                before,
+                                agent.message_count(),
+                                target
+                            ));
+                        } else {
+                            log_line(format!(
+                                "/compact: no messages dropped — history ({before} messages) already fits target ~{target} tokens"
+                            ));
+                        }
+                        continue;
+                    }
+                    if input == "/ctx" {
+                        // The REPL's measured label: current conversation tokens
+                        // of the model's window, plus the compaction threshold.
+                        log_line(agent.context_usage_text());
+                        continue;
+                    }
+                    if input == "/cost" {
+                        // Session scope (every task), same fold as the REPL's
+                        // /cost and /quit — the run summary is per task.
+                        for line in agent
+                            .session_usage()
+                            .render_cost_lines(agent.session_main_loop_tokens())
+                        {
+                            log_line(line);
+                        }
+                        continue;
+                    }
+                    if input == "/model" {
+                        log_line(model_status_text(agent));
+                        continue;
+                    }
+                    if let Some(name) = input.strip_prefix("/model ") {
+                        let name = name.trim();
+                        if name.is_empty() {
+                            log_line(model_status_text(agent));
+                        } else {
+                            match agent.switch_model_with_local_boot(name).await {
+                                Ok(previous) => {
+                                    if let Ok(mut state) = bridge_shared_state.lock() {
+                                        state.model = agent.config().model.clone();
+                                        state.connected = true;
+                                    }
+                                    log_line(format!(
                                     "/model: session model switched {previous} → {} @ {} (config file unchanged)",
                                     agent.config().model,
                                     crate::config::redact_endpoint(&agent.config().endpoint)
                                 ));
-                            }
-                            Err(e) => log_line(format!("/model failed: {e}")),
-                        }
-                    }
-                    continue;
-                }
-                if input == "/upgrade" || input.starts_with("/upgrade ") {
-                    let arg = input.strip_prefix("/upgrade").map(str::trim).unwrap_or("");
-                    input = if arg.is_empty() {
-                        "/endpoint upgrade".to_string()
-                    } else {
-                        format!("/endpoint upgrade {arg}")
-                    };
-                }
-                if input == "/endpoint" || input.starts_with("/endpoint ") {
-                    let sub = input.strip_prefix("/endpoint").map(str::trim).unwrap_or("");
-                    let sub_lower = sub.to_ascii_lowercase();
-                    match sub_lower.as_str() {
-                        "" | "status" => {
-                            let gemma_online = crate::boot::model::is_boot_server_healthy(
-                                crate::boot::model::SERVER_PORT,
-                            )
-                            .await;
-                            let srv_kind = crate::boot::model::active_boot_server_kind();
-                            let kind_note = match srv_kind {
-                                Some(crate::engine::EngineKind::StubHarness) => {
-                                    "non-neural offline stub"
                                 }
-                                Some(_) if gemma_online => "online (neural)",
-                                _ if gemma_online => "online",
-                                _ => "standby",
-                            };
-                            log_line(format!(
+                                Err(e) => log_line(format!("/model failed: {e}")),
+                            }
+                        }
+                        continue;
+                    }
+                    if input == "/upgrade" || input.starts_with("/upgrade ") {
+                        let arg = input.strip_prefix("/upgrade").map(str::trim).unwrap_or("");
+                        input = if arg.is_empty() {
+                            "/endpoint upgrade".to_string()
+                        } else {
+                            format!("/endpoint upgrade {arg}")
+                        };
+                    }
+                    if input == "/endpoint" || input.starts_with("/endpoint ") {
+                        let sub = input.strip_prefix("/endpoint").map(str::trim).unwrap_or("");
+                        let sub_lower = sub.to_ascii_lowercase();
+                        match sub_lower.as_str() {
+                            "" | "status" => {
+                                let gemma_online = crate::boot::model::is_boot_server_healthy(
+                                    crate::boot::model::SERVER_PORT,
+                                )
+                                .await;
+                                let srv_kind = crate::boot::model::active_boot_server_kind();
+                                let kind_note = match srv_kind {
+                                    Some(crate::engine::EngineKind::StubHarness) => {
+                                        "non-neural offline stub"
+                                    }
+                                    Some(_) if gemma_online => "online (neural)",
+                                    _ if gemma_online => "online",
+                                    _ => "standby",
+                                };
+                                log_line(format!(
                                 "/endpoint: {} · model: {} · ctx: {} · local boot (:8787): {} (use `/endpoint scout` or `/endpoint upgrade <model>`)",
                                 crate::config::redact_endpoint(&agent.config().endpoint),
                                 agent.config().model,
                                 agent.config().context_length,
                                 kind_note
                             ));
-                        }
-                        "scout" | "gemma" | "find" | "auto" | "recover" => {
-                            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
-                                message: "🦊 Loading FunctionGemma 270M & scouting live endpoints…"
-                                    .to_string(),
-                            });
-                            match agent
-                                .recover_unreachable_endpoint_with_functiongemma(true)
-                                .await
-                            {
-                                Ok(Some(report)) => {
-                                    if let Ok(mut state) = bridge_shared_state.lock() {
-                                        state.model = agent.config().model.clone();
-                                        state.connected = true;
+                            }
+                            "scout" | "gemma" | "find" | "auto" | "recover" => {
+                                let _ = bridge_event_tx
+                                    .send(crate::ui::tui::TuiEvent::StatusUpdate {
+                                    message:
+                                        "🦊 Loading FunctionGemma 270M & scouting live endpoints…"
+                                            .to_string(),
+                                });
+                                match agent
+                                    .recover_unreachable_endpoint_with_functiongemma(true)
+                                    .await
+                                {
+                                    Ok(Some(report)) => {
+                                        if let Ok(mut state) = bridge_shared_state.lock() {
+                                            state.model = agent.config().model.clone();
+                                            state.connected = true;
+                                        }
+                                        let summary = report.summary_line();
+                                        let _ = bridge_event_tx
+                                            .send(crate::ui::tui::TuiEvent::RunOutcome { summary });
                                     }
-                                    let summary = report.summary_line();
-                                    let _ = bridge_event_tx
-                                        .send(crate::ui::tui::TuiEvent::RunOutcome { summary });
-                                }
-                                Ok(None) => {
-                                    log_line(
+                                    Ok(None) => {
+                                        log_line(
                                         "⚠️ Endpoint Scout: no live fallback endpoints responded."
                                             .to_string(),
                                     );
-                                }
-                                Err(e) => {
-                                    log_line(format!("⚠️ Endpoint Scout failed: {e}"));
+                                    }
+                                    Err(e) => {
+                                        log_line(format!("⚠️ Endpoint Scout failed: {e}"));
+                                    }
                                 }
                             }
-                        }
-                        "upgrade" => {
-                            let hw = crate::engine::probe_hardware();
-                            let rec = hw.recommended_cohort_model_id();
-                            log_line(format!(
+                            "upgrade" => {
+                                let hw = crate::engine::probe_hardware();
+                                let rec = hw.recommended_cohort_model_id();
+                                log_line(format!(
                                 "Usage: `/endpoint upgrade <gemma|lfm3|lfm3-256k|slq|bonsai|inkling>` — recommended for this host ({:.1} GiB RAM, {}): `{rec}`",
                                 hw.ram_total_mb as f64 / 1024.0,
                                 hw.preferred_backend().as_str()
                             ));
-                        }
-                        _ if sub_lower.starts_with("upgrade ") => {
-                            let raw_arg = sub
-                                .get("upgrade ".len()..)
-                                .map(str::trim)
-                                .unwrap_or("");
-                            let Some((target_model, requested_ctx)) =
-                                resolve_endpoint_upgrade_target(raw_arg)
-                            else {
-                                log_line(format!(
+                            }
+                            _ if sub_lower.starts_with("upgrade ") => {
+                                let raw_arg =
+                                    sub.get("upgrade ".len()..).map(str::trim).unwrap_or("");
+                                let Some((target_model, default_upgrade_ctx)) =
+                                    resolve_endpoint_upgrade_target(raw_arg)
+                                else {
+                                    log_line(format!(
                                     "⚠️ Unknown local upgrade model `{raw_arg}`. Valid options: `gemma` (`270m`), `lfm3` (`q4`, `rco`), `lfm3-256k` (`256k`), `slq`, `bonsai` (`27b`, `ptq1`), `inkling` (`inkling2`)."
                                 ));
-                                continue;
-                            };
-                            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
+                                    continue;
+                                };
+                                let user_explicit_ctx =
+                                    crate::config::unpack::provenance_is_user_set(
+                                        agent.config(),
+                                        "context_length",
+                                    );
+                                let requested_ctx = if user_explicit_ctx {
+                                    agent.config().context_length
+                                } else {
+                                    default_upgrade_ctx
+                                };
+                                let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
                                 message: format!(
                                     "🦊 Upgrading local neural engine to `{target_model}` (ctx {requested_ctx})…"
                                 ),
                             });
-                            match crate::boot::model::ensure_background_boot_server_for_model_with_context(
+                                match crate::boot::model::ensure_background_boot_server_for_model_with_context_provenance(
                                 Some(target_model),
                                 Some(requested_ctx),
+                                user_explicit_ctx,
                             )
                             .await
                             {
@@ -2490,8 +2762,11 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
                                                 state.model = target_model.to_string();
                                                 state.connected = true;
                                             }
+                                            let ctx_display = ctx_len
+                                                .map(|n| n.to_string())
+                                                .unwrap_or_else(|| "unknown".to_string());
                                             let summary = format!(
-                                                "✅ Upgraded local neural engine to `{target_model}` on `{url}` (ctx {ctx_len} · verified `/v1/models` in {latency_ms}ms)"
+                                                "✅ Upgraded local neural engine to `{target_model}` on `{url}` (ctx {ctx_display} · verified `/v1/models` in {latency_ms}ms)"
                                             );
                                             let _ = bridge_event_tx.send(
                                                 crate::ui::tui::TuiEvent::RunOutcome { summary },
@@ -2514,400 +2789,487 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
                                     log_line(format!("⚠️ Model upgrade failed: {e:#}"));
                                 }
                             }
-                        }
-                        _ if sub.starts_with("http://") || sub.starts_with("https://") => {
-                            let target_url = sub.trim();
-                            let probed = crate::boot::endpoint_scout::probe_openai_endpoint(
-                                target_url,
-                                "User Endpoint",
-                                None,
-                                Some(&agent.config().model),
-                                Some(agent.config().context_length),
-                                None,
-                                std::time::Duration::from_millis(3000),
-                            )
-                            .await;
-                            let probe_verified = probed.is_some();
-                            let chosen =
-                                probed.unwrap_or(crate::boot::endpoint_scout::ScoutedEndpoint {
-                                    provider: "User Endpoint".to_string(),
-                                    endpoint: target_url.to_string(),
-                                    model: agent.config().model.clone(),
-                                    context_length: agent.config().context_length,
-                                    latency_ms: 0,
-                                    profile_name: None,
-                                });
-                            match agent.apply_scouted_endpoint(&chosen) {
-                                Ok(()) => {
-                                    if let Ok(mut state) = bridge_shared_state.lock() {
-                                        state.model = agent.config().model.clone();
-                                        state.connected = probe_verified;
-                                    }
-                                    let msg = if probe_verified {
-                                        format!(
+                            }
+                            _ if sub.starts_with("http://") || sub.starts_with("https://") => {
+                                let target_url = sub.trim();
+                                let probed = crate::boot::endpoint_scout::probe_openai_endpoint(
+                                    target_url,
+                                    "User Endpoint",
+                                    None,
+                                    Some(&agent.config().model),
+                                    Some(agent.config().context_length),
+                                    None,
+                                    std::time::Duration::from_millis(3000),
+                                )
+                                .await;
+                                let probe_verified = probed.is_some();
+                                let chosen = probed.unwrap_or(
+                                    crate::boot::endpoint_scout::ScoutedEndpoint {
+                                        provider: "User Endpoint".to_string(),
+                                        endpoint: target_url.to_string(),
+                                        model: agent.config().model.clone(),
+                                        context_length: Some(agent.config().context_length),
+                                        latency_ms: 0,
+                                        profile_name: None,
+                                    },
+                                );
+                                match agent.apply_scouted_endpoint(&chosen) {
+                                    Ok(()) => {
+                                        if let Ok(mut state) = bridge_shared_state.lock() {
+                                            state.model = agent.config().model.clone();
+                                            state.connected = probe_verified;
+                                        }
+                                        let msg = if probe_verified {
+                                            format!(
                                             "🦊 Switched session endpoint to `{}` (model `{}` · ctx {} · verified via `/models` in {}ms)",
                                             crate::config::redact_endpoint(&agent.config().endpoint),
                                             agent.config().model,
                                             agent.config().context_length,
                                             chosen.latency_ms
                                         )
-                                    } else {
-                                        format!(
+                                        } else {
+                                            format!(
                                             "⚠️ Switched session endpoint to `{}` (model `{}` · ctx {}) — warning: `/models` probe did not respond",
                                             crate::config::redact_endpoint(&agent.config().endpoint),
                                             agent.config().model,
                                             agent.config().context_length
                                         )
-                                    };
-                                    let _ = bridge_event_tx.send(
-                                        crate::ui::tui::TuiEvent::RunOutcome { summary: msg },
-                                    );
+                                        };
+                                        let _ = bridge_event_tx.send(
+                                            crate::ui::tui::TuiEvent::RunOutcome { summary: msg },
+                                        );
+                                    }
+                                    Err(e) => log_line(format!("/endpoint switch failed: {e}")),
                                 }
-                                Err(e) => log_line(format!("/endpoint switch failed: {e}")),
                             }
-                        }
-                        _ => {
-                            log_line(
+                            _ => {
+                                log_line(
                                 "Usage: `/endpoint [status | scout | gemma | upgrade <model> | <http(s)://host:port/v1>]`"
                                     .to_string(),
                             );
-                        }
-                    }
-                    continue;
-                }
-                if input == "/doctor" {
-                    let report = crate::doctor::run_doctor(None).await;
-                    let issues: Vec<&str> = report
-                        .checks
-                        .iter()
-                        .filter(|check| !matches!(check.status, crate::doctor::CheckStatus::Ok))
-                        .map(|check| check.name.as_str())
-                        .collect();
-                    if issues.is_empty() {
-                        log_line(format!(
-                            "/doctor: all {} checks passed",
-                            report.checks.len()
-                        ));
-                    } else {
-                        log_line(format!(
-                            "/doctor: {} issue(s) — {}",
-                            issues.len(),
-                            issues.join(", ")
-                        ));
-                    }
-                    continue;
-                }
-                if input == "/mcp" {
-                    log_line(mcp_servers_text(agent.config()));
-                    continue;
-                }
-                // ── Round E2 handlers (classic ↔ TUI parity + power features)
-                if input == "/undo" {
-                    log_line(agent.undo_last_edit().await);
-                    continue;
-                }
-                if input == "/redo" {
-                    log_line(agent.redo_last_edit().await);
-                    continue;
-                }
-                if input == "/rollback" || input.starts_with("/rollback ") {
-                    use crate::safety::git_exec::{GitScope, SanitizedGitExt};
-                    let sub = input
-                        .strip_prefix("/rollback")
-                        .map(str::trim)
-                        .unwrap_or("edit");
-                    match sub {
-                        "" | "edit" | "undo" => {
-                            let undo_out = agent.undo_last_edit().await;
-                            log_line(format!("/rollback edit: {undo_out}"));
-                        }
-                        "stash" => {
-                            let res = std::process::Command::new("git")
-                                .sanitized_git(".", GitScope::Internal)
-                                .env("LC_ALL", "C")
-                                .args(["stash", "push", "-u", "-m", "selfware-tui-rollback"])
-                                .output();
-                            match res {
-                                Ok(out) => {
-                                    let stdout = String::from_utf8_lossy(&out.stdout);
-                                    let stderr = String::from_utf8_lossy(&out.stderr);
-                                    log_line(format_rollback_stash_outcome(
-                                        out.status.success(),
-                                        out.status.code(),
-                                        &stdout,
-                                        &stderr,
-                                    ));
-                                }
-                                Err(e) => log_line(format!("/rollback stash failed: {e}")),
                             }
                         }
-                        "status" => {
-                            let git_stat = std::process::Command::new("git")
-                                .sanitized_git(".", GitScope::Internal)
-                                .args(["status", "--short", "--branch"])
-                                .output()
-                                .ok()
-                                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                                .unwrap_or_else(|| "(git status unavailable)".to_string());
-                            log_line(format!(
-                                "/rollback status:\n{git_stat}\n{}",
-                                journal_entries_text(5)
-                            ));
-                        }
-                        other => log_line(format!(
-                            "/rollback: unknown mode '{other}' (use: /rollback [edit|stash|status])"
-                        )),
+                        continue;
                     }
-                    continue;
-                }
-                if input == "/unstuck" || input.starts_with("/unstuck ") {
-                    let sub = input.strip_prefix("/unstuck").map(str::trim).unwrap_or("");
-                    let before = agent.message_count();
-                    let target = agent.compaction_threshold();
-                    agent.compress_to_structured_summary(target);
-                    let after = agent.message_count();
-                    if sub.eq_ignore_ascii_case("reset") {
-                        agent.reset_cancellation();
-                        log_line(format!(
-                            "/unstuck reset: cleared cancellation latch and compacted context ({before} → {after} messages)"
-                        ));
-                    } else {
-                        let note = if sub.is_empty() || sub.eq_ignore_ascii_case("nudge") {
-                            "Unstuck recovery activated: compacted stale turns. Ready for your next instruction."
+                    if input == "/doctor" {
+                        let report = crate::doctor::run_doctor(None).await;
+                        let issues: Vec<&str> = report
+                            .checks
+                            .iter()
+                            .filter(|check| !matches!(check.status, crate::doctor::CheckStatus::Ok))
+                            .map(|check| check.name.as_str())
+                            .collect();
+                        if issues.is_empty() {
+                            log_line(format!(
+                                "/doctor: all {} checks passed",
+                                report.checks.len()
+                            ));
                         } else {
-                            sub
-                        };
-                        let _ = task_control.enqueue_user_message(note);
-                        log_line(format!(
-                            "/unstuck: compacted context ({before} → {after} messages) and queued recovery directive"
-                        ));
-                    }
-                    continue;
-                }
-                if input == "/sandbox" || input.starts_with("/sandbox ") {
-                    let sub = input.strip_prefix("/sandbox").map(str::trim).unwrap_or("");
-                    let sub_lower = sub.to_ascii_lowercase();
-                    match sub_lower.as_str() {
-                        "" | "status" => {
-                            let rt = crate::ui::tui::detect_container_runtime()
-                                .unwrap_or("none detected");
                             log_line(format!(
-                                "/sandbox: {} (container runtime: {rt})",
-                                if task_control.is_sandbox_enabled() {
-                                    "ON"
-                                } else {
-                                    "OFF"
+                                "/doctor: {} issue(s) — {}",
+                                issues.len(),
+                                issues.join(", ")
+                            ));
+                        }
+                        continue;
+                    }
+                    if input == "/mcp" {
+                        log_line(mcp_servers_text(agent.config()));
+                        continue;
+                    }
+                    if input == "/guide" || input.starts_with("/guide ") {
+                        let sub = input.strip_prefix("/guide").map(str::trim).unwrap_or("");
+                        if let Some(slug_arg) = guide_cmd::parse_guide_use_subcommand(sub) {
+                            let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::StatusUpdate {
+                                message: format!(
+                                    "🦊 Activating `{slug_arg}` via pure-Rust engine…"
+                                ),
+                            });
+                            match guide_cmd::guide_use_model_for_agent(agent, &slug_arg).await {
+                                Ok((outcome, summary)) => {
+                                    if let Ok(mut state) = bridge_shared_state.lock() {
+                                        state.model = outcome.entry.model_id.to_string();
+                                        state.connected = true;
+                                    }
+                                    let _ = bridge_event_tx
+                                        .send(crate::ui::tui::TuiEvent::RunOutcome { summary });
                                 }
-                            ));
-                        }
-                        "on" | "true" | "1" | "enable" => {
-                            task_control.set_sandbox_enabled(true);
-                            let rt = crate::ui::tui::detect_container_runtime()
-                                .unwrap_or("none detected");
-                            log_line(format!(
-                                "/sandbox: container isolation ENABLED (runtime: {rt})"
-                            ));
-                        }
-                        "off" | "false" | "0" | "disable" => {
-                            task_control.set_sandbox_enabled(false);
-                            log_line("/sandbox: container isolation DISABLED".to_string());
-                        }
-                        _ if sub_lower.starts_with("run ") => {
-                            let cmd_str = sub[4..].trim();
-                            if cmd_str.is_empty() {
-                                log_line("Usage: /sandbox run <command>".to_string());
-                            } else {
-                                let out = execute_container_sandbox_command(cmd_str).await;
-                                log_line(out);
+                                Err(e) => {
+                                    log_line(format!("⚠️ {e}"));
+                                }
                             }
+                        } else {
+                            let active = agent.config().model.clone();
+                            log_line(guide_cmd::guide_slash_text(sub, Some(&active)).await);
                         }
-                        _ => log_line(
-                            "Usage: /sandbox [on|off|status|run <cmd>] (or Ctrl+K in TUI)"
-                                .to_string(),
-                        ),
+                        continue;
                     }
-                    continue;
-                }
-                if input == "/queue" || input.starts_with("/queue ") {
-                    let sub = input.strip_prefix("/queue").map(str::trim).unwrap_or("");
-                    match sub {
-                        "" | "list" | "ls" => {
-                            let items = task_control.list_queued_messages();
-                            if items.is_empty() {
-                                log_line("/queue: empty".to_string());
-                            } else {
+                    if input == "/mobile" || input.starts_with("/mobile ") {
+                        let sub = input.strip_prefix("/mobile").map(str::trim).unwrap_or("");
+                        log_line(mobile_cmd::mobile_slash_text(sub).await);
+                        continue;
+                    }
+                    // ── Round E2 handlers (classic ↔ TUI parity + power features)
+                    if input == "/undo" {
+                        log_line(agent.undo_last_edit().await);
+                        continue;
+                    }
+                    if input == "/redo" {
+                        log_line(agent.redo_last_edit().await);
+                        continue;
+                    }
+                    if input == "/rollback" || input.starts_with("/rollback ") {
+                        use crate::safety::git_exec::{GitScope, SanitizedGitExt};
+                        let sub = input
+                            .strip_prefix("/rollback")
+                            .map(str::trim)
+                            .unwrap_or("edit");
+                        match sub {
+                            "" | "edit" | "undo" => {
+                                let undo_out = agent.undo_last_edit().await;
+                                log_line(format!("/rollback edit: {undo_out}"));
+                            }
+                            "stash" => {
+                                let res = std::process::Command::new("git")
+                                    .sanitized_git(".", GitScope::Internal)
+                                    .env("LC_ALL", "C")
+                                    .args(["stash", "push", "-u", "-m", "selfware-tui-rollback"])
+                                    .output();
+                                match res {
+                                    Ok(out) => {
+                                        let stdout = String::from_utf8_lossy(&out.stdout);
+                                        let stderr = String::from_utf8_lossy(&out.stderr);
+                                        log_line(format_rollback_stash_outcome(
+                                            out.status.success(),
+                                            out.status.code(),
+                                            &stdout,
+                                            &stderr,
+                                        ));
+                                    }
+                                    Err(e) => log_line(format!("/rollback stash failed: {e}")),
+                                }
+                            }
+                            "status" => {
+                                let git_stat = std::process::Command::new("git")
+                                    .sanitized_git(".", GitScope::Internal)
+                                    .args(["status", "--short", "--branch"])
+                                    .output()
+                                    .ok()
+                                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                                    .unwrap_or_else(|| "(git status unavailable)".to_string());
                                 log_line(format!(
-                                    "/queue ({} pending): {}",
-                                    items.len(),
-                                    items.join(" | ")
+                                    "/rollback status:\n{git_stat}\n{}",
+                                    journal_entries_text(5)
                                 ));
                             }
+                            other => log_line(format!(
+                            "/rollback: unknown mode '{other}' (use: /rollback [edit|stash|status])"
+                        )),
                         }
-                        "clear" | "flush" => {
-                            let n = task_control.clear_queued_messages();
-                            log_line(format!("/queue: cleared {n} message(s)"));
-                        }
-                        other => {
-                            let n = task_control.enqueue_user_message(other);
-                            log_line(format!("/queue: queued message #{n}"));
-                        }
+                        continue;
                     }
-                    continue;
-                }
-                if input == "/agents" {
-                    log_line(agents_status_text());
-                    continue;
-                }
-                if input == "/permissions" {
-                    log_line(permissions_text(&agent));
-                    continue;
-                }
-                if input == "/bug" {
-                    log_line(bug_report_text(&agent));
-                    continue;
-                }
-                if input == "/journal" {
-                    log_line(journal_entries_text(10));
-                    continue;
-                }
-                if input == "/memory" {
-                    log_line(agent.memory_status_text());
-                    continue;
-                }
-                if input == "/tools" {
-                    log_line(tools_text(&agent));
-                    continue;
-                }
-                if input == "/garden" {
-                    match crate::ui::garden::build_garden_from_path(".") {
-                        Ok(garden) => {
-                            let rendered = garden.render();
-                            for line in rendered.lines().take(24) {
-                                log_line(line.to_string());
+                    if input == "/unstuck" || input.starts_with("/unstuck ") {
+                        let sub = input.strip_prefix("/unstuck").map(str::trim).unwrap_or("");
+                        let before = agent.message_count();
+                        let target = agent.compaction_threshold();
+                        let _ = agent.compress_to_structured_summary(target);
+                        let after = agent.message_count();
+                        if sub.eq_ignore_ascii_case("reset") {
+                            agent.reset_cancellation();
+                            log_line(format!(
+                            "/unstuck reset: cleared cancellation latch and compacted context ({before} → {after} messages)"
+                        ));
+                        } else {
+                            let note = if sub.is_empty() || sub.eq_ignore_ascii_case("nudge") {
+                                "Unstuck recovery activated: compacted stale turns. Ready for your next instruction."
+                            } else {
+                                sub
+                            };
+                            let _ = task_control.enqueue_user_message(note);
+                            log_line(format!(
+                            "/unstuck: compacted context ({before} → {after} messages) and queued recovery directive"
+                        ));
+                        }
+                        continue;
+                    }
+                    if input == "/sandbox" || input.starts_with("/sandbox ") {
+                        let sub = input.strip_prefix("/sandbox").map(str::trim).unwrap_or("");
+                        let sub_lower = sub.to_ascii_lowercase();
+                        match sub_lower.as_str() {
+                            "" | "status" => {
+                                let rt = crate::ui::tui::detect_container_runtime()
+                                    .unwrap_or("none detected");
+                                log_line(format!(
+                                    "/sandbox: {} (container runtime: {rt})",
+                                    if task_control.is_sandbox_enabled() {
+                                        "ON"
+                                    } else {
+                                        "OFF"
+                                    }
+                                ));
                             }
+                            "on" | "true" | "1" | "enable" => {
+                                agent.set_sandbox_mode(true);
+                                task_control.set_sandbox_enabled(true);
+                                let rt = crate::ui::tui::detect_container_runtime()
+                                    .unwrap_or("none detected");
+                                log_line(format!(
+                                    "/sandbox: container isolation ENABLED (runtime: {rt})"
+                                ));
+                            }
+                            "off" | "false" | "0" | "disable" => {
+                                agent.set_sandbox_mode(false);
+                                task_control.set_sandbox_enabled(false);
+                                log_line("/sandbox: container isolation DISABLED".to_string());
+                            }
+                            _ if sub_lower.starts_with("run ") => {
+                                let cmd_str = sub[4..].trim();
+                                if cmd_str.is_empty() {
+                                    log_line("Usage: /sandbox run <command>".to_string());
+                                } else {
+                                    let out = execute_container_sandbox_command(cmd_str).await;
+                                    log_line(out);
+                                }
+                            }
+                            _ => log_line(
+                                "Usage: /sandbox [on|off|status|run <cmd>] (or Ctrl+K in TUI)"
+                                    .to_string(),
+                            ),
                         }
-                        Err(e) => log_line(format!("/garden failed: {e}")),
+                        continue;
                     }
-                    continue;
-                }
-                if input == "/analyze" || input.starts_with("/analyze ") {
-                    let path = input
-                        .strip_prefix("/analyze")
-                        .map(str::trim)
-                        .filter(|p| !p.is_empty())
-                        .unwrap_or(".");
-                    if let Err(e) = agent.analyze(path).await {
-                        log_line(format!("/analyze failed: {e}"));
-                    }
-                    continue;
-                }
-                if input == "/review" || input.starts_with("/review ") {
-                    let path = input
-                        .strip_prefix("/review")
-                        .map(str::trim)
-                        .filter(|p| !p.is_empty())
-                        .unwrap_or(".");
-                    if let Err(e) = agent.review(path).await {
-                        log_line(format!("/review failed: {e}"));
-                    }
-                    continue;
-                }
-                if input == "/explain" || input.starts_with("/explain ") {
-                    let args = input.strip_prefix("/explain").map(str::trim).unwrap_or("");
-                    if args.is_empty() {
-                        log_line("Usage: /explain <path> | /explain --level <level> | /explain --curriculum <dir>".to_string());
-                    } else {
-                        agent.handle_explain_command(args).await;
-                    }
-                    continue;
-                }
-                if input == "/scan" || input.starts_with("/scan ") {
-                    let path_arg = input
-                        .strip_prefix("/scan")
-                        .map(str::trim)
-                        .filter(|p| !p.is_empty())
-                        .unwrap_or(".");
-                    if path_arg == "help" {
-                        log_line("Usage: /scan <path>".to_string());
-                    } else {
-                        agent.handle_scan_command(path_arg).await;
-                    }
-                    continue;
-                }
-                if input == "/resume" {
-                    log_line(journal_entries_text(10));
-                    log_line("resume one with: /resume <task-id-prefix>".to_string());
-                    continue;
-                }
-                if let Some(prefix) = input.strip_prefix("/resume ").map(str::trim) {
-                    let tasks = crate::agent::Agent::list_tasks().unwrap_or_default();
-                    let entry = tasks.iter().find(|t| t.task_id.starts_with(prefix));
-                    match entry {
-                        Some(entry) => {
-                            let task_id = entry.task_id.clone();
-                            let title = format!(
-                                "{}{}",
-                                journal_title(&entry.task_description, 48),
-                                entry.edited_suffix()
-                            );
-                            match Agent::resume(agent.config().clone(), &task_id).await {
-                                Ok(resumed) => {
-                                    let count = resumed.message_count();
-                                    // Carry this session's wiring over (event
-                                    // sender, permission channel, progress
-                                    // emitter, Esc token, Tasks-pane control,
-                                    // …): the same helper the REPL uses.
-                                    agent.restore_resumed_state(resumed);
+                    if input == "/queue" || input.starts_with("/queue ") {
+                        let sub = input.strip_prefix("/queue").map(str::trim).unwrap_or("");
+                        match sub {
+                            "" | "list" | "ls" => {
+                                let items = task_control.list_queued_messages();
+                                if items.is_empty() {
+                                    log_line("/queue: empty".to_string());
+                                } else {
                                     log_line(format!(
-                                        "resumed '{title}' ({count} messages) — continue chatting"
+                                        "/queue ({} pending): {}",
+                                        items.len(),
+                                        items.join(" | ")
                                     ));
                                 }
-                                Err(e) => log_line(format!("/resume failed: {e}")),
+                            }
+                            "clear" | "flush" => {
+                                let n = task_control.clear_queued_messages();
+                                log_line(format!("/queue: cleared {n} message(s)"));
+                            }
+                            other => {
+                                let n = task_control.enqueue_user_message(other);
+                                log_line(format!("/queue: queued message #{n}"));
                             }
                         }
-                        None => log_line(format!("no journal entry matching '{prefix}'")),
+                        continue;
                     }
-                    continue;
-                }
-                if input == "/skills" {
-                    if skill_registry.is_empty() {
+                    if input == "/agents" {
                         log_line(
+                            subagent_cmd::agents_and_subagents_status_text(&agent.run_supervisor())
+                                .await,
+                        );
+                        continue;
+                    }
+                    if input == "/subagent" || input.starts_with("/subagent ") {
+                        match subagent_cmd::parse_subagent_slash(&input) {
+                            Ok(action) => {
+                                let rendered = subagent_cmd::execute_subagent_slash_command(
+                                    action,
+                                    &agent.run_supervisor(),
+                                    agent.config(),
+                                )
+                                .await;
+                                log_line(rendered);
+                            }
+                            Err(e) => log_line(format!("❌ {e}")),
+                        }
+                        continue;
+                    }
+                    if input == "/orchestrate" || input == "/swarm" {
+                        log_line("Usage: /orchestrate <task> (or /swarm <task>)".to_string());
+                        continue;
+                    }
+                    if let Some(rest) = input
+                        .strip_prefix("/orchestrate ")
+                        .or_else(|| input.strip_prefix("/swarm "))
+                    {
+                        let task_text = rest.trim();
+                        if task_text.is_empty() {
+                            log_line("Usage: /orchestrate <task> (or /swarm <task>)".to_string());
+                            continue;
+                        }
+                        agent.activate_tool("subagent");
+                        agent.authorize_tool_session("subagent");
+                        input = orchestrate_cmd::wrap_orchestrator_task_prompt(
+                            task_text,
+                            &[],
+                            agent.max_subagent_depth(),
+                        );
+                    }
+                    if input == "/permissions" {
+                        log_line(permissions_text(agent));
+                        continue;
+                    }
+                    if input == "/bug" {
+                        log_line(bug_report_text(agent));
+                        continue;
+                    }
+                    if input == "/journal" {
+                        log_line(journal_entries_text(10));
+                        continue;
+                    }
+                    if input == "/memory" {
+                        log_line(agent.memory_status_text());
+                        continue;
+                    }
+                    if input == "/tools" {
+                        log_line(tools_text(agent));
+                        continue;
+                    }
+                    if input == "/garden" {
+                        match crate::ui::garden::build_garden_from_path(".") {
+                            Ok(garden) => {
+                                let rendered = garden.render();
+                                for line in crate::ui::components::tui_safe_lines(&rendered)
+                                    .into_iter()
+                                    .take(24)
+                                {
+                                    log_line(line);
+                                }
+                            }
+                            Err(e) => log_line(format!("/garden failed: {e}")),
+                        }
+                        continue;
+                    }
+                    if input == "/analyze" || input.starts_with("/analyze ") {
+                        let path = input
+                            .strip_prefix("/analyze")
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .unwrap_or(".");
+                        if let Err(e) = agent.analyze(path).await {
+                            log_line(format!("/analyze failed: {e}"));
+                        }
+                        continue;
+                    }
+                    if input == "/review" || input.starts_with("/review ") {
+                        let path = input
+                            .strip_prefix("/review")
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .unwrap_or(".");
+                        if let Err(e) = agent.review(path).await {
+                            log_line(format!("/review failed: {e}"));
+                        }
+                        continue;
+                    }
+                    if input == "/explain" || input.starts_with("/explain ") {
+                        let args = input.strip_prefix("/explain").map(str::trim).unwrap_or("");
+                        if args.is_empty() {
+                            log_line("Usage: /explain <path> | /explain --level <level> | /explain --curriculum <dir>".to_string());
+                        } else {
+                            for line in agent.handle_explain_command(args).await {
+                                log_line(line);
+                            }
+                        }
+                        continue;
+                    }
+                    if input == "/scan" || input.starts_with("/scan ") {
+                        let path_arg = input
+                            .strip_prefix("/scan")
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .unwrap_or(".");
+                        if path_arg == "help" {
+                            log_line("Usage: /scan <path>".to_string());
+                        } else {
+                            for line in agent.handle_scan_command(path_arg).await {
+                                log_line(line);
+                            }
+                        }
+                        continue;
+                    }
+                    if input == "/resume" {
+                        log_line(journal_entries_text(10));
+                        log_line("resume one with: /resume <task-id-prefix>".to_string());
+                        continue;
+                    }
+                    if let Some(prefix) = input.strip_prefix("/resume ").map(str::trim) {
+                        let tasks = crate::agent::Agent::list_tasks().unwrap_or_default();
+                        let entry = tasks.iter().find(|t| t.task_id.starts_with(prefix));
+                        match entry {
+                            Some(entry) => {
+                                let task_id = entry.task_id.clone();
+                                let title = format!(
+                                    "{}{}",
+                                    journal_title(&entry.task_description, 48),
+                                    entry.edited_suffix()
+                                );
+                                match Agent::resume(agent.config().clone(), &task_id).await {
+                                    Ok(resumed) => {
+                                        let count = resumed.message_count();
+                                        // Carry this session's wiring over (event
+                                        // sender, permission channel, progress
+                                        // emitter, Esc token, Tasks-pane control,
+                                        // …): the same helper the REPL uses.
+                                        agent.restore_resumed_state(resumed);
+                                        log_line(format!(
+                                        "resumed '{title}' ({count} messages) — continue chatting"
+                                    ));
+                                    }
+                                    Err(e) => log_line(format!("/resume failed: {e}")),
+                                }
+                            }
+                            None => log_line(format!("no journal entry matching '{prefix}'")),
+                        }
+                        continue;
+                    }
+                    if input == "/skills" {
+                        if skill_registry.is_empty() {
+                            log_line(
                             "no skills found in ~/.selfware/skills, ./.selfware/skills, or ./.selfware/commands"
                                 .to_string(),
                         );
-                    } else {
-                        let mut out = format!("{} skill(s) available:", skill_registry.len());
-                        for skill in skill_registry.list() {
-                            let unverified_suffix =
-                                if skill.verified { "" } else { " (UNVERIFIED)" };
-                            out.push_str(&format!(
-                                "\n  /{}{} — {}",
-                                skill.name, unverified_suffix, skill.description
-                            ));
+                        } else {
+                            let mut out = format!("{} skill(s) available:", skill_registry.len());
+                            for skill in skill_registry.list() {
+                                let unverified_suffix =
+                                    if skill.verified { "" } else { " (UNVERIFIED)" };
+                                out.push_str(&format!(
+                                    "\n  /{}{} — {}",
+                                    skill.name, unverified_suffix, skill.description
+                                ));
+                            }
+                            log_line(out);
                         }
-                        log_line(out);
-                    }
-                    continue;
-                }
-                // Dynamic slash skill invocation or unsupported slash command.
-                if let Some(cmd_rest) = input.strip_prefix('/') {
-                    let mut parts = cmd_rest.splitn(2, ' ');
-                    let skill_name = parts.next().unwrap_or("");
-                    let arguments = parts.next().unwrap_or("").trim();
-                    if let Some(skill) = skill_registry.get(skill_name) {
-                        let unverified_suffix = if skill.verified { "" } else { " (UNVERIFIED)" };
-                        log_line(format!("Activated skill: /{skill_name}{unverified_suffix}"));
-                        input = skill.render_with_trust_gate(arguments);
-                    } else {
-                        warn!("Slash command '{}' not supported in TUI mode", input);
-                        let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::Log {
-                            level: crate::ui::tui::LogLevel::Warning,
-                            message: format!(
-                                "'{}' is not supported in TUI mode — use interactive CLI mode",
-                                input
-                            ),
-                        });
                         continue;
+                    }
+                    // Dynamic slash skill invocation or unsupported slash command.
+                    if crate::agent::interactive::looks_like_slash_command(input.trim()) {
+                        if let Some(cmd_rest) = input.trim().strip_prefix('/') {
+                            let mut parts = cmd_rest.splitn(2, ' ');
+                            let skill_name = parts.next().unwrap_or("");
+                            let arguments = parts.next().unwrap_or("").trim();
+                            if let Some(skill) = skill_registry.get(skill_name) {
+                                let unverified_suffix =
+                                    if skill.verified { "" } else { " (UNVERIFIED)" };
+                                log_line(format!(
+                                    "Activated skill: /{skill_name}{unverified_suffix}"
+                                ));
+                                input = skill.render_with_trust_gate(arguments);
+                            } else {
+                                warn!("Slash command '{}' not supported in TUI mode", input);
+                                let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::Log {
+                                    level: crate::ui::tui::LogLevel::Warning,
+                                    message: format!(
+                                    "'{}' is not supported in TUI mode — use interactive CLI mode",
+                                    input
+                                ),
+                                });
+                                continue;
+                            }
+                        }
                     }
                 }
                 // A stale latched cancel token (e.g. Esc pressed just as the
@@ -2919,8 +3281,9 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
                     agent.set_fork_parent(parent);
                 }
                 // @path attachments (claude/gemini parity): resolve `@file`
-                // tokens into context blocks appended to the task.
-                let attachments = expand_attachments(&input);
+                // tokens into workspace-validated, sanitized, token-budgeted
+                // context blocks appended to the task.
+                let attachments = expand_attachments_for_agent(agent, &input);
                 let task = if attachments.is_empty() {
                     input
                 } else {
@@ -2999,7 +3362,7 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
                         message: "⚡ Auto-recovering from CALL_TIME_CAP…".to_string(),
                     });
                     let target = agent.compaction_threshold();
-                    agent.compress_to_structured_summary(target);
+                    let _ = agent.compress_to_structured_summary(target);
                     agent.reset_cancellation();
                     let recovery_task = format!(
                         "Continue the autonomous workflow for the task below from the current workspace state. \
@@ -3016,7 +3379,7 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
                 // End-of-task outcome in the chat + logs, like the CLI's
                 // ✅/⚠️ banner and run summary (the TUI showed none).
                 let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::RunOutcome {
-                    summary: tui_run_outcome_text(&agent, &run_result),
+                    summary: tui_run_outcome_text(agent, &run_result),
                 });
 
                 // If the user queued follow-up messages during the final step
@@ -3038,83 +3401,13 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
                         warn!("Agent failed to run queued follow-up task: {}", e);
                     }
                     let _ = bridge_event_tx.send(crate::ui::tui::TuiEvent::RunOutcome {
-                        summary: tui_run_outcome_text(&agent, &follow_result),
+                        summary: tui_run_outcome_text(agent, &follow_result),
                     });
                 }
             }
             _ => break,
         }
     }
-        } => {}
-    }
-    drop(async_input_rx);
-
-    exit_cancel_token.store(true, std::sync::atomic::Ordering::Relaxed);
-    if !tui_handle.is_finished() {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut tui_handle).await;
-    }
-    crate::output::set_tui_active(false);
-
-    // If the TUI exited while a task was still running (its future was dropped
-    // by tokio::select! before run_task's epilogue could run), complete the
-    // interrupted lifecycle and drain task-owned resources cleanly.
-    let _ = tui_exited_early;
-    if agent
-        .task_lifecycle_state()
-        .is_some_and(|state| !state.is_terminal())
-    {
-        let cancel_result: Result<()> =
-            Err(crate::errors::AgentError::for_current_shutdown().into());
-        agent.finish_forced_cancel(&cancel_result).await;
-    }
-
-    // Session end: drain what the session still owns, printed after the TUI
-    // left the alternate screen so the line survives. Bound the outer backstop
-    // above `(deadline + force_grace)` per live session resource so sequential
-    // drains inside `teardown_session_resources` are never aborted mid-grace.
-    let live_session_resources = {
-        let registry = crate::resources::ResourceRegistry::global();
-        let session_id = registry.session().id.clone();
-        registry
-            .unreleased()
-            .into_iter()
-            .filter(|r| r.session == session_id && r.kind.is_drainable())
-            .count()
-    };
-    let teardown_budget = tui_session_teardown_backstop(
-        agent.config().resources.teardown_deadline_secs,
-        live_session_resources,
-    );
-    if tokio::time::timeout(teardown_budget, agent.teardown_session_resources())
-        .await
-        .is_err()
-    {
-        eprintln!(
-            "resources: session teardown exceeded {}s backstop on TUI exit",
-            teardown_budget.as_secs()
-        );
-    }
-
-    // Session-exit summary (claude prints usage on quit): the Round A run
-    // summary — outcome, iterations, files changed, verification, tokens.
-    println!(
-        "{}",
-        crate::output::hyperlink::linkify_for_terminal(&render_run_summary(
-            &agent.run_summary(),
-            None
-        ))
-    );
-
-    // Auto-save conversation/session on exit so history isn't lost — only
-    // when the session carried a user task (a "TUI session exit" placeholder
-    // entry would be picked up by `--continue` with nothing to do).
-    if let Some(task_desc) = agent.session_exit_task_description() {
-        if let Err(e) = agent.save_checkpoint(&task_desc) {
-            warn!("Failed to auto-save session on TUI exit: {}", e);
-        }
-    }
-
-    Ok(())
 }
 
 /// The TUI's end-of-task note: the failure-mode banner line (✅ / ⚠️ /
@@ -3514,6 +3807,35 @@ async fn handle_command(
             }
         }
 
+        Commands::Orchestrate {
+            task,
+            roles,
+            concurrency,
+            max_depth,
+            timeout,
+        } => {
+            crate::safety::killswitch::check_killswitch(None)?;
+            let opts = orchestrate_cmd::OrchestrateOptions {
+                roles,
+                concurrency,
+                max_depth,
+                timeout_secs: timeout,
+            };
+            if let Some(task) = task {
+                orchestrate_cmd::run_orchestrate_one_shot(
+                    config,
+                    ctx,
+                    &task,
+                    opts,
+                    output_format,
+                    quiet,
+                )
+                .await?;
+            } else {
+                orchestrate_cmd::run_orchestrate_repl(config, ctx, opts, quiet).await?;
+            }
+        }
+
         Commands::ArtifactHarness {
             task,
             path,
@@ -3563,7 +3885,13 @@ async fn handle_command(
             let fork_parent = match fork_of.as_deref() {
                 Some(query) => {
                     let log = crate::lifecycle::EventLog::default_location();
-                    let (records, _) = log.read_all();
+                    let (records, _, read_errors) = log.read_all_detailed();
+                    if !read_errors.is_empty() {
+                        anyhow::bail!(
+                            "--fork-of: failed to read lifecycle event log: {}",
+                            read_errors.join("; ")
+                        );
+                    }
                     Some(
                         task_cmd::fork_parent(&records, &log, query)
                             .map_err(|m| anyhow::anyhow!("--fork-of: {m}"))?,
@@ -4679,10 +5007,36 @@ max_recovery_attempts = 3
             template,
             scaffold,
             with_boot_assistant,
+            guide,
         } => {
-            tokio::task::spawn_blocking(move || init_wizard::run_init_wizard(template, scaffold))
+            if guide {
+                let active = Some(config.model.as_str());
+                guide_cmd::run_guide_cli(
+                    guide_cmd::GuideCliOptions {
+                        config_path: config_path.as_ref().map(std::path::PathBuf::from),
+                        ..Default::default()
+                    },
+                    active,
+                )
+                .await?;
+            } else {
+                let launch_guide = tokio::task::spawn_blocking(move || {
+                    init_wizard::run_init_wizard_or_guide(template, scaffold)
+                })
                 .await
                 .map_err(|e| anyhow::anyhow!("Task panicked: {}", e))??;
+                if launch_guide {
+                    let active = Some(config.model.as_str());
+                    guide_cmd::run_guide_cli(
+                        guide_cmd::GuideCliOptions {
+                            config_path: config_path.as_ref().map(std::path::PathBuf::from),
+                            ..Default::default()
+                        },
+                        active,
+                    )
+                    .await?;
+                }
+            }
             if with_boot_assistant {
                 // Fetch the tiny Q&A model now so `selfware boot --chat` works
                 // offline later. A download failure must not fail `init` —
@@ -4865,8 +5219,13 @@ max_recovery_attempts = 3
         Commands::Tasks { .. } | Commands::Task { .. } | Commands::Agents { .. } => {
             unreachable!("lifecycle views are handled before Config::load");
         }
-        Commands::Engine { .. } | Commands::Models { .. } => {
-            unreachable!("engine and models commands are handled before Config::load");
+        Commands::Engine { .. }
+        | Commands::Models { .. }
+        | Commands::Mobile { .. }
+        | Commands::Guide { .. } => {
+            unreachable!(
+                "engine, models, mobile, and guide commands are handled before Config::load"
+            );
         }
 
         Commands::Skill { command } => {
@@ -5054,7 +5413,7 @@ pub(crate) fn slash_help_text() -> String {
         "  /compact         — compress context now (structured summary pass)",
         "  /cost            — token totals and cost (when the endpoint bills)",
         "  /model [name]    — show current model/endpoint; with a name, hot-switch the session model",
-        "  /yolo [on|off]   — toggle or set YOLO mode (auto-approve tools; Ctrl+Y in TUI)",
+        "  /yolo [mode]     — autonomous mode (`on|off|safe|sandbox|full|unattended|status`; Ctrl+Y in TUI)",
         "  /mode [mode]     — cycle or set execution mode (normal|auto-edit|yolo|daemon)",
         "  /queue [cmd]     — list, clear, drop, or add messages queued while agent is running",
         "  /unstuck [mode]  — nudge a looping agent or `/unstuck reset` to recover (Ctrl+U in TUI)",
@@ -5062,12 +5421,16 @@ pub(crate) fn slash_help_text() -> String {
         "  /sandbox [mode]  — toggle safe container isolation (`on|off|status|run <cmd>`) (Ctrl+K in TUI)",
         "  /doctor          — run environment diagnostics inline",
         "  /mcp             — list configured MCP servers",
+        "  /mobile [cmd]    — live ADB/Seeker probe, 9-device capability fleet, prompt, or USB align",
         "  /clear           — reset the conversation",
         "  /plan            — enter plan mode (propose without executing)",
         "  /execute         — approve and run the current plan",
         "  /modify          — discard the plan, back to normal mode",
         "  /undo, /redo     — revert / reapply the last file edit (single-step, drift-guarded)",
-        "  /agents          — configured swarm roster (no live agents between runs)",
+        "  /orchestrate <t> — orchestrate a task with supervised tool-bearing subagents",
+        "  /swarm <task>    — alias for /orchestrate",
+        "  /subagent <cmd>  — manage subagents (spawn|list|status|logs|pause|resume|steer|wait|abort|reap)",
+        "  /agents          — live subagents and configured swarm roster",
         "  /resume [prefix] — list journal entries; with a task-id prefix, resume that session",
         "  /permissions     — current approval mode and how to change it",
         "  /journal         — recent journal entries",
@@ -5128,23 +5491,141 @@ pub(crate) fn mcp_servers_text(config: &crate::config::Config) -> String {
     out
 }
 
+/// Build a `/plan <task>` prompt relying on live conversation history, the work
+/// ledger, and `@path` expansion rather than truncated `memory.summary(...)` snippets.
+pub(crate) fn build_plan_task_prompt(task: &str) -> String {
+    format!(
+        "<task>\n{task}\n</task>\n\n\
+         Create a step-by-step plan to accomplish this task. Inspect the codebase and \
+         current conversation/work ledger first if needed, then determine the specific \
+         files to modify and changes to make."
+    )
+}
+
 /// @path file attachment (claude/gemini parity): whitespace tokens of the
-/// form `@some/file` that resolve to a readable file attach their content
-/// as context. Unresolvable `@` tokens pass through untouched — never
-/// pretend an attachment happened (rule 3).
+/// form `@some/file` that resolve to a validated, readable workspace file
+/// attach their sanitized content as context. Unresolvable or disallowed `@`
+/// tokens pass through untouched — never pretend an attachment happened (Rule 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Attachment {
     pub path: String,
     pub content: String,
     pub truncated: bool,
+    pub shown_lines: usize,
+    pub total_lines: usize,
 }
 
-/// Cap on one attached file's content (chars) before the truncation flag.
-const ATTACHMENT_MAX_CHARS: usize = 50_000;
+/// Truncate `content` on line boundaries (falling back to char boundaries for
+/// single oversized lines) so the returned text measures at most `max_tokens`
+/// via `estimate_content_tokens`. Returns `(kept, shown_lines, total_lines, truncated)`.
+pub(crate) fn truncate_attachment_to_tokens(
+    content: &str,
+    max_tokens: usize,
+) -> (String, usize, usize, bool) {
+    use crate::token_count::estimate_content_tokens;
 
-/// Extract `@path` attachments from chat input. Returns the input unchanged
-/// (the `@token` stays in the text) plus the resolved attachments.
-pub(crate) fn expand_attachments(input: &str) -> Vec<Attachment> {
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
+    if content.is_empty() {
+        return (String::new(), 0, 0, false);
+    }
+    if max_tokens == 0 {
+        return (String::new(), 0, total_lines.max(1), true);
+    }
+    if estimate_content_tokens(content) <= max_tokens {
+        return (content.to_string(), total_lines, total_lines, false);
+    }
+
+    // Binary-search whole lines `1..=lines.len()` first so line structure stays clean.
+    let mut lo = 1usize;
+    let mut hi = lines.len();
+    let mut best_lines = 0usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = lines[..mid].join("\n");
+        if estimate_content_tokens(&candidate) <= max_tokens {
+            best_lines = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if best_lines > 0 {
+        let kept = lines[..best_lines].join("\n");
+        return (kept, best_lines, total_lines, true);
+    }
+
+    // Single line exceeded `max_tokens`: binary-search UTF-8 chars on line 1.
+    let chars: Vec<char> = content.chars().collect();
+    let mut c_lo = 1usize;
+    let mut c_hi = chars.len();
+    let mut best_chars = 0usize;
+    while c_lo <= c_hi {
+        let mid = c_lo + (c_hi - c_lo) / 2;
+        let candidate: String = chars[..mid].iter().collect();
+        if estimate_content_tokens(&candidate) <= max_tokens {
+            best_chars = mid;
+            c_lo = mid + 1;
+        } else {
+            c_hi = mid - 1;
+        }
+    }
+    let kept: String = chars[..best_chars].iter().collect();
+    let shown_lines = usize::from(!kept.is_empty());
+    (kept, shown_lines, total_lines.max(1), true)
+}
+
+/// Escape XML closing/opening attachment tags inside sanitized file text so
+/// repository data can never break out of `<attached-file>...</attached-file>`.
+pub(crate) fn escape_attached_file_body(content: &str) -> String {
+    content
+        .replace("</attached-file>", "&lt;/attached-file&gt;")
+        .replace("<attached-file", "&lt;attached-file")
+}
+
+/// Validate that `anchored` stays inside `workspace_root` / `safety` (including
+/// rejecting symlinks escaping `workspace_root` when default workspace confinement
+/// is active) and refers to a regular file.
+pub(crate) fn validate_attachment_file_path(
+    anchored: &std::path::Path,
+    workspace_root: &std::path::Path,
+    safety: &crate::config::SafetyConfig,
+) -> bool {
+    let Ok(sym_meta) = std::fs::symlink_metadata(anchored) else {
+        return false;
+    };
+    if sym_meta.file_type().is_symlink() {
+        let Ok(canon_target) = std::fs::canonicalize(anchored) else {
+            return false;
+        };
+        let canon_root = workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        if !canon_target.starts_with(&canon_root) {
+            return false;
+        }
+    }
+    if crate::safety::path_validator::PathValidator::new(safety, workspace_root.to_path_buf())
+        .validate(&anchored.to_string_lossy())
+        .is_err()
+    {
+        return false;
+    }
+    std::fs::metadata(anchored).is_ok_and(|m| m.is_file())
+}
+
+/// Extract `@path` attachments against an explicit `workspace_root`, `safety`
+/// policy, and measured `max_tokens` budget.
+pub(crate) fn expand_attachments_in_root(
+    input: &str,
+    workspace_root: &std::path::Path,
+    safety: &crate::config::SafetyConfig,
+    max_tokens: usize,
+) -> Vec<Attachment> {
+    use crate::token_count::estimate_content_tokens;
+
     let mut out = Vec::new();
+    let mut remaining_tokens = max_tokens;
     for token in input.split_whitespace() {
         let Some(raw) = token.strip_prefix('@') else {
             continue;
@@ -5153,36 +5634,88 @@ pub(crate) fn expand_attachments(input: &str) -> Vec<Attachment> {
         if raw.is_empty() {
             continue;
         }
-        let path = std::path::Path::new(raw);
-        if !path.is_file() {
+        let raw_path = std::path::Path::new(raw);
+        let anchored = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            workspace_root.join(raw_path)
+        };
+        if !validate_attachment_file_path(&anchored, workspace_root, safety) {
             continue;
         }
-        let Ok(content) = crate::tools::file::read_to_string_capped(path, 10 * 1024 * 1024) else {
+        let Ok(raw_content) = crate::tools::file::read_to_string_capped(
+            &anchored,
+            crate::tools::file::MAX_SOURCE_READ_SIZE,
+        ) else {
             continue;
         };
-        let truncated = content.chars().count() > ATTACHMENT_MAX_CHARS;
-        let content: String = content.chars().take(ATTACHMENT_MAX_CHARS).collect();
+        let args = serde_json::json!({ "path": anchored.to_string_lossy() }).to_string();
+        let sanitized = crate::agent::tool_dispatch::sanitize_tool_context(
+            "context_read",
+            &args,
+            &raw_content,
+            safety.trust_gate_tool_results,
+        )
+        .content;
+        let escaped = escape_attached_file_body(&sanitized);
+        let (content, shown_lines, total_lines, truncated) =
+            truncate_attachment_to_tokens(&escaped, remaining_tokens);
+        let used = estimate_content_tokens(&content);
+        remaining_tokens = remaining_tokens.saturating_sub(used);
         out.push(Attachment {
             path: raw.to_string(),
             content,
             truncated,
+            shown_lines,
+            total_lines,
         });
     }
     out
+}
+
+/// Extract `@path` attachments for an active `Agent` session, honoring the
+/// session's workspace root, `SafetyConfig`, and measured `max_context_tokens`.
+pub(crate) fn expand_attachments_for_agent(
+    agent: &crate::agent::Agent,
+    input: &str,
+) -> Vec<Attachment> {
+    let workspace_root = agent.registry().workspace_root().path();
+    let budget = (agent.max_context_tokens() / 2).max(256);
+    expand_attachments_in_root(input, &workspace_root, &agent.config().safety, budget)
 }
 
 /// Render attachments as a context block appended to the task text.
 pub(crate) fn render_attachments(attachments: &[Attachment]) -> String {
     let mut out = String::new();
     for attachment in attachments {
+        let safe_path = attachment
+            .path
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace(['\r', '\n'], " ");
+        let attrs = if attachment.truncated {
+            format!(
+                " truncated=\"true\" shown_lines=\"{}\" total_lines=\"{}\"",
+                attachment.shown_lines, attachment.total_lines
+            )
+        } else {
+            format!(
+                " shown_lines=\"{}\" total_lines=\"{}\"",
+                attachment.shown_lines, attachment.total_lines
+            )
+        };
+        let trunc_footer = if attachment.truncated {
+            format!(
+                "\n...[truncated: shown {} of {} lines to fit context budget]",
+                attachment.shown_lines, attachment.total_lines
+            )
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "\n\n<attached-file path=\"{}\"{}>\n{}\n</attached-file>",
-            attachment.path,
-            if attachment.truncated {
-                " truncated=\"true\""
-            } else {
-                ""
-            },
+            "\n\n<attached-file path=\"{safe_path}\"{attrs}>\n{}{trunc_footer}\n</attached-file>",
             attachment.content
         ));
     }
@@ -5233,10 +5766,11 @@ pub(crate) fn permissions_text(agent: &crate::agent::Agent) -> String {
         crate::config::ExecutionMode::Normal => "normal — asks for confirmation on mutating tools",
         crate::config::ExecutionMode::AutoEdit => "auto-edit — auto-approves file operations",
         crate::config::ExecutionMode::Yolo => "yolo — executes all tools without confirmation",
-        crate::config::ExecutionMode::Daemon => "daemon — permanent yolo",
+        crate::config::ExecutionMode::Daemon => "daemon — permanent unattended yolo",
     };
     format!(
-        "approval mode: {description}\nchange with: `/yolo [on|off]`, `/mode [normal|auto-edit|yolo|daemon]`, `Ctrl+Y`, `-m`, `--yolo`, or SELFWARE_MODE env var"
+        "approval mode: {description} ({})\nchange with: `/yolo [on|off|safe|sandbox|full|unattended]`, `/sandbox [on|off]`, `/mode [normal|auto-edit|yolo|daemon]`, `Ctrl+Y`, `-m`, `--yolo`, `--sandbox`, `--allow-destructive`, `--unattended`, or SELFWARE_MODE env var",
+        agent.autonomy_status_summary()
     )
 }
 
@@ -5662,6 +6196,18 @@ fn render_run_summary_for(
         {
             lines.push(
                 "outcome: completed — requirements audit NOT PERFORMED (result not audited)"
+                    .to_string(),
+            )
+        }
+        // Allowed with a warning: the audit ran over truncated inputs/evidence
+        // or carried [UNVERIFIED] findings — never a bare "completed" over it.
+        None if summary
+            .requirements_audit
+            .as_ref()
+            .is_some_and(|a| a.is_partial()) =>
+        {
+            lines.push(
+                "outcome: completed — requirements audit PARTIAL (inputs or evidence truncated)"
                     .to_string(),
             )
         }
@@ -6340,5 +6886,27 @@ mod rollback_and_probe_tests {
             "redirect from /models must not be followed as Connected: {detail}"
         );
         assert!(detail.contains("307"), "expected 307 status, got: {detail}");
+    }
+
+    #[test]
+    fn cli_parses_sandbox_allow_destructive_and_unattended_flags() {
+        use clap::Parser;
+        let parsed = super::Cli::try_parse_from([
+            "selfware",
+            "--yolo",
+            "--sandbox",
+            "--sandbox-image",
+            "rust:1.85-slim",
+            "--allow-destructive",
+            "--unattended",
+            "-p",
+            "run long autonomous benchmark",
+        ])
+        .expect("CLI must accept autonomous/sandbox flags");
+        assert!(parsed.yolo);
+        assert!(parsed.sandbox);
+        assert_eq!(parsed.sandbox_image.as_deref(), Some("rust:1.85-slim"));
+        assert!(parsed.allow_destructive);
+        assert!(parsed.unattended);
     }
 }

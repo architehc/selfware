@@ -20,6 +20,7 @@
 //! fork to the agent, reaping) is returned as a [`PaneAction`] for the event
 //! loop to carry out.
 
+use crate::input::paste::{find_chip_at_backspace, normalize_singleline_paste, PasteStore};
 use crate::lifecycle::control::{LiveTask, TaskControl, TaskEdit, MAIN_AGENT};
 use crate::lifecycle::projection::{
     agent_display, agent_summaries, fmt_paused, paused_total_ms, resources_held, task_summaries,
@@ -355,17 +356,8 @@ fn short_id(id: &str) -> String {
 
 fn clip(s: &str, max: usize) -> String {
     let first = s.lines().next().unwrap_or("");
-    if first.chars().count() > max {
-        format!(
-            "{}…",
-            first
-                .chars()
-                .take(max.saturating_sub(1))
-                .collect::<String>()
-        )
-    } else {
-        first.to_string()
-    }
+    let safe = crate::ui::components::tui_safe_text(first);
+    crate::ui::components::truncate_with_ellipsis_width(&safe, max)
 }
 
 /// `3m41s`, `12s`, `1h02m`.
@@ -822,14 +814,16 @@ pub fn build_view(inputs: &TasksInputs, nav: &Nav) -> TasksView {
         }
     };
     let items = items_at(inputs, level);
-    let selected = nav.current.selected.min(items.len().saturating_sub(1));
+    let max_idx = items.len().saturating_sub(1);
+    let selected = nav.current.selected.min(max_idx);
+    let scroll = nav.current.scroll.min(max_idx);
     TasksView {
         breadcrumb,
         title,
         fields,
         items,
         selected,
-        scroll: nav.current.scroll,
+        scroll,
         keys: KEYS.to_string(),
     }
 }
@@ -854,6 +848,8 @@ pub struct TaskEditor {
     pub focus: usize,
     /// Why the last save was refused.
     pub error: Option<String>,
+    /// Lossless paste store backing `[Pasted text #k +N lines]` chips in `"description"`.
+    pub paste_store: PasteStore,
 }
 
 impl TaskEditor {
@@ -885,6 +881,7 @@ impl TaskEditor {
             ],
             focus: 0,
             error: None,
+            paste_store: PasteStore::new(),
         }
     }
 
@@ -896,6 +893,7 @@ impl TaskEditor {
             fields: vec![("description".into(), description, true)],
             focus: 0,
             error: None,
+            paste_store: PasteStore::new(),
         }
     }
 
@@ -924,11 +922,44 @@ impl TaskEditor {
                     .map_err(|_| "token budget must be a whole number or empty".to_string())?,
             )
         };
+        let raw_description = self.value("description").trim();
+        let description = self.paste_store.expand_chips(raw_description);
         Ok(TaskEdit {
-            description: self.value("description").trim().to_string(),
+            description,
             max_turns,
             token_budget,
         })
+    }
+
+    /// Paste text into the currently focused editable field.
+    /// `"description"` preserves multiline text / collapses large pastes into chips;
+    /// numeric fields (`"max turns"`, `"token budget"`) normalize single-line and keep ASCII digits.
+    pub fn on_paste(&mut self, text: &str) -> bool {
+        let f = self.focus;
+        let Some((label, value, editable)) = self.fields.get_mut(f) else {
+            return false;
+        };
+        if !*editable {
+            return false;
+        }
+        if label == "description" {
+            let insertion = self.paste_store.ingest_paste(text);
+            let Some(inserted) = insertion.as_insert_text() else {
+                return false;
+            };
+            value.push_str(inserted);
+            true
+        } else {
+            let digits: String = normalize_singleline_paste(text)
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect();
+            if digits.is_empty() {
+                return false;
+            }
+            value.push_str(&digits);
+            true
+        }
     }
 
     fn move_focus(&mut self, forward: bool) {
@@ -969,6 +1000,29 @@ pub struct TasksPane {
     pub status: Option<String>,
     /// Task id armed for cancel (a second `x` confirms).
     cancel_armed: Option<String>,
+    /// Last rendered list viewport height in rows (`0` before first render).
+    viewport_height: usize,
+}
+
+pub(crate) fn compute_list_offset(
+    total: usize,
+    viewport_h: usize,
+    selected: usize,
+    scroll: usize,
+) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let vh = viewport_h.max(1);
+    let max_offset = total.saturating_sub(vh);
+    let sel = selected.min(total - 1);
+    let mut offset = scroll.min(max_offset);
+    if sel < offset {
+        offset = sel;
+    } else if sel >= offset + vh {
+        offset = (sel + 1 - vh).min(max_offset);
+    }
+    offset
 }
 
 impl TasksPane {
@@ -1006,6 +1060,36 @@ impl TasksPane {
         )
     }
 
+    /// Synchronize the rendered list viewport height and clamp `nav.current.scroll`
+    /// using the exact layout calculation as [`render`].
+    pub fn sync_viewport(&mut self, area: Rect, view: &TasksView) {
+        let inner = Block::default().borders(Borders::ALL).inner(area);
+        let field_rows = if view.fields.is_empty() {
+            0
+        } else {
+            view.fields.len() as u16 + 1
+        };
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(field_rows),
+                Constraint::Min(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .split(inner);
+        let vh = (chunks[3].height as usize).max(1);
+        self.viewport_height = vh;
+        self.nav.current.scroll = compute_list_offset(
+            view.items.len(),
+            vh,
+            self.nav.current.selected,
+            self.nav.current.scroll,
+        );
+    }
+
     /// Handle one key. Returns an action for the event loop, if any.
     pub fn on_key(
         &mut self,
@@ -1023,17 +1107,80 @@ impl TasksPane {
             self.cancel_armed = None;
         }
         let count = items_at(inputs, &self.nav.current.level).len();
+        if count > 0 {
+            self.nav.current.selected = self.nav.current.selected.min(count - 1);
+            self.nav.current.scroll = self.nav.current.scroll.min(count - 1);
+        } else {
+            self.nav.current.selected = 0;
+            self.nav.current.scroll = 0;
+        }
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.nav.current.selected = self.nav.current.selected.saturating_sub(1);
+                if self.viewport_height > 0 {
+                    self.nav.current.scroll = compute_list_offset(
+                        count,
+                        self.viewport_height,
+                        self.nav.current.selected,
+                        self.nav.current.scroll,
+                    );
+                } else if self.nav.current.selected < self.nav.current.scroll {
+                    self.nav.current.scroll = self.nav.current.selected;
+                }
             }
             KeyCode::Down | KeyCode::Char('j') if self.nav.current.selected + 1 < count => {
                 self.nav.current.selected += 1;
+                if self.viewport_height > 0 {
+                    self.nav.current.scroll = compute_list_offset(
+                        count,
+                        self.viewport_height,
+                        self.nav.current.selected,
+                        self.nav.current.scroll,
+                    );
+                }
             }
             KeyCode::PageUp => {
+                self.nav.current.selected = self.nav.current.selected.saturating_sub(5);
                 self.nav.current.scroll = self.nav.current.scroll.saturating_sub(5);
+                if self.viewport_height > 0 {
+                    self.nav.current.scroll = compute_list_offset(
+                        count,
+                        self.viewport_height,
+                        self.nav.current.selected,
+                        self.nav.current.scroll,
+                    );
+                }
             }
-            KeyCode::PageDown => self.nav.current.scroll += 5,
+            KeyCode::PageDown => {
+                if count > 0 {
+                    let max_idx = count - 1;
+                    self.nav.current.selected = (self.nav.current.selected + 5).min(max_idx);
+                    self.nav.current.scroll = (self.nav.current.scroll + 5).min(max_idx);
+                    if self.viewport_height > 0 {
+                        self.nav.current.scroll = compute_list_offset(
+                            count,
+                            self.viewport_height,
+                            self.nav.current.selected,
+                            self.nav.current.scroll,
+                        );
+                    }
+                }
+            }
+            KeyCode::Home => {
+                self.nav.current.selected = 0;
+                self.nav.current.scroll = 0;
+            }
+            KeyCode::End if count > 0 => {
+                self.nav.current.selected = count - 1;
+                if self.viewport_height > 0 {
+                    self.nav.current.scroll = compute_list_offset(
+                        count,
+                        self.viewport_height,
+                        self.nav.current.selected,
+                        self.nav.current.scroll,
+                    );
+                }
+            }
             KeyCode::Enter => {
                 let items = items_at(inputs, &self.nav.current.level);
                 if let Some(target) = items
@@ -1090,6 +1237,13 @@ impl TasksPane {
         }
     }
 
+    /// Handle bracketed or clipboard paste when the inline TaskEditor is open.
+    pub fn on_paste(&mut self, text: &str) -> bool {
+        self.editor
+            .as_mut()
+            .is_some_and(|editor| editor.on_paste(text))
+    }
+
     fn on_editor_key(&mut self, key: KeyEvent, control: &TaskControl) -> Option<PaneAction> {
         if key.kind == crossterm::event::KeyEventKind::Release {
             return None;
@@ -1111,9 +1265,47 @@ impl TasksPane {
             KeyCode::BackTab | KeyCode::Up => editor.move_focus(false),
             KeyCode::Backspace => {
                 let f = editor.focus;
-                editor.fields[f].1.pop();
+                if let Some((label, value, editable)) = editor.fields.get_mut(f) {
+                    if *editable {
+                        if label == "description" {
+                            if let Some((start, end)) =
+                                find_chip_at_backspace(value, value.len(), &editor.paste_store)
+                            {
+                                value.drain(start..end);
+                            } else {
+                                value.pop();
+                            }
+                        } else {
+                            value.pop();
+                        }
+                    }
+                }
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                let f = editor.focus;
+                if let Some((label, value, editable)) = editor.fields.get_mut(f) {
+                    if *editable && label == "description" {
+                        value.push('\n');
+                    }
+                }
+            }
+            KeyCode::Char('j') if key.modifiers == KeyModifiers::CONTROL => {
+                let f = editor.focus;
+                if let Some((label, value, editable)) = editor.fields.get_mut(f) {
+                    if *editable && label == "description" {
+                        value.push('\n');
+                    }
+                }
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 let f = editor.focus;
                 if editor.fields[f].2 {
                     editor.fields[f].1.push(c);
@@ -1150,7 +1342,8 @@ impl TasksPane {
                 None
             }
             EditTarget::Fork { parent } => {
-                let description = editor.value("description").trim().to_string();
+                let raw_desc = editor.value("description").trim();
+                let description = editor.paste_store.expand_chips(raw_desc);
                 if description.is_empty() {
                     editor.error = Some("the task description cannot be empty".into());
                     return None;
@@ -1290,7 +1483,7 @@ pub fn render(
         ])
         .split(inner);
 
-    let crumb = view.breadcrumb.join(" › ");
+    let crumb = crate::ui::components::tui_safe_text(&view.breadcrumb.join(" › "));
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             crumb,
@@ -1302,7 +1495,7 @@ pub fn render(
     );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            view.title.clone(),
+            crate::ui::components::tui_safe_text(&view.title),
             TuiPalette::title_style(),
         ))),
         chunks[1],
@@ -1314,7 +1507,10 @@ pub fn render(
             .map(|(k, v)| {
                 Line::from(vec![
                     Span::styled(format!(" {k:<12}"), TuiPalette::muted_style()),
-                    Span::styled(v.clone(), Style::default().fg(TuiPalette::PARCHMENT)),
+                    Span::styled(
+                        crate::ui::components::tui_safe_text(v),
+                        Style::default().fg(TuiPalette::PARCHMENT),
+                    ),
                 ])
             })
             .collect();
@@ -1332,7 +1528,7 @@ pub fn render(
     } else {
         view.items
             .iter()
-            .map(|i| ListItem::new(Span::raw(i.label.clone())))
+            .map(|i| ListItem::new(Span::raw(crate::ui::components::tui_safe_text(&i.label))))
             .collect()
     };
     let list = List::new(items).highlight_style(
@@ -1341,15 +1537,19 @@ pub fn render(
             .bg(TuiPalette::AMBER)
             .add_modifier(Modifier::BOLD),
     );
-    let mut state = ListState::default().with_offset(view.scroll);
+    let viewport_h = (chunks[3].height as usize).max(1);
+    let total = view.items.len();
+    let selected = view.selected.min(total.saturating_sub(1));
+    let offset = compute_list_offset(total, viewport_h, selected, view.scroll);
+    let mut state = ListState::default().with_offset(offset);
     if !view.items.is_empty() {
-        state.select(Some(view.selected));
+        state.select(Some(selected));
     }
     frame.render_stateful_widget(list, chunks[3], &mut state);
 
     frame.render_widget(
         Paragraph::new(Span::styled(
-            status.unwrap_or("").to_string(),
+            crate::ui::components::tui_safe_text(status.unwrap_or("")),
             Style::default().fg(TuiPalette::COPPER),
         )),
         chunks[4],

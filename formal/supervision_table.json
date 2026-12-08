@@ -73,6 +73,7 @@
   ["budget_reserve", "token_cap_exceeded", "rejected"],
   ["budget_reserve", "cost_cap_reached", "rejected"],
   ["budget_reserve", "unmetered_latched", "rejected"],
+  ["budget_reserve", "unmetered_tokens_latched", "rejected"],
   ["run_end:ok", "none", "completed:0"],
   ["run_end:ok", "user_interrupt", "interrupted:130"],
   ["run_end:ok", "signal_terminate", "terminated:143"],

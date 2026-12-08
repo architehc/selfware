@@ -281,6 +281,7 @@ mod chat_response_tests {
                 cost: None,
                 ..Default::default()
             },
+            ..Default::default()
         }
     }
 
@@ -365,6 +366,7 @@ mod chat_response_tests {
                 cost: None,
                 ..Default::default()
             },
+            ..Default::default()
         };
 
         assert_eq!(response.choices.len(), 2);

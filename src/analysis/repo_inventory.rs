@@ -138,7 +138,7 @@ pub struct FileRef {
 }
 
 /// The deterministic inventory of one repository.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct RepoInventory {
     pub root: String,
     pub gitignore: GitignoreStatus,
@@ -147,7 +147,6 @@ pub struct RepoInventory {
     pub binary_files: usize,
     /// Code files that could not be read, as `path (why)`: excluded from
     /// every count of code, and named.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unreadable: Vec<String>,
     /// Code files of every role (production, tests, examples, generated).
     pub code: Totals,
@@ -158,8 +157,42 @@ pub struct RepoInventory {
     pub import_edges: usize,
     pub most_central: Vec<FileRef>,
     pub entry_points: Vec<String>,
-    #[serde(skip)]
     pub files: Vec<InventoryFile>,
+}
+
+impl Serialize for RepoInventory {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        let field_count = 16 + usize::from(!self.unreadable.is_empty());
+        let mut state = serializer.serialize_struct("RepoInventory", field_count)?;
+        state.serialize_field("root", &self.root)?;
+        state.serialize_field("gitignore", &self.gitignore)?;
+        state.serialize_field("totals", &self.totals)?;
+        state.serialize_field("binary_files", &self.binary_files)?;
+        if !self.unreadable.is_empty() {
+            state.serialize_field("unreadable", &self.unreadable)?;
+        }
+        state.serialize_field("code", &self.code)?;
+        state.serialize_field("languages", &self.languages)?;
+        state.serialize_field("largest_code_files", &self.largest_code_files)?;
+        state.serialize_field("largest_code_files_total", &self.largest_code_files_total())?;
+        state.serialize_field(
+            "largest_code_files_truncated",
+            &self.largest_code_files_truncated(),
+        )?;
+        state.serialize_field("centrality_metric", &self.centrality_metric)?;
+        state.serialize_field("import_edges", &self.import_edges)?;
+        state.serialize_field("most_central", &self.most_central)?;
+        state.serialize_field("most_central_total", &self.most_central_total())?;
+        state.serialize_field("most_central_truncated", &self.most_central_truncated())?;
+        state.serialize_field("entry_points", &self.entry_points)?;
+        state.serialize_field("truncated", &self.truncated())?;
+        state.end()
+    }
 }
 
 /// What a review covers, mapped from the task text.
@@ -256,6 +289,39 @@ pub struct ReviewPlan {
 // ---------------------------------------------------------------------------
 
 impl RepoInventory {
+    /// Total non-generated code files eligible for `largest_code_files` before the `TOP_N` cap.
+    pub fn largest_code_files_total(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|f| f.code && f.role != FileRole::Generated)
+            .count()
+            .max(self.largest_code_files.len())
+    }
+
+    /// True when `largest_code_files` omitted additional eligible code files past `TOP_N`.
+    pub fn largest_code_files_truncated(&self) -> bool {
+        self.largest_code_files_total() > self.largest_code_files.len()
+    }
+
+    /// Total production code files with `in_degree > 0` eligible for `most_central` before `TOP_N`.
+    pub fn most_central_total(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|f| f.code && f.role == FileRole::Production && f.in_degree > 0)
+            .count()
+            .max(self.most_central.len())
+    }
+
+    /// True when `most_central` omitted additional central production files past `TOP_N`.
+    pub fn most_central_truncated(&self) -> bool {
+        self.most_central_total() > self.most_central.len()
+    }
+
+    /// True when either top-N ranked list (`largest_code_files` or `most_central`) was truncated.
+    pub fn truncated(&self) -> bool {
+        self.largest_code_files_truncated() || self.most_central_truncated()
+    }
+
     /// Walk `root` and build the inventory. Deterministic: same tree, same
     /// output (paths sorted, ties broken by path).
     pub fn scan(root: &Path) -> Result<Self> {
@@ -593,6 +659,12 @@ impl RepoInventory {
                     role_suffix(f.role)
                 ));
             }
+            let largest_more = self
+                .largest_code_files_total()
+                .saturating_sub(self.largest_code_files.len());
+            if largest_more > 0 {
+                out.push(format!("    … (+{} more)", group(largest_more)));
+            }
         }
         out.push(format!(
             "  most central ({}; {} import edges resolved):",
@@ -610,6 +682,12 @@ impl RepoInventory {
                 group(f.in_degree),
                 group(f.lines)
             ));
+        }
+        let central_more = self
+            .most_central_total()
+            .saturating_sub(self.most_central.len());
+        if central_more > 0 {
+            out.push(format!("    … (+{} more)", group(central_more)));
         }
         out.push(format!(
             "  entry points: {}",
@@ -691,6 +769,7 @@ impl RepoInventory {
                 list_with_more(&unreadable, 5)
             ));
         }
+        let total_code_langs = self.languages.iter().filter(|l| l.code).count();
         let langs: Vec<String> = self
             .languages
             .iter()
@@ -699,24 +778,40 @@ impl RepoInventory {
             .map(|l| format!("{} {} files/{} lines", l.language, l.files, l.lines))
             .collect();
         if !langs.is_empty() {
-            head.push(format!("Languages: {}.", langs.join(", ")));
+            let lang_more = total_code_langs.saturating_sub(langs.len());
+            let lang_suffix = if lang_more > 0 {
+                format!(" (+{} more)", group(lang_more))
+            } else {
+                String::new()
+            };
+            head.push(format!("Languages: {}{}.", langs.join(", "), lang_suffix));
         }
         if !self.most_central.is_empty() {
+            let shown_central: Vec<String> = self
+                .most_central
+                .iter()
+                .take(5)
+                .map(|f| {
+                    format!(
+                        "{} ({})",
+                        crate::safety::source_context::quote_untrusted_label(&f.path),
+                        f.in_degree
+                    )
+                })
+                .collect();
+            let central_more = self
+                .most_central_total()
+                .saturating_sub(shown_central.len());
+            let central_suffix = if central_more > 0 {
+                format!(" (+{} more)", group(central_more))
+            } else {
+                String::new()
+            };
             head.push(format!(
-                "Most central ({}): {}.",
+                "Most central ({}): {}{}.",
                 self.centrality_metric,
-                self.most_central
-                    .iter()
-                    .take(5)
-                    .map(|f| {
-                        format!(
-                            "{} ({})",
-                            crate::safety::source_context::quote_untrusted_label(&f.path),
-                            f.in_degree
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                shown_central.join(", "),
+                central_suffix
             ));
         }
         head.push(
@@ -734,7 +829,9 @@ impl RepoInventory {
             );
             let rest = plan.plan.len() - shown - 1;
             let tail = if rest > 0 {
-                format!("\n… +{rest} more files (the per-turn review status names the next ones)")
+                format!(
+                    "\n… +{rest} more files omitted to fit {max_tokens}-token inventory budget (the per-turn review status names the next ones)"
+                )
             } else {
                 String::new()
             };
@@ -747,7 +844,7 @@ impl RepoInventory {
         let rest = plan.plan.len() - shown;
         if rest > 0 {
             text.push_str(&format!(
-                "\n… +{rest} more files (the per-turn review status names the next ones)"
+                "\n… +{rest} more files omitted to fit {max_tokens}-token inventory budget (the per-turn review status names the next ones)"
             ));
         }
         text
@@ -2576,5 +2673,62 @@ mod tests {
                 GitVisibleProbe::NotAGitRepository
             );
         }
+    }
+
+    #[test]
+    fn top_n_lists_report_totals_truncation_and_more_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        write(r, "Cargo.toml", "[package]\nname = \"many-files\"\n");
+        let mut lib_src = String::new();
+        for i in 0..11 {
+            lib_src.push_str(&format!("pub mod m{i:02};\nuse crate::m{i:02}::f{i:02};\n"));
+            let body = (0..=i)
+                .map(|k| format!("pub fn f{i:02}_{k}() {{}}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + &format!("\npub fn f{i:02}() {{}}\n");
+            write(r, &format!("src/m{i:02}.rs"), &body);
+        }
+        lib_src.push_str("pub fn root_entry() {\n");
+        for i in 0..11 {
+            lib_src.push_str(&format!("    f{i:02}();\n"));
+        }
+        lib_src.push_str("}\n");
+        write(r, "src/lib.rs", &lib_src);
+
+        let inv = RepoInventory::scan(r).unwrap();
+        assert_eq!(inv.largest_code_files.len(), TOP_N);
+        assert_eq!(inv.largest_code_files_total(), 12);
+        assert!(inv.largest_code_files_truncated());
+
+        assert_eq!(inv.most_central.len(), TOP_N);
+        assert_eq!(inv.most_central_total(), 11);
+        assert!(inv.most_central_truncated());
+        assert!(inv.truncated());
+
+        let plan = inv.review_plan(ReviewScope::whole_repository());
+        let text = inv.render_text(Some(&plan));
+        assert!(
+            text.contains("… (+2 more)"),
+            "expected largest_code_files +2 more marker in:\n{text}"
+        );
+        assert!(
+            text.contains("… (+1 more)"),
+            "expected most_central +1 more marker in:\n{text}"
+        );
+
+        let compact = inv.render_compact(&plan, 10_000);
+        assert!(
+            compact.contains("(+6 more)"),
+            "expected render_compact Most central (+6 more) marker in:\n{compact}"
+        );
+
+        let json_val = serde_json::to_value(&inv).unwrap();
+        assert_eq!(json_val["largest_code_files_total"], 12);
+        assert_eq!(json_val["largest_code_files_truncated"], true);
+        assert_eq!(json_val["most_central_total"], 11);
+        assert_eq!(json_val["most_central_truncated"], true);
+        assert_eq!(json_val["truncated"], true);
     }
 }

@@ -266,6 +266,7 @@ mod yolo_config_tests {
             allow_destructive_shell: false,
             audit_log_path: Some(std::path::PathBuf::from("/var/log/agent.log")),
             status_interval: 10,
+            ..Default::default()
         };
 
         let toml = toml::to_string(&config).unwrap();

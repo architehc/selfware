@@ -19,6 +19,7 @@
 //! falls back cleanly to CPU SIMD when a requested GPU is absent.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -365,6 +366,26 @@ fn metal_supports_32_wide_kernels(info: &MetalDeviceInfo) -> bool {
     info.simd_width() == 32 && info.max_threads_per_threadgroup >= METAL_MIN_THREADS_PER_THREADGROUP
 }
 
+/// Compute the measured Apple Metal single-command-buffer state budget (KV cache +
+/// recurrent state) in bytes from `MTLDevice.recommendedMaxWorkingSetSize` and
+/// the registered weight-region byte length.
+///
+/// Returns `None` when `recommended_max_working_set_bytes == 0` (unmeasured) or
+/// when `recommended_max_working_set_bytes <= weight_bytes` (zero remainder),
+/// refusing to invent a fallback working set or floor (`AGENTS.md` Rules 3–4).
+#[inline]
+pub fn metal_single_cb_state_budget_bytes(
+    recommended_max_working_set_bytes: u64,
+    weight_bytes: u64,
+) -> Option<u64> {
+    if recommended_max_working_set_bytes == 0 || recommended_max_working_set_bytes <= weight_bytes {
+        return None;
+    }
+    let remaining = recommended_max_working_set_bytes - weight_bytes;
+    let budget = remaining.saturating_mul(7) / 10;
+    (budget > 0).then_some(budget)
+}
+
 /// Probe every compiled-in pure-Rust compute accelerator backend on this host
 /// (`AppleMetal`, `NvidiaCuda`, `AmdMlirHip`, and `CpuSimd`) honestly
 /// (`AGENTS.md` Rule 3).
@@ -520,6 +541,13 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                 } else {
                     d.name.clone()
                 };
+                let total_gib = d.total_mem_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                let vram_desc = if d.free_mem_measured {
+                    let free_gib = d.usable_vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+                    format!("{free_gib:.1}/{total_gib:.1} GiB free/total")
+                } else {
+                    format!("{total_gib:.1} GiB total (free unmeasured)")
+                };
                 reports.push(ComputeBackendReport {
                     kind: ComputeBackendKind::AmdMlirHip,
                     available: true,
@@ -530,15 +558,11 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                         active_compile_paths.len()
                     ),
                     unified_memory: d.arch.is_unified_memory_apu() || d.can_map_host_memory,
-                    memory_bytes: d.total_mem_bytes,
+                    memory_bytes: d.usable_vram_bytes(),
                     simd_width: d.wavefront_size,
                     detail: format!(
-                        "amd-mlir:{idx} {} ({}, {} CUs, wave{}, {:.1} GiB)",
-                        d.name,
-                        d.gcn_arch_name,
-                        d.compute_units,
-                        d.wavefront_size,
-                        d.total_mem_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                        "amd-mlir:{idx} {} ({}, {} CUs, wave{}, {vram_desc})",
+                        d.name, d.gcn_arch_name, d.compute_units, d.wavefront_size,
                     ),
                 });
             }
@@ -838,6 +862,8 @@ pub enum GpuComputeExecutor {
         weights: MetalWeightRegion,
         /// Live Metal device, command queue, and compiled MSL pipelines (dropped last).
         backend: Box<MetalComputeBackend>,
+        /// Latched `true` on the first runtime GPU dispatch fallback to CPU.
+        runtime_fallback: AtomicBool,
     },
     /// NVIDIA CUDA GPU (`libcuda` + optional NVRTC / built-in PTX 7.8 emitter).
     Cuda {
@@ -845,6 +871,8 @@ pub enum GpuComputeExecutor {
         weights: CudaDeviceBuffer,
         /// Live CUDA context, stream, and compiled module (dropped last).
         backend: Box<CudaComputeBackend>,
+        /// Latched `true` on the first runtime GPU dispatch fallback to CPU.
+        runtime_fallback: AtomicBool,
     },
     /// AMD MLIR / AMDGCN / ROCm HIP GPU (`libamdhip64` + MLIR/LLVM/HIPRTC).
     AmdMlir {
@@ -852,6 +880,8 @@ pub enum GpuComputeExecutor {
         weights: AmdWeightBacking,
         /// Live HIP stream and HSACO module (dropped last).
         backend: Box<AmdMlirComputeBackend>,
+        /// Latched `true` on the first runtime GPU dispatch fallback to CPU.
+        runtime_fallback: AtomicBool,
     },
     /// Vulkan 1.1+ SPIR-V 1.3 Compute GPU (`libvulkan` + pure-Rust SPIR-V 1.3).
     Vulkan {
@@ -859,6 +889,8 @@ pub enum GpuComputeExecutor {
         weights: VulkanWeightRegion,
         /// Live Vulkan logical device, compute queue, and compiled SPIR-V pipelines (dropped last).
         backend: Box<VulkanComputeBackend>,
+        /// Latched `true` on the first runtime GPU dispatch fallback to CPU.
+        runtime_fallback: AtomicBool,
     },
 }
 
@@ -869,6 +901,7 @@ impl fmt::Debug for GpuComputeExecutor {
             .field("device_name", &self.device_name())
             .field("is_zero_copy", &self.is_zero_copy())
             .field("weight_bytes", &self.weight_bytes())
+            .field("runtime_fallback", &self.has_runtime_fallback())
             .finish()
     }
 }
@@ -884,6 +917,14 @@ impl GpuComputeExecutor {
             info.family_label(),
             info.max_threads_per_threadgroup
         );
+        ensure!(
+            info.recommended_max_working_set_bytes > 0
+                && info.recommended_max_working_set_bytes >= raw_bytes.len() as u64,
+            "Metal device {} working-set budget ({} bytes) is unmeasured or smaller than weight slab ({} bytes)",
+            info.name,
+            info.recommended_max_working_set_bytes,
+            raw_bytes.len()
+        );
         let weights = if is_mmap && raw_bytes.len() >= METAL_ZERO_COPY_MIN_BYTES {
             // SAFETY: Caller upholds that `raw_bytes` remains valid, pinned, and
             // immutable for the lifetime of the returned `GpuComputeExecutor`.
@@ -894,6 +935,7 @@ impl GpuComputeExecutor {
         Ok(Self::Metal {
             weights,
             backend: Box::new(backend),
+            runtime_fallback: AtomicBool::new(false),
         })
     }
 
@@ -924,6 +966,7 @@ impl GpuComputeExecutor {
                     return Ok(Self::Cuda {
                         weights,
                         backend: Box::new(backend),
+                        runtime_fallback: AtomicBool::new(false),
                     });
                 }
                 Err(err) => {
@@ -967,6 +1010,7 @@ impl GpuComputeExecutor {
         Ok(Self::AmdMlir {
             weights,
             backend: Box::new(backend),
+            runtime_fallback: AtomicBool::new(false),
         })
     }
 
@@ -1161,6 +1205,7 @@ impl GpuComputeExecutor {
         Ok(Self::Vulkan {
             weights,
             backend: Box::new(backend),
+            runtime_fallback: AtomicBool::new(false),
         })
     }
 
@@ -1245,6 +1290,39 @@ impl GpuComputeExecutor {
             Self::AmdMlir { .. } => ComputeBackendKind::AmdMlirHip,
             Self::Vulkan { .. } => ComputeBackendKind::Vulkan,
         }
+    }
+
+    #[inline]
+    fn fallback_flag(&self) -> &AtomicBool {
+        match self {
+            Self::Metal {
+                runtime_fallback, ..
+            }
+            | Self::Cuda {
+                runtime_fallback, ..
+            }
+            | Self::AmdMlir {
+                runtime_fallback, ..
+            }
+            | Self::Vulkan {
+                runtime_fallback, ..
+            } => runtime_fallback,
+        }
+    }
+
+    /// Latch runtime GPU fallback so `compute_backend()` and subsequent GPU
+    /// dispatch gates honestly switch to [`ComputeBackendKind::CpuSimd`]
+    /// (`AGENTS.md` Rule 3).
+    #[inline]
+    pub fn latch_runtime_fallback(&self) {
+        self.fallback_flag().store(true, Ordering::Release);
+    }
+
+    /// Returns `true` once any runtime GPU dispatch on this executor has failed
+    /// and fallen back to CPU SIMD.
+    #[inline]
+    pub fn has_runtime_fallback(&self) -> bool {
+        self.fallback_flag().load(Ordering::Acquire)
     }
 
     /// Human-readable active GPU device name.
@@ -1340,7 +1418,9 @@ impl GpuComputeExecutor {
             return false;
         }
         match self {
-            Self::Metal { weights, backend } => {
+            Self::Metal {
+                weights, backend, ..
+            } => {
                 if weights.chunk_count() <= 1 {
                     return true;
                 }
@@ -1351,7 +1431,9 @@ impl GpuComputeExecutor {
                     .max(page_size);
                 (byte_offset / chunk_cap) == ((end_offset - 1) / chunk_cap)
             }
-            Self::Cuda { weights, backend } => {
+            Self::Cuda {
+                weights, backend, ..
+            } => {
                 let req_align = backend.required_weight_alignment(qtype);
                 let Ok(off_u64) = u64::try_from(byte_offset) else {
                     return false;
@@ -1394,62 +1476,74 @@ impl GpuComputeExecutor {
         x: &[f32],
         out: &mut [f32],
     ) -> Result<()> {
-        match self {
-            Self::Metal { weights, backend } => {
-                backend.matvec_quant(qtype, weights, byte_offset, out_rows, in_cols, x, out)
+        let res = (|| -> Result<()> {
+            match self {
+                Self::Metal {
+                    weights, backend, ..
+                } => backend.matvec_quant(qtype, weights, byte_offset, out_rows, in_cols, x, out),
+                Self::Cuda {
+                    weights, backend, ..
+                } => backend.matvec_quant_at_offset(
+                    qtype,
+                    weights,
+                    byte_offset,
+                    x,
+                    out_rows,
+                    in_cols,
+                    out,
+                ),
+                Self::AmdMlir {
+                    weights, backend, ..
+                } => {
+                    ensure!(
+                        out.len() == out_rows,
+                        "AMD matvec output length {} != out_rows {out_rows}",
+                        out.len()
+                    );
+                    let result = match weights {
+                        AmdWeightBacking::Device(buf) => backend.matvec_quant_at_offset(
+                            qtype,
+                            buf,
+                            byte_offset,
+                            x,
+                            out_rows,
+                            in_cols,
+                        )?,
+                        AmdWeightBacking::Uma(uma) => backend.matvec_quant_uma_at_offset(
+                            qtype,
+                            uma,
+                            byte_offset,
+                            x,
+                            out_rows,
+                            in_cols,
+                        )?,
+                    };
+                    ensure!(
+                        result.len() == out.len(),
+                        "AMD matvec returned {} elements, expected {}",
+                        result.len(),
+                        out.len()
+                    );
+                    out.copy_from_slice(&result);
+                    Ok(())
+                }
+                Self::Vulkan {
+                    weights, backend, ..
+                } => backend.matvec_quant_at_offset(
+                    qtype,
+                    weights,
+                    byte_offset,
+                    out_rows,
+                    in_cols,
+                    x,
+                    out,
+                ),
             }
-            Self::Cuda { weights, backend } => backend.matvec_quant_at_offset(
-                qtype,
-                weights,
-                byte_offset,
-                x,
-                out_rows,
-                in_cols,
-                out,
-            ),
-            Self::AmdMlir { weights, backend } => {
-                ensure!(
-                    out.len() == out_rows,
-                    "AMD matvec output length {} != out_rows {out_rows}",
-                    out.len()
-                );
-                let result = match weights {
-                    AmdWeightBacking::Device(buf) => backend.matvec_quant_at_offset(
-                        qtype,
-                        buf,
-                        byte_offset,
-                        x,
-                        out_rows,
-                        in_cols,
-                    )?,
-                    AmdWeightBacking::Uma(uma) => backend.matvec_quant_uma_at_offset(
-                        qtype,
-                        uma,
-                        byte_offset,
-                        x,
-                        out_rows,
-                        in_cols,
-                    )?,
-                };
-                ensure!(
-                    result.len() == out.len(),
-                    "AMD matvec returned {} elements, expected {}",
-                    result.len(),
-                    out.len()
-                );
-                out.copy_from_slice(&result);
-                Ok(())
-            }
-            Self::Vulkan { weights, backend } => backend.matvec_quant_at_offset(
-                qtype,
-                weights,
-                byte_offset,
-                out_rows,
-                in_cols,
-                x,
-                out,
-            ),
+        })();
+        if res.is_err() {
+            self.latch_runtime_fallback();
         }
+        res
     }
 
     /// Execute a multi-token (`batch_size >= 1`) quantized matrix product against
@@ -1466,8 +1560,10 @@ impl GpuComputeExecutor {
         x_batch: &[f32],
         out_batch: &mut [f32],
     ) -> Result<()> {
-        match self {
-            Self::Metal { weights, backend } => backend.matvec_quant_multi_token(
+        let res = match self {
+            Self::Metal {
+                weights, backend, ..
+            } => backend.matvec_quant_multi_token(
                 qtype,
                 weights,
                 byte_offset,
@@ -1477,7 +1573,9 @@ impl GpuComputeExecutor {
                 x_batch,
                 out_batch,
             ),
-            Self::Vulkan { weights, backend } => backend.matvec_quant_multi_token(
+            Self::Vulkan {
+                weights, backend, ..
+            } => backend.matvec_quant_multi_token(
                 qtype,
                 weights,
                 byte_offset,
@@ -1495,7 +1593,11 @@ impl GpuComputeExecutor {
                 }
                 Ok(())
             }
+        };
+        if res.is_err() {
+            self.latch_runtime_fallback();
         }
+        res
     }
 
     /// Execute a batch of independent quantized matrix-vector jobs (`Q/K/V`,
@@ -1507,8 +1609,10 @@ impl GpuComputeExecutor {
         if jobs.is_empty() {
             return Ok(());
         }
-        match self {
-            Self::Metal { weights, backend } => {
+        let res = match self {
+            Self::Metal {
+                weights, backend, ..
+            } => {
                 let mut metal_jobs: Vec<MetalMatvecJob<'_>> = jobs
                     .iter_mut()
                     .map(|job| MetalMatvecJob {
@@ -1523,7 +1627,9 @@ impl GpuComputeExecutor {
                     .collect();
                 backend.matvec_quant_batch(&mut metal_jobs)
             }
-            Self::Vulkan { weights, backend } => {
+            Self::Vulkan {
+                weights, backend, ..
+            } => {
                 let mut vk_jobs: Vec<VulkanMatvecJob<'_>> = jobs
                     .iter_mut()
                     .map(|job| VulkanMatvecJob {
@@ -1550,7 +1656,11 @@ impl GpuComputeExecutor {
                 }
                 Ok(())
             }
+        };
+        if res.is_err() {
+            self.latch_runtime_fallback();
         }
+        res
     }
 
     /// Borrow the underlying Apple Metal backend and registered weight region
@@ -1559,7 +1669,9 @@ impl GpuComputeExecutor {
     #[inline]
     pub fn as_metal(&self) -> Option<(&MetalComputeBackend, &MetalWeightRegion)> {
         match self {
-            Self::Metal { weights, backend } => Some((backend.as_ref(), weights)),
+            Self::Metal {
+                weights, backend, ..
+            } => Some((backend.as_ref(), weights)),
             Self::Cuda { .. } | Self::AmdMlir { .. } | Self::Vulkan { .. } => None,
         }
     }
@@ -1570,7 +1682,9 @@ impl GpuComputeExecutor {
     #[inline]
     pub fn as_vulkan(&self) -> Option<(&VulkanComputeBackend, &VulkanWeightRegion)> {
         match self {
-            Self::Vulkan { weights, backend } => Some((backend.as_ref(), weights)),
+            Self::Vulkan {
+                weights, backend, ..
+            } => Some((backend.as_ref(), weights)),
             Self::Metal { .. } | Self::Cuda { .. } | Self::AmdMlir { .. } => None,
         }
     }
@@ -1700,6 +1814,263 @@ fn read_android_mem_available_kb() -> Option<u64> {
     None
 }
 
+/// Measured device-specific hardware kernel and compressed KV-cache capabilities
+/// for an active [`ComputeBackendReport`] (`AGENTS.md` Rule 3: Honest Status).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceKernelCapabilities {
+    /// Active compute execution backend category.
+    pub backend_kind: ComputeBackendKind,
+    /// Human-readable active device or CPU ISA name.
+    pub device_name: String,
+    /// Active compiler / SIMD dispatch pipeline label.
+    pub compiler_pipeline: String,
+    /// True when weights and KV cache share unified memory without PCIe copies.
+    pub unified_memory: bool,
+    /// Warp / wavefront / SIMDgroup / vector lane width.
+    pub simd_width: u32,
+    /// Hardware INT8 dot-product acceleration (`sdot`/`i8mm`, `vpdpbusd`, `dp4a`, Metal SIMDgroup).
+    pub supports_int8_dotprod: bool,
+    /// Hardware FP16 compute / salient outlier execution.
+    pub supports_fp16_compute: bool,
+    /// Register-resident or shared-memory Sylvester Fast Walsh-Hadamard Transform (`prism.hadamard`).
+    pub supports_register_fwht: bool,
+    /// Fused FlashAttention-2 streaming online-softmax decode kernel.
+    pub supports_flash_attention_2: bool,
+    /// Native Group-Salient Quantization (`GsqQ4_0`: top-2 FP16 outlier + FWHT 4-bit) KV kernel.
+    pub supports_gsq_salient_kv: bool,
+    /// Native TurboQuant (`RotatedQ4K2V` / `RotatedQ2_0` Lloyd-Max) KV kernel.
+    pub supports_turboquant_kv: bool,
+    /// Compressed [`super::kv_cache::KvPrecision`] formats natively accelerated on this device.
+    pub native_compressed_kv_modes: Vec<super::kv_cache::KvPrecision>,
+    /// Concise list of active hardware-specific kernel primitives.
+    pub kernel_features: Vec<String>,
+}
+
+impl DeviceKernelCapabilities {
+    /// Concise single-line hardware kernel capability summary for CLI / TUI display.
+    pub fn summary_badge(&self) -> String {
+        let uma_tag = if self.unified_memory { "UMA" } else { "dGPU" };
+        let features = if self.kernel_features.is_empty() {
+            self.compiler_pipeline.clone()
+        } else {
+            self.kernel_features.join(" + ")
+        };
+        format!(
+            "{} [{} | {} | {}]",
+            self.device_name,
+            self.backend_kind.as_str(),
+            uma_tag,
+            features
+        )
+    }
+}
+
+/// Derive exact [`DeviceKernelCapabilities`] for a probed [`ComputeBackendReport`]
+/// without inventing capabilities that are not verified (`AGENTS.md` Rule 3).
+pub fn device_kernel_capabilities_for_report(
+    report: &ComputeBackendReport,
+) -> DeviceKernelCapabilities {
+    use super::kv_cache::KvPrecision;
+
+    if !report.available {
+        return DeviceKernelCapabilities {
+            backend_kind: report.kind,
+            device_name: report.device_name.clone(),
+            compiler_pipeline: report.compiler_pipeline.clone(),
+            unified_memory: report.unified_memory,
+            simd_width: report.simd_width,
+            supports_int8_dotprod: false,
+            supports_fp16_compute: false,
+            supports_register_fwht: false,
+            supports_flash_attention_2: false,
+            supports_gsq_salient_kv: false,
+            supports_turboquant_kv: false,
+            native_compressed_kv_modes: Vec::new(),
+            kernel_features: vec!["unavailable".to_string()],
+        };
+    }
+
+    let all_compressed = vec![
+        KvPrecision::GsqQ4_0,
+        KvPrecision::RotatedQ4_0,
+        KvPrecision::RotatedQ4K2V,
+        KvPrecision::RotatedQ2_0,
+    ];
+    let pipe = report.compiler_pipeline.as_str();
+
+    match report.kind {
+        ComputeBackendKind::AppleMetal => {
+            let mut features = vec![
+                "MSL-SIMD32".to_string(),
+                "FA2".to_string(),
+                "GSQ-Q4".to_string(),
+                "TurboQuant-K4V2/Q2".to_string(),
+                "FWHT-TG".to_string(),
+            ];
+            if report.unified_memory {
+                features.push("ZeroCopy-UMA".to_string());
+            }
+            DeviceKernelCapabilities {
+                backend_kind: report.kind,
+                device_name: report.device_name.clone(),
+                compiler_pipeline: report.compiler_pipeline.clone(),
+                unified_memory: report.unified_memory,
+                simd_width: report.simd_width,
+                supports_int8_dotprod: true,
+                supports_fp16_compute: true,
+                supports_register_fwht: true,
+                supports_flash_attention_2: true,
+                supports_gsq_salient_kv: true,
+                supports_turboquant_kv: true,
+                native_compressed_kv_modes: all_compressed,
+                kernel_features: features,
+            }
+        }
+        ComputeBackendKind::NvidiaCuda => DeviceKernelCapabilities {
+            backend_kind: report.kind,
+            device_name: report.device_name.clone(),
+            compiler_pipeline: report.compiler_pipeline.clone(),
+            unified_memory: report.unified_memory,
+            simd_width: report.simd_width,
+            supports_int8_dotprod: true,
+            supports_fp16_compute: true,
+            supports_register_fwht: true,
+            supports_flash_attention_2: true,
+            supports_gsq_salient_kv: true,
+            supports_turboquant_kv: true,
+            native_compressed_kv_modes: all_compressed,
+            kernel_features: vec![
+                "CUDA-Warp32".to_string(),
+                "dp4a".to_string(),
+                "FA2".to_string(),
+                "GSQ-Q4".to_string(),
+                "TurboQuant-K4V2/Q2".to_string(),
+            ],
+        },
+        ComputeBackendKind::AmdMlirHip => {
+            let wave_label = if report.simd_width == 64 {
+                "HIP-Wave64"
+            } else {
+                "HIP-Wave32"
+            };
+            let mut features = vec![
+                wave_label.to_string(),
+                "FA2".to_string(),
+                "GSQ-Q4".to_string(),
+                "TurboQuant-K4V2/Q2".to_string(),
+            ];
+            if report.unified_memory {
+                features.push("ZeroCopy-UMA".to_string());
+            }
+            DeviceKernelCapabilities {
+                backend_kind: report.kind,
+                device_name: report.device_name.clone(),
+                compiler_pipeline: report.compiler_pipeline.clone(),
+                unified_memory: report.unified_memory,
+                simd_width: report.simd_width,
+                supports_int8_dotprod: true,
+                supports_fp16_compute: true,
+                supports_register_fwht: true,
+                supports_flash_attention_2: true,
+                supports_gsq_salient_kv: true,
+                supports_turboquant_kv: true,
+                native_compressed_kv_modes: all_compressed,
+                kernel_features: features,
+            }
+        }
+        ComputeBackendKind::CpuSimd => {
+            let has_avx512 = pipe.contains("avx512");
+            let has_avx2 = pipe.contains("avx2");
+            let has_i8mm = pipe.contains("i8mm");
+            let has_sdot = pipe.contains("sdot");
+            let has_neon = pipe.contains("neon");
+            let supports_int8_dotprod = has_avx512 || has_avx2 || has_sdot || has_i8mm;
+            let supports_register_fwht = has_avx512 || has_avx2 || has_neon;
+
+            let mut features = Vec::new();
+            if has_avx512 {
+                features.push("AVX-512VNNI".to_string());
+                features.push("FWHT-ZMM".to_string());
+                features.push("LloydLUT-Perm16".to_string());
+            } else if has_avx2 {
+                features.push("AVX2+FMA".to_string());
+                features.push("FWHT-YMM".to_string());
+                features.push("LloydLUT-Perm8".to_string());
+            } else if has_i8mm {
+                features.push("NEON+SDOT+I8MM".to_string());
+                features.push("FWHT-NEON64".to_string());
+                features.push("LloydLUT-QTBL".to_string());
+            } else if has_sdot {
+                features.push("NEON+SDOT".to_string());
+                features.push("FWHT-NEON64".to_string());
+                features.push("LloydLUT-QTBL".to_string());
+            } else if has_neon {
+                features.push("ARM64-NEON".to_string());
+                features.push("FWHT-NEON64".to_string());
+            } else {
+                features.push("Scalar-Portable".to_string());
+            }
+            features.push("FA2".to_string());
+            features.push("GSQ-Q4".to_string());
+            features.push("TurboQuant-K4V2/Q2".to_string());
+
+            DeviceKernelCapabilities {
+                backend_kind: report.kind,
+                device_name: report.device_name.clone(),
+                compiler_pipeline: report.compiler_pipeline.clone(),
+                unified_memory: true,
+                simd_width: report.simd_width,
+                supports_int8_dotprod,
+                supports_fp16_compute: has_neon || has_avx2 || has_avx512,
+                supports_register_fwht,
+                supports_flash_attention_2: true,
+                supports_gsq_salient_kv: true,
+                supports_turboquant_kv: true,
+                native_compressed_kv_modes: all_compressed,
+                kernel_features: features,
+            }
+        }
+        ComputeBackendKind::Vulkan => DeviceKernelCapabilities {
+            backend_kind: report.kind,
+            device_name: report.device_name.clone(),
+            compiler_pipeline: report.compiler_pipeline.clone(),
+            unified_memory: report.unified_memory,
+            simd_width: report.simd_width,
+            supports_int8_dotprod: false,
+            supports_fp16_compute: true,
+            supports_register_fwht: false,
+            supports_flash_attention_2: false,
+            supports_gsq_salient_kv: false,
+            supports_turboquant_kv: true,
+            native_compressed_kv_modes: vec![KvPrecision::RotatedQ4K2V, KvPrecision::RotatedQ2_0],
+            kernel_features: vec![
+                "Vulkan-SPIRV-1.3".to_string(),
+                "SubgroupReduce".to_string(),
+                "MultiToken-T4".to_string(),
+                "TurboQuant-Q2Lloyd".to_string(),
+            ],
+        },
+    }
+}
+
+/// Probe the active compute device on this host and return its honest,
+/// structured [`DeviceKernelCapabilities`].
+pub fn probe_device_kernel_capabilities(
+    preference: ComputeDevicePreference,
+) -> DeviceKernelCapabilities {
+    let reports = probe_all_compute_backends();
+    let chosen_kind =
+        select_best_backend(preference, &reports).unwrap_or(ComputeBackendKind::CpuSimd);
+    if let Some(active) = reports
+        .iter()
+        .find(|r| r.available && r.kind == chosen_kind)
+    {
+        return device_kernel_capabilities_for_report(active);
+    }
+    let cpu = probe_cpu_simd_backend();
+    device_kernel_capabilities_for_report(&cpu)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1809,6 +2180,13 @@ mod tests {
         };
         assert!(had.validate().is_ok());
         assert_eq!(had.symbol_name(), "selfware_prism_hadamard_128");
+
+        let host_caps = probe_device_kernel_capabilities(ComputeDevicePreference::Auto);
+        assert!(host_caps.supports_flash_attention_2);
+        assert!(host_caps.supports_gsq_salient_kv);
+        assert!(host_caps.supports_turboquant_kv);
+        assert_eq!(host_caps.native_compressed_kv_modes.len(), 4);
+        assert!(!host_caps.summary_badge().is_empty());
     }
 
     #[test]

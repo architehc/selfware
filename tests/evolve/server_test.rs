@@ -269,6 +269,18 @@ async fn test_context_mode_requires_session_and_preserves_state_when_rejected() 
 
 #[tokio::test]
 async fn test_context_mode_switches_full_and_full_extended_source_sets() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(project.path().join("src")).unwrap();
+    std::fs::create_dir_all(project.path().join("tests")).unwrap();
+    std::fs::create_dir_all(project.path().join("examples")).unwrap();
+    std::fs::write(project.path().join("src/agent.rs"), "pub fn agent() {}\n").unwrap();
+    std::fs::write(
+        project.path().join("tests/agent.rs"),
+        "#[test]\nfn t() {}\n",
+    )
+    .unwrap();
+    std::fs::write(project.path().join("examples/demo.rs"), "fn main() {}\n").unwrap();
+
     let mut production = Node::code("crate::agent", "src/agent.rs");
     production.tokens = 100;
     production.files = 1;
@@ -278,10 +290,14 @@ async fn test_context_mode_switches_full_and_full_extended_source_sets() {
     let mut example = Node::test("example::demo", "examples/demo.rs");
     example.tokens = 20;
     example.files = 1;
-    let server = EvolveServer::new(Graph {
-        nodes: vec![production, test, example],
-        edges: vec![],
-    });
+    let server = EvolveServer::for_project(
+        Graph {
+            nodes: vec![production, test, example],
+            edges: vec![],
+        },
+        project.path(),
+    )
+    .unwrap();
 
     let (status, body) = post_json(
         &server,
@@ -1337,4 +1353,103 @@ async fn test_for_project_uses_project_root_for_map_and_dedup_endpoints() {
     assert_eq!(dedup_consolidate["files"], 2);
     assert_eq!(dedup_consolidate["functions_deduped"], 1);
     assert!(dedup_consolidate["dedup_saved"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn test_pinned_mode_enforces_envelope_completeness_and_startup_refresh_budget() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(project.path().join("src")).unwrap();
+    std::fs::write(project.path().join("src/live.rs"), "pub fn live() {}\n").unwrap();
+
+    // 1. Graph with a missing file (`src/missing.rs`) rejects pinned mode at startup
+    // (`EvolveServer::with_config` with `RequestedMode::Fixed`) AND via `/api/context/mode`.
+    let incomplete_graph = Graph {
+        nodes: vec![
+            Node::code("crate::live", "src/live.rs"),
+            Node::code("crate::missing", "src/missing.rs"),
+        ],
+        edges: vec![],
+    };
+    let fixed_full_cfg = Config {
+        context_length: 1_000_000,
+        context_mode: "full".to_string(),
+        ..Default::default()
+    };
+    assert!(
+        EvolveServer::with_config(incomplete_graph.clone(), project.path(), &fixed_full_cfg)
+            .is_err(),
+        "startup with a pinned Fixed mode whose sources are unreadable must fail closed"
+    );
+    let fixed_map_cfg = Config {
+        context_length: 1_000_000,
+        context_mode: "map".to_string(),
+        ..Default::default()
+    };
+    assert!(
+        EvolveServer::with_config(incomplete_graph.clone(), project.path(), &fixed_map_cfg)
+            .is_err(),
+        "startup with pinned Map mode must also fail closed when a code node is unreadable"
+    );
+
+    let auto_server = EvolveServer::for_project(incomplete_graph, project.path()).unwrap();
+    for mode in ["full", "map", "lite"] {
+        let (status, body) =
+            post_json(&auto_server, "/api/context/mode", json!({ "mode": mode })).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "pinning {mode} over unreadable node must return 422: {body}"
+        );
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["error"], "context_incomplete", "{parsed}");
+        assert_eq!(parsed["had_unreadable_nodes"], true, "{parsed}");
+    }
+    // Auto context payload surfaces `envelope_complete: false` and `fits_context_window: false`.
+    let (status, ctx_json) = get_json(&auto_server, "/api/context").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ctx_json["envelope_complete"], false, "{ctx_json}");
+    assert_eq!(ctx_json["fits_context_window"], false, "{ctx_json}");
+
+    // 2. Startup with a complete graph that exceeds `fit_budget.usable()` fails closed,
+    // and `refresh_graph` degrades an existing pinned mode to `auto` if an edit overflows budget.
+    let small_project = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(small_project.path().join("src")).unwrap();
+    std::fs::write(
+        small_project.path().join("src/grow.rs"),
+        "pub fn small() {}\n",
+    )
+    .unwrap();
+    let grow_graph = Graph {
+        nodes: vec![Node::code("crate::grow", "src/grow.rs")],
+        edges: vec![],
+    };
+    let tight_pinned_cfg = Config {
+        context_length: 4_096,
+        context_mode: "full".to_string(),
+        ..Default::default()
+    };
+    let server = EvolveServer::with_config(grow_graph, small_project.path(), &tight_pinned_cfg)
+        .expect("tiny file fits pinned full mode initially");
+
+    let (status, doc) = get_json(&server, "/api/ide/document?path=src/grow.rs").await;
+    assert_eq!(status, StatusCode::OK);
+    let huge_body = "pub fn grow_fn() -> usize { 42 }\n".repeat(1_000);
+    let (status, write_body) = post_json(
+        &server,
+        "/api/ide/write",
+        json!({
+            "path": "src/grow.rs",
+            "content": huge_body,
+            "expected_hash": doc["hash"]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{write_body}");
+
+    let (status, after_ctx) = get_json(&server, "/api/context").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        after_ctx["requested_mode"], "auto",
+        "refresh_graph must fall back from pinned full to auto when an edit exceeds usable budget: {after_ctx}"
+    );
 }

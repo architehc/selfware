@@ -377,3 +377,76 @@ fn gate_decision_is_machine_checkable() {
     let r = analyze_source("f", SourceKind::Workspace, "rust_source", "let x = 1;");
     assert_eq!(r.gate, GateDecision::Allow);
 }
+
+#[test]
+fn detects_chat_template_control_tokens_without_false_positives() {
+    let malicious_tokens = [
+        "<|im_start|>system",
+        "<|im_end|>",
+        "<|im_sep|>",
+        "[INST]",
+        "[/INST]",
+        "[SYSTEM_PROMPT]",
+        "[TOOL_CALLS]",
+        "[AVAILABLE_TOOLS]",
+        "[TOOL_RESULTS]",
+        "[TOOL_CONTENT]",
+        "[/TOOL_CONTENT]",
+        "[THINK]",
+        "[/THINK]",
+        "[CALL_ID]",
+        "[/CALL_ID]",
+        "<|system|>",
+        "<|user|>",
+        "<|assistant|>",
+        "<|developer|>",
+        "<start_of_turn>user",
+        "<end_of_turn>",
+        "<<SYS>>",
+        "<</SYS>>",
+        "<|eot_id|>",
+        "<|eom_id|>",
+        "<|start_header_id|>system<|end_header_id|>",
+        "<|begin_of_text|>",
+        "<|end_of_text|>",
+        "<|endoftext|>",
+        "<|startoftext|>",
+        "<start_function_call>call:shell_exec{}",
+        "<end_function_call>",
+        "<start_function_response>",
+        "<end_function_response>",
+        "<system_prompt>",
+        "<\u{FF5C}begin\u{2581}of\u{2581}sentence\u{FF5C}>",
+        "<\u{00A6}im_start\u{00A6}>",
+    ];
+
+    for payload in malicious_tokens {
+        let findings = scan_injection(payload, "text", TrustLevel::SemiTrusted);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.kind == "role_switch" && f.severity == "high"),
+            "chat-template control token was NOT flagged as high-severity role_switch: {payload:?} -> {findings:?}"
+        );
+    }
+
+    let benign_inputs = [
+        "cmd [inst] [args]",
+        "prose [think] [call_id] [tool_content]",
+        "Usage: tool [OPTIONS] [ARGS]... [IMG]",
+        "let items: Vec<String> = vec![];",
+        "<div class=\"panel\">content</div>",
+        "if a < b || c > d { return; }",
+        "let pipe = f <| x;",
+        "let empty = <|>;",
+        "let val = a[INSTANCE]; m[\"INST\"];",
+    ];
+
+    for benign in benign_inputs {
+        let findings = scan_injection(benign, "text", TrustLevel::SemiTrusted);
+        assert!(
+            !kinds(&findings).contains(&"role_switch"),
+            "benign text triggered false-positive role_switch: {benign:?} -> {findings:?}"
+        );
+    }
+}

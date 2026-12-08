@@ -184,6 +184,11 @@ async fn test_llm_step() {
     let step_type = StepType::Llm {
         prompt: "Explain this code".into(),
         context: vec!["file1.rs".into(), "file2.rs".into()],
+        tools: vec![],
+        max_tokens: None,
+        temperature: None,
+        system_prompt: None,
+        model: None,
     };
 
     let result = executor.execute_step_inner(&step_type, &mut ctx).await;
@@ -719,6 +724,11 @@ async fn test_llm_step_live_no_handler() {
     let step_type = StepType::Llm {
         prompt: "explain".into(),
         context: vec![],
+        tools: vec![],
+        max_tokens: None,
+        temperature: None,
+        system_prompt: None,
+        model: None,
     };
     let result = executor.execute_step_inner(&step_type, &mut ctx).await;
     assert!(result.is_err());
@@ -735,6 +745,11 @@ async fn test_llm_step_live_with_handler() {
     let step_type = StepType::Llm {
         prompt: "Explain ${topic}".into(),
         context: vec!["file.rs".into()],
+        tools: vec![],
+        max_tokens: None,
+        temperature: None,
+        system_prompt: None,
+        model: None,
     };
     let result = executor
         .execute_step_inner(&step_type, &mut ctx)
@@ -760,6 +775,11 @@ async fn test_sync_llm_handler_inherits_workspace_root() {
     let step_type = StepType::Llm {
         prompt: "read marker".into(),
         context: vec![],
+        tools: vec![],
+        max_tokens: None,
+        temperature: None,
+        system_prompt: None,
+        model: None,
     };
     let root = crate::tools::workspace_root::WorkspaceRoot::fixed(&workspace);
     let mut ctx = WorkflowContext::new(&workspace);
@@ -784,6 +804,11 @@ async fn test_llm_step_dryrun_substitution() {
     let step_type = StepType::Llm {
         prompt: "Review: ${code}".into(),
         context: vec!["${code}".into()],
+        tools: vec![],
+        max_tokens: None,
+        temperature: None,
+        system_prompt: None,
+        model: None,
     };
     let result = executor
         .execute_step_inner(&step_type, &mut ctx)
@@ -801,21 +826,38 @@ async fn test_llm_step_dryrun_substitution() {
 async fn test_pause_step_substitution() {
     let mut ctx = WorkflowContext::new("/tmp");
     ctx.set_var("stage", "deploy");
-    let executor = WorkflowExecutor::new();
     let step_type = StepType::Pause {
         message: "About to ${stage}".into(),
     };
-    let result = executor
+
+    // Live execution without an explicit confirmation callback must fail closed.
+    let unconfirmed_executor = WorkflowExecutor::new();
+    let err = unconfirmed_executor
+        .execute_step_inner(&step_type, &mut ctx)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("About to deploy"));
+    assert!(ctx
+        .logs
+        .iter()
+        .any(|l| l.message.contains("About to deploy")));
+
+    // Explicit confirmation callback receives substituted prompt and controls continuation.
+    let confirmed_executor = WorkflowExecutor::new().with_pause_handler(|msg| {
+        assert_eq!(msg, "About to deploy");
+        Ok(true)
+    });
+    let confirmed = confirmed_executor
         .execute_step_inner(&step_type, &mut ctx)
         .await
         .unwrap();
-    assert_eq!(result.as_string(), Some("paused".to_string()));
-    // Check log message contains substituted value
-    let has_log = ctx
-        .logs
-        .iter()
-        .any(|l| l.message.contains("About to deploy"));
-    assert!(has_log);
+    assert_eq!(confirmed.as_string(), Some("confirmed".to_string()));
+
+    let declined_executor = WorkflowExecutor::new().with_pause_handler(|_| Ok(false));
+    assert!(declined_executor
+        .execute_step_inner(&step_type, &mut ctx)
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -2869,4 +2911,458 @@ steps:
         ..Default::default()
     };
     assert!(!none.cost_phrase().contains('$'), "{}", none.cost_phrase());
+}
+
+#[test]
+fn test_validate_loaded_workflow_detects_structural_errors_and_cycles() {
+    let mut executor = WorkflowExecutor::new();
+    executor
+        .load_yaml(
+            r#"
+name: broken_wf
+description: Has duplicate, unknown dep, bad until, and missing subworkflow
+steps:
+  - id: dup
+    name: First
+    type: log
+    message: "a"
+  - id: dup
+    name: Second
+    type: log
+    message: "b"
+    depends_on: [missing_dep]
+  - id: cond
+    name: Cond
+    type: condition
+    if: "true"
+    then: [missing_then]
+    else: [missing_else]
+  - id: looper
+    name: Looper
+    type: until
+    do: [missing_until]
+    until: "true"
+    max_iterations: 0
+  - id: sub
+    name: Sub
+    type: sub_workflow
+    workflow: nonexistent_sub
+"#,
+        )
+        .unwrap();
+
+    let issues = executor.validate_loaded_workflow("broken_wf");
+    assert!(issues.iter().any(|i| i.contains("duplicate step id")));
+    assert!(issues
+        .iter()
+        .any(|i| i.contains("unknown step 'missing_dep'")));
+    assert!(issues
+        .iter()
+        .any(|i| i.contains("unknown then_step 'missing_then'")));
+    assert!(issues
+        .iter()
+        .any(|i| i.contains("unknown else_step 'missing_else'")));
+    assert!(issues.iter().any(|i| i.contains("max_iterations >= 1")));
+    assert!(issues
+        .iter()
+        .any(|i| i.contains("unknown do_step 'missing_until'")));
+    assert!(issues
+        .iter()
+        .any(|i| i.contains("unknown sub_workflow 'nonexistent_sub'")));
+
+    // Dependency cycle detection
+    let mut cycle_exec = WorkflowExecutor::new();
+    cycle_exec
+        .load_yaml(
+            r#"
+name: dep_cycle
+description: Step cycle
+steps:
+  - id: a
+    name: A
+    type: log
+    message: "a"
+    depends_on: [b]
+  - id: b
+    name: B
+    type: log
+    message: "b"
+    depends_on: [a]
+"#,
+        )
+        .unwrap();
+    let dep_issues = cycle_exec.validate_loaded_workflow("dep_cycle");
+    assert!(dep_issues.iter().any(|i| i.contains("dependency cycle")));
+
+    // SubWorkflow cycle detection
+    let mut sub_exec = WorkflowExecutor::new();
+    sub_exec
+        .load_yaml(
+            r#"
+name: parent_cyc
+description: Parent
+steps:
+  - id: call_child
+    name: Call child
+    type: sub_workflow
+    workflow: child_cyc
+"#,
+        )
+        .unwrap();
+    sub_exec
+        .load_yaml(
+            r#"
+name: child_cyc
+description: Child
+steps:
+  - id: call_parent
+    name: Call parent
+    type: sub_workflow
+    workflow: parent_cyc
+"#,
+        )
+        .unwrap();
+    let sub_issues = sub_exec.validate_loaded_workflow("parent_cyc");
+    assert!(sub_issues
+        .iter()
+        .any(|i| i.contains("Sub-workflow cycle detected")));
+}
+
+#[tokio::test]
+async fn test_enable_parallel_waves_executes_ready_llm_branches_concurrently() {
+    let mut executor = WorkflowExecutor::new().with_async_llm_handler(Box::new(|prompt, _| {
+        let prompt = prompt.to_string();
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            Ok(LlmCallOutput::text(format!("done:{prompt}")))
+        })
+    }));
+    executor
+        .load_yaml(
+            r#"
+name: parallel_three
+description: Three independent branches plus join
+steps:
+  - id: b1
+    name: B1
+    type: llm
+    prompt: "one"
+  - id: b2
+    name: B2
+    type: llm
+    prompt: "two"
+  - id: b3
+    name: B3
+    type: llm
+    prompt: "three"
+  - id: join
+    name: Join
+    type: llm
+    depends_on: [b1, b2, b3]
+    prompt: "merge ${b1} ${b2} ${b3}"
+outputs:
+  - name: joined
+    description: Merged
+    from: join
+"#,
+        )
+        .unwrap();
+    executor.enable_parallel_waves("parallel_three");
+
+    let dir = tempfile::tempdir().unwrap();
+    let start = std::time::Instant::now();
+    let res = executor
+        .execute("parallel_three", HashMap::new(), dir.path().to_path_buf())
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(res.is_success());
+    // Sequential would take 4 * 120ms = 480ms+; concurrent wave + join takes ~240ms.
+    assert!(
+        elapsed < std::time::Duration::from_millis(420),
+        "expected concurrent wave execution (<420ms), took {:?}",
+        elapsed
+    );
+    let joined = res.outputs["joined"].as_string().unwrap();
+    assert!(joined.contains("done:one"));
+    assert!(joined.contains("done:two"));
+    assert!(joined.contains("done:three"));
+}
+
+#[tokio::test]
+async fn test_condition_and_loop_bind_outputs_and_handle_empty_and_list_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut exec = WorkflowExecutor::new().with_step_timeout_secs(15);
+    exec.load_yaml(
+        r#"
+name: control_flow_bindings
+description: Condition & Loop bindings + empty/list loop handling
+inputs:
+  - name: flag
+    default: "yes"
+  - name: items_list
+    default: ["x", "y"]
+  - name: empty_items
+    default: ""
+steps:
+  - id: cond_step
+    name: Branch
+    type: condition
+    if: "${flag} == yes"
+    then: [branch_log]
+  - id: branch_log
+    name: Branch log
+    type: log
+    message: "from_branch"
+  - id: after_cond
+    name: After condition
+    type: log
+    depends_on: [cond_step]
+    message: "seen=${branch_log}"
+  - id: empty_loop
+    name: Empty loop
+    type: loop
+    for: item
+    in: "${empty_items}"
+    do: [empty_body]
+  - id: empty_body
+    name: Empty body
+    type: log
+    message: "should_not_run"
+  - id: list_loop
+    name: List loop
+    type: loop
+    for: entry
+    in: "${items_list}"
+    do: [list_body]
+  - id: list_body
+    name: List body
+    type: log
+    message: "got:${entry}"
+  - id: after_list
+    name: After list
+    type: log
+    depends_on: [list_loop]
+    message: "last=${list_body}"
+"#,
+    )
+    .unwrap();
+
+    let res = exec
+        .execute(
+            "control_flow_bindings",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status, WorkflowStatus::Completed);
+    assert_eq!(
+        res.step_results["after_cond"]
+            .output
+            .as_ref()
+            .and_then(|v| v.as_string()),
+        Some("seen=from_branch".to_string())
+    );
+    assert!(matches!(
+        res.step_results["empty_loop"].output.as_ref(),
+        Some(VarValue::Null)
+    ));
+    assert!(!res.step_results.contains_key("empty_body"));
+    assert_eq!(
+        res.step_results["after_list"]
+            .output
+            .as_ref()
+            .and_then(|v| v.as_string()),
+        Some("last=got:y".to_string())
+    );
+}
+
+#[tokio::test]
+async fn test_subworkflow_preserves_typed_list_and_map_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut exec = WorkflowExecutor::new();
+    exec.load_yaml(
+        r#"
+name: child_typed
+description: Child workflow receiving typed list
+steps:
+  - id: child_loop
+    name: Child loop
+    type: loop
+    for: el
+    in: "${items}"
+    do: [echo_el]
+  - id: echo_el
+    name: Echo element
+    type: log
+    message: "el=${el}"
+outputs:
+  - name: last_el
+    from: child_loop
+"#,
+    )
+    .unwrap();
+    exec.load_yaml(
+        r#"
+name: parent_typed
+description: Parent workflow passing typed list
+inputs:
+  - name: parent_items
+    default: ["one", "two"]
+steps:
+  - id: call_child
+    name: Call child
+    type: sub_workflow
+    workflow: child_typed
+    inputs:
+      items: "${parent_items}"
+outputs:
+  - name: out
+    from: last_el
+"#,
+    )
+    .unwrap();
+    let res = exec
+        .execute("parent_typed", HashMap::new(), dir.path().to_path_buf())
+        .await
+        .unwrap();
+    assert_eq!(res.status, WorkflowStatus::Completed);
+    assert_eq!(
+        res.outputs.get("out").and_then(|v| v.as_string()),
+        Some("el=two".to_string())
+    );
+}
+
+#[tokio::test]
+async fn test_pause_step_live_unconfirmed_blocks_subsequent_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("after_pause.txt");
+    let mut exec = WorkflowExecutor::new();
+    exec.load_yaml(
+        r#"
+name: unconfirmed_pause
+steps:
+  - id: gate
+    name: Gate
+    type: pause
+    message: "Approve deployment?"
+  - id: side_effect
+    name: Side effect
+    type: shell
+    depends_on: [gate]
+    command: "touch after_pause.txt"
+"#,
+    )
+    .unwrap();
+
+    let res = exec
+        .execute(
+            "unconfirmed_pause",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status, WorkflowStatus::Failed);
+    assert_eq!(res.step_results["gate"].status, StepStatus::Failed);
+    assert!(
+        !marker.exists(),
+        "downstream step must not run without confirmation"
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn test_shell_step_rejects_private_discovery_dirs_and_scopes_checker_to_workflow_root() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".CLAUDE")).unwrap();
+    std::fs::write(dir.path().join(".CLAUDE/secret.txt"), "top-secret\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+    std::fs::write(dir.path().join("pkg/secret.txt"), "pkg-secret\n").unwrap();
+    symlink(dir.path().join(".git"), dir.path().join("git_alias")).unwrap();
+
+    // 1. working_dir = .git (sh -c) rejected
+    let mut ctx = WorkflowContext::new(dir.path());
+    let exec = WorkflowExecutor::new();
+    let err = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "cat HEAD".into(),
+                working_dir: Some(".git".into()),
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("private discovery"), "{err}");
+
+    // 2. Case-insensitive working_dir = .CLAUDE rejected
+    let err = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "cat secret.txt".into(),
+                working_dir: Some(".CLAUDE".into()),
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("private discovery"), "{err}");
+
+    // 3. Symlink working_dir resolving to .git rejected via canonical check
+    let err = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "cat HEAD".into(),
+                working_dir: Some("git_alias".into()),
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("private discovery"), "{err}");
+
+    // 4. Direct-argv (${cmd}) targeting private discovery operand rejected
+    ctx.set_var("op_cmd", "cat .CLAUDE/secret.txt");
+    let err = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "${op_cmd}".into(),
+                working_dir: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("private discovery")
+            || err.to_string().to_ascii_lowercase().contains("blocked"),
+        "{err}"
+    );
+
+    // 5. User deny glob `**/pkg/secret.txt` is enforced when step working_dir is `pkg`
+    //    even though workflow root != process cwd.
+    let mut safety = crate::config::SafetyConfig::default();
+    safety.denied_paths.push("**/pkg/secret.txt".to_string());
+    let custom_exec = WorkflowExecutor::new_with_config(&safety);
+    let err = custom_exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "cat secret.txt".into(),
+                working_dir: Some("pkg".into()),
+            },
+            &mut ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("pkg/secret.txt") || err.to_string().contains("denied"),
+        "{err}"
+    );
 }

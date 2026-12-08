@@ -1376,24 +1376,35 @@ fn test_substitute_repeated_var() {
 }
 
 #[test]
-fn test_substitute_list_value_not_substituted() {
+fn test_substitute_list_value_renders_json() {
     let mut ctx = WorkflowContext::new("/tmp");
     ctx.variables.insert(
         "list_var".into(),
-        VarValue::List(vec![VarValue::String("a".into())]),
+        VarValue::List(vec![
+            VarValue::String("a".into()),
+            VarValue::String("b".into()),
+        ]),
     );
-    // List has no as_string(), so placeholder stays
     let result = ctx.substitute("value: ${list_var}");
-    assert_eq!(result, "value: ${list_var}");
+    assert_eq!(result, r#"value: ["a","b"]"#);
 }
 
 #[test]
-fn test_substitute_map_value_not_substituted() {
+fn test_substitute_map_value_renders_json() {
     let mut ctx = WorkflowContext::new("/tmp");
-    ctx.variables
-        .insert("map_var".into(), VarValue::Map(HashMap::new()));
+    let mut map = HashMap::new();
+    map.insert("k".to_string(), VarValue::String("v".into()));
+    ctx.variables.insert("map_var".into(), VarValue::Map(map));
     let result = ctx.substitute("value: ${map_var}");
-    assert_eq!(result, "value: ${map_var}");
+    assert_eq!(result, r#"value: {"k":"v"}"#);
+}
+
+#[test]
+fn test_substitute_null_value_renders_empty() {
+    let mut ctx = WorkflowContext::new("/tmp");
+    ctx.variables.insert("null_var".into(), VarValue::Null);
+    let result = ctx.substitute("value: [${null_var}]");
+    assert_eq!(result, "value: []");
 }
 
 #[test]

@@ -1004,3 +1004,133 @@ fn a_requested_check_is_taken_once_with_its_fallback() {
         "at the deadline/budget wrap-up"
     );
 }
+
+#[test]
+fn folded_requirements_past_400_chars_preserve_tail_paths_and_verify_every_sub_item() {
+    let task: String = (1..=18)
+        .map(|i| {
+            format!(
+                "{i}. Implement detailed validation logic and error reporting inside src/module_{i:02}_handler_with_long_descriptive_name.rs\n"
+            )
+        })
+        .collect();
+    let reqs = task_requirements(&task, true);
+    assert_eq!(reqs.len(), MAX_REQUIREMENTS);
+    let last = reqs.last().unwrap();
+    assert!(
+        last.text.chars().count() > 400,
+        "folded requirement text must not be pre-truncated at 400 chars"
+    );
+    assert!(
+        last.text
+            .contains("src/module_18_handler_with_long_descriptive_name.rs"),
+        "tail item #18 path preserved: {}",
+        last.text
+    );
+
+    // Editing only items 1..=12 (omitting folded items 13..=18) must NOT verify R12.
+    let mut ledger = Ledger {
+        mutation_task: true,
+        ..Ledger::default()
+    };
+    for i in 1..=12 {
+        let p = format!("src/module_{i:02}_handler_with_long_descriptive_name.rs");
+        ledger.changed.insert(p.clone(), p);
+    }
+    let claim = DoneClaim {
+        done: true,
+        items: (1..=MAX_REQUIREMENTS)
+            .map(|i| ClaimItem {
+                id: format!("R{i}"),
+                met: true,
+                evidence: format!("src/module_{i:02}_handler_with_long_descriptive_name.rs"),
+            })
+            .collect(),
+        remaining: vec![],
+        final_answer_ready: true,
+        final_answer: Some("done".to_string()),
+    };
+    let partial_v = verify_claim(&reqs, &claim, &ledger, &key);
+    assert_eq!(partial_v.status, DoneStatus::ClaimedUnverified);
+    assert!(
+        partial_v
+            .unverified()
+            .iter()
+            .any(|(r, why)| r.id == "R12" && why.contains("module_13")),
+        "{:?}",
+        partial_v.unverified()
+    );
+
+    // Once all 18 files are changed, R12 verifies cleanly.
+    for i in 13..=18 {
+        let p = format!("src/module_{i:02}_handler_with_long_descriptive_name.rs");
+        ledger.changed.insert(p.clone(), p);
+    }
+    let full_v = verify_claim(&reqs, &claim, &ledger, &key);
+    assert_eq!(
+        full_v.status,
+        DoneStatus::Verified,
+        "{}",
+        full_v.breakdown()
+    );
+}
+
+#[test]
+fn done_check_rejects_line_zero_unread_line_citations_and_truncated_evidence() {
+    let reqs = task_requirements("1. Update src/a.rs\n2. Summarize the change", true);
+    let mut ledger = Ledger {
+        mutation_task: true,
+        ..Ledger::default()
+    };
+    ledger.changed.insert("src/a.rs".into(), "src/a.rs".into());
+
+    // 1. line == 0 is rejected unconditionally even when line_counts has no entry.
+    let zero_claim = DoneClaim {
+        done: true,
+        items: vec![
+            ClaimItem {
+                id: "R1".into(),
+                met: true,
+                evidence: "src/a.rs:0".into(),
+            },
+            ClaimItem {
+                id: "R2".into(),
+                met: true,
+                evidence: "answer".into(),
+            },
+        ],
+        remaining: vec![],
+        final_answer_ready: true,
+        final_answer: Some("Updated src/a.rs.".into()),
+    };
+    let v0 = verify_claim(&reqs, &zero_claim, &ledger, &key);
+    assert_eq!(v0.status, DoneStatus::ClaimedUnverified);
+    assert!(v0.unverified()[0].1.contains("src/a.rs:0"));
+
+    // 2. Unread / > 10 MiB file without loaded line_counts cannot pass `path:line` as Verified.
+    let unread_line_claim = DoneClaim {
+        items: vec![
+            ClaimItem {
+                id: "R1".into(),
+                met: true,
+                evidence: "src/a.rs:50".into(),
+            },
+            zero_claim.items[1].clone(),
+        ],
+        ..zero_claim.clone()
+    };
+    let v_unread = verify_claim(&reqs, &unread_line_claim, &ledger, &key);
+    assert_eq!(v_unread.status, DoneStatus::ClaimedUnverified);
+
+    // 3. With line_counts loaded, truncated diff evidence still marks Change items Unverified.
+    ledger.line_counts.insert("src/a.rs".into(), 100);
+    ledger.truncated_evidence = Some("diffs truncated".into());
+    let v_trunc = verify_claim(&reqs, &unread_line_claim, &ledger, &key);
+    assert_eq!(v_trunc.status, DoneStatus::ClaimedUnverified);
+    assert!(v_trunc.unverified()[0].1.contains("truncated"));
+
+    // 4. Prompt builder keeps > 2,000-char tasks intact when token budget permits.
+    let long_task = format!("{}\nTAIL_MARKER_XYZ", "step detail ".repeat(300));
+    let built = build_prompt(&long_task, &reqs, &[], "", "");
+    assert!(built.contains("TAIL_MARKER_XYZ"));
+}

@@ -248,6 +248,7 @@ fn context_json_withholds_fits_context_window_when_used_fallback_is_true() {
     let fallback_json = context_json(
         &fallback_summary,
         100_000,
+        100_000,
         &RequestedMode::Fixed(crate::evolve::ContextMode::Lite),
         None,
         None,
@@ -266,6 +267,7 @@ fn context_json_withholds_fits_context_window_when_used_fallback_is_true() {
     let measured_json = context_json(
         &measured_summary,
         100_000,
+        100_000,
         &RequestedMode::Fixed(crate::evolve::ContextMode::Lite),
         None,
         None,
@@ -277,9 +279,11 @@ fn context_json_withholds_fits_context_window_when_used_fallback_is_true() {
     );
 
     // Measured but exceeding context_length is still false.
+    let tight = measured_summary.estimated_tokens.saturating_sub(1);
     let over_json = context_json(
         &measured_summary,
-        measured_summary.estimated_tokens.saturating_sub(1),
+        tight,
+        tight,
         &RequestedMode::Fixed(crate::evolve::ContextMode::Lite),
         None,
         None,
@@ -313,7 +317,7 @@ async fn context_sizes_handler_exposes_used_fallback_flag() {
             .as_bool()
             .unwrap()
     };
-    assert!(!mode_fb("map"));
+    assert!(mode_fb("map"));
     assert!(mode_fb("lite"));
     assert!(mode_fb("compact"));
     assert!(!mode_fb("full"));
@@ -340,4 +344,19 @@ async fn context_sizes_handler_exposes_used_fallback_flag() {
         .unwrap()
         .iter()
         .all(|s| s["used_fallback"] == serde_json::json!(false)));
+}
+
+#[test]
+fn app_js_tree_renders_with_text_content_and_checks_pinned_budget_overflow() {
+    let app_js = include_str!("../../../src/evolve/web/app.js");
+    assert!(
+        !app_js.contains("<span>${title}</span>")
+            && !app_js.contains("<span class=\"leaf-name\">${method.name}()</span>"),
+        "makeTreeGroup and methodRow must not interpolate untrusted symbol/file titles via innerHTML"
+    );
+    assert!(
+        app_js.contains("state.context?.fits_context_window === false")
+            && app_js.contains("used > total"),
+        "renderContextBudget must flag over-budget in pinned modes when used > total or fits_context_window === false"
+    );
 }

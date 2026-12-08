@@ -96,6 +96,31 @@ fn test_state_schema_validate_required() {
     );
     let valid = serde_yaml::Value::Mapping(map);
     assert!(schema.validate_required(&valid).is_ok());
+
+    // Slice 7 Issue 9: non-mapping values (Null, scalar, sequence) fail when schema has required fields
+    assert!(schema.validate_required(&serde_yaml::Value::Null).is_err());
+    assert!(schema
+        .validate_required(&serde_yaml::Value::String("scalar".to_string()))
+        .is_err());
+    assert!(schema
+        .validate_required(&serde_yaml::Value::Sequence(vec![]))
+        .is_err());
+
+    // Present null for a required non-nullable field also fails
+    let mut null_map = serde_yaml::Mapping::new();
+    null_map.insert(
+        serde_yaml::Value::String("required".to_string()),
+        serde_yaml::Value::Null,
+    );
+    assert!(schema
+        .validate_required(&serde_yaml::Value::Mapping(null_map))
+        .is_err());
+
+    // Empty/all-default schema still accepts non-mapping when no field is required
+    let optional_only = SchemaBuilder::new().string_with_default("opt", "x").build();
+    assert!(optional_only
+        .validate_required(&serde_yaml::Value::Null)
+        .is_ok());
 }
 
 #[test]

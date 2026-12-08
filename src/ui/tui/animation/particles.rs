@@ -248,15 +248,20 @@ impl Animation for ParticleSystem {
         // Remove dead particles
         self.particles.retain(|p| p.is_alive());
 
-        // Remove particles outside bounds if set
+        // Remove particles outside bounds if set (check signed f32 before casting so
+        // negative coordinates never saturate to 0u16 and stick at top/left border)
         if let Some(bounds) = self.bounds {
+            let min_x = f32::from(bounds.x);
+            let max_x = f32::from(bounds.x.saturating_add(bounds.width));
+            let min_y = f32::from(bounds.y);
+            let max_y = f32::from(bounds.y.saturating_add(bounds.height));
             self.particles.retain(|p| {
-                let x = p.x as u16;
-                let y = p.y as u16;
-                x >= bounds.x
-                    && x < bounds.x + bounds.width
-                    && y >= bounds.y
-                    && y < bounds.y + bounds.height
+                p.x.is_finite()
+                    && p.y.is_finite()
+                    && p.x >= min_x
+                    && p.x < max_x
+                    && p.y >= min_y
+                    && p.y < max_y
             });
         }
     }
@@ -268,11 +273,21 @@ impl Animation for ParticleSystem {
 
 impl Widget for &ParticleSystem {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        for particle in &self.particles {
-            let x = particle.x.round() as u16;
-            let y = particle.y.round() as u16;
+        let min_x = i32::from(area.x);
+        let max_x = i32::from(area.x) + i32::from(area.width);
+        let min_y = i32::from(area.y);
+        let max_y = i32::from(area.y) + i32::from(area.height);
 
-            if x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height {
+        for particle in &self.particles {
+            if !particle.x.is_finite() || !particle.y.is_finite() {
+                continue;
+            }
+            let rx = particle.x.round() as i32;
+            let ry = particle.y.round() as i32;
+
+            if rx >= min_x && rx < max_x && ry >= min_y && ry < max_y {
+                let x = rx as u16;
+                let y = ry as u16;
                 // Apply fade to color
                 let fade = particle.fade();
                 let color = if let Color::Rgb(r, g, b) = particle.color {
@@ -290,9 +305,10 @@ impl Widget for &ParticleSystem {
                     style = style.add_modifier(Modifier::BOLD);
                 }
 
-                buf[(x, y)]
-                    .set_symbol(&particle.symbol.to_string())
-                    .set_style(style);
+                let mut sym_buf = [0u8; 4];
+                let sym = particle.symbol.encode_utf8(&mut sym_buf);
+                let max_w = (max_x - rx) as usize;
+                buf.set_stringn(x, y, sym, max_w, style);
             }
         }
     }

@@ -146,7 +146,7 @@ impl AdaptiveQuotas {
     /// `base` without retaining stale `Critical` caps.
     fn compute_for_pressure(base: &ResourceQuotas, pressure: ResourcePressure) -> ResourceQuotas {
         let mut next = base.clone();
-        if matches!(pressure, ResourcePressure::None) {
+        if matches!(pressure, ResourcePressure::None | ResourcePressure::Unknown) {
             return next;
         }
 
@@ -191,6 +191,9 @@ impl AdaptiveQuotas {
     /// tighter pressure never raises any cap above a milder level and easing
     /// pressure never retains stale `Critical` caps.
     pub async fn adjust_for_pressure(&self, pressure: ResourcePressure) {
+        if matches!(pressure, ResourcePressure::Unknown) {
+            return;
+        }
         let mut current = self.current.write().await;
         *current = Self::compute_for_pressure(&self.base, pressure);
     }

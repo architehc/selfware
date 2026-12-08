@@ -31,15 +31,19 @@ final class TurboQuantAndCapabilityTests: XCTestCase {
         return (client, dir)
     }
 
-    func testKvPrecisionCodableRoundTripCoversAllSevenVariantsAndAliases() throws {
+    func testKvPrecisionCodableRoundTripCoversAllEightVariantsAndAliases() throws {
         let cases: [(String, KvPrecision)] = [
             ("\"auto\"", .auto),
+            ("\"GsqQ4_0\"", .gsqQ4_0),
+            ("\"gsq_q4_0\"", .gsqQ4_0),
+            ("\"gsq\"", .gsqQ4_0),
             ("\"RotatedQ4_0\"", .rotatedQ4_0),
             ("\"rotated_q4_0\"", .rotatedQ4_0),
             ("\"Q8_0\"", .q8_0),
             ("\"F16\"", .f16),
             ("\"RotatedQ4K2V\"", .rotatedQ4K2V),
             ("\"k4v2\"", .rotatedQ4K2V),
+            ("\"tq\"", .rotatedQ4K2V),
             ("\"TurboQuantK3V2\"", .turboQuantK3V2),
             ("\"turboquant_k3v2\"", .turboQuantK3V2),
             ("\"turboquant\"", .turboQuantK3V2),
@@ -53,7 +57,8 @@ final class TurboQuantAndCapabilityTests: XCTestCase {
             XCTAssertEqual(decoded, expected, "Failed to decode \(json)")
         }
         XCTAssertTrue(KvPrecision.turboQuantK3V2.label.contains("QJL"))
-        XCTAssertEqual(KvPrecision.allCases.count, 7)
+        XCTAssertTrue(KvPrecision.gsqQ4_0.label.contains("GSQ"))
+        XCTAssertEqual(KvPrecision.allCases.count, 8)
     }
 
     func testLiveDeviceProbeDecodesMeasuredHardwareRamGpuAndPCores() throws {
@@ -100,7 +105,12 @@ final class TurboQuantAndCapabilityTests: XCTestCase {
         let probeAfterTq = try client.probeDevice()
         XCTAssertEqual(probeAfterTq.recommendedKvPrecision, .turboQuantK3V2)
 
-        // 2. Switch through RotatedQ4K2V and RotatedQ2_0.
+        // 2. Switch through GsqQ4_0, RotatedQ4K2V, and RotatedQ2_0.
+        let gsq = try client.setKvPrecision(.gsqQ4_0)
+        XCTAssertEqual(gsq.kvPrecision, .gsqQ4_0)
+        XCTAssertEqual(gsq.kvPrecisionCli, "gsq_q4_0")
+        XCTAssertGreaterThan(gsq.compressionVsF16, 3.0)
+
         let q4k2v = try client.setKvPrecision(.rotatedQ4K2V)
         XCTAssertEqual(q4k2v.kvPrecision, .rotatedQ4K2V)
         XCTAssertGreaterThan(q4k2v.compressionVsF16, 4.7)

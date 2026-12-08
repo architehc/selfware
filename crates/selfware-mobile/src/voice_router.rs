@@ -1571,12 +1571,13 @@ pub fn recommend_mobile_builder_kv_precision(
 }
 
 /// Format a [`crate::engine::KvPrecision`] into the canonical mobile JSON label
-/// (`"RotatedQ4_0"`, `"TurboQuantK3V2"`, `"RotatedQ4K2V"`, `"RotatedQ2_0"`, `"Q8_0"`, `"F16"`, `"F32"`).
+/// (`"GsqQ4_0"`, `"RotatedQ4_0"`, `"TurboQuantK3V2"`, `"RotatedQ4K2V"`, `"RotatedQ2_0"`, `"Q8_0"`, `"F16"`, `"F32"`).
 pub fn mobile_kv_precision_label(precision: crate::engine::KvPrecision) -> &'static str {
     match precision {
         crate::engine::KvPrecision::F32 => "F32",
         crate::engine::KvPrecision::F16 => "F16",
         crate::engine::KvPrecision::Q8_0 => "Q8_0",
+        crate::engine::KvPrecision::GsqQ4_0 => "GsqQ4_0",
         crate::engine::KvPrecision::RotatedQ4_0 => "RotatedQ4_0",
         crate::engine::KvPrecision::RotatedQ4K2V => "RotatedQ4K2V",
         crate::engine::KvPrecision::TurboQuantK3V2 => "TurboQuantK3V2",

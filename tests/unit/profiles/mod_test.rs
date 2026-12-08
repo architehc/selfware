@@ -182,3 +182,18 @@ fn apply_profile_records_cli_provenance_preserved_across_model_override() {
         Some(&serde_json::Value::Bool(false))
     );
 }
+
+#[test]
+fn mobile_profile_enables_streaming_and_native_function_calling_without_thinking() {
+    let manager = ProfileManager::new();
+    let mut config = crate::config::Config::default();
+    manager.apply_profile(&mut config, "mobile").unwrap();
+
+    assert_eq!(config.max_tokens, 4096);
+    assert!((config.temperature - 0.2).abs() < f32::EPSILON);
+    assert_eq!(config.agent.max_iterations, 60);
+    assert_eq!(config.agent.step_timeout_secs, 300);
+    assert!(config.agent.streaming);
+    assert!(config.agent.native_function_calling);
+    assert_eq!(config.concurrency.max_streams, 8);
+}

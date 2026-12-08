@@ -5,7 +5,7 @@
 
 mod runtime;
 mod tools;
-mod validation;
+pub(crate) mod validation;
 
 #[cfg(test)]
 mod tests;

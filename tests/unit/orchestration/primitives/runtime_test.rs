@@ -42,7 +42,7 @@ fn source_window_centers_focus_and_stays_inside_measured_budget() {
     let token_budget = 96;
 
     let (numbered, start, end, total, whole_file) =
-        select_source_window(&content, Some("focus_target"), false, token_budget).unwrap();
+        select_source_window(&content, Some("focus_target"), &[], false, token_budget).unwrap();
 
     assert_eq!(total, 180);
     assert!(!whole_file);
@@ -56,7 +56,7 @@ fn source_window_centers_focus_and_stays_inside_measured_budget() {
 #[test]
 fn source_window_fails_closed_when_one_line_exceeds_the_budget() {
     let content = "token ".repeat(1_000);
-    let error = select_source_window(&content, None, false, 8).unwrap_err();
+    let error = select_source_window(&content, None, &[], false, 8).unwrap_err();
     assert!(error
         .to_string()
         .contains("focused source line exceeds the artifact token budget"));
@@ -416,6 +416,7 @@ fn deliver(content: &str, path: &str, token_budget: usize) -> DeliveredArtifact 
             base_sha256: sha256_hex(content),
             focus_symbol: None,
         },
+        &[],
         token_budget,
     )
     .unwrap_or_else(|error| panic!("artifact context should prepare: {error}"))
@@ -453,6 +454,8 @@ fn report_for(
         .iter()
         .filter(|turn| turn.status == WorkerCallStatus::Analyzed)
         .count();
+    let rejected_findings = turns.iter().map(|t| t.rejected_findings).sum();
+    let rejected_messages = turns.iter().map(|t| t.rejected_messages).sum();
     let source_coverage_incomplete = analyzed_source_incomplete(&turns);
     let provider_token_accounting_incomplete = !usage.token_accounting_complete;
     let status = select_artifact_status(&StatusInput {
@@ -465,6 +468,9 @@ fn report_for(
         activation_incomplete: false,
         source_coverage_incomplete,
         provider_token_accounting_incomplete,
+        prompt_floor_failed: false,
+        rejected_findings,
+        rejected_messages,
     });
     let stop_reason = explain_stop(
         None,
@@ -476,6 +482,9 @@ fn report_for(
             activation_incomplete: false,
             source_coverage_incomplete,
             provider_token_accounting_incomplete,
+            prompt_floor_failed: false,
+            rejected_findings,
+            rejected_messages,
             turns: &turns,
             usage: &usage,
         },
@@ -523,7 +532,8 @@ fn report_for(
         calls_scheduled: turns.len(),
         turns_analyzed,
         evidence_matched_findings: 0,
-        rejected_findings: 0,
+        rejected_findings,
+        rejected_messages,
         messages: Vec::new(),
         turns,
         usage,
@@ -675,6 +685,9 @@ fn fully_covered_accounted_run_stays_analysis_complete() {
         activation_incomplete: false,
         source_coverage_incomplete: true,
         provider_token_accounting_incomplete: true,
+        prompt_floor_failed: false,
+        rejected_findings: 0,
+        rejected_messages: 0,
     });
     assert_eq!(binding, ArtifactRunStatus::BindingChanged);
     let failed = select_artifact_status(&StatusInput {
@@ -687,6 +700,9 @@ fn fully_covered_accounted_run_stays_analysis_complete() {
         activation_incomplete: true,
         source_coverage_incomplete: false,
         provider_token_accounting_incomplete: true,
+        prompt_floor_failed: false,
+        rejected_findings: 0,
+        rejected_messages: 0,
     });
     assert_eq!(failed, ArtifactRunStatus::AnalysisFailed);
 }
@@ -742,6 +758,8 @@ fn measured_fallback_is_labeled_and_is_not_provider_usage() {
         }),
         raw_usage: None,
         raw_snapshots: Vec::new(),
+        expected_prompt_floor: None,
+        prompt_floor_verified: None,
     };
     assert!(attempt_token_accounting_complete(&fallback_only));
     assert!(!attempt_provider_usage_complete(&fallback_only));
@@ -798,6 +816,8 @@ fn measured_fallback_is_labeled_and_is_not_provider_usage() {
         }),
         raw_usage: None,
         raw_snapshots: Vec::new(),
+        expected_prompt_floor: None,
+        prompt_floor_verified: None,
     };
     assert!(attempt_provider_usage_complete(&topped_up));
     let usage = usage_report_from_attempts(&[topped_up], AccountedUsage::default(), true, 0);
@@ -919,6 +939,7 @@ async fn truncated_artifact_run_is_analysis_partial() {
         .await;
     let mut config = Config {
         endpoint: format!("{}/v1", server.url()),
+        context_length: 8_192,
         max_tokens: 128,
         ..Default::default()
     };
@@ -1204,4 +1225,817 @@ async fn failed_round_does_not_increment_rounds_completed() {
     assert_eq!(report.status, ArtifactRunStatus::AnalysisFailed);
     assert_eq!(report.turns_analyzed, 0);
     assert_eq!(report.rounds_completed, 0);
+}
+
+#[test]
+fn large_context_models_scale_primitive_budgets_above_legacy_clamps() {
+    let cfg = Config {
+        context_length: 262_144,
+        max_tokens: 16_384,
+        ..Default::default()
+    };
+    let reply = compute_reply_tokens(&cfg);
+    assert_eq!(reply, 16_384, "reply_tokens must not be clamped to 3072");
+
+    let max_task = compute_max_task_tokens(&cfg, reply);
+    assert!(
+        max_task > 4_096,
+        "max_task_tokens must scale above 4096 on 262k windows: {max_task}"
+    );
+
+    let ctx_room = compute_artifact_context_budget(&cfg, "audit this file", reply);
+    assert!(
+        ctx_room > 200_000,
+        "artifact context budget must scale above 16_384 on 262k windows: {ctx_room}"
+    );
+
+    let summary_tokens = compute_summary_tokens(reply);
+    assert_eq!(summary_tokens, 16_384);
+}
+
+#[test]
+fn large_file_over_16k_tokens_stays_whole_file_without_skeleton_stealing_budget() {
+    let lines: Vec<String> = (1..=1_400)
+        .map(|i| {
+            format!(
+                "pub fn compute_metric_{i}(alpha_{i}: usize, beta_{i}: usize) -> usize {{ alpha_{i}.saturating_add(beta_{i}).saturating_add({i}) }}"
+            )
+        })
+        .collect();
+    let content = lines.join("\n");
+    let whole_numbered = crate::tools::line_numbers::number_line_list(&lines, 1);
+    let whole_tokens = estimate_content_tokens(&whole_numbered);
+    assert!(
+        whole_tokens > 16_384,
+        "test file should exceed legacy 16,384 token cap, got {whole_tokens}"
+    );
+    let full_skel =
+        crate::evolve::extract_rust_skeleton(Path::new("src/large.rs"), &content).render();
+    let skel_tokens = estimate_content_tokens(&full_skel);
+    assert!(
+        skel_tokens > 1_000,
+        "expected substantial skeleton: {skel_tokens}"
+    );
+
+    // 1. On a 128k config, the >16k file fits cleanly with `whole_file == true`.
+    let cfg = Config {
+        context_length: 131_072,
+        max_tokens: 16_384,
+        ..Default::default()
+    };
+    let reply = compute_reply_tokens_for_task(&cfg, "audit src/large.rs");
+    let budget_128k = compute_artifact_context_budget(&cfg, "audit src/large.rs", reply);
+    let delivered_128k = deliver(&content, "src/large.rs", budget_128k);
+    assert!(delivered_128k.scope.whole_file);
+    assert_eq!(delivered_128k.scope.start_line, 1);
+    assert_eq!(delivered_128k.scope.end_line, 1_400);
+    assert_eq!(delivered_128k.scope.total_lines, 1_400);
+
+    // 2. When `whole_tokens <= tight_budget < whole_tokens + skel_tokens`,
+    //    the redundant skeleton is trimmed/dropped rather than stealing budget
+    //    and truncating `whole_file`.
+    let tight_budget = whole_tokens + 200;
+    assert!(tight_budget < whole_tokens + skel_tokens);
+    let delivered_tight = deliver(&content, "src/large.rs", tight_budget);
+    assert!(
+        delivered_tight.scope.whole_file,
+        "whole_file must stay true when whole source fits inside tight_budget"
+    );
+    assert_eq!(delivered_tight.scope.start_line, 1);
+    assert_eq!(delivered_tight.scope.end_line, 1_400);
+    assert!(delivered_tight.scope.content_tokens <= tight_budget);
+}
+
+#[test]
+fn oversized_file_without_focus_symbol_centers_on_task_matching_symbol() {
+    let mut lines = vec![
+        "use std::collections::BTreeMap;".to_string(),
+        "use std::sync::Arc;".to_string(),
+        "// target_anomaly_handler import comment".to_string(),
+    ];
+    for i in 4..=249 {
+        lines.push(format!("fn filler_helper_{i}() -> usize {{ {i} }}"));
+    }
+    lines.push("pub fn target_anomaly_handler(input: usize) -> usize { input + 1 }".to_string());
+    for i in 251..=450 {
+        lines.push(format!("fn trailing_helper_{i}() -> usize {{ {i} }}"));
+    }
+    let content = lines.join("\n");
+    let task_terms = crate::evolve::graph_index::split_terms("audit target_anomaly_handler");
+    let artifact = PreparedArtifact {
+        key: "artifact-001".to_string(),
+        path: "src/focus.rs".to_string(),
+        content: content.clone(),
+        base_sha256: sha256_hex(&content),
+        focus_symbol: None,
+    };
+
+    let delivered = prepare_artifact_context(&artifact, &task_terms, 640)
+        .expect("oversized file should center around task-matching symbol");
+    assert!(!delivered.scope.whole_file);
+    assert!(
+        delivered.scope.start_line > 1,
+        "must not fall back to line 1 imports: {}..={}",
+        delivered.scope.start_line,
+        delivered.scope.end_line
+    );
+    assert!(
+        delivered.scope.start_line <= 250 && delivered.scope.end_line >= 250,
+        "window {}..={} must include target_anomaly_handler at line 250",
+        delivered.scope.start_line,
+        delivered.scope.end_line
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn large_task_over_4096_tokens_runs_when_it_fits_in_context_window() {
+    let _g = crate::test_support::ExecGuard::hold();
+    use crate::testing::mock_api::MockLlmServer;
+
+    let temp = tempfile::Builder::new()
+        .prefix(".primitive-large-task-")
+        .tempdir_in(".")
+        .unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    std::fs::write(
+        root.join("alpha.rs"),
+        "pub fn large_task_target() -> bool { true }\n",
+    )
+    .unwrap();
+
+    let response = serde_json::json!({
+        "summary": "large task completed",
+        "findings": [],
+        "messages": [],
+    })
+    .to_string();
+    let server = MockLlmServer::builder()
+        .with_usage(25_000, 5, 25_005)
+        .with_response(response.clone())
+        .build()
+        .await;
+
+    let mut config = Config {
+        endpoint: format!("{}/v1", server.url()),
+        context_length: 65_536,
+        max_tokens: 4_096,
+        ..Default::default()
+    };
+    config.safety.allowed_paths = vec!["/**".to_string()];
+
+    // > 16,384 BPE tokens while within <= 64 KiB and <= 4,096 normalized localize tokens
+    // (`a=1;` tokens are <= 2 chars after normalization, so localize query stays un-rewritten).
+    let large_task = format!(
+        "audit large_task_target in alpha.rs {}",
+        "a=1; ".repeat(6_000)
+    );
+    assert!(large_task.len() <= 65_536);
+    let task_tokens = estimate_content_tokens(&large_task);
+    assert!(
+        task_tokens > 16_384 && task_tokens < 48_000,
+        "expected 16,384 < task_tokens < 48,000, got {task_tokens}"
+    );
+
+    let report = run_artifact_harness(&config, &large_task, &root, 1, 1, false)
+        .await
+        .expect("task fitting within context_length must not be rejected by 4096 or 1/4 clamp");
+    server.stop().await;
+
+    assert_eq!(report.status, ArtifactRunStatus::AnalysisComplete);
+    assert_eq!(report.turns_analyzed, 1);
+
+    // Over-cap localization query (> 64 KiB & > 4,096 localize tokens) AND/OR upstream prompt-floor
+    // collapse (prompt_tokens=10 on ~18,500-token prompt) must honestly report AnalysisPartial.
+    let collapse_server = MockLlmServer::builder()
+        .with_usage(10, 5, 15)
+        .with_response(response)
+        .build()
+        .await;
+    let mut collapse_cfg = config.clone();
+    collapse_cfg.endpoint = format!("{}/v1", collapse_server.url());
+    let over_cap_task = format!(
+        "audit large_task_target in alpha.rs {}",
+        "context_detail ".repeat(9_000)
+    );
+    let partial_report = run_artifact_harness(&collapse_cfg, &over_cap_task, &root, 1, 1, false)
+        .await
+        .expect("over-cap localization query should degrade to AnalysisPartial rather than abort");
+    collapse_server.stop().await;
+    assert_eq!(partial_report.status, ArtifactRunStatus::AnalysisPartial);
+    assert!(!partial_report.plan.binding.activation_ranking_complete);
+    assert!(partial_report
+        .plan
+        .warnings
+        .iter()
+        .any(|w| w.contains("localization query exceeded bounded query limits")));
+    assert!(partial_report
+        .plan
+        .warnings
+        .iter()
+        .any(|w| w.contains("prompt floor")));
+
+    // Single honest capacity gate still rejects when task + overhead + reply leave < 512 tokens.
+    let small_window_cfg = Config {
+        endpoint: "http://127.0.0.1:1/v1".to_string(),
+        context_length: 4_096,
+        max_tokens: 128,
+        ..Default::default()
+    };
+    let too_big = run_artifact_harness(&small_window_cfg, &large_task, &root, 1, 1, false)
+        .await
+        .unwrap_err();
+    assert!(
+        too_big.to_string().contains("fewer than 512 tokens"),
+        "unexpected error: {too_big}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn configured_max_tokens_above_3072_and_half_window_is_honored_on_wire() {
+    let _g = crate::test_support::ExecGuard::hold();
+    use crate::testing::mock_api::MockLlmServer;
+
+    let temp = tempfile::Builder::new()
+        .prefix(".primitive-max-tokens-")
+        .tempdir_in(".")
+        .unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    std::fs::write(
+        root.join("alpha.rs"),
+        "pub fn reply_budget_target() -> bool { true }\n",
+    )
+    .unwrap();
+
+    let response = serde_json::json!({
+        "summary": "reply budget honored",
+        "findings": [],
+        "messages": [],
+    })
+    .to_string();
+    let server = MockLlmServer::builder()
+        .with_response(response)
+        .build()
+        .await;
+
+    let mut config = Config {
+        endpoint: format!("{}/v1", server.url()),
+        context_length: 32_768,
+        max_tokens: 24_576,
+        ..Default::default()
+    };
+    config.safety.allowed_paths = vec!["/**".to_string()];
+
+    assert_eq!(compute_reply_tokens(&config), 24_576);
+    assert_eq!(compute_summary_tokens(24_576), 24_576);
+
+    let report = run_artifact_harness(&config, "audit reply_budget_target", &root, 1, 1, false)
+        .await
+        .expect("run should honor max_tokens above 3072 and context_length / 2");
+    let bodies = server.captured_request_bodies().await;
+    server.stop().await;
+
+    assert_eq!(report.status, ArtifactRunStatus::AnalysisComplete);
+    assert_eq!(bodies.len(), 1);
+    let parsed: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert_eq!(parsed["max_tokens"], 24_576);
+}
+
+#[test]
+fn verify_findings_accepts_more_than_12_findings_and_long_exact_snapshot_lines() {
+    let assignment = PrimitiveAssignment {
+        key: "artifact-001".to_string(),
+        graph_node_id: None,
+        path: "src/lib.rs".to_string(),
+        classification: "rust_source".to_string(),
+        base_sha256: "a".repeat(64),
+        focus_symbol: None,
+        reasons: Vec::new(),
+        read_attestation: super::super::types::ReadAttestationSummary {
+            attestation_id: "read-1".to_string(),
+            exact_snapshot_read: true,
+            write: false,
+            execute: false,
+            network: false,
+        },
+    };
+    let long_line = format!(
+        "pub fn oversized_signature_marker({}) -> usize {{ 1 }}",
+        (0..140)
+            .map(|i| format!("param_{i}: usize"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    assert!(
+        estimate_content_tokens(&long_line) > 256,
+        "line #15 must exceed 256 tokens"
+    );
+
+    let mut evidence_lines = Vec::new();
+    let mut findings = Vec::new();
+    for line_no in 1..=14usize {
+        let line_text = format!("let check_{line_no} = unsafe_call_{line_no}();");
+        evidence_lines.push((line_no, line_text.clone()));
+        findings.push(RawFinding {
+            line: line_no,
+            severity: super::super::types::Severity::Medium,
+            title: format!("finding {line_no}"),
+            evidence_quote: line_text,
+        });
+    }
+    evidence_lines.push((15, long_line.clone()));
+    findings.push(RawFinding {
+        line: 15,
+        severity: super::super::types::Severity::High,
+        title: "finding 15 with long exact snapshot line".to_string(),
+        evidence_quote: long_line,
+    });
+
+    let (verified, rejected) = verify_findings(&assignment, findings, &evidence_lines);
+    assert_eq!(rejected, 0);
+    assert_eq!(verified.len(), 15);
+    assert_eq!(verified[14].evidence.line, 15);
+}
+
+#[test]
+fn layer3_guard_broker_accept_report_and_activation_plan_validate_expanded_bounds() {
+    use super::super::broker::MessageBroker;
+    use super::super::types::{
+        ActivationPlan, AllowedRoute, GraphStatus, MessageKind, PrimitiveAssignment,
+        RawEvidenceClaim, RawMessageProposal, ReadAttestationSummary, RepositoryBinding,
+    };
+    use std::collections::BTreeSet;
+
+    // 1. 9 artifacts (>= 9) and 4 rounds (>= 4) pass ActivationPlan::validate()
+    let assignments: Vec<PrimitiveAssignment> = (0..9)
+        .map(|i| PrimitiveAssignment {
+            key: format!("artifact-{i:03}"),
+            graph_node_id: None,
+            path: format!("src/mod_{i}.rs"),
+            classification: "rust_source".to_string(),
+            base_sha256: "b".repeat(64),
+            focus_symbol: None,
+            reasons: vec!["seed".to_string()],
+            read_attestation: ReadAttestationSummary {
+                attestation_id: format!("read-{i}"),
+                exact_snapshot_read: true,
+                write: false,
+                execute: false,
+                network: false,
+            },
+        })
+        .collect();
+    let mut allowed_routes = BTreeSet::new();
+    allowed_routes.insert(AllowedRoute {
+        from: "artifact-000".to_string(),
+        to: "artifact-001".to_string(),
+    });
+    let plan = ActivationPlan {
+        run_id: "layer3-guard-run".to_string(),
+        task_sha256: "c".repeat(64),
+        selection_mode: "lexical_seed_only".to_string(),
+        max_rounds: 4,
+        graph: GraphStatus::Missing,
+        binding: RepositoryBinding {
+            repository_id: "d".repeat(64),
+            head_tree: None,
+            graph_sha256: None,
+            activation_census_sha256: "e".repeat(64),
+            activation_census_complete: true,
+            activation_ranking_complete: true,
+            working_set_sha256: "f".repeat(64),
+            plan_sha256: "1".repeat(64),
+        },
+        assignments,
+        allowed_routes,
+        warnings: Vec::new(),
+    };
+    plan.validate()
+        .expect("9 artifacts and 4 rounds must validate cleanly");
+
+    // 2. `MessageBroker::accept_report` (via `verify_evidence`) accepts >256-token exact delivered snapshot lines.
+    let long_line = format!(
+        "pub fn long_broker_line({}) -> usize {{ 42 }}",
+        (0..150)
+            .map(|i| format!("arg_{i}: usize"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    assert!(estimate_content_tokens(&long_line) > 256);
+    let delivered_lines = vec![(7usize, long_line.clone())];
+    let claim = RawEvidenceClaim {
+        line: 7,
+        quote: long_line,
+    };
+
+    let mut broker = MessageBroker::new(&plan);
+    let outcome = broker.accept_report(
+        "artifact-000",
+        1,
+        vec![RawMessageProposal {
+            to: "artifact-001".to_string(),
+            kind: MessageKind::DependencyQuestion,
+            evidence: vec![claim],
+        }],
+        &delivered_lines,
+    );
+    assert_eq!(outcome.rejected, 0);
+    assert_eq!(outcome.accepted.len(), 1);
+    assert_eq!(outcome.accepted[0].evidence[0].line, 7);
+}
+
+#[test]
+fn resolve_focus_line_prefers_declarations_over_comments_and_imports_across_languages() {
+    let build_padded = |header: Vec<&str>, decl: &str, call_line: &str| -> Vec<String> {
+        let mut lines: Vec<String> = header.into_iter().map(str::to_string).collect();
+        while lines.len() < 249 {
+            let n = lines.len() + 1;
+            lines.push(format!("helper_padding_{n} = {n}"));
+        }
+        // Line 250: call site or filler; if call_line provided, put call at line 150
+        if !call_line.is_empty() {
+            lines[149] = call_line.to_string();
+        }
+        // Line 300: declaration
+        while lines.len() < 299 {
+            let n = lines.len() + 1;
+            lines.push(format!("helper_padding_{n} = {n}"));
+        }
+        lines.push(decl.to_string());
+        for n in 301..=450 {
+            lines.push(format!("tail_padding_{n} = {n}"));
+        }
+        lines
+    };
+
+    let cases = [
+        (
+            "calc.py",
+            false,
+            build_padded(
+                vec![
+                    "import os",
+                    "from helpers import needle_calc",
+                    "# comment about needle_calc",
+                ],
+                "def needle_calc(x):",
+                "val = needle_calc(42)",
+            ),
+            "needle_calc",
+            "audit needle_calc",
+        ),
+        (
+            "calc.ts",
+            false,
+            build_padded(
+                vec![
+                    "import { needle_calc } from './other';",
+                    "// comment mentioning needle_calc",
+                    "export { needle_calc } from './reexport';",
+                ],
+                "export async function needle_calc(x: number): Promise<number> {",
+                "const out = needle_calc(1);",
+            ),
+            "needle_calc",
+            "audit needle_calc",
+        ),
+        (
+            "calc.go",
+            false,
+            build_padded(
+                vec![
+                    "package calc",
+                    "// needle_calc comment",
+                    "/* needle_calc block */",
+                ],
+                "func (s *Service) needle_calc(x int) int {",
+                "res := s.needle_calc(7)",
+            ),
+            "needle_calc",
+            "audit needle_calc",
+        ),
+        (
+            "calc.sh",
+            false,
+            build_padded(
+                vec![
+                    "#!/usr/bin/env bash",
+                    "# needle_calc helper script",
+                    "source ./needle_calc_env.sh",
+                ],
+                "needle_calc() {",
+                "needle_calc arg1",
+            ),
+            "needle_calc",
+            "audit needle_calc",
+        ),
+        (
+            "shadowed.rs",
+            true,
+            build_padded(
+                vec![
+                    "use crate::other::needle_calc;",
+                    "// needle_calc comment",
+                    "pub(crate) use crate::alt::needle_calc as _alt;",
+                ],
+                "pub fn needle_calc(x: usize) -> usize { x + 1 }",
+                "let _ = needle_calc(3);",
+            ),
+            "needle_calc",
+            "audit needle_calc",
+        ),
+        (
+            "arrow.ts",
+            false,
+            build_padded(
+                vec![
+                    "import { foo } from './bar';",
+                    "// foo comment",
+                    "export { foo } from './reexport';",
+                ],
+                "export const foo = (x: number): number => x * 2;",
+                "const out = foo(1);",
+            ),
+            "foo",
+            "audit foo",
+        ),
+        (
+            "local.ts",
+            false,
+            build_padded(
+                vec!["import { foo } from './bar';", "// foo comment"],
+                "const foo = (x: number): number => x * 2;",
+                "const out = foo(1);",
+            ),
+            "foo",
+            "audit foo",
+        ),
+        (
+            "const_sym.rs",
+            true,
+            build_padded(
+                vec!["use crate::other::TARGET_CONST;", "// TARGET_CONST comment"],
+                "pub const TARGET_CONST: usize = 42;",
+                "let x = TARGET_CONST;",
+            ),
+            "TARGET_CONST",
+            "audit TARGET_CONST",
+        ),
+        (
+            "static_sym.rs",
+            true,
+            build_padded(
+                vec!["use crate::other::TARGET_CONST;", "// TARGET_CONST comment"],
+                "pub static TARGET_CONST: usize = 42;",
+                "let x = TARGET_CONST;",
+            ),
+            "TARGET_CONST",
+            "audit TARGET_CONST",
+        ),
+        (
+            "static_fn.rs",
+            true,
+            build_padded(
+                vec!["// helper comment"],
+                "static fn helper(x: usize) -> usize { x }",
+                "let y = helper(1);",
+            ),
+            "helper",
+            "audit helper",
+        ),
+        (
+            "const_fn.rs",
+            true,
+            build_padded(
+                vec!["// helper comment"],
+                "pub const unsafe fn helper(x: usize) -> usize { x }",
+                "let y = helper(1);",
+            ),
+            "helper",
+            "audit helper",
+        ),
+        (
+            "static_async_fn.rs",
+            true,
+            build_padded(
+                vec!["// helper comment"],
+                "static async fn helper(x: usize) -> usize { x }",
+                "let y = helper(1).await;",
+            ),
+            "helper",
+            "audit helper",
+        ),
+        (
+            "Srv.java",
+            false,
+            build_padded(
+                vec!["import pkg.helper;", "// helper comment"],
+                "public static int helper(int x) {",
+                "int r = helper(1);",
+            ),
+            "helper",
+            "audit helper",
+        ),
+    ];
+
+    for (path, rust_source, lines, sym, task) in cases {
+        let content = lines.join("\n");
+        let task_terms = crate::evolve::graph_index::split_terms(task);
+
+        let focused = resolve_focus_line(&content, &lines, Some(sym), &task_terms, rust_source);
+        assert_eq!(
+            focused, 300,
+            "{path} with focus_symbol=Some({sym}) picked line {focused} instead of declaration at line 300"
+        );
+
+        let unfocused = resolve_focus_line(&content, &lines, None, &task_terms, rust_source);
+        assert_eq!(
+            unfocused, 300,
+            "{path} with focus_symbol=None picked line {unfocused} instead of declaration at line 300"
+        );
+    }
+
+    // `static readonly` strips `static ` as a modifier so `readonly` + typed fn resolves cleanly.
+    assert_eq!(
+        extract_declared_symbol("static readonly int helper(int x) {"),
+        Some("helper".to_string())
+    );
+    assert_eq!(
+        extract_declared_symbol("const fn helper(x: usize) -> usize"),
+        Some("helper".to_string())
+    );
+
+    // Pointer dereferences (`*needle_calc = 1;`) are code (Tier 3), NOT block-comment lines (Tier 0).
+    assert!(!is_comment_only_line("*needle_calc = 1;"));
+    assert!(is_comment_only_line("* needle_calc comment"));
+    assert!(is_comment_only_line("*\tneedle_calc comment"));
+    assert!(is_comment_only_line("*/"));
+    assert!(is_comment_only_line("*"));
+
+    let mut ptr_lines = vec![
+        "/*".to_string(),
+        "* needle_calc comment".to_string(),
+        "*\tneedle_calc tab comment".to_string(),
+        "*/".to_string(),
+    ];
+    for i in 5..=299 {
+        ptr_lines.push(format!("int pad_{i} = {i};"));
+    }
+    ptr_lines.push("*needle_calc = 1;".to_string());
+    for i in 301..=450 {
+        ptr_lines.push(format!("int tail_{i} = {i};"));
+    }
+    let ptr_content = ptr_lines.join("\n");
+    let ptr_terms = crate::evolve::graph_index::split_terms("audit needle_calc");
+    assert_eq!(
+        resolve_focus_line(
+            &ptr_content,
+            &ptr_lines,
+            Some("needle_calc"),
+            &ptr_terms,
+            false
+        ),
+        300
+    );
+    assert_eq!(
+        resolve_focus_line(&ptr_content, &ptr_lines, None, &ptr_terms, false),
+        300
+    );
+}
+
+#[test]
+fn worker_budget_accounts_for_256_artifact_metadata_overhead() {
+    use super::super::types::{
+        ActivationPlan, AllowedRoute, GraphStatus, PrimitiveAssignment, ReadAttestationSummary,
+        RepositoryBinding, MAX_ARTIFACTS,
+    };
+    use std::collections::BTreeSet;
+
+    let assignments: Vec<PrimitiveAssignment> = (0..MAX_ARTIFACTS)
+        .map(|i| PrimitiveAssignment {
+            key: format!("artifact-{i:03}"),
+            graph_node_id: None,
+            path: format!(
+                "src/deeply/nested/workspace/module_namespace_component/sub_{i:03}/implementation_unit_{i:03}.rs"
+            ),
+            classification: "rust_source".to_string(),
+            base_sha256: "a".repeat(64),
+            focus_symbol: None,
+            reasons: vec!["seed".to_string()],
+            read_attestation: ReadAttestationSummary {
+                attestation_id: format!("read-{i}"),
+                exact_snapshot_read: true,
+                write: false,
+                execute: false,
+                network: false,
+            },
+        })
+        .collect();
+
+    let mut allowed_routes = BTreeSet::new();
+    for offset in 1..=32 {
+        allowed_routes.insert(AllowedRoute {
+            from: assignments[0].key.clone(),
+            to: assignments[offset].key.clone(),
+        });
+    }
+
+    let source = (1..=600)
+        .map(|i| format!("pub fn fn_{i}(x: usize) -> usize {{ x + {i} }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let source_sha = sha256_hex(&source);
+    let mut assignments = assignments;
+    assignments[0].base_sha256 = source_sha.clone();
+    let plan = ActivationPlan {
+        run_id: "scale-budget-test".to_string(),
+        task_sha256: "b".repeat(64),
+        selection_mode: "test".to_string(),
+        max_rounds: 16,
+        graph: GraphStatus::Missing,
+        binding: RepositoryBinding {
+            repository_id: "c".repeat(64),
+            head_tree: None,
+            graph_sha256: None,
+            activation_census_sha256: "d".repeat(64),
+            activation_census_complete: true,
+            activation_ranking_complete: true,
+            working_set_sha256: "e".repeat(64),
+            plan_sha256: "f".repeat(64),
+        },
+        assignments: assignments.clone(),
+        allowed_routes,
+        warnings: Vec::new(),
+    };
+    let prepared = crate::orchestration::primitives::activation::PreparedActivation {
+        root: std::path::PathBuf::from("."),
+        plan,
+        artifacts: std::collections::BTreeMap::new(),
+    };
+
+    let task = "audit all 256 artifacts";
+    let config = Config {
+        context_length: 8_192,
+        max_tokens: 256,
+        ..Default::default()
+    };
+    let reply_tokens = compute_reply_tokens_for_task(&config, task);
+    let overhead =
+        measured_worker_overhead_tokens(task, &prepared, &assignments[0], 1).expect("overhead");
+    let worker_room = config
+        .context_length
+        .saturating_sub(reply_tokens.saturating_add(overhead));
+    assert!(worker_room >= 256, "unexpectedly small room: {worker_room}");
+
+    let artifact = PreparedArtifact {
+        key: assignments[0].key.clone(),
+        path: assignments[0].path.clone(),
+        content: source,
+        base_sha256: source_sha,
+        focus_symbol: None,
+    };
+    let delivered =
+        prepare_artifact_context(&artifact, &[], worker_room).expect("prepare_artifact_context");
+    let msgs =
+        worker_messages(task, &prepared, &assignments[0], &delivered, &[], 1).expect("messages");
+    let projected = projected_worker_tokens(&msgs, reply_tokens);
+    assert!(
+        projected <= config.context_length,
+        "projected_worker_tokens ({projected}) exceeded context_length ({}) with 256-artifact metadata overhead",
+        config.context_length
+    );
+}
+
+#[test]
+fn rejected_findings_and_rejected_messages_downgrade_status_and_render_counts() {
+    let scope = SourceScope {
+        start_line: 1,
+        end_line: 4,
+        total_lines: 4,
+        content_tokens: 20,
+        whole_file: true,
+        trust_gate_neutralized: 0,
+    };
+    let mut turn_f = analyzed_turn(scope.clone());
+    turn_f.rejected_findings = 3;
+    let report_f = report_for(vec![turn_f], complete_usage(), false, 0, false);
+    assert_eq!(report_f.status, ArtifactRunStatus::AnalysisPartial);
+    assert_eq!(report_f.rejected_findings, 3);
+    assert_eq!(report_f.rejected_messages, 0);
+    let rendered_f = report_f.render_text(false);
+    assert!(rendered_f.contains("3 rejected finding(s), 0 rejected message(s)"));
+    assert!(rendered_f.contains("rejected findings: 3"));
+
+    let mut turn_m = analyzed_turn(scope);
+    turn_m.rejected_messages = 2;
+    let report_m = report_for(vec![turn_m], complete_usage(), false, 0, false);
+    assert_eq!(report_m.status, ArtifactRunStatus::AnalysisPartial);
+    assert_eq!(report_m.rejected_messages, 2);
+    let rendered_m = report_m.render_text(false);
+    assert!(rendered_m.contains("0 rejected finding(s), 2 rejected message(s)"));
+    assert!(rendered_m.contains("Brokered metadata messages: 0 accepted, 2 rejected"));
+    assert!(rendered_m.contains("rejected messages: 2"));
 }

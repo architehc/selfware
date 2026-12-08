@@ -413,6 +413,56 @@ fn at_line_start(content: &str, pos: usize) -> bool {
     strip_wrappers(&content[line_start..pos]).is_empty()
 }
 
+/// Record the interior byte ranges of every `<escape>...<escape>` and `"..."`
+/// JSON string literal inside a FunctionGemma argument body `body` located at
+/// `base_offset` within `text`, using the same `<escape>`-and-quote state
+/// machine as [`extract_functiongemma_braces`] so literal `<escape>` inside
+/// `"..."` never pairs with a following `<escape>` delimiter and an unmatched
+/// `"` inside `<escape>...<escape>` never inverts quote state.
+fn collect_fg_payload_spans(body: &str, base_offset: usize, out: &mut Vec<std::ops::Range<usize>>) {
+    const FG_ESC: &str = "<escape>";
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' && body[i..].starts_with(FG_ESC) {
+            let val_start = i + FG_ESC.len();
+            if let Some(close_rel) = body[val_start..].find(FG_ESC) {
+                let val_end = val_start + close_rel;
+                if val_start < val_end {
+                    out.push((base_offset + val_start)..(base_offset + val_end));
+                }
+                i = val_end + FG_ESC.len();
+                continue;
+            }
+            i = val_start;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let interior_start = i + 1;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i < bytes.len() {
+                        i += body[i..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    if interior_start < i {
+                        out.push((base_offset + interior_start)..(base_offset + i));
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// Record the interior byte ranges `(open_quote + 1)..close_quote` of every
 /// JSON string literal inside a balanced JSON object slice `json_slice` located
 /// at `base_offset` within `text`.
@@ -494,34 +544,72 @@ fn payload_values(text: &str) -> Vec<std::ops::Range<usize>> {
             }
         }
     }
-    // FunctionGemma `<escape>...<escape>` string spans can contain multi-line
-    // file payloads quoting other tool syntaxes; mark matched pairs as payload.
+    // FunctionGemma `<escape>...<escape>` and `"..."` string spans:
+    // Inside extracted FunctionGemma `call:<fn>\s*{...}` bodies, scan `<escape>`
+    // and `"..."` together in a single state machine so literal `<escape>` inside
+    // `"..."` cannot steal a following `<escape>` delimiter. Outside those
+    // extracted bodies, scan standalone `<escape>...<escape>` pairs directly so
+    // unmatched `"` in surrounding prose cannot break `<escape>` protection.
     const FG_ESC: &str = "<escape>";
-    let mut esc_cursor = 0usize;
-    while let Some(open_rel) = text[esc_cursor..].find(FG_ESC) {
-        let val_start = esc_cursor + open_rel + FG_ESC.len();
-        let Some(close_rel) = text[val_start..].find(FG_ESC) else {
-            break;
-        };
-        let val_end = val_start + close_rel;
-        values.push(val_start..val_end);
-        esc_cursor = val_end + FG_ESC.len();
-    }
-
-    // FunctionGemma `"..."` quoted string spans inside `call:name{...}<end_function_call>`.
-    if text.contains("<end_function_call>") {
-        let mut fg_cursor = 0usize;
-        while let Some(rel) = text[fg_cursor..].find("call:") {
-            let after_call = fg_cursor + rel + "call:".len();
-            let name_len = text[after_call..]
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-                .count();
-            let brace_pos = after_call + name_len;
-            if let Some((body, rel_after)) = extract_functiongemma_braces(&text[brace_pos..]) {
-                collect_json_string_interiors(body, brace_pos + 1, &mut values);
-                fg_cursor = brace_pos + rel_after;
-            } else {
+    let mut fg_cursor = 0usize;
+    while fg_cursor < text.len() {
+        let next_esc = text[fg_cursor..].find(FG_ESC).map(|r| fg_cursor + r);
+        let next_call = text[fg_cursor..].find("call:").map(|r| fg_cursor + r);
+        match (next_esc, next_call) {
+            (None, None) => break,
+            (Some(esc_pos), None) => {
+                let val_start = esc_pos + FG_ESC.len();
+                let Some(close_rel) = text[val_start..].find(FG_ESC) else {
+                    break;
+                };
+                let val_end = val_start + close_rel;
+                if val_start < val_end {
+                    values.push(val_start..val_end);
+                }
+                fg_cursor = val_end + FG_ESC.len();
+            }
+            (Some(esc_pos), Some(call_pos)) if esc_pos < call_pos => {
+                let val_start = esc_pos + FG_ESC.len();
+                let Some(close_rel) = text[val_start..].find(FG_ESC) else {
+                    fg_cursor = val_start;
+                    continue;
+                };
+                let val_end = val_start + close_rel;
+                if val_start < val_end {
+                    values.push(val_start..val_end);
+                }
+                fg_cursor = val_end + FG_ESC.len();
+            }
+            (_, Some(call_pos)) => {
+                let boundary_ok = call_pos == 0
+                    || text[..call_pos]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_');
+                let after_call = call_pos + "call:".len();
+                if boundary_ok {
+                    let name_len = text[after_call..]
+                        .bytes()
+                        .take_while(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+                        })
+                        .count();
+                    let name = &text[after_call..after_call + name_len];
+                    let valid_name = !name.is_empty()
+                        && (name.as_bytes()[0].is_ascii_alphabetic() || name.as_bytes()[0] == b'_');
+                    if valid_name {
+                        let after_name = &text[after_call + name_len..];
+                        let ws_before_brace = after_name.len() - after_name.trim_start().len();
+                        let brace_pos = after_call + name_len + ws_before_brace;
+                        if let Some((body, rel_after)) =
+                            extract_functiongemma_braces(&text[brace_pos..])
+                        {
+                            collect_fg_payload_spans(body, brace_pos + 1, &mut values);
+                            fg_cursor = brace_pos + rel_after;
+                            continue;
+                        }
+                    }
+                }
                 fg_cursor = after_call;
             }
         }
@@ -951,73 +1039,85 @@ pub(crate) fn markdown_code_spans(content: &str) -> Vec<std::ops::Range<usize>> 
     let mut fence: Option<(usize, &str)> = None; // (start, marker)
                                                  // Start of the first line in the open fence that begins with an opener.
     let mut first_opener_line: Option<usize> = None;
-    while line_start < content.len() {
-        let line_end = content[line_start..]
-            .find('\n')
-            .map(|i| line_start + i + 1)
-            .unwrap_or(content.len());
-        let line = &content[line_start..line_end];
-        let trimmed = line.trim_start();
-        match fence {
-            Some((start, marker)) => {
-                if trimmed.starts_with(marker) {
-                    spans.push(start..line_end);
-                    fence = None;
-                } else if first_opener_line.is_none()
-                    && TOOL_CALL_OPENERS.iter().any(|o| trimmed.starts_with(o))
-                {
-                    first_opener_line = Some(line_start);
+    loop {
+        while line_start < content.len() {
+            let line_end = content[line_start..]
+                .find('\n')
+                .map(|i| line_start + i + 1)
+                .unwrap_or(content.len());
+            let line = &content[line_start..line_end];
+            let trimmed = line.trim_start();
+            match fence {
+                Some((start, marker)) => {
+                    if trimmed.starts_with(marker) {
+                        spans.push(start..line_end);
+                        fence = None;
+                    } else if first_opener_line.is_none()
+                        && TOOL_CALL_OPENERS.iter().any(|o| trimmed.starts_with(o))
+                    {
+                        first_opener_line = Some(line_start);
+                    }
                 }
-            }
-            None => {
-                if trimmed.starts_with("```") {
-                    fence = Some((line_start, "```"));
-                    first_opener_line = None;
-                } else if trimmed.starts_with("~~~") {
-                    fence = Some((line_start, "~~~"));
-                    first_opener_line = None;
-                } else {
-                    // Inline code spans on this line: a run of N backticks
-                    // closed by the next run of exactly N backticks.
-                    let mut i = line_start;
-                    while i < line_end {
-                        if bytes[i] != b'`' {
-                            i += 1;
-                            continue;
-                        }
-                        let open_start = i;
-                        while i < line_end && bytes[i] == b'`' {
-                            i += 1;
-                        }
-                        let run = i - open_start;
-                        let mut j = i;
-                        let mut closed = None;
-                        while j < line_end {
-                            if bytes[j] == b'`' {
-                                let close_start = j;
-                                while j < line_end && bytes[j] == b'`' {
+                None => {
+                    if trimmed.starts_with("```") {
+                        fence = Some((line_start, "```"));
+                        first_opener_line = None;
+                    } else if trimmed.starts_with("~~~") {
+                        fence = Some((line_start, "~~~"));
+                        first_opener_line = None;
+                    } else {
+                        // Inline code spans on this line: a run of N backticks
+                        // closed by the next run of exactly N backticks.
+                        let mut i = line_start;
+                        while i < line_end {
+                            if bytes[i] != b'`' {
+                                i += 1;
+                                continue;
+                            }
+                            let open_start = i;
+                            while i < line_end && bytes[i] == b'`' {
+                                i += 1;
+                            }
+                            let run = i - open_start;
+                            let mut j = i;
+                            let mut closed = None;
+                            while j < line_end {
+                                if bytes[j] == b'`' {
+                                    let close_start = j;
+                                    while j < line_end && bytes[j] == b'`' {
+                                        j += 1;
+                                    }
+                                    if j - close_start == run {
+                                        closed = Some(j);
+                                        break;
+                                    }
+                                } else {
                                     j += 1;
                                 }
-                                if j - close_start == run {
-                                    closed = Some(j);
-                                    break;
-                                }
-                            } else {
-                                j += 1;
                             }
-                        }
-                        if let Some(end) = closed {
-                            spans.push(open_start..end);
-                            i = end;
+                            if let Some(end) = closed {
+                                spans.push(open_start..end);
+                                i = end;
+                            }
                         }
                     }
                 }
             }
+            line_start = line_end;
         }
-        line_start = line_end;
-    }
-    if let Some((start, _)) = fence {
-        spans.push(start..first_opener_line.unwrap_or(content.len()));
+        if let Some((start, _)) = fence {
+            if let Some(resume_pos) = first_opener_line {
+                // Re-scan from `first_opener_line` with `fence = None` so inline
+                // backticks and subsequent inner fences are parsed consistently.
+                spans.push(start..resume_pos);
+                fence = None;
+                first_opener_line = None;
+                line_start = resume_pos;
+                continue;
+            }
+            spans.push(start..content.len());
+        }
+        break;
     }
     spans
 }
@@ -1042,7 +1142,7 @@ fn in_spans(pos: usize, spans: &[std::ops::Range<usize>]) -> bool {
 }
 
 /// Openers of a tool-call region in any supported syntax.
-const TOOL_CALL_OPENERS: &[&str] = &[
+pub(crate) const TOOL_CALL_OPENERS: &[&str] = &[
     "<tool_call>",
     "<tool>",
     "<function=",
@@ -1093,6 +1193,8 @@ const TOOL_CALL_WRAPPERS: &[&str] = &[
     "</|DSML|function_calls>",
     "<|message_model|>",
     "<|end_message|>",
+    "<start_function_call>",
+    "<end_function_call>",
 ];
 
 fn strip_wrappers(text: &str) -> String {
@@ -1363,7 +1465,8 @@ pub fn parse_tool_calls(content: &str) -> ParseResult {
             }
         }
     }
-    for region in find_unparsed_regions(content, &claimed) {
+    let unparsed_regions = find_unparsed_regions(content, &claimed);
+    for region in &unparsed_regions {
         let raw = &content[region.clone()];
         let tool_name = guess_rejected_tool_name(raw);
         let what = tool_name
@@ -1403,18 +1506,46 @@ pub fn parse_tool_calls(content: &str) -> ParseResult {
     rejected.sort_by_key(|(start, _)| *start);
     result.rejections = rejected.into_iter().map(|(_, r)| r).collect();
 
-    // Text content: everything outside the executed calls, minus the Kimi
-    // container tokens that wrap them.
+    // Text content: everything outside the executed calls, minus the Kimi /
+    // FunctionGemma container tokens that wrap them.
     removed.sort_by_key(|r| r.start);
+    let strip_fg_wrappers = !result.tool_calls.is_empty()
+        && (content.contains("<start_function_call>") || content.contains("<end_function_call>"));
+    let code_spans = if strip_fg_wrappers {
+        markdown_code_spans(content)
+    } else {
+        Vec::new()
+    };
     let mut text = String::with_capacity(content.len());
     let mut cursor = 0;
     for span in removed {
         if span.start > cursor {
-            text.push_str(&content[cursor..span.start]);
+            if strip_fg_wrappers {
+                push_stripping_fg_wrappers(
+                    &mut text,
+                    content,
+                    cursor..span.start,
+                    &code_spans,
+                    &unparsed_regions,
+                );
+            } else {
+                text.push_str(&content[cursor..span.start]);
+            }
         }
         cursor = cursor.max(span.end);
     }
-    text.push_str(&content[cursor.min(content.len())..]);
+    let tail_start = cursor.min(content.len());
+    if strip_fg_wrappers {
+        push_stripping_fg_wrappers(
+            &mut text,
+            content,
+            tail_start..content.len(),
+            &code_spans,
+            &unparsed_regions,
+        );
+    } else {
+        text.push_str(&content[tail_start..]);
+    }
     if content.contains("call tool=") {
         for token in [
             "<|open|>tools<|sep|>",
@@ -1453,6 +1584,39 @@ pub fn parse_tool_calls(content: &str) -> ParseResult {
 
 /// A parsed (or failed) call with the byte span of the text it came from.
 type SpannedCall = (Result<ParsedToolCall>, std::ops::Range<usize>);
+
+fn push_stripping_fg_wrappers(
+    out: &mut String,
+    content: &str,
+    range: std::ops::Range<usize>,
+    code: &[std::ops::Range<usize>],
+    unparsed: &[std::ops::Range<usize>],
+) {
+    const START_TAG: &str = "<start_function_call>";
+    const END_TAG: &str = "<end_function_call>";
+    let mut pos = range.start;
+    while pos < range.end {
+        let slice = &content[pos..range.end];
+        let next_start = slice.find(START_TAG).map(|r| (r, START_TAG.len()));
+        let next_end = slice.find(END_TAG).map(|r| (r, END_TAG.len()));
+        let next_tag = match (next_start, next_end) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some((rel, tag_len)) = next_tag else {
+            out.push_str(slice);
+            break;
+        };
+        let abs_tag = pos + rel;
+        out.push_str(&content[pos..abs_tag]);
+        if in_spans(abs_tag, code) || in_spans(abs_tag, unparsed) {
+            out.push_str(&content[abs_tag..abs_tag + tag_len]);
+        }
+        pos = abs_tag + tag_len;
+    }
+}
 
 /// Try to parse DeepSeek V3 / V4 delimiter-style and DSML tool calls:
 /// 1. `<｜tool▁call▁begin｜>function<｜tool▁sep｜>name\n```json\n{...}\n```<｜tool▁call▁end｜>`
@@ -1955,7 +2119,7 @@ fn extract_functiongemma_braces(s: &str) -> Option<(&str, usize)> {
             continue;
         }
 
-        if s[i..].starts_with(ESC) {
+        if bytes[i] == b'<' && s[i..].starts_with(ESC) {
             let after_open = i + ESC.len();
             let close_rel = s[after_open..].find(ESC)?;
             i = after_open + close_rel + ESC.len();
@@ -2054,12 +2218,14 @@ fn try_parse_functiongemma_tools(
             continue;
         }
 
-        let brace_pos = call_kw_pos + "call:".len() + name_len;
+        let after_name = &after_call[name_len..];
+        let ws_before_brace = after_name.len() - after_name.trim_start().len();
+        let brace_pos = call_kw_pos + "call:".len() + name_len + ws_before_brace;
         let Some((body, rel_after_brace)) = extract_functiongemma_braces(&content[brace_pos..])
         else {
             // Truncated or unclosed `{` — advance past opener so later calls parse
             // and `find_unparsed_regions` reports the truncation.
-            cursor = brace_pos;
+            cursor = brace_pos.max(call_kw_pos + "call:".len() + name_len);
             continue;
         };
 
@@ -2414,6 +2580,10 @@ fn escape_raw_control_chars_in_json_strings(s: &str) -> Option<String> {
                     }
                     '\t' => {
                         out.push_str("\\\\t");
+                        changed = true;
+                    }
+                    c if (c as u32) < 0x20 => {
+                        out.push_str(&format!("\\\\u{:04x}", c as u32));
                         changed = true;
                     }
                     _ => out.push(ch),
@@ -3157,6 +3327,184 @@ mod cohort_dialect_tests {
             assert_eq!(ok_res.tool_calls.len(), 1, "{empty}: {ok_res:?}");
             assert_eq!(ok_res.tool_calls[0].tool_name, "knowledge_stats");
             assert_eq!(ok_res.tool_calls[0].arguments, serde_json::json!({}));
+        }
+    }
+
+    #[test]
+    fn functiongemma_tolerates_whitespace_before_opening_brace() {
+        let raw = concat!(
+            "<start_function_call>call:file_read {path:<escape>src/lib.rs<escape>}<end_function_call>\n",
+            "call:file_read\n  {path:<escape>Cargo.toml<escape>}\n<end_function_call>"
+        );
+        let res = parse_tool_calls(raw);
+        assert!(res.rejections.is_empty(), "{res:?}");
+        assert_eq!(res.tool_calls.len(), 2, "{res:?}");
+        assert_eq!(res.tool_calls[0].tool_name, "file_read");
+        assert_eq!(res.tool_calls[0].arguments["path"], "src/lib.rs");
+        assert_eq!(res.tool_calls[1].tool_name, "file_read");
+        assert_eq!(res.tool_calls[1].arguments["path"], "Cargo.toml");
+    }
+
+    #[test]
+    fn functiongemma_duplicate_and_stray_wrapper_tags_strip_cleanly_without_false_rejections() {
+        let dup_start = "<start_function_call><start_function_call>call:file_read{path:<escape>a.rs<escape>}<end_function_call>";
+        let res_dup = parse_tool_calls(dup_start);
+        assert!(res_dup.rejections.is_empty(), "{res_dup:?}");
+        assert_eq!(res_dup.tool_calls.len(), 1, "{res_dup:?}");
+        assert_eq!(res_dup.text_content, "");
+
+        let stray_end = "<start_function_call>call:file_read{path:<escape>a.rs<escape>}<end_function_call><end_function_call>";
+        let res_end = parse_tool_calls(stray_end);
+        assert!(res_end.rejections.is_empty(), "{res_end:?}");
+        assert_eq!(res_end.tool_calls.len(), 1, "{res_end:?}");
+        assert_eq!(res_end.text_content, "");
+
+        for wrapper_only in [
+            "<start_function_call>",
+            "<end_function_call>",
+            "<start_function_call><end_function_call>",
+        ] {
+            let res_w = parse_tool_calls(wrapper_only);
+            assert!(res_w.tool_calls.is_empty(), "{wrapper_only}: {res_w:?}");
+            assert!(res_w.rejections.is_empty(), "{wrapper_only}: {res_w:?}");
+        }
+
+        let trunc = "<start_function_call>call:bad {a:1";
+        let res_trunc = parse_tool_calls(trunc);
+        assert!(res_trunc.tool_calls.is_empty(), "{res_trunc:?}");
+        assert_eq!(res_trunc.rejections.len(), 1, "{res_trunc:?}");
+        assert!(
+            res_trunc.rejections[0]
+                .reason
+                .contains("truncated mid-stream"),
+            "{res_trunc:?}"
+        );
+
+        let with_code = "Use `<start_function_call>` when calling:\n<start_function_call>call:file_read{path:<escape>a.rs<escape>}<end_function_call>";
+        let res_code = parse_tool_calls(with_code);
+        assert!(res_code.rejections.is_empty(), "{res_code:?}");
+        assert_eq!(res_code.tool_calls.len(), 1, "{res_code:?}");
+        assert_eq!(
+            res_code.text_content,
+            "Use `<start_function_call>` when calling:"
+        );
+    }
+
+    #[test]
+    fn functiongemma_quoted_non_identifier_keys_and_json_escape_round_trip() {
+        let raw = "<start_function_call>call:custom_tool{\"k with space\":\"v1\",<escape>a:b<escape>:true,payload:\"before \\u003cescape\\u003e after\",multiline:\"line1\nline2\"}<end_function_call>";
+        let res = parse_tool_calls(raw);
+        assert!(res.rejections.is_empty(), "{res:?}");
+        assert_eq!(res.tool_calls.len(), 1, "{res:?}");
+        let args = &res.tool_calls[0].arguments;
+        assert_eq!(args["k with space"], "v1");
+        assert_eq!(args["a:b"], true);
+        assert_eq!(args["payload"], "before <escape> after");
+        assert_eq!(args["multiline"], "line1\nline2");
+    }
+
+    #[test]
+    fn functiongemma_payload_values_handles_unmatched_quote_in_escape_and_brace_whitespace() {
+        let raw = "<start_function_call>call:file_write {\nmsg:<escape>unmatched \" quote<escape>,\ncode:\"<tool><name>evil</name></tool>\"\n}<end_function_call>";
+        let res = parse_tool_calls(raw);
+        assert!(res.rejections.is_empty(), "{res:?}");
+        assert_eq!(res.tool_calls.len(), 1, "{res:?}");
+        assert_eq!(res.tool_calls[0].tool_name, "file_write");
+        assert_eq!(res.tool_calls[0].arguments["msg"], "unmatched \" quote");
+        assert_eq!(
+            res.tool_calls[0].arguments["code"],
+            "<tool><name>evil</name></tool>"
+        );
+    }
+
+    #[test]
+    fn functiongemma_opener_and_markdown_fence_handling() {
+        assert!(text_opens_tool_call("<start_function_call>call:file_read"));
+        let fenced = "Example:\n```\n<start_function_call>call:file_read{path:<escape>ignored.rs<escape>}<end_function_call>\n```\n<start_function_call>call:file_read{path:<escape>real.rs<escape>}<end_function_call>";
+        let res = parse_tool_calls(fenced);
+        assert!(res.rejections.is_empty(), "{res:?}");
+        assert_eq!(res.tool_calls.len(), 1, "{res:?}");
+        assert_eq!(res.tool_calls[0].arguments["path"], "real.rs");
+    }
+
+    #[test]
+    fn unclosed_fence_rescans_inline_backticks_and_inner_fences_after_first_opener_line() {
+        // Case D1: unclosed fence + line-start opener + inline backtick-quoted call.
+        let case_d1 = "```\n<start_function_call>prose `call:file_read{path:<escape>a<escape>}<end_function_call>`";
+        let res_d1 = parse_tool_calls(case_d1);
+        assert!(
+            res_d1.tool_calls.is_empty(),
+            "inline backtick after first_opener_line must mask call: {res_d1:?}"
+        );
+        let spans_d1 = markdown_code_spans(case_d1);
+        assert_eq!(spans_d1.len(), 2, "{spans_d1:?}");
+        assert!(spans_d1[0].end <= spans_d1[1].start, "{spans_d1:?}");
+        assert!(!outside_markdown_code(case_d1).contains("file_read"));
+
+        // Multi-line D1: inline backtick on a subsequent line after first_opener_line.
+        let case_d1_multiline = "```\n<start_function_call>prose\n`call:file_read{path:<escape>a<escape>}<end_function_call>`";
+        let res_d1_ml = parse_tool_calls(case_d1_multiline);
+        assert!(
+            res_d1_ml.tool_calls.is_empty(),
+            "inline backtick on later line after first_opener_line must mask call: {res_d1_ml:?}"
+        );
+
+        // Case D2: unclosed tilde fence + real call + inner unclosed backtick fence masking second call.
+        let case_d2 = "~~~\n<start_function_call>call:file_read{path:<escape>a<escape>}<end_function_call>\n```\ncall:file_write{path:<escape>b<escape>,content:<escape>x<escape>}<end_function_call>";
+        let res_d2 = parse_tool_calls(case_d2);
+        assert_eq!(res_d2.tool_calls.len(), 1, "{res_d2:?}");
+        assert_eq!(res_d2.tool_calls[0].tool_name, "file_read");
+        assert_eq!(res_d2.tool_calls[0].arguments["path"], "a");
+        let spans_d2 = markdown_code_spans(case_d2);
+        assert_eq!(spans_d2.len(), 2, "{spans_d2:?}");
+        assert!(spans_d2[0].end <= spans_d2[1].start, "{spans_d2:?}");
+        assert!(!outside_markdown_code(case_d2).contains("file_write"));
+    }
+
+    #[test]
+    fn functiongemma_payload_values_json_string_containing_escape_does_not_steal_following_escape()
+    {
+        let raw = "<start_function_call>call:file_write{a:\"hello <escape> world\",b:<escape>foo \"<tool>\n<name>x</name>\n<arguments>{}</arguments>\n</tool><escape>}<end_function_call>";
+        let res = parse_tool_calls(raw);
+        assert!(res.rejections.is_empty(), "{res:?}");
+        assert_eq!(res.tool_calls.len(), 1, "{res:?}");
+        assert_eq!(res.tool_calls[0].tool_name, "file_write");
+        assert_eq!(res.tool_calls[0].arguments["a"], "hello <escape> world");
+        assert_eq!(
+            res.tool_calls[0].arguments["b"],
+            "foo \"<tool>\n<name>x</name>\n<arguments>{}</arguments>\n</tool>"
+        );
+
+        // Standalone `<escape>...<escape>` in prose preceded by an unmatched `"` must still be protected.
+        let prose_and_escape = "unmatched \" quote <escape><tool>\n<name>x</name>\n<arguments>{}</arguments>\n</tool><escape>";
+        let values = payload_values(prose_and_escape);
+        let inner_pos = prose_and_escape.find("<tool>").unwrap();
+        assert!(
+            in_spans(inner_pos, &values),
+            "expected standalone <escape> span protected despite unmatched quote: {values:?}"
+        );
+    }
+
+    #[test]
+    fn functiongemma_backslash_before_raw_control_chars_matches_python_lenient_json() {
+        for ctrl in ['\n', '\r', '\t', '\x00', '\x0b', '\x1f'] {
+            let raw = format!(
+                "<start_function_call>call:shell_exec{{command:\"echo \\{ctrl}hello\"}}<end_function_call>"
+            );
+            let res = parse_tool_calls(&raw);
+            assert!(
+                res.rejections.is_empty(),
+                "ctrl={:?}: {:?}",
+                ctrl,
+                res.rejections
+            );
+            assert_eq!(res.tool_calls.len(), 1, "ctrl={:?}: {res:?}", ctrl);
+            assert_eq!(res.tool_calls[0].tool_name, "shell_exec");
+            assert_eq!(
+                res.tool_calls[0].arguments["command"],
+                format!("echo \\{ctrl}hello"),
+                "ctrl={ctrl:?}"
+            );
         }
     }
 }

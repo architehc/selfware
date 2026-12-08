@@ -90,18 +90,41 @@ const MAX_CARGO_OUTPUT_SIZE: usize = 16 * 1024 * 1024;
 /// This prevents the TUI from getting stuck when cargo commands take too long.
 const CARGO_TIMEOUT_SECS: u64 = 300; // 5 minutes
 
-/// Truncate a byte buffer to a safe maximum size, returning a lossy UTF-8 string.
-/// Truncation happens at a valid UTF-8 boundary to avoid partial characters.
-fn safe_truncate_output(bytes: &[u8], max_size: usize) -> String {
-    if bytes.len() <= max_size {
-        return String::from_utf8_lossy(bytes).into_owned();
-    }
-    let truncated = String::from_utf8_lossy(&bytes[..max_size]).into_owned();
-    format!(
-        "{}\n[OUTPUT TRUNCATED: {} bytes total, showing first {}]",
-        truncated,
-        bytes.len(),
-        max_size
+/// Maximum character budget for `cargo_test` stdout in tool output JSON.
+const MAX_CARGO_TEST_STDOUT_CHARS: usize = 8_000;
+/// Maximum character budget for `cargo_test` stderr in tool output JSON.
+const MAX_CARGO_TEST_STDERR_CHARS: usize = 4_000;
+/// Maximum character budget for `cargo_check` / `cargo_clippy` diagnostic stderr.
+const MAX_CARGO_DIAGNOSTIC_CHARS: usize = 6_000;
+/// Maximum character budget for `cargo_fmt` diff/diagnostic output.
+const MAX_CARGO_FMT_DIFF_CHARS: usize = 16_000;
+
+/// Combine `cargo fmt` stdout (where `rustfmt --check` writes diffs) and stderr
+/// (where cargo/rustfmt writes errors/warnings), bounding with head+tail preservation.
+pub(crate) fn bound_cargo_fmt_output(
+    stdout_bytes: &[u8],
+    stderr_bytes: &[u8],
+    stdout_total_bytes: u64,
+    stderr_total_bytes: u64,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+    max_chars: usize,
+) -> crate::tools::TruncatedOutput {
+    let stdout = String::from_utf8_lossy(stdout_bytes);
+    let raw_stderr = String::from_utf8_lossy(stderr_bytes);
+    let stderr = crate::safety::redact::redact_secrets(&raw_stderr);
+    let combined = match (stdout.is_empty(), stderr.is_empty()) {
+        (false, false) => format!("{stdout}\n{stderr}"),
+        (false, true) => stdout.into_owned(),
+        (true, false) => stderr.into_owned(),
+        (true, true) => String::new(),
+    };
+    let total_bytes = stdout_total_bytes.saturating_add(stderr_total_bytes);
+    crate::tools::truncate_chars_head_tail(
+        &combined,
+        max_chars,
+        total_bytes,
+        stdout_truncated || stderr_truncated,
     )
 }
 
@@ -147,6 +170,22 @@ pub struct CargoTestOutput {
     pub stdout: String,
     pub stderr: String,
     pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub stdout_truncated: bool,
+    #[serde(default)]
+    pub stderr_truncated: bool,
+    #[serde(default)]
+    pub stdout_total_chars: usize,
+    #[serde(default)]
+    pub stderr_total_chars: usize,
+    #[serde(default)]
+    pub stdout_omitted_chars: usize,
+    #[serde(default)]
+    pub stderr_omitted_chars: usize,
+    #[serde(default)]
+    pub stream_capture_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,6 +238,20 @@ pub struct CargoCheckOutput {
     pub warning_count: usize,
     pub output: String,
     pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub stdout_truncated: bool,
+    #[serde(default)]
+    pub stderr_truncated: bool,
+    #[serde(default)]
+    pub output_truncated: bool,
+    #[serde(default)]
+    pub output_total_chars: usize,
+    #[serde(default)]
+    pub output_omitted_chars: usize,
+    #[serde(default)]
+    pub stream_capture_truncated: bool,
 }
 
 /// Represents a clippy lint
@@ -231,6 +284,22 @@ pub struct CargoClippyOutput {
     pub error_count: usize,
     pub warning_count: usize,
     pub output: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub stdout_truncated: bool,
+    #[serde(default)]
+    pub stderr_truncated: bool,
+    #[serde(default)]
+    pub output_truncated: bool,
+    #[serde(default)]
+    pub output_total_chars: usize,
+    #[serde(default)]
+    pub output_omitted_chars: usize,
+    #[serde(default)]
+    pub stream_capture_truncated: bool,
 }
 
 #[async_trait]
@@ -311,8 +380,10 @@ impl Tool for CargoTest {
             Err(e) => anyhow::bail!("Failed to execute cargo test: {}", e),
         };
 
-        let stdout = safe_truncate_output(&output.stdout, MAX_CARGO_OUTPUT_SIZE);
-        let stderr = safe_truncate_output(&output.stderr, MAX_CARGO_OUTPUT_SIZE);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr =
+            crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&output.stderr))
+                .into_owned();
 
         // Parse test results from output
         let (tests, failures) = parse_test_output(&stdout, &stderr);
@@ -356,6 +427,22 @@ impl Tool for CargoTest {
             },
         };
 
+        let stdout_bounded = crate::tools::truncate_chars_head_tail(
+            &stdout,
+            MAX_CARGO_TEST_STDOUT_CHARS,
+            output.stdout_total_bytes,
+            output.stdout_truncated,
+        );
+        let stderr_bounded = crate::tools::truncate_chars_head_tail(
+            &stderr,
+            MAX_CARGO_TEST_STDERR_CHARS,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
+        let stream_capture_truncated = output.any_stream_truncated();
+        let truncated =
+            stdout_bounded.truncated || stderr_bounded.truncated || stream_capture_truncated;
+
         let result = CargoTestOutput {
             success,
             no_tests_ran,
@@ -363,9 +450,17 @@ impl Tool for CargoTest {
             summary,
             tests,
             failures,
-            stdout: stdout.chars().take(8000).collect(),
-            stderr: stderr.chars().take(4000).collect(),
+            stdout: stdout_bounded.text,
+            stderr: stderr_bounded.text,
             exit_code: output.exit_code(),
+            truncated,
+            stdout_truncated: stdout_bounded.truncated,
+            stderr_truncated: stderr_bounded.truncated,
+            stdout_total_chars: stdout_bounded.total_chars,
+            stderr_total_chars: stderr_bounded.total_chars,
+            stdout_omitted_chars: stdout_bounded.omitted_chars,
+            stderr_omitted_chars: stderr_bounded.omitted_chars,
+            stream_capture_truncated,
         };
 
         Ok(serde_json::to_value(result)?)
@@ -442,8 +537,10 @@ impl Tool for CargoCheck {
             Err(e) => anyhow::bail!("Failed to execute cargo check: {}", e),
         };
 
-        let stdout = safe_truncate_output(&output.stdout, MAX_CARGO_OUTPUT_SIZE);
-        let stderr = safe_truncate_output(&output.stderr, MAX_CARGO_OUTPUT_SIZE);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr =
+            crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&output.stderr))
+                .into_owned();
 
         // Parse JSON messages from stdout
         let (mut errors, warnings) = parse_cargo_json_messages(&stdout);
@@ -465,6 +562,14 @@ impl Tool for CargoCheck {
         }
 
         let first_error = errors.first().cloned();
+        let stderr_bounded = crate::tools::truncate_chars_head_tail(
+            &stderr,
+            MAX_CARGO_DIAGNOSTIC_CHARS,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
+        let stream_capture_truncated = output.any_stream_truncated();
+        let truncated = stderr_bounded.truncated || stream_capture_truncated;
 
         let result = CargoCheckOutput {
             success: output.success() && errors.is_empty(),
@@ -474,8 +579,15 @@ impl Tool for CargoCheck {
             warnings,
             by_file,
             first_error,
-            output: stderr.chars().take(6000).collect(),
+            output: stderr_bounded.text,
             exit_code: output.exit_code(),
+            truncated,
+            stdout_truncated: output.stdout_truncated,
+            stderr_truncated: stderr_bounded.truncated,
+            output_truncated: stderr_bounded.truncated,
+            output_total_chars: stderr_bounded.total_chars,
+            output_omitted_chars: stderr_bounded.omitted_chars,
+            stream_capture_truncated,
         };
 
         // Add error analysis summary to the output
@@ -568,8 +680,10 @@ impl Tool for CargoClippy {
             Err(e) => anyhow::bail!("Failed to execute cargo clippy: {}", e),
         };
 
-        let stdout = safe_truncate_output(&output.stdout, MAX_CARGO_OUTPUT_SIZE);
-        let stderr = safe_truncate_output(&output.stderr, MAX_CARGO_OUTPUT_SIZE);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr =
+            crate::safety::redact::redact_secrets(&String::from_utf8_lossy(&output.stderr))
+                .into_owned();
 
         // Parse clippy lints from JSON output
         let lints = parse_clippy_json_messages(&stdout);
@@ -596,6 +710,15 @@ impl Tool for CargoClippy {
             .filter(|l| l.severity == LintLevel::Warn)
             .count();
 
+        let stderr_bounded = crate::tools::truncate_chars_head_tail(
+            &stderr,
+            MAX_CARGO_DIAGNOSTIC_CHARS,
+            output.stderr_total_bytes,
+            output.stderr_truncated,
+        );
+        let stream_capture_truncated = output.any_stream_truncated();
+        let truncated = stderr_bounded.truncated || stream_capture_truncated;
+
         let result = CargoClippyOutput {
             success: output.success() && error_count == 0,
             lints,
@@ -603,7 +726,15 @@ impl Tool for CargoClippy {
             fixable,
             error_count,
             warning_count,
-            output: stderr.chars().take(6000).collect(),
+            output: stderr_bounded.text,
+            exit_code: output.exit_code(),
+            truncated,
+            stdout_truncated: output.stdout_truncated,
+            stderr_truncated: stderr_bounded.truncated,
+            output_truncated: stderr_bounded.truncated,
+            output_total_chars: stderr_bounded.total_chars,
+            output_omitted_chars: stderr_bounded.omitted_chars,
+            stream_capture_truncated,
         };
 
         Ok(serde_json::to_value(result)?)
@@ -644,7 +775,8 @@ impl Tool for CargoFmt {
             cmd.arg("--all");
         }
 
-        if args.get("check").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let check_mode = args.get("check").and_then(|v| v.as_bool()).unwrap_or(false);
+        if check_mode {
             cmd.arg("--").arg("--check");
         }
 
@@ -663,9 +795,28 @@ impl Tool for CargoFmt {
             Err(e) => anyhow::bail!("Failed to execute cargo fmt: {}", e),
         };
 
+        let stream_capture_truncated = output.any_stream_truncated();
+        let diff_bounded = bound_cargo_fmt_output(
+            &output.stdout,
+            &output.stderr,
+            output.stdout_total_bytes,
+            output.stderr_total_bytes,
+            output.stdout_truncated,
+            output.stderr_truncated,
+            MAX_CARGO_FMT_DIFF_CHARS,
+        );
+
         Ok(serde_json::json!({
             "success": output.success(),
-            "diff": String::from_utf8_lossy(&output.stderr).into_owned(),
+            "check_mode": check_mode,
+            "needs_formatting": check_mode && !output.success(),
+            "diff": diff_bounded.text,
+            "truncated": diff_bounded.truncated || stream_capture_truncated,
+            "stdout_truncated": output.stdout_truncated,
+            "stderr_truncated": output.stderr_truncated,
+            "diff_total_chars": diff_bounded.total_chars,
+            "diff_omitted_chars": diff_bounded.omitted_chars,
+            "stream_capture_truncated": stream_capture_truncated,
             "exit_code": output.exit_code()
         }))
     }

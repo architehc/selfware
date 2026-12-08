@@ -26,9 +26,7 @@ workflows:
     map:
       targets: [architect]
     reduce:
-      language: rust
-      code: |
-        fn merge() {}
+      agent: architect
 "#;
 
     let doc = parse_document(source).unwrap();
@@ -101,4 +99,46 @@ fn parse_test_simple_workflow() {
 fn parse_test_execution_workflow() {
     let source = std::fs::read_to_string(workflow_path("test_execution.swl")).unwrap();
     parse_document(&source).unwrap();
+}
+
+#[test]
+fn parse_document_accepts_attached_step_guard_and_preserves_workflow_order() {
+    let source = r#"
+version: "1.0"
+name: order_and_guard
+agents:
+  worker:
+    model: mock-model
+workflows:
+  zebra_first:
+    type: sequential
+    steps:
+      - name: guarded_step
+        delegate: worker
+        guard:
+          name: allow_worker
+          type: pre_agent
+          condition: "true"
+          on_violation: block
+  alpha_second:
+    type: sequential
+    steps:
+      - delegate: worker
+"#;
+    let doc = parse_document(source).unwrap();
+    assert_eq!(doc.workflows.len(), 2);
+    assert_eq!(
+        extract_workflow_order(source),
+        vec!["zebra_first".to_string(), "alpha_second".to_string()]
+    );
+
+    let swarm_src = std::fs::read_to_string(workflow_path("multi_agent_swarm.swl")).unwrap();
+    assert_eq!(
+        extract_workflow_order(&swarm_src),
+        vec![
+            "swarm_with_consensus".to_string(),
+            "sequential_deep_dive".to_string(),
+            "quick_consensus".to_string(),
+        ]
+    );
 }

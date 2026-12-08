@@ -49,8 +49,23 @@ pub struct AmdDeviceInfo {
     pub wavefront_size: u32,
     /// Total memory bytes.
     pub total_mem_bytes: u64,
+    /// Free VRAM bytes.
+    pub free_mem_bytes: u64,
+    /// Whether `free_mem_bytes` was measured directly.
+    pub free_mem_measured: bool,
     /// Whether host memory can be mapped zero-copy.
     pub can_map_host_memory: bool,
+}
+
+impl AmdDeviceInfo {
+    /// Return usable VRAM bytes.
+    pub const fn usable_vram_bytes(&self) -> u64 {
+        if self.free_mem_measured {
+            self.free_mem_bytes
+        } else {
+            self.total_mem_bytes
+        }
+    }
 }
 
 /// Probe result for AMD MLIR / ROCm HIP runtime availability.

@@ -306,6 +306,20 @@ fn test_hf_tokenizer_repo_known_families() {
     assert!(hf_tokenizer_repo("gpt-4o").is_some());
     assert!(hf_tokenizer_repo("llama-3-8b").is_some());
     assert!(hf_tokenizer_repo("mistral-7b").is_some());
+
+    // Gemma and FunctionGemma / boot-assistant families
+    assert_eq!(
+        hf_tokenizer_repo("boot-assistant"),
+        Some("unsloth/functiongemma-270m-it")
+    );
+    assert_eq!(
+        hf_tokenizer_repo("functiongemma-270m-it-UD-Q6_K_XL.gguf"),
+        Some("unsloth/functiongemma-270m-it")
+    );
+    assert_eq!(
+        hf_tokenizer_repo("gemma-3-27b-it"),
+        Some("unsloth/gemma-3-1b-it")
+    );
 }
 
 #[test]
@@ -462,4 +476,106 @@ fn set_configured_model_updates_active_tokenizer_after_first_use() {
     // Restore default mock model before releasing `EnvGuard` so parallel unit
     // tests continue using the baseline fallback tokenizer.
     set_configured_model("mock-model");
+}
+
+#[test]
+fn cache_keys_by_actual_backend_clears_on_switch_and_retries_failed_hf_load() {
+    use tokenizers::models::wordlevel::WordLevel;
+    use tokenizers::pre_tokenizers::whitespace::Whitespace;
+
+    struct ResetIsolatedGuard;
+    impl Drop for ResetIsolatedGuard {
+        fn drop(&mut self) {
+            TEST_ISOLATED_CTX.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    let _reset = ResetIsolatedGuard;
+
+    let word_level: WordLevel = serde_json::from_str(
+        r#"{"type":"WordLevel","vocab":{"<unk>":0,"alpha":1,"beta":2,"gamma":3},"unk_token":"<unk>"}"#,
+    )
+    .expect("deserialize synthetic WordLevel model");
+    let mut synthetic_tok = Tokenizer::new(word_level);
+    synthetic_tok.with_pre_tokenizer(Some(Whitespace));
+    let tok_json = synthetic_tok
+        .to_string(false)
+        .expect("serialize synthetic tokenizer");
+
+    // 1. Simulate transient HF load failure for `boot-assistant` (`unsloth/functiongemma-270m-it`):
+    //    fallback counts MUST be keyed under `Cl100k` (never `Hf("unsloth/functiongemma-270m-it")`)!
+    let should_fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let should_fail_flag = std::sync::Arc::clone(&should_fail);
+    let json_copy = tok_json.clone();
+    let loader: TestHfLoaderFn = std::sync::Arc::new(move |_repo| {
+        if should_fail_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            Err("simulated transient offline failure".to_string())
+        } else {
+            std::str::FromStr::from_str(&json_copy).map_err(|e: tokenizers::Error| e.to_string())
+        }
+    });
+    let isolated_tokenizer = std::sync::Arc::new(ActiveTokenizer {
+        state: RwLock::new(ActiveTokenizerSlot {
+            desired_repo: None,
+            state: std::sync::Arc::new(TokenizerState::for_model(Some("mock-model"))),
+            last_failed_at: None,
+        }),
+    });
+    TEST_ISOLATED_CTX.with(|cell| {
+        *cell.borrow_mut() = Some(IsolatedTestTokenizerCtx {
+            model: Some("mock-model".to_string()),
+            hf_loader: Some(loader),
+            tokenizer: std::sync::Arc::clone(&isolated_tokenizer),
+            token_cache: HashMap::new(),
+        });
+    });
+
+    set_configured_model("boot-assistant");
+    let probe_text = "alpha beta gamma";
+    let fallback_count = estimate_content_tokens(probe_text);
+    assert!(fallback_count > 0);
+    assert_eq!(
+        isolated_tokenizer.active_backend_key(),
+        TokenizerBackendKey::Cl100k,
+        "failed HF load must report actual Cl100k fallback backend"
+    );
+    let probe_hash = hash_content(probe_text);
+    TEST_ISOLATED_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let cache = &borrow.as_ref().unwrap().token_cache;
+        assert!(
+            !cache.contains_key(&(
+                TokenizerBackendKey::Hf("unsloth/functiongemma-270m-it"),
+                probe_hash,
+                probe_text.len()
+            )),
+            "failed HF load must never populate cache under the HF repo key"
+        );
+        assert!(cache.contains_key(&(TokenizerBackendKey::Cl100k, probe_hash, probe_text.len())));
+    });
+
+    // 2. Transient failure resolves: next call retries HF load, switches backend to `Hf`,
+    //    and clears stale fallback caches!
+    should_fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    let recovered_count = estimate_content_tokens(probe_text);
+    assert_eq!(recovered_count, 3);
+    assert_eq!(
+        isolated_tokenizer.active_backend_key(),
+        TokenizerBackendKey::Hf("unsloth/functiongemma-270m-it")
+    );
+    TEST_ISOLATED_CTX.with(|cell| {
+        let borrow = cell.borrow();
+        let cache = &borrow.as_ref().unwrap().token_cache;
+        assert!(
+            !cache.contains_key(&(TokenizerBackendKey::Cl100k, probe_hash, probe_text.len())),
+            "backend switch must clear prior Cl100k cache entries"
+        );
+        assert_eq!(
+            cache.get(&(
+                TokenizerBackendKey::Hf("unsloth/functiongemma-270m-it"),
+                probe_hash,
+                probe_text.len()
+            )),
+            Some(&(3, 3))
+        );
+    });
 }

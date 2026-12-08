@@ -398,14 +398,20 @@ impl Tool for ProcessLogs {
             .min(500) as usize;
 
         let manager = PROCESS_MANAGER.read().await;
-        let logs = manager.logs(id, lines).await?;
+        let snapshot = manager.logs_with_meta(id, lines).await?;
         let summary = manager.get(id).await?;
 
         Ok(serde_json::json!({
             "id": id,
             "status": summary.status,
-            "logs": logs,
-            "log_count": logs.len()
+            "logs": snapshot.logs,
+            "log_count": snapshot.logs.len(),
+            "buffered_lines": snapshot.buffered_lines,
+            "total_lines_emitted": snapshot.total_lines_emitted,
+            "dropped_lines": snapshot.dropped_lines,
+            "omitted_lines": snapshot.omitted_lines,
+            "lines_char_truncated": snapshot.lines_char_truncated,
+            "truncated": snapshot.truncated
         }))
     }
 }

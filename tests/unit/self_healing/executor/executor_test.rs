@@ -116,10 +116,17 @@ async fn test_executor_restart_with_state() {
 
     let result = executor.execute_with_state(&strategy, &state_mgr).await;
     assert!(result.success);
+    assert!(
+        result.deferred_to_caller,
+        "Restart only peeks checkpoint and must mark deferred_to_caller=true"
+    );
     assert_eq!(
         result.restored_checkpoint.as_ref().map(|c| c.id.as_str()),
         Some(ckpt_id.as_str())
     );
+    // Peeked checkpoint does not increment restores_performed until caller confirms restore.
+    assert_eq!(state_mgr.summary().restores_performed, 0);
+    state_mgr.record_restore();
     assert_eq!(state_mgr.summary().restores_performed, 1);
 }
 
@@ -134,6 +141,7 @@ async fn test_executor_reset_state() {
 
     let result = executor.execute_with_state(&strategy, &state_mgr).await;
     assert!(result.success);
+    assert!(!result.deferred_to_caller);
 }
 
 #[tokio::test]
@@ -146,6 +154,13 @@ async fn test_executor_custom_action() {
 
     let result = executor.execute(&strategy).await;
     assert!(result.success);
+    assert!(
+        result.deferred_to_caller,
+        "compress_context is deferred to caller and must not claim executor Applied"
+    );
+    assert_eq!(executor.summary().successes, 0);
+    executor.record_confirmed_outcome(true);
+    assert_eq!(executor.summary().successes, 1);
 }
 
 #[tokio::test]

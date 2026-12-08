@@ -18,7 +18,10 @@ pub mod style;
 pub mod task_display;
 pub mod theme;
 
-pub use components::{render_header, render_task_complete, render_task_start, WorkshopContext};
+pub use components::{
+    frame_safe, render_header, render_task_complete, render_task_start, truncate_to_display_width,
+    truncate_with_ellipsis_width, tui_safe_lines, tui_safe_text, visible_width, WorkshopContext,
+};
 pub use garden::{
     bed_display_name, build_garden_from_path, garden_status_short, render_plant, scan_directory,
     DigitalGarden, GardenBed, GardenPlant, GrowthStage, PlantType, Season,

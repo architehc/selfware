@@ -58,11 +58,204 @@ pub(crate) fn summarizer_tool_call_suffix(m: &Message) -> String {
     };
     calls
         .iter()
-        .map(|c| {
-            let args: String = c.function.arguments.chars().take(200).collect();
-            format!(" [called {} {}]", c.function.name, args)
-        })
+        .map(|c| format!(" [called {} {}]", c.function.name, c.function.arguments))
         .collect()
+}
+
+/// Shrink `text` to fit within `token_budget` (measured via
+/// `crate::token_count::estimate_content_tokens`) using UTF-8 char-boundary
+/// safe 60% head / 40% tail preservation.
+pub(crate) fn shrink_text_head_tail_to_tokens(text: &str, token_budget: usize) -> String {
+    if crate::token_count::estimate_content_tokens(text) <= token_budget {
+        return text.to_string();
+    }
+    let total_chars = text.chars().count();
+    if token_budget == 0 || total_chars == 0 {
+        return String::new();
+    }
+    let build_candidate = |keep_chars: usize| -> String {
+        let head_chars = (keep_chars * 3) / 5;
+        let tail_chars = keep_chars.saturating_sub(head_chars);
+        let head_end = text
+            .char_indices()
+            .nth(head_chars)
+            .map(|(idx, _)| idx)
+            .unwrap_or(text.len());
+        let tail_start = if tail_chars == 0 {
+            text.len()
+        } else {
+            text.char_indices()
+                .nth(total_chars.saturating_sub(tail_chars))
+                .map(|(idx, _)| idx)
+                .unwrap_or(0)
+        };
+        if head_end >= tail_start {
+            return text.to_string();
+        }
+        let omitted = total_chars.saturating_sub(head_chars + tail_chars);
+        format!(
+            "{}\n...[{} chars truncated]...\n{}",
+            &text[..head_end],
+            omitted,
+            &text[tail_start..]
+        )
+    };
+
+    let mut lo = 0usize;
+    let mut hi = total_chars;
+    let mut best = String::new();
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cand = build_candidate(mid);
+        if crate::token_count::estimate_content_tokens(&cand) <= token_budget {
+            best = cand;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if best.is_empty() {
+        format!("...[{} chars truncated]...", total_chars)
+    } else {
+        best
+    }
+}
+
+/// Render `to_summarize` messages for the Stage-2 / auto-compact summarizer
+/// within `summarizer_input_budget` tokens (measured via Rule-4
+/// `estimate_content_tokens`), returning `(rendered, was_truncated)`.
+/// Messages are passed untruncated whenever the rendered prompt fits;
+/// otherwise per-message budgets are allocated from a strictly bounded pool
+/// so their sum plus framing stays inside `summarizer_input_budget`.
+pub(crate) fn format_messages_for_summarizer_with_meta(
+    to_summarize: &[Message],
+    summarizer_input_budget: usize,
+) -> (String, bool) {
+    if to_summarize.is_empty() {
+        return (String::new(), false);
+    }
+
+    let full_rendered = to_summarize
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            format!(
+                "[{}] {}: {}{}",
+                i,
+                m.role,
+                m.content.text(),
+                summarizer_tool_call_suffix(m)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if crate::token_count::estimate_content_tokens(&full_rendered) <= summarizer_input_budget {
+        return (full_rendered, false);
+    }
+    if summarizer_input_budget == 0 {
+        return (String::new(), true);
+    }
+
+    let n = to_summarize.len();
+    let msg_tokens: Vec<usize> = to_summarize
+        .iter()
+        .map(|m| {
+            let text_tok = crate::token_count::estimate_content_tokens(m.content.text());
+            let args_tok: usize = m
+                .tool_calls
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|c| crate::token_count::estimate_content_tokens(&c.function.arguments))
+                .sum();
+            text_tok.saturating_add(args_tok)
+        })
+        .collect();
+    let total_tokens: usize = msg_tokens.iter().sum();
+
+    let framing_overhead: usize = to_summarize
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let calls_shell: String = m
+                .tool_calls
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|c| format!(" [called {} ]", c.function.name))
+                .collect();
+            crate::token_count::estimate_content_tokens(&format!(
+                "[{}] {}: {}\n\n",
+                i, m.role, calls_shell
+            ))
+        })
+        .sum();
+    let body_budget = summarizer_input_budget.saturating_sub(framing_overhead);
+    if body_budget == 0 {
+        let marker = format!(
+            "...[{} messages truncated to fit {}-token summarizer budget]...",
+            n, summarizer_input_budget
+        );
+        let fitted = shrink_text_head_tail_to_tokens(&marker, summarizer_input_budget);
+        return (fitted, true);
+    }
+    // Reserve at most half of `body_budget` for per-message floors so
+    // `sum(msg_budget) <= body_budget` always holds even on many messages.
+    let floor_per_msg = (body_budget / n.saturating_mul(2).max(1)).min(64);
+    let remaining_pool = body_budget.saturating_sub(floor_per_msg.saturating_mul(n));
+
+    let rendered = to_summarize
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let raw = m.content.text();
+            let share = ((msg_tokens[i] as u128 * remaining_pool as u128)
+                / total_tokens.max(1) as u128) as usize;
+            let msg_budget = floor_per_msg.saturating_add(share).max(1);
+            let calls = m.tool_calls.as_deref().unwrap_or(&[]);
+            if calls.is_empty() {
+                let content = shrink_text_head_tail_to_tokens(raw, msg_budget);
+                return format!("[{}] {}: {}", i, m.role, content);
+            }
+            let full_suffix = summarizer_tool_call_suffix(m);
+            let full_body = format!("{raw}{full_suffix}");
+            if crate::token_count::estimate_content_tokens(&full_body) <= msg_budget {
+                return format!("[{}] {}: {full_body}", i, m.role);
+            }
+            let raw_tok = crate::token_count::estimate_content_tokens(raw);
+            let args_tok: usize = calls
+                .iter()
+                .map(|c| crate::token_count::estimate_content_tokens(&c.function.arguments))
+                .sum();
+            let denom = raw_tok.saturating_add(args_tok).max(1) as u128;
+            let text_budget = ((raw_tok as u128 * msg_budget as u128) / denom) as usize;
+            let content = if raw.is_empty() {
+                String::new()
+            } else {
+                shrink_text_head_tail_to_tokens(raw, text_budget.max(1))
+            };
+            let args_pool = msg_budget.saturating_sub(text_budget).max(calls.len());
+            let per_call_floor = args_pool / calls.len().saturating_mul(2).max(1);
+            let args_rem = args_pool.saturating_sub(per_call_floor.saturating_mul(calls.len()));
+            let suffix: String = calls
+                .iter()
+                .map(|c| {
+                    let c_tok = crate::token_count::estimate_content_tokens(&c.function.arguments);
+                    let c_share =
+                        ((c_tok as u128 * args_rem as u128) / args_tok.max(1) as u128) as usize;
+                    let c_budget = per_call_floor.saturating_add(c_share).max(1);
+                    let shrunk_args =
+                        shrink_text_head_tail_to_tokens(&c.function.arguments, c_budget);
+                    format!(" [called {} {}]", c.function.name, shrunk_args)
+                })
+                .collect();
+            format!("[{}] {}: {}{}", i, m.role, content, suffix)
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (rendered, true)
 }
 
 /// Hard upper limit on message count. If the message list exceeds this,
@@ -100,6 +293,7 @@ pub struct SummarySplit {
 }
 
 pub struct ContextCompressor {
+    token_budget: usize,
     compression_threshold: usize,
     min_messages_to_keep: usize,
     /// Summarizable size at the last summary that was rejected for leaving
@@ -140,6 +334,7 @@ impl ContextCompressor {
     /// Create with a custom content ratio (fraction of budget that triggers compression).
     pub fn with_content_ratio(token_budget: usize, content_ratio: f32) -> Self {
         Self {
+            token_budget,
             compression_threshold: (token_budget as f32 * content_ratio) as usize,
             min_messages_to_keep: 6,
             summary_backoff: None,
@@ -163,7 +358,13 @@ impl ContextCompressor {
     /// Update the compression threshold when the session's context budget or
     /// content ratio changes (e.g. after endpoint fallback or model switch).
     pub fn set_token_budget(&mut self, token_budget: usize, content_ratio: f32) {
+        self.token_budget = token_budget;
         self.compression_threshold = (token_budget as f32 * content_ratio) as usize;
+    }
+
+    /// The hard conversation token budget this compressor was configured against.
+    pub fn token_budget(&self) -> usize {
+        self.token_budget
     }
 
     fn with_ledger<R>(&self, f: impl FnOnce(&mut WorkLedger) -> R) -> R {
@@ -182,6 +383,12 @@ impl ContextCompressor {
     pub fn observe_work(&self, messages: &[Message]) {
         let keys = self.path_keys();
         self.with_ledger(|l| l.observe_keyed(messages, &|m, p| keys.key_in(m, p)));
+    }
+
+    /// Record that file content or messages were evicted due to context budget
+    /// pressure (as opposed to a manual `/compact` on a roomy window).
+    pub(crate) fn note_budget_eviction(&self) {
+        self.with_ledger(|l| l.note_budget_eviction());
     }
 
     /// Fix the root the ledger's path keys are computed against.
@@ -240,6 +447,16 @@ impl ContextCompressor {
         let keys = self.path_keys();
         let presence = ContextPresence::from_messages_keyed(messages, &|m, p| keys.key_in(m, p));
         self.with_ledger(|l| l.render_in_context(max_tokens, &presence))
+    }
+
+    /// Whether the entire contents of `path` are currently present in `messages`
+    /// (as opposed to a chunked/ranged read or an evicted stub).
+    pub fn is_file_whole_in_context(&self, path: &str, messages: &[Message]) -> bool {
+        let keys = self.path_keys();
+        let presence = ContextPresence::from_messages_keyed(messages, &|m, p| keys.key_in(m, p));
+        let root = self.key_root();
+        let key = WorkLedger::normalize_path(path, Some(root.as_path()));
+        presence.whole(&key)
     }
 
     /// The ledger's recorded finding for a file (stub text for in-place
@@ -318,21 +535,23 @@ impl ContextCompressor {
             return None;
         }
         let summarizable_tokens = self.estimate_tokens(&messages[1..recent_start]);
+        let base_kept_tokens = self
+            .estimate_tokens(messages)
+            .saturating_sub(summarizable_tokens);
+        let anchor_room = self
+            .token_budget
+            .saturating_sub(base_kept_tokens.saturating_add(SUMMARY_TOKENS_ESTIMATE));
         let anchor_tokens = resolve_task_text(messages, task)
             .filter(|t| {
                 !messages[recent_start..]
                     .iter()
                     .any(|r| r.role == "user" && r.content.text().contains(t.as_str()))
             })
-            .map_or(0, |t| {
-                estimate_message_tokens(&Message::user(
-                    super::context_management::task_anchor_text(&t),
-                ))
-            });
-        let kept_tokens = self
-            .estimate_tokens(messages)
-            .saturating_sub(summarizable_tokens)
-            + anchor_tokens;
+            .and_then(|t| {
+                super::context_management::render_task_anchor_within_room(&t, anchor_room)
+            })
+            .map_or(0, |pinned| estimate_message_tokens(&Message::user(pinned)));
+        let kept_tokens = base_kept_tokens + anchor_tokens;
         Some(SummarySplit {
             summarizable_tokens,
             kept_tokens,
@@ -510,18 +729,18 @@ impl ContextCompressor {
             return Ok((messages.to_vec(), zero_usage()));
         }
 
+        let max_ctx = client.config().context_length;
+        let reserve = super::compression::COMPACT_SUMMARY_MAX_TOKENS.min(max_ctx / 2) + 512;
+        let summarizer_input_budget = self
+            .compression_threshold
+            .min(max_ctx.saturating_sub(reserve));
+        let (formatted_messages, transcript_truncated) =
+            format_messages_for_summarizer_with_meta(to_summarize, summarizer_input_budget);
+
         let summary_content = format!(
             "Summarize these previous interactions concisely. Preserve key facts, decisions, and file paths. Omit routine tool outputs unless they indicate errors.\n{}\n\n{}",
             PER_FILE_FINDINGS_INSTRUCTION,
-            to_summarize.iter().enumerate().map(|(i, m)| {
-                // Use char-based truncation to avoid UTF-8 boundary issues
-                let content = if m.content.chars().count() > 500 {
-                    format!("{}...[truncated]", m.content.chars().take(500).collect::<String>())
-                } else {
-                    m.content.text().to_string()
-                };
-                format!("[{}] {}: {}{}", i, m.role, content, summarizer_tool_call_suffix(m))
-            }).collect::<Vec<_>>().join("\n\n")
+            formatted_messages
         );
 
         let summary_request = vec![
@@ -567,6 +786,23 @@ impl ContextCompressor {
             compressed.push(sys);
         }
 
+        let summary_banner = if transcript_truncated {
+            format!(
+                "[CONTEXT SUMMARY - {} earlier messages compressed (summarizer transcript truncated to fit budget)]:\n{}",
+                to_summarize.len(),
+                summary
+            )
+        } else {
+            format!(
+                "[CONTEXT SUMMARY - {} earlier messages compressed]:\n{}",
+                to_summarize.len(),
+                summary
+            )
+        };
+        let summary_msg = Message::user(summary_banner);
+        let recent_marker = Message::user("[RECENT CONTEXT]:");
+        let continue_msg = Message::user("Based on the above summary, please continue the task.");
+
         // Preserve the ORIGINAL TASK — the first user message after the
         // system prompt — so summarize-based compression of an autonomous
         // long run can't erase the root objective (the anchor lives inside
@@ -576,22 +812,25 @@ impl ContextCompressor {
                 .iter()
                 .any(|r| r.role == "user" && r.content.text().contains(task.as_str()))
             {
-                compressed.push(Message::user(super::context_management::task_anchor_text(
-                    &task,
-                )));
+                let msg_overhead = estimate_message_tokens(&Message::user(""));
+                let fixed_tokens = crate::token_count::estimate_messages_tokens(&compressed)
+                    .saturating_add(estimate_message_tokens(&summary_msg))
+                    .saturating_add(estimate_message_tokens(&recent_marker))
+                    .saturating_add(estimate_message_tokens(&continue_msg))
+                    .saturating_add(crate::token_count::estimate_messages_tokens(&recent_msgs))
+                    .saturating_add(msg_overhead);
+                let task_room = self.token_budget.min(max_ctx).saturating_sub(fixed_tokens);
+                if let Some(pinned) =
+                    super::context_management::render_task_anchor_within_room(&task, task_room)
+                {
+                    compressed.push(Message::user(pinned));
+                }
             }
         }
 
-        compressed.push(Message::user(format!(
-            "[CONTEXT SUMMARY - {} earlier messages compressed]:\n{}",
-            to_summarize.len(),
-            summary
-        )));
-
-        compressed.push(Message::user("[RECENT CONTEXT]:"));
-        compressed.push(Message::user(
-            "Based on the above summary, please continue the task.",
-        ));
+        compressed.push(summary_msg);
+        compressed.push(recent_marker);
+        compressed.push(continue_msg);
         // Keep messages in chronological order (recent_msgs is already chronological)
         compressed.extend(recent_msgs);
 
@@ -656,6 +895,7 @@ impl ContextCompressor {
         // Emergency compaction keeps only a 3-message tail: record progress
         // first so the ledger still lists what was read.
         self.observe_work(messages);
+        self.note_budget_eviction();
         let mut result = Vec::new();
         // Preserve the system message BY ROLE — a non-system bootstrap line can
         // otherwise masquerade as the "system" message and the real prompt is
@@ -679,45 +919,62 @@ impl ContextCompressor {
         let body_start = sys_idx.map_or(0, |i| i + 1);
         let tail_start = messages.len().saturating_sub(3).max(body_start);
 
+        let tail_begin = safe_tail_start(messages, tail_start);
         // Preserve the original task objective so an emergency compaction
         // doesn't make the model forget the task on a long run: the explicit
         // (checkpoint) task when given, else the first user message before
-        // the kept tail.
-        let task_text = match task.filter(|t| !t.trim().is_empty()) {
-            Some(t) => Some(super::Agent::task_anchor_core(t).to_string()),
+        // the kept tail. Keep the FULL task whenever the post-compression
+        // history still has measured room (`AGENTS.md` Rule 4); truncate to
+        // fit only when the task itself exceeds remaining room, and label
+        // truncated tasks honestly rather than claiming they were preserved.
+        let raw_task = match task.filter(|t| !t.trim().is_empty()) {
+            Some(t) => Some(t.to_string()),
             None => messages
                 .iter()
                 .enumerate()
                 .find(|(idx, m)| *idx >= body_start && *idx < tail_start && m.role == "user")
                 .map(|(_, m)| m.content.text().to_string()),
         };
-        // Already a carried-forward boundary: do not wrap it again.
-        let task_text = task_text.map(|t| {
-            t.strip_prefix("[Original task, preserved across compression]:\n")
-                .map(str::to_string)
-                .unwrap_or(t)
-        });
-        let tail_begin = safe_tail_start(messages, tail_start);
         // The kept tail already carries the task verbatim: don't duplicate it.
         let tail_carries_task = |t: &str| {
             messages[tail_begin..]
                 .iter()
                 .any(|m| m.role == "user" && m.content.text().contains(t))
         };
-        let task_text = task_text.filter(|t| !(task.is_some() && tail_carries_task(t)));
+        let raw_task = raw_task.filter(|t| {
+            let (clean, _) = super::context_management::unwrap_task_anchor_text(t);
+            !(task.is_some() && !clean.is_empty() && tail_carries_task(&clean))
+        });
+
+        let needs_continue = messages[tail_begin..]
+            .iter()
+            .rfind(|m| m.role != "system")
+            .is_some_and(|m| m.role != "user");
+        let trailing_continue_tokens = if needs_continue {
+            estimate_message_tokens(&Message::user(
+                "[Continue the task based on the summary above]",
+            ))
+        } else {
+            0
+        };
+        let msg_overhead = estimate_message_tokens(&Message::user(""));
+        let fixed_tokens = crate::token_count::estimate_messages_tokens(&result)
+            .saturating_add(crate::token_count::estimate_messages_tokens(
+                &messages[tail_begin..],
+            ))
+            .saturating_add(trailing_continue_tokens)
+            .saturating_add(msg_overhead);
+        let task_room = self.token_budget.saturating_sub(fixed_tokens);
 
         // ONE boundary message combining the task anchor and the compression
-        // note. The previous shape emitted two consecutive user-role markers
-        // (plus the trailing continue prompt); strict role-alternation
-        // providers reject consecutive same-role messages, so the markers are
-        // folded together at source instead.
-        result.push(Message::user(match task_text {
-            Some(task) => format!(
-                "[Original task, preserved across compression]:\n{task}\n\n\
-                 [Earlier context was compressed due to length limits]"
+        // note, sized strictly to `task_room` via binary search over UTF-8
+        // char boundaries (`AGENTS.md` Rules 3 & 4).
+        result.push(Message::user(
+            super::context_management::render_hard_compress_boundary(
+                raw_task.as_deref(),
+                task_room,
             ),
-            None => "[Earlier context was compressed due to length limits]".to_string(),
-        }));
+        ));
 
         // Keep only last few messages (must end with user for next assistant response)
         let mut first_tail = true;
@@ -955,7 +1212,7 @@ fn result_identity(message: &Message) -> Option<String> {
 
 fn resolve_task_text(messages: &[Message], task: Option<&str>) -> Option<String> {
     match task.filter(|t| !t.trim().is_empty()) {
-        Some(t) => Some(super::Agent::task_anchor_core(t).to_string()),
+        Some(t) => Some(t.to_string()),
         None => super::Agent::original_task_anchor(messages).map(|m| m.content.text().to_string()),
     }
 }
@@ -993,15 +1250,6 @@ const LEDGER_MAX_RANGE_HASHES: usize = 32;
 /// only the first 64 items of a file (val091 compression.rs has 57,
 /// context_management.rs 51 — larger files lost their tail).
 const LEDGER_MAX_SYMBOLS: usize = 512;
-/// Largest rendered symbol digest per file line (measured tokens). The old
-/// 360-char cap kept 7 of src/agent/context.rs's 17 items in c24 ("+10
-/// more"); in kind-and-name form (`result_compaction::fit_outline`) all 17
-/// measure 154 tokens.
-const LEDGER_SYMBOLS_MAX_TOKENS: usize = 200;
-/// Largest rendered hit list of one search (measured tokens): val091 c24's
-/// `pub fn` grep of compression.rs — 33 hits, re-run ~20 times after its
-/// result was compacted — measures 306 tokens in kind-and-name form.
-const LEDGER_HITS_MAX_TOKENS: usize = 320;
 /// Remembered processed-result fingerprints (bounded FIFO).
 const LEDGER_SEEN_CAP: usize = 4096;
 
@@ -1011,9 +1259,10 @@ const LEDGER_SEEN_CAP: usize = 4096;
 pub(crate) const UNCHANGED_REREAD_NOTE_KEY: &str = "unchanged_since_turn";
 
 /// Token cap for the rendered ledger at a given context budget: 1/16 of the
-/// window, between 150 and 2,000 tokens (24k window -> 1,500).
+/// window, with a 150-token floor so small windows retain file progress and
+/// large windows scale proportionally (24k -> 1,500; 128k -> 8,000).
 pub(crate) fn work_ledger_token_cap(max_context_tokens: usize) -> usize {
-    (max_context_tokens / 16).clamp(150, 2_000)
+    (max_context_tokens / 16).max(150)
 }
 
 /// Where a per-file note came from — rendered, so the model knows whether it
@@ -1098,6 +1347,7 @@ pub struct WorkLedger {
     seen: HashSet<u64>,
     seen_order: VecDeque<u64>,
     seq: u64,
+    had_budget_eviction: bool,
 }
 
 /// The ledger's content hash (FNV-1a 64) of one read's `content`, shared
@@ -1222,6 +1472,12 @@ fn note_for_path(text: &str, path: &str) -> Option<String> {
     None
 }
 
+type RenderedFileParts<'a> = (
+    String,
+    Option<(&'static str, &'a [(usize, String)])>,
+    String,
+);
+
 impl WorkLedger {
     pub fn new() -> Self {
         Self::default()
@@ -1260,6 +1516,10 @@ impl WorkLedger {
 
     pub fn is_empty(&self) -> bool {
         self.files.is_empty() && self.searches.is_empty() && self.writes.is_empty()
+    }
+
+    pub(crate) fn note_budget_eviction(&mut self) {
+        self.had_budget_eviction = true;
     }
 
     fn mark_seen(&mut self, fp: u64) -> bool {
@@ -1876,7 +2136,10 @@ impl WorkLedger {
         join(&outline)
     }
 
-    fn render_file_line(f: &LedgerFileEntry, presence: Option<&ContextPresence>) -> String {
+    fn render_file_parts<'a>(
+        f: &'a LedgerFileEntry,
+        presence: Option<&ContextPresence>,
+    ) -> RenderedFileParts<'a> {
         let coverage = if f.whole_file {
             match f.total_lines {
                 Some(n) => format!("whole file ({n} lines)"),
@@ -1938,6 +2201,7 @@ impl WorkLedger {
                 ));
             }
         }
+        let mut symbols_part = None;
         if let Some(presence) = presence {
             let fmt_ranges = |r: &[(usize, usize)]| {
                 r.iter()
@@ -1957,20 +2221,22 @@ impl WorkLedger {
                 line.push_str(" [content NOT in context]");
             }
             if !presence.whole(&f.path) && !f.symbols.is_empty() {
-                let digest = Self::render_digest(&f.symbols, LEDGER_SYMBOLS_MAX_TOKENS);
-                line.push_str(&format!(
-                    "\n  symbols (index, not code; [doc] = documented): {digest}"
+                symbols_part = Some((
+                    "\n  symbols (index, not code; [doc] = documented): ",
+                    f.symbols.as_slice(),
                 ));
             }
         }
-        if let Some((source, _, note)) = &f.note {
+        let note_suffix = if let Some((source, _, note)) = &f.note {
             let label = match source {
                 LedgerNoteSource::ModelNote => "your note",
                 LedgerNoteSource::Summary => "summary",
             };
-            line.push_str(&format!("\n  {label}: {note}"));
-        }
-        line
+            format!("\n  {label}: {note}")
+        } else {
+            String::new()
+        };
+        (line, symbols_part, note_suffix)
     }
 
     /// Render the ledger within `max_tokens` (measured with
@@ -2032,10 +2298,19 @@ impl WorkLedger {
                  need (file_read with line_range); never answer from memory of content that \
                  is not in context. Do not re-read whole files only to rebuild this record.{}",
                 self.turn,
-                if presence.is_some_and(|p| self.files.iter().any(|f| !p.whole(&f.path))) {
+                if presence.is_some_and(|p| {
+                    self.files.iter().any(|f| {
+                        !p.whole(&f.path)
+                            && p.ranges(&f.path).is_empty()
+                            && (p.was_evicted_by_budget(&f.path)
+                                || p.had_budget_drop()
+                                || self.had_budget_eviction)
+                    })
+                }) {
                     // Live 65,536 rerun: the model tried to hold all 14 files
                     // at once before writing (98 reads, 14 distinct). Say
-                    // plainly that the window cannot, and how to proceed.
+                    // plainly that the window cannot, and how to proceed —
+                    // strictly when budget compaction/trimming evicted the file.
                     "\nYour context cannot hold every file at once. Work one part at a time: \
                      read what that part needs, then WRITE its findings — with exact \
                      path:line citations — in your reply right away (your own text stays in \
@@ -2062,15 +2337,24 @@ impl WorkLedger {
         let mut searches: Vec<&LedgerSearch> = self.searches.iter().collect();
         searches.sort_by_key(|s| std::cmp::Reverse(s.seq));
 
-        let sections: [(&str, Vec<String>); 3] = [
+        type LazyEntry<'a> = (
+            String,
+            Option<(&'static str, &'a [(usize, String)])>,
+            String,
+        );
+        let sections: [(&str, Vec<LazyEntry<'_>>); 3] = [
             (
                 "Deliverables (files you wrote/edited successfully):",
                 writes
                     .iter()
                     .map(|w| {
-                        format!(
-                            "- {} — {} x{}, last turn {}",
-                            w.path, w.tool, w.count, w.last_turn
+                        (
+                            format!(
+                                "- {} — {} x{}, last turn {}",
+                                w.path, w.tool, w.count, w.last_turn
+                            ),
+                            None,
+                            String::new(),
                         )
                     })
                     .collect(),
@@ -2079,7 +2363,7 @@ impl WorkLedger {
                 "Files already read (newest first):",
                 files
                     .iter()
-                    .map(|f| Self::render_file_line(f, presence))
+                    .map(|f| Self::render_file_parts(f, presence))
                     .collect(),
             ),
             (
@@ -2091,20 +2375,33 @@ impl WorkLedger {
                             .matches
                             .map(|m| format!("{m} matches"))
                             .unwrap_or_else(|| "results".to_string());
-                        let mut line = format!(
+                        let line = format!(
                             "- grep {:?} in {} → {}, turn {}",
                             s.pattern, s.path, matches, s.turn
                         );
-                        if !s.hits.is_empty() {
-                            line.push_str(&format!(
-                                "\n  hits (line: text): {}",
-                                Self::render_digest(&s.hits, LEDGER_HITS_MAX_TOKENS)
-                            ));
-                        }
-                        line
+                        let hits_part = (!s.hits.is_empty())
+                            .then_some(("\n  hits (line: text): ", s.hits.as_slice()));
+                        (line, hits_part, String::new())
                     })
                     .collect(),
             ),
+        ];
+
+        let base_costs: Vec<Vec<usize>> = sections
+            .iter()
+            .map(|(_, entries)| {
+                entries
+                    .iter()
+                    .map(|(head, _, suffix)| {
+                        estimate_content_tokens(&format!("{head}{suffix}")) + 1
+                    })
+                    .collect()
+            })
+            .collect();
+        let title_costs: [usize; 3] = [
+            estimate_content_tokens(sections[0].0) + 1,
+            estimate_content_tokens(sections[1].0) + 1,
+            estimate_content_tokens(sections[2].0) + 1,
         ];
 
         // Room kept for the omission footer.
@@ -2115,22 +2412,76 @@ impl WorkLedger {
         }
         let mut out = header;
         let mut omitted = 0usize;
-        for (title, lines) in sections {
-            let title_cost = estimate_content_tokens(title) + 1;
+        for (sec_idx, (title, entries)) in sections.iter().enumerate() {
+            let title_cost = title_costs[sec_idx];
             let mut section = String::new();
-            for (i, line) in lines.iter().enumerate() {
-                let cost = estimate_content_tokens(line)
-                    + 1
-                    + if section.is_empty() { title_cost } else { 0 };
+            for (i, (base_head, opt_digest, suffix)) in entries.iter().enumerate() {
+                let title_extra = if section.is_empty() { title_cost } else { 0 };
+                let self_base_cost = base_costs[sec_idx][i];
+                if used + title_extra + self_base_cost + FOOTER_RESERVE > max_tokens {
+                    omitted += entries.len() - i;
+                    break;
+                }
+                let rendered_line = if let Some((digest_label, items)) = opt_digest {
+                    let avail_after_self = max_tokens
+                        .saturating_sub(used + title_extra + self_base_cost + FOOTER_RESERVE);
+                    // Reserve base lines of subsequent entries that fit so a
+                    // large earlier symbol/hit list never starves later entries.
+                    let mut later_base = 0usize;
+                    let mut later_digests = 0usize;
+                    for j in (i + 1)..entries.len() {
+                        if later_base + base_costs[sec_idx][j] <= avail_after_self {
+                            later_base += base_costs[sec_idx][j];
+                            if entries[j].1.is_some() {
+                                later_digests += 1;
+                            }
+                        }
+                    }
+                    for next_sec in (sec_idx + 1)..sections.len() {
+                        if sections[next_sec].1.is_empty() {
+                            continue;
+                        }
+                        if later_base + title_costs[next_sec] <= avail_after_self {
+                            later_base += title_costs[next_sec];
+                        }
+                        for (j, next_entry) in sections[next_sec].1.iter().enumerate() {
+                            if later_base + base_costs[next_sec][j] <= avail_after_self {
+                                later_base += base_costs[next_sec][j];
+                                if next_entry.1.is_some() {
+                                    later_digests += 1;
+                                }
+                            }
+                        }
+                    }
+                    let after_bases = avail_after_self.saturating_sub(later_base);
+                    let fair_share = after_bases / (later_digests + 1);
+                    let label_cost = estimate_content_tokens(digest_label);
+                    let item_budget = fair_share.saturating_sub(label_cost);
+                    if item_budget > 0 {
+                        let digest = Self::render_digest(items, item_budget);
+                        let with_digest = format!("{base_head}{digest_label}{digest}{suffix}");
+                        let full_cost = estimate_content_tokens(&with_digest) + 1 + title_extra;
+                        if used + full_cost + FOOTER_RESERVE <= max_tokens && !digest.is_empty() {
+                            with_digest
+                        } else {
+                            format!("{base_head}{suffix}")
+                        }
+                    } else {
+                        format!("{base_head}{suffix}")
+                    }
+                } else {
+                    format!("{base_head}{suffix}")
+                };
+                let cost = estimate_content_tokens(&rendered_line) + 1 + title_extra;
                 if used + cost + FOOTER_RESERVE > max_tokens {
-                    omitted += lines.len() - i;
+                    omitted += entries.len() - i;
                     break;
                 }
                 if section.is_empty() {
                     section.push_str(title);
                 }
                 section.push('\n');
-                section.push_str(line);
+                section.push_str(&rendered_line);
                 used += cost;
             }
             if !section.is_empty() {

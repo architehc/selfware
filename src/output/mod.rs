@@ -109,6 +109,9 @@ pub(crate) fn diagnostic_sink() -> DiagnosticSink {
 /// [`diagnostic_sink`] of the current mode: stdout in text mode, stderr in
 /// structured output so stdout carries ONLY the JSON result.
 pub(crate) fn chrome_line(line: &str) {
+    if is_tui_active() || is_quiet() {
+        return;
+    }
     match diagnostic_sink() {
         DiagnosticSink::Stdout => println!("{line}"),
         DiagnosticSink::Stderr => eprintln!("{line}"),
@@ -188,6 +191,9 @@ pub(crate) fn note_streamed_text_on(flag: &AtomicBool, text: &str) {
 /// a trailing newline). Prints nothing otherwise, so no blank line appears.
 pub(crate) fn close_stream_line() {
     if take_stream_line_open(&STREAM_LINE_OPEN) {
+        if is_tui_active() {
+            return;
+        }
         let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         print!("\r\n");
         io::stdout().flush().ok();
@@ -205,10 +211,10 @@ pub(crate) fn take_stream_line_open(flag: &AtomicBool) -> bool {
 /// while holding [`OUTPUT_LOCK`].
 pub(crate) fn prepare_line_for_log() {
     // Only a terminal has a visible line to end or clear. Redirected stdout
-    // (`selfware -v -p … > out.txt`) and the JSON channels must never receive
-    // these control bytes.
+    // (`selfware -v -p … > out.txt`), TUI alternate screen, and the JSON
+    // channels must never receive these control bytes.
     use std::io::IsTerminal;
-    if is_json_mode() || !io::stdout().is_terminal() {
+    if is_json_mode() || is_tui_active() || !io::stdout().is_terminal() {
         return;
     }
     let mut out = io::stdout().lock();
@@ -263,7 +269,7 @@ pub(crate) fn reset_tokens() {
 
 /// Print token usage summary
 pub(crate) fn print_token_usage(prompt: u64, completion: u64) {
-    if is_quiet() || is_json_mode() {
+    if should_suppress_output() {
         return;
     }
     if should_show_tokens() {
@@ -1347,7 +1353,7 @@ pub(crate) fn display_file_diff(path: &str, old_content: &str, new_content: &str
 /// future entry points may still want a generic completion banner.
 #[allow(dead_code)]
 pub(crate) fn task_completed() {
-    if is_quiet() || is_compact() || is_json_mode() {
+    if should_suppress_output() || is_compact() {
         return;
     }
     let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1406,7 +1412,7 @@ pub(crate) fn verification_report(report: &str, passed: bool) {
 /// diagnostic sink instead (2026-09-22 container e2e finding — with `-v` on,
 /// 8/23 stream-json lines were non-JSON `=== DEBUG ===` blocks).
 pub(crate) fn debug_output(debug: &crate::config::DebugConfig, label: &str, content: &str) {
-    if is_quiet() {
+    if is_quiet() || is_tui_active() {
         return;
     }
     if is_verbose() || debug.should_log_turns() {
@@ -1955,13 +1961,20 @@ pub fn restore_terminal_before_exit() {
     if is_tui_active() {
         let _ = crossterm::execute!(
             stdout,
+            crossterm::terminal::EndSynchronizedUpdate,
+            crossterm::event::DisableBracketedPaste,
             crossterm::terminal::LeaveAlternateScreen,
             crossterm::event::DisableMouseCapture,
             crossterm::cursor::Show
         );
         set_tui_active(false);
     } else if stdout.is_terminal() {
-        let _ = crossterm::execute!(stdout, crossterm::cursor::Show);
+        let _ = crossterm::execute!(
+            stdout,
+            crossterm::terminal::EndSynchronizedUpdate,
+            crossterm::event::DisableBracketedPaste,
+            crossterm::cursor::Show
+        );
     }
 }
 

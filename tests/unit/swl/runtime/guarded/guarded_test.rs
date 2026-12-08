@@ -124,7 +124,7 @@ fn test_select_reduce_agent_honors_declared_agent() {
 }
 
 #[test]
-fn test_select_reduce_agent_code_falls_back_to_last_agent() {
+fn test_select_reduce_agent_code_returns_none_honestly() {
     let doc = test_doc();
     let workflow = WorkflowDefinition {
         workflow_type: WorkflowType::MapReduce,
@@ -139,11 +139,7 @@ fn test_select_reduce_agent_code_falls_back_to_last_agent() {
         budget: Default::default(),
     };
 
-    // BTreeMap ordering: "reducer" > "mapper"
-    assert_eq!(
-        select_reduce_agent(&workflow, &doc).as_deref(),
-        Some("reducer")
-    );
+    assert_eq!(select_reduce_agent(&workflow, &doc), None);
 }
 
 #[test]
@@ -735,4 +731,79 @@ guardrails:
         .await
         .expect_err("post_workflow guard must fire against recorded state.duration");
     assert!(err.to_string().contains("impossible_timeout"));
+}
+
+#[test]
+fn test_plan_parallel_stages_flushes_wave_around_nested_parallel() {
+    let steps = vec![
+        ResolvedStep::Parallel(vec![ResolvedStep::Agent {
+            name: "branch_1".to_string(),
+            agent: Box::new(test_agent()),
+            guard: None,
+            action: None,
+            input: None,
+        }]),
+        ResolvedStep::Agent {
+            name: "aggregator".to_string(),
+            agent: Box::new(test_agent()),
+            guard: None,
+            action: None,
+            input: None,
+        },
+    ];
+    let stages = plan_parallel_stages(&steps);
+    assert_eq!(
+        stages.len(),
+        2,
+        "trailing aggregator must form a second wave after nested Parallel"
+    );
+    match (&stages[0], &stages[1]) {
+        (ParallelStage::Wave(w0), ParallelStage::Wave(w1)) => {
+            assert_eq!(w0.len(), 1);
+            assert!(matches!(w0[0], ResolvedStep::Parallel(_)));
+            assert_eq!(w1.len(), 1);
+            assert!(matches!(w1[0], ResolvedStep::Agent { name, .. } if name == "aggregator"));
+        }
+        _ => panic!("expected two Wave stages"),
+    }
+}
+
+#[tokio::test]
+async fn test_collect_wave_outputs_ordered_aborts_siblings_immediately_on_error() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DropCanary(Arc<AtomicBool>);
+    impl Drop for DropCanary {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dropped_clone = Arc::clone(&dropped);
+
+    let slow_handle = tokio::spawn(async move {
+        let _canary = DropCanary(dropped_clone);
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        Ok::<Vec<(String, String)>, SelfwareError>(vec![("slow".to_string(), "ok".to_string())])
+    });
+    let fast_err_handle = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        Err::<Vec<(String, String)>, SelfwareError>(SelfwareError::Internal("boom".to_string()))
+    });
+
+    let t0 = std::time::Instant::now();
+    let err = collect_wave_outputs_ordered(vec![slow_handle, fast_err_handle])
+        .await
+        .expect_err("fast_err_handle must fail the wave");
+    assert!(err.to_string().contains("boom"));
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(150),
+        "must abort slow sibling immediately, took {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "slow sibling future must be dropped/aborted before collect returns"
+    );
 }

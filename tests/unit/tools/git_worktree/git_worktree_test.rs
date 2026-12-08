@@ -96,10 +96,12 @@ fn test_validate_branch_name_long() {
 #[test]
 fn test_validate_path_allows_workspace_relative_path() {
     // The default config (allowed_paths = ["./**"]) accepts a workspace
-    // relative worktree target — the tool's everyday usage.
+    // relative worktree target — the tool's everyday usage — while private
+    // `.selfware` paths remain blocked.
     let config = SafetyConfig::default();
     assert!(validate_path("feature-branch", Some(&config)).is_ok());
-    assert!(validate_path(".selfware/worktrees/x", Some(&config)).is_ok());
+    assert!(validate_path(".worktrees/x", Some(&config)).is_ok());
+    assert!(validate_path(".selfware/worktrees/x", Some(&config)).is_err());
 }
 
 #[test]
@@ -617,4 +619,98 @@ async fn test_enter_worktree_records_custom_path_and_prunes_it_when_stale() {
         "{paths:?}"
     );
     assert_eq!(paths.len(), 2, "main + second_wt");
+}
+
+#[test]
+fn test_parse_worktree_list_preserves_slashed_branch_names() {
+    let output = "\
+worktree /repo/main
+HEAD 111
+branch refs/heads/feature/foo/bar
+
+worktree /repo/remote
+HEAD 222
+branch refs/remotes/origin/release/v2.0
+";
+    let entries = parse_worktree_list(output);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].branch.as_deref(), Some("feature/foo/bar"));
+    assert_eq!(entries[1].branch.as_deref(), Some("release/v2.0"));
+}
+
+#[tokio::test]
+async fn test_default_worktree_base_is_searchable_and_exit_validates_path() {
+    crate::tools::file::reset_safety_config_for_tests();
+    let (_dir, base, root) = isolated_git_repo();
+    std::fs::write(
+        base.join("searchable.rs"),
+        "pub fn worktree_search_probe() {}\n",
+    )
+    .unwrap();
+    git_in(&base, &["add", "searchable.rs"]);
+    git_in(&base, &["commit", "-qm", "add searchable"]);
+
+    let enter = EnterWorktreeTool::with_safety_config(SafetyConfig::default());
+    let entered = workspace_root::scope(root.clone(), enter.execute(serde_json::json!({})))
+        .await
+        .expect("default enter_worktree must succeed");
+    let wt_path = PathBuf::from(entered["worktree_path"].as_str().unwrap());
+    assert!(
+        wt_path.starts_with(base.join(".worktrees")),
+        "default worktree must live under .worktrees, got: {}",
+        wt_path.display()
+    );
+    assert!(!crate::safety::source_context::discovery_root_is_private(
+        &wt_path
+    ));
+
+    // Broad search tools inside the default worktree must see the files with truncated == false.
+    let safety = SafetyConfig {
+        allowed_paths: vec!["/**".to_string()],
+        ..SafetyConfig::default()
+    };
+    let grep_out = workspace_root::scope(
+        root.clone(),
+        crate::tools::grep_search::GrepSearch::with_safety_config(safety.clone()).execute(
+            serde_json::json!({
+                "pattern": "worktree_search_probe",
+                "path": "."
+            }),
+        ),
+    )
+    .await
+    .expect("grep_search inside default worktree");
+    assert_eq!(grep_out["count"], 1, "{grep_out}");
+    assert_eq!(grep_out["truncated"], false, "{grep_out}");
+
+    // Mismatched `path` on exit_worktree must fail without exiting or removing the active worktree.
+    let exit = ExitWorktreeTool::new();
+    let wrong_exit = workspace_root::scope(
+        root.clone(),
+        exit.execute(serde_json::json!({
+            "path": "nonexistent_other_worktree",
+            "remove": true
+        })),
+    )
+    .await;
+    assert!(
+        wrong_exit.is_err(),
+        "mismatched exit_worktree path must fail"
+    );
+    assert_eq!(root.current_worktree().as_deref(), Some(wt_path.as_path()));
+    assert!(wt_path.exists(), "active worktree must remain on disk");
+
+    // Matching `path` exits and removes cleanly.
+    let ok_exit = workspace_root::scope(
+        root.clone(),
+        exit.execute(serde_json::json!({
+            "path": wt_path.to_string_lossy(),
+            "remove": true
+        })),
+    )
+    .await
+    .expect("matching exit_worktree path must succeed");
+    assert_eq!(ok_exit["removed"], true);
+    assert!(!wt_path.exists());
+    assert!(!root.is_in_worktree());
 }

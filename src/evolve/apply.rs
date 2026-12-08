@@ -420,10 +420,9 @@ async fn cargo_check_shadow(shadow_path: &Path, project_root: &Path) -> CompileG
     match wait_res {
         Ok(Ok(output)) if output.status.success() => CompileGate::Passed,
         Ok(Ok(output)) => {
-            let stderr: String = String::from_utf8_lossy(&output.stderr)
-                .chars()
-                .take(MAX_COMPILE_STDERR)
-                .collect();
+            let raw_stderr = String::from_utf8_lossy(&output.stderr);
+            let redacted = crate::safety::redact::redact_secrets(&raw_stderr);
+            let stderr: String = redacted.chars().take(MAX_COMPILE_STDERR).collect();
             CompileGate::Failed(RejectReason::CompileFailed(stderr))
         }
         Ok(Err(e)) => CompileGate::Unavailable(format!("compile gate cargo wait failed: {e}")),
@@ -882,8 +881,9 @@ where
     let Some(pipe) = pipe else { return };
     let mut lines = BufReader::new(pipe).lines();
     while let Ok(Some(line)) = lines.next_line().await {
+        let redacted = crate::safety::redact::redact_secrets(&line);
         if let Some(run) = reg.lock().await.get_mut(&rid) {
-            run.output.push_str(&line);
+            run.output.push_str(&redacted);
             run.output.push('\n');
             cap_run_output(&mut run.output);
         }

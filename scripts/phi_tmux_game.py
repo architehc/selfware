@@ -32,6 +32,7 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -98,6 +99,45 @@ class DebtBossState:
     status_label: str
     trust_state: str
     quests: List[str] = field(default_factory=list)
+    raw_hp: int = 0
+    obs_complete: bool = False
+    failed_runs: int = 0
+
+
+_MISSING = object()
+
+
+def _coerce_nonneg_int(value: Any, default: Optional[int] = 0) -> Optional[int]:
+    """Coerce a JSON counter to a non-negative integer without raising TypeError/ValueError.
+
+    Returns `default` when `value is _MISSING` (key omitted), and `None` when present
+    as JSON `null`, boolean, float, negative integer, or non-numeric string/container.
+    """
+    if value is _MISSING:
+        return default
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        s = value.strip()
+        if s.isdigit():
+            return int(s)
+        return None
+    return None
+
+
+def _coerce_positive_streak(value: Any, default: float = 1.0) -> Optional[float]:
+    if value is _MISSING:
+        return default
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        if math.isfinite(fval) and fval >= 1.0:
+            return fval
+        return None
+    return None
 
 
 def word_to_viseme(word: str) -> str:
@@ -272,7 +312,7 @@ def read_workspace_activity(workspace_root: Path, now_ms: Optional[int] = None) 
             continue
         agents.append(_summarize_capture(capture, now))
 
-    agents.sort(key=lambda row: int(row.get("recorded_at_ms", 0)), reverse=True)
+    agents.sort(key=lambda row: _coerce_nonneg_int(row.get("recorded_at_ms", _MISSING)) or 0, reverse=True)
     seen_agents = set()
     deduped = []
     for row in agents:
@@ -305,12 +345,15 @@ def read_workspace_activity(workspace_root: Path, now_ms: Optional[int] = None) 
 
 
 def _summarize_capture(capture: Dict[str, Any], now_ms: int) -> Dict[str, Any]:
-    recorded_at = int(capture.get("recorded_at_ms", 0))
-    age = max(0, now_ms - recorded_at)
-    phase = str(capture.get("phase", "running")).lower()
+    rec_ts = _coerce_nonneg_int(capture.get("recorded_at_ms", _MISSING))
+    recorded_at = rec_ts if rec_ts is not None else 0
+    age = max(0, now_ms - recorded_at) if rec_ts is not None else 0
+    phase_raw = capture.get("phase", "running")
+    phase = phase_raw.lower() if isinstance(phase_raw, str) else "incomplete"
     if phase not in ("running", "completed", "failed", "partial", "abandoned"):
         phase = "incomplete"
-    obs_truncated = bool(capture.get("observation_truncated", False))
+    obs_raw = capture.get("observation_truncated", False)
+    obs_truncated = obs_raw if isinstance(obs_raw, bool) else True
     ev = capture.get("evidence")
     status = "available"
     reason: Optional[str] = None
@@ -318,21 +361,50 @@ def _summarize_capture(capture: Dict[str, Any], now_ms: int) -> Dict[str, Any]:
     outstanding = unreviewed = untested = unknown_obl = passed = failed = 0
 
     if isinstance(ev, dict):
-        obs = ev.get("observations") if isinstance(ev.get("observations"), list) else []
+        malformed_evidence = not isinstance(obs_raw, bool)
+        if "observations" in ev and not isinstance(ev.get("observations"), list):
+            malformed_evidence = True
+            obs: List[Any] = []
+        else:
+            obs = ev.get("observations") if isinstance(ev.get("observations"), list) else []
         runs = [r for r in obs if isinstance(r, dict) and r.get("kind") in ("run_finished", "opaque_run")]
         passed = sum(1 for r in runs if r.get("outcome") == "Passed")
         failed = sum(1 for r in runs if r.get("outcome") == "Failed")
-        outstanding = int(ev.get("outstanding", 0))
-        unreviewed = int(ev.get("unreviewed_lines", 0))
-        untested = int(ev.get("untested_lines", 0))
-        unknown_obl = int(ev.get("unknown_size_obligations", 0))
-        unattributed = len(ev.get("unattributed", [])) if isinstance(ev.get("unattributed"), list) else 0
-        unrecorded = int(ev.get("possible_unrecorded_mutations", 0))
-        if unknown_obl > 0 or unattributed > 0 or unrecorded > 0 or obs_truncated or len(runs) != passed + failed:
+
+        raw_outstanding = _coerce_nonneg_int(ev.get("outstanding", _MISSING))
+        raw_unreviewed = _coerce_nonneg_int(ev.get("unreviewed_lines", _MISSING))
+        raw_untested = _coerce_nonneg_int(ev.get("untested_lines", _MISSING))
+        raw_unknown_obl = _coerce_nonneg_int(ev.get("unknown_size_obligations", _MISSING))
+        raw_unrecorded = _coerce_nonneg_int(ev.get("possible_unrecorded_mutations", _MISSING))
+        if any(
+            v is None
+            for v in (raw_outstanding, raw_unreviewed, raw_untested, raw_unknown_obl, raw_unrecorded)
+        ):
+            malformed_evidence = True
+        outstanding = raw_outstanding or 0
+        unreviewed = raw_unreviewed or 0
+        untested = raw_untested or 0
+        unknown_obl = raw_unknown_obl or 0
+        unrecorded = raw_unrecorded or 0
+
+        if "unattributed" in ev and not isinstance(ev.get("unattributed"), list):
+            malformed_evidence = True
+            unattributed = 0
+        else:
+            unattributed = len(ev.get("unattributed", [])) if isinstance(ev.get("unattributed"), list) else 0
+
+        if (
+            malformed_evidence
+            or unknown_obl > 0
+            or unattributed > 0
+            or unrecorded > 0
+            or obs_truncated
+            or len(runs) != passed + failed
+        ):
             status = "incomplete"
             reason = "uncertain_evidence"
         latest_run = None
-        if not obs_truncated and runs:
+        if not obs_truncated and not malformed_evidence and runs:
             last_out = runs[-1].get("outcome")
             if last_out == "Passed":
                 latest_run = "passed"
@@ -355,10 +427,13 @@ def _summarize_capture(capture: Dict[str, Any], now_ms: int) -> Dict[str, Any]:
         status = "incomplete"
         reason = "evidence_unavailable"
 
-    if age > STALE_MS:
+    if rec_ts is None:
+        status = "incomplete"
+        reason = "uncertain_evidence"
+    elif age > STALE_MS:
         status = "stale"
         reason = "capture_expired"
-    if recorded_at > now_ms + 5000:
+    elif recorded_at > now_ms + 5000:
         status = "incomplete"
         reason = "capture_in_future"
 
@@ -369,7 +444,9 @@ def _summarize_capture(capture: Dict[str, Any], now_ms: int) -> Dict[str, Any]:
         unreviewed_lines=unreviewed,
         untested_lines=untested,
         outstanding=outstanding,
-        unknown_obligations=unknown_obl,
+        unknown_obligations=unknown_obl
+        + (evidence_summary.get("unattributed_mutations", 0) if evidence_summary else 0)
+        + (evidence_summary.get("possible_unrecorded_mutations", 0) if evidence_summary else 0),
         latest_run=evidence_summary.get("latest_run") if evidence_summary else None,
     )
     debt_lines = max(unreviewed, untested)
@@ -424,30 +501,39 @@ def compute_debt_boss_state(
     peak_hp: int = 0,
     xp: int = 0,
     streak: float = 1.0,
+    prev_raw_hp: Optional[int] = None,
 ) -> DebtBossState:
     """Compute gamified Debt Boss HP & quests from real workspace activity."""
+    safe_peak_hp = _coerce_nonneg_int(peak_hp) or 0
+    safe_xp = _coerce_nonneg_int(xp) or 0
+    safe_streak = _coerce_positive_streak(streak) or 1.0
     status = activity.get("status", "unavailable")
     agents = [a for a in activity.get("agents", []) if isinstance(a, dict) and a.get("status") != "stale"]
 
     if status == "unavailable" or not agents:
         reason = activity.get("reason") or "no_capture"
+        prefix = "OBSERVATION INCOMPLETE" if status == "incomplete" else "OBSERVATION ABSENT"
         return DebtBossState(
             boss_name="Dormant Fog (No Live Agent Captures)",
             current_hp=0,
-            max_hp=max(100, peak_hp),
+            max_hp=max(100, safe_peak_hp),
             debt_ratio=0.0,
-            level=max(1, 1 + xp // 100),
-            xp=xp,
-            streak=streak,
-            status_label=f"OBSERVATION ABSENT ({reason}) — NOT VERIFIED",
+            level=max(1, 1 + safe_xp // 100),
+            xp=safe_xp,
+            streak=safe_streak,
+            status_label=f"{prefix} ({reason}) — NOT VERIFIED",
             trust_state="observed_signals",
             quests=[
                 "Press [r] to probe workspace gates & status",
                 "Press [h] to launch a Debt Slayer training drill",
                 "Press [c] to chat with Phi Fox Bot",
             ],
+            raw_hp=0,
+            obs_complete=False,
+            failed_runs=0,
         )
 
+    obs_complete = status == "available"
     unreviewed = 0
     untested = 0
     outstanding = 0
@@ -459,16 +545,58 @@ def compute_debt_boss_state(
     for agent in agents:
         if agent.get("phase") == "running":
             running += 1
+        agent_status = agent.get("status", "available")
+        if agent_status != "available":
+            obs_complete = False
         ev = agent.get("evidence")
         if isinstance(ev, dict):
-            unreviewed += int(ev.get("unreviewed_lines", 0))
-            untested += int(ev.get("untested_lines", 0))
-            outstanding += int(ev.get("outstanding", 0))
-            failed_runs += int(ev.get("failed_runs", 0))
-            unknown_runs += int(ev.get("unknown_runs", 0))
-            unknown_obl += int(ev.get("unknown_size_obligations", 0)) + int(ev.get("unattributed_mutations", 0))
+            ev_unrev = _coerce_nonneg_int(ev.get("unreviewed_lines", _MISSING))
+            ev_untest = _coerce_nonneg_int(ev.get("untested_lines", _MISSING))
+            ev_outst = _coerce_nonneg_int(ev.get("outstanding", _MISSING))
+            ev_failed = _coerce_nonneg_int(ev.get("failed_runs", _MISSING))
+            ev_unk_runs = _coerce_nonneg_int(ev.get("unknown_runs", _MISSING))
+            ev_unrec = _coerce_nonneg_int(ev.get("possible_unrecorded_mutations", _MISSING))
+            ev_unk_size = _coerce_nonneg_int(ev.get("unknown_size_obligations", _MISSING))
+            ev_unattr = _coerce_nonneg_int(ev.get("unattributed_mutations", _MISSING))
+            ev_obs_runs = _coerce_nonneg_int(ev.get("observed_runs", _MISSING))
+            ev_pass_runs = _coerce_nonneg_int(ev.get("passed_runs", _MISSING))
+            ev_malformed = any(
+                v is None
+                for v in (
+                    ev_unrev,
+                    ev_untest,
+                    ev_outst,
+                    ev_failed,
+                    ev_unk_runs,
+                    ev_unrec,
+                    ev_unk_size,
+                    ev_unattr,
+                    ev_obs_runs,
+                    ev_pass_runs,
+                )
+            )
+            if ev_malformed:
+                obs_complete = False
+
+            unreviewed += ev_unrev or 0
+            untested += ev_untest or 0
+            outstanding += ev_outst or 0
+            failed_runs += ev_failed or 0
+            agent_unknown_runs = ev_unk_runs or 0
+            unrecorded = ev_unrec or 0
+            if unrecorded > 0:
+                obs_complete = False
+            agent_unknown_obl = (ev_unk_size or 0) + (ev_unattr or 0) + unrecorded
+            if (agent_status != "available" or ev_malformed) and agent_unknown_obl == 0 and agent_unknown_runs == 0:
+                agent_unknown_obl = 1
+            unknown_runs += agent_unknown_runs
+            unknown_obl += agent_unknown_obl
         else:
+            obs_complete = False
             unknown_obl += 1
+
+    if not obs_complete and unknown_obl == 0 and unknown_runs == 0:
+        unknown_obl += 1
 
     raw_hp = (
         unreviewed * 1
@@ -478,18 +606,23 @@ def compute_debt_boss_state(
         + unknown_runs * 20
         + unknown_obl * 40
     )
-    max_hp = max(100, peak_hp, raw_hp)
-    cleared = max(0, max_hp - raw_hp)
-    new_xp = xp + cleared
-    new_streak = round(min(3.0, 1.0 + (cleared / 100.0) * 0.25), 2) if raw_hp < max_hp else streak
+    max_hp = max(100, safe_peak_hp, raw_hp)
+    coerced_prev_raw = _coerce_nonneg_int(prev_raw_hp, default=None) if prev_raw_hp is not None else None
+    cleared = max(0, coerced_prev_raw - raw_hp) if (obs_complete and coerced_prev_raw is not None) else 0
+    new_xp = safe_xp + cleared
+    new_streak = (
+        round(min(3.0, max(safe_streak, 1.0 + (cleared / 100.0) * 0.25)), 2)
+        if cleared > 0
+        else safe_streak
+    )
 
     quests: List[str] = []
     if failed_runs > 0:
         boss_name = "Regression Hydra (Failing Command Runs)"
         quests.append(f"Slay {failed_runs} failing command run(s) (+{failed_runs * 50} XP)")
-    elif unknown_obl > 0 or unknown_runs > 0:
+    elif unknown_obl > 0 or unknown_runs > 0 or not obs_complete:
         boss_name = "Phantom Specter (Unbounded / Uncertain Mutations)"
-        quests.append(f"Audit {unknown_obl + unknown_runs} uncertain mutation(s) (+40 XP)")
+        quests.append(f"Audit {max(1, unknown_obl + unknown_runs)} uncertain mutation(s) (+40 XP)")
     elif unreviewed > 0 or untested > 0:
         boss_name = "Boilerplate Golem (Unreviewed & Untested Diff)"
         if unreviewed > 0:
@@ -503,9 +636,10 @@ def compute_debt_boss_state(
         boss_name = "Arena Clear (0 Observed Debt Obligations)"
         quests.append("All observed agent obligations cleared — ready for next mission")
 
+    status_suffix = "" if obs_complete else " · INCOMPLETE"
     status_label = (
         f"{len(agents)} agent(s) observed ({running} running) · "
-        f"failed={failed_runs} · unreviewed={unreviewed} · untested={untested}"
+        f"failed={failed_runs} · unreviewed={unreviewed} · untested={untested}{status_suffix}"
     )
 
     return DebtBossState(
@@ -519,6 +653,9 @@ def compute_debt_boss_state(
         status_label=status_label,
         trust_state="observed_signals",
         quests=quests,
+        raw_hp=raw_hp,
+        obs_complete=obs_complete,
+        failed_runs=failed_runs,
     )
 
 
@@ -603,23 +740,36 @@ def recompute_profile_achievements(
     drained_hp: int = 0,
     cleared_failing_run: bool = False,
 ) -> Dict[str, Any]:
-    profile["best_streak"] = round(max(float(profile.get("best_streak", 1.0)), current_streak), 2)
-    profile["level"] = max(1, 1 + int(profile.get("xp", 0)) // 100)
-    unlocked: List[str] = list(profile.get("achievements") or [])
+    prev_best = _coerce_positive_streak(profile.get("best_streak", _MISSING)) or 1.0
+    safe_curr_streak = _coerce_positive_streak(current_streak) or 1.0
+    xp_val = _coerce_nonneg_int(profile.get("xp", _MISSING)) or 0
+    citations_val = _coerce_nonneg_int(profile.get("citations_inspected", _MISSING)) or 0
+    drills_val = _coerce_nonneg_int(profile.get("drills_completed", _MISSING)) or 0
+    bosses_val = _coerce_nonneg_int(profile.get("bosses_slain", _MISSING)) or 0
+    safe_drained = _coerce_nonneg_int(drained_hp) or 0
+
+    profile["xp"] = xp_val
+    profile["citations_inspected"] = citations_val
+    profile["drills_completed"] = drills_val
+    profile["bosses_slain"] = bosses_val
+    profile["best_streak"] = round(max(prev_best, safe_curr_streak), 2)
+    profile["level"] = max(1, 1 + xp_val // 100)
+    raw_ach = profile.get("achievements")
+    unlocked: List[str] = [a for a in raw_ach if isinstance(a, str)] if isinstance(raw_ach, list) else []
 
     def _unlock(ach_id: str) -> None:
         if ach_id not in unlocked:
             unlocked.append(ach_id)
 
-    if int(profile.get("citations_inspected", 0)) >= 1:
+    if citations_val >= 1:
         _unlock("first_laser_lock")
-    if drained_hp >= 100 or int(profile.get("xp", 0)) >= 100:
+    if safe_drained >= 100 or xp_val >= 100:
         _unlock("debt_slayer_i")
     if cleared_failing_run:
         _unlock("hydra_hunter")
-    if float(profile.get("best_streak", 1.0)) >= 1.61:
+    if float(profile["best_streak"]) >= 1.61:
         _unlock("golden_spiral")
-    if int(profile.get("drills_completed", 0)) >= 3:
+    if drills_val >= 3:
         _unlock("drill_master")
 
     profile["achievements"] = unlocked
@@ -660,7 +810,21 @@ def load_arena_profile(workspace_root: Path) -> Dict[str, Any]:
         if not isinstance(parsed, dict) or parsed.get("schema_version") != 1:
             return default_arena_profile()
         base = default_arena_profile()
-        base.update(parsed)
+        for int_key in ("xp", "level", "bosses_slain", "drills_completed", "citations_inspected"):
+            coerced = _coerce_nonneg_int(parsed.get(int_key, _MISSING), default=base[int_key])
+            if coerced is None:
+                return default_arena_profile()
+            base[int_key] = coerced
+        streak_val = _coerce_positive_streak(parsed.get("best_streak", _MISSING), default=1.0)
+        if streak_val is None:
+            return default_arena_profile()
+        base["best_streak"] = round(streak_val, 2)
+        if "achievements" in parsed:
+            ach = parsed.get("achievements")
+            if not isinstance(ach, list) or any(not isinstance(item, str) for item in ach):
+                return default_arena_profile()
+            base["achievements"] = list(ach)
+        base["level"] = max(1, 1 + base["xp"] // 100)
         return base
     except Exception:
         return default_arena_profile()
@@ -824,6 +988,156 @@ def inspect_citation_preview(workspace_root: Path, citation: str) -> Optional[st
     return None
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
+
+
+def _char_display_width(ch: str) -> int:
+    code = ord(ch)
+    if code < 32 or (0x7F <= code < 0xA0):
+        return 0
+    if ch in ("\u200d", "\ufe0e", "\ufe0f") or unicodedata.combining(ch):
+        return 0
+    if 0x1F300 <= code <= 0x1FAFF or code == 0x2694:
+        return 2
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def visible_display_width(text: str) -> int:
+    stripped = _ANSI_ESCAPE_RE.sub("", text).replace("\r", "")
+    return sum(_char_display_width(ch) for ch in stripped)
+
+
+def clamp_ansi_line(line: str, max_cols: int) -> str:
+    """Clamp an ANSI-styled line to `max_cols` terminal display columns without splitting escapes."""
+    if max_cols <= 0:
+        return ""
+    clean = line.replace("\r", "").replace("\ufe0f", "")
+    out: List[str] = []
+    cols = 0
+    idx = 0
+    n = len(clean)
+    saw_ansi = False
+    truncated = False
+
+    while idx < n:
+        if clean[idx] == "\x1b":
+            m = _ANSI_ESCAPE_RE.match(clean, idx)
+            if m:
+                out.append(m.group(0))
+                saw_ansi = True
+                idx = m.end()
+                continue
+            idx += 1
+            continue
+
+        ch = clean[idx]
+        w = _char_display_width(ch)
+        if cols + w > max_cols:
+            truncated = True
+            break
+        out.append(ch)
+        cols += w
+        idx += 1
+
+    result = "".join(out)
+    if truncated and saw_ansi and not result.endswith("\033[0m"):
+        result += "\033[0m"
+    return result
+
+
+def detect_pane_size(default_cols: int = 76, default_rows: int = 28) -> Tuple[int, int]:
+    """Query live terminal / tmux pane dimensions with safe fallback."""
+    try:
+        sz = shutil.get_terminal_size((default_cols, default_rows))
+        return max(20, int(sz.columns)), max(10, int(sz.lines))
+    except Exception:
+        return default_cols, default_rows
+
+
+def read_terminal_key(fd: int, esc_timeout: float = 0.025) -> str:
+    """Read one logical key or complete CSI/SS3 escape sequence from raw/cbreak `fd`."""
+    try:
+        first = os.read(fd, 1)
+    except OSError:
+        return ""
+    if not first:
+        return ""
+
+    b0 = first[0]
+    if b0 == 0x1B:
+        rlist, _, _ = select.select([fd], [], [], esc_timeout)
+        if not rlist:
+            return "\x1b"
+        try:
+            second = os.read(fd, 1)
+        except OSError:
+            return "\x1b"
+        if not second:
+            return "\x1b"
+        seq = bytearray(first + second)
+        if second == b"[":
+            # CSI sequence: read parameter/intermediate bytes until final byte 0x40..0x7E
+            for _ in range(16):
+                r_more, _, _ = select.select([fd], [], [], esc_timeout)
+                if not r_more:
+                    break
+                nxt = os.read(fd, 1)
+                if not nxt:
+                    break
+                seq.extend(nxt)
+                if 0x40 <= nxt[0] <= 0x7E:
+                    break
+            final_ch = chr(seq[-1])
+            if final_ch == "A":
+                return "UP"
+            if final_ch == "B":
+                return "DOWN"
+            if final_ch == "C":
+                return "RIGHT"
+            if final_ch == "D":
+                return "LEFT"
+            return f"CSI:{seq[2:].decode('latin1', errors='ignore')}"
+        if second == b"O":
+            r_more, _, _ = select.select([fd], [], [], esc_timeout)
+            if r_more:
+                nxt = os.read(fd, 1)
+                if nxt:
+                    seq.extend(nxt)
+                    final_ch = chr(nxt[0])
+                    if final_ch == "A":
+                        return "UP"
+                    if final_ch == "B":
+                        return "DOWN"
+                    if final_ch == "C":
+                        return "RIGHT"
+                    if final_ch == "D":
+                        return "LEFT"
+            return f"SS3:{seq[2:].decode('latin1', errors='ignore')}"
+        return f"ALT:{second.decode('utf-8', errors='ignore')}"
+
+    # Reassemble multi-byte UTF-8 codepoints cleanly
+    needed = 0
+    if (b0 & 0xE0) == 0xC0:
+        needed = 1
+    elif (b0 & 0xF0) == 0xE0:
+        needed = 2
+    elif (b0 & 0xF8) == 0xF0:
+        needed = 3
+
+    buf = bytearray(first)
+    for _ in range(needed):
+        r_more, _, _ = select.select([fd], [], [], 0.01)
+        if not r_more:
+            break
+        nxt = os.read(fd, 1)
+        if not nxt:
+            break
+        buf.extend(nxt)
+    return buf.decode("utf-8", errors="ignore")
+
+
 def render_cockpit_frame(
     *,
     workspace_root: Path,
@@ -840,6 +1154,7 @@ def render_cockpit_frame(
     achievements: Optional[List[str]] = None,
     code_preview: Optional[str] = None,
     width: int = 76,
+    max_rows: Optional[int] = None,
 ) -> str:
     """Render a complete, flicker-free ANSI frame for the tmux Phi Fox HUD pane."""
     bold = "\033[1m"
@@ -849,12 +1164,23 @@ def render_cockpit_frame(
     emerald = "\033[38;5;114m"
     reset = "\033[0m"
 
-    rule = "─" * max(40, width - 2)
+    effective_width = max(20, width)
+    inner_cols = effective_width - 2
+    rule = "─" * inner_cols
     lines: List[str] = []
     lines.append(f"{gold}╭{rule}╮{reset}")
-    title = " φ SELFWARE · PHI FOX TMUX COCKPIT & DEBT SLAYER "
+    full_title = " φ SELFWARE · PHI FOX TMUX COCKPIT & DEBT SLAYER"
+    short_title = " φ PHI FOX COCKPIT"
     badge = f"[TRUST: {boss.trust_state.upper()}]"
-    lines.append(f"{gold}│{reset}{bold}{title}{reset}{cyan}{badge:>24}{reset} {gold}│{reset}")
+    title = full_title if visible_display_width(full_title) + len(badge) + 1 <= inner_cols else short_title
+    avail_badge = inner_cols - visible_display_width(title) - 1
+    if avail_badge >= len(badge):
+        pad = " " * (avail_badge - len(badge))
+        lines.append(f"{gold}│{reset}{bold}{title}{reset} {pad}{cyan}{badge}{reset}{gold}│{reset}")
+    else:
+        trimmed_header = clamp_ansi_line(f"{title} {badge}", inner_cols)
+        rem = max(0, inner_cols - visible_display_width(trimmed_header))
+        lines.append(f"{gold}│{reset}{bold}{trimmed_header}{reset}{' ' * rem}{gold}│{reset}")
     lines.append(f"{gold}├{rule}┤{reset}")
 
     for sprite_line in render_fox_sprite(
@@ -866,12 +1192,13 @@ def render_cockpit_frame(
     ):
         lines.append(f"  {sprite_line}")
 
+    hp_bar_width = max(10, min(24, effective_width - 28))
     lines.append(f"{gold}├{rule}┤{reset}")
     lines.append(
         f"  {bold}⚔ BOSS:{reset} {boss.boss_name[:52]} "
         f"{emerald}Lv.{boss.level} · {boss.xp} XP ({boss.streak:.2f}x φ){reset}"
     )
-    lines.append(f"  {bold}♥ DEBT:{reset} {render_hp_bar(boss.current_hp, boss.max_hp)}")
+    lines.append(f"  {bold}♥ DEBT:{reset} {render_hp_bar(boss.current_hp, boss.max_hp, width=hp_bar_width)}")
     lines.append(f"  {dim}📡 {boss.status_label}{reset}")
     badge_str = (
         " · ".join(ACHIEVEMENT_TITLES.get(a, a) for a in (achievements or []))
@@ -919,7 +1246,11 @@ def render_cockpit_frame(
             f"{gold}[g]{reset} GodMode  {gold}[c]{reset} Chat  {gold}[o]{reset} Open  {gold}[q]{reset} Quit"
         )
     lines.append(f"{gold}╰{rule}╯{reset}")
-    return "\n".join(lines)
+
+    clamped = [clamp_ansi_line(line, effective_width) for line in lines]
+    if max_rows is not None and max_rows >= 8 and len(clamped) > max_rows:
+        clamped = clamped[: max_rows - 2] + clamped[-2:]
+    return "\n".join(clamped)
 
 
 def query_phi_bot_server(
@@ -1055,11 +1386,13 @@ class PhiTmuxArenaApp:
         self.code_preview: Optional[str] = None
         self.profile = load_arena_profile(workspace_root)
         self.peak_hp = 100
+        self.prev_raw_hp: Optional[int] = None
+        self.prev_failed_runs: int = 0
         self.drill_damage = 0
         self.drill_seed = 0
         self.active_drill: Optional[Dict[str, Any]] = None
-        self.xp = int(self.profile.get("xp", 0))
-        self.streak = float(self.profile.get("best_streak", 1.0))
+        self.xp = _coerce_nonneg_int(self.profile.get("xp", _MISSING)) or 0
+        self.streak = _coerce_positive_streak(self.profile.get("best_streak", _MISSING)) or 1.0
         self.chat_turns: List[Dict[str, str]] = []
         self.viseme_queue: List[Tuple[str, str]] = []
         self.input_buffer: Optional[str] = None
@@ -1071,32 +1404,48 @@ class PhiTmuxArenaApp:
         self.last_poll = 0.0
 
     def refresh(self, now_ms: Optional[int] = None) -> None:
-        prev_hp = self.boss.current_hp
+        prev_raw = self.prev_raw_hp
+        prev_failed = self.prev_failed_runs
         self.activity = read_workspace_activity(self.workspace_root, now_ms=now_ms)
         self.boss = compute_debt_boss_state(
             self.activity,
             peak_hp=self.peak_hp,
             xp=self.xp,
             streak=self.streak,
+            prev_raw_hp=prev_raw,
         )
         if self.drill_damage > 0 and self.boss.current_hp > 0:
             self.boss.current_hp = max(0, self.boss.current_hp - self.drill_damage)
             self.boss.debt_ratio = min(1.0, self.boss.current_hp / float(max(1, self.boss.max_hp)))
 
-        self.peak_hp = max(self.peak_hp, self.boss.current_hp)
+        self.peak_hp = max(self.peak_hp, self.boss.raw_hp)
         self.xp = max(self.xp, self.boss.xp)
         self.streak = max(self.streak, self.boss.streak)
         self.boss.xp = self.xp
         self.boss.level = max(1, 1 + self.xp // 100)
         self.boss.streak = self.streak
 
-        if prev_hp > self.boss.current_hp:
-            drained = prev_hp - self.boss.current_hp
-            self.profile["xp"] = self.xp
-            if self.boss.current_hp == 0:
-                self.profile["bosses_slain"] = int(self.profile.get("bosses_slain", 0)) + 1
-            recompute_profile_achievements(self.profile, self.streak, drained_hp=drained)
-            save_arena_profile(self.workspace_root, self.profile)
+        if self.boss.obs_complete:
+            if prev_raw is not None and prev_raw > self.boss.raw_hp:
+                drained = prev_raw - self.boss.raw_hp
+                self.profile["xp"] = self.xp
+                if self.boss.raw_hp == 0:
+                    self.profile["bosses_slain"] = (
+                        _coerce_nonneg_int(self.profile.get("bosses_slain", _MISSING)) or 0
+                    ) + 1
+                cleared_failing = prev_failed > 0 and self.boss.failed_runs == 0
+                recompute_profile_achievements(
+                    self.profile,
+                    self.streak,
+                    drained_hp=drained,
+                    cleared_failing_run=cleared_failing,
+                )
+                save_arena_profile(self.workspace_root, self.profile)
+            self.prev_raw_hp = self.boss.raw_hp
+            self.prev_failed_runs = self.boss.failed_runs
+        else:
+            self.prev_raw_hp = None
+            self.prev_failed_runs = 0
 
         agents = [a for a in self.activity.get("agents", []) if isinstance(a, dict) and a.get("status") != "stale"]
         if agents:
@@ -1110,7 +1459,9 @@ class PhiTmuxArenaApp:
         if citation:
             self.laser_target = citation
             self.code_preview = inspect_citation_preview(self.workspace_root, citation)
-            self.profile["citations_inspected"] = int(self.profile.get("citations_inspected", 0)) + 1
+            self.profile["citations_inspected"] = (
+                _coerce_nonneg_int(self.profile.get("citations_inspected", _MISSING)) or 0
+            ) + 1
             recompute_profile_achievements(self.profile, self.streak)
             save_arena_profile(self.workspace_root, self.profile)
         self.viseme_queue = text_to_viseme_frames(reply, max_frames=20)
@@ -1134,8 +1485,10 @@ class PhiTmuxArenaApp:
             self.xp += 35
             self.streak = round(min(3.0, self.streak + 0.25), 2)
             self.profile["xp"] = self.xp
-            self.profile["drills_completed"] = int(self.profile.get("drills_completed", 0)) + 1
-            recompute_profile_achievements(self.profile, self.streak, drained_hp=50)
+            self.profile["drills_completed"] = (
+                _coerce_nonneg_int(self.profile.get("drills_completed", _MISSING)) or 0
+            ) + 1
+            recompute_profile_achievements(self.profile, self.streak, drained_hp=0)
             save_arena_profile(self.workspace_root, self.profile)
             self.refresh()
             msg = (
@@ -1213,7 +1566,11 @@ class PhiTmuxArenaApp:
             "citation": landmark,
         }
 
-    def step_frame(self) -> str:
+    def step_frame(
+        self,
+        width: Optional[int] = None,
+        max_rows: Optional[int] = None,
+    ) -> str:
         now = time.time()
         if now - self.last_poll >= 1.5 or not self.activity:
             self.refresh()
@@ -1236,6 +1593,8 @@ class PhiTmuxArenaApp:
             active_drill=self.active_drill,
             achievements=self.profile.get("achievements", []),
             code_preview=self.code_preview,
+            width=width if width is not None else 76,
+            max_rows=max_rows,
         )
 
 
@@ -1307,7 +1666,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.once or not sys.stdin.isatty():
-        print(app.step_frame())
+        if sys.stdout.isatty():
+            once_cols, once_rows = detect_pane_size()
+            print(app.step_frame(width=max(20, once_cols - 1), max_rows=once_rows))
+        else:
+            print(app.step_frame())
         return 0
 
     import termios
@@ -1321,14 +1684,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         sys.stdout.flush()
         interval = 1.0 / app.fps
         while True:
-            frame = app.step_frame()
-            sys.stdout.write("\033[H" + frame + "\033[J\n")
+            pane_cols, pane_rows = detect_pane_size()
+            # Reserve 1 column from right edge to prevent terminal auto-margin wrap bounce
+            frame = app.step_frame(width=max(20, pane_cols - 1), max_rows=pane_rows)
+            rendered = "\033[K\n".join(frame.split("\n"))
+            sys.stdout.write("\033[?2026h\033[H" + rendered + "\033[K\033[J\033[?2026l")
             sys.stdout.flush()
 
-            rlist, _, _ = select.select([sys.stdin], [], [], interval)
+            rlist, _, _ = select.select([fd], [], [], interval)
             if not rlist:
                 continue
-            ch = sys.stdin.read(1)
+            ch = read_terminal_key(fd)
+            if not ch:
+                continue
             if app.input_buffer is not None:
                 if ch in ("\n", "\r"):
                     prompt = app.input_buffer.strip()
@@ -1339,7 +1707,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     app.input_buffer = None
                 elif ch in ("\x7f", "\b"):
                     app.input_buffer = app.input_buffer[:-1]
-                elif ch.isprintable():
+                elif len(ch) == 1 and ch.isprintable():
                     app.input_buffer += ch
                 continue
 
@@ -1373,7 +1741,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 app.input_buffer = ""
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-        sys.stdout.write("\033[?25h\n")
+        sys.stdout.write("\033[?2026l\033[?25h\n")
         sys.stdout.flush()
     return 0
 

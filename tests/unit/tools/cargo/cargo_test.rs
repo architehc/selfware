@@ -377,6 +377,14 @@ fn test_cargo_test_output_struct() {
         stdout: "output".to_string(),
         stderr: "".to_string(),
         exit_code: Some(0),
+        truncated: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        stdout_total_chars: 6,
+        stderr_total_chars: 0,
+        stdout_omitted_chars: 0,
+        stderr_omitted_chars: 0,
+        stream_capture_truncated: false,
     };
     assert!(output.success);
     assert_eq!(output.summary.total, 6);
@@ -394,6 +402,13 @@ fn test_cargo_check_output_struct() {
         warning_count: 0,
         output: "".to_string(),
         exit_code: Some(0),
+        truncated: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        output_truncated: false,
+        output_total_chars: 0,
+        output_omitted_chars: 0,
+        stream_capture_truncated: false,
     };
     assert!(output.success);
     assert!(output.first_error.is_none());
@@ -409,6 +424,14 @@ fn test_cargo_clippy_output_struct() {
         error_count: 0,
         warning_count: 0,
         output: "".to_string(),
+        exit_code: Some(0),
+        truncated: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        output_truncated: false,
+        output_total_chars: 0,
+        output_omitted_chars: 0,
+        stream_capture_truncated: false,
     };
     assert!(output.success);
     assert_eq!(output.fixable, 0);
@@ -704,6 +727,14 @@ fn test_cargo_test_output_with_failures() {
         stdout: "test output".to_string(),
         stderr: "".to_string(),
         exit_code: Some(101),
+        truncated: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        stdout_total_chars: 11,
+        stderr_total_chars: 0,
+        stdout_omitted_chars: 0,
+        stderr_omitted_chars: 0,
+        stream_capture_truncated: false,
     };
 
     assert!(!output.success);
@@ -737,6 +768,13 @@ fn test_cargo_check_output_with_errors() {
         warning_count: 0,
         output: "error output".to_string(),
         exit_code: Some(101),
+        truncated: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        output_truncated: false,
+        output_total_chars: 12,
+        output_omitted_chars: 0,
+        stream_capture_truncated: false,
     };
 
     assert!(!output.success);
@@ -766,6 +804,14 @@ fn test_cargo_clippy_output_with_lints() {
         error_count: 0,
         warning_count: 1,
         output: "clippy output".to_string(),
+        exit_code: Some(0),
+        truncated: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        output_truncated: false,
+        output_total_chars: 13,
+        output_omitted_chars: 0,
+        stream_capture_truncated: false,
     };
 
     assert!(output.success);
@@ -872,6 +918,14 @@ fn no_tests_ran_serializes_for_the_dispatcher() {
         stdout: String::new(),
         stderr: String::new(),
         exit_code: Some(0),
+        truncated: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        stdout_total_chars: 0,
+        stderr_total_chars: 0,
+        stdout_omitted_chars: 0,
+        stderr_omitted_chars: 0,
+        stream_capture_truncated: false,
     };
     let value = serde_json::to_value(&output).unwrap();
     assert_eq!(value["success"], false);
@@ -1004,4 +1058,78 @@ async fn verification_gate_cargo_checks_are_not_run_without_a_manifest() {
     let result = crate::testing::verification::cargo_not_applicable_for_tests(ws.path());
     assert!(result.not_run && result.passed, "{result:?}");
     assert!(result.output.contains("no Cargo.toml"), "{}", result.output);
+}
+
+#[test]
+fn cargo_head_tail_truncation_preserves_tail_failures_and_marks_truncated() {
+    let mut verbose_stdout = String::from("running 400 tests\n");
+    for idx in 0..400 {
+        verbose_stdout.push_str(&format!("test module::long_test_case_{idx:03} ... ok\n"));
+    }
+    verbose_stdout.push_str(
+        "\nfailures:\n\n---- module::tail_failure stdout ----\nthread 'module::tail_failure' panicked at 'assertion failed: tail error preserved'\n\ntest result: FAILED. 399 passed; 1 failed; 0 ignored\n",
+    );
+    assert!(verbose_stdout.chars().count() > MAX_CARGO_TEST_STDOUT_CHARS);
+
+    let bounded = crate::tools::truncate_chars_head_tail(
+        &verbose_stdout,
+        MAX_CARGO_TEST_STDOUT_CHARS,
+        verbose_stdout.len() as u64,
+        false,
+    );
+    assert!(bounded.truncated);
+    assert!(bounded.omitted_chars > 0);
+    assert_eq!(bounded.total_chars, verbose_stdout.chars().count());
+    assert!(
+        bounded.text.contains("running 400 tests"),
+        "head context must survive: {}",
+        bounded.text
+    );
+    assert!(
+        bounded
+            .text
+            .contains("test result: FAILED. 399 passed; 1 failed; 0 ignored"),
+        "tail summary must survive: {}",
+        bounded.text
+    );
+    assert!(
+        bounded.text.contains("tail error preserved"),
+        "tail panic failure must survive: {}",
+        bounded.text
+    );
+}
+
+#[test]
+fn cargo_fmt_captures_stdout_diffs_and_reports_truncation() {
+    let stdout_diff = format!(
+        "Diff in /workspace/src/lib.rs at line 1:\n{}\n-bad_indent();\n+    good_indent();\n",
+        " context line\n".repeat(1500)
+    );
+    let stderr_warn = b"Warning: unknown config key\n";
+    let bounded = bound_cargo_fmt_output(
+        stdout_diff.as_bytes(),
+        stderr_warn,
+        stdout_diff.len() as u64,
+        stderr_warn.len() as u64,
+        false,
+        false,
+        MAX_CARGO_FMT_DIFF_CHARS,
+    );
+    assert!(bounded.truncated);
+    assert!(bounded.omitted_chars > 0);
+    assert!(
+        bounded.text.contains("Diff in /workspace/src/lib.rs"),
+        "rustfmt --check stdout diff header must be captured: {}",
+        bounded.text
+    );
+    assert!(
+        bounded.text.contains("+    good_indent();"),
+        "tail diff lines must survive: {}",
+        bounded.text
+    );
+    assert!(
+        bounded.text.contains("Warning: unknown config key"),
+        "stderr warning at tail must also survive: {}",
+        bounded.text
+    );
 }

@@ -46,7 +46,11 @@ pub(crate) const MAX_LOCALIZE_QUERY_UNIQUE_TERMS: usize = 1024;
 /// Recent-history output is only a ranking hint, so discard it rather than
 /// allowing an adversarial git history to allocate without bound.
 const MAX_RECENT_GIT_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_RECENT_GIT_COMMITS: &str = "1000";
+const MAX_RECENT_GIT_COMMITS: usize = 1000;
+const GIT_COMMIT_SENTINEL: &str = "\x01__SELFWARE_COMMIT_SENTINEL__\x01";
+/// Default maximum candidates returned by [`localize_issue_sync`] and
+/// [`localize_issue_with_census_sync`].
+pub(crate) const DEFAULT_LOCALIZE_CANDIDATES: usize = 10;
 
 #[derive(Debug, Clone, Copy)]
 struct LocalizationLimits {
@@ -87,6 +91,7 @@ pub(crate) struct LocalizationCensusFile {
 #[derive(Debug)]
 pub(crate) struct LocalizationCensus {
     pub candidates: Vec<Candidate>,
+    pub total_candidates: usize,
     pub eligible_relative_paths: BTreeSet<String>,
     pub files: Vec<LocalizationCensusFile>,
     pub manifest_sha256: String,
@@ -95,6 +100,8 @@ pub(crate) struct LocalizationCensus {
     /// At least one admitted source artifact could not be ranked completely
     /// within the per-file or aggregate token ceiling.
     pub ranking_truncated: bool,
+    /// Recent git history exceeded `MAX_RECENT_GIT_OUTPUT_BYTES` (or read failed).
+    pub git_history_truncated: bool,
     /// Walk failures encountered while enumerating the bounded corpus.
     pub walk_errors: usize,
     /// Files discovered as source but not admitted because their checked
@@ -270,19 +277,54 @@ fn is_source_file(path: &Path) -> bool {
     )
 }
 
-/// Collect files recently modified in git (last 30 days).
-fn recent_git_files(repo_path: &str) -> HashSet<String> {
+fn parse_recent_git_nul_output(bytes: &[u8]) -> (HashSet<String>, bool) {
+    let mut files = HashSet::new();
+    let mut commit_count = 0usize;
+    let mut hit_commit_cap = false;
+    let mut after_sentinel = false;
+
+    for chunk in String::from_utf8_lossy(bytes).split('\0') {
+        if chunk == GIT_COMMIT_SENTINEL {
+            commit_count = commit_count.saturating_add(1);
+            if commit_count > MAX_RECENT_GIT_COMMITS {
+                hit_commit_cap = true;
+                break;
+            }
+            after_sentinel = true;
+            continue;
+        }
+        if chunk.is_empty() || chunk == "\n" {
+            continue;
+        }
+        let path = if after_sentinel {
+            after_sentinel = false;
+            chunk.strip_prefix('\n').unwrap_or(chunk)
+        } else {
+            chunk
+        };
+        if !path.is_empty() {
+            files.insert(path.to_string());
+        }
+    }
+
+    (files, hit_commit_cap)
+}
+
+/// Collect files recently modified in git (last 30 days), returning `(files, truncated)`.
+fn recent_git_files_checked(repo_path: &str) -> (HashSet<String>, bool) {
+    let max_count_probe = (MAX_RECENT_GIT_COMMITS + 1).to_string();
+    let pretty_arg = format!("--pretty=tformat:%x00{GIT_COMMIT_SENTINEL}%x00");
     let child = std::process::Command::new("git")
         .sanitized_git(repo_path, GitScope::Internal)
         .args([
             "log",
             "-z",
             "--relative",
-            "--pretty=format:",
+            &pretty_arg,
             "--name-only",
             "--since=30 days ago",
             "--max-count",
-            MAX_RECENT_GIT_COMMITS,
+            &max_count_probe,
             "--diff-filter=AM",
         ])
         .current_dir(repo_path)
@@ -291,40 +333,57 @@ fn recent_git_files(repo_path: &str) -> HashSet<String> {
         .spawn();
 
     let Ok(mut child) = child else {
-        return HashSet::new();
+        return (HashSet::new(), true);
     };
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return HashSet::new();
+        return (HashSet::new(), true);
     };
     let mut bounded = Vec::new();
     let read_result = stdout
         .take(MAX_RECENT_GIT_OUTPUT_BYTES + 1)
         .read_to_end(&mut bounded);
-    if read_result.is_err() || bounded.len() as u64 > MAX_RECENT_GIT_OUTPUT_BYTES {
+    if read_result.is_err() {
         let _ = child.kill();
         let _ = child.wait();
-        return HashSet::new();
+        return (HashSet::new(), true);
+    }
+    if bounded.len() as u64 > MAX_RECENT_GIT_OUTPUT_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        // Retain only complete NUL-delimited path entries before the cap.
+        let capped = &bounded[..MAX_RECENT_GIT_OUTPUT_BYTES as usize];
+        let complete = match capped.iter().rposition(|&b| b == 0) {
+            Some(last_nul) => &capped[..last_nul],
+            None => &[][..],
+        };
+        let (files, _) = parse_recent_git_nul_output(complete);
+        return (files, true);
     }
     let Ok(status) = child.wait() else {
-        return HashSet::new();
+        return (HashSet::new(), true);
     };
     if !status.success() {
-        return HashSet::new();
+        return (HashSet::new(), true);
     }
 
-    String::from_utf8_lossy(&bounded)
-        .split('\0')
-        .filter(|chunk| !chunk.is_empty())
-        .map(|chunk| chunk.to_string())
-        .collect()
+    parse_recent_git_nul_output(&bounded)
+}
+
+#[cfg(test)]
+fn recent_git_files(repo_path: &str) -> HashSet<String> {
+    recent_git_files_checked(repo_path).0
 }
 
 /// Find the most relevant function name in a file for the given query terms.
 fn best_function_in_file(content: &str, query_terms: &[String]) -> String {
-    static FN_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?m)^\s*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)").unwrap());
+    static FN_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(
+            r##"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#*"[^"]*"#*)?)\s+)*fn\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)"##,
+        )
+        .unwrap()
+    });
     static DEF_RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"(?m)^\s*(?:pub\s+)?(?:async\s+)?(?:def|function|func)\s+(\w+)").unwrap()
     });
@@ -392,6 +451,7 @@ fn best_function_in_file(content: &str, query_terms: &[String]) -> String {
 /// inside the validated repo root is never read); standalone helpers pass
 /// `None` and receive the same protected-path defaults with an unrestricted
 /// repository allow-list.
+#[cfg(any(test, feature = "bench-harness"))]
 pub(crate) fn localize_issue_sync(
     issue: &str,
     repo_path: &str,
@@ -414,18 +474,39 @@ pub(crate) fn localize_issue_sync(
 /// legacy [`localize_issue_sync`] API remains unchanged. It deliberately omits
 /// git-recency scoring so capability-constrained callers do not spawn a
 /// subprocess merely to discover their read-only source corpus.
+#[allow(dead_code)]
 pub(crate) fn localize_issue_with_census_sync(
     issue: &str,
     repo_path: &str,
     policy: Option<&SafetyConfig>,
 ) -> Result<LocalizationCensus> {
-    localize_issue_with_limits(
+    localize_issue_with_limits_and_candidates(
         issue,
         repo_path,
         policy,
         DEFAULT_LOCALIZATION_LIMITS,
         false,
         false,
+        DEFAULT_LOCALIZE_CANDIDATES,
+    )
+}
+
+/// Run localization with an explicit candidate limit while preserving the
+/// default [`DEFAULT_LOCALIZE_CANDIDATES`] cap for legacy callers.
+pub(crate) fn localize_issue_with_census_and_limit_sync(
+    issue: &str,
+    repo_path: &str,
+    policy: Option<&SafetyConfig>,
+    max_candidates: usize,
+) -> Result<LocalizationCensus> {
+    localize_issue_with_limits_and_candidates(
+        issue,
+        repo_path,
+        policy,
+        DEFAULT_LOCALIZATION_LIMITS,
+        false,
+        false,
+        max_candidates,
     )
 }
 
@@ -454,16 +535,36 @@ fn localize_issue_with_limits(
     include_git_recency: bool,
     census_only: bool,
 ) -> Result<LocalizationCensus> {
+    localize_issue_with_limits_and_candidates(
+        issue,
+        repo_path,
+        policy,
+        limits,
+        include_git_recency,
+        census_only,
+        DEFAULT_LOCALIZE_CANDIDATES,
+    )
+}
+
+fn localize_issue_with_limits_and_candidates(
+    issue: &str,
+    repo_path: &str,
+    policy: Option<&SafetyConfig>,
+    limits: LocalizationLimits,
+    include_git_recency: bool,
+    census_only: bool,
+    max_candidates: usize,
+) -> Result<LocalizationCensus> {
     let canonical_repo_root = validate_repository_root(Path::new(repo_path))?;
     let (query_terms, query_term_set) = tokenize_query(issue, limits)?;
     if query_terms.is_empty() && !census_only {
         return Ok(empty_census());
     }
 
-    let recent_files = if include_git_recency {
-        recent_git_files(repo_path)
+    let (recent_files, git_history_truncated) = if include_git_recency {
+        recent_git_files_checked(repo_path)
     } else {
-        HashSet::new()
+        (HashSet::new(), false)
     };
     let fallback_policy = SafetyConfig {
         // Standalone callers historically allowed an explicit repository path.
@@ -516,17 +617,23 @@ fn localize_issue_with_limits(
             continue;
         }
         let path = entry.path();
-        let path_str = path.to_string_lossy();
 
-        // Skip common noise directories.
-        if path_str.contains("/target/")
-            || path_str.contains("/.git/")
-            || path_str.contains("/node_modules/")
-            || path_str.contains("/.venv/")
-            || path_str.contains("/__pycache__/")
-            || path_str.contains("/dist/")
-            || path_str.contains("/build/")
-        {
+        // Skip common noise directories strictly relative to `canonical_repo_root`
+        // so an ancestor directory named `/target/`, `/build/`, or `/dist/`
+        // never silently drops the entire repository.
+        if has_relative_noise_dir(
+            &canonical_repo_root,
+            path,
+            &[
+                "target",
+                ".git",
+                "node_modules",
+                ".venv",
+                "__pycache__",
+                "dist",
+                "build",
+            ],
+        ) {
             continue;
         }
 
@@ -535,6 +642,7 @@ fn localize_issue_with_limits(
         }
 
         let Some(relative_path) = normalized_relative_path(&canonical_repo_root, path) else {
+            read_errors = read_errors.saturating_add(1);
             continue;
         };
 
@@ -728,10 +836,11 @@ fn localize_issue_with_limits(
     });
 
     // ------------------------------------------------------------------
-    // Build candidates (top 10).
+    // Build candidates (up to max_candidates).
     // ------------------------------------------------------------------
+    let total_candidates = scored.len();
     let mut candidates = Vec::new();
-    for (path, score, reason) in scored.into_iter().take(10) {
+    for (path, score, reason) in scored.into_iter().take(max_candidates) {
         let function = file_contents
             .get(&path)
             .map(|c| best_function_in_file(c, &query_terms))
@@ -746,11 +855,13 @@ fn localize_issue_with_limits(
 
     Ok(LocalizationCensus {
         candidates,
+        total_candidates,
         eligible_relative_paths,
         files: census_files,
         manifest_sha256,
         truncated,
         ranking_truncated,
+        git_history_truncated,
         walk_errors,
         read_errors,
         scanned_bytes,
@@ -777,6 +888,17 @@ fn read_source_file(
     limits: LocalizationLimits,
     scanned_bytes: &mut u64,
 ) -> SourceRead {
+    // Bind the target to the exact lexical census entry BEFORE treating policy
+    // failures as intentional exclusions: a parent directory replaced by a
+    // symlink (e.g. pointing into `.claude`) after WalkDir yielded the path is
+    // an integrity/read failure that must withhold census completeness rather
+    // than silently shrinking the corpus.
+    let expected_real_path = canonical_repo_root.join(relative_path);
+    match std::fs::canonicalize(path) {
+        Ok(real_path) if real_path != expected_real_path => return SourceRead::ReadError,
+        Err(_) => return SourceRead::ReadError,
+        Ok(_) => {}
+    }
     // A policy-denied path is intentionally outside the corpus. Failures
     // after this lexical check are operational/integrity failures and make
     // completeness false rather than silently shrinking the corpus.
@@ -786,11 +908,6 @@ fn read_source_file(
     let Ok(validated) = crate::tools::file::open_checked_regular_with_path(path, policy) else {
         return SourceRead::ReadError;
     };
-    // Bind the opened descriptor to the exact lexical census entry. A parent
-    // directory replaced by a symlink after WalkDir yielded the path must not
-    // redirect the read elsewhere inside the repository (including private
-    // state) while retaining the old public relative name.
-    let expected_real_path = canonical_repo_root.join(relative_path);
     if validated.real_path != expected_real_path
         || crate::safety::source_context::path_contains_private_discovery_state(
             &validated.real_path,
@@ -879,6 +996,23 @@ fn contains_private_root_component(path: &Path) -> bool {
     crate::safety::source_context::path_contains_private_discovery_state(path)
 }
 
+fn has_relative_noise_dir(repo_root: &Path, candidate: &Path, noise_dirs: &[&str]) -> bool {
+    let Ok(relative) = candidate.strip_prefix(repo_root) else {
+        return false;
+    };
+    relative
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .any(|comp| {
+            matches!(
+                comp,
+                std::path::Component::Normal(name)
+                    if name.to_str().is_some_and(|s| noise_dirs.contains(&s))
+            )
+        })
+}
+
 fn normalized_relative_path(repo_root: &Path, path: &Path) -> Option<String> {
     let relative = path.strip_prefix(repo_root).ok()?;
     let mut components = Vec::new();
@@ -928,11 +1062,13 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn empty_census() -> LocalizationCensus {
     LocalizationCensus {
         candidates: Vec::new(),
+        total_candidates: 0,
         eligible_relative_paths: BTreeSet::new(),
         files: Vec::new(),
         manifest_sha256: census_manifest_digest(&[], false, 0, 0, 0),
         truncated: false,
         ranking_truncated: false,
+        git_history_truncated: false,
         walk_errors: 0,
         read_errors: 0,
         scanned_bytes: 0,
@@ -963,6 +1099,13 @@ impl Tool for LocalizeIssue {
                     "type": "string",
                     "default": ".",
                     "description": "Path to the repository root to search"
+                },
+                "max_candidates": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "default": 10,
+                    "description": "Maximum ranked candidates to return (1..=100, default: 10)"
                 }
             }
         })
@@ -975,6 +1118,20 @@ impl Tool for LocalizeIssue {
             .and_then(|v| v.as_str())
             .context("Missing required parameter: issue")?
             .to_string();
+        let max_candidates = match args.get("max_candidates") {
+            None | Some(Value::Null) => DEFAULT_LOCALIZE_CANDIDATES,
+            Some(v) => {
+                let raw = v
+                    .as_i64()
+                    .context("Parameter 'max_candidates' must be an integer between 1 and 100")?;
+                if !(1..=100).contains(&raw) {
+                    anyhow::bail!(
+                        "Parameter 'max_candidates' must be between 1 and 100 (got {raw})"
+                    );
+                }
+                raw as usize
+            }
+        };
         // A relative repo path resolves against the agent's workspace root.
         let repo_path = crate::tools::workspace_root::anchor(
             args.get("repo_path")
@@ -989,15 +1146,44 @@ impl Tool for LocalizeIssue {
         let safety = resolve_safety_config(self.safety_config.as_ref());
         validate_tool_path(&repo_path, &safety)?;
 
-        let candidates = crate::tools::workspace_root::spawn_blocking(move || {
-            localize_issue_sync(&issue, &repo_path, Some(&safety))
+        let census = crate::tools::workspace_root::spawn_blocking(move || {
+            localize_issue_with_limits_and_candidates(
+                &issue,
+                &repo_path,
+                Some(&safety),
+                DEFAULT_LOCALIZATION_LIMITS,
+                true,
+                false,
+                max_candidates,
+            )
         })
         .await
         .context("localize_issue blocking task panicked")??;
 
+        let count = census.candidates.len();
+        let candidates_truncated = census.total_candidates > count;
+        let census_complete = census.census_complete() && !census.ranking_truncated;
+        let truncated = candidates_truncated
+            || census.truncated
+            || census.ranking_truncated
+            || census.git_history_truncated
+            || census.walk_errors > 0
+            || census.read_errors > 0;
+
         Ok(serde_json::json!({
-            "candidates": candidates,
-            "count": candidates.len(),
+            "candidates": census.candidates,
+            "count": count,
+            "total_candidates": census.total_candidates,
+            "truncated": truncated,
+            "candidates_truncated": candidates_truncated,
+            "corpus_truncated": census.truncated,
+            "ranking_truncated": census.ranking_truncated,
+            "git_history_truncated": census.git_history_truncated,
+            "census_complete": census_complete,
+            "walk_errors": census.walk_errors,
+            "read_errors": census.read_errors,
+            "files_scanned": census.files.len(),
+            "scanned_bytes": census.scanned_bytes,
         }))
     }
 

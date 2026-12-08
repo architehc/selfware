@@ -335,6 +335,35 @@ impl GuardrailEngine {
         None
     }
 
+    /// Unescape standard string literal escapes (`\\`, `\"`, `\'`, `\n`, `\r`, `\t`)
+    /// while preserving regex metacharacter escapes (e.g. `\s`, `\d`, `\b`) written
+    /// with a single backslash in inline single-quoted expressions.
+    fn unescape_string_arg(raw: &str) -> String {
+        let trimmed = raw.trim_matches('\'').trim_matches('"');
+        let mut out = String::with_capacity(trimmed.len());
+        let mut chars = trimmed.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('\'') => out.push('\''),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
     /// Extract `(receiver, pattern)` from `<receiver><method>('pattern')` or `"pattern"`.
     fn extract_string_method_call<'a>(expr: &'a str, method: &str) -> Option<(&'a str, &'a str)> {
         let open_idx = Self::find_matching_open_paren_for_end(expr)?;
@@ -585,9 +614,9 @@ impl GuardrailEngine {
 
         let source_string = source_value.to_string();
         let source_str = source_value.as_str().unwrap_or(&source_string);
-        let pattern_str = pattern.trim_matches('\'').trim_matches('"');
+        let pattern_str = Self::unescape_string_arg(pattern);
 
-        if source_str.starts_with(pattern_str) {
+        if source_str.starts_with(&pattern_str) {
             InternalEval::Pass
         } else {
             InternalEval::Fail(format!("'{source}' does not start with '{pattern}'"))
@@ -674,9 +703,9 @@ impl GuardrailEngine {
 
         let source_string = source_value.to_string();
         let source_str = source_value.as_str().unwrap_or(&source_string);
-        let pattern_str = pattern.trim_matches('\'').trim_matches('"');
+        let pattern_str = Self::unescape_string_arg(pattern);
 
-        if source_str.contains(pattern_str) {
+        if source_str.contains(&pattern_str) {
             InternalEval::Pass
         } else {
             InternalEval::Fail(format!("'{source}' does not contain '{pattern}'"))
@@ -705,9 +734,9 @@ impl GuardrailEngine {
 
         let source_string = source_value.to_string();
         let source_str = source_value.as_str().unwrap_or(&source_string);
-        let pattern = pattern.trim_matches('\'').trim_matches('"');
+        let pattern = Self::unescape_string_arg(pattern);
 
-        match Regex::new(pattern) {
+        match Regex::new(&pattern) {
             Ok(regex) => {
                 if regex.is_match(source_str) {
                     InternalEval::Pass
@@ -1022,7 +1051,9 @@ impl GuardrailEngine {
             }
         }
         let comma_idx = comma_idx?;
-        let default_str = inner[..comma_idx].trim();
+        if inner[..comma_idx].trim().is_empty() {
+            return None;
+        }
         let closure_str = inner[comma_idx + 1..].trim();
 
         if !closure_str.starts_with('|') {
@@ -1032,8 +1063,8 @@ impl GuardrailEngine {
         let param = closure_str[1..end_pipe].trim();
         let body = closure_str[end_pipe + 1..].trim();
 
-        if Self::lookup_unset_var(receiver, unset_vars).is_some() {
-            return Some(self.resolve_operand_checked(default_str, context, unset_vars));
+        if let Some(reason) = Self::lookup_unset_var(receiver, unset_vars) {
+            return Some(OperandVal::Unset(reason));
         }
 
         match self.resolve_value(receiver, context) {
@@ -1052,11 +1083,14 @@ impl GuardrailEngine {
                         .resolve_value(body, &local_ctx)
                         .map(OperandVal::Value)
                         .or_else(|| {
-                            Some(self.resolve_operand_checked(default_str, context, unset_vars))
+                            Some(self.resolve_operand_checked(body, &local_ctx, &local_unset))
                         }),
                 }
             }
-            _ => Some(self.resolve_operand_checked(default_str, context, unset_vars)),
+            Some(_) => Some(OperandVal::Unset(format!("Variable '{receiver}' is null"))),
+            None => Some(OperandVal::Unset(format!(
+                "Variable '{receiver}' is not set"
+            ))),
         }
     }
 
@@ -1245,6 +1279,8 @@ impl GuardrailEngine {
         let mut local_ctx = context.clone();
         let mut local_unset = unset_vars.clone();
         let statements = Self::split_rust_statements(&cleaned);
+        let mut evaluated_assertion = false;
+        let mut last_let_unset: Option<String> = None;
 
         for stmt in statements {
             let stmt = stmt.trim();
@@ -1264,27 +1300,44 @@ impl GuardrailEngine {
                             local_ctx.state.insert(ident.to_string(), val);
                         }
                         OperandVal::Unset(reason) => {
+                            last_let_unset = Some(reason.clone());
                             local_ctx.state.remove(ident);
                             local_unset.insert(ident.to_string(), reason);
                         }
                         OperandVal::Error(msg) => return InternalEval::Error(msg),
                     }
+                } else {
+                    return InternalEval::Unset(format!(
+                        "Unbound `let` statement '{stmt}' in guardrail block"
+                    ));
                 }
                 continue;
             }
             if stmt.starts_with("if ") || stmt.starts_with("if(") {
                 if let Some(result) = self.evaluate_if_else_internal(stmt, &local_ctx, &local_unset)
                 {
+                    evaluated_assertion = true;
                     if !matches!(result, InternalEval::Pass) {
                         return result;
                     }
                     continue;
                 }
             }
+            evaluated_assertion = true;
             let result = self.evaluate_inline_internal(stmt, &local_ctx, &local_unset);
             if !matches!(result, InternalEval::Pass) {
                 return result;
             }
+        }
+
+        if !evaluated_assertion {
+            if let Some(reason) = last_let_unset {
+                return InternalEval::Unset(reason);
+            }
+            return InternalEval::Unset(
+                "Rust guardrail block ended with only `let` bindings and no boolean expression"
+                    .to_string(),
+            );
         }
 
         InternalEval::Pass
@@ -1927,10 +1980,14 @@ impl GuardrailEngine {
                     current.as_ref()?;
                 }
                 Transform::IsSome => {
-                    current = Some(serde_json::Value::Bool(current.is_some()));
+                    // Fail closed when receiver is unset/null instead of returning false/true.
+                    current.as_ref()?;
+                    current = Some(serde_json::Value::Bool(true));
                 }
                 Transform::IsNone => {
-                    current = Some(serde_json::Value::Bool(current.is_none()));
+                    // Fail closed when receiver is unset/null so `.is_none()` never passes an unset field.
+                    current.as_ref()?;
+                    current = Some(serde_json::Value::Bool(false));
                 }
                 Transform::IsEmpty => {
                     let is_empty = match &current {
@@ -2073,23 +2130,44 @@ impl GuardrailEngine {
                 1,
             ),
             "workflow_name" => (context.state.get("workflow_name").cloned(), 1),
+            "git_branch" => (
+                context
+                    .git_branch
+                    .clone()
+                    .map(serde_json::Value::String)
+                    .or_else(|| context.state.get("git_branch").cloned())
+                    .or_else(|| {
+                        Some(serde_json::Value::String(
+                            super::types::resolve_current_git_branch(),
+                        ))
+                    }),
+                1,
+            ),
             "args" if had_args_prefix => {
-                // `args.args.<field>` accesses tool call arguments
-                if parts.len() >= 2 {
-                    let key = parts[1];
-                    let from_tool_input = context.tool_input.as_deref().and_then(|s| {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
-                            v.get(key).cloned()
-                        } else if key == "command" {
-                            Some(serde_json::Value::String(s.to_string()))
-                        } else {
-                            None
-                        }
+                // `args.args` / `args.args.<field>` accesses ONLY tool-call input JSON (never workflow state).
+                if parts.len() == 1 {
+                    let obj = context.tool_input.as_deref().and_then(|s| {
+                        serde_json::from_str::<serde_json::Value>(s)
+                            .ok()
+                            .filter(|v| v.is_object())
                     });
-                    let val = from_tool_input.or_else(|| context.state.get(key).cloned());
-                    (val, 2)
+                    (obj, 1)
                 } else {
-                    (None, 1)
+                    let key = parts[1];
+                    let from_tool_input = context
+                        .tool_input
+                        .as_deref()
+                        .and_then(|s| {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
+                                v.get(key).cloned()
+                            } else if key == "command" {
+                                Some(serde_json::Value::String(s.to_string()))
+                            } else {
+                                None
+                            }
+                        })
+                        .filter(|v| !v.is_null());
+                    (from_tool_input, 2)
                 }
             }
             ident => {

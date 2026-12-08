@@ -1116,9 +1116,13 @@ fn filter_trusted_locations_and_workspace_symbols_enforce_relative_denied_paths(
         }
     ]);
     let parsed = LspClient::parse_symbols_with_locations(&ws_response).unwrap();
-    let trusted = client.filter_trusted_symbols(parsed, true);
+    let (trusted, dropped) = client.filter_trusted_symbols_counted(parsed, true);
     assert_eq!(trusted.len(), 1, "{trusted:?}");
     assert_eq!(trusted[0].name, "allowed_fn");
+    assert_eq!(
+        dropped, 5,
+        "all 5 untrusted/locationless symbols must be counted as dropped"
+    );
 }
 
 #[cfg(unix)]
@@ -1218,4 +1222,156 @@ async fn spawn_kills_and_reaps_child_when_resource_registry_persist_fails() {
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn mock_lsp_server_candidates(
+    definition_result: &str,
+    workspace_symbol_result: &str,
+    fail_workspace_symbol: bool,
+) -> Vec<(String, Vec<String>)> {
+    let ws_branch = if fail_workspace_symbol {
+        "exit 2".to_string()
+    } else {
+        format!("reply \"$req_id\" '{}'", workspace_symbol_result)
+    };
+    let script = format!(
+        r#"reply() {{
+  resp=$(printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}' "$1" "$2")
+  printf 'Content-Length: %d\r\n\r\n%s' "${{#resp}}" "$resp"
+}}
+cr=$(printf '\r')
+len=0
+while IFS= read -r line; do
+  line=${{line%"$cr"}}
+  case "$line" in
+    Content-Length:*) len=${{line#Content-Length: }} ;;
+    "")
+      body=$(dd bs=1 count="$len" 2>/dev/null)
+      req_id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      case "$body" in
+        *'"method":"initialize"'*) reply "$req_id" '{{"capabilities":{{}}}}' ;;
+        *'"method":"textDocument/definition"'*) reply "$req_id" '{definition_result}' ;;
+        *'"method":"textDocument/implementation"'*) reply "$req_id" 'null' ;;
+        *'"method":"textDocument/hover"'*) reply "$req_id" 'null' ;;
+        *'"method":"workspace/symbol"'*) {ws_branch} ;;
+        *'"method":"shutdown"'*) reply "$req_id" 'null'; exit 0 ;;
+      esac
+      ;;
+  esac
+done"#,
+    );
+    vec![("sh".to_string(), vec!["-c".to_string(), script])]
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lsp_unverified_open_trust_truncation_and_multi_server_workspace_symbol_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let rs_file = dir.path().join("src/lib.rs");
+    let py_file = dir.path().join("app.py");
+    let go_file = dir.path().join("main.go");
+    std::fs::create_dir_all(rs_file.parent().unwrap()).unwrap();
+    std::fs::write(&rs_file, "pub fn rust_sym() {}\n").unwrap();
+    std::fs::write(&py_file, "def py_sym():\n    pass\n").unwrap();
+    std::fs::write(&go_file, "package main\n").unwrap();
+
+    let rs_uri = LspClient::file_uri(rs_file.to_str().unwrap());
+    let py_uri = LspClient::file_uri(py_file.to_str().unwrap());
+
+    // 1. S5-6: Empty post-didOpen outcomes without progress/diagnostics settling
+    // must mark `unverified_open = true` on goto_definition, goto_implementation, and hover.
+    let unverified_client = LspClient::new(dir.path())
+        .with_indexing_wait(Duration::from_millis(30))
+        .with_server_candidates(
+            Language::Rust,
+            mock_lsp_server_candidates("null", "[]", false),
+        );
+
+    let def_outcome = unverified_client
+        .goto_definition(rs_file.to_str().unwrap(), 0, 0)
+        .await
+        .unwrap();
+    assert!(def_outcome.value.is_empty());
+    assert!(def_outcome.unverified_open);
+    assert!(!def_outcome.truncated);
+
+    let impl_outcome = unverified_client
+        .goto_implementation(rs_file.to_str().unwrap(), 0, 0)
+        .await
+        .unwrap();
+    assert!(impl_outcome.value.is_empty());
+    assert!(impl_outcome.unverified_open);
+
+    unverified_client
+        .did_open(rs_file.to_str().unwrap(), "pub fn rust_sym() {}\n")
+        .await
+        .unwrap();
+    let hover_outcome = unverified_client
+        .hover(rs_file.to_str().unwrap(), 0, 0)
+        .await
+        .unwrap();
+    assert!(hover_outcome.value.is_none());
+    assert!(hover_outcome.unverified_open);
+    let _ = unverified_client.shutdown().await;
+
+    // 2. S5-8 + S5-7: Untrusted locations set `truncated = true`, and `workspace_symbol`
+    // queries all active servers deterministically (merging symbols and marking `truncated`
+    // when a secondary connection fails).
+    let rs_ws_json = format!(
+        r#"[{{"name":"rust_sym","kind":12,"location":{{"uri":"{rs_uri}","range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":8}}}}}}}}]"#
+    );
+    let py_ws_json = format!(
+        r#"[{{"name":"py_sym","kind":12,"location":{{"uri":"{py_uri}","range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":6}}}}}}}}]"#
+    );
+    let untrusted_def_json = r#"[{"uri":"file:///etc/passwd","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":4}}}]"#;
+
+    let multi_client = LspClient::new(dir.path())
+        .with_indexing_wait(Duration::from_millis(30))
+        .with_safety_config(crate::config::SafetyConfig {
+            allowed_paths: vec![format!("{}/**", dir.path().display())],
+            ..crate::config::SafetyConfig::default()
+        })
+        .with_server_candidates(
+            Language::Rust,
+            mock_lsp_server_candidates(untrusted_def_json, &rs_ws_json, false),
+        )
+        .with_server_candidates(
+            Language::Python,
+            mock_lsp_server_candidates("null", &py_ws_json, false),
+        )
+        .with_server_candidates(Language::Go, mock_lsp_server_candidates("null", "[]", true));
+
+    let filtered_def = multi_client
+        .goto_definition(rs_file.to_str().unwrap(), 0, 0)
+        .await
+        .unwrap();
+    assert!(filtered_def.value.is_empty());
+    assert!(
+        filtered_def.truncated,
+        "dropping untrusted locations must mark the outcome truncated"
+    );
+
+    multi_client
+        .did_open(py_file.to_str().unwrap(), "def py_sym():\n    pass\n")
+        .await
+        .unwrap();
+    let merged_ws = multi_client.workspace_symbol("sym").await.unwrap();
+    let names: Vec<&str> = merged_ws.value.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["rust_sym", "py_sym"]);
+    assert!(!merged_ws.truncated);
+
+    // Activate a third server that errors on `workspace/symbol`: partial merge must set `truncated`.
+    multi_client
+        .did_open(go_file.to_str().unwrap(), "package main\n")
+        .await
+        .unwrap();
+    let partial_ws = multi_client.workspace_symbol("sym").await.unwrap();
+    let partial_names: Vec<&str> = partial_ws.value.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(partial_names, vec!["rust_sym", "py_sym"]);
+    assert!(
+        partial_ws.truncated,
+        "partial multi-server workspace/symbol must set truncated when one server fails"
+    );
+    let _ = multi_client.shutdown().await;
 }

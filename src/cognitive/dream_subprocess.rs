@@ -248,12 +248,41 @@ pub async fn run_dream_consolidation(
         project_key
     );
 
+    let pre_state = DreamState::load(&dream_config.state_path()).ok();
+    let since_ts = pre_state
+        .as_ref()
+        .map(|s| s.last_dream_timestamp)
+        .unwrap_or(0);
+    let pending_sessions = pre_state
+        .as_ref()
+        .map(|s| s.sessions_since_last_dream)
+        .unwrap_or(0);
+
     // Phase 1: Orient - Load recent sessions, identify memory files
     info!("Dream Phase 1: Orient");
-    let session_files = match orient_phase(project_path).await {
-        Ok(files) => {
-            debug!("Found {} session files to process", files.len());
-            phases_completed.push(DreamPhase::Orient);
+    let session_files = match orient_phase_detailed(
+        project_path,
+        dream_config.session_logs_dir.as_deref(),
+        since_ts,
+    )
+    .await
+    {
+        Ok((files, orient_errors)) => {
+            debug!(
+                "Found {} session files to process ({} orient error(s))",
+                files.len(),
+                orient_errors.len()
+            );
+            if !orient_errors.is_empty() {
+                errors.extend(orient_errors);
+            } else if pending_sessions > 0 && files.is_empty() {
+                errors.push(format!(
+                    "Orient: no session log files found despite {} pending session(s) since last dream",
+                    pending_sessions
+                ));
+            } else {
+                phases_completed.push(DreamPhase::Orient);
+            }
             files
         }
         Err(e) => {
@@ -263,12 +292,20 @@ pub async fn run_dream_consolidation(
         }
     };
 
-    // Phase 2: Gather - Collect memories from last 5 sessions
+    // Phase 2: Gather - Collect memories across all discovered session files
     info!("Dream Phase 2: Gather Recent Signal");
-    let memories = match gather_phase(&session_files, 5).await {
-        Ok(mem) => {
-            debug!("Gathered {} memories", mem.len());
-            phases_completed.push(DreamPhase::Gather);
+    let memories = match gather_phase(&session_files, usize::MAX).await {
+        Ok((mem, gather_errors)) => {
+            debug!(
+                "Gathered {} memories ({} gather error(s))",
+                mem.len(),
+                gather_errors.len()
+            );
+            if gather_errors.is_empty() {
+                phases_completed.push(DreamPhase::Gather);
+            } else {
+                errors.extend(gather_errors);
+            }
             mem
         }
         Err(e) => {
@@ -292,14 +329,29 @@ pub async fn run_dream_consolidation(
             None
         }
     };
-    let consolidated_count = consolidation
-        .as_deref()
-        .map(count_consolidated_entries)
-        .unwrap_or(0);
 
-    // Phase 4: Prune & Index - merge consolidated output, cap size, re-index
-    info!("Dream Phase 4: Prune & Index");
-    let pruned_count =
+    // Honest success (Lean PA5): when gather found memories and consolidation
+    // failed, both counters MUST be zero (`consolidate_failure_zeros_counters`)
+    // and any error in `errors` withholds success (`nonzero_errors_never_green`).
+    let consolidate_failed = !memories.is_empty() && consolidation.is_none();
+    let consolidated_count = if consolidate_failed || !errors.is_empty() {
+        0
+    } else {
+        consolidation
+            .as_deref()
+            .map(count_consolidated_entries)
+            .unwrap_or(0)
+    };
+
+    // Phase 4: Prune & Index - merge consolidated output, cap size, re-index.
+    // Skipped (and zeroed) whenever consolidation failed OR orient/gather had
+    // errors so stale entries are never pruned when session files were skipped,
+    // oversized, or unrecognized.
+    let pruned_count = if consolidate_failed || !errors.is_empty() {
+        debug!("Skipping Prune & Index phase due to consolidation/gather/orient failure");
+        0
+    } else {
+        info!("Dream Phase 4: Prune & Index");
         match prune_and_index_phase(project_key, dream_config, consolidation.as_deref()).await {
             Ok(count) => {
                 debug!("Pruned {} memories", count);
@@ -311,30 +363,38 @@ pub async fn run_dream_consolidation(
                 errors.push(format!("Prune & Index: {}", e));
                 0
             }
-        };
+        }
+    };
 
     let duration = start_time.elapsed().as_secs();
-    // Honest success: when the gather phase found memories but the
-    // consolidation LLM call FAILED, the dream did not do its job — report
-    // failure instead of the old "success with a discarded LLM response".
-    // With nothing to consolidate, the housekeeping phases alone suffice.
-    let consolidate_failed = !memories.is_empty() && consolidation.is_none();
-    let success = !consolidate_failed && errors.is_empty();
+    let mut success = !consolidate_failed && errors.is_empty();
 
-    // Update persisted state. Do NOT blindly unlink `dream.lock` here: lock
-    // ownership belongs to the caller's `DreamLockGuard` (which releases once
-    // with generation checking after this function returns).
+    // Update persisted state ONLY when the dream run succeeded with zero errors.
+    // Never advance `last_dream_timestamp`, `sessions_since_last_dream`, or
+    // `dream_count` when `!success` (e.g. skipped > 10 MiB session file, LLM
+    // error, or prune error). Lock ownership belongs to `DreamLockGuard`.
     let state_dir = dream_config.state_path();
-    if let Ok(mut state) = DreamState::load(&state_dir) {
-        if success {
-            state.last_dream_timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            state.sessions_since_last_dream = 0;
-            state.dream_count += 1;
+    match DreamState::load(&state_dir) {
+        Ok(mut state) => {
+            if success {
+                state.last_dream_timestamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                state.sessions_since_last_dream = 0;
+                state.dream_count += 1;
+                if let Err(e) = state.save(&state_dir) {
+                    error!("Dream state save failed: {}", e);
+                    errors.push(format!("State save: {}", e));
+                    success = false;
+                }
+            }
         }
-        let _ = state.save(&state_dir);
+        Err(e) => {
+            error!("Dream state load failed: {}", e);
+            errors.push(format!("State load: {}", e));
+            success = false;
+        }
     }
 
     info!(
@@ -356,33 +416,124 @@ pub async fn run_dream_consolidation(
     })
 }
 
-/// Phase 1: Orient - Load recent sessions and identify memory files
+/// Phase 1: Orient - Load recent sessions and identify memory files under `project_path/.selfware`.
+#[allow(dead_code)]
 async fn orient_phase(project_path: &Path) -> Result<Vec<PathBuf>> {
-    let mut session_files = Vec::new();
+    let (files, _) = orient_phase_detailed(project_path, None, 0).await?;
+    Ok(files)
+}
 
-    // Look for regular session/memory log files in .selfware directory
+/// Detailed Orient phase that scans `project_path/.selfware` (including nested
+/// regular subdirectories such as `session_logs` / `sessions`), plus an optional
+/// `session_logs_dir` (`data_local_dir/selfware/session_logs/*.jsonl` modified
+/// after `since_timestamp_secs`), and surfaces symlink skips as explicit Orient errors.
+async fn orient_phase_detailed(
+    project_path: &Path,
+    session_logs_dir: Option<&Path>,
+    since_timestamp_secs: u64,
+) -> Result<(Vec<PathBuf>, Vec<String>)> {
+    let mut session_files = Vec::new();
+    let mut orient_errors = Vec::new();
+
     let selfware_dir = project_path.join(".selfware");
-    let is_real_dir = std::fs::symlink_metadata(&selfware_dir)
-        .map(|m| m.is_dir() && !m.file_type().is_symlink())
-        .unwrap_or(false);
-    if is_real_dir {
-        let mut entries = tokio::fs::read_dir(&selfware_dir).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            let Ok(ft) = entry.file_type().await else {
-                continue;
-            };
-            if !ft.is_file() || ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if let Some(ext) = path.extension() {
-                if ext == "json" || ext == "jsonl" || ext == "md" {
+    match std::fs::symlink_metadata(&selfware_dir) {
+        Ok(m) if m.file_type().is_symlink() => {
+            orient_errors.push(format!(
+                "Orient: refusing symlinked .selfware directory {}",
+                selfware_dir.display()
+            ));
+        }
+        Ok(m) if m.is_dir() => {
+            let mut stack: Vec<(PathBuf, usize, bool)> = vec![(selfware_dir, 0, false)];
+            while let Some((dir, depth, in_session_subdir)) = stack.pop() {
+                let mut entries = tokio::fs::read_dir(&dir).await?;
+                while let Some(entry) = entries.next_entry().await? {
+                    let path = entry.path();
+                    let ft = entry.file_type().await?;
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    if name.contains("session") || name.contains("memory") {
+                    if ft.is_symlink() {
+                        if in_session_subdir || name.contains("session") || name.contains("memory")
+                        {
+                            orient_errors.push(format!(
+                                "Orient: skipped symlinked session/memory entry {}",
+                                path.display()
+                            ));
+                        }
+                        continue;
+                    }
+                    if ft.is_dir() {
+                        if depth < 2
+                            && (in_session_subdir
+                                || name.contains("session")
+                                || name.contains("memory"))
+                        {
+                            stack.push((path, depth + 1, true));
+                        }
+                        continue;
+                    }
+                    if !ft.is_file() {
+                        continue;
+                    }
+                    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                        if matches!(ext, "json" | "jsonl" | "md")
+                            && (in_session_subdir
+                                || name.contains("session")
+                                || name.contains("memory"))
+                        {
+                            session_files.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(log_dir) = session_logs_dir {
+        match std::fs::symlink_metadata(log_dir) {
+            Ok(m) if m.file_type().is_symlink() => {
+                orient_errors.push(format!(
+                    "Orient: refusing symlinked session_logs directory {}",
+                    log_dir.display()
+                ));
+            }
+            Ok(m) if m.is_dir() => {
+                let mut entries = tokio::fs::read_dir(log_dir).await?;
+                while let Some(entry) = entries.next_entry().await? {
+                    let path = entry.path();
+                    let ft = entry.file_type().await?;
+                    if ft.is_symlink() {
+                        orient_errors.push(format!(
+                            "Orient: skipped symlinked session log {}",
+                            path.display()
+                        ));
+                        continue;
+                    }
+                    if !ft.is_file() {
+                        continue;
+                    }
+                    if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                        continue;
+                    }
+                    if since_timestamp_secs > 0 {
+                        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                            if let Ok(modified) = meta.modified() {
+                                let mod_secs = modified
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs();
+                                if mod_secs < since_timestamp_secs {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if !session_files.contains(&path) {
                         session_files.push(path);
                     }
                 }
             }
+            _ => {}
         }
     }
 
@@ -400,14 +551,180 @@ async fn orient_phase(project_path: &Path) -> Result<Vec<PathBuf>> {
         }
     });
 
-    Ok(session_files)
+    Ok((session_files, orient_errors))
 }
 
-/// Phase 2: Gather - Collect memories from recent sessions
-async fn gather_phase(session_files: &[PathBuf], max_sessions: usize) -> Result<Vec<MemoryEntry>> {
+fn normalize_event_snippet(raw: &str, max_chars: usize) -> String {
+    let redacted = crate::safety::redact::redact_secrets(raw);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(max_chars).collect()
+}
+
+fn extract_nonempty_event_field(
+    value: Option<&serde_json::Value>,
+    max_chars: usize,
+) -> Option<String> {
+    let v = value?;
+    match v {
+        serde_json::Value::Null => None,
+        serde_json::Value::Object(map) if map.is_empty() => None,
+        serde_json::Value::Array(arr) if arr.is_empty() => None,
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed == "null" || trimmed == "{}" || trimmed == "[]" {
+                return None;
+            }
+            let snippet = normalize_event_snippet(trimmed, max_chars);
+            (!snippet.is_empty()).then_some(snippet)
+        }
+        other => {
+            let rendered = other.to_string();
+            let snippet = normalize_event_snippet(&rendered, max_chars);
+            (!snippet.is_empty()).then_some(snippet)
+        }
+    }
+}
+
+fn extract_json_date(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let raw = ["date", "timestamp"]
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.len() >= 10 && raw.as_bytes()[4] == b'-' && raw.as_bytes()[7] == b'-' {
+        Some(raw[..10].to_string())
+    } else {
+        Some(raw.to_string())
+    }
+}
+
+fn parse_session_json_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    raw_line: &str,
+) -> std::result::Result<Option<MemoryEntry>, &'static str> {
+    use crate::cognitive::dream::MemorySection;
+
+    if obj.is_empty() {
+        return Ok(None);
+    }
+
+    let direct_text = ["memory", "fact", "summary", "content"]
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+        .map(|s| normalize_event_snippet(s, 400))
+        .filter(|s| !s.is_empty());
+    if let Some(text) = direct_text {
+        return Ok(Some(MemoryEntry {
+            date: extract_json_date(obj),
+            content: text,
+            section: MemorySection::Facts,
+            raw_line: raw_line.to_string(),
+        }));
+    }
+
+    if let Some(event_type) = obj.get("event_type").and_then(|v| v.as_str()) {
+        const KNOWN_EVENTS: &[&str] = &[
+            "session_start",
+            "session_end",
+            "task_start",
+            "task_end",
+            "turn_start",
+            "turn_end",
+            "context_trim",
+            "context_compression",
+            "process_inventory",
+            "process_reconcile",
+            "tool_call",
+            "tool_validation_failed",
+        ];
+        if !KNOWN_EVENTS.contains(&event_type) {
+            return Err("unknown SessionLogEvent event_type");
+        }
+        let input = obj
+            .get("input")
+            .and_then(|v| v.as_str())
+            .map(|s| normalize_event_snippet(s, 200))
+            .filter(|s| !s.is_empty());
+        let arguments = extract_nonempty_event_field(obj.get("arguments"), 200);
+        let result = obj
+            .get("result")
+            .and_then(|v| v.as_str())
+            .map(|s| normalize_event_snippet(s, 200))
+            .filter(|s| !s.is_empty());
+        let details = extract_nonempty_event_field(obj.get("details"), 200);
+        let tool = obj
+            .get("tool_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if input.is_none() && arguments.is_none() && result.is_none() && details.is_none() {
+            return Ok(None);
+        }
+
+        let header = match tool {
+            Some(t) => format!("[{event_type}:{t}]"),
+            None => format!("[{event_type}]"),
+        };
+        let req_part = match (input, arguments) {
+            (Some(inp), Some(args)) => Some(format!("{inp} (args: {args})")),
+            (Some(inp), None) => Some(inp),
+            (None, Some(args)) => Some(format!("args: {args}")),
+            (None, None) => None,
+        };
+        let mut body = match (req_part, result) {
+            (Some(req), Some(res)) => format!("{req} -> {res}"),
+            (Some(req), None) => req,
+            (None, Some(res)) => res,
+            (None, None) => String::new(),
+        };
+        if let Some(det) = details {
+            if body.is_empty() {
+                body = det;
+            } else {
+                body.push_str(&format!(" (details: {det})"));
+            }
+        }
+        let summary = format!("{header} {body}");
+        let date = extract_json_date(obj);
+        let formatted_raw = if let Some(ref d) = date {
+            format!("- [{d}] {summary}")
+        } else {
+            format!("- {summary}")
+        };
+        return Ok(Some(MemoryEntry {
+            date,
+            content: summary,
+            section: MemorySection::Facts,
+            raw_line: formatted_raw,
+        }));
+    }
+
+    Err("unrecognized JSON object schema")
+}
+
+/// Phase 2: Gather - Collect memories from recent sessions, returning both
+/// gathered entries and explicit `"Gather: ..."` errors for any oversized
+/// (`> 10 MiB` `FileTooLarge`), unreadable, cap-skipped, unrecognized, or
+/// zero-entry session file.
+async fn gather_phase(
+    session_files: &[PathBuf],
+    max_sessions: usize,
+) -> Result<(Vec<MemoryEntry>, Vec<String>)> {
     use crate::cognitive::dream::MemorySection;
 
     let mut all_memories = Vec::new();
+    let mut gather_errors = Vec::new();
+
+    if session_files.len() > max_sessions {
+        gather_errors.push(format!(
+            "Gather: {} session file(s) exceeded max_sessions cap ({}) and were not consolidated",
+            session_files.len() - max_sessions,
+            max_sessions
+        ));
+    }
 
     for file in session_files.iter().take(max_sessions) {
         debug!("Gathering from session file: {:?}", file);
@@ -421,43 +738,79 @@ async fn gather_phase(session_files: &[PathBuf], max_sessions: usize) -> Result<
             Ok(c) => c,
             Err(e) => {
                 warn!("Failed to read session file {:?}: {}", file, e);
+                gather_errors.push(format!(
+                    "Gather: failed to read session file {}: {}",
+                    file.display(),
+                    e
+                ));
                 continue;
             }
         };
 
-        for line in content.lines() {
+        let mut file_memories = 0usize;
+        let mut current_section = MemorySection::Facts;
+        for (line_idx, line) in content.lines().enumerate() {
             let trimmed = line.trim();
-            if trimmed.starts_with('{') && trimmed.ends_with('}') {
-                if let Ok(serde_json::Value::Object(obj)) =
-                    serde_json::from_str::<serde_json::Value>(trimmed)
-                {
-                    let text = ["memory", "fact", "summary", "content"]
-                        .iter()
-                        .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let Some(text) = text {
-                        let date = ["date", "timestamp"]
-                            .iter()
-                            .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
-                            .map(|s| s.to_string());
-                        all_memories.push(MemoryEntry {
-                            date,
-                            content: text.to_string(),
-                            section: MemorySection::Facts,
-                            raw_line: line.to_string(),
-                        });
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(header) = trimmed.strip_prefix("## ") {
+                current_section = MemorySection::from_header(header);
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with('{') {
+                match serde_json::from_str::<serde_json::Value>(trimmed) {
+                    Ok(serde_json::Value::Object(obj)) => {
+                        match parse_session_json_object(&obj, line) {
+                            Ok(Some(entry)) => {
+                                all_memories.push(entry);
+                                file_memories += 1;
+                            }
+                            Ok(None) => {}
+                            Err(reason) => {
+                                gather_errors.push(format!(
+                                    "Gather: {} at {}:{}",
+                                    reason,
+                                    file.display(),
+                                    line_idx + 1
+                                ));
+                            }
+                        }
                     }
-                    continue;
+                    _ => {
+                        gather_errors.push(format!(
+                            "Gather: malformed JSON line at {}:{}",
+                            file.display(),
+                            line_idx + 1
+                        ));
+                    }
                 }
+                continue;
             }
-            if let Some(entry) = MemoryEntry::parse(line, &MemorySection::Facts) {
+            if let Some(entry) = MemoryEntry::parse(line, &current_section) {
                 all_memories.push(entry);
+                file_memories += 1;
+            } else {
+                gather_errors.push(format!(
+                    "Gather: unrecognized non-bullet line at {}:{}",
+                    file.display(),
+                    line_idx + 1
+                ));
             }
+        }
+
+        if file_memories == 0 {
+            gather_errors.push(format!(
+                "Gather: session file {} yielded 0 consolidatable memories",
+                file.display()
+            ));
         }
     }
 
-    Ok(all_memories)
+    Ok((all_memories, gather_errors))
 }
 
 /// Phase 3: Consolidate - Run LLM to merge similar memories
@@ -507,16 +860,36 @@ async fn consolidate_phase(memories: &[MemoryEntry], config: &AutoDreamConfig) -
         )
         .await?;
 
-    let content = response
-        .choices
-        .first()
-        .map(|c| c.message.content.text().to_string())
-        .unwrap_or_default();
+    let choice = response.choices.first().ok_or_else(|| {
+        anyhow!(
+            "consolidation LLM ({}) returned no completion choices",
+            config.model
+        )
+    })?;
+    if choice
+        .finish_reason
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("length"))
+    {
+        return Err(anyhow!(
+            "consolidation LLM ({}) truncated output at max_tokens (finish_reason=length)",
+            config.model
+        ));
+    }
+    let content = choice.message.content.text().to_string();
 
     if content.trim().is_empty() {
         return Err(anyhow!(
             "consolidation LLM ({}) returned empty content",
             config.model
+        ));
+    }
+
+    if count_consolidated_entries(&content) == 0 {
+        return Err(anyhow!(
+            "consolidation LLM ({}) returned 0 consolidated bullet entries for {} input memories",
+            config.model,
+            memories.len()
         ));
     }
 
@@ -540,7 +913,9 @@ fn count_consolidated_entries(content: &str) -> usize {
             in_section = true;
             continue;
         }
-        if in_section && trimmed.starts_with("- ") {
+        if in_section
+            && MemoryEntry::parse(line, &crate::cognitive::dream::MemorySection::Facts).is_some()
+        {
             count += 1;
         }
     }
@@ -604,8 +979,19 @@ async fn prune_and_index_phase(
     let pruned_size = store.cap_size(dream_config.max_memory_lines, dream_config.max_memory_size);
     debug!("Pruned {} memories for size constraints", pruned_size);
 
-    // Save back to MEMORY.md
+    // Save back to MEMORY.md only when within configured caps
     let output = store.format();
+    if output.lines().count() > dream_config.max_memory_lines
+        || output.len() > dream_config.max_memory_size
+    {
+        return Err(anyhow!(
+            "MEMORY.md ({} lines, {} bytes) still exceeds configured caps (max_lines={}, max_bytes={}) after pruning",
+            output.lines().count(),
+            output.len(),
+            dream_config.max_memory_lines,
+            dream_config.max_memory_size
+        ));
+    }
     if let Some(parent) = memory_path.parent() {
         crate::session::checkpoint::ensure_private_checkpoint_dir(parent)?;
     }

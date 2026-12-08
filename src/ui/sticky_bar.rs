@@ -142,9 +142,31 @@ pub fn fmt_tokens(n: u64) -> String {
     }
 }
 
+fn fit_bar_to_width(raw: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let safe = crate::ui::components::tui_safe_text(raw);
+    let current_w = crate::ui::components::visible_width(&safe);
+    if current_w < width {
+        format!("{}{}", safe, " ".repeat(width - current_w))
+    } else if current_w == width {
+        safe
+    } else {
+        let truncated = crate::ui::components::truncate_to_display_width(&safe, width);
+        let trunc_w = crate::ui::components::visible_width(&truncated);
+        if trunc_w < width {
+            format!("{}{}", truncated, " ".repeat(width - trunc_w))
+        } else {
+            truncated
+        }
+    }
+}
+
 /// Render the top bar content string (no ANSI cursor movement).
 fn render_top(state: &StickyState, width: usize) -> String {
-    let activity = state.activity.lock().map(|a| a.clone()).unwrap_or_default();
+    let raw_activity = state.activity.lock().map(|a| a.clone()).unwrap_or_default();
+    let activity = crate::ui::components::tui_safe_text(&raw_activity);
     let elapsed = fmt_elapsed(state.started.elapsed());
     let tokens = fmt_tokens(state.tokens.load(Ordering::Relaxed));
 
@@ -165,12 +187,7 @@ fn render_top(state: &StickyState, width: usize) -> String {
     }
 
     let content = parts.join(" · ");
-    // Pad to full width
-    if content.len() < width {
-        format!("{}{}", content, " ".repeat(width - content.len()))
-    } else {
-        content.chars().take(width).collect()
-    }
+    fit_bar_to_width(&content, width)
 }
 
 /// Render the bottom bar content string.
@@ -213,11 +230,7 @@ fn render_bottom(state: &StickyState, width: usize) -> String {
     parts.push("esc to interrupt".to_string());
 
     let content = format!("  {}", parts.join(" · "));
-    if content.len() < width {
-        format!("{}{}", content, " ".repeat(width - content.len()))
-    } else {
-        content.chars().take(width).collect()
-    }
+    fit_bar_to_width(&content, width)
 }
 
 /// A sticky bar handle.  While this is alive, the top and bottom rows of the
@@ -235,6 +248,9 @@ impl StickyBar {
     /// Activate the status bar.  No scroll regions — just tracks state and
     /// renders inline via stderr on update().
     pub fn activate(state: StickyState) -> Option<Self> {
+        if crate::output::is_tui_active() {
+            return None;
+        }
         let (width, height) = terminal::size().ok()?;
         if height < 3 {
             return None;
@@ -251,23 +267,29 @@ impl StickyBar {
     /// with stdout streaming).  Uses `\r\x1b[K` to overwrite the current
     /// stderr line so it stays in place between calls.
     pub fn update(&self) {
+        if crate::output::is_tui_active() {
+            return;
+        }
         self.state
             .active_bash
             .store(active_bash_count(), Ordering::Relaxed);
 
-        let w = terminal::size()
-            .map(|(w, _)| w as usize)
-            .unwrap_or(self.width as usize);
+        let (w, h) = terminal::size()
+            .map(|(w, h)| (w as usize, h))
+            .unwrap_or((self.width as usize, self.height));
         let bottom = render_bottom(&self.state, w);
         let _top = render_top(&self.state, w);
 
+        let _lock = crate::output::OUTPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Overwrite a single line on stderr with the combined status
         let mut err = io::stderr().lock();
         // Save cursor, move to column 0, clear line, print, restore cursor
         write!(
             err,
             "\x1b7\x1b[{};1H\x1b[48;5;236m\x1b[38;5;245m{}\x1b[0m\x1b8",
-            self.height, bottom
+            h, bottom
         )
         .ok();
         err.flush().ok();
@@ -275,18 +297,24 @@ impl StickyBar {
 
     /// Print the final status summary inline (called once when generation ends).
     pub fn finish(&self) {
+        if crate::output::is_tui_active() {
+            return;
+        }
         self.state
             .active_bash
             .store(active_bash_count(), Ordering::Relaxed);
 
-        let w = terminal::size()
-            .map(|(w, _)| w as usize)
-            .unwrap_or(self.width as usize);
+        let (w, h) = terminal::size()
+            .map(|(w, h)| (w as usize, h))
+            .unwrap_or((self.width as usize, self.height));
         let top = render_top(&self.state, w);
 
+        let _lock = crate::output::OUTPUT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Clear the bottom bar we've been overwriting
         let mut err = io::stderr().lock();
-        write!(err, "\x1b[{};1H\x1b[2K\x1b[A", self.height).ok();
+        write!(err, "\x1b[{};1H\x1b[2K\x1b[A", h).ok();
         err.flush().ok();
 
         // Print final summary inline on stdout
@@ -300,10 +328,16 @@ impl StickyBar {
     }
 
     fn teardown(&self) {
-        // Clear the bottom bar line
-        let mut err = io::stderr().lock();
-        write!(err, "\x1b[{};1H\x1b[2K", self.height).ok();
-        err.flush().ok();
+        if !crate::output::is_tui_active() {
+            let h = terminal::size().map(|(_, h)| h).unwrap_or(self.height);
+            let _lock = crate::output::OUTPUT_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // Clear the bottom bar line
+            let mut err = io::stderr().lock();
+            write!(err, "\x1b[{};1H\x1b[2K", h).ok();
+            err.flush().ok();
+        }
         STICKY_ACTIVE.store(false, Ordering::Relaxed);
     }
 }

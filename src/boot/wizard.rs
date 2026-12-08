@@ -113,25 +113,11 @@ pub fn select_best_verified_card_for_environment(
 
     for &(model_id, card_name) in LOCAL_TIER_PRIORITY {
         if let Some(tier) = env.tiers.iter().find(|t| t.spec.id == model_id) {
-            let disk_ready =
-                tier.cached_on_disk || (tier.readiness.disk_measured && tier.readiness.disk_ok);
+            let disk_ready = tier.readiness.disk_measured && tier.readiness.disk_ok;
             if tier.hardware_fits && disk_ready {
                 if let Some(card) = find_card(card_name) {
                     return card;
                 }
-            }
-        }
-    }
-
-    if !env.disk_measured {
-        if let Some(tier) = env
-            .tiers
-            .iter()
-            .find(|t| t.spec.id == crate::boot::model::SHIPPED_BOOT_MODEL_ID && t.hardware_fits)
-        {
-            let _ = tier;
-            if let Some(card) = find_card("local-bundled") {
-                return card;
             }
         }
     }
@@ -219,6 +205,14 @@ pub fn interview(
     io: &mut dyn BootIo,
     detect: &dyn Fn(&RecipeCard) -> Option<DetectedModel>,
 ) -> Result<Option<WizardPlan>> {
+    interview_with_readiness(io, detect, None)
+}
+
+pub(crate) fn interview_with_readiness(
+    io: &mut dyn BootIo,
+    detect: &dyn Fn(&RecipeCard) -> Option<DetectedModel>,
+    readiness_override: Option<crate::boot::model::ModelResourceReadiness>,
+) -> Result<Option<WizardPlan>> {
     let boot_dir = crate::boot::model::boot_dir();
     let boot_env = crate::boot::chat::probe_boot_chat_environment(&boot_dir);
     let rec_card = select_best_verified_card_for_environment(&boot_env);
@@ -269,19 +263,34 @@ pub fn interview(
             (card, None, None, api_key)
         }
         "2" => {
-            let readiness = crate::boot::model::check_model_resource_readiness(
-                Some(crate::boot::model::SHIPPED_BOOT_MODEL_ID),
-                None,
-                &crate::boot::model::boot_dir(),
-            );
+            let readiness = readiness_override.clone().unwrap_or_else(|| {
+                crate::boot::model::check_model_resource_readiness(
+                    Some(crate::boot::model::SHIPPED_BOOT_MODEL_ID),
+                    None,
+                    &crate::boot::model::boot_dir(),
+                )
+            });
+            let ram_str = if readiness.ram_measured {
+                format!("{} MiB free RAM", readiness.available_ram_mb)
+            } else {
+                "unmeasured RAM".to_string()
+            };
+            let disk_str = if readiness.disk_measured {
+                format!("{} MiB free disk", readiness.available_disk_mb)
+            } else {
+                "unmeasured disk".to_string()
+            };
             io.say("Which local server?");
-            io.say(&format!(
-                "  Host resources: {} MiB free RAM, {} MiB free disk — recommended local fit: {} (ctx {})",
-                readiness.available_ram_mb,
-                readiness.available_disk_mb,
-                readiness.recommended_model_id,
-                readiness.recommended_context_length
-            ));
+            if readiness.is_ready() {
+                io.say(&format!(
+                    "  Host resources: {ram_str}, {disk_str} — recommended local fit: {} (ctx {})",
+                    readiness.recommended_model_id, readiness.recommended_context_length
+                ));
+            } else {
+                io.say(&format!(
+                    "  Host resources: {ram_str}, {disk_str} — local bundled fit not verified"
+                ));
+            }
             for tip in &readiness.tips {
                 io.say(&format!("  {}", tip));
             }
@@ -377,41 +386,72 @@ pub fn interview(
             let hw = crate::engine::probe_hardware();
             let boot_dir = crate::boot::model::boot_dir();
             let rec_model_id = hw.recommended_cohort_model_id();
-            let readiness = crate::boot::model::check_model_resource_readiness(
-                Some(rec_model_id),
-                None,
-                &boot_dir,
-            );
-            let local_card_name = if readiness.is_ready() {
-                match rec_model_id {
+            let readiness = readiness_override.unwrap_or_else(|| {
+                crate::boot::model::check_model_resource_readiness(
+                    Some(rec_model_id),
+                    None,
+                    &boot_dir,
+                )
+            });
+            let ram_free_str = if readiness.ram_measured {
+                format!("{} MiB free", readiness.available_ram_mb)
+            } else {
+                "unmeasured".to_string()
+            };
+            let disk_free_str = if readiness.disk_measured {
+                format!("{} MiB free disk", readiness.available_disk_mb)
+            } else {
+                "unmeasured disk".to_string()
+            };
+            let total_ram_str = if hw.ram_total_mb > 0 {
+                format!(
+                    "{:.1} GiB total RAM ({ram_free_str})",
+                    hw.ram_total_mb as f64 / 1024.0
+                )
+            } else {
+                format!("unmeasured total RAM ({ram_free_str})")
+            };
+            let local_card_name: Option<&'static str> = if readiness.is_ready() {
+                Some(match rec_model_id {
                     crate::boot::model::INKLING_2_MINI_MODEL_ID => "local-inkling-2-mini",
                     crate::boot::model::BONSAI_27B_MODEL_ID => "local-bonsai-27b",
                     "lfm3-1.7b-gsq-slq" => "local-lfm3-slq",
                     "lfm3-1.7b-gsq-1gb" => "local-lfm3-64k",
                     _ => "local-bundled",
-                }
+                })
             } else {
-                "local-bundled"
+                None
             };
             io.say("");
-            io.say(&format!(
-                "Measured hardware fit: {:.1} GiB total RAM ({} MiB free), backend {}, {} MiB free disk → recommended zero-key local card: `{}` (`{}`).",
-                hw.ram_total_mb as f64 / 1024.0,
-                readiness.available_ram_mb,
-                hw.preferred_backend().as_str(),
-                readiness.available_disk_mb,
-                local_card_name,
-                rec_model_id
-            ));
-            io.say("No server and no key yet — three quick options:");
-            io.say("  • [y] OpenRouter free tier (`openrouter-free`) — create a free key at https://openrouter.ai/keys");
-            io.say(&format!(
-                "  • [l] Zero-key local bundled engine (`{local_card_name}` on http://127.0.0.1:8787/v1)"
-            ));
-            io.say("  • [c] Selfware Cloud (`selfware-design` — https://llm.selfware.design/v1, deepseek-v4.1-flash, 1M ctx)");
-            let go = io.ask(
-                "  Set up openrouter-free [y], zero-key local [l], selfware-design [c], or cancel [N]: ",
-            )?;
+            if let Some(card_name) = local_card_name {
+                io.say(&format!(
+                    "Measured hardware fit: {total_ram_str}, backend {}, {disk_free_str} → recommended zero-key local card: `{card_name}` (`{rec_model_id}`).",
+                    hw.preferred_backend().as_str(),
+                ));
+                io.say("No server and no key yet — three quick options:");
+                io.say("  • [y] OpenRouter free tier (`openrouter-free`) — create a free key at https://openrouter.ai/keys");
+                io.say(&format!(
+                    "  • [l] Zero-key local bundled engine (`{card_name}` on http://127.0.0.1:8787/v1)"
+                ));
+                io.say("  • [c] Selfware Cloud (`selfware-design` — https://llm.selfware.design/v1, deepseek-v4.1-flash, 1M ctx)");
+            } else {
+                io.say(&format!(
+                    "Local bundled readiness check failed ({total_ram_str}, backend {}, {disk_free_str}) — zero-key local engine is not recommended; choose a remote provider.",
+                    hw.preferred_backend().as_str(),
+                ));
+                for tip in &readiness.tips {
+                    io.say(&format!("  {}", tip));
+                }
+                io.say("No server and no key yet — remote options:");
+                io.say("  • [y] OpenRouter free tier (`openrouter-free`) — create a free key at https://openrouter.ai/keys");
+                io.say("  • [c] Selfware Cloud (`selfware-design` — https://llm.selfware.design/v1, deepseek-v4.1-flash, 1M ctx)");
+            }
+            let prompt = if local_card_name.is_some() {
+                "  Set up openrouter-free [y], zero-key local [l], selfware-design [c], or cancel [N]: "
+            } else {
+                "  Set up openrouter-free [y], selfware-design [c], or cancel [N]: "
+            };
+            let go = io.ask(prompt)?;
             match go.trim().to_ascii_lowercase().as_str() {
                 "y" | "yes" | "openrouter" => {
                     let key = io.ask(
@@ -420,9 +460,12 @@ pub fn interview(
                     let api_key = (!key.is_empty()).then_some(key);
                     (find_card("openrouter-free").unwrap(), None, None, api_key)
                 }
-                "l" | "local" | "bundled" => {
-                    (find_card(local_card_name).unwrap(), None, None, None)
-                }
+                "l" | "local" | "bundled" if local_card_name.is_some() => (
+                    find_card(local_card_name.unwrap()).unwrap(),
+                    None,
+                    None,
+                    None,
+                ),
                 "c" | "cloud" | "selfware" | "selfware-design" => {
                     (find_card("selfware-design").unwrap(), None, None, None)
                 }
@@ -615,11 +658,7 @@ fn detect_model_at(endpoint: &str) -> Option<DetectedModel> {
         context_length: model
             .get("max_model_len")
             .or_else(|| model.get("context_length"))
-            .or_else(|| {
-                model
-                    .get("meta")
-                    .and_then(|m| m.get("n_ctx").or_else(|| m.get("n_ctx_train")))
-            })
+            .or_else(|| model.get("meta").and_then(|m| m.get("n_ctx")))
             .and_then(|value| value.as_u64())
             .and_then(|value| usize::try_from(value).ok())
             .filter(|value| *value > 0),
@@ -648,13 +687,23 @@ async fn doctor_for_path(path: &Path) -> Result<DoctorOutcome> {
     let mut config = crate::config::Config::load(Some(path.to_string_lossy().as_ref()))
         .context("loading the config boot just wrote")?;
     if crate::boot::model::is_boot_server_endpoint(&config.endpoint) {
-        match crate::boot::model::ensure_background_boot_server_for_model_with_context(
+        let context_explicit =
+            crate::config::unpack::provenance_is_user_set(&config, "context_length");
+        match crate::boot::model::ensure_background_boot_server_for_model_with_context_provenance(
             Some(&config.model),
             Some(config.context_length),
+            context_explicit,
         )
         .await
         {
             Ok(base_url) => {
+                if !context_explicit {
+                    if let Some(actual_ctx) =
+                        crate::boot::model::active_native_boot_server_context()
+                    {
+                        config.context_length = actual_ctx;
+                    }
+                }
                 if crate::boot::model::active_boot_server_kind()
                     == Some(crate::engine::EngineKind::StubHarness)
                 {
@@ -704,6 +753,36 @@ async fn doctor_for_path(path: &Path) -> Result<DoctorOutcome> {
     }
 }
 
+pub(crate) async fn run_bounded_onboarding_advisory_with<Prep, PrepFut, Boot, BootFut>(
+    boot_timeout: std::time::Duration,
+    already_healthy: bool,
+    prepare: Prep,
+    boot: Boot,
+) -> std::result::Result<String, (&'static str, String)>
+where
+    Prep: FnOnce() -> PrepFut,
+    PrepFut: std::future::Future<Output = Result<()>>,
+    Boot: FnOnce() -> BootFut,
+    BootFut: std::future::Future<Output = Result<String>>,
+{
+    if !already_healthy {
+        if let Err(err) = prepare().await {
+            return Err(("prepare", format!("{err:#}")));
+        }
+    }
+    match tokio::time::timeout(boot_timeout, boot()).await {
+        Ok(Ok(base_url)) => Ok(base_url),
+        Ok(Err(err)) => Err(("boot", format!("{err:#}"))),
+        Err(_) => Err((
+            "timeout",
+            format!(
+                "local FunctionGemma 270M server did not become healthy within {}s",
+                boot_timeout.as_secs()
+            ),
+        )),
+    }
+}
+
 /// `selfware boot --auto`: probe host PC capabilities, consult local
 /// FunctionGemma 270M in-process (when available, falling back cleanly to the
 /// deterministic hardware profiler), pick the best verified recipe card that
@@ -735,9 +814,10 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
     let fg_path = crate::boot::model::model_path_in(&boot_dir);
     let fg_spec = crate::boot::model::shipped_boot_model_spec();
     let fg_cached = !env.hw.simulated
-        && std::fs::symlink_metadata(&fg_path)
-            .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() == fg_spec.size_bytes)
-            .unwrap_or(false);
+        && (crate::boot::model::verify_model_file_spec(&fg_path, fg_spec).unwrap_or(false)
+            || crate::boot::model::find_bundled_model().is_some_and(|p| {
+                crate::boot::model::verify_model_file_spec(&p, fg_spec).unwrap_or(false)
+            }));
     let fg_can_boot = !env.hw.simulated
         && (fg_cached
             || env.hw.can_fit_cohort_model(
@@ -751,20 +831,35 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
             "  Consulting local FunctionGemma 270M in-process (pure-Rust backend: {})...",
             env.capabilities.selected_compute_backend.as_str()
         );
-        match tokio::time::timeout(
+        let already_healthy = crate::boot::model::find_healthy_boot_server_port(Some(
+            crate::boot::model::SHIPPED_BOOT_MODEL_ID,
+        ))
+        .await
+        .is_some();
+        let boot_dir_prep = boot_dir.clone();
+        match run_bounded_onboarding_advisory_with(
             std::time::Duration::from_secs(20),
-            crate::boot::model::ensure_background_boot_server_for_model_with_context(
-                Some(crate::boot::model::SHIPPED_BOOT_MODEL_ID),
-                Some(ONBOARDING_ADVISORY_CTX),
-            ),
+            already_healthy,
+            move || async move {
+                crate::boot::model::ensure_model_spec(&boot_dir_prep, fg_spec)
+                    .await
+                    .map(|_| ())
+            },
+            || async move {
+                crate::boot::model::ensure_background_boot_server_for_model_with_context(
+                    Some(crate::boot::model::SHIPPED_BOOT_MODEL_ID),
+                    Some(ONBOARDING_ADVISORY_CTX),
+                )
+                .await
+            },
         )
         .await
         {
-            Ok(Ok(base_url))
+            Ok(base_url)
                 if crate::boot::model::active_boot_server_kind()
                     != Some(crate::engine::EngineKind::StubHarness) =>
             {
-                started_fg_server = true;
+                started_fg_server = !already_healthy;
                 if let Some(advisory) =
                     crate::boot::chat::consult_functiongemma_onboarding_advisory(&env, &base_url)
                         .await
@@ -780,9 +875,19 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
                     );
                 }
             }
-            _ => {
+            Ok(_) => {
                 println!(
-                    "  FunctionGemma 270M unavailable offline; proceeding with deterministic hardware profile."
+                    "  FunctionGemma 270M server resolved to non-neural StubHarness; proceeding with deterministic hardware profile."
+                );
+            }
+            Err(("prepare", err)) => {
+                println!(
+                    "  FunctionGemma 270M model preparation failed ({err}); proceeding with deterministic hardware profile."
+                );
+            }
+            Err((_, err)) => {
+                println!(
+                    "  FunctionGemma 270M unavailable ({err}); proceeding with deterministic hardware profile."
                 );
             }
         }
@@ -858,20 +963,20 @@ async fn maybe_print_cached_functiongemma_advisory() {
     }
     let fg_path = crate::boot::model::model_path_in(&boot_dir);
     let fg_spec = crate::boot::model::shipped_boot_model_spec();
-    let fg_cached = std::fs::symlink_metadata(&fg_path)
-        .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() == fg_spec.size_bytes)
-        .unwrap_or(false);
-    let already_healthy =
-        crate::boot::model::is_boot_server_healthy(crate::boot::model::SERVER_PORT).await;
-    if !fg_cached && !already_healthy {
+    let fg_cached = crate::boot::model::verify_model_file_spec(&fg_path, fg_spec).unwrap_or(false)
+        || crate::boot::model::find_bundled_model().is_some_and(|p| {
+            crate::boot::model::verify_model_file_spec(&p, fg_spec).unwrap_or(false)
+        });
+    let healthy_port = crate::boot::model::find_healthy_boot_server_port(Some(
+        crate::boot::model::SHIPPED_BOOT_MODEL_ID,
+    ))
+    .await;
+    if !fg_cached && healthy_port.is_none() {
         return;
     }
 
-    let base_url = if already_healthy {
-        Some(format!(
-            "http://127.0.0.1:{}/v1",
-            crate::boot::model::SERVER_PORT
-        ))
+    let base_url = if let Some(port) = healthy_port {
+        Some(format!("http://127.0.0.1:{}/v1", port))
     } else {
         tokio::time::timeout(
             std::time::Duration::from_secs(15),
@@ -887,20 +992,19 @@ async fn maybe_print_cached_functiongemma_advisory() {
     let Some(base_url) = base_url else {
         return;
     };
-    if crate::boot::model::active_boot_server_kind() == Some(crate::engine::EngineKind::StubHarness)
+    if crate::boot::model::active_boot_server_kind() != Some(crate::engine::EngineKind::StubHarness)
     {
-        return;
-    }
-    if let Some(advisory) =
-        crate::boot::chat::consult_functiongemma_onboarding_advisory(&env, &base_url).await
-    {
-        println!("FunctionGemma 270M PC Advisory:");
-        for line in advisory.lines() {
-            println!("  {line}");
+        if let Some(advisory) =
+            crate::boot::chat::consult_functiongemma_onboarding_advisory(&env, &base_url).await
+        {
+            println!("FunctionGemma 270M PC Advisory:");
+            for line in advisory.lines() {
+                println!("  {line}");
+            }
+            println!();
         }
-        println!();
     }
-    if !already_healthy {
+    if healthy_port.is_none() {
         crate::boot::model::shutdown_native_boot_server_async().await;
         crate::boot::model::shutdown_background_boot_server();
     }

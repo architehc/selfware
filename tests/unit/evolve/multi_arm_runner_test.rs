@@ -319,6 +319,61 @@ fn median_is_the_lower_middle_sample() {
     assert_eq!(median_ns(&[4, 1, 3, 2]), Some(2));
 }
 
+#[test]
+fn truncated_or_summaryless_test_output_sets_error_and_blocks_consensus_gate() {
+    let mk_out = |stdout: &str, stdout_truncated: bool, stderr_truncated: bool| QuarantinedOutput {
+        program: "cargo".into(),
+        args: vec!["test".into()],
+        success: true,
+        exit_code: Some(0),
+        timed_out: false,
+        killed_descendants: false,
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: Vec::new(),
+        stdout_truncated,
+        stderr_truncated,
+        wall: Duration::from_millis(10),
+    };
+
+    let trunc_stdout = mk_out(
+        "running 200 tests\ntest result: ok. 10 passed; 0 failed;\n",
+        true,
+        false,
+    );
+    assert!(interpret_test_run_output(&trunc_stdout).is_err());
+
+    let trunc_stderr = mk_out("test result: ok. 10 passed; 0 failed;\n", false, true);
+    assert!(interpret_test_run_output(&trunc_stderr).is_err());
+
+    let missing_summary = mk_out("running 10 tests\n...head only...", false, false);
+    assert!(interpret_test_run_output(&missing_summary).is_err());
+
+    let clean = mk_out(
+        "running 10 tests\ntest result: ok. 10 passed; 0 failed;\n",
+        false,
+        false,
+    );
+    assert_eq!(interpret_test_run_output(&clean).unwrap(), (10, 0));
+
+    // A baseline whose test output was truncated carries error=Some(...) and 0/0 counts:
+    // no candidate arm may pass consensus gate or win against it.
+    let truncated_baseline = ArmMeasurement {
+        compiled: true,
+        tests_passed: 0,
+        tests_failed: 0,
+        bench_samples_ns: vec![100, 105, 110],
+        error: Some("cargo test output truncated (stdout_truncated=true, stderr_truncated=false); test summary incomplete".into()),
+        ..Default::default()
+    };
+    let report = runner(1).evaluate_arms(
+        &truncated_baseline,
+        &[arm("fast-arm", "Fast candidate", VALID)],
+        |_| Ok(measured(10, 0, &[50, 55, 60])),
+    );
+    assert!(!report.evaluations[0].passes_consensus_gate);
+    assert!(!report.consensus_met && report.winning_arm.is_none());
+}
+
 // --- quarantined end-to-end run (real cargo, everything in a TempDir) ---
 
 #[cfg(unix)]
@@ -367,7 +422,7 @@ mod quarantined {
             "[package]\nname = \"cand\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
         )
         .unwrap();
-        std::fs::write(repo.join("src/lib.rs"), lib_rs(800, true)).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), lib_rs(850, true)).unwrap();
         std::fs::write(
             repo.join("examples/bench.rs"),
             "fn main() { cand::work(); }\n",
@@ -423,20 +478,24 @@ mod quarantined {
         };
         // Needs rustc's machine-applicable `&` to compile.
         let needs_repair =
-            lib_rs(200, true) + "pub fn uses_take() -> usize { let s = String::new(); take(s) }\n";
+            lib_rs(300, true) + "pub fn uses_take() -> usize { let s = String::new(); take(s) }\n";
         let arms = vec![
-            lib_arm("fast", lib_rs(20, true)),
+            lib_arm("fast", lib_rs(10, true)),
             lib_arm("repaired", needs_repair),
-            lib_arm("regresses", lib_rs(20, false)),
+            lib_arm("regresses", lib_rs(10, false)),
             lib_arm("syntax", "pub fn broken( {".into()),
         ];
         let config = MultiArmConfig {
             consensus_threshold: 2,
             replicates: 2,
             bench_command: Some(
-                ["cargo", "run", "--quiet", "--offline", "--example", "bench"]
-                    .map(String::from)
-                    .to_vec(),
+                [
+                    "sh",
+                    "-c",
+                    "if [ -x \"$CARGO_TARGET_DIR/debug/examples/bench\" ]; then exec \"$CARGO_TARGET_DIR/debug/examples/bench\"; else exec cargo run --quiet --offline --example bench; fi",
+                ]
+                .map(String::from)
+                .to_vec(),
             ),
             parallel: 2,
             step_timeout: Duration::from_secs(300),

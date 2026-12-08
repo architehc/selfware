@@ -1229,30 +1229,29 @@ pub async fn run_axis2_env_chaos() -> Vec<EnvChaosCaseResult> {
             Err(e) => Err(e),
         };
 
-        let refused_res = match TcpListener::bind("127.0.0.1:0").await {
-            Ok(tmp_listener) => {
-                let closed_addr = tmp_listener.local_addr();
-                drop(tmp_listener);
-                match closed_addr {
-                    Ok(addr) => {
-                        let ep = format!("http://{addr}/v1");
-                        Ok(env_doctor::diagnose_endpoint_live(
-                            &ep,
-                            None,
-                            None,
-                            false,
-                            // Windows loopback TCP SYN retransmission takes ~2.0–2.5s before
-                            // returning WSAECONNREFUSED (os error 10061); allow 6s so Windows
-                            // classifies closed ports as ConnectionRefused rather than timeout.
-                            Duration::from_secs(6),
-                        )
-                        .await)
-                    }
-                    Err(e) => Err(anyhow::Error::new(e)),
-                }
-            }
-            Err(e) => Err(anyhow::Error::new(e)),
-        };
+        let closed_port = [9u16, 1u16]
+            .into_iter()
+            .find(|&p| {
+                std::net::TcpStream::connect_timeout(
+                    &std::net::SocketAddr::from(([127, 0, 0, 1], p)),
+                    Duration::from_millis(50),
+                )
+                .is_err()
+            })
+            .unwrap_or(9);
+        let refused_ep = format!("http://127.0.0.1:{closed_port}/v1");
+        let refused_res: anyhow::Result<env_doctor::EndpointDiagnostic> =
+            Ok(env_doctor::diagnose_endpoint_live(
+                &refused_ep,
+                None,
+                None,
+                false,
+                // Windows loopback TCP SYN retransmission takes ~2.0–2.5s before
+                // returning WSAECONNREFUSED (os error 10061); allow 6s so Windows
+                // classifies closed ports as ConnectionRefused rather than timeout.
+                Duration::from_secs(6),
+            )
+            .await);
 
         let latency_ms = started.elapsed().as_millis() as u64;
 
@@ -1659,7 +1658,7 @@ pub async fn run_axis3_functiongemma_accuracy(boot_dir: &Path) -> Axis3FunctionG
                     provider: "External Cloud".to_string(),
                     endpoint: "https://api.cloud.example/v1".to_string(),
                     model: "other-model".to_string(),
-                    context_length: 32_768,
+                    context_length: Some(32_768),
                     latency_ms: 120,
                     profile_name: None,
                 },
@@ -1667,7 +1666,7 @@ pub async fn run_axis3_functiongemma_accuracy(boot_dir: &Path) -> Axis3FunctionG
                     provider: "Local Ollama".to_string(),
                     endpoint: "http://127.0.0.1:11434/v1".to_string(),
                     model: "target-model".to_string(),
-                    context_length: 32_768,
+                    context_length: Some(32_768),
                     latency_ms: 5,
                     profile_name: None,
                 },
@@ -1682,7 +1681,7 @@ pub async fn run_axis3_functiongemma_accuracy(boot_dir: &Path) -> Axis3FunctionG
                     provider: "LAN vLLM".to_string(),
                     endpoint: "http://192.168.1.50:8000/v1".to_string(),
                     model: "qwen3-32b".to_string(),
-                    context_length: 65_536,
+                    context_length: Some(65_536),
                     latency_ms: 18,
                     profile_name: None,
                 },
@@ -1690,7 +1689,7 @@ pub async fn run_axis3_functiongemma_accuracy(boot_dir: &Path) -> Axis3FunctionG
                     provider: "Bundled FunctionGemma".to_string(),
                     endpoint: "http://127.0.0.1:8787/v1".to_string(),
                     model: "boot-assistant".to_string(),
-                    context_length: 32_768,
+                    context_length: Some(32_768),
                     latency_ms: 4,
                     profile_name: None,
                 },
@@ -1705,7 +1704,7 @@ pub async fn run_axis3_functiongemma_accuracy(boot_dir: &Path) -> Axis3FunctionG
                     provider: "External Cloud A".to_string(),
                     endpoint: "https://cloud-a.example/v1".to_string(),
                     model: "other".to_string(),
-                    context_length: 32_768,
+                    context_length: Some(32_768),
                     latency_ms: 50,
                     profile_name: None,
                 },
@@ -1713,7 +1712,7 @@ pub async fn run_axis3_functiongemma_accuracy(boot_dir: &Path) -> Axis3FunctionG
                     provider: "External Cloud B".to_string(),
                     endpoint: "https://cloud-b.example/v1".to_string(),
                     model: "other2".to_string(),
-                    context_length: 32_768,
+                    context_length: Some(32_768),
                     latency_ms: 40,
                     profile_name: None,
                 },
@@ -1721,7 +1720,7 @@ pub async fn run_axis3_functiongemma_accuracy(boot_dir: &Path) -> Axis3FunctionG
                     provider: "Loopback Native".to_string(),
                     endpoint: "http://127.0.0.1:8787/v1".to_string(),
                     model: "lfm3-1.7b-gsq-1gb".to_string(),
-                    context_length: 65_536,
+                    context_length: Some(65_536),
                     latency_ms: 2,
                     profile_name: None,
                 },

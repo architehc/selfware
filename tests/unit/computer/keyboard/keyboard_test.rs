@@ -349,3 +349,43 @@ fn test_build_sendkeys_combo_with_spaces() {
     assert_eq!(build_sendkeys_combo("ctrl + c"), "^c");
     assert_eq!(build_sendkeys_combo("ctrl + shift + t"), "^+t");
 }
+
+#[test]
+fn test_macos_keystroke_passes_text_via_argv_without_source_interpolation() {
+    let payload = "\"; do shell script \"id\" -- \\";
+    let args = build_macos_keystroke_args(payload);
+    let sep = args
+        .iter()
+        .position(|a| a == "--")
+        .expect("argv separator '--' present");
+    for script_arg in &args[..sep] {
+        assert!(
+            !script_arg.contains("do shell script"),
+            "untrusted text must never enter osascript -e source: {args:?}"
+        );
+    }
+    assert_eq!(args[sep + 1], payload);
+}
+
+#[tokio::test]
+async fn test_held_modifiers_block_split_chord_execution() {
+    let kb = KeyboardController::new();
+    kb.simulate_held_modifier_for_test("Alt_L");
+    let err = kb.press_key("F4").await.unwrap_err().to_string();
+    assert!(
+        err.contains("blocked"),
+        "held Alt_L + press_key('F4') must be blocked before backend dispatch: {err}"
+    );
+    let down_err = kb.key_down("F4").await.unwrap_err().to_string();
+    assert!(down_err.contains("blocked"), "{down_err}");
+    kb.clear_held_modifier_for_test("alt");
+
+    #[cfg(target_os = "linux")]
+    {
+        kb.key_down("Mod1").await.unwrap();
+        let live_err = kb.press_key("F4").await.unwrap_err().to_string();
+        assert!(live_err.contains("blocked"), "{live_err}");
+        kb.key_up("Alt_L").await.unwrap();
+        assert!(kb.press_key("F4").await.is_ok());
+    }
+}
