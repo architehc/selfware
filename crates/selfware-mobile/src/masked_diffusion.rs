@@ -814,9 +814,9 @@ impl MaskedDiffusionModel {
                         }
                     }
                     let mut denom = 0.0f32;
-                    for j in 0..seq_len {
-                        let w = (scratch.attn_probs[j] - max_score).exp();
-                        scratch.attn_probs[j] = w;
+                    for slot in &mut scratch.attn_probs[..seq_len] {
+                        let w = (*slot - max_score).exp();
+                        *slot = w;
                         denom += w;
                     }
                     let inv_denom = 1.0f32 / denom.max(1e-12);

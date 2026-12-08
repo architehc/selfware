@@ -1874,8 +1874,8 @@ pub fn decode_ble_heart_rate_2a37(bytes: &[u8]) -> Result<BleHeartRateSample> {
                 remaining.len()
             );
         }
-        for chunk in remaining.chunks_exact(2) {
-            let raw = u16::from_le_bytes([chunk[0], chunk[1]]);
+        for chunk in remaining.as_chunks::<2>().0 {
+            let raw = u16::from_le_bytes(*chunk);
             let ms = (f64::from(raw) * 1000.0) / 1024.0;
             rr_intervals_ms.push(ms);
         }
@@ -2843,12 +2843,14 @@ fn parse_ndef_text_payload(payload: &[u8]) -> Result<NdefTextPayload> {
             (true, text_bytes)
         };
         let units: Vec<u16> = body
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| {
                 if big_endian {
-                    u16::from_be_bytes([c[0], c[1]])
+                    u16::from_be_bytes(*c)
                 } else {
-                    u16::from_le_bytes([c[0], c[1]])
+                    u16::from_le_bytes(*c)
                 }
             })
             .collect();
@@ -3457,7 +3459,7 @@ pub fn decode_hex(input: &str) -> Result<Vec<u8>> {
         bail!("hex string must have an even number of hex digits");
     }
     let mut out = Vec::with_capacity(cleaned.len() / 2);
-    for pair in cleaned.chunks_exact(2) {
+    for pair in cleaned.as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0])
             .ok_or_else(|| anyhow!("invalid hex character '{}'", pair[0] as char))?;
         let lo = hex_nibble(pair[1])

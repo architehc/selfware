@@ -64,15 +64,15 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
     }
 
     public var totalEgressCloudBytes: UInt64 {
-        [
-            capability?.egressCloudBytes ?? 0,
-            lastResponse?.egressCloudBytes ?? 0,
-            overviewResponse?.egressCloudBytes ?? 0,
-            lastWipeReceipt?.egressCloudBytes ?? 0,
-            lastBurnReceipt?.egressCloudBytes ?? 0,
-            exportedSnapshotResponse?.egressCloudBytes ?? 0,
-            lastRestoreResponse?.egressCloudBytes ?? 0,
-        ].max() ?? 0
+        var maxBytes: UInt64 = 0
+        maxBytes = max(maxBytes, capability?.egressCloudBytes ?? 0)
+        maxBytes = max(maxBytes, lastResponse?.egressCloudBytes ?? 0)
+        maxBytes = max(maxBytes, overviewResponse?.egressCloudBytes ?? 0)
+        maxBytes = max(maxBytes, lastWipeReceipt?.egressCloudBytes ?? 0)
+        maxBytes = max(maxBytes, lastBurnReceipt?.egressCloudBytes ?? 0)
+        maxBytes = max(maxBytes, exportedSnapshotResponse?.egressCloudBytes ?? 0)
+        maxBytes = max(maxBytes, lastRestoreResponse?.egressCloudBytes ?? 0)
+        return maxBytes
     }
 
     public var activeInferenceMode: HealthInferenceMode {

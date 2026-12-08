@@ -2995,7 +2995,7 @@ fn decode_base64_standard(input: &str) -> Result<Vec<u8>, SocialAirlockError> {
         ));
     }
     let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
-    for chunk in filtered.chunks_exact(4) {
+    for chunk in filtered.as_chunks::<4>().0 {
         let v0 = b64_val(chunk[0])?;
         let v1 = b64_val(chunk[1])?;
         out.push((v0 << 2) | (v1 >> 4));
