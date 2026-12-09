@@ -1138,20 +1138,22 @@ pub mod spirv {
         b.extract(f32_ty, unpacked, 0)
     }
 
-    /// Pure-integer exact sign extension of an unsigned 8-bit value (`0..=255`) to `i32` (`-128..=127`):
-    /// `((val_u8 ^ 128) as i32) - 128`. Avoids `OpBitFieldSExtract`, which triggers a known
-    /// Qualcomm Adreno `qglc` miscompile on Snapdragon 8 Elite (Adreno 840).
+    /// Branchless exact sign extension of an unsigned 8-bit value (`0..=255`) to `i32` (`-128..=127`):
+    /// `if val_u8 >= 128 { (val_u8 as i32) - 256 } else { val_u8 as i32 }` via `OpSelect`.
+    /// Avoids both `OpBitFieldSExtract` AND `(u8 ^ 128) - 128` XOR idioms that Qualcomm Adreno 840
+    /// `qglc` miscompiles into broken signed bitfield extracts on Snapdragon 8 Elite Gen 5.
     fn emit_sign_extend_u8_to_i32(
         b: &mut SpirvBuilder,
-        u32_ty: u32,
+        bool_ty: u32,
         i32_ty: u32,
         c128_u: u32,
-        ci128: u32,
         val_u8: u32,
     ) -> u32 {
-        let xored = b.op2(OP_BITWISE_XOR, u32_ty, val_u8, c128_u);
-        let as_i32 = b.op1(OP_BITCAST, i32_ty, xored);
-        b.op2(OP_ISUB, i32_ty, as_i32, ci128)
+        let ci256 = b.const_i32(i32_ty, 256);
+        let is_neg = b.op2(OP_UGREATER_THAN_EQUAL, bool_ty, val_u8, c128_u);
+        let val_i32 = b.op1(OP_BITCAST, i32_ty, val_u8);
+        let neg_i32 = b.op2(OP_ISUB, i32_ty, val_i32, ci256);
+        b.select(i32_ty, is_neg, neg_i32, val_i32)
     }
 
     /// Emit `silu_mul_f32` compute shader:
@@ -1761,6 +1763,10 @@ pub mod spirv {
         let c1 = b.const_u32(u32_ty, 1);
 
         if let Some(sg) = sg_vars {
+            // Reconverge all 64 workgroup lanes after potentially divergent block loops
+            // (e.g. `total_halves = 32 < 64` in Q8_0/Q4_0) before `OpGroupNonUniformFAdd`,
+            // preventing Qualcomm Adreno 840 (`sg=64`) lane-mask corruption on single-subgroup waves.
+            b.barrier_workgroup(scope_wg, sem_wg);
             let mut sg_sums = Vec::with_capacity(tile_t);
             for &ls in local_sums {
                 sg_sums.push(b.subgroup_fadd_reduce(f32_ty, sg.scope_sg, ls));
@@ -2306,7 +2312,6 @@ pub mod spirv {
         let c64 = b.const_u32(u32_ty, LOCAL_SIZE_X);
         let c128 = b.const_u32(u32_ty, 128);
         let c255 = b.const_u32(u32_ty, 255);
-        let ci128 = b.const_i32(i32_ty, 128);
         let shared_len = b.const_u32(u32_ty, LOCAL_SIZE_X * (tile_t as u32));
         let f0 = b.const_f32(f32_ty, 0.0);
         let scope_wg = b.const_u32(u32_ty, SCOPE_WORKGROUP);
@@ -2423,7 +2428,7 @@ pub mod spirv {
             c255,
             qb_off,
         );
-        let q_i32 = emit_sign_extend_u8_to_i32(&mut b, u32_ty, i32_ty, c128, ci128, q_u8);
+        let q_i32 = emit_sign_extend_u8_to_i32(&mut b, bool_ty, i32_ty, c128, q_u8);
         let q_f32 = b.op1(OP_CONVERT_STOF, f32_ty, q_i32);
         for t in 0..tile_t {
             let x_idx = b.op2(OP_IADD, u32_ty, x_bases[t], k);
@@ -3590,7 +3595,6 @@ pub mod spirv {
         let c255 = b.const_u32(u32_ty, 255);
         let shared_len = b.const_u32(u32_ty, LOCAL_SIZE_X * (tile_t as u32));
         let ci32 = b.const_i32(i32_ty, 32);
-        let ci128 = b.const_i32(i32_ty, 128);
         let f0 = b.const_f32(f32_ty, 0.0);
         let scope_wg = b.const_u32(u32_ty, SCOPE_WORKGROUP);
         let sem_wg = b.const_u32(u32_ty, SEM_ACQ_REL_WORKGROUP);
@@ -3718,9 +3722,9 @@ pub mod spirv {
             c255,
             sc1_off,
         );
-        let sc0_i = emit_sign_extend_u8_to_i32(&mut b, u32_ty, i32_ty, c128, ci128, sc0_u);
+        let sc0_i = emit_sign_extend_u8_to_i32(&mut b, bool_ty, i32_ty, c128, sc0_u);
         let sc0_f = b.op1(OP_CONVERT_STOF, f32_ty, sc0_i);
-        let sc1_i = emit_sign_extend_u8_to_i32(&mut b, u32_ty, i32_ty, c128, ci128, sc1_u);
+        let sc1_i = emit_sign_extend_u8_to_i32(&mut b, bool_ty, i32_ty, c128, sc1_u);
         let sc1_f = b.op1(OP_CONVERT_STOF, f32_ty, sc1_i);
 
         let x_off = b.op2(OP_SHIFT_LEFT_LOGICAL, u32_ty, sub, c5);
@@ -5519,9 +5523,21 @@ impl VulkanComputeBackend {
         bail!("Vulkan compute backend is not enabled on this target")
     }
 
+    /// Initialize a specific Vulkan physical device ordinal with explicit subgroup control.
+    #[cfg(not(unix))]
+    pub fn new_on_device_with_subgroups(_ordinal: usize, _allow_subgroups: bool) -> Result<Self> {
+        bail!("Vulkan compute backend is not enabled on this target")
+    }
+
     /// Initialize a specific Vulkan physical device ordinal and pre-compile all SPIR-V compute pipelines.
     #[cfg(unix)]
     pub fn new_on_device(ordinal: usize) -> Result<Self> {
+        Self::new_on_device_with_subgroups(ordinal, true)
+    }
+
+    /// Initialize a specific Vulkan physical device ordinal with explicit subgroup control.
+    #[cfg(unix)]
+    pub fn new_on_device_with_subgroups(ordinal: usize, allow_subgroups: bool) -> Result<Self> {
         use std::ffi::{c_void, CStr};
         use std::ptr;
         use vk_ffi::*;
@@ -5860,9 +5876,10 @@ impl VulkanComputeBackend {
             // Uses SPIR-V 1.3 `OpGroupNonUniformFAdd` subgroup reductions when the device
             // advertises arithmetic subgroup support with `subgroup_size in 4..=64` dividing 64,
             // falling back cleanly to static unrolled workgroup reductions if a driver rejects it.
-            let disable_sg = std::env::var("SELFWARE_VULKAN_NO_SUBGROUPS")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
+            let disable_sg = !allow_subgroups
+                || std::env::var("SELFWARE_VULKAN_NO_SUBGROUPS")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
             let want_subgroups = !disable_sg && info.should_use_subgroups();
             let mut pipelines = std::collections::HashMap::new();
             let entry_name: &CStr = c"main";

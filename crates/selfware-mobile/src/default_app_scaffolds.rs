@@ -235,6 +235,12 @@ pub enum DefaultAppScaffoldError {
         /// Duplicate pathway identifier.
         pathway_id: String,
     },
+    /// Target micro-app enforces `layout_lock` and rejects structural/direct mutations.
+    #[error("layout_lock enforced: micro-app '{app_id}' layout is frozen and cannot be mutated")]
+    LayoutLocked {
+        /// Identifier of the locked micro-app.
+        app_id: String,
+    },
     /// Declarative bundle validation failed.
     #[error("micro-app validation error: {0}")]
     MicroApp(#[from] MicroAppError),
@@ -4543,11 +4549,148 @@ fn rename_node_recursive(node: &mut UiNode, target_id: &str, new_label: &str) ->
     }
 }
 
+/// Construct a [`DirectAppEditPatch`] from either a full `DirectAppEditPatch` JSON object
+/// or flat `edit_micro_app_direct` FunctionGemma tool arguments.
+pub fn direct_edit_patch_from_tool_args(args: &serde_json::Value) -> DirectAppEditPatch {
+    // First parse any directly matching DirectAppEditPatch fields (title, description,
+    // accent_hex, layout_template, compact_columns, tablet_columns, rename_node,
+    // remove_node_id, add_quick_card).
+    let mut patch: DirectAppEditPatch = serde_json::from_value(args.clone()).unwrap_or_default();
+
+    let Some(obj) = args.as_object() else {
+        return patch;
+    };
+
+    // Tolerate flat string layout_template in case deserialization skipped another field.
+    if patch.layout_template.is_none() {
+        if let Some(lt_str) = obj
+            .get("layout_template")
+            .and_then(serde_json::Value::as_str)
+        {
+            patch.layout_template = serde_json::from_value(serde_json::Value::String(
+                lt_str.trim().to_ascii_lowercase(),
+            ))
+            .ok();
+        }
+    }
+
+    // Flat rename_node_id + rename_node_label fields from FunctionGemma tool calls.
+    if patch.rename_node.is_none() {
+        if let (Some(nid), Some(lbl)) = (
+            obj.get("rename_node_id")
+                .and_then(serde_json::Value::as_str),
+            obj.get("rename_node_label")
+                .and_then(serde_json::Value::as_str),
+        ) {
+            let nid = nid.trim();
+            let lbl = lbl.trim();
+            if !nid.is_empty() && !lbl.is_empty() {
+                patch.rename_node = Some((nid.to_string(), lbl.to_string()));
+            }
+        }
+    }
+
+    // Flat quick_card_* fields from FunctionGemma tool calls.
+    if patch.add_quick_card.is_none() {
+        if let Some(qc_title) = obj
+            .get("quick_card_title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let qc_kind = obj
+                .get("quick_card_kind")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("note");
+            let qc_body = obj
+                .get("quick_card_body")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(qc_title);
+            let qc_suffix = obj
+                .get("quick_card_id_suffix")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| sanitize_id_slug(qc_title));
+            let qc_duration = obj
+                .get("quick_card_duration_seconds")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| v.clamp(10, 86_400) as u32);
+            patch.add_quick_card = Some(QuickCardSpec {
+                id_suffix: qc_suffix,
+                title: qc_title.to_string(),
+                subtitle: obj
+                    .get("quick_card_subtitle")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                kind: qc_kind.to_ascii_lowercase(),
+                body: qc_body.to_string(),
+                duration_seconds: qc_duration,
+            });
+        }
+    }
+
+    // Also pull string/integer fallbacks cleanly if full deser partially failed.
+    if patch.title.is_none() {
+        patch.title = obj
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    if patch.description.is_none() {
+        patch.description = obj
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    if patch.accent_hex.is_none() {
+        patch.accent_hex = obj
+            .get("accent_hex")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    if patch.compact_columns.is_none() {
+        patch.compact_columns = obj
+            .get("compact_columns")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v.clamp(1, 4) as u8);
+    }
+    if patch.tablet_columns.is_none() {
+        patch.tablet_columns = obj
+            .get("tablet_columns")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v.clamp(1, 6) as u8);
+    }
+    if patch.remove_node_id.is_none() {
+        patch.remove_node_id = obj
+            .get("remove_node_id")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    patch
+}
+
 /// Apply a [`DirectAppEditPatch`] purely in memory and validate under `SovereignDeviceOnly`.
 pub fn apply_direct_user_edit_to_bundle(
     base: &MicroAppBundle,
     patch: &DirectAppEditPatch,
 ) -> Result<(MicroAppBundle, Vec<String>), DefaultAppScaffoldError> {
+    if crate::medical_templates::is_layout_locked_app_id(&base.id) {
+        return Err(DefaultAppScaffoldError::LayoutLocked {
+            app_id: base.id.clone(),
+        });
+    }
     let mut edited = base.clone();
     let mut changes = Vec::new();
 
@@ -5168,5 +5311,19 @@ mod tests {
             vault.load_data("default_reminders_nfc").unwrap().records,
             before_records
         );
+
+        // 3. Rule 5 sweep: layout_lock medical templates must reject direct in-place edits.
+        let mut locked_bundle =
+            build_scaffold_bundle(DefaultAppScaffoldId::HealthBle, "RotatedQ4_0");
+        locked_bundle.id = "elder_eob_scam_shield".to_string();
+        let err = apply_direct_user_edit_to_bundle(
+            &locked_bundle,
+            &DirectAppEditPatch {
+                accent_hex: Some("#0F766E".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("layout_locked micro-app must reject DirectAppEditPatch");
+        assert!(matches!(err, DefaultAppScaffoldError::LayoutLocked { .. }));
     }
 }

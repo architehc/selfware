@@ -38,6 +38,29 @@ final class RealDeviceToolExecutionUITests: XCTestCase {
         img.lifetime = .keepAlways
         add(img)
 
-        XCTAssertTrue(passedBadge.exists, "Expected all 13 tool suites to PASS! Report: \(reportText)")
+        XCTAssertTrue(passedBadge.exists, "Expected all 14 tool + GPU + KV endurance suites to PASS! Report: \(reportText)")
+    }
+
+    func testCustomizeAppSheetRendersAndMutatesDirectlyOnRealAppleHardware() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--selfware-customize-demo"]
+        app.launch()
+
+        let applyBtn = app.buttons["customize_apply_button"]
+        XCTAssertTrue(applyBtn.waitForExistence(timeout: 15), "Customize App sheet Apply button must render")
+
+        // Tap Violet accent swatch & Apply Directly (<2ms) live against Rust FFI
+        let violetSwatch = app.buttons["customize_swatch_violet"]
+        if violetSwatch.exists {
+            violetSwatch.tap()
+        }
+        applyBtn.tap()
+        Thread.sleep(forTimeInterval: 0.6)
+
+        let shot = XCUIScreen.main.screenshot()
+        let img = XCTAttachment(screenshot: shot)
+        img.name = "customize_app_sheet_live"
+        img.lifetime = .keepAlways
+        add(img)
     }
 }

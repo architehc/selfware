@@ -56,6 +56,13 @@ class TestGenerateProductivityTrainingDataset(unittest.TestCase):
                 for line in (out_dir / f"{track}_test_ood.jsonl").read_text(encoding="utf-8").splitlines()
             }
             self.assertTrue(ood.issubset(ood_apps_seen), f"Expected all 6 OOD apps in {track}_test_ood.jsonl")
+        for split in ("train", "val", "test_ood"):
+            tools_seen = {
+                json.loads(line).get("expected_tool")
+                for line in (out_dir / f"router_{split}.jsonl").read_text(encoding="utf-8").splitlines()
+            }
+            self.assertIn("edit_micro_app_direct", tools_seen, f"Missing edit_micro_app_direct in router_{split}.jsonl")
+            self.assertIn("edit_micro_app", tools_seen, f"Missing edit_micro_app in router_{split}.jsonl")
 
     def test_compact_profile_deterministic_and_zero_leakage(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

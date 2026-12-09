@@ -71,11 +71,11 @@ pub use clarification::{
 pub use default_app_scaffolds::{
     active_pathways_on_bundle, adapt_bundle_to_device_inventory, apply_direct_user_edit_in_vault,
     apply_direct_user_edit_to_bundle, apply_evolution_pathway_to_bundle, build_scaffold_bundle,
-    default_app_scaffold_spec, evolve_default_app_pathway, install_default_app_scaffold,
-    list_default_app_scaffolds, seed_scaffold_demo_data, DefaultAppEvolutionReceipt,
-    DefaultAppScaffoldError, DefaultAppScaffoldId, DefaultAppScaffoldSpec, DirectAppEditPatch,
-    DirectAppEditReceipt, EvolutionPathwaySpec, EvolutionPillar, QuickCardSpec,
-    PATHWAY_CARD_ID_PREFIX,
+    default_app_scaffold_spec, direct_edit_patch_from_tool_args, evolve_default_app_pathway,
+    install_default_app_scaffold, list_default_app_scaffolds, seed_scaffold_demo_data,
+    DefaultAppEvolutionReceipt, DefaultAppScaffoldError, DefaultAppScaffoldId,
+    DefaultAppScaffoldSpec, DirectAppEditPatch, DirectAppEditReceipt, EvolutionPathwaySpec,
+    EvolutionPillar, QuickCardSpec, PATHWAY_CARD_ID_PREFIX,
 };
 pub use ffi::{LifecycleEvent, LifecycleSnapshot, SwMobileHandle, SwMobileTokenCallback};
 pub use grammar::{
@@ -736,7 +736,7 @@ mod tests {
         );
         assert!(estimated >= 100, "prompt should contain real instructions");
 
-        // 2. Verify FunctionGemma 270M IT declares all 7 tools with tool_choice = "required".
+        // 2. Verify FunctionGemma 270M IT declares all 8 tools with tool_choice = "required".
         let req = functiongemma_tool_request_payload(
             "Build me a private symptom & medication tracker with a daily chart",
             &[],
@@ -744,7 +744,7 @@ mod tests {
         assert_eq!(req["model"], TIER1_ROUTER_MODEL_ID);
         assert_eq!(req["tool_choice"], "required");
         let tools = req["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 8);
         let tool_names: Vec<&str> = tools
             .iter()
             .map(|t| t["function"]["name"].as_str().unwrap())
@@ -754,6 +754,7 @@ mod tests {
             vec![
                 "create_micro_app",
                 "edit_micro_app",
+                "edit_micro_app_direct",
                 "run_micro_app_action",
                 "rollback_micro_app",
                 "check_privacy_ledger",
@@ -762,7 +763,7 @@ mod tests {
             ]
         );
 
-        // 3. Deterministic routing covers all 7 tools cleanly.
+        // 3. Deterministic routing covers all 8 tools cleanly.
         let installed = vec!["symptom_medication_tracker".to_string()];
         assert_eq!(
             route_voice_intent_deterministic(
@@ -780,6 +781,23 @@ mod tests {
             .tool,
             MobileToolName::EditMicroApp
         );
+        let direct = route_voice_intent_deterministic(
+            "Change accent color to #0F766E and switch layout to master_detail_split with tablet columns 3",
+            &installed,
+        );
+        assert_eq!(direct.tool, MobileToolName::EditMicroAppDirect);
+        assert_eq!(direct.arguments["accent_hex"], "#0F766E");
+        assert_eq!(direct.arguments["layout_template"], "master_detail_split");
+        assert_eq!(direct.arguments["tablet_columns"], 3);
+        let parsed_direct = parse_functiongemma_tool_call(
+            "<start_function_call>call:edit_micro_app_direct{accent_hex:<escape>#10B981<escape>,app_id:<escape>symptom_medication_tracker<escape>,tablet_columns:3}<end_function_call>",
+            "Switch accent to emerald and tablet columns to 3",
+        )
+        .expect("parse FunctionGemma edit_micro_app_direct call");
+        assert_eq!(parsed_direct.tool, MobileToolName::EditMicroAppDirect);
+        let direct_patch = direct_edit_patch_from_tool_args(&parsed_direct.arguments);
+        assert_eq!(direct_patch.accent_hex.as_deref(), Some("#10B981"));
+        assert_eq!(direct_patch.tablet_columns, Some(3));
         assert_eq!(
             route_voice_intent_deterministic(
                 "Export symptom medication tracker to CSV",

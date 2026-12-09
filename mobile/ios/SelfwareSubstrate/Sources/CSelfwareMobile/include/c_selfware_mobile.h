@@ -932,6 +932,19 @@ char *sw_mobile_edit_micro_app_direct_json(
     const char *patch_json_utf8
 );
 
+/**
+ * Run a real on-device inference, compressed KV-cache (`F16` vs `RotatedQ4_0` vs `TurboQuantK3V2`),
+ * ARMv9 SME2 parity, Android Vulkan 10-kernel SPIR-V GPU parity, and OS RSS/Jetsam headroom
+ * endurance benchmark with `0 B` cloud egress.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_benchmark_live_inference_json(
+    SwMobileHandle *handle,
+    const char *kv_precision_utf8,
+    uint32_t num_tokens
+);
+
 #ifdef __cplusplus
 }
 #endif

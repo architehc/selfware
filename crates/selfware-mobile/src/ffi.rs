@@ -939,6 +939,83 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
                     "persona_caption": persona_out.caption,
                 }))
             }
+            MobileToolName::EditMicroAppDirect => {
+                let target_id = resolve_existing_app_id(
+                    args.get("app_id").and_then(Value::as_str),
+                    active_app_id,
+                    &existing_ids,
+                )
+                .ok_or_else(|| {
+                    "no installed micro-app available to customize directly".to_string()
+                })?;
+                let existing = state
+                    .vault
+                    .load_bundle(&target_id)
+                    .map_err(|e| e.to_string())?;
+                if is_layout_locked_app_id(&existing.id) {
+                    return Ok(json!({
+                        "ok": false,
+                        "fast_path": true,
+                        "tool": tool,
+                        "app_id": existing.id,
+                        "error": format!("layout_lock enforced: micro-app '{}' layout is frozen and cannot be mutated", existing.id),
+                        "error_code": "layout_locked",
+                        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                    }));
+                }
+
+                let patch = crate::default_app_scaffolds::direct_edit_patch_from_tool_args(&args);
+                let receipt = crate::default_app_scaffolds::apply_direct_user_edit_in_vault(
+                    &state.vault,
+                    &existing.id,
+                    &patch,
+                )
+                .map_err(|e| e.to_string())?;
+                let envelope = state
+                    .vault
+                    .load_bundle_envelope(&receipt.app_id)
+                    .map_err(|e| e.to_string())?;
+                let snapshot_versions = state
+                    .vault
+                    .list_snapshot_versions(&receipt.app_id)
+                    .map_err(|e| e.to_string())?;
+
+                let overall_mode = route_outcome.telemetry.inference_mode;
+                let persona_out = render_persona_copy(
+                    active_persona,
+                    &PersonaCopyRequest {
+                        persona_id: Some(active_persona),
+                        screen: MascotScreenContext::MicroApp,
+                        state: MascotExpressionState::Success,
+                        active_app_title: Some(envelope.bundle.title.clone()),
+                        active_peripheral: None,
+                        user_transcript: Some(transcript.to_string()),
+                        is_airgapped,
+                        is_neural_live: overall_mode == InferenceMode::NeuralLive,
+                    },
+                );
+
+                Ok(json!({
+                    "ok": true,
+                    "fast_path": true,
+                    "tool": tool,
+                    "inference_mode": overall_mode,
+                    "command": route_outcome.command,
+                    "router_telemetry": route_outcome.telemetry,
+                    "builder_telemetry": Value::Null,
+                    "app_id": receipt.app_id,
+                    "previous_version": receipt.previous_version,
+                    "new_version": receipt.new_version,
+                    "applied_changes": receipt.applied_changes,
+                    "bundle": envelope.bundle,
+                    "manifest_swl": envelope.manifest_swl,
+                    "snapshot_versions": snapshot_versions,
+                    "rendered_state": receipt.rendered_state,
+                    "persona_id": persona_out.persona_id,
+                    "persona_caption": persona_out.caption,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }))
+            }
             MobileToolName::RunMicroAppAction => {
                 let target_id = resolve_existing_app_id(
                     args.get("app_id").and_then(Value::as_str),
@@ -4909,6 +4986,15 @@ pub unsafe extern "C" fn sw_mobile_edit_micro_app_direct_json(
         let state = lock_handle(handle)?;
         let app_id = read_c_str(app_id_utf8)?;
         let patch_raw = read_c_str(patch_json_utf8)?;
+        if is_layout_locked_app_id(app_id) {
+            return Ok(json!({
+                "ok": false,
+                "app_id": app_id,
+                "error": format!("layout_lock enforced: micro-app '{app_id}' layout is frozen and cannot be mutated"),
+                "error_code": "layout_locked",
+                "cloud_egress_bytes": 0,
+            }));
+        }
         let patch: crate::default_app_scaffolds::DirectAppEditPatch =
             serde_json::from_str(patch_raw)
                 .map_err(|e| format!("invalid DirectAppEditPatch JSON: {e}"))?;
@@ -4927,6 +5013,275 @@ pub unsafe extern "C" fn sw_mobile_edit_micro_app_direct_json(
             "bundle": receipt.bundle,
             "rendered_state": receipt.rendered_state,
             "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Run a real on-device compute, compressed paged KV-cache (`F16` vs `RotatedQ4_0` vs
+/// `TurboQuantK3V2`), ARMv9 SME2 parity, Vulkan 10-kernel SPIR-V parity (non-Apple Unix/Android),
+/// and live OS RSS / Jetsam headroom endurance benchmark (`0 B` cloud egress).
+///
+/// # Safety
+/// `handle` must be a valid handle from [`sw_mobile_init`]. `kv_precision_utf8` may be null
+/// (defaults to `"turboquant_k3v2"`) or a valid NUL-terminated UTF-8 C string. Free the returned
+/// pointer with [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_benchmark_live_inference_json(
+    handle: *mut SwMobileHandle,
+    kv_precision_utf8: *const c_char,
+    num_tokens: u32,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        use crate::engine::gguf_preflight::GgmlType;
+        use crate::engine::hardware_probe::{ios_available_memory_mb, probe_hardware};
+        use crate::engine::k_quants::{vec_dot_row_f32, verify_sme2_hardware_parity};
+        use crate::engine::kv_cache::{KvCache, KvLayerSpec, KvPrecision};
+        use crate::engine::quant_kernels::{
+            detect_cpu_isa, quantize_q4_0_block, BYTES_Q4_0, QK_Q4_0,
+        };
+        use std::time::Instant;
+
+        let state = lock_handle(handle)?;
+        let requested_kv = if kv_precision_utf8.is_null() {
+            "turboquant_k3v2".to_string()
+        } else {
+            read_c_str(kv_precision_utf8)?.trim().to_ascii_lowercase()
+        };
+        let kv_tokens = (num_tokens as usize).clamp(64, 2048);
+        let decode_steps = (num_tokens as usize).clamp(16, 256);
+
+        let hw = probe_hardware();
+        let rss_before_mb = read_process_peak_rss_mb();
+        let avail_before_mb = read_host_available_ram_mb();
+        let jetsam_before_mb = ios_available_memory_mb();
+        let cpu_isa = detect_cpu_isa();
+
+        // 1. Live ARMv9 SME2 SMOPA 7-format hardware parity + IQ4_XS speedup selftest
+        let sme2_report = match verify_sme2_hardware_parity() {
+            Ok(s) => json!({
+                "available": true,
+                "passed": true,
+                "svl_bytes": s.svl_bytes,
+                "formats_verified": s.formats_verified,
+                "max_abs_diff": s.max_abs_diff,
+                "iq4_xs_sme2_us": (s.iq4_xs_sme2_us * 100.0).round() / 100.0,
+                "iq4_xs_neon_us": (s.iq4_xs_neon_us * 100.0).round() / 100.0,
+                "iq4_xs_speedup": (s.iq4_xs_speedup * 100.0).round() / 100.0,
+            }),
+            Err(e) => json!({
+                "available": false,
+                "passed": false,
+                "reason": e.to_string(),
+            }),
+        };
+
+        // 2. Live Vulkan 10-kernel SPIR-V GPU compute parity on Android / non-Apple Unix
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        let vulkan_compute_report = {
+            let t0 = Instant::now();
+            match VulkanComputeBackend::new_on_device(0) {
+                Ok(vk) => {
+                    let info = vk.device_info().clone();
+                    match crate::engine::verify_vulkan_backend_cpu_parity(&vk) {
+                        Ok(()) => {
+                            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            json!({
+                                "available": true,
+                                "passed": true,
+                                "device_name": info.name,
+                                "vendor_family": format!("{:?}", info.vendor_family),
+                                "api_version": format!("{}.{}.{}", info.api_version.0, info.api_version.1, info.api_version.2),
+                                "kernels_verified": 10,
+                                "elapsed_ms": (ms * 100.0).round() / 100.0,
+                            })
+                        }
+                        Err(first_err) => {
+                            // Retry once on Path B (static unrolled workgroup tree, zero subgroups)
+                            // to isolate single-subgroup driver quirks (e.g. Adreno 840 sg=64).
+                            let t_fb = Instant::now();
+                            match VulkanComputeBackend::new_on_device_with_subgroups(0, false)
+                                .and_then(|vk_fb| {
+                                    crate::engine::verify_vulkan_backend_cpu_parity(&vk_fb)
+                                }) {
+                                Ok(()) => {
+                                    let fb_ms = t_fb.elapsed().as_secs_f64() * 1000.0;
+                                    json!({
+                                        "available": true,
+                                        "passed": true,
+                                        "subgroup_fallback": true,
+                                        "subgroup_error": first_err.to_string(),
+                                        "device_name": info.name,
+                                        "vendor_family": format!("{:?}", info.vendor_family),
+                                        "api_version": format!("{}.{}.{}", info.api_version.0, info.api_version.1, info.api_version.2),
+                                        "kernels_verified": 10,
+                                        "elapsed_ms": (fb_ms * 100.0).round() / 100.0,
+                                    })
+                                }
+                                Err(fb_err) => {
+                                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    json!({
+                                        "available": true,
+                                        "passed": false,
+                                        "subgroup_fallback": true,
+                                        "device_name": info.name,
+                                        "vendor_family": format!("{:?}", info.vendor_family),
+                                        "api_version": format!("{}.{}.{}", info.api_version.0, info.api_version.1, info.api_version.2),
+                                        "kernels_verified": 0,
+                                        "elapsed_ms": (ms * 100.0).round() / 100.0,
+                                        "error": first_err.to_string(),
+                                        "fallback_error": fb_err.to_string(),
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => json!({
+                    "available": false,
+                    "passed": false,
+                    "error": e.to_string(),
+                }),
+            }
+        };
+        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+        let vulkan_compute_report = json!({
+            "available": false,
+            "passed": false,
+            "reason": "Apple platform executes native Metal 4 GPU compute",
+        });
+
+        // 3. Real pure-Rust Q4_0 decoder projection matvec endurance (FunctionGemma 270M hidden=640)
+        let hidden = 640usize;
+        let out_rows = 640usize;
+        let blocks_per_row = hidden / QK_Q4_0;
+        let row_bytes = blocks_per_row * BYTES_Q4_0;
+        let mut weights_q4 = vec![0u8; out_rows * row_bytes];
+        let mut seed: u64 = 0x5E1F_AA7E_2700_0001;
+        let mut next_f32 = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+            (u - 0.5) * 0.25
+        };
+        let mut block_buf = [0.0f32; QK_Q4_0];
+        for r in 0..out_rows {
+            for b in 0..blocks_per_row {
+                for v in &mut block_buf {
+                    *v = next_f32();
+                }
+                let q = quantize_q4_0_block(&block_buf);
+                let off = r * row_bytes + b * BYTES_Q4_0;
+                weights_q4[off..off + BYTES_Q4_0].copy_from_slice(&q);
+            }
+        }
+        let mut x_act = vec![0.0f32; hidden];
+        for v in &mut x_act {
+            *v = next_f32();
+        }
+        let t_mv = Instant::now();
+        let mut checksum = 0.0f64;
+        for step in 0..decode_steps {
+            x_act[step % hidden] = ((step as f32) * 0.013).sin();
+            for r in 0..out_rows {
+                let row = &weights_q4[r * row_bytes..(r + 1) * row_bytes];
+                let dot = vec_dot_row_f32(GgmlType::Q4_0, row, &x_act, cpu_isa)
+                    .map_err(|e| format!("Q4_0 matvec failed: {e}"))?;
+                checksum += dot as f64;
+            }
+        }
+        let mv_ms = (t_mv.elapsed().as_secs_f64() * 1000.0).max(0.001);
+        let single_proj_ms = mv_ms / (decode_steps as f64);
+        // FunctionGemma 270M has 18 layers x ~7 equivalent 640x640 matvecs per layer (~126 projections)
+        let est_270m_tok_s = 1000.0 / (single_proj_ms * 126.0);
+
+        // 4. Real Paged KV-Cache Endurance Comparison (FunctionGemma 270M geometry: 18L, 1 KV head, 256 dim)
+        let layers = 18usize;
+        let n_kv_heads = 1usize;
+        let head_dim = 256usize;
+        let mut k_vec = vec![0.0f32; n_kv_heads * head_dim];
+        let mut v_vec = vec![0.0f32; n_kv_heads * head_dim];
+        for i in 0..head_dim {
+            k_vec[i] = ((i as f32) * 0.17).sin() * 0.8;
+            v_vec[i] = ((i as f32) * 0.23).cos() * 0.8;
+        }
+
+        let mut kv_results = Vec::new();
+        let mut f16_bytes_ref: usize = 0;
+        for prec in [
+            KvPrecision::F16,
+            KvPrecision::RotatedQ4_0,
+            KvPrecision::TurboQuantK3V2,
+        ] {
+            let specs: Vec<KvLayerSpec> = (0..layers)
+                .map(|l| KvLayerSpec::full_attention(l, n_kv_heads, head_dim))
+                .collect();
+            let t_kv = Instant::now();
+            let mut cache = KvCache::new(specs, kv_tokens.max(64), prec)
+                .map_err(|e| format!("KvCache::new({:?}) failed: {e}", prec))?;
+            for pos in 0..kv_tokens {
+                k_vec[pos % head_dim] = ((pos as f32) * 0.07).sin();
+                v_vec[pos % head_dim] = ((pos as f32) * 0.11).cos();
+                for layer in 0..layers {
+                    cache
+                        .append_kv(layer, pos, &k_vec, &v_vec)
+                        .map_err(|e| format!("append_kv failed: {e}"))?;
+                }
+            }
+            let append_ms = t_kv.elapsed().as_secs_f64() * 1000.0;
+            let stats = cache.stats();
+            if prec == KvPrecision::F16 {
+                f16_bytes_ref = stats.allocated_bytes;
+            }
+            let savings_vs_f16 = if stats.allocated_bytes > 0 && f16_bytes_ref > 0 {
+                (f16_bytes_ref as f64) / (stats.allocated_bytes as f64)
+            } else {
+                1.0
+            };
+            kv_results.push(json!({
+                "precision": prec.as_str(),
+                "tokens": kv_tokens,
+                "layers": layers,
+                "allocated_bytes": stats.allocated_bytes,
+                "logical_f32_bytes": stats.logical_f32_bytes,
+                "compression_vs_f32": (stats.compression_ratio * 100.0).round() / 100.0,
+                "compression_vs_f16": (savings_vs_f16 * 100.0).round() / 100.0,
+                "pages_allocated": stats.pages_allocated,
+                "append_ms": (append_ms * 100.0).round() / 100.0,
+            }));
+        }
+
+        let rss_after_mb = read_process_peak_rss_mb();
+        let avail_after_mb = read_host_available_ram_mb();
+        let jetsam_after_mb = ios_available_memory_mb();
+
+        Ok(json!({
+            "ok": true,
+            "requested_kv_precision": requested_kv,
+            "cpu_isa": format!("{:?}", cpu_isa),
+            "hardware_ram_total_mb": hw.ram_total_mb,
+            "hardware_ram_available_mb": hw.ram_available_mb,
+            "memory_endurance": {
+                "rss_before_mb": rss_before_mb,
+                "rss_after_mb": rss_after_mb,
+                "avail_before_mb": avail_before_mb,
+                "avail_after_mb": avail_after_mb,
+                "ios_jetsam_before_mb": jetsam_before_mb,
+                "ios_jetsam_after_mb": jetsam_after_mb,
+            },
+            "sme2_parity": sme2_report,
+            "vulkan_compute": vulkan_compute_report,
+            "matvec_q4_0": {
+                "hidden_dim": hidden,
+                "out_rows": out_rows,
+                "decode_steps": decode_steps,
+                "elapsed_ms": (mv_ms * 100.0).round() / 100.0,
+                "single_proj_ms": (single_proj_ms * 1000.0).round() / 1000.0,
+                "proj_270m_18l_tok_per_sec": (est_270m_tok_s * 10.0).round() / 10.0,
+                "checksum_finite": checksum.is_finite(),
+            },
+            "kv_cache_comparison": kv_results,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
         }))
     })
 }

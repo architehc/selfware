@@ -7974,6 +7974,21 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         return raw
     }
 
+    /// Run live on-device SME2 parity, Q4_0 decoder matvec, compressed KV-cache (`F16` vs
+    /// `RotatedQ4_0` vs `TurboQuantK3V2`), and real OS RSS / Jetsam headroom endurance benchmark.
+    public func benchmarkLiveInferenceJson(
+        kvPrecision: String = "turboquant_k3v2",
+        numTokens: UInt32 = 512
+    ) throws -> String {
+        let raw = try invokeStringOperation("sw_mobile_benchmark_live_inference_json") { h in
+            kvPrecision.withCString { kvPtr in
+                sw_mobile_benchmark_live_inference_json(h, kvPtr, numTokens)
+            }
+        }
+        try checkFfiError(raw)
+        return raw
+    }
+
     internal func checkFfiError(_ json: String) throws {
         guard let data = json.data(using: .utf8),
               let envelope = try? decoder.decode(FfiErrorEnvelope.self, from: data),

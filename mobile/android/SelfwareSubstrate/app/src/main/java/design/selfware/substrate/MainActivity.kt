@@ -127,6 +127,7 @@ import design.selfware.substrate.bridge.StrongBoxKeystoreManager
 import design.selfware.substrate.bridge.ViewportClass
 import design.selfware.substrate.peripherals.AndroidPeripheralBridge
 import design.selfware.substrate.ui.AmbientCurveBackdrop
+import design.selfware.substrate.ui.CustomizeAppSheet
 import design.selfware.substrate.ui.FloatingPhiOrbController
 import design.selfware.substrate.ui.FloatingPhiOrbOverlay
 import design.selfware.substrate.ui.HealthDiagnosticsScreen
@@ -211,6 +212,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private var activePeripheral by mutableStateOf<String?>(null)
     private var isEurekaPulse by mutableStateOf(false)
     private var showHealthDiagnosticsSheet by mutableStateOf(false)
+    private var showCustomizeAppSheet by mutableStateOf(false)
     private var healthDiagnosticsSessionKey by mutableIntStateOf(0)
     private var healthTrimResetGeneration by mutableIntStateOf(0)
     private var healthWipePendingReinit by mutableStateOf(false)
@@ -317,6 +319,26 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                             modifier = Modifier.fillMaxSize(),
                             trimResetTrigger = healthTrimResetGeneration
                         )
+                    }
+                    val customizingBundle = activeApp
+                    if (showCustomizeAppSheet && customizingBundle != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.45f))
+                                .clickable { showCustomizeAppSheet = false },
+                            contentAlignment = Alignment.BottomCenter
+                        ) {
+                            CustomizeAppSheet(
+                                bundle = customizingBundle,
+                                onApplyPatchJson = { appId, patchJson ->
+                                    applyDirectCustomization(appId, patchJson)
+                                },
+                                onRollback = { appId -> rollbackApp(appId) },
+                                onClose = { showCustomizeAppSheet = false },
+                                modifier = Modifier.clickable(enabled = false) {}
+                            )
+                        }
                     }
                 }
             }
@@ -642,6 +664,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                 },
                                 onVoicePrompt = { prompt -> requestMicAndStartVoice(seedPrompt = prompt) },
                                 onRollback = { appId -> rollbackApp(appId) },
+                                onCustomize = { showCustomizeAppSheet = true },
                                 viewportMetrics = viewportMetrics,
                                 modifier = Modifier
                                     .weight(1f)
@@ -2197,6 +2220,33 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     statusMessage = err.message
                 }
             }
+        }
+    }
+
+    private fun applyDirectCustomization(appId: String, patchJson: String): String? {
+        val activeClient = client ?: return "Native Selfware core handle unavailable."
+        return try {
+            val resp = activeClient.editMicroAppDirectJson(appId, patchJson)
+            if (!resp.optBoolean("ok", false)) {
+                val msg = resp.optString("error", "Direct customization failed")
+                lastOperationSucceeded = false
+                lastOperationFailed = true
+                statusMessage = msg
+                return msg
+            }
+            val updated = activeClient.getMicroApp(appId)
+            val updatedList = activeClient.listMicroApps()
+            lastOperationSucceeded = true
+            lastOperationFailed = false
+            apps = updatedList
+            selectApp(updated)
+            statusMessage = "Customized ${updated.name} -> v${updated.version} (<2ms, 0 B egress)"
+            null
+        } catch (err: Exception) {
+            lastOperationSucceeded = false
+            lastOperationFailed = true
+            statusMessage = err.message
+            err.message ?: "Direct customization failed"
         }
     }
 

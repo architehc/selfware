@@ -106,14 +106,16 @@ pub enum VoiceRouterError {
     },
 }
 
-/// The 7 registered FunctionGemma 270M IT mobile router tool names.
+/// The 8 registered FunctionGemma 270M IT mobile router tool names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MobileToolName {
     /// Create a brand-new declarative Micro-App from voice/text intent.
     CreateMicroApp,
-    /// Edit an existing installed Micro-App with automatic pre-mutation snapshot.
+    /// Structurally edit or evolve an existing installed Micro-App via the builder with automatic pre-mutation snapshot.
     EditMicroApp,
+    /// Instant fast-path (<2ms) deterministic customization of an existing Micro-App without invoking the 1.7B builder.
+    EditMicroAppDirect,
     /// Execute a declared local SWL action on an existing Micro-App.
     RunMicroAppAction,
     /// Roll back a Micro-App to its previous or target snapshot version.
@@ -132,6 +134,7 @@ impl MobileToolName {
         match self {
             Self::CreateMicroApp => "create_micro_app",
             Self::EditMicroApp => "edit_micro_app",
+            Self::EditMicroAppDirect => "edit_micro_app_direct",
             Self::RunMicroAppAction => "run_micro_app_action",
             Self::RollbackMicroApp => "rollback_micro_app",
             Self::CheckPrivacyLedger => "check_privacy_ledger",
@@ -145,6 +148,7 @@ impl MobileToolName {
         match name.trim() {
             "create_micro_app" => Some(Self::CreateMicroApp),
             "edit_micro_app" => Some(Self::EditMicroApp),
+            "edit_micro_app_direct" => Some(Self::EditMicroAppDirect),
             "run_micro_app_action" => Some(Self::RunMicroAppAction),
             "rollback_micro_app" => Some(Self::RollbackMicroApp),
             "check_privacy_ledger" => Some(Self::CheckPrivacyLedger),
@@ -172,14 +176,42 @@ pub static FUNCTIONGEMMA_MOBILE_TOOLS: Lazy<Vec<Value>> = Lazy::new(|| {
         ),
         tool_decl(
             "edit_micro_app",
-            "Edit or update the active installed app: add a medication checklist, widget, slider, chart, timer, reminder, or switch the theme color.",
+            "Structurally edit or evolve an installed app via the builder: add a workflow pathway, medication checklist, sensor/BLE/NFC integration, slider, chart, or new screen logic.",
             json!({
                 "type": "object",
                 "properties": {
                     "app_id": { "type": "string", "description": "Existing app ID to edit" },
-                    "instruction": { "type": "string", "description": "Requested edit or theme change" }
+                    "instruction": { "type": "string", "description": "Requested structural edit or evolution pathway" }
                 },
                 "required": ["app_id", "instruction"]
+            }),
+        ),
+        tool_decl(
+            "edit_micro_app_direct",
+            "Instantly customize an installed app in place (<2ms, no rebuild): rename title/description, change #RRGGBB accent color, switch layout_template, adjust compact/tablet grid columns, rename/remove a node, or add a quick note/timer/metric card.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "app_id": { "type": "string", "description": "Existing app ID to customize directly" },
+                    "title": { "type": "string", "description": "New app title" },
+                    "description": { "type": "string", "description": "New concise app description" },
+                    "accent_hex": { "type": "string", "description": "Hex accent color like #0F766E" },
+                    "layout_template": {
+                        "type": "string",
+                        "enum": ["dashboard_grid", "master_detail_split", "focus_stage", "tracker_log", "feed_journal", "hardware_console"],
+                        "description": "Responsive layout template"
+                    },
+                    "compact_columns": { "type": "integer", "minimum": 1, "maximum": 4, "description": "Phone compact grid columns (1-4)" },
+                    "tablet_columns": { "type": "integer", "minimum": 1, "maximum": 6, "description": "Tablet grid columns (1-6)" },
+                    "rename_node_id": { "type": "string", "description": "Existing UI node ID to rename" },
+                    "rename_node_label": { "type": "string", "description": "New display label for rename_node_id" },
+                    "remove_node_id": { "type": "string", "description": "Existing top-level UI node ID to remove" },
+                    "quick_card_title": { "type": "string", "description": "Heading for a new quick card" },
+                    "quick_card_kind": { "type": "string", "enum": ["note", "timer", "metric"], "description": "Quick card widget kind" },
+                    "quick_card_body": { "type": "string", "description": "Quick card text, timer label, or metric label" },
+                    "quick_card_duration_seconds": { "type": "integer", "minimum": 10, "maximum": 86400, "description": "Optional timer duration in seconds" }
+                },
+                "required": ["app_id"]
             }),
         ),
         tool_decl(
@@ -255,7 +287,7 @@ fn tool_decl(name: &str, description: &str, parameters: Value) -> Value {
 }
 
 /// Build the OpenAI-compatible FunctionGemma 270M IT request payload with
-/// `tool_choice = "required"` and the 7 mobile tool declarations.
+/// `tool_choice = "required"` and the 8 mobile tool declarations.
 pub fn functiongemma_tool_request_payload(transcript: &str, existing_app_ids: &[String]) -> Value {
     let installed = if existing_app_ids.is_empty() {
         "none".to_string()
@@ -1037,7 +1069,25 @@ pub fn route_voice_intent_deterministic_with_active(
         ],
     );
 
-    // 6. Edit existing Micro-App
+    // 5b. Fast-path direct customization (<2ms in-place patch without invoking 1.7B builder)
+    if !has_explicit_create && (context_app.is_some() || !existing_app_ids.is_empty()) {
+        if let Some(mut direct_args) = extract_deterministic_direct_edit_args(&lower, trimmed) {
+            let app_id = context_app
+                .clone()
+                .or_else(|| existing_app_ids.first().cloned())
+                .unwrap_or_else(|| slugify_app_id(trimmed));
+            direct_args.insert("app_id".to_string(), Value::String(app_id));
+            return RoutedVoiceCommand {
+                tool: MobileToolName::EditMicroAppDirect,
+                arguments: Value::Object(direct_args),
+                routed_by: "deterministic-local-router".to_string(),
+                confidence: 0.93,
+                transcript: trimmed.to_string(),
+            };
+        }
+    }
+
+    // 6. Structural edit existing Micro-App (invokes 1.7B builder)
     let has_edit_verb = contains_any(
         &lower,
         &[
@@ -1142,6 +1192,211 @@ pub fn route_voice_intent_deterministic_with_active(
         routed_by: "deterministic-local-router".to_string(),
         confidence: 0.93,
         transcript: trimmed.to_string(),
+    }
+}
+
+/// Extract structured fast-path `edit_micro_app_direct` arguments when the user requests
+/// a deterministic direct customization (accent hex, layout template, grid columns,
+/// app rename, node removal, or quick card) without requiring 1.7B structural synthesis.
+fn extract_deterministic_direct_edit_args(
+    lower: &str,
+    trimmed: &str,
+) -> Option<serde_json::Map<String, Value>> {
+    // Structural evolutions / new workflows always route to the 1.7B builder (`edit_micro_app`).
+    if contains_any(
+        lower,
+        &[
+            "evolve",
+            "pathway",
+            "medication",
+            "checklist",
+            "slider",
+            "chart",
+            "ble ",
+            "bluetooth",
+            "nfc ",
+            "barometer",
+            "ocr",
+            "scam",
+            "clinician",
+            "burnable",
+            "zeroize",
+            "add a timer",
+            "add timer",
+            "add reminder",
+        ],
+    ) {
+        return None;
+    }
+
+    let mut out = serde_json::Map::new();
+
+    // 1. Explicit #RRGGBB hex accent color or named accent swatch with color/accent/theme keyword.
+    for token in
+        trimmed.split(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ';' | ')' | '('))
+    {
+        if token.len() == 7
+            && token.starts_with('#')
+            && token[1..].chars().all(|c| c.is_ascii_hexdigit())
+        {
+            out.insert(
+                "accent_hex".to_string(),
+                Value::String(token.to_ascii_uppercase()),
+            );
+            break;
+        }
+    }
+    if !out.contains_key("accent_hex")
+        && contains_any(lower, &["accent", "color", "colour", "theme"])
+    {
+        const SWATCHES: &[(&str, &str)] = &[
+            ("teal", "#0F766E"),
+            ("amber", "#D97706"),
+            ("cobalt", "#2563EB"),
+            ("blue", "#2563EB"),
+            ("violet", "#7C3AED"),
+            ("purple", "#7C3AED"),
+            ("emerald", "#059669"),
+            ("green", "#059669"),
+            ("rose", "#E11D48"),
+            ("red", "#DC2626"),
+            ("coral", "#EA580C"),
+            ("orange", "#EA580C"),
+            ("slate", "#475569"),
+            ("indigo", "#4F46E5"),
+            ("cyan", "#0891B2"),
+            ("forest", "#15803D"),
+            ("bronze", "#B45309"),
+        ];
+        for (name, hex) in SWATCHES {
+            if lower.contains(name) {
+                out.insert("accent_hex".to_string(), Value::String((*hex).to_string()));
+                break;
+            }
+        }
+    }
+
+    // 2. Canonical AppLayoutTemplate wire name or human alias.
+    const LAYOUTS: &[(&str, &str)] = &[
+        ("dashboard_grid", "dashboard_grid"),
+        ("master_detail_split", "master_detail_split"),
+        ("focus_stage", "focus_stage"),
+        ("tracker_log", "tracker_log"),
+        ("feed_journal", "feed_journal"),
+        ("hardware_console", "hardware_console"),
+        ("dashboard grid", "dashboard_grid"),
+        ("master detail", "master_detail_split"),
+        ("split view", "master_detail_split"),
+        ("focus stage", "focus_stage"),
+        ("tracker log", "tracker_log"),
+        ("feed journal", "feed_journal"),
+        ("hardware console", "hardware_console"),
+    ];
+    for (needle, wire) in LAYOUTS {
+        if lower.contains(needle) {
+            out.insert(
+                "layout_template".to_string(),
+                Value::String((*wire).to_string()),
+            );
+            break;
+        }
+    }
+
+    // 3. Compact & tablet grid columns.
+    if let Some(pos) = lower
+        .find("compact column")
+        .or_else(|| lower.find("phone column"))
+    {
+        if let Some(n) = extract_first_number(&lower[pos..]) {
+            let clamped = (n as u64).clamp(1, 4);
+            out.insert("compact_columns".to_string(), Value::from(clamped));
+        }
+    }
+    if let Some(pos) = lower
+        .find("tablet column")
+        .or_else(|| lower.find("ipad column"))
+    {
+        if let Some(n) = extract_first_number(&lower[pos..]) {
+            let clamped = (n as u64).clamp(1, 6);
+            out.insert("tablet_columns".to_string(), Value::from(clamped));
+        }
+    }
+
+    // 4. Direct app rename ("rename app to <Title>" / "rename title to <Title>").
+    for pat in ["rename app to ", "rename title to ", "change title to "] {
+        if let Some(pos) = lower.find(pat) {
+            let start = pos + pat.len();
+            if start < trimmed.len() {
+                let tail = &trimmed[start..];
+                let end = tail
+                    .find(',')
+                    .or_else(|| tail.to_ascii_lowercase().find(" and "))
+                    .unwrap_or(tail.len());
+                let new_title = tail[..end].trim().trim_matches('"').trim_matches('\'');
+                if !new_title.is_empty() {
+                    out.insert("title".to_string(), Value::String(new_title.to_string()));
+                    break;
+                }
+            }
+        }
+    }
+
+    // 5. Direct node removal ("remove node <id>" / "hide node <id>").
+    for pat in ["remove node ", "hide node "] {
+        if let Some(pos) = lower.find(pat) {
+            let start = pos + pat.len();
+            if start < trimmed.len() {
+                let node_id = trimmed[start..]
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !node_id.is_empty() {
+                    out.insert(
+                        "remove_node_id".to_string(),
+                        Value::String(node_id.to_string()),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    // 6. Direct quick card ("quick note card", "quick timer card", "quick metric card").
+    if contains_any(
+        lower,
+        &[
+            "quick card",
+            "quick note card",
+            "quick timer card",
+            "quick metric card",
+        ],
+    ) {
+        let kind = if lower.contains("timer") {
+            "timer"
+        } else if lower.contains("metric") {
+            "metric"
+        } else {
+            "note"
+        };
+        out.insert(
+            "quick_card_kind".to_string(),
+            Value::String(kind.to_string()),
+        );
+        out.insert(
+            "quick_card_title".to_string(),
+            Value::String(format!("Quick {}", kind.to_ascii_uppercase())),
+        );
+        out.insert(
+            "quick_card_body".to_string(),
+            Value::String(trimmed.to_string()),
+        );
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
     }
 }
 
@@ -5468,6 +5723,7 @@ fn build_phone_tooling_prompt_with_metadata(
     let core_tools = [
         MobileToolName::CreateMicroApp,
         MobileToolName::EditMicroApp,
+        MobileToolName::EditMicroAppDirect,
         MobileToolName::RunMicroAppAction,
         MobileToolName::RollbackMicroApp,
         MobileToolName::CheckPrivacyLedger,

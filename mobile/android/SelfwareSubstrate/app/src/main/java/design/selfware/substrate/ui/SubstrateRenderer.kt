@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.RemoveCircle
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -370,6 +371,7 @@ fun SubstrateRenderer(
     onVoicePrompt: (String) -> Unit,
     onRollback: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onCustomize: (() -> Unit)? = null,
     renderedState: RenderedAppState? = bundle.renderedState,
     inferenceMode: InferenceMode = InferenceMode.OFFLINE_DETERMINISTIC,
     computeBackend: String? = null,
@@ -482,6 +484,31 @@ fun SubstrateRenderer(
                                     reduceMotion = reduceMotion,
                                     thermalThrottled = thermalThrottled,
                                     modifier = Modifier.align(Alignment.CenterVertically)
+                                )
+                            }
+                        }
+
+                        if (onCustomize != null) {
+                            TextButton(
+                                onClick = onCustomize,
+                                modifier = Modifier
+                                    .testTag("renderer_customize_button")
+                                    .semantics {
+                                        contentDescription = "Customize ${bundle.name} directly"
+                                    }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Tune,
+                                    contentDescription = null,
+                                    tint = accentColor,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "Customize",
+                                    color = accentColor,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp
                                 )
                             }
                         }

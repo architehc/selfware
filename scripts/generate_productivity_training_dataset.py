@@ -14,8 +14,9 @@ Supports:
 Produces TWO synchronized, schema-exact SFT corpora:
   - Track R (router_{train,val,test_ood}.jsonl):
       FunctionGemma 270M ONNX-GQA exact wire syntax (`<start_function_declaration>`,
-      `<start_function_call>call:...<end_function_call>`) across the 7 verified
-      `FUNCTIONGEMMA_MOBILE_TOOLS`, 18 noisy voice/Siri ASR patterns, cold/installed/active
+      `<start_function_call>call:...<end_function_call>`) across all 8 verified
+      `FUNCTIONGEMMA_MOBILE_TOOLS` (including fast-path `edit_micro_app_direct`),
+      18 noisy voice/Siri ASR patterns, cold/installed/active
       app contexts, system governance tools, and `<UNTRUSTED_SOCIAL_FEED>` zero-tool
       prompt-injection hard negatives.
   - Track B (builder_{train,val,test_ood}.jsonl):
@@ -56,10 +57,28 @@ FG_MOBILE_TOOLS_DECLARATIONS = (
     "suggested_id:{description:<escape>Short lowercase slug like migraine_tracker<escape>,type:<escape>STRING<escape>}},"
     "required:[<escape>prompt<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>"
     "<start_function_declaration>declaration:edit_micro_app{"
-    "description:<escape>Edit or update the active installed app: add a medication checklist, widget, slider, chart, timer, reminder, or switch the theme color.<escape>,"
+    "description:<escape>Structurally edit or evolve an installed app via the builder: add a workflow pathway, medication checklist, sensor/BLE/NFC integration, slider, chart, or new screen logic.<escape>,"
     "parameters:{properties:{app_id:{description:<escape>Existing app ID to edit<escape>,type:<escape>STRING<escape>},"
-    "instruction:{description:<escape>Requested edit or theme change<escape>,type:<escape>STRING<escape>}},"
+    "instruction:{description:<escape>Requested structural edit or evolution pathway<escape>,type:<escape>STRING<escape>}},"
     "required:[<escape>app_id<escape>,<escape>instruction<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>"
+    "<start_function_declaration>declaration:edit_micro_app_direct{"
+    "description:<escape>Instantly customize an installed app in place (<2ms, no rebuild): rename title/description, change #RRGGBB accent color, switch layout_template, adjust compact/tablet grid columns, rename/remove a node, or add a quick note/timer/metric card.<escape>,"
+    "parameters:{properties:{"
+    "accent_hex:{description:<escape>Hex accent color like #0F766E<escape>,type:<escape>STRING<escape>},"
+    "app_id:{description:<escape>Existing app ID to customize directly<escape>,type:<escape>STRING<escape>},"
+    "compact_columns:{description:<escape>Phone compact grid columns (1-4)<escape>,maximum:4,minimum:1,type:<escape>INTEGER<escape>},"
+    "description:{description:<escape>New concise app description<escape>,type:<escape>STRING<escape>},"
+    "layout_template:{description:<escape>Responsive layout template<escape>,enum:[<escape>dashboard_grid<escape>,<escape>master_detail_split<escape>,<escape>focus_stage<escape>,<escape>tracker_log<escape>,<escape>feed_journal<escape>,<escape>hardware_console<escape>],type:<escape>STRING<escape>},"
+    "quick_card_body:{description:<escape>Quick card text, timer label, or metric label<escape>,type:<escape>STRING<escape>},"
+    "quick_card_duration_seconds:{description:<escape>Optional timer duration in seconds<escape>,maximum:86400,minimum:10,type:<escape>INTEGER<escape>},"
+    "quick_card_kind:{description:<escape>Quick card widget kind<escape>,enum:[<escape>note<escape>,<escape>timer<escape>,<escape>metric<escape>],type:<escape>STRING<escape>},"
+    "quick_card_title:{description:<escape>Heading for a new quick card<escape>,type:<escape>STRING<escape>},"
+    "remove_node_id:{description:<escape>Existing top-level UI node ID to remove<escape>,type:<escape>STRING<escape>},"
+    "rename_node_id:{description:<escape>Existing UI node ID to rename<escape>,type:<escape>STRING<escape>},"
+    "rename_node_label:{description:<escape>New display label for rename_node_id<escape>,type:<escape>STRING<escape>},"
+    "tablet_columns:{description:<escape>Tablet grid columns (1-6)<escape>,maximum:6,minimum:1,type:<escape>INTEGER<escape>},"
+    "title:{description:<escape>New app title<escape>,type:<escape>STRING<escape>}},"
+    "required:[<escape>app_id<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>"
     "<start_function_declaration>declaration:run_micro_app_action{"
     "description:<escape>Log or record a new entry, compute summary metrics, or export CSV/JSON inside an existing app.<escape>,"
     "parameters:{properties:{action_id:{description:<escape>Action name such as append_entry or export_local_csv<escape>,type:<escape>STRING<escape>},"
@@ -2449,29 +2468,78 @@ def generate_dataset(out_dir: Path, profile: str = "compact") -> dict[str, Any]:
                     patch = {"description": f"Customized offline {entry['title']} ({col_name} theme).", "accent_hex": col_hex}
                 edit_specs.append((ut, patch))
 
-        # Emit Track R edit routing rows (clean + noisy ASR)
-        for e_idx, (edit_ut, _patch) in enumerate(edit_specs):
+        # Emit Track R fast-path direct edit routing rows (`edit_micro_app_direct`, clean + noisy ASR)
+        def patch_to_direct_tool_args(aid: str, p: dict[str, Any]) -> dict[str, Any]:
+            dargs: dict[str, Any] = {"app_id": aid}
+            for k in ("title", "description", "accent_hex", "layout_template", "compact_columns", "tablet_columns", "remove_node_id"):
+                if k in p and p[k] is not None:
+                    dargs[k] = p[k]
+            if "rename_node" in p and isinstance(p["rename_node"], (list, tuple)) and len(p["rename_node"]) == 2:
+                dargs["rename_node_id"] = str(p["rename_node"][0])
+                dargs["rename_node_label"] = str(p["rename_node"][1])
+            if "add_quick_card" in p and isinstance(p["add_quick_card"], dict):
+                qc_obj = p["add_quick_card"]
+                dargs["quick_card_title"] = str(qc_obj.get("title", "Quick Card"))
+                dargs["quick_card_kind"] = str(qc_obj.get("kind", "note"))
+                dargs["quick_card_body"] = str(qc_obj.get("body", dargs["quick_card_title"]))
+                if qc_obj.get("duration_seconds") is not None:
+                    dargs["quick_card_duration_seconds"] = int(qc_obj["duration_seconds"])
+            return dargs
+
+        for e_idx, (edit_ut, patch_obj) in enumerate(edit_specs):
             sp = "test_ood" if is_ood else ("val" if (scaled and e_idx % 9 == 8) or (not scaled and (idx + e_idx) % 7 == 0) else "train")
             ut = f"(active app: {app_id}) {edit_ut}"
-            call = format_fg_call("edit_micro_app", {"app_id": app_id, "instruction": edit_ut})
+            dargs = patch_to_direct_tool_args(app_id, patch_obj)
+            call = format_fg_call("edit_micro_app_direct", dargs)
             add_router_row(sp, {
-                "id": f"r_edit_{app_id}_{e_idx}",
+                "id": f"r_direct_edit_{app_id}_{e_idx}",
                 "task": "router_tool_call", "app_id": app_id, "category": entry["category"],
-                "expected_tool": "edit_micro_app", "user_turn": ut,
+                "expected_tool": "edit_micro_app_direct", "user_turn": ut,
                 "prompt": format_fg_prompt(ut), "completion": call,
                 "text": format_fg_prompt(ut) + call + "<end_of_turn>",
                 "messages": make_messages(FG_DEVELOPER_HEADER + FG_MOBILE_TOOLS_DECLARATIONS, ut, call),
             })
             if scaled and e_idx < 6:
                 noisy_e = f"(active app: {app_id}) {make_noisy_asr(edit_ut, idx + e_idx * 3)}"
-                ncall = format_fg_call("edit_micro_app", {"app_id": app_id, "instruction": make_noisy_asr(edit_ut, idx + e_idx * 3)})
                 add_router_row(sp, {
-                    "id": f"r_edit_asr_{app_id}_{e_idx}",
+                    "id": f"r_direct_edit_asr_{app_id}_{e_idx}",
                     "task": "router_noisy_asr", "app_id": app_id, "category": entry["category"],
-                    "expected_tool": "edit_micro_app", "user_turn": noisy_e,
-                    "prompt": format_fg_prompt(noisy_e), "completion": ncall,
-                    "text": format_fg_prompt(noisy_e) + ncall + "<end_of_turn>",
-                    "messages": make_messages(FG_DEVELOPER_HEADER + FG_MOBILE_TOOLS_DECLARATIONS, noisy_e, ncall),
+                    "expected_tool": "edit_micro_app_direct", "user_turn": noisy_e,
+                    "prompt": format_fg_prompt(noisy_e), "completion": call,
+                    "text": format_fg_prompt(noisy_e) + call + "<end_of_turn>",
+                    "messages": make_messages(FG_DEVELOPER_HEADER + FG_MOBILE_TOOLS_DECLARATIONS, noisy_e, call),
+                })
+
+        # Emit Track R structural builder edits (`edit_micro_app`) so router learns direct vs structural split on ALL apps (incl. OOD!)
+        struct_edits = [
+            f"Add a weekly trend chart and medication-style streak checklist to {entry['title']}",
+            f"Evolve {entry['title']} with an NFC tag check-in pathway and QR fallback",
+            f"Add a custom slider and local voice-note transcription workflow to {entry['title']}",
+            f"Upgrade {entry['title']} with an offline clinician/advisor Markdown briefing screen",
+        ] if scaled else [f"Add a weekly trend chart and interactive checklist workflow to {entry['title']}"]
+        for se_i, se_instr in enumerate(struct_edits):
+            sp = "test_ood" if is_ood else ("val" if (scaled and se_i == 3) or (not scaled and idx % 7 == 0) else "train")
+            ut = f"(active app: {app_id}) {se_instr}"
+            scall = format_fg_call("edit_micro_app", {"app_id": app_id, "instruction": se_instr})
+            add_router_row(sp, {
+                "id": f"r_struct_edit_{app_id}_{se_i}",
+                "task": "router_tool_call", "app_id": app_id, "category": entry["category"],
+                "expected_tool": "edit_micro_app", "user_turn": ut,
+                "prompt": format_fg_prompt(ut), "completion": scall,
+                "text": format_fg_prompt(ut) + scall + "<end_of_turn>",
+                "messages": make_messages(FG_DEVELOPER_HEADER + FG_MOBILE_TOOLS_DECLARATIONS, ut, scall),
+            })
+            if scaled and se_i < 2:
+                nse_instr = make_noisy_asr(se_instr, idx * 3 + se_i + 11)
+                nut = f"(active app: {app_id}) {nse_instr}"
+                nscall = format_fg_call("edit_micro_app", {"app_id": app_id, "instruction": nse_instr})
+                add_router_row(sp, {
+                    "id": f"r_struct_edit_asr_{app_id}_{se_i}",
+                    "task": "router_noisy_asr", "app_id": app_id, "category": entry["category"],
+                    "expected_tool": "edit_micro_app", "user_turn": nut,
+                    "prompt": format_fg_prompt(nut), "completion": nscall,
+                    "text": format_fg_prompt(nut) + nscall + "<end_of_turn>",
+                    "messages": make_messages(FG_DEVELOPER_HEADER + FG_MOBILE_TOOLS_DECLARATIONS, nut, nscall),
                 })
 
         # Emit Track B DirectAppEditPatch rows across non-Tier-0 profiles (plus chained Turn-2 edits on v2!)

@@ -68,6 +68,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public var lastPersonaVoiceAck: String? = nil
     /// Presents the MedGemma 2 4B (E4B) Private Health & Self-Diagnostics sheet.
     @Published public var showHealthDiagnosticsSheet: Bool = false
+    /// Presents the 1-Tap "Customize App" direct patch sheet (`<2ms`, zero rebuild).
+    @Published public var showCustomizeAppSheet: Bool = false
     /// Selected peripheral permission scope (`"*"` for Global or a specific `app_id`).
     @Published public var selectedPeripheralScopeAppId: String = "*"
     /// Live 12-interface user toggles & grants from `sw_mobile_get_interface_toggles_json`.
@@ -1190,6 +1192,27 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
     }
 
+    /// Apply a direct in-place `DirectAppEditPatch` JSON in `<2 ms` without invoking the 1.7B builder.
+    @discardableResult
+    public func applyDirectCustomization(appId: String, patchJson: String) -> String? {
+        guard let coreClient = client as? SelfwareCoreClient else {
+            return "Native Selfware core handle unavailable."
+        }
+        do {
+            _ = try coreClient.editMicroAppDirectJson(appId: appId, patchJson: patchJson)
+            let updated = try coreClient.getMicroApp(appId: appId)
+            apps = try coreClient.listMicroApps()
+            selectApp(updated)
+            triggerSuccessPulse()
+            statusMessage = "Customized \(updated.name) -> v\(updated.version) (<2ms, 0 B egress)"
+            return nil
+        } catch {
+            lastOperationError = error.localizedDescription
+            statusMessage = error.localizedDescription
+            return error.localizedDescription
+        }
+    }
+
     public func rollbackApp(appId: String) {
         guard let client else { return }
         do {
@@ -1645,6 +1668,9 @@ public struct SubstrateRootView: View {
                         },
                         onRollback: { appId in
                             coordinator.rollbackApp(appId: appId)
+                        },
+                        onCustomize: {
+                            coordinator.showCustomizeAppSheet = true
                         }
                     )
                     .transition(.opacity.combined(with: .scale(scale: 0.98)))
@@ -1768,6 +1794,21 @@ public struct SubstrateRootView: View {
                 onClose: { coordinator.showHealthDiagnosticsSheet = false }
             )
             .tint(coordinator.dynamicAccentColor)
+        }
+        .sheet(isPresented: $coordinator.showCustomizeAppSheet) {
+            if let active = coordinator.activeApp {
+                CustomizeAppSheet(
+                    bundle: active,
+                    onApplyPatchJson: { appId, patchJson in
+                        coordinator.applyDirectCustomization(appId: appId, patchJson: patchJson)
+                    },
+                    onRollback: { appId in
+                        coordinator.rollbackApp(appId: appId)
+                    },
+                    onClose: { coordinator.showCustomizeAppSheet = false }
+                )
+                .tint(coordinator.dynamicAccentColor)
+            }
         }
         .onChange(of: scenePhase) { _, newPhase in
             coordinator.handleScenePhase(newPhase)

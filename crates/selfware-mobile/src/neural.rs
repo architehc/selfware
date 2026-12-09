@@ -1061,6 +1061,7 @@ impl MobileNeuralRuntime {
                 } else if matches!(
                     cmd.tool,
                     MobileToolName::EditMicroApp
+                        | MobileToolName::EditMicroAppDirect
                         | MobileToolName::RollbackMicroApp
                         | MobileToolName::RunMicroAppAction
                 ) && installed_app_ids.is_empty()
@@ -1892,6 +1893,7 @@ fn fill_contextual_app_id(
     let needs_app_id = matches!(
         cmd.tool,
         MobileToolName::EditMicroApp
+            | MobileToolName::EditMicroAppDirect
             | MobileToolName::RunMicroAppAction
             | MobileToolName::RollbackMicroApp
     );

@@ -458,6 +458,18 @@ object SelfwareCoreJni {
     @JvmStatic
     external fun nativeProbeRuntimeLibrariesJson(): String?
 
+    /** Maps to `sw_mobile_benchmark_live_inference_json(...)`. */
+    @JvmStatic
+    external fun nativeBenchmarkLiveInferenceJson(
+        handle: Long,
+        kvPrecisionUtf8: String?,
+        numTokens: Int
+    ): String?
+
+    /** Live OpenCL 1024f vector-add GPU compute smoke via dlopen (`libOpenCL.so` / `libOpenCL-pixel.so`). */
+    @JvmStatic
+    external fun nativeRunOpenClComputeSmokeJson(): String?
+
     /** Maps to `sw_mobile_install_default_app_scaffold_json(...)`. */
     @JvmStatic
     external fun nativeInstallDefaultAppScaffoldJson(
@@ -1510,6 +1522,23 @@ class SelfwareSubstrateClient(
         val raw = SelfwareCoreJni.nativeEditMicroAppDirectJson(h, appId, patchJson)
             ?: error("sw_mobile_edit_micro_app_direct_json returned null")
         JSONObject(raw)
+    }
+
+    /** Run live on-device Vulkan 10-kernel parity, SME2 parity, Q4_0 matvec & KV-cache endurance benchmark. */
+    fun benchmarkLiveInferenceJson(
+        kvPrecision: String = "turboquant_k3v2",
+        numTokens: Int = 512
+    ): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeBenchmarkLiveInferenceJson(h, kvPrecision, numTokens)
+            ?: error("sw_mobile_benchmark_live_inference_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Run live OpenCL 1024f GPU compute smoke via dynamically loaded `libOpenCL.so`. */
+    fun runOpenClComputeSmokeJson(): JSONObject {
+        val raw = SelfwareCoreJni.nativeRunOpenClComputeSmokeJson()
+            ?: error("nativeRunOpenClComputeSmokeJson returned null")
+        return JSONObject(raw)
     }
 
     override fun close() {

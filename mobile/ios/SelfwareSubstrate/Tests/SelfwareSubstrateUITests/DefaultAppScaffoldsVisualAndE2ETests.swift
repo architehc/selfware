@@ -286,7 +286,50 @@ final class DefaultAppScaffoldsVisualAndE2ETests: XCTestCase {
 
     func testRealDeviceToolExecutionAll13SuitesAndMetalGpuCompute() throws {
         let outcome = RealDeviceToolExecutionView.runAll13ToolSuites()
-        XCTAssertEqual(outcome.rows.count, 13, "Expected 13 suites, got \(outcome.rows.count): \(outcome.json)")
-        XCTAssertTrue(outcome.allPassed, "Expected all 13 Apple tool + Metal GPU compute suites to pass: \(outcome.json)")
+        XCTAssertEqual(outcome.rows.count, 14, "Expected 14 suites, got \(outcome.rows.count): \(outcome.json)")
+        XCTAssertTrue(outcome.allPassed, "Expected all 14 Apple tool + Metal GPU + KV endurance suites to pass: \(outcome.json)")
+    }
+
+    func testCustomizeAppSheetDraftEncodingAndDirectEditRoundtrip() throws {
+        XCTAssertEqual(CustomizeAccentSwatch.curated12.count, 12)
+        XCTAssertTrue(DirectAppEditPatchDraft.isLayoutLocked(appId: "elder_eob_scam_shield"))
+        XCTAssertFalse(DirectAppEditPatchDraft.isLayoutLocked(appId: "default_reminders_nfc"))
+
+        let draft = DirectAppEditPatchDraft(
+            title: "My Kitchen Hub",
+            description: "Fast 1-tap customized reminders",
+            accentHex: "#7C3AED",
+            layoutTemplate: .masterDetailSplit,
+            compactColumns: 1,
+            tabletColumns: 4,
+            includeQuickCard: true,
+            quickCardKind: .timer,
+            quickCardTitle: "Espresso Timer",
+            quickCardBody: "28s shot",
+            quickCardDurationSeconds: 28
+        )
+        let patchJson = try draft.toPatchJson()
+        XCTAssertTrue(patchJson.contains("\"accent_hex\":\"#7C3AED\""))
+        XCTAssertTrue(patchJson.contains("\"layout_template\":\"master_detail_split\""))
+        XCTAssertTrue(patchJson.contains("\"tablet_columns\":4"))
+        XCTAssertTrue(patchJson.contains("\"duration_seconds\":28"))
+
+        // Verify live Rust FFI roundtrip + layout_lock rejection
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sw_customize_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let client = try SelfwareSubstrateClient(
+            modelsDirectory: tmp.appendingPathComponent("models"),
+            vaultDirectory: tmp.appendingPathComponent("vault"),
+            privacyMode: .sovereignDeviceOnly
+        )
+        _ = try client.installDefaultAppScaffold("default_reminders_nfc", seedDemoData: true)
+        let editResp = try client.editMicroAppDirectJson(appId: "default_reminders_nfc", patchJson: patchJson)
+        XCTAssertTrue(editResp.contains("My Kitchen Hub"))
+        XCTAssertTrue(editResp.contains("user_card_espresso_timer"))
+        let rolled = try client.rollbackMicroApp(appId: "default_reminders_nfc")
+        XCTAssertNotEqual(rolled.name, "My Kitchen Hub")
     }
 }

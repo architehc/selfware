@@ -70,6 +70,8 @@ struct SelfwareSubstrateIOSAppEntry: App {
         WindowGroup {
             if ProcessInfo.processInfo.arguments.contains("--selfware-tool-verify") {
                 RealDeviceToolExecutionView()
+            } else if ProcessInfo.processInfo.arguments.contains("--selfware-customize-demo") {
+                CustomizeAppDemoView()
             } else if ProcessInfo.processInfo.arguments.contains("--selfware-device-probe") {
                 DeviceLibraryAndEndpointProbeView()
             } else if ProcessInfo.processInfo.arguments.contains("--selfware-default-apps-showcase") {

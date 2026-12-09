@@ -243,6 +243,7 @@ public struct SubstrateRendererView: View {
     public let onDispatchAction: SubstrateActionDispatcher
     public let onVoicePrompt: (String) -> Void
     public let onRollback: (String) -> Void
+    public let onCustomize: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var searchQueries: [String: String] = [:]
@@ -258,7 +259,8 @@ public struct SubstrateRendererView: View {
         appState: Binding<[String: String]>,
         onDispatchAction: @escaping SubstrateActionDispatcher,
         onVoicePrompt: @escaping (String) -> Void,
-        onRollback: @escaping (String) -> Void
+        onRollback: @escaping (String) -> Void,
+        onCustomize: (() -> Void)? = nil
     ) {
         self.bundle = bundle
         self.renderedState = renderedState ?? bundle.renderedState
@@ -270,6 +272,7 @@ public struct SubstrateRendererView: View {
         self.onDispatchAction = onDispatchAction
         self.onVoicePrompt = onVoicePrompt
         self.onRollback = onRollback
+        self.onCustomize = onCustomize
     }
 
     /// Backward-compatible initializer bridging `(String, [String: String]) -> Void` handlers.
@@ -479,6 +482,25 @@ public struct SubstrateRendererView: View {
                     VaultSealRecordsBadge(totalRecords: totalRecords, thermalThrottled: thermalThrottled)
                 }
                 Spacer()
+                if let onCustomize {
+                    Button {
+                        onCustomize()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "slider.horizontal.3")
+                            Text("Customize")
+                        }
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(dynamicAccentInkColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(dynamicAccentColor.opacity(0.12))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Customize \(bundle.name)")
+                    .accessibilityIdentifier("renderer_customize_button")
+                }
                 if bundle.canRollback {
                     Button {
                         onRollback(bundle.appId)

@@ -13,7 +13,8 @@
 
 use selfware_mobile::clarification::{detect_ambiguity, ClarificationPrompt};
 use selfware_mobile::default_app_scaffolds::{
-    adapt_bundle_to_device_inventory, apply_direct_user_edit_to_bundle, DirectAppEditPatch,
+    adapt_bundle_to_device_inventory, apply_direct_user_edit_to_bundle,
+    direct_edit_patch_from_tool_args, DirectAppEditPatch,
 };
 use selfware_mobile::grammar::{MicroAppGrammarMask, MicroAppGrammarVocab};
 use selfware_mobile::medical_templates::is_layout_locked_app_id;
@@ -197,6 +198,24 @@ fn main() {
                                 "{row_id}: expected tool '{expected}', got '{}'",
                                 cmd.tool.as_str()
                             ));
+                        } else if cmd.tool.as_str() == "edit_micro_app_direct" {
+                            let patch = direct_edit_patch_from_tool_args(&cmd.arguments);
+                            let has_mutation = patch.title.is_some()
+                                || patch.description.is_some()
+                                || patch.accent_hex.is_some()
+                                || patch.layout_template.is_some()
+                                || patch.compact_columns.is_some()
+                                || patch.tablet_columns.is_some()
+                                || patch.rename_node.is_some()
+                                || patch.remove_node_id.is_some()
+                                || patch.add_quick_card.is_some();
+                            if !has_mutation {
+                                errors.push(format!(
+                                    "{row_id}: edit_micro_app_direct produced empty DirectAppEditPatch"
+                                ));
+                            } else {
+                                router_passed += 1;
+                            }
                         } else {
                             router_passed += 1;
                         }

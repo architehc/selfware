@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dlfcn.h>
+#include <sys/time.h>
 #include <unistd.h>
 #if defined(__linux__) && defined(__aarch64__)
 #include <sys/auxv.h>
@@ -2070,6 +2071,233 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeEditMicroAppDirectJs
     zeroize_and_free_cstr(patch_c);
     zeroize_and_free_cstr(id_c);
     return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBenchmarkLiveInferenceJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring kv_precision_utf8,
+    jint num_tokens
+) {
+    (void)clazz;
+    char *kv_c = kv_precision_utf8 ? jstring_dup_utf8(env, kv_precision_utf8) : NULL;
+    uint32_t toks = num_tokens > 0 ? (uint32_t)num_tokens : 512u;
+    char *raw = sw_mobile_benchmark_live_inference_json(
+        handle_from_jlong(handle),
+        kv_c,
+        toks
+    );
+    if (kv_c != NULL) {
+        zeroize_and_free_cstr(kv_c);
+    }
+    return take_rust_json_to_jstring(env, raw);
+}
+
+/* Live OpenCL 1024f vector-add GPU compute smoke via dlopen (zero compile-time OpenCL SDK dep). */
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunOpenClComputeSmokeJson(
+    JNIEnv *env,
+    jclass clazz
+) {
+    (void)clazz;
+    static const char *kClLibs[] = {
+        "libOpenCL.so",
+        "/vendor/lib64/libOpenCL.so",
+        "libOpenCL-pixel.so"
+    };
+    const char *loaded_lib = NULL;
+    void *lib = NULL;
+    for (size_t i = 0; i < sizeof(kClLibs) / sizeof(kClLibs[0]); ++i) {
+        void *h = dlopen(kClLibs[i], RTLD_NOW | RTLD_LOCAL);
+        if (h != NULL) {
+            lib = h;
+            loaded_lib = kClLibs[i];
+            break;
+        }
+    }
+    if (!lib) {
+        return (*env)->NewStringUTF(
+            env,
+            "{\"ok\":true,\"available\":false,\"passed\":false,\"reason\":\"no OpenCL library loaded\"}"
+        );
+    }
+
+    typedef int32_t cl_int;
+    typedef uint32_t cl_uint;
+    typedef uint64_t cl_bitfield;
+    typedef void *cl_platform_id;
+    typedef void *cl_device_id;
+    typedef void *cl_context;
+    typedef void *cl_command_queue;
+    typedef void *cl_mem;
+    typedef void *cl_program;
+    typedef void *cl_kernel;
+
+    typedef cl_int (*FnGetPlatformIDs)(cl_uint, cl_platform_id *, cl_uint *);
+    typedef cl_int (*FnGetPlatformInfo)(cl_platform_id, cl_uint, size_t, void *, size_t *);
+    typedef cl_int (*FnGetDeviceIDs)(cl_platform_id, cl_bitfield, cl_uint, cl_device_id *, cl_uint *);
+    typedef cl_int (*FnGetDeviceInfo)(cl_device_id, cl_uint, size_t, void *, size_t *);
+    typedef cl_context (*FnCreateContext)(const intptr_t *, cl_uint, const cl_device_id *, void *, void *, cl_int *);
+    typedef cl_command_queue (*FnCreateCommandQueue)(cl_context, cl_device_id, cl_bitfield, cl_int *);
+    typedef cl_mem (*FnCreateBuffer)(cl_context, cl_bitfield, size_t, void *, cl_int *);
+    typedef cl_program (*FnCreateProgramWithSource)(cl_context, cl_uint, const char **, const size_t *, cl_int *);
+    typedef cl_int (*FnBuildProgram)(cl_program, cl_uint, const cl_device_id *, const char *, void *, void *);
+    typedef cl_kernel (*FnCreateKernel)(cl_program, const char *, cl_int *);
+    typedef cl_int (*FnSetKernelArg)(cl_kernel, cl_uint, size_t, const void *);
+    typedef cl_int (*FnEnqueueNDRange)(cl_command_queue, cl_kernel, cl_uint, const size_t *, const size_t *, const size_t *, cl_uint, const void *, void *);
+    typedef cl_int (*FnEnqueueReadBuffer)(cl_command_queue, cl_mem, cl_uint, size_t, size_t, void *, cl_uint, const void *, void *);
+    typedef cl_int (*FnFinish)(cl_command_queue);
+    typedef cl_int (*FnReleaseObj)(void *);
+
+    FnGetPlatformIDs pGetPlatforms = (FnGetPlatformIDs)dlsym(lib, "clGetPlatformIDs");
+    FnGetPlatformInfo pGetPlatformInfo = (FnGetPlatformInfo)dlsym(lib, "clGetPlatformInfo");
+    FnGetDeviceIDs pGetDevices = (FnGetDeviceIDs)dlsym(lib, "clGetDeviceIDs");
+    FnGetDeviceInfo pGetDeviceInfo = (FnGetDeviceInfo)dlsym(lib, "clGetDeviceInfo");
+    FnCreateContext pCreateContext = (FnCreateContext)dlsym(lib, "clCreateContext");
+    FnCreateCommandQueue pCreateQueue = (FnCreateCommandQueue)dlsym(lib, "clCreateCommandQueue");
+    FnCreateBuffer pCreateBuffer = (FnCreateBuffer)dlsym(lib, "clCreateBuffer");
+    FnCreateProgramWithSource pCreateProgram = (FnCreateProgramWithSource)dlsym(lib, "clCreateProgramWithSource");
+    FnBuildProgram pBuildProgram = (FnBuildProgram)dlsym(lib, "clBuildProgram");
+    FnCreateKernel pCreateKernel = (FnCreateKernel)dlsym(lib, "clCreateKernel");
+    FnSetKernelArg pSetKernelArg = (FnSetKernelArg)dlsym(lib, "clSetKernelArg");
+    FnEnqueueNDRange pEnqueueND = (FnEnqueueNDRange)dlsym(lib, "clEnqueueNDRangeKernel");
+    FnEnqueueReadBuffer pReadBuf = (FnEnqueueReadBuffer)dlsym(lib, "clEnqueueReadBuffer");
+    FnFinish pFinish = (FnFinish)dlsym(lib, "clFinish");
+    FnReleaseObj pRelKernel = (FnReleaseObj)dlsym(lib, "clReleaseKernel");
+    FnReleaseObj pRelProg = (FnReleaseObj)dlsym(lib, "clReleaseProgram");
+    FnReleaseObj pRelMem = (FnReleaseObj)dlsym(lib, "clReleaseMemObject");
+    FnReleaseObj pRelQueue = (FnReleaseObj)dlsym(lib, "clReleaseCommandQueue");
+    FnReleaseObj pRelCtx = (FnReleaseObj)dlsym(lib, "clReleaseContext");
+
+    char out[2048];
+    if (!pGetPlatforms || !pGetDevices || !pCreateContext || !pCreateQueue ||
+        !pCreateBuffer || !pCreateProgram || !pBuildProgram || !pCreateKernel ||
+        !pSetKernelArg || !pEnqueueND || !pReadBuf || !pFinish) {
+        snprintf(out, sizeof(out),
+                 "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\"%s\",\"reason\":\"missing OpenCL 1.2 entry points\"}",
+                 loaded_lib);
+        return (*env)->NewStringUTF(env, out);
+    }
+
+    cl_platform_id plat = NULL;
+    cl_uint nplat = 0;
+    if (pGetPlatforms(1, &plat, &nplat) != 0 || nplat == 0 || !plat) {
+        snprintf(out, sizeof(out),
+                 "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\"%s\",\"reason\":\"no OpenCL platforms\"}",
+                 loaded_lib);
+        return (*env)->NewStringUTF(env, out);
+    }
+
+    char plat_name[128] = "unknown";
+    if (pGetPlatformInfo) {
+        pGetPlatformInfo(plat, 0x0902u /* CL_PLATFORM_NAME */, sizeof(plat_name) - 1, plat_name, NULL);
+        plat_name[sizeof(plat_name) - 1] = '\0';
+    }
+
+    cl_device_id dev = NULL;
+    cl_uint ndev = 0;
+    /* Try CL_DEVICE_TYPE_GPU (1<<2 = 4), fallback CL_DEVICE_TYPE_ALL (0xFFFFFFFF) */
+    if (pGetDevices(plat, 4ull, 1, &dev, &ndev) != 0 || ndev == 0 || !dev) {
+        if (pGetDevices(plat, 0xFFFFFFFFull, 1, &dev, &ndev) != 0 || ndev == 0 || !dev) {
+            snprintf(out, sizeof(out),
+                     "{\"ok\":true,\"available\":false,\"passed\":false,\"library\":\"%s\",\"reason\":\"no OpenCL devices\"}",
+                     loaded_lib);
+            return (*env)->NewStringUTF(env, out);
+        }
+    }
+
+    char dev_name[128] = "unknown";
+    if (pGetDeviceInfo) {
+        pGetDeviceInfo(dev, 0x102Bu /* CL_DEVICE_NAME */, sizeof(dev_name) - 1, dev_name, NULL);
+        dev_name[sizeof(dev_name) - 1] = '\0';
+    }
+
+    struct timeval tv0, tv1;
+    gettimeofday(&tv0, NULL);
+
+    cl_int err = 0;
+    cl_context ctx = pCreateContext(NULL, 1, &dev, NULL, NULL, &err);
+    cl_command_queue q = (ctx && err == 0) ? pCreateQueue(ctx, dev, 0, &err) : NULL;
+
+    enum { N_ELEMS = 1024 };
+    float a[N_ELEMS], b[N_ELEMS], c[N_ELEMS];
+    for (int i = 0; i < N_ELEMS; ++i) {
+        a[i] = (float)i * 0.5f + 1.25f;
+        b[i] = (float)(N_ELEMS - i) * 0.25f - 0.75f;
+        c[i] = 0.0f;
+    }
+
+    /* CL_MEM_READ_ONLY (4) | CL_MEM_COPY_HOST_PTR (32) = 36; CL_MEM_WRITE_ONLY = 2 */
+    cl_mem buf_a = (q && err == 0) ? pCreateBuffer(ctx, 36ull, sizeof(a), a, &err) : NULL;
+    cl_mem buf_b = (buf_a && err == 0) ? pCreateBuffer(ctx, 36ull, sizeof(b), b, &err) : NULL;
+    cl_mem buf_c = (buf_b && err == 0) ? pCreateBuffer(ctx, 2ull, sizeof(c), NULL, &err) : NULL;
+
+    const char *src =
+        "__kernel void sw_add(__global const float* a, __global const float* b, __global float* o) {"
+        "  int i = get_global_id(0);"
+        "  if (i < 1024) { o[i] = a[i] + b[i]; }"
+        "}";
+    cl_program prog = (buf_c && err == 0) ? pCreateProgram(ctx, 1, &src, NULL, &err) : NULL;
+    if (prog && err == 0) {
+        err = pBuildProgram(prog, 1, &dev, NULL, NULL, NULL);
+    }
+    cl_kernel kern = (prog && err == 0) ? pCreateKernel(prog, "sw_add", &err) : NULL;
+    if (kern && err == 0) {
+        err |= pSetKernelArg(kern, 0, sizeof(cl_mem), &buf_a);
+        err |= pSetKernelArg(kern, 1, sizeof(cl_mem), &buf_b);
+        err |= pSetKernelArg(kern, 2, sizeof(cl_mem), &buf_c);
+        size_t gsize = (size_t)N_ELEMS;
+        if (err == 0) {
+            err = pEnqueueND(q, kern, 1, NULL, &gsize, NULL, 0, NULL, NULL);
+        }
+        if (err == 0) {
+            err = pFinish(q);
+        }
+        if (err == 0) {
+            err = pReadBuf(q, buf_c, 1u /* CL_TRUE */, 0, sizeof(c), c, 0, NULL, NULL);
+        }
+    }
+
+    gettimeofday(&tv1, NULL);
+    double elapsed_ms = ((double)(tv1.tv_sec - tv0.tv_sec) * 1000.0) +
+                        ((double)(tv1.tv_usec - tv0.tv_usec) / 1000.0);
+
+    float max_err = 0.0f;
+    if (err == 0) {
+        for (int i = 0; i < N_ELEMS; ++i) {
+            float diff = c[i] - (a[i] + b[i]);
+            if (diff < 0.0f) diff = -diff;
+            if (diff > max_err) max_err = diff;
+        }
+    }
+    bool passed = (err == 0) && (max_err < 1e-5f);
+
+    if (kern && pRelKernel) pRelKernel(kern);
+    if (prog && pRelProg) pRelProg(prog);
+    if (buf_c && pRelMem) pRelMem(buf_c);
+    if (buf_b && pRelMem) pRelMem(buf_b);
+    if (buf_a && pRelMem) pRelMem(buf_a);
+    if (q && pRelQueue) pRelQueue(q);
+    if (ctx && pRelCtx) pRelCtx(ctx);
+
+    size_t pos = 0;
+    pos += (size_t)snprintf(
+        out + pos, sizeof(out) - pos,
+        "{\"ok\":true,\"available\":true,\"passed\":%s,\"cl_err\":%d,\"elements\":%d,"
+        "\"elapsed_ms\":%.2f,\"max_abs_err\":%.6f,\"library\":\"%s\",\"platform_name\":\"",
+        passed ? "true" : "false", (int)err, (int)N_ELEMS, elapsed_ms, (double)max_err, loaded_lib
+    );
+    for (const char *p = plat_name; *p && pos + 8 < sizeof(out); ++p) {
+        out[pos++] = (*p == '"' || *p == '\\') ? ' ' : *p;
+    }
+    pos += (size_t)snprintf(out + pos, sizeof(out) - pos, "\",\"device_name\":\"");
+    for (const char *p = dev_name; *p && pos + 8 < sizeof(out); ++p) {
+        out[pos++] = (*p == '"' || *p == '\\') ? ' ' : *p;
+    }
+    snprintf(out + pos, sizeof(out) - pos, "\"}");
+    return (*env)->NewStringUTF(env, out);
 }
 
 JNIEXPORT void JNICALL

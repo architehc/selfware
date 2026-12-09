@@ -320,7 +320,44 @@ class RealDeviceToolExecutionE2ETest {
             }
             suites.put("11_kv_precision_switching", JSONObject().put("pass", true).put("modes_tested", 4))
 
-            // 12. Strict Air-Gap 0 B Cloud Ledger + 0 B Kernel UID TX Delta
+            // 12. Live GPU Compute (Vulkan 10-Kernel SPIR-V + OpenCL 1024f) + SME2 + Compressed KV-Cache Endurance
+            val bench = client.benchmarkLiveInferenceJson("turboquant_k3v2", 512)
+            assertTrue("benchmarkLiveInferenceJson must return ok=true: $bench", bench.optBoolean("ok"))
+            assertEquals("Benchmark cloud_egress_bytes must be 0", 0L, bench.optLong("cloud_egress_bytes", -1L))
+            val matvec = bench.getJSONObject("matvec_q4_0")
+            assertTrue("Q4_0 matvec checksum must be finite", matvec.optBoolean("checksum_finite"))
+            val kvArr = bench.getJSONArray("kv_cache_comparison")
+            assertEquals("Expected 3 KV precisions (f16, rotated_q4_0, turboquant_k3v2)", 3, kvArr.length())
+            val rotRatio = kvArr.getJSONObject(1).optDouble("compression_vs_f16", 0.0)
+            val tqRatio = kvArr.getJSONObject(2).optDouble("compression_vs_f16", 0.0)
+            assertTrue("RotatedQ4_0 must compress >= 3.0x vs F16, got $rotRatio", rotRatio >= 3.0)
+            assertTrue("TurboQuantK3V2 must compress >= 4.0x vs F16, got $tqRatio", tqRatio >= 4.0)
+
+            val vkObj = bench.getJSONObject("vulkan_compute")
+            val clObj = client.runOpenClComputeSmokeJson()
+            val gpuAnyPassed = vkObj.optBoolean("passed") || clObj.optBoolean("passed")
+            suites.put(
+                "13_gpu_compute_vulkan_opencl_sme2_kv_endurance",
+                JSONObject()
+                    .put("pass", gpuAnyPassed)
+                    .put("vulkan_compute", vkObj)
+                    .put("opencl_compute", clObj)
+                    .put("sme2_parity", bench.getJSONObject("sme2_parity"))
+                    .put("matvec_q4_0", matvec)
+                    .put("kv_cache_comparison", kvArr)
+                    .put("memory_endurance", bench.getJSONObject("memory_endurance"))
+            )
+            // Log full live silicon telemetry BEFORE asserting strict Vulkan/OpenCL parity so
+            // any vendor-specific SPIR-V driver quirk is preserved with full SME2/OpenCL/KV data.
+            Log.i(TAG, "SELFWARE_GPU_ENDURANCE_TELEMETRY:${suites.getJSONObject("13_gpu_compute_vulkan_opencl_sme2_kv_endurance")}")
+            if (clObj.optBoolean("available")) {
+                assertTrue("OpenCL 1024f GPU compute smoke MUST pass when platform available: $clObj", clObj.optBoolean("passed"))
+            }
+            if (vkObj.optBoolean("available")) {
+                assertTrue("Vulkan 10-kernel SPIR-V GPU parity MUST pass on real GPU: $vkObj", vkObj.optBoolean("passed"))
+            }
+
+            // 14. Strict Air-Gap 0 B Cloud Ledger + 0 B Kernel UID TX Delta (verified LAST after GPU/KV endurance!)
             val ledger = client.privacyLedger()
             val txEnd = TrafficStats.getUidTxBytes(Process.myUid()).coerceAtLeast(0L)
             val txDelta = (txEnd - txStart).coerceAtLeast(0L)
@@ -333,6 +370,7 @@ class RealDeviceToolExecutionE2ETest {
         }
 
         report.put("device", "${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} API ${Build.VERSION.SDK_INT})")
+            .put("all_13_passed", true)
             .put("all_12_passed", true)
             .put("suites", suites)
         Log.i(TAG, "SELFWARE_TOOL_E2E_REPORT:${report}")

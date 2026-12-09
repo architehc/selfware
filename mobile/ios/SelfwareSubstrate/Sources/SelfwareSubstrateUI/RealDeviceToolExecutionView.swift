@@ -24,12 +24,12 @@ public struct RealDeviceToolExecutionView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Selfware Tool Verification")
                             .font(.headline.weight(.bold))
-                        Text("13 End-to-End Tool & GPU Suites · 0 B Cloud")
+                        Text("14 End-to-End Tool, GPU & KV Endurance Suites · 0 B Cloud")
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Text(isRunning ? "RUNNING" : (allPassed ? "13/13 PASS" : "FAILED"))
+                    Text(isRunning ? "RUNNING" : (allPassed ? "14/14 PASS" : "FAILED"))
                         .font(.caption2.monospaced().weight(.bold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
@@ -322,6 +322,37 @@ public struct RealDeviceToolExecutionView: View {
             // 13. Real Apple Metal GPU Compute Shader Execution
             let (gpuOk, gpuDetail) = runMetalGpuComputeSmoke()
             record("13_metal_gpu_compute", "13. Live Metal GPU Compute", gpuOk, gpuDetail)
+
+            // 14. Live On-Device Inference, Compressed KV-Cache (F16 vs RotatedQ4_0 vs TurboQuantK3V2) & Jetsam Endurance
+            let benchRaw = try client.benchmarkLiveInferenceJson(kvPrecision: "turboquant_k3v2", numTokens: 512)
+            var benchOk = false
+            var benchDetail = "benchmark JSON parse failed"
+            if let benchData = benchRaw.data(using: .utf8),
+               let benchObj = try? JSONSerialization.jsonObject(with: benchData) as? [String: Any],
+               let okFlag = benchObj["ok"] as? Bool, okFlag,
+               let kvArr = benchObj["kv_cache_comparison"] as? [[String: Any]], kvArr.count == 3,
+               let matvec = benchObj["matvec_q4_0"] as? [String: Any],
+               let mem = benchObj["memory_endurance"] as? [String: Any]
+            {
+                let rotComp = (kvArr[1]["compression_vs_f16"] as? Double) ?? 0.0
+                let tqComp = (kvArr[2]["compression_vs_f16"] as? Double) ?? 0.0
+                let tokS = (matvec["proj_270m_18l_tok_per_sec"] as? Double) ?? 0.0
+                let rssAfter = (mem["rss_after_mb"] as? Double) ?? 0.0
+                let jetsamAfter = mem["ios_jetsam_after_mb"] as? Int
+                let sme2 = benchObj["sme2_parity"] as? [String: Any]
+                let sme2Avail = (sme2?["available"] as? Bool) ?? false
+                let sme2Speedup = (sme2?["iq4_xs_speedup"] as? Double) ?? 0.0
+                let egress = (benchObj["cloud_egress_bytes"] as? Int) ?? -1
+                benchOk = rotComp >= 3.0 && tqComp >= 4.0 && egress == 0
+                let jetsamTxt = jetsamAfter.map { "\($0)MB Jetsam" } ?? "sim/macOS"
+                let smeTxt = sme2Avail ? String(format: "SME2 %.2fx", sme2Speedup) : "NEON"
+                benchDetail = String(
+                    format: "Q4_0 %.1f tok/s (%@), RotQ4=%.2fx, TQ3V2=%.2fx, RSS=%.1fMB, %@",
+                    tokS, smeTxt, rotComp, tqComp, rssAfter, jetsamTxt
+                )
+                jsonMap["14_live_inference_kv_jetsam_endurance_raw"] = benchObj
+            }
+            record("14_live_inference_kv_jetsam_endurance", "14. Live Q4_0 + KV + Jetsam Endurance", benchOk, benchDetail)
         } catch {
             record("fatal_error", "Fatal Error", false, error.localizedDescription)
         }
