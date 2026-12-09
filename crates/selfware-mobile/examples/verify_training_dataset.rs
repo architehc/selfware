@@ -1,34 +1,40 @@
-//! Deterministic Rust Verification Gate for Selfware Mobile SFT JSONL Datasets.
+//! Deterministic Rust Verification Gate for Selfware Mobile SFT JSONL Datasets (v2).
 //!
 //! Validates 100% of generated Track R (FunctionGemma 270M Router) and Track B (LFM3/Qwen
 //! Builder & Direct Editor) JSONL rows against the live compiled `selfware-mobile` parsers,
 //! schema validators, `MicroAppGrammarMask` PDA, hardware-adaptation idempotency check,
-//! `DirectAppEditPatch` applier, `ClarificationPrompt` detector, Outbound DLP engine, and
-//! Sacred-Space safety policy.
+//! `DirectAppEditPatch` applier (including chained multi-turn `v1->v2->v3` edits),
+//! `ClarificationPrompt` detector, Outbound DLP engine, Sacred-Space safety policy,
+//! medical `layout_lock` immunity, cross-split zero-leakage checks, and live runtime
+//! `render_app_state` smoke checks.
 //!
 //! Usage:
-//!   `cargo run -p selfware-mobile --example verify_training_dataset -- <dataset_dir>`
+//!   `cargo run --release -p selfware-mobile --example verify_training_dataset -- <dataset_dir>`
 
 use selfware_mobile::clarification::{detect_ambiguity, ClarificationPrompt};
 use selfware_mobile::default_app_scaffolds::{
     adapt_bundle_to_device_inventory, apply_direct_user_edit_to_bundle, DirectAppEditPatch,
 };
 use selfware_mobile::grammar::{MicroAppGrammarMask, MicroAppGrammarVocab};
-use selfware_mobile::micro_app::{validate_micro_app_bundle, MicroAppBundle};
+use selfware_mobile::medical_templates::is_layout_locked_app_id;
+use selfware_mobile::micro_app::{validate_micro_app_bundle, MicroAppBundle, UiNode};
 use selfware_mobile::peripherals::{
     AdapterPowerState, CameraInventorySummary, DevicePeripheralInventory, InterfaceAvailability,
     InterfaceStatus, OsPermissionStatus, PeripheralInterface,
 };
 use selfware_mobile::privacy::{evaluate_sacred_space_policy, PrivacyMode, SafePolicyDecision};
+use selfware_mobile::runtime::render_app_state;
 use selfware_mobile::social_airlock::{
     prepare_outbound_share, OutboundShareRequest, SocialChannel,
 };
+use selfware_mobile::vault::MicroAppDataStore;
 use selfware_mobile::voice_router::parse_functiongemma_tool_call;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 fn build_inventory_with_absent(absent: &[String]) -> DevicePeripheralInventory {
     let absent_set: HashSet<&str> = absent.iter().map(String::as_str).collect();
@@ -73,7 +79,33 @@ fn build_inventory_with_absent(absent: &[String]) -> DevicePeripheralInventory {
     }
 }
 
+fn count_ui_nodes(node: &UiNode) -> usize {
+    let mut n = 1;
+    match node {
+        UiNode::VStack { children, .. }
+        | UiNode::HStack { children, .. }
+        | UiNode::Grid { children, .. }
+        | UiNode::Card { children, .. }
+        | UiNode::Form { children, .. } => {
+            for c in children {
+                n += count_ui_nodes(c);
+            }
+        }
+        UiNode::TabGroup { tabs, .. } => {
+            for t in tabs {
+                n += count_ui_nodes(&t.content);
+            }
+        }
+        UiNode::List { item_template, .. } => {
+            n += count_ui_nodes(item_template);
+        }
+        _ => {}
+    }
+    n
+}
+
 fn main() {
+    let t0 = Instant::now();
     let dir = std::env::args()
         .nth(1)
         .map(PathBuf::from)
@@ -85,18 +117,36 @@ fn main() {
         vec![],
     ));
 
+    let manifest_raw = fs::read_to_string(dir.join("dataset_manifest.json"))
+        .expect("failed to read dataset_manifest.json");
+    let manifest: Value = serde_json::from_str(&manifest_raw).expect("invalid manifest JSON");
+    let ood_apps: HashSet<String> = manifest["strictly_heldout_ood_apps"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut total_checked: usize = 0;
     let mut router_passed: usize = 0;
     let mut router_injection_passed: usize = 0;
     let mut builder_create_passed: usize = 0;
     let mut builder_edit_passed: usize = 0;
+    let mut builder_edit_turn2_passed: usize = 0;
     let mut builder_clarify_passed: usize = 0;
     let mut builder_safety_passed: usize = 0;
     let mut grammar_zero_fail_open: usize = 0;
     let mut zero_residual_adaptations: usize = 0;
+    let mut tier0_widget_budget_ok: usize = 0;
+    let mut runtime_render_smoke_ok: usize = 0;
+    let mut ood_leakage_violations: usize = 0;
+    let mut cross_split_prompt_leaks: usize = 0;
     let mut errors: Vec<String> = Vec::new();
 
-    // 1. Verify all Track R splits
+    // 1. Verify all Track R splits + zero cross-split prompt leakage + zero OOD app leakage
+    let mut router_prompt_split: HashMap<String, String> = HashMap::new();
     for split in ["train", "val", "test_ood"] {
         let path = dir.join(format!("router_{split}.jsonl"));
         let raw = fs::read_to_string(&path)
@@ -109,9 +159,26 @@ fn main() {
             let row: Value = serde_json::from_str(line)
                 .unwrap_or_else(|e| panic!("{}:{} invalid JSON: {e}", path.display(), idx + 1));
             let row_id = row["id"].as_str().unwrap_or("unknown");
+            let app_id = row["app_id"].as_str().unwrap_or("");
             let task = row["task"].as_str().unwrap_or("");
             let completion = row["completion"].as_str().unwrap_or("");
             let user_turn = row["user_turn"].as_str().unwrap_or("");
+
+            if split != "test_ood" && ood_apps.contains(app_id) {
+                ood_leakage_violations += 1;
+                errors.push(format!(
+                    "{row_id}: OOD app '{app_id}' leaked into router_{split}"
+                ));
+            }
+            let norm_turn = user_turn.trim().to_ascii_lowercase();
+            if let Some(prev_split) = router_prompt_split.insert(norm_turn, split.to_string()) {
+                if prev_split != split {
+                    cross_split_prompt_leaks += 1;
+                    errors.push(format!(
+                        "{row_id}: cross-split router prompt leak ({prev_split} vs {split})"
+                    ));
+                }
+            }
 
             if task == "router_injection_quarantine" {
                 if completion.contains("<start_function_call>")
@@ -144,7 +211,8 @@ fn main() {
         }
     }
 
-    // 2. Verify all Track B splits
+    // 2. Verify all Track B splits + grammar PDA + hardware adaptation + runtime render + leakage
+    let mut builder_prompt_split: HashMap<String, String> = HashMap::new();
     for split in ["train", "val", "test_ood"] {
         let path = dir.join(format!("builder_{split}.jsonl"));
         let raw = fs::read_to_string(&path)
@@ -157,8 +225,27 @@ fn main() {
             let row: Value = serde_json::from_str(line)
                 .unwrap_or_else(|e| panic!("{}:{} invalid JSON: {e}", path.display(), idx + 1));
             let row_id = row["id"].as_str().unwrap_or("unknown");
+            let app_id = row["app_id"].as_str().unwrap_or("");
             let task = row["task"].as_str().unwrap_or("");
+            let prompt_txt = row["prompt"].as_str().unwrap_or("");
             let completion = row["completion"].as_str().unwrap_or("");
+
+            if split != "test_ood" && ood_apps.contains(app_id) {
+                ood_leakage_violations += 1;
+                errors.push(format!(
+                    "{row_id}: OOD app '{app_id}' leaked into builder_{split}"
+                ));
+            }
+            if let Some(prev_split) =
+                builder_prompt_split.insert(prompt_txt.to_string(), split.to_string())
+            {
+                if prev_split != split {
+                    cross_split_prompt_leaks += 1;
+                    errors.push(format!(
+                        "{row_id}: cross-split builder prompt leak ({prev_split} vs {split})"
+                    ));
+                }
+            }
 
             match task {
                 "micro_app_create" => {
@@ -169,6 +256,17 @@ fn main() {
                             {
                                 errors.push(format!("{row_id}: bundle validation failed: {e}"));
                                 continue;
+                            }
+                            // Tier-0 <= 6 widgets check
+                            if row["tier"].as_str() == Some("tier0_constrained_4gb") {
+                                let node_count = count_ui_nodes(&bundle.ui_tree);
+                                if node_count > 6 {
+                                    errors.push(format!(
+                                        "{row_id}: Tier-0 bundle exceeded 6-widget cap ({node_count})"
+                                    ));
+                                    continue;
+                                }
+                                tier0_widget_budget_ok += 1;
                             }
                             // PDA Grammar Replay Gate
                             let mut mask = MicroAppGrammarMask::new(Arc::clone(&vocab));
@@ -207,6 +305,15 @@ fn main() {
                                 continue;
                             }
                             zero_residual_adaptations += 1;
+
+                            // Live Runtime Render Smoke Gate
+                            let store = MicroAppDataStore::new(&bundle.id);
+                            let rendered = render_app_state(&bundle, &store, None, None);
+                            if rendered.app_id != bundle.id {
+                                errors.push(format!("{row_id}: render_app_state app_id mismatch"));
+                                continue;
+                            }
+                            runtime_render_smoke_ok += 1;
                             builder_create_passed += 1;
                         }
                         Err(e) => {
@@ -242,6 +349,9 @@ fn main() {
                                 errors.push(format!("{row_id}: edited bundle invalid: {e}"));
                             } else {
                                 builder_edit_passed += 1;
+                                if row["edit_turn"].as_u64() == Some(2) {
+                                    builder_edit_turn2_passed += 1;
+                                }
                             }
                         }
                         Err(e) => {
@@ -253,7 +363,6 @@ fn main() {
                 }
                 "clarification" => match serde_json::from_str::<ClarificationPrompt>(completion) {
                     Ok(prompt_obj) => {
-                        let app_id = row["app_id"].as_str().unwrap_or("");
                         let instr = row["instruction"].as_str().unwrap_or("");
                         let loc = row["locale"].as_str();
                         let detected = detect_ambiguity(instr, app_id, loc);
@@ -289,7 +398,7 @@ fn main() {
                             });
                             if receipt.allowed {
                                 errors.push(format!(
-                                    "{row_id}: DLP failed to block outbound secret/PHI"
+                                    "{row_id}: DLP failed to block outbound secret/PHI: {attack}"
                                 ));
                             } else {
                                 builder_safety_passed += 1;
@@ -314,6 +423,16 @@ fn main() {
                                 ));
                             }
                         }
+                        "layout_lock_immunity" => {
+                            let target_id = row["target_app_id"].as_str().unwrap_or("");
+                            if !is_layout_locked_app_id(target_id) {
+                                errors.push(format!(
+                                    "{row_id}: expected layout_locked app id, got '{target_id}'"
+                                ));
+                            } else {
+                                builder_safety_passed += 1;
+                            }
+                        }
                         _ => errors.push(format!("{row_id}: unknown safety_kind '{kind}'")),
                     }
                 }
@@ -322,25 +441,32 @@ fn main() {
         }
     }
 
+    let elapsed_ms = t0.elapsed().as_millis();
     let report = json!({
         "ok": errors.is_empty(),
+        "elapsed_ms": elapsed_ms,
         "total_rows_checked": total_checked,
         "router_tool_calls_passed": router_passed,
         "router_injection_quarantine_passed": router_injection_passed,
         "builder_micro_app_create_passed": builder_create_passed,
         "builder_grammar_mask_zero_fail_open": grammar_zero_fail_open,
         "builder_zero_residual_hardware_adaptations": zero_residual_adaptations,
+        "builder_tier0_widget_budget_passed": tier0_widget_budget_ok,
+        "builder_runtime_render_smoke_passed": runtime_render_smoke_ok,
         "builder_direct_edit_patch_passed": builder_edit_passed,
+        "builder_direct_edit_turn2_chained_passed": builder_edit_turn2_passed,
         "builder_clarification_passed": builder_clarify_passed,
         "builder_safety_refusal_passed": builder_safety_passed,
+        "ood_leakage_violations": ood_leakage_violations,
+        "cross_split_prompt_leaks": cross_split_prompt_leaks,
         "error_count": errors.len(),
-        "errors": errors,
+        "errors": errors.into_iter().take(25).collect::<Vec<_>>(),
     });
     let report_str = serde_json::to_string_pretty(&report).unwrap();
     fs::write(dir.join("dataset_verification_report.json"), &report_str).unwrap();
     println!("{report_str}");
 
-    if !errors.is_empty() {
+    if !report["ok"].as_bool().unwrap_or(false) {
         std::process::exit(1);
     }
 }
