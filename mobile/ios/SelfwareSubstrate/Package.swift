@@ -80,12 +80,20 @@ var targets: [Target] = [
         name: "SelfwareSubstrateUI",
         dependencies: ["SelfwareCoreBridge"],
         path: "Sources/SelfwareSubstrateUI",
+        resources: [
+            .process("Resources"),
+        ],
         linkerSettings: [
             .linkedFramework("SwiftUI"),
             .linkedFramework("Speech"),
             .linkedFramework("AVFoundation"),
             .linkedFramework("CryptoKit"),
             .linkedFramework("Metal"),
+            .linkedFramework("CoreML"),
+            .linkedFramework("LocalAuthentication"),
+            .linkedFramework("CoreMotion", .when(platforms: [.iOS])),
+            .linkedFramework("CoreHaptics", .when(platforms: [.iOS])),
+            .linkedFramework("CoreNFC", .when(platforms: [.iOS])),
         ]
     ),
     .testTarget(

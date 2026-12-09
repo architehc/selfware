@@ -29,6 +29,10 @@ targets:
       - path: Resources/Assets.xcassets
       - path: Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
+      - path: Resources/Models
+        type: folder
+        optional: true
+        buildPhase: resources
     info:
       path: Info.plist
       properties:
@@ -98,18 +102,38 @@ targets:
     dependencies:
       - target: SelfwareSubstrate
 
+  SelfwareSubstrateRealDeviceUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: UITests
+    settings:
+      base:
+        PRODUCT_NAME: SelfwareSubstrateRealDeviceUITests
+        PRODUCT_BUNDLE_IDENTIFIER: design.selfware.substrate.realdeviceuitests
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: true
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_USER_SCRIPT_SANDBOXING: false
+        TEST_TARGET_NAME: SelfwareSubstrate
+    dependencies:
+      - target: SelfwareSubstrate
+
 schemes:
   SelfwareSubstrate:
     build:
       targets:
         SelfwareSubstrate: all
         SelfwareSubstrateTests: [test]
+        SelfwareSubstrateRealDeviceUITests: [test]
     run:
       config: Debug
     test:
       config: Debug
       targets:
         - SelfwareSubstrateTests
+        - SelfwareSubstrateRealDeviceUITests
     profile:
       config: Release
     analyze:

@@ -149,3 +149,15 @@ deploy/contained/selfware-bullseye
 # Phi ledger scenario fixtures (regenerable; see docs/quant_bench)
 target/phi-session-eval/
 target/install-validation/*/source.tar
+
+# Pre-bundled mobile FunctionGemma model payloads staged by scripts/stage_bundled_functiongemma.sh
+mobile/ios/SelfwareSubstrateApp/Resources/Models/*.gguf
+mobile/ios/SelfwareSubstrateApp/Resources/Models/*.onnx
+mobile/ios/SelfwareSubstrateApp/Resources/Models/*.onnx_data
+mobile/ios/SelfwareSubstrateApp/Resources/Models/tokenizer.json
+mobile/ios/SelfwareSubstrateApp/Resources/Models/config.json
+mobile/android/SelfwareSubstrate/app/src/main/assets/models/*.gguf
+mobile/android/SelfwareSubstrate/app/src/main/assets/models/*.onnx
+mobile/android/SelfwareSubstrate/app/src/main/assets/models/*.onnx_data
+mobile/android/SelfwareSubstrate/app/src/main/assets/models/tokenizer.json
+mobile/android/SelfwareSubstrate/app/src/main/assets/models/config.json

@@ -119,6 +119,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
         self.modelsDirectory = resolvedModels
         self.vaultDirectory = resolvedVault
+        Self.stageBundledModelsIfPresent(into: resolvedModels)
         self.clientFactory = clientFactory
         self.voiceEngine = VoiceGuideEngine()
         self.modelInstaller = LocalModelInstaller(modelsDirectory: resolvedModels)
@@ -167,6 +168,55 @@ public final class SubstrateAppCoordinator: ObservableObject {
             self.activePersonaProfile = initial
         }
         loadLocalModels()
+    }
+
+    /// Copies/clones any pre-bundled on-device model payloads shipped inside
+    /// `Bundle.main.resourceURL/Models/` (e.g., `functiongemma-270m-it-bundled.gguf` or
+    /// `onnx-community/functiongemma-270m-it-ONNX-GQA` quartet) into `modelsDir` on first launch.
+    /// Uses APFS clonefile copy (`FileManager.copyItem`) so zero extra disk blocks are consumed.
+    public static func stageBundledModelsIfPresent(
+        into modelsDir: URL,
+        bundle: Bundle = .main
+    ) {
+        guard let bundledDir = bundle.resourceURL?.appendingPathComponent("Models", isDirectory: true) else {
+            return
+        }
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: bundledDir.path, isDirectory: &isDir), isDir.boolValue else {
+            return
+        }
+        try? fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        let allowedNames: Set<String> = [
+            "functiongemma-270m-it-bundled.gguf",
+            "functiongemma-270m-it-UD-Q6_K_XL.gguf",
+            "model_q4f16.onnx",
+            "model_q4f16.onnx_data",
+            "tokenizer.json",
+            "config.json",
+        ]
+        guard let entries = try? fm.contentsOfDirectory(at: bundledDir, includingPropertiesForKeys: [.fileSizeKey]) else {
+            return
+        }
+        for src in entries where allowedNames.contains(src.lastPathComponent) {
+            let dst = modelsDir.appendingPathComponent(src.lastPathComponent)
+            let srcSize = (try? src.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
+            let dstSize = (try? dst.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -2
+            if fm.fileExists(atPath: dst.path) && srcSize > 0 && srcSize == dstSize {
+                continue
+            }
+            let tmpDst = modelsDir.appendingPathComponent(".\(src.lastPathComponent).stage.tmp")
+            try? fm.removeItem(at: tmpDst)
+            do {
+                try fm.copyItem(at: src, to: tmpDst)
+                if fm.fileExists(atPath: dst.path) {
+                    try fm.removeItem(at: dst)
+                }
+                try fm.moveItem(at: tmpDst, to: dst)
+            } catch {
+                try? fm.removeItem(at: tmpDst)
+            }
+        }
     }
 
     public var activeApp: MicroAppBundle? {

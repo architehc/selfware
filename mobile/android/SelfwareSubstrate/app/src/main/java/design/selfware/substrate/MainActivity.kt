@@ -266,6 +266,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         super.onCreate(savedInstanceState)
 
         modelsDir = File(noBackupFilesDir, "models").apply { mkdirs() }
+        stageBundledModelsFromAssetsIfPresent(modelsDir)
         vaultDir = File(noBackupFilesDir, "vault").apply { mkdirs() }
         keystoreManager = StrongBoxKeystoreManager(this)
         strongBoxBacked = keystoreManager.isStrongBoxSupportedByDevice
@@ -1653,6 +1654,48 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
 
     internal fun isSubstrateClientReadyForTest(): Boolean =
         client != null && !lastOperationFailed && clientInitError == null
+
+    /**
+     * Stages any pre-bundled FunctionGemma router payloads embedded under `assets/models/`
+     * (staged by `scripts/stage_bundled_functiongemma.sh` with `noCompress` in Gradle) into
+     * `noBackupFilesDir/models/` via atomic temp-file rename so Rust `load_models_from_dir`
+     * verifies and loads FunctionGemma on first launch with zero network access.
+     */
+    private fun stageBundledModelsFromAssetsIfPresent(targetDir: File) {
+        val allowedNames = setOf(
+            "functiongemma-270m-it-bundled.gguf",
+            "functiongemma-270m-it-UD-Q6_K_XL.gguf",
+            "model_q4f16.onnx",
+            "model_q4f16.onnx_data",
+            "tokenizer.json",
+            "config.json"
+        )
+        val entries = runCatching { assets.list("models")?.toList().orEmpty() }.getOrDefault(emptyList())
+        if (entries.isEmpty()) return
+        for (name in entries) {
+            if (name !in allowedNames) continue
+            val dst = File(targetDir, name)
+            val assetSize = runCatching {
+                assets.openFd("models/$name").use { it.length }
+            }.getOrDefault(-1L)
+            if (dst.isFile && assetSize > 0L && dst.length() == assetSize) continue
+            val tmp = File(targetDir, ".$name.stage.tmp")
+            runCatching {
+                assets.open("models/$name").use { input ->
+                    tmp.outputStream().use { output ->
+                        input.copyTo(output, bufferSize = 256 * 1024)
+                    }
+                }
+                if (dst.exists()) dst.delete()
+                if (!tmp.renameTo(dst)) {
+                    tmp.copyTo(dst, overwrite = true)
+                    tmp.delete()
+                }
+            }.onFailure {
+                tmp.delete()
+            }
+        }
+    }
 
     private fun loadLocalModels() {
         val activeClient = client ?: return

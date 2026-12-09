@@ -28,85 +28,38 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::engine::GgufTokenizer;
-use crate::micro_app::{validate_app_id, MicroAppBundle, MAX_APP_ID_LEN};
+use crate::micro_app::{
+    validate_app_id, MicroAppBundle, CANONICAL_EXPORT_FORMATS, CANONICAL_GUARDRAIL_CHECK_TYPES,
+    CANONICAL_LAYOUT_TEMPLATES, CANONICAL_MICRO_APP_ROOT_KEYS, CANONICAL_SUMMARY_OPS,
+    CANONICAL_SWL_ACTION_TYPES, CANONICAL_SWL_TRIGGER_TYPES, CANONICAL_UI_NODE_TYPES,
+    MAX_APP_ID_LEN,
+};
 use crate::voice_router::MOBILE_KV_PRECISION;
 
 /// GGUF `TOKEN_TYPE_CONTROL` discriminant matching `src/engine/gguf_loader.rs`.
 const TOKEN_TYPE_CONTROL: i32 = 3;
 
 /// All 25 allowed native 120 Hz [`crate::micro_app::UiNode`] enum discriminants.
-pub const ALLOWED_UI_NODE_TYPES: &[&str; 25] = &[
-    "VStack",
-    "HStack",
-    "Grid",
-    "Card",
-    "Text",
-    "Markdown",
-    "Metric",
-    "LineChart",
-    "List",
-    "Table",
-    "Form",
-    "TextInput",
-    "Toggle",
-    "Button",
-    "Timer",
-    "VoicePromptButton",
-    "TabGroup",
-    "Slider",
-    "ProgressBar",
-    "BarChart",
-    "Checklist",
-    "NumberInput",
-    "SegmentedControl",
-    "DatePicker",
-    "SearchBar",
-];
+pub const ALLOWED_UI_NODE_TYPES: &[&str; 25] = CANONICAL_UI_NODE_TYPES;
 
 /// All 10 allowed local-only [`crate::micro_app::SwlAction`] enum discriminants.
-pub const ALLOWED_SWL_ACTION_TYPES: &[&str; 10] = &[
-    "AppendRecord",
-    "UpdateRecord",
-    "DeleteRecord",
-    "ToggleRecordField",
-    "IncrementField",
-    "SetStateValue",
-    "ComputeSummary",
-    "SpeakText",
-    "ExportLocalFile",
-    "InvokePeripheral",
-];
+pub const ALLOWED_SWL_ACTION_TYPES: &[&str; 10] = CANONICAL_SWL_ACTION_TYPES;
 
 /// All 3 allowed [`crate::micro_app::SwlTrigger`] enum discriminants.
-pub const ALLOWED_SWL_TRIGGER_TYPES: &[&str; 3] = &["VoicePhrase", "ButtonTap", "DailyReminder"];
+pub const ALLOWED_SWL_TRIGGER_TYPES: &[&str; 3] = CANONICAL_SWL_TRIGGER_TYPES;
 
 /// All 6 allowed [`crate::micro_app::GuardrailCheck`] enum discriminants.
-pub const ALLOWED_GUARDRAIL_CHECK_TYPES: &[&str; 6] = &[
-    "RequireNonEmptyField",
-    "MaxFieldLength",
-    "NumericRange",
-    "ForbidNetworkEgress",
-    "RequireLocalStorageOnly",
-    "MaxRecordsPerCollection",
-];
+pub const ALLOWED_GUARDRAIL_CHECK_TYPES: &[&str; 6] = CANONICAL_GUARDRAIL_CHECK_TYPES;
 
 /// All 7 allowed string [`crate::micro_app::SummaryOp`] variants (object variant
 /// `{"percent_of_goal":{"goal":N}}` is also permitted via `{`).
-pub const ALLOWED_SUMMARY_OPS: &[&str; 7] =
-    &["count", "sum", "average", "min", "max", "latest", "streak"];
+pub const ALLOWED_SUMMARY_OPS: &[&str; 7] = CANONICAL_SUMMARY_OPS;
 
 /// All 3 allowed [`crate::micro_app::ExportFormat`] variants.
-pub const ALLOWED_EXPORT_FORMATS: &[&str; 3] = &["json", "csv", "markdown"];
+pub const ALLOWED_EXPORT_FORMATS: &[&str; 3] = CANONICAL_EXPORT_FORMATS;
 
 /// All 6 allowed [`crate::layout::AppLayoutTemplate`] wire values.
-pub const ALLOWED_LAYOUT_TEMPLATES: &[&str; 6] = &[
-    "dashboard_grid",
-    "master_detail_split",
-    "focus_stage",
-    "tracker_log",
-    "feed_journal",
-    "hardware_console",
-];
+pub const ALLOWED_LAYOUT_TEMPLATES: &[&str; 6] = CANONICAL_LAYOUT_TEMPLATES;
 
 /// Case-insensitive forbidden security/code-fence substrings blocked during
 /// constrained decoding (mirroring `micro_app::check_safe_text`).
@@ -554,19 +507,8 @@ enum NumState {
     InExp,
 }
 
-/// Exact 10 top-level keys of [`crate::micro_app::MicroAppBundle`].
-const ROOT_BUNDLE_KEYS: &[&str; 10] = &[
-    "id",
-    "title",
-    "version",
-    "description",
-    "accent_hex",
-    "swl_workflow",
-    "ui_tree",
-    "created_by_model",
-    "kv_precision",
-    "layout_template",
-];
+/// Exact 11 top-level keys of [`crate::micro_app::MicroAppBundle`] (including optional `ambient_curve`).
+const ROOT_BUNDLE_KEYS: &[&str; 11] = CANONICAL_MICRO_APP_ROOT_KEYS;
 
 /// Exact 4 keys of [`crate::micro_app::SwlMobileWorkflow`].
 const SWL_WORKFLOW_KEYS: &[&str; 4] = &["name", "triggers", "actions", "guardrails"];
@@ -574,7 +516,7 @@ const SWL_WORKFLOW_KEYS: &[&str; 4] = &["name", "triggers", "actions", "guardrai
 const ROOT_KEY_SWL_WORKFLOW_BIT: u16 = 1 << 5;
 const ROOT_KEY_UI_TREE_BIT: u16 = 1 << 6;
 const ROOT_KEYS_REQUIRED_MASK: u16 = ROOT_KEY_SWL_WORKFLOW_BIT | ROOT_KEY_UI_TREE_BIT;
-const ROOT_KEYS_ALL_MASK: u16 = (1 << 10) - 1;
+const ROOT_KEYS_ALL_MASK: u16 = (1 << 11) - 1;
 const SWL_KEYS_ALL_MASK: u8 = (1 << 4) - 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

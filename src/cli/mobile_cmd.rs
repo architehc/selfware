@@ -67,6 +67,7 @@ pub(crate) const FOREGROUND_ONLY_INTERFACES: &[&str] = &[
     "audio_mic",
     "camera_optical",
     "nfc_ndef",
+    "usb_host",
     "local_gnss",
     "biometric_hsm",
 ];
@@ -111,7 +112,7 @@ pub(crate) const DECLARATIVE_UI_WIDGETS: &[&str] = &[
     "SearchBar",
 ];
 
-/// 9 declarative local-only `SwlAction` primitives.
+/// 10 declarative local-only `SwlAction` primitives.
 pub(crate) const DECLARATIVE_SWL_ACTIONS: &[&str] = &[
     "AppendRecord",
     "UpdateRecord",
@@ -122,6 +123,7 @@ pub(crate) const DECLARATIVE_SWL_ACTIONS: &[&str] = &[
     "ComputeSummary",
     "SpeakText",
     "ExportLocalFile",
+    "InvokePeripheral",
 ];
 
 /// Cross-platform `PeripheralCommand` specification (`#[serde(tag = "cmd")]`).
@@ -1890,9 +1892,9 @@ pub(crate) fn render_mobile_agent_prompt(
         "- `pair_lan_node(endpoint_url)`: Pair over USB `adb reverse` (`http://127.0.0.1:8787/v1`) or private LAN to desktop `selfware engine serve --prefix-cache`.".into(),
         String::new(),
         "## 2. Declarative UI & Local SWL Building Blocks (App Store 2.5.2 & Play Compliant)".into(),
-        format!("- **25 Native 120 Hz Widgets (`UiNode`)**: {}.", DECLARATIVE_UI_WIDGETS.join(", ")),
-        format!("- **9 Local-Only Actions (`SwlAction`)**: {}.", DECLARATIVE_SWL_ACTIONS.join(", ")),
-        "- **Responsive Layout Rules**: Use `HStack(wrap_on_compact: true)` and `Grid(columns: {compact: 1, flagship: 2, foldable: 3, tablet: 3})` so `compact` `<390pt` screens (iPhone SE, Galaxy S24, Z Fold cover) never clip horizontally and `foldable` inner displays expand cleanly.".into(),
+        format!("- **{} Native 120 Hz Widgets (`UiNode`)**: {}.", DECLARATIVE_UI_WIDGETS.len(), DECLARATIVE_UI_WIDGETS.join(", ")),
+        format!("- **{} Local-Only Actions (`SwlAction`)**: {}.", DECLARATIVE_SWL_ACTIONS.len(), DECLARATIVE_SWL_ACTIONS.join(", ")),
+        "- **Responsive Layout Rules**: Use `HStack(wrap_on_compact: true)` and `Grid(columns: {compact: 1, flagship: 2, foldable: 3, tablet: 4})` so `compact` `<390pt` screens (iPhone SE, Galaxy S24, Z Fold cover) never clip horizontally and `foldable`/`tablet` displays expand cleanly.".into(),
         "- **Phi Mascot Clearance**: Keep primary interactive controls clear of the floating Phi Orb / caption safe area (`overlap == 0`).".into(),
         String::new(),
         "## 3. 12-Interface Phone Peripheral HAL (`PeripheralInterface` + `PeripheralCommand`)".into(),

@@ -154,6 +154,7 @@ fun PrivacyLedgerScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        SelfwareBrandMark(size = 24.dp)
                         Text(
                             text = "Sovereign Privacy Ledger",
                             style = MaterialTheme.typography.titleMedium,
@@ -304,15 +305,15 @@ fun PrivacyLedgerScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
-                    text = "4-BIT KV CACHE TELEMETRY",
+                    text = "KV CACHE TELEMETRY",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     color = SelfwareColors.TextMuted,
                     modifier = Modifier.align(Alignment.CenterVertically)
                 )
                 HonestStatusBadge(
-                    if (ledger.kvPrecision == KvPrecision.ROTATED_Q4_0) "4-BIT FWHT ACTIVE" else ledger.kvPrecision.label,
-                    if (ledger.kvPrecision == KvPrecision.ROTATED_Q4_0) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO,
+                    ledger.kvPrecision.shortBadgeLabel,
+                    if (ledger.kvPrecision == KvPrecision.F32 || ledger.kvPrecision == KvPrecision.F16) HonestStatusLevel.INFO else HonestStatusLevel.VERIFIED,
                     modifier = Modifier.align(Alignment.CenterVertically)
                 )
             }
@@ -320,7 +321,7 @@ fun PrivacyLedgerScreen(
             MetricLine("KV Cache Footprint", formatBytes(ledger.kvCacheBytes), SelfwareColors.TextPrimary)
             MetricLine(
                 "Compression vs F16",
-                String.format(Locale.US, "%.2fx (18B / 32-elem block)", ledger.kvCompressionRatio),
+                String.format(Locale.US, "%.2fx (%s)", ledger.kvCompressionRatio, ledger.kvPrecision.blockDescriptor),
                 SelfwareColors.TextPrimary
             )
         }

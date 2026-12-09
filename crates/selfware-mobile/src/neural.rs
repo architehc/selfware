@@ -33,20 +33,27 @@ use crate::grammar::{
 };
 use crate::micro_app::{validate_micro_app_bundle, MicroAppBundle};
 use crate::privacy::{
-    verify_model_file, verify_model_file_against_digest, PrivacyError, PrivacyLedger, PrivacyMode,
-    VerifiedModelBadge, MEDGEMMA_E4B_MODEL_ID,
+    verify_bundled_functiongemma_file, verify_functiongemma_onnx_gqa_dir, verify_model_file,
+    verify_model_file_against_digest, PrivacyError, PrivacyLedger, PrivacyMode, VerifiedModelBadge,
+    FUNCTIONGEMMA_BUNDLED_MODEL_ID, FUNCTIONGEMMA_ONNX_GQA_MODEL_ID, MEDGEMMA_E4B_MODEL_ID,
 };
 use crate::voice_router::{
     extract_first_json_object, mobile_kv_precision_label, parse_functiongemma_tool_call,
     plan_mobile_runtime, recommend_mobile_builder_kv_precision,
     route_voice_intent_deterministic_with_active, MobileDeviceProfile, MobileToolName,
     RoutedVoiceCommand, ThermalState, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT,
-    FUNCTIONGEMMA_MOBILE_TOOLS, MOBILE_KV_PRECISION, TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID,
+    FUNCTIONGEMMA_MOBILE_TOOLS, TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID,
     TIER2_SLQ_BUILDER_MODEL_ID,
 };
 
 /// Pinned GGUF filename for Tier 1 FunctionGemma 270M IT router.
 pub const ROUTER_GGUF_FILENAME: &str = "functiongemma-270m-it-UD-Q6_K_XL.gguf";
+
+/// Pre-bundled surgical ONNX-GQA GGUF filename staged inside iOS `.app/Models/` or Android `assets/models/`.
+pub const ROUTER_BUNDLED_GGUF_FILENAME: &str = "functiongemma-270m-it-bundled.gguf";
+
+/// Pinned ONNX-GQA filename for `onnx-community/functiongemma-270m-it-ONNX-GQA` (`model_q4f16.onnx`).
+pub const ROUTER_ONNX_GQA_FILENAME: &str = "model_q4f16.onnx";
 
 /// Pinned GGUF filename for default Tier 2 LFM3-1.7B GSQ-RCO (954 MiB) builder.
 pub const BUILDER_1GB_GGUF_FILENAME: &str = "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf";
@@ -728,6 +735,17 @@ impl MobileNeuralRuntime {
         }
     }
 
+    /// Return any explicit builder KV-cache precision override (`None` = Auto).
+    pub const fn kv_precision_override(&self) -> Option<KvPrecision> {
+        self.builder_kv_precision_override
+    }
+
+    /// Synchronize the adaptive (Auto) builder KV-cache precision from `device` without
+    /// clobbering an explicit caller override.
+    pub fn sync_default_builder_kv_precision(&mut self, device: &MobileDeviceProfile) {
+        self.builder_kv_precision = recommend_mobile_builder_kv_precision(device);
+    }
+
     /// Set or clear an explicit mobile builder KV-cache precision override (`None` = Auto).
     ///
     /// If the builder engine is currently loaded with a different KV precision, evicts it
@@ -818,17 +836,37 @@ impl MobileNeuralRuntime {
         let mut verified_badges = Vec::new();
         let mut warnings = Vec::new();
 
-        // 1. Discover & SHA-256-verify Tier 1 Router (FunctionGemma 270M IT UD-Q6_K_XL).
-        let router_candidate = models_dir.join(ROUTER_GGUF_FILENAME);
-        if router_candidate.exists() || router_candidate.symlink_metadata().is_ok() {
-            let badge = verify_model_file(TIER1_ROUTER_MODEL_ID, &router_candidate)?;
+        // 1. Discover & SHA-256-verify Tier 1 Router across:
+        //    (a) pinned Unsloth GGUF (`functiongemma-270m-it-UD-Q6_K_XL.gguf`),
+        //    (b) pre-bundled surgical ONNX-GQA GGUF (`functiongemma-270m-it-bundled.gguf`), or
+        //    (c) raw `onnx-community/functiongemma-270m-it-ONNX-GQA` quartet (`model_q4f16.onnx`).
+        let router_gguf_candidate = models_dir.join(ROUTER_GGUF_FILENAME);
+        let router_bundled_candidate = models_dir.join(ROUTER_BUNDLED_GGUF_FILENAME);
+        let router_onnx_candidate = models_dir.join(ROUTER_ONNX_GQA_FILENAME);
+        if router_gguf_candidate.exists() || router_gguf_candidate.symlink_metadata().is_ok() {
+            let badge = verify_model_file(TIER1_ROUTER_MODEL_ID, &router_gguf_candidate)?;
             ledger.register_verified_model(badge.clone());
             verified_badges.push(badge);
-            self.router_path = Some(router_candidate);
+            self.router_path = Some(router_gguf_candidate);
             self.router_model_id = Some(TIER1_ROUTER_MODEL_ID.to_string());
+        } else if router_bundled_candidate.exists()
+            || router_bundled_candidate.symlink_metadata().is_ok()
+        {
+            let badge = verify_bundled_functiongemma_file(&router_bundled_candidate)?;
+            ledger.register_verified_model(badge.clone());
+            verified_badges.push(badge);
+            self.router_path = Some(router_bundled_candidate);
+            self.router_model_id = Some(FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string());
+        } else if router_onnx_candidate.exists() || router_onnx_candidate.symlink_metadata().is_ok()
+        {
+            let badge = verify_functiongemma_onnx_gqa_dir(models_dir)?;
+            ledger.register_verified_model(badge.clone());
+            verified_badges.push(badge);
+            self.router_path = Some(router_onnx_candidate);
+            self.router_model_id = Some(FUNCTIONGEMMA_ONNX_GQA_MODEL_ID.to_string());
         } else {
             warnings.push(format!(
-                "Tier 1 router GGUF '{ROUTER_GGUF_FILENAME}' not found in {}",
+                "Tier 1 router ('{ROUTER_GGUF_FILENAME}', '{ROUTER_BUNDLED_GGUF_FILENAME}', or '{ROUTER_ONNX_GQA_FILENAME}') not found in {}",
                 models_dir.display()
             ));
         }
@@ -1157,6 +1195,7 @@ impl MobileNeuralRuntime {
         let system_content = format!(
             "{COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT}\n\nCompact valid example:\n{COMPACT_BUILDER_EXAMPLE_JSON}"
         );
+        let active_kv_label = mobile_kv_precision_label(self.active_builder_kv_precision());
         let user_content = if let Some(prev) = existing_bundle {
             let next_ver = prev.version.saturating_add(1);
             let prev_json = serde_json::to_string(prev).unwrap_or_else(|_| "{}".to_string());
@@ -1175,7 +1214,7 @@ impl MobileNeuralRuntime {
                  Set created_by_model=\"{}\" and kv_precision=\"{}\". Keep swl_workflow.triggers strictly to VoicePhrase/ButtonTap/DailyReminder (or []). Output ONLY one compact minified single-line JSON object.",
                 prompt.trim(),
                 model_label,
-                MOBILE_KV_PRECISION
+                active_kv_label
             )
         };
 
@@ -1231,7 +1270,7 @@ impl MobileNeuralRuntime {
                         inference_mode: InferenceMode::NeuralLive,
                         model_id: model_label,
                         compute_backend: backend_label,
-                        kv_precision: MOBILE_KV_PRECISION.to_string(),
+                        kv_precision: active_kv_label.to_string(),
                         prompt_tokens: res1.prompt_tokens,
                         reused_prefix_tokens: reused1,
                         generated_tokens: res1.token_ids.len(),
@@ -1300,7 +1339,7 @@ impl MobileNeuralRuntime {
             inference_mode: InferenceMode::NeuralLive,
             model_id: model_label.clone(),
             compute_backend: backend_label,
-            kv_precision: MOBILE_KV_PRECISION.to_string(),
+            kv_precision: active_kv_label.to_string(),
             prompt_tokens: res1.prompt_tokens + res2.prompt_tokens,
             reused_prefix_tokens: reused1 + reused2,
             generated_tokens: total_gen_tokens,
@@ -2720,7 +2759,7 @@ pub fn neural_runtime_status_json(rt: &MobileNeuralRuntime) -> Value {
         "grammar_vocab_cached": rt.builder_grammar_vocab.is_some(),
         "last_grammar_stats": rt.last_grammar_stats(),
         "cumulative_grammar_stats": rt.cumulative_grammar_stats(),
-        "kv_precision": MOBILE_KV_PRECISION,
+        "kv_precision": mobile_kv_precision_label(rt.active_builder_kv_precision()),
         "gpu_backgrounded": rt.is_backgrounded(),
     })
 }

@@ -41,6 +41,7 @@ final class TurboQuantAndCapabilityTests: XCTestCase {
             ("\"rotated_q4_0\"", .rotatedQ4_0),
             ("\"Q8_0\"", .q8_0),
             ("\"F16\"", .f16),
+            ("\"F32\"", .f32),
             ("\"RotatedQ4K2V\"", .rotatedQ4K2V),
             ("\"k4v2\"", .rotatedQ4K2V),
             ("\"tq\"", .rotatedQ4K2V),
@@ -58,7 +59,7 @@ final class TurboQuantAndCapabilityTests: XCTestCase {
         }
         XCTAssertTrue(KvPrecision.turboQuantK3V2.label.contains("QJL"))
         XCTAssertTrue(KvPrecision.gsqQ4_0.label.contains("GSQ"))
-        XCTAssertEqual(KvPrecision.allCases.count, 8)
+        XCTAssertEqual(KvPrecision.allCases.count, 9)
     }
 
     func testLiveDeviceProbeDecodesMeasuredHardwareRamGpuAndPCores() throws {

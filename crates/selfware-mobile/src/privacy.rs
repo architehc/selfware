@@ -136,7 +136,7 @@ pub const PINNED_MOBILE_MODELS: &[PinnedModelArtifact] = &[
         url: "https://huggingface.co/unsloth/functiongemma-270m-it-GGUF/resolve/main/functiongemma-270m-it-UD-Q6_K_XL.gguf",
         sha256: "906f29fc5343b33a8d7d5ccd7433a82d8d3cefe61893825ca0e504c402add759",
         size_bytes: 286_162_144,
-        kv_precision: "RotatedQ4_0",
+        kv_precision: "Q8_0",
     },
     PinnedModelArtifact {
         model_id: "lfm3-1.7b-gsq-1gb",
@@ -278,6 +278,83 @@ pub fn find_pinned_model_or_alias(id_or_alias: &str) -> Option<&'static PinnedMo
 pub fn find_pinned_model_by_url(url: &str) -> Option<&'static PinnedModelArtifact> {
     PINNED_MOBILE_MODELS.iter().find(|m| m.url == url)
 }
+
+/// Canonical model identifier for `onnx-community/functiongemma-270m-it-ONNX-GQA` (`model_q4f16.onnx`).
+pub const FUNCTIONGEMMA_ONNX_GQA_MODEL_ID: &str = "functiongemma-270m-it-onnx-gqa";
+
+/// Canonical model identifier for the pre-bundled surgical FunctionGemma 270M ONNX-GQA bundle
+/// shipped inside iOS `.app/Models/` or Android `assets/models/`.
+pub const FUNCTIONGEMMA_BUNDLED_MODEL_ID: &str = "functiongemma-270m-it-bundled";
+
+/// One pinned file inside a multi-file ONNX-GQA model quartet (`onnx-community/functiongemma-270m-it-ONNX-GQA`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinnedOnnxQuartetFile {
+    /// Expected basename inside `models_dir`.
+    pub filename: &'static str,
+    /// Exact pinned HTTPS download URL.
+    pub url: &'static str,
+    /// Expected lowercase hex SHA-256 digest.
+    pub sha256: &'static str,
+    /// Exact byte size.
+    pub size_bytes: u64,
+}
+
+/// Exact pinned 4-file quartet for `onnx-community/functiongemma-270m-it-ONNX-GQA` (`q4f16`).
+pub const PINNED_FUNCTIONGEMMA_ONNX_GQA_QUARTET: &[PinnedOnnxQuartetFile; 4] = &[
+    PinnedOnnxQuartetFile {
+        filename: "model_q4f16.onnx",
+        url: "https://huggingface.co/onnx-community/functiongemma-270m-it-ONNX-GQA/resolve/main/onnx/model_q4f16.onnx",
+        sha256: "11e37611e11c85dc5533db00bd0d2b61a829e35e6163cca6f1a9c2c20cd24e60",
+        size_bytes: 319_501,
+    },
+    PinnedOnnxQuartetFile {
+        filename: "model_q4f16.onnx_data",
+        url: "https://huggingface.co/onnx-community/functiongemma-270m-it-ONNX-GQA/resolve/main/onnx/model_q4f16.onnx_data",
+        sha256: "d5615c004b32d7a36d26de497885ecbb2d664b448f623978e95b1d4f915c3959",
+        size_bytes: 425_724_416,
+    },
+    PinnedOnnxQuartetFile {
+        filename: "tokenizer.json",
+        url: "https://huggingface.co/onnx-community/functiongemma-270m-it-ONNX-GQA/resolve/main/tokenizer.json",
+        sha256: "c7b7371a2129db2fc1d80fafb2382e9b0e533bf4f3f538189a893f258bfee719",
+        size_bytes: 20_323_387,
+    },
+    PinnedOnnxQuartetFile {
+        filename: "config.json",
+        url: "https://huggingface.co/onnx-community/functiongemma-270m-it-ONNX-GQA/resolve/main/config.json",
+        sha256: "c32ea5ae76729f2058e57110f3b626e7e797341487ee778dbaf64be2b3084d6a",
+        size_bytes: 1_642,
+    },
+];
+
+/// Pinned deterministic surgical GGUF bundles derived from `onnx-community/functiongemma-270m-it-ONNX-GQA`
+/// by Selfware's pure-Rust streaming `onnx_loader` (`scripts/stage_bundled_functiongemma.sh`).
+pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact; 3] = &[
+    PinnedModelArtifact {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+        quant_format: "ONNX-GQA-Q4_0-EMBQ8",
+        url: "https://huggingface.co/onnx-community/functiongemma-270m-it-ONNX-GQA/resolve/main/onnx/model_q4f16.onnx",
+        sha256: "bdc090fddfcad12081bc415c0a007ccb49d581a38a1256f338dd70a9f32f8edc",
+        size_bytes: 249_612_768,
+        kv_precision: "Q8_0",
+    },
+    PinnedModelArtifact {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+        quant_format: "ONNX-GQA-Q4_0-EMBQ4",
+        url: "https://huggingface.co/onnx-community/functiongemma-270m-it-ONNX-GQA/resolve/main/onnx/model_q4f16.onnx",
+        sha256: "9a686451669d94adffb93640f100c2a1b1a2ac6c35310cdcc12a675f4a218378",
+        size_bytes: 165_726_688,
+        kv_precision: "Q8_0",
+    },
+    PinnedModelArtifact {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+        quant_format: "ONNX-GQA-Q4_0-EMBF16",
+        url: "https://huggingface.co/onnx-community/functiongemma-270m-it-ONNX-GQA/resolve/main/onnx/model_q4f16.onnx",
+        sha256: "3a09d2d03dcc19e78ad9710a305a24594d78b5520523c383b9cbf2ebcf8477b0",
+        size_bytes: 406_899_168,
+        kv_precision: "Q8_0",
+    },
+];
 
 /// Canonical Selfware model identifier for MedGemma 2 4B (E4B).
 pub const MEDGEMMA_E4B_MODEL_ID: &str = "medgemma-2-e4b-it";
@@ -667,6 +744,68 @@ pub fn verify_model_file(model_id: &str, path: &Path) -> Result<VerifiedModelBad
         path,
         spec.sha256,
         spec.size_bytes,
+    )
+}
+
+/// Cryptographically verify all 4 pinned files of `onnx-community/functiongemma-270m-it-ONNX-GQA`
+/// (`model_q4f16.onnx`, `model_q4f16.onnx_data`, `tokenizer.json`, `config.json`) in `dir`,
+/// rejecting symlinks, truncated downloads, or tampered weights before native loading.
+pub fn verify_functiongemma_onnx_gqa_dir(dir: &Path) -> Result<VerifiedModelBadge, PrivacyError> {
+    let mut total_bytes = 0u64;
+    let mut all_verified = true;
+    for entry in PINNED_FUNCTIONGEMMA_ONNX_GQA_QUARTET {
+        let candidate = dir.join(entry.filename);
+        let badge = verify_model_file_against_digest(
+            FUNCTIONGEMMA_ONNX_GQA_MODEL_ID,
+            "ONNX-GQA-Q4F16",
+            "Q8_0",
+            &candidate,
+            entry.sha256,
+            entry.size_bytes,
+        )?;
+        total_bytes = total_bytes.saturating_add(badge.size_bytes);
+        all_verified &= badge.sha256_verified;
+    }
+    Ok(VerifiedModelBadge {
+        model_id: FUNCTIONGEMMA_ONNX_GQA_MODEL_ID.to_string(),
+        quant_format: "ONNX-GQA-Q4F16".to_string(),
+        sha256_verified: all_verified,
+        size_bytes: total_bytes,
+        kv_precision: "Q8_0".to_string(),
+    })
+}
+
+/// Cryptographically verify a pre-bundled FunctionGemma 270M surgical GGUF artifact staged
+/// inside the iOS `.app/Models/` or Android `assets/models/` directory against Selfware's
+/// deterministic ONNX-GQA conversion digests (`EMBQ8` 238 MiB, `EMBQ4` 158 MiB, or `EMBF16` 388 MiB).
+pub fn verify_bundled_functiongemma_file(path: &Path) -> Result<VerifiedModelBadge, PrivacyError> {
+    let sym_meta = fs::symlink_metadata(path).map_err(|e| PrivacyError::ArtifactReadError {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
+        reason: e.to_string(),
+    })?;
+    if !sym_meta.file_type().is_file() {
+        return Err(PrivacyError::ArtifactReadError {
+            model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
+            reason: "refusing to load symlinked or non-regular bundled model artifact".to_string(),
+        });
+    }
+    let size = sym_meta.len();
+    let matched = PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS
+        .iter()
+        .find(|v| v.size_bytes == size)
+        .ok_or_else(|| PrivacyError::ChecksumMismatch {
+            model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
+            expected: "pinned ONNX-GQA bundled size (249612768, 165726688, or 406899168 bytes)"
+                .to_string(),
+            actual: format!("size mismatch ({size} bytes)"),
+        })?;
+    verify_model_file_against_digest(
+        matched.model_id,
+        matched.quant_format,
+        matched.kv_precision,
+        path,
+        matched.sha256,
+        matched.size_bytes,
     )
 }
 

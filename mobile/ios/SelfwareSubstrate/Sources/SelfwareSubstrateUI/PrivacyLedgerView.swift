@@ -97,6 +97,7 @@ public struct PrivacyLedgerView: View {
 
     private var sheetHeader: some View {
         HStack(spacing: 12) {
+            SelfwareBrandMarkView(size: 32)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Privacy & Peripherals")
                     .font(.headline.weight(.semibold))
@@ -635,8 +636,8 @@ public struct PrivacyLedgerView: View {
                     .foregroundStyle(SelfwarePalette.textMuted)
                 Spacer()
                 HonestStatusBadge(
-                    ledger.kvPrecision == .rotatedQ4_0 ? "4-BIT FWHT ACTIVE" : ledger.kvPrecision.label,
-                    level: ledger.kvPrecision == .rotatedQ4_0 ? .verified : .info
+                    ledger.kvPrecision.shortBadgeLabel,
+                    level: ledger.kvPrecision == .f32 || ledger.kvPrecision == .f16 ? .info : .verified
                 )
             }
 
@@ -644,7 +645,7 @@ public struct PrivacyLedgerView: View {
             telemetryRow("Allocated GPU KV", value: formatBytes(ledger.kvCacheBytes))
             telemetryRow(
                 "Compression vs F16",
-                value: String(format: "%.2fx (18B / 32-elem block)", ledger.kvCompressionRatio)
+                value: String(format: "%.2fx (%@)", ledger.kvCompressionRatio, ledger.kvPrecision.blockDescriptor)
             )
         }
         .padding(14)

@@ -88,6 +88,7 @@ pub mod native_inkling2;
 pub mod native_lfm3;
 pub mod native_llama;
 pub mod native_server;
+pub mod onnx_loader;
 pub mod quant_kernels;
 pub mod runtime_catalog;
 pub mod strata_client;
@@ -173,6 +174,13 @@ pub use native_server::{
     spawn_native_openai_server_with_config, NativeCausalModel, NativeChatMessage,
     NativeServerConfig, NativeServerHandle, NativeStreamResult, PrefixCacheTelemetry,
     DEFAULT_PREFIX_CACHE_IDLE_SECS, NATIVE_ENGINE_LABEL, NATIVE_QUEUE_CAPACITY,
+};
+pub use onnx_loader::{
+    convert_gemma3_onnx_to_gguf_bytes, convert_gemma3_onnx_to_gguf_bytes_with_embd_quant,
+    ensure_gemma3_gguf_cache_from_onnx, ensure_gemma3_gguf_cache_from_onnx_with_embd_quant,
+    parse_gemma3_config_json, parse_hf_tokenizer_json, parse_onnx_graph,
+    repack_onnx_q4_block32_to_gguf_q4_0, OnnxEmbeddingQuant, OnnxGemma3Config, OnnxMatMulNBitsNode,
+    OnnxTensorInfo, OnnxTokenizerTables, ParsedOnnxGraph,
 };
 pub use quant_kernels::{
     apply_prism_hadamard_activation, arm64_sme_svl_bytes, bf16_to_f32, dequantize_kv_rotated_q4_0,

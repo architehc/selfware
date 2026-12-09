@@ -52,6 +52,10 @@ pub mod native_bonsai;
 #[path = "../../../../src/engine/native_inkling2.rs"]
 pub mod native_inkling2;
 
+#[allow(missing_docs, dead_code, unused_imports, rustdoc::all, clippy::all)]
+#[path = "../../../../src/engine/onnx_loader.rs"]
+pub mod onnx_loader;
+
 // Includes `gguf_loader`, `quant_kernels`, `gpu_metal`, `compute_backend`,
 // `native_gemma3`, `native_gemma4`, and `native_lfm3` directly from unmodified
 // root `src/engine/`.
@@ -101,6 +105,13 @@ pub use native_lfm3::{Lfm3Config, NativeLfm3Engine};
 pub use native_server::{
     format_chat_prompt_for_arch, format_gemma4_chat_prompt, format_gemma4_chat_prompt_with_tools,
     NativeCausalModel, NativeChatMessage, NativeStreamResult,
+};
+pub use onnx_loader::{
+    convert_gemma3_onnx_to_gguf_bytes, convert_gemma3_onnx_to_gguf_bytes_with_embd_quant,
+    ensure_gemma3_gguf_cache_from_onnx, ensure_gemma3_gguf_cache_from_onnx_with_embd_quant,
+    parse_gemma3_config_json, parse_hf_tokenizer_json, parse_onnx_graph,
+    repack_onnx_q4_block32_to_gguf_q4_0, OnnxEmbeddingQuant, OnnxGemma3Config, OnnxMatMulNBitsNode,
+    OnnxTensorInfo, OnnxTokenizerTables, ParsedOnnxGraph,
 };
 pub use quant_kernels::{
     arm64_sme_svl_bytes, detect_cpu_isa, f16_to_f32, host_has_arm64_sme2, CpuIsa,

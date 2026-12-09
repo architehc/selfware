@@ -878,7 +878,7 @@ char *sw_mobile_build_capability_prompt_json(
 
 /**
  * Set or reset the active mobile builder KV-cache quantization precision (`"auto"`,
- * `"rotated_q4_0"`, `"rotated_q4k2v"`, `"turboquant_k3v2"` / `"turboquant"`,
+ * `"rotated_q4_0"`, `"gsq_q4_0"`, `"rotated_q4k2v"`, `"turboquant_k3v2"` / `"turboquant"`,
  * `"rotated_q2_0"`, `"q8_0"`, `"f16"`, `"f32"`).
  *
  * Caller must free the returned string with `sw_mobile_free_string`.
@@ -886,6 +886,50 @@ char *sw_mobile_build_capability_prompt_json(
 char *sw_mobile_set_kv_precision_json(
     SwMobileHandle *handle,
     const char *precision_str_utf8
+);
+
+/**
+ * List all 10 built-in default iOS/Android replacement Micro-App scaffolds and their
+ * 30 composable evolution pathways (`0 B` cloud egress).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_list_default_app_scaffolds_json(const SwMobileHandle *handle);
+
+/**
+ * Install a built-in `v1` default phone app scaffold into the encrypted vault, optionally
+ * seeding realistic offline demo records, and return `{ ok, bundle, rendered_state, pathways }`.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_install_default_app_scaffold_json(
+    SwMobileHandle *handle,
+    const char *scaffold_id_utf8,
+    bool seed_demo_data
+);
+
+/**
+ * Evolve an installed default phone app scaffold along one of its composable evolution pathways,
+ * saving an immutable pre-mutation snapshot while preserving all encrypted user records.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_evolve_default_app_pathway_json(
+    SwMobileHandle *handle,
+    const char *scaffold_id_utf8,
+    const char *pathway_id_utf8
+);
+
+/**
+ * Apply a structured direct in-place user edit patch (`DirectAppEditPatch` JSON) to any
+ * installed micro-app, saving an immutable rollback snapshot while preserving 100% of records.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_edit_micro_app_direct_json(
+    SwMobileHandle *handle,
+    const char *app_id_utf8,
+    const char *patch_json_utf8
 );
 
 #ifdef __cplusplus

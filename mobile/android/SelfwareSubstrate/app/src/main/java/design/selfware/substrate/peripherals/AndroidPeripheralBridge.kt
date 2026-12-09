@@ -1934,7 +1934,7 @@ object AndroidPeripheralBridge {
 
     /** Maps a canonical Android interface and availability state into concrete Micro-App tools. */
     fun mapToolsForAndroidInterface(iface: String, availability: String): List<MappedToolDescriptor> {
-        if (availability == "hardware_absent" || availability == "restricted_by_air_gap") {
+        if (availability == "hardware_absent" || availability == "restricted_by_airgap" || availability == "restricted_by_air_gap") {
             return emptyList()
         }
         return when (iface) {

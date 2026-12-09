@@ -1,0 +1,342 @@
+import Foundation
+import Metal
+import SelfwareCoreBridge
+import SwiftUI
+
+/// Live real-device functional verification dashboard that executes ALL 13 Selfware Mobile tool
+/// suites end-to-end (including hardware-adaptive substitution, direct user app editing + rollback,
+/// zero-trust peripherals + BLE/NDEF codecs + kill-switch, Workspace SCM, Post-Quantum ML-KEM-768/
+/// ML-DSA-65, Social Airlock DLP, AND real Apple Metal GPU compute shader execution!) with `0 B`
+/// cloud egress. Activated via `--selfware-tool-verify`.
+public struct RealDeviceToolExecutionView: View {
+    @State private var isRunning: Bool = true
+    @State private var allPassed: Bool = false
+    @State private var rows: [(String, Bool, String)] = []
+    @State private var reportJson: String = ""
+
+    public init() {}
+
+    public var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    SelfwareBrandMarkView(size: 40)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Selfware Tool Verification")
+                            .font(.headline.weight(.bold))
+                        Text("13 End-to-End Tool & GPU Suites · 0 B Cloud")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text(isRunning ? "RUNNING" : (allPassed ? "13/13 PASS" : "FAILED"))
+                        .font(.caption2.monospaced().weight(.bold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(isRunning ? Color.orange.opacity(0.16) : (allPassed ? Color.green.opacity(0.16) : Color.red.opacity(0.16)))
+                        .foregroundStyle(isRunning ? Color.orange : (allPassed ? Color.green : Color.red))
+                        .clipShape(Capsule())
+                        .accessibilityIdentifier(isRunning ? "tool_verify_running" : (allPassed ? "tool_verify_passed" : "tool_verify_failed"))
+                }
+                .padding(14)
+                .background(Color(red: 0.96, green: 0.97, blue: 0.98))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(row.1 ? "PASS" : "FAIL")
+                            .font(.caption2.monospaced().weight(.bold))
+                            .foregroundStyle(row.1 ? Color.green : Color.red)
+                            .frame(width: 38, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(row.0)
+                                .font(.caption.weight(.semibold))
+                            Text(row.2)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    Divider()
+                }
+
+                if !reportJson.isEmpty {
+                    Text(reportJson)
+                        .font(.system(size: 1))
+                        .opacity(0.02)
+                        .frame(maxWidth: .infinity, maxHeight: 4)
+                        .accessibilityIdentifier("tool_verify_report_json")
+                        .accessibilityLabel(reportJson)
+                }
+            }
+            .padding(16)
+        }
+        .background(Color.white.ignoresSafeArea())
+        .task {
+            let outcome = await Task.detached(priority: .userInitiated) {
+                Self.runAll13ToolSuites()
+            }.value
+            await MainActor.run {
+                self.rows = outcome.rows
+                self.allPassed = outcome.allPassed
+                self.reportJson = outcome.json
+                self.isRunning = false
+            }
+        }
+    }
+
+    nonisolated private static func runMetalGpuComputeSmoke() -> (Bool, String) {
+        guard let dev = MTLCreateSystemDefaultDevice(),
+              let queue = dev.makeCommandQueue()
+        else {
+            return (false, "No Metal GPU device")
+        }
+        let msl = """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void sw_add_vec(
+            device const float* a [[buffer(0)]],
+            device const float* b [[buffer(1)]],
+            device float* out [[buffer(2)]],
+            uint id [[thread_position_in_grid]]
+        ) {
+            out[id] = a[id] + b[id];
+        }
+        """
+        do {
+            let lib = try dev.makeLibrary(source: msl, options: nil)
+            guard let fn = lib.makeFunction(name: "sw_add_vec") else {
+                return (false, "Missing sw_add_vec function")
+            }
+            let pipe = try dev.makeComputePipelineState(function: fn)
+            let n = 1024
+            let byteLen = n * MemoryLayout<Float>.stride
+            guard let bufA = dev.makeBuffer(length: byteLen, options: .storageModeShared),
+                  let bufB = dev.makeBuffer(length: byteLen, options: .storageModeShared),
+                  let bufO = dev.makeBuffer(length: byteLen, options: .storageModeShared),
+                  let cb = queue.makeCommandBuffer(),
+                  let enc = cb.makeComputeCommandEncoder()
+            else {
+                return (false, "Metal buffer/encoder creation failed")
+            }
+            let pA = bufA.contents().bindMemory(to: Float.self, capacity: n)
+            let pB = bufB.contents().bindMemory(to: Float.self, capacity: n)
+            for i in 0..<n {
+                pA[i] = Float(i) * 0.5
+                pB[i] = Float(n - i) * 0.25
+            }
+            enc.setComputePipelineState(pipe)
+            enc.setBuffer(bufA, offset: 0, index: 0)
+            enc.setBuffer(bufB, offset: 0, index: 1)
+            enc.setBuffer(bufO, offset: 0, index: 2)
+            let tg = min(pipe.maxTotalThreadsPerThreadgroup, 64)
+            enc.dispatchThreads(MTLSize(width: n, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1))
+            enc.endEncoding()
+            let t0 = CFAbsoluteTimeGetCurrent()
+            cb.commit()
+            cb.waitUntilCompleted()
+            let ms = ((CFAbsoluteTimeGetCurrent() - t0) * 1000.0 * 100.0).rounded() / 100.0
+            let pO = bufO.contents().bindMemory(to: Float.self, capacity: n)
+            var maxErr: Float = 0
+            for i in 0..<n {
+                let expected = pA[i] + pB[i]
+                maxErr = max(maxErr, abs(pO[i] - expected))
+            }
+            return (maxErr < 1e-5, "\(dev.name) 1024f compute ok in \(ms)ms (maxErr=\(maxErr))")
+        } catch {
+            return (false, "Metal error: \(error.localizedDescription)")
+        }
+    }
+
+    nonisolated public static func runAll13ToolSuites() -> (rows: [(String, Bool, String)], allPassed: Bool, json: String) {
+        var rows: [(String, Bool, String)] = []
+        var jsonMap: [String: Any] = [:]
+
+        func record(_ id: String, _ title: String, _ ok: Bool, _ detail: String) {
+            rows.append((title, ok, detail))
+            jsonMap[id] = ["pass": ok, "detail": detail]
+        }
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sw_ios_tool_e2e_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let modelsDir = tmpRoot.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = tmpRoot.appendingPathComponent("vault", isDirectory: true)
+        try? FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        do {
+            let keychain = SelfwareKeychainVaultKey(
+                service: "design.selfware.toole2e",
+                account: "tool-e2e-\(UUID().uuidString.prefix(8))"
+            )
+            let client = try SelfwareCoreClient(
+                modelsDirectory: modelsDir,
+                vaultDirectory: vaultDir,
+                keychain: keychain,
+                privacyMode: .sovereignDeviceOnly,
+                maxContext: 4096,
+                kvPrecision: .q8_0
+            )
+
+            // 1. Hardware-Adaptive Scaffold Install & Tablet/Phone Sensor Substitution
+            let invJson = ApplePeripheralBridge.probeInventoryJson()
+            _ = try client.updatePeripheralInventory(json: invJson)
+            let remV1 = try client.installDefaultAppScaffold("default_reminders_nfc", seedDemoData: true)
+            let remV2 = try client.evolveDefaultAppPathway(scaffoldId: "default_reminders_nfc", pathwayId: "nfc_qr_physical_tap")
+            let adaptCount = (remV1.hardwareAdaptations?.count ?? 0) + (remV2.hardwareAdaptations?.count ?? 0)
+            let adaptList = (remV2.hardwareAdaptations ?? []).joined(separator: "; ")
+            record("01_adaptive_scaffolds", "1. Hardware-Adaptive Scaffolds", remV1.ok && remV2.ok, "v\(remV1.bundle.version)->v\(remV2.bundle.version) adaptations=\(adaptCount) \(adaptList)")
+
+            // 2. Guardrail Rejection + Encrypted AppendRecord CRUD
+            _ = try client.installDefaultAppScaffold("default_health_ble", seedDemoData: true)
+            _ = try client.evolveDefaultAppPathway(scaffoldId: "default_health_ble", pathwayId: "clinician_1page_export")
+            var badRejected = false
+            do {
+                _ = try client.dispatchAction(
+                    appId: "default_health_ble",
+                    actionId: "log_vital",
+                    inputs: ["day": "Sat", "systolic": 999.0, "heart_rate": 65.0, "temp_c": 36.6]
+                )
+            } catch {
+                badRejected = true
+            }
+            let goodRes = try client.dispatchAction(
+                appId: "default_health_ble",
+                actionId: "log_vital",
+                inputs: ["day": "Sat", "systolic": 118.0, "heart_rate": 62.0, "temp_c": 36.7]
+            )
+            let vCount = goodRes.renderedState.collections["vitals"]?.count ?? 0
+            record("02_crud_guardrails", "2. CRUD & Numeric Guardrails", badRejected && vCount == 5, "BP=999 blocked=\(badRejected), vitals=\(vCount)")
+
+            // 3. Summary + State Switch + Burnable Vault
+            _ = try client.installDefaultAppScaffold("default_camera_scanner", seedDemoData: true)
+            _ = try client.evolveDefaultAppPathway(scaffoldId: "default_camera_scanner", pathwayId: "receipt_to_budget_ocr")
+            let catRes = try client.dispatchAction(
+                appId: "default_camera_scanner",
+                actionId: "set_receipt_category",
+                inputs: ["category": "Medical"]
+            )
+            let catOk = (catRes.renderedState.stateValues["active_category"]?.stringValue == "Medical")
+            let sumRes = try client.dispatchAction(
+                appId: "default_camera_scanner",
+                actionId: "sum_receipt_spend",
+                inputs: [:]
+            )
+            let spendSum = Double(sumRes.renderedState.metrics["receipt_spend_sum"] ?? "") ?? 0.0
+            record("03_state_summary", "3. State Switch & Summary", catOk && spendSum > 0.0, "active_category=\(catRes.renderedState.stateValues["active_category"]?.stringValue ?? "?"), sum=\(spendSum)")
+
+            // 4. Offline ExportLocalFile (Clinician Markdown)
+            let expRes = try client.dispatchAction(appId: "default_health_ble", actionId: "export_vitals_md", inputs: [:])
+            let expPath = expRes.exportPath ?? ""
+            let expSize = (try? FileManager.default.attributesOfItem(atPath: expPath)[.size] as? Int) ?? 0
+            record("04_offline_export", "4. Offline Clinician Export", !expPath.isEmpty && expSize > 50, "sandbox Markdown=\(expSize) B")
+
+            // 5. Zero-Trust Peripherals + BLE/NDEF Codecs + Panic Kill-Switch
+            let bleScanCmd = #"{"cmd":"ble_scan","service_uuids":["180D"],"timeout_ms":2000}"#
+            let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+            let deny1 = try client.authorizePeripheralCommand(
+                appId: "default_health_ble",
+                commandJson: bleScanCmd,
+                nowMs: nowMs,
+                isForeground: true
+            )
+            let deny1Ok = deny1.contains("\"ok\":true") && deny1.contains("\"allowed\":false")
+            _ = try client.authorizePeripheralGrant(
+                json: #"{"app_id":"default_health_ble","interface":"ble_gatt","scope":{"kind":"foreground_session"},"granted_at_ms":\#(nowMs),"allowed_ble_services":["180D"],"user_confirmed":true}"#
+            )
+            let allow1 = try client.authorizePeripheralCommand(
+                appId: "default_health_ble",
+                commandJson: bleScanCmd,
+                nowMs: nowMs + 10,
+                isForeground: true
+            )
+            let allow1Ok = allow1.contains("\"ok\":true") && allow1.contains("\"allowed\":true")
+            let bleHr = try client.decodeBleCharacteristic(uuid: "0x2A37", payloadHex: "0048")
+            let bleOk = bleHr.contains("72")
+            let ndef = try client.decodeNdef(payloadHex: "D101055402656E4869")
+            let ndefOk = ndef.contains("\"ok\":true")
+            _ = try client.revokePeripherals(appId: nil)
+            let deny2 = try client.authorizePeripheralCommand(
+                appId: "default_health_ble",
+                commandJson: bleScanCmd,
+                nowMs: nowMs + 20,
+                isForeground: true
+            )
+            let deny2Ok = deny2.contains("\"ok\":true") && deny2.contains("\"allowed\":false")
+            record("05_peripherals_codecs", "5. Zero-Trust HAL & Codecs", deny1Ok && allow1Ok && bleOk && ndefOk && deny2Ok, "deny->grant->BLE 72bpm/NDEF->kill-switch->deny")
+
+            // 6. Direct In-Place User App Edit + Atomic Rollback
+            let patchJson = ##"{"title":"Custom iPad Pantry","accent_hex":"#10B981","layout_template":"master_detail_split","compact_columns":1,"tablet_columns":3,"add_quick_card":{"id_suffix":"tea_timer","title":"Tea Steep","kind":"timer","body":"Green Tea","duration_seconds":180}}"##
+            let editRaw = try client.editMicroAppDirectJson(appId: "default_reminders_nfc", patchJson: patchJson)
+            let editOk = editRaw.contains("Custom iPad Pantry") && editRaw.contains("user_card_tea_timer")
+            let rolled = try client.rollbackMicroApp(appId: "default_reminders_nfc")
+            let rollOk = rolled.name != "Custom iPad Pantry"
+            record("06_direct_edit_rollback", "6. Direct App Edit & Rollback", editOk && rollOk, "edited->v\(rolled.version + 1)->rolled back to v\(rolled.version)")
+
+            // 7. Voice Intent Router
+            let route = try client.routeVoiceIntent(transcript: "Create a private blood pressure tracker")
+            record("07_voice_router", "7. Voice Intent Router", !route.intent.isEmpty, "intent=\(route.intent)")
+
+            // 8. Encrypted Workspace SCM
+            _ = try client.createWorkspace(id: "ws_ios_e2e", description: "iOS SCM E2E")
+            _ = try client.writeWorkspaceFile(workspaceId: "ws_ios_e2e", relPath: "notes/plan.md", contentUtf8: "# iOS Plan\n0 B")
+            let c1 = try client.commitWorkspace(workspaceId: "ws_ios_e2e", message: "init")
+            _ = try client.createWorkspaceBranch(workspaceId: "ws_ios_e2e", branchName: "exp")
+            _ = try client.writeWorkspaceFile(workspaceId: "ws_ios_e2e", relPath: "notes/plan.md", contentUtf8: "mutated")
+            _ = try client.rollbackWorkspace(workspaceId: "ws_ios_e2e", targetCommitOrBranch: c1.commitHash)
+            let readBack = try client.readWorkspaceFile(workspaceId: "ws_ios_e2e", relPath: "notes/plan.md")
+            record("08_workspace_scm", "8. Encrypted Workspace SCM", readBack.content == "# iOS Plan\n0 B", "commit \(c1.commitHash.prefix(8))+branch+rollback OK")
+
+            // 9. Post-Quantum Cryptography (ML-KEM-768 + ML-DSA-65)
+            let pqId = try client.getOrCreatePqIdentity()
+            let expKey = try client.exportPqRecoveryKey()
+            let verKey = try SelfwareCoreClient.verifyPqRecoveryKey(expKey.recovery_key_swpq1)
+            let sig = try client.signPqChallenge(message: "ios-real-device-attest")
+            let secret = "Sovereign iOS PQ backup v0.9.17"
+            let env = try client.sealPqPortableBackup(plaintext: secret, aadLabel: "ios-e2e")
+            let opened = try client.openPqPortableBackup(env)
+            let pqOk = pqId.ok && verKey.valid && !sig.signature_hex.isEmpty && opened == secret
+            record("09_post_quantum", "9. Post-Quantum ML-KEM/DSA", pqOk, "prefix=\(expKey.recovery_key_swpq1.prefix(8)), roundtrip OK")
+
+            // 10. Social Airlock Outbound DLP Secret Block
+            let dlp = try client.prepareOutboundShare(
+                OutboundShareRequestModel(
+                    text: "Secret key sk-live-1234567890abcdef1234567890abcdef Bearer eyJhbGciOiJIUzI1NiJ9.a.b",
+                    targetChannel: .shareSheetOnly
+                )
+            )
+            record("10_social_dlp", "10. Outbound DLP Secret Block", !dlp.allowed, "blocked=\(!dlp.allowed), reasons=\(dlp.blocked_reasons.count)")
+
+            // 11. Live KV-Cache Precision Switching
+            let k1 = try client.setKvPrecision(.rotatedQ4_0)
+            let k2 = try client.setKvPrecision(.gsqQ4_0)
+            let k3 = try client.setKvPrecision(.turboQuantK3V2)
+            let k4 = try client.setKvPrecision(.q8_0)
+            record("11_kv_precision", "11. KV Precision Switching", k1.ok && k2.ok && k3.ok && k4.ok, "4 modes switched cleanly")
+
+            // 12. Strict Air-Gap 0 B Cloud Ledger
+            let ledger = try client.privacyLedger()
+            record("12_airgap_zero_bytes", "12. Sovereign 0 B Air-Gap", ledger.cloudBytesSent == 0, "cloud_bytes_sent=\(ledger.cloudBytesSent) B")
+
+            // 13. Real Apple Metal GPU Compute Shader Execution
+            let (gpuOk, gpuDetail) = runMetalGpuComputeSmoke()
+            record("13_metal_gpu_compute", "13. Live Metal GPU Compute", gpuOk, gpuDetail)
+        } catch {
+            record("fatal_error", "Fatal Error", false, error.localizedDescription)
+        }
+
+        let allOk = !rows.isEmpty && rows.allSatisfy { $0.1 }
+        let meta = ApplePeripheralBridge.probeOsVersionMetadata()
+        let fullObj: [String: Any] = [
+            "device": "\(ApplePeripheralBridge.probeHardwareModelIdentifier()) (\(meta.osVersion))",
+            "all_passed": allOk,
+            "suites_passed": rows.filter { $0.1 }.count,
+            "suites_total": rows.count,
+            "suites": jsonMap,
+        ]
+        let data = (try? JSONSerialization.data(withJSONObject: fullObj, options: [.sortedKeys])) ?? Data("{}".utf8)
+        let jsonStr = String(data: data, encoding: .utf8) ?? "{}"
+        return (rows, allOk, jsonStr)
+    }
+}

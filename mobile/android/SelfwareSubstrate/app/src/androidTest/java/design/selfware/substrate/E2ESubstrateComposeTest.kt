@@ -4086,7 +4086,7 @@ class E2ESubstrateComposeTest {
                 assertGapOrCleanWrap("PrivacyLedger egress row", egressLabel, egressBadge)
 
                 composeRule.onNodeWithText("4-BIT FWHT ACTIVE").performScrollTo()
-                val kvLabel = composeRule.onNodeWithText("4-BIT KV CACHE TELEMETRY").boundsInRootDp(insideDensity)
+                val kvLabel = composeRule.onNodeWithText("KV CACHE TELEMETRY").boundsInRootDp(insideDensity)
                 val kvBadge = composeRule.onNodeWithText("4-BIT FWHT ACTIVE").boundsInRootDp(insideDensity)
                 assertGapOrCleanWrap("PrivacyLedger KV row", kvLabel, kvBadge)
 

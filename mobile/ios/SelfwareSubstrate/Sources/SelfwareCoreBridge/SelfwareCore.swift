@@ -21,7 +21,7 @@ public enum PrivacyMode: UInt8, Codable, CaseIterable, Sendable, Equatable {
     }
 }
 
-/// Mobile KV-cache quantization mode (default adaptive `RotatedQ4_0` / `TurboQuantK3V2`, plus `GsqQ4_0`).
+/// Mobile KV-cache quantization mode (default adaptive `RotatedQ4_0` / `TurboQuantK3V2`, plus `GsqQ4_0` and `F32`).
 public enum KvPrecision: UInt8, Codable, CaseIterable, Sendable, Equatable {
     case auto = 0
     case rotatedQ4_0 = 1
@@ -31,6 +31,7 @@ public enum KvPrecision: UInt8, Codable, CaseIterable, Sendable, Equatable {
     case turboQuantK3V2 = 5
     case rotatedQ2_0 = 6
     case gsqQ4_0 = 7
+    case f32 = 8
 
     public var label: String {
         switch self {
@@ -50,6 +51,46 @@ public enum KvPrecision: UInt8, Codable, CaseIterable, Sendable, Equatable {
             return "RotatedQ2_0 (2.25-bit FWHT)"
         case .gsqQ4_0:
             return "GsqQ4_0 (3.05x GSQ 4-bit + FP16 salient)"
+        case .f32:
+            return "F32 (32-bit uncompressed)"
+        }
+    }
+
+    /// Honest per-precision block/bit descriptor for Privacy Ledger telemetry (`AGENTS.md` Rule 3).
+    public var blockDescriptor: String {
+        switch self {
+        case .auto:
+            return "adaptive"
+        case .rotatedQ4_0:
+            return "18B / 32-elem FWHT"
+        case .gsqQ4_0:
+            return "GSQ 4-bit + FP16 salient"
+        case .q8_0:
+            return "34B / 32-elem Q8_0"
+        case .f16:
+            return "2B / elem F16"
+        case .f32:
+            return "4B / elem F32"
+        case .rotatedQ4K2V:
+            return "4-bit K / 2-bit V FWHT"
+        case .turboQuantK3V2:
+            return "3.5-bit QJL K / 2.25-bit V"
+        case .rotatedQ2_0:
+            return "2.25-bit FWHT"
+        }
+    }
+
+    public var shortBadgeLabel: String {
+        switch self {
+        case .auto: return "AUTO ADAPTIVE KV"
+        case .rotatedQ4_0: return "4-BIT FWHT ACTIVE"
+        case .gsqQ4_0: return "GSQ 4-BIT ACTIVE"
+        case .q8_0: return "8-BIT Q8_0 ACTIVE"
+        case .f16: return "16-BIT F16 ACTIVE"
+        case .f32: return "32-BIT F32 ACTIVE"
+        case .rotatedQ4K2V: return "4B-K / 2B-V ACTIVE"
+        case .turboQuantK3V2: return "TURBOQUANT K3V2"
+        case .rotatedQ2_0: return "2.25-BIT FWHT"
         }
     }
 
@@ -60,12 +101,13 @@ public enum KvPrecision: UInt8, Codable, CaseIterable, Sendable, Equatable {
             return
         }
         if let text = try? container.decode(String.self) {
-            switch text.lowercased() {
+            switch text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
             case "auto": self = .auto
-            case "gsqq4_0", "gsq_q4_0", "gsq-q4-0", "gsq": self = .gsqQ4_0
-            case "rotatedq4_0", "rotated_q4_0", "q4_0": self = .rotatedQ4_0
-            case "q8_0", "q8": self = .q8_0
-            case "f16", "fp16": self = .f16
+            case "gsqq4_0", "gsq_q4_0", "gsq-q4-0", "gsq", "q4_gsq", "q4_salient": self = .gsqQ4_0
+            case "rotatedq4_0", "rotated_q4_0", "q4_0", "q4_rot", "q4": self = .rotatedQ4_0
+            case "q8_0", "q8", "int8": self = .q8_0
+            case "f16", "fp16", "float16": self = .f16
+            case "f32", "fp32", "float32": self = .f32
             case "rotatedq4k2v", "rotated_q4k2v", "q4k2v", "k4v2", "tq": self = .rotatedQ4K2V
             case "turboquantk3v2", "turboquant_k3v2", "turboquant", "tq32", "k3v2", "qjl": self = .turboQuantK3V2
             case "rotatedq2_0", "rotated_q2_0", "q2_0", "q2_rot", "tq2": self = .rotatedQ2_0
@@ -1864,6 +1906,10 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
     public let valueKey: String?
     public let unit: String?
     public let delta: String?
+    public let trendKey: String?
+    public let style: String?
+    public let multiline: Bool?
+    public let maxPoints: Int?
     public let placeholder: String?
     public let stateKey: String?
     public let collection: String?
@@ -1911,6 +1957,10 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         valueKey: String? = nil,
         unit: String? = nil,
         delta: String? = nil,
+        trendKey: String? = nil,
+        style: String? = nil,
+        multiline: Bool? = nil,
+        maxPoints: Int? = nil,
         placeholder: String? = nil,
         stateKey: String? = nil,
         collection: String? = nil,
@@ -1955,6 +2005,10 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         self.valueKey = valueKey
         self.unit = unit
         self.delta = delta
+        self.trendKey = trendKey
+        self.style = style
+        self.multiline = multiline
+        self.maxPoints = maxPoints
         self.placeholder = placeholder
         self.stateKey = stateKey
         self.collection = collection
@@ -1999,7 +2053,10 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         case text, content, markdown
         case value, value_key, valueKey, default_value
         case unit
-        case delta, trend_key
+        case delta, trend_key, trendKey
+        case style
+        case multiline
+        case maxPoints, max_points
         case placeholder
         case stateKey, state_key, field, field_key, collection, collection_key, target_collection, series_key
         case action, action_id, submit_action_id, on_complete_action_id
@@ -2068,13 +2125,15 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
             self.value = b ? "true" : "false"
         } else if let b = try? c.decodeIfPresent(Bool.self, forKey: .default_value) {
             self.value = b ? "true" : "false"
-        } else if let vk = decodedValueKey {
-            self.value = vk
         } else {
             self.value = nil
         }
         self.unit = try? c.decodeIfPresent(String.self, forKey: .unit)
-        self.delta = c.decodeFirst(String.self, forKeys: [.delta, .trend_key])
+        self.delta = try? c.decodeIfPresent(String.self, forKey: .delta)
+        self.trendKey = c.decodeFirst(String.self, forKeys: [.trend_key, .trendKey])
+        self.style = try? c.decodeIfPresent(String.self, forKey: .style)
+        self.multiline = try? c.decodeIfPresent(Bool.self, forKey: .multiline)
+        self.maxPoints = c.decodeFirst(Int.self, forKeys: [.max_points, .maxPoints])
         self.placeholder = try? c.decodeIfPresent(String.self, forKey: .placeholder)
         self.stateKey = c.decodeFirst(
             String.self,
@@ -2153,6 +2212,10 @@ public struct UiNode: Codable, Identifiable, Equatable, Sendable {
         try c.encodeIfPresent(valueKey, forKey: .value_key)
         try c.encodeIfPresent(unit, forKey: .unit)
         try c.encodeIfPresent(delta, forKey: .delta)
+        try c.encodeIfPresent(trendKey, forKey: .trend_key)
+        try c.encodeIfPresent(style, forKey: .style)
+        try c.encodeIfPresent(multiline, forKey: .multiline)
+        try c.encodeIfPresent(maxPoints, forKey: .max_points)
         try c.encodeIfPresent(placeholder, forKey: .placeholder)
         try c.encodeIfPresent(stateKey, forKey: .state_key)
         try c.encodeIfPresent(collection, forKey: .collection)
@@ -2489,6 +2552,108 @@ private struct AmbientCurveComputeEnvelope: Decodable {
     let ambient_curve: AmbientCurveBackdropModel?
 }
 
+/// All 3 canonical `SwlTrigger` discriminants matching Rust `micro_app::CANONICAL_SWL_TRIGGER_TYPES`.
+public enum SwlTriggerKind: String, Codable, CaseIterable, Sendable, Equatable {
+    case voicePhrase = "VoicePhrase"
+    case buttonTap = "ButtonTap"
+    case dailyReminder = "DailyReminder"
+}
+
+/// All 10 canonical local-only `SwlAction` discriminants matching Rust `micro_app::CANONICAL_SWL_ACTION_TYPES`.
+public enum SwlActionKind: String, Codable, CaseIterable, Sendable, Equatable {
+    case appendRecord = "AppendRecord"
+    case updateRecord = "UpdateRecord"
+    case deleteRecord = "DeleteRecord"
+    case toggleRecordField = "ToggleRecordField"
+    case incrementField = "IncrementField"
+    case setStateValue = "SetStateValue"
+    case computeSummary = "ComputeSummary"
+    case speakText = "SpeakText"
+    case exportLocalFile = "ExportLocalFile"
+    case invokePeripheral = "InvokePeripheral"
+}
+
+/// All 8 canonical `SummaryOp` variants (7 scalar + `percent_of_goal`).
+public enum SummaryOpKind: String, Codable, CaseIterable, Sendable, Equatable {
+    case count
+    case sum
+    case average
+    case min
+    case max
+    case latest
+    case streak
+    case percentOfGoal = "percent_of_goal"
+}
+
+/// All 3 canonical `ExportFormat` wire values matching Rust `micro_app::CANONICAL_EXPORT_FORMATS`.
+public enum ExportFormatKind: String, Codable, CaseIterable, Sendable, Equatable {
+    case json
+    case csv
+    case markdown
+}
+
+/// All 6 canonical `GuardrailCheck` discriminants matching Rust `micro_app::CANONICAL_GUARDRAIL_CHECK_TYPES`.
+public enum GuardrailCheckKind: String, Codable, CaseIterable, Sendable, Equatable {
+    case requireNonEmptyField = "RequireNonEmptyField"
+    case maxFieldLength = "MaxFieldLength"
+    case numericRange = "NumericRange"
+    case forbidNetworkEgress = "ForbidNetworkEgress"
+    case requireLocalStorageOnly = "RequireLocalStorageOnly"
+    case maxRecordsPerCollection = "MaxRecordsPerCollection"
+}
+
+/// All 3 canonical `DeviceCapabilityTier` wire names.
+public enum DeviceCapabilityTierKind: String, Codable, CaseIterable, Sendable, Equatable {
+    case tier0Constrained4Gb = "tier0_constrained_4gb"
+    case tier1Balanced8Gb = "tier1_balanced_8gb"
+    case tier2Flagship12GbPlus = "tier2_flagship_12gb_plus"
+}
+
+/// All 12 canonical `PeripheralInterface` wire names.
+public enum PeripheralInterfaceKind: String, Codable, CaseIterable, Sendable, Equatable {
+    case audioMic = "audio_mic"
+    case audioSpeaker = "audio_speaker"
+    case cameraOptical = "camera_optical"
+    case bleGatt = "ble_gatt"
+    case nfcNdef = "nfc_ndef"
+    case usbHost = "usb_host"
+    case imuMotion = "imu_motion"
+    case environmentSensors = "environment_sensors"
+    case localGnss = "local_gnss"
+    case haptics = "haptics"
+    case biometricHsm = "biometric_hsm"
+    case systemTelemetry = "system_telemetry"
+}
+
+/// All 5 canonical `AmbiguityDomain` wire names.
+public enum AmbiguityDomainKind: String, Codable, CaseIterable, Sendable, Equatable {
+    case currency
+    case measurementUnit = "measurement_unit"
+    case timeWindow = "time_window"
+    case relativeVsAbsolute = "relative_vs_absolute"
+    case assetTicker = "asset_ticker"
+}
+
+/// Decoded summary of a Micro-App's declarative `swl_workflow` block.
+public struct SwlMobileWorkflow: Codable, Equatable, Sendable {
+    public let name: String
+    public let triggers: [JsonValue]
+    public let actions: [JsonValue]
+    public let guardrails: [JsonValue]
+
+    public init(
+        name: String,
+        triggers: [JsonValue] = [],
+        actions: [JsonValue] = [],
+        guardrails: [JsonValue] = []
+    ) {
+        self.name = name
+        self.triggers = triggers
+        self.actions = actions
+        self.guardrails = guardrails
+    }
+}
+
 /// A versioned, declarative, encrypted micro-app bundle stored in the on-device vault.
 public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
     public var id: String { appId }
@@ -2504,6 +2669,9 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
     public let layoutTemplate: AppLayoutTemplate?
     public let renderedState: RenderedAppState?
     public let ambientCurve: AmbientCurveBackdropModel?
+    public let swlWorkflow: SwlMobileWorkflow?
+    public let createdByModel: String?
+    public let kvPrecision: String?
 
     public init(
         appId: String,
@@ -2517,7 +2685,10 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
         accentHex: String? = nil,
         layoutTemplate: AppLayoutTemplate? = nil,
         renderedState: RenderedAppState? = nil,
-        ambientCurve: AmbientCurveBackdropModel? = nil
+        ambientCurve: AmbientCurveBackdropModel? = nil,
+        swlWorkflow: SwlMobileWorkflow? = nil,
+        createdByModel: String? = nil,
+        kvPrecision: String? = nil
     ) {
         self.appId = appId
         self.name = name
@@ -2531,6 +2702,9 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
         self.layoutTemplate = layoutTemplate
         self.renderedState = renderedState
         self.ambientCurve = ambientCurve
+        self.swlWorkflow = swlWorkflow
+        self.createdByModel = createdByModel
+        self.kvPrecision = kvPrecision
     }
 
     public var canRollback: Bool {
@@ -2565,7 +2739,10 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
             accentHex: accentHex ?? renderedState?.accentHex,
             layoutTemplate: layoutTemplate ?? renderedState?.layoutTemplate,
             renderedState: renderedState ?? self.renderedState,
-            ambientCurve: ambientCurve
+            ambientCurve: ambientCurve,
+            swlWorkflow: swlWorkflow,
+            createdByModel: createdByModel,
+            kvPrecision: kvPrecision
         )
     }
 
@@ -2582,6 +2759,9 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
         case layoutTemplate, layout_template
         case renderedState, rendered_state
         case ambientCurve, ambient_curve
+        case swlWorkflow, swl_workflow
+        case createdByModel, created_by_model
+        case kvPrecision, kv_precision
     }
 
     public init(from decoder: Decoder) throws {
@@ -2630,6 +2810,9 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
         self.layoutTemplate = c.decodeFirst(AppLayoutTemplate.self, forKeys: [.layout_template, .layoutTemplate])
         self.renderedState = c.decodeFirst(RenderedAppState.self, forKeys: [.rendered_state, .renderedState])
         self.ambientCurve = c.decodeFirst(AmbientCurveBackdropModel.self, forKeys: [.ambient_curve, .ambientCurve])
+        self.swlWorkflow = c.decodeFirst(SwlMobileWorkflow.self, forKeys: [.swl_workflow, .swlWorkflow])
+        self.createdByModel = c.decodeFirst(String.self, forKeys: [.created_by_model, .createdByModel])
+        self.kvPrecision = c.decodeFirst(String.self, forKeys: [.kv_precision, .kvPrecision])
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -2646,6 +2829,9 @@ public struct MicroAppBundle: Codable, Identifiable, Equatable, Sendable {
         try c.encodeIfPresent(layoutTemplate, forKey: .layout_template)
         try c.encodeIfPresent(renderedState, forKey: .rendered_state)
         try c.encodeIfPresent(ambientCurve, forKey: .ambient_curve)
+        try c.encodeIfPresent(swlWorkflow, forKey: .swl_workflow)
+        try c.encodeIfPresent(createdByModel, forKey: .created_by_model)
+        try c.encodeIfPresent(kvPrecision, forKey: .kv_precision)
     }
 }
 
@@ -3040,6 +3226,137 @@ public struct SetKvPrecisionResponse: Codable, Equatable, Sendable {
         case overrideActive = "override_active"
         case compressionVsF16 = "compression_vs_f16"
         case compressionVsF32 = "compression_vs_f32"
+        case cloudEgressBytes = "cloud_egress_bytes"
+    }
+}
+
+/// Composable evolution pathway metadata for a default phone app scaffold.
+public struct EvolutionPathwaySpec: Codable, Equatable, Sendable, Identifiable {
+    public let pathwayId: String
+    public let scaffoldId: String
+    public let title: String
+    public let pillar: String
+    public let summary: String
+    public let userPromptExample: String
+    public let addedWidgets: [String]
+    public let addedActions: [String]
+    public let addedPeripherals: [String]
+    public let addedGuardrails: [String]
+    public let composableWith: [String]
+
+    public var id: String { pathwayId }
+
+    enum CodingKeys: String, CodingKey {
+        case pathwayId = "pathway_id"
+        case scaffoldId = "scaffold_id"
+        case title
+        case pillar
+        case summary
+        case userPromptExample = "user_prompt_example"
+        case addedWidgets = "added_widgets"
+        case addedActions = "added_actions"
+        case addedPeripherals = "added_peripherals"
+        case addedGuardrails = "added_guardrails"
+        case composableWith = "composable_with"
+    }
+}
+
+/// Catalog entry for one built-in default phone app scaffold and its 3 evolution pathways.
+public struct DefaultAppScaffoldSpec: Codable, Equatable, Sendable, Identifiable {
+    public let scaffoldId: String
+    public let title: String
+    public let stockIosApp: String
+    public let stockAndroidApp: String
+    public let stockGap: String
+    public let personalizedUpgrade: String
+    public let layoutTemplate: AppLayoutTemplate
+    public let accentHex: String
+    public let startingBundle: MicroAppBundle
+    public let pathways: [EvolutionPathwaySpec]
+
+    public var id: String { scaffoldId }
+
+    enum CodingKeys: String, CodingKey {
+        case scaffoldId = "scaffold_id"
+        case title
+        case stockIosApp = "stock_ios_app"
+        case stockAndroidApp = "stock_android_app"
+        case stockGap = "stock_gap"
+        case personalizedUpgrade = "personalized_upgrade"
+        case layoutTemplate = "layout_template"
+        case accentHex = "accent_hex"
+        case startingBundle = "starting_bundle"
+        case pathways
+    }
+}
+
+/// Envelope returned by `sw_mobile_list_default_app_scaffolds_json`.
+public struct DefaultAppScaffoldCatalogResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let scaffoldCount: Int
+    public let pathwayCount: Int
+    public let scaffolds: [DefaultAppScaffoldSpec]
+    public let cloudEgressBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case scaffoldCount = "scaffold_count"
+        case pathwayCount = "pathway_count"
+        case scaffolds
+        case cloudEgressBytes = "cloud_egress_bytes"
+    }
+}
+
+/// Envelope returned by `sw_mobile_install_default_app_scaffold_json`.
+public struct InstallDefaultAppScaffoldResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let scaffoldId: String
+    public let activePathways: [String]
+    public let bundle: MicroAppBundle
+    public let renderedState: RenderedAppState
+    public let pathways: [EvolutionPathwaySpec]
+    public let hardwareAdaptations: [String]?
+    public let cloudEgressBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case scaffoldId = "scaffold_id"
+        case activePathways = "active_pathways"
+        case bundle
+        case renderedState = "rendered_state"
+        case pathways
+        case hardwareAdaptations = "hardware_adaptations"
+        case cloudEgressBytes = "cloud_egress_bytes"
+    }
+}
+
+/// Envelope returned by `sw_mobile_evolve_default_app_pathway_json`.
+public struct EvolveDefaultAppPathwayResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let scaffoldId: String
+    public let pathwayId: String
+    public let pathwayTitle: String
+    public let pillar: String
+    public let previousVersion: UInt64
+    public let newVersion: UInt64
+    public let activePathways: [String]
+    public let hardwareAdaptations: [String]?
+    public let bundle: MicroAppBundle
+    public let renderedState: RenderedAppState
+    public let cloudEgressBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case scaffoldId = "scaffold_id"
+        case pathwayId = "pathway_id"
+        case pathwayTitle = "pathway_title"
+        case pillar
+        case previousVersion = "previous_version"
+        case newVersion = "new_version"
+        case activePathways = "active_pathways"
+        case hardwareAdaptations = "hardware_adaptations"
+        case bundle
+        case renderedState = "rendered_state"
         case cloudEgressBytes = "cloud_egress_bytes"
     }
 }
@@ -7578,6 +7895,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         case .turboQuantK3V2: cliName = "turboquant_k3v2"
         case .rotatedQ2_0: cliName = "rotated_q2_0"
         case .gsqQ4_0: cliName = "gsq_q4_0"
+        case .f32: cliName = "f32"
         }
         let raw = try setKvPrecisionJson(cliName)
         return try decode(
@@ -7585,6 +7903,75 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             from: raw,
             operation: "sw_mobile_set_kv_precision_json"
         )
+    }
+
+    /// List all 10 built-in default iOS/Android replacement Micro-App scaffolds and their
+    /// 30 composable evolution pathways (`0 B` cloud egress).
+    public func listDefaultAppScaffolds() throws -> DefaultAppScaffoldCatalogResponse {
+        let raw = try invokeStringOperation("sw_mobile_list_default_app_scaffolds_json") { h in
+            sw_mobile_list_default_app_scaffolds_json(h)
+        }
+        try checkFfiError(raw)
+        return try decode(
+            DefaultAppScaffoldCatalogResponse.self,
+            from: raw,
+            operation: "sw_mobile_list_default_app_scaffolds_json"
+        )
+    }
+
+    /// Install a built-in `v1` default phone app scaffold into the encrypted vault.
+    public func installDefaultAppScaffold(
+        _ scaffoldId: String,
+        seedDemoData: Bool = true
+    ) throws -> InstallDefaultAppScaffoldResponse {
+        let raw = try invokeStringOperation("sw_mobile_install_default_app_scaffold_json") { h in
+            scaffoldId.withCString { idPtr in
+                sw_mobile_install_default_app_scaffold_json(h, idPtr, seedDemoData)
+            }
+        }
+        try checkFfiError(raw)
+        return try decode(
+            InstallDefaultAppScaffoldResponse.self,
+            from: raw,
+            operation: "sw_mobile_install_default_app_scaffold_json"
+        )
+    }
+
+    /// Evolve an installed default phone app scaffold along one of its composable pathways.
+    public func evolveDefaultAppPathway(
+        scaffoldId: String,
+        pathwayId: String
+    ) throws -> EvolveDefaultAppPathwayResponse {
+        let raw = try invokeStringOperation("sw_mobile_evolve_default_app_pathway_json") { h in
+            scaffoldId.withCString { idPtr in
+                pathwayId.withCString { pwPtr in
+                    sw_mobile_evolve_default_app_pathway_json(h, idPtr, pwPtr)
+                }
+            }
+        }
+        try checkFfiError(raw)
+        return try decode(
+            EvolveDefaultAppPathwayResponse.self,
+            from: raw,
+            operation: "sw_mobile_evolve_default_app_pathway_json"
+        )
+    }
+
+    /// Apply a structured direct in-place user edit patch (`DirectAppEditPatch` JSON) to any
+    /// installed micro-app, saving an immutable rollback snapshot while preserving all records.
+    public func editMicroAppDirectJson(
+        appId: String,
+        patchJson: String
+    ) throws -> String {
+        let raw = try invokeStringOperation("sw_mobile_edit_micro_app_direct_json") { h in
+            appId.withCString { idPtr in
+                patchJson.withCString { patchPtr in
+                    sw_mobile_edit_micro_app_direct_json(h, idPtr, patchPtr)
+                }
+            }
+        }
+        try checkFfiError(raw)
+        return raw
     }
 
     internal func checkFfiError(_ json: String) throws {

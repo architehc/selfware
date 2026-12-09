@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -80,7 +81,9 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -510,8 +513,12 @@ fun SubstrateRenderer(
                 }
             }
 
+            val searchFilterFields = remember(bundle.appId, bundle.version, bundle.ui) {
+                collectSearchFilterFields(bundle.ui)
+            }
             val splitRatio = templateSpec?.splitDetailRatio
             val canSplitRoot = bundle.ui.kind == UiNodeKind.VStack || bundle.ui.kind == UiNodeKind.HStack
+            CompositionLocalProvider(LocalSearchFilterFields provides searchFilterFields) {
             if (splitRatio != null && canSplitRoot && bundle.ui.children.size >= 2) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -581,6 +588,7 @@ fun SubstrateRenderer(
                     viewportMetrics = viewportMetrics
                 )
             }
+            }
         }
     }
 }
@@ -611,6 +619,7 @@ fun UiNodeRenderer(
 
     val nodeAccent = if (!node.accentHex.isNullOrBlank()) parseHexColorOrAccent(node.accentHex, accentColor) else accentColor
     val nodeMaterializationKey = "$bundleVersionKey::${node.id}"
+    val searchFilterFields = LocalSearchFilterFields.current
 
     fun dispatchWithContext(
         actionId: String,
@@ -821,10 +830,21 @@ fun UiNodeRenderer(
         }
 
         UiNodeKind.Text -> {
+            val styleNorm = node.style?.trim()?.lowercase(Locale.US)
+            val textStyle = when (styleNorm) {
+                "headline", "title" -> MaterialTheme.typography.titleMedium
+                "caption", "footnote" -> MaterialTheme.typography.bodySmall
+                else -> MaterialTheme.typography.bodyMedium
+            }
+            val textColor = if (styleNorm == "caption" || styleNorm == "footnote") {
+                SelfwareColors.TextSecondary
+            } else {
+                SelfwareColors.TextPrimary
+            }
             Text(
                 text = node.text ?: node.title.orEmpty(),
-                style = MaterialTheme.typography.bodyMedium,
-                color = SelfwareColors.TextPrimary,
+                style = textStyle,
+                color = textColor,
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -886,20 +906,31 @@ fun UiNodeRenderer(
                         }
                     }
                 }
-                node.delta?.takeIf { it.isNotEmpty() }?.let { rawDelta ->
-                    val resolvedDelta = renderedState?.metrics?.get(rawDelta) ?: rawDelta
+                val resolvedDelta: String? = run {
+                    val tk = node.trendKey?.takeIf { it.isNotEmpty() }
+                    if (tk != null) {
+                        renderedState?.metrics?.get(tk)?.takeIf { it.isNotEmpty() }
+                            ?: renderedState?.stringStateValues?.get(tk)?.takeIf { it.isNotEmpty() }
+                            ?: appState[tk]?.takeIf { it.isNotEmpty() }
+                    } else {
+                        node.delta?.takeIf { it.isNotEmpty() }?.let { raw ->
+                            renderedState?.metrics?.get(raw) ?: raw
+                        }
+                    }
+                }
+                resolvedDelta?.let { trendText ->
                     Text(
-                        text = resolvedDelta,
+                        text = trendText,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.sp,
-                        color = if (resolvedDelta.startsWith("-")) HonestStatusLevel.BLOCKED.textColor() else HonestStatusLevel.VERIFIED.textColor()
+                        color = if (trendText.startsWith("-")) HonestStatusLevel.BLOCKED.textColor() else HonestStatusLevel.VERIFIED.textColor()
                     )
                 }
             }
         }
 
         UiNodeKind.LineChart -> {
-            val points = resolveChartPoints(node, renderedState, searchQueries, maxCount = null)
+            val points = resolveChartPoints(node, renderedState, searchQueries, searchFilterFields, maxCount = node.maxPoints)
             SubstrateLineChart(
                 title = node.title,
                 unit = node.unit,
@@ -909,7 +940,7 @@ fun UiNodeRenderer(
         }
 
         UiNodeKind.BarChart -> {
-            val points = resolveChartPoints(node, renderedState, searchQueries, maxCount = node.maxBars ?: 14)
+            val points = resolveChartPoints(node, renderedState, searchQueries, searchFilterFields, maxCount = node.maxBars ?: 14)
             SubstrateBarChart(
                 title = node.title,
                 unit = node.unit,
@@ -919,7 +950,7 @@ fun UiNodeRenderer(
         }
 
         UiNodeKind.List -> {
-            val items = resolveListItems(node, renderedState, searchQueries)
+            val items = resolveListItems(node, renderedState, searchQueries, searchFilterFields)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 node.title?.takeIf { it.isNotEmpty() }?.let {
                     Row(
@@ -984,7 +1015,7 @@ fun UiNodeRenderer(
         }
 
         UiNodeKind.Table -> {
-            val rows = resolveTableRows(node, renderedState, searchQueries)
+            val rows = resolveTableRows(node, renderedState, searchQueries, searchFilterFields)
             LiquidMaterializeBox(
                 materializationKey = nodeMaterializationKey,
                 siblingIndex = siblingIndex,
@@ -1098,13 +1129,16 @@ fun UiNodeRenderer(
             } else {
                 null
             }
+            val isMultiline = node.multiline == true
             OutlinedTextField(
                 value = currentValue,
                 onValueChange = { onStateChanged(key, it) },
                 label = { Text(node.title ?: node.placeholder ?: "Input") },
                 placeholder = placeholderSlot,
                 modifier = Modifier.fillMaxWidth(),
-                singleLine = true
+                singleLine = !isMultiline,
+                minLines = if (isMultiline) 3 else 1,
+                maxLines = if (isMultiline) 6 else 1
             )
         }
 
@@ -1142,12 +1176,36 @@ fun UiNodeRenderer(
         }
 
         UiNodeKind.Button -> {
-            Button(
-                onClick = { dispatchWithContext(node.action ?: node.id, typedInputsMap(appState)) },
-                colors = ButtonDefaults.buttonColors(containerColor = accentColor),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(node.title ?: node.text ?: "Run Action", fontWeight = FontWeight.SemiBold, color = contrastContentColor(accentColor))
+            val styleNorm = node.style?.trim()?.lowercase(Locale.US) ?: "primary"
+            when (styleNorm) {
+                "secondary" -> {
+                    OutlinedButton(
+                        onClick = { dispatchWithContext(node.action ?: node.id, typedInputsMap(appState)) },
+                        border = BorderStroke(1.dp, accentColor),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(node.title ?: node.text ?: "Run Action", fontWeight = FontWeight.SemiBold, color = accentColor)
+                    }
+                }
+                "destructive" -> {
+                    val dangerBg = HonestStatusLevel.BLOCKED.textColor()
+                    Button(
+                        onClick = { dispatchWithContext(node.action ?: node.id, typedInputsMap(appState)) },
+                        colors = ButtonDefaults.buttonColors(containerColor = dangerBg),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(node.title ?: node.text ?: "Run Action", fontWeight = FontWeight.SemiBold, color = Color.White)
+                    }
+                }
+                else -> {
+                    Button(
+                        onClick = { dispatchWithContext(node.action ?: node.id, typedInputsMap(appState)) },
+                        colors = ButtonDefaults.buttonColors(containerColor = accentColor),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(node.title ?: node.text ?: "Run Action", fontWeight = FontWeight.SemiBold, color = contrastContentColor(accentColor))
+                    }
+                }
             }
         }
 
@@ -1173,7 +1231,12 @@ fun UiNodeRenderer(
         UiNodeKind.VoicePromptButton -> {
             val prompt = node.prompt ?: node.text ?: node.title ?: "Edit this micro-app"
             OutlinedButton(
-                onClick = { onVoicePrompt(prompt) },
+                onClick = {
+                    node.action?.takeIf { it.isNotEmpty() }?.let { actId ->
+                        onStateChanged("voice_target_action_id", actId)
+                    }
+                    onVoicePrompt(prompt)
+                },
                 border = BorderStroke(1.dp, accentColor),
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier
@@ -1280,8 +1343,8 @@ fun UiNodeRenderer(
         UiNodeKind.Slider -> {
             val key = node.stateKey ?: node.id
             val minVal = (node.minValue ?: 0.0).toFloat()
-            val maxVal = max((node.maxValue ?: 10.0).toFloat(), minVal + 1f)
-            val stepVal = max((node.stepValue ?: 1.0).toFloat(), 0.01f)
+            val maxVal = max((node.maxValue ?: 10.0).toFloat(), minVal + 1e-4f)
+            val stepVal = max((node.stepValue ?: 1.0).toFloat(), 1e-4f)
             val rawInit = (appState[key] ?: renderedState?.stringStateValues?.get(key) ?: node.value)
                 ?.toFloatOrNull()
                 ?: minVal
@@ -1414,7 +1477,7 @@ fun UiNodeRenderer(
         }
 
         UiNodeKind.Checklist -> {
-            val records = filteredCollectionRecords(node, renderedState, searchQueries)
+            val records = filteredCollectionRecords(node, renderedState, searchQueries, searchFilterFields)
             SubstrateChecklistWidget(
                 title = node.title,
                 records = records,
@@ -1452,14 +1515,16 @@ fun UiNodeRenderer(
 
         UiNodeKind.NumberInput -> {
             val key = node.stateKey ?: node.id
-            val minVal = node.minValue ?: 0.0
-            val maxVal = max(node.maxValue ?: 9999.0, minVal)
-            val stepVal = max(node.stepValue ?: 1.0, 0.01)
+            val optMin = node.minValue
+            val optMax = node.maxValue
+            val stepVal = max(node.stepValue ?: 1.0, 1e-6)
             val currentText = appState[key] ?: renderedState?.stringStateValues?.get(key) ?: node.value.orEmpty()
 
             fun nudge(delta: Double) {
-                val base = currentText.toDoubleOrNull() ?: minVal
-                val next = (base + delta).coerceIn(minVal, maxVal)
+                val base = currentText.toDoubleOrNull() ?: (optMin ?: 0.0)
+                var next = base + delta
+                if (optMin != null) next = max(next, optMin)
+                if (optMax != null) next = kotlin.math.min(next, optMax)
                 onStateChanged(key, formatCompactDouble(next))
             }
 
@@ -1627,7 +1692,7 @@ fun UiNodeRenderer(
         UiNodeKind.DatePicker -> {
             val context = LocalContext.current
             val key = node.stateKey ?: node.id
-            val includeTime = node.includeTime ?: true
+            val includeTime = node.includeTime ?: false
             val currentIso = appState[key]
                 ?: renderedState?.stringStateValues?.get(key)
                 ?: formatIsoDate(Date(), includeTime)
@@ -1803,18 +1868,37 @@ private fun resolveProgressRatio(
     return 0.0
 }
 
+private val LocalSearchFilterFields = compositionLocalOf<Map<String, List<String>>> { emptyMap() }
+
+private fun collectSearchFilterFields(root: UiNode): Map<String, List<String>> {
+    val map = mutableMapOf<String, List<String>>()
+    fun walk(node: UiNode, depth: Int) {
+        if (depth >= MAX_RENDER_DEPTH) return
+        if (node.kind == UiNodeKind.SearchBar && node.filterFields.isNotEmpty()) {
+            val targetKey = node.collection ?: node.stateKey ?: "*"
+            map[targetKey] = node.filterFields
+        }
+        node.children.forEach { walk(it, depth + 1) }
+        node.tabs.forEach { walk(it.content, depth + 1) }
+    }
+    walk(root, 0)
+    return map
+}
+
 private fun filteredCollectionRecords(
     node: UiNode,
     renderedState: RenderedAppState?,
-    searchQueries: Map<String, String>
+    searchQueries: Map<String, String>,
+    searchFilterFields: Map<String, List<String>> = emptyMap()
 ): List<Map<String, Any?>> {
     val colKey = node.collection ?: node.stateKey ?: return emptyList()
     val records = renderedState?.collections?.get(colKey) ?: return emptyList()
     val query = (searchQueries[colKey] ?: searchQueries["*"]).orEmpty().trim().lowercase()
     if (query.isEmpty()) return records
+    val fields = searchFilterFields[colKey] ?: searchFilterFields["*"] ?: node.filterFields
     return records.filter { rec ->
-        if (node.filterFields.isNotEmpty()) {
-            node.filterFields.any { field -> rec[field]?.toString()?.lowercase()?.contains(query) == true }
+        if (fields.isNotEmpty()) {
+            fields.any { field -> rec[field]?.toString()?.lowercase()?.contains(query) == true }
         } else {
             rec.values.any { it?.toString()?.lowercase()?.contains(query) == true }
         }
@@ -1825,6 +1909,7 @@ private fun resolveChartPoints(
     node: UiNode,
     renderedState: RenderedAppState?,
     searchQueries: Map<String, String>,
+    searchFilterFields: Map<String, List<String>> = emptyMap(),
     maxCount: Int?
 ): List<UiChartPoint> {
     if (node.points.isNotEmpty()) {
@@ -1834,7 +1919,7 @@ private fun resolveChartPoints(
             node.points
         }
     }
-    val records = filteredCollectionRecords(node, renderedState, searchQueries)
+    val records = filteredCollectionRecords(node, renderedState, searchQueries, searchFilterFields)
     if (records.isEmpty()) return emptyList()
     val xKey = node.xField ?: "label"
     val yKey = node.yField ?: "value"
@@ -1854,9 +1939,10 @@ private fun resolveChartPoints(
 private fun resolveListItems(
     node: UiNode,
     renderedState: RenderedAppState?,
-    searchQueries: Map<String, String>
+    searchQueries: Map<String, String>,
+    searchFilterFields: Map<String, List<String>> = emptyMap()
 ): List<UiListItem> {
-    val records = filteredCollectionRecords(node, renderedState, searchQueries)
+    val records = filteredCollectionRecords(node, renderedState, searchQueries, searchFilterFields)
     if (records.isNotEmpty()) {
         return records.mapIndexed { idx, rec ->
             val id = rec["id"]?.toString() ?: "${node.id}-rec-$idx"
@@ -1887,9 +1973,10 @@ private fun resolveListItems(
 private fun resolveTableRows(
     node: UiNode,
     renderedState: RenderedAppState?,
-    searchQueries: Map<String, String>
+    searchQueries: Map<String, String>,
+    searchFilterFields: Map<String, List<String>> = emptyMap()
 ): List<List<String>> {
-    val records = filteredCollectionRecords(node, renderedState, searchQueries)
+    val records = filteredCollectionRecords(node, renderedState, searchQueries, searchFilterFields)
     if (records.isNotEmpty()) {
         val keys = node.columnKeys.ifEmpty { records.first().keys.sorted() }
         return records.map { rec ->
@@ -2316,7 +2403,11 @@ private fun SubstrateTimerWidget(
     }
 
     val elapsed = (initialSeconds - remaining).coerceAtLeast(0)
-    val formatted = String.format(Locale.US, "%02d:%02d", remaining / 60, remaining % 60)
+    val formatted = if (remaining >= 3600) {
+        String.format(Locale.US, "%d:%02d:%02d", remaining / 3600, (remaining % 3600) / 60, remaining % 60)
+    } else {
+        String.format(Locale.US, "%02d:%02d", remaining / 60, remaining % 60)
+    }
 
     Column(
         modifier = Modifier
@@ -2337,16 +2428,19 @@ private fun SubstrateTimerWidget(
                     text = formatted,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 26.sp,
+                    fontSize = if (formatted.length > 5) 20.sp else 25.sp,
+                    maxLines = 1,
+                    softWrap = false,
                     color = if (remaining == 0) SelfwareColors.StatusVerified else SelfwareColors.TextPrimary
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Button(
                     onClick = {
                         if (remaining == 0) remaining = initialSeconds
                         running = !running
                     },
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = accentColor)
                 ) {
                     Text(if (running) "Pause" else "Start", color = contrastContentColor(accentColor), fontWeight = FontWeight.SemiBold)
@@ -2355,7 +2449,8 @@ private fun SubstrateTimerWidget(
                     onClick = {
                         running = false
                         remaining = initialSeconds
-                    }
+                    },
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                 ) {
                     Text("Reset")
                 }

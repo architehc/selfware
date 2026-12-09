@@ -70,6 +70,7 @@ FOREGROUND_ONLY_INTERFACES: Tuple[str, ...] = (
     "audio_mic",
     "camera_optical",
     "nfc_ndef",
+    "usb_host",
     "local_gnss",
     "biometric_hsm",
 )
@@ -216,6 +217,7 @@ DECLARATIVE_SWL_ACTIONS: Tuple[str, ...] = (
     "ComputeSummary",
     "SpeakText",
     "ExportLocalFile",
+    "InvokePeripheral",
 )
 
 SECRET_URL_RE = re.compile(r"(https?://[^/\s:@]+:)([^@\s/]+)(@)", re.IGNORECASE)
@@ -1356,9 +1358,9 @@ def render_mobile_agent_prompt(
         "- `pair_lan_node(endpoint_url)`: Pair over USB `adb reverse` (`http://127.0.0.1:8787/v1`) or private LAN to desktop `selfware engine serve --prefix-cache`.",
         "",
         "## 2. Declarative UI & Local SWL Building Blocks (App Store 2.5.2 & Play Compliant)",
-        f"- **25 Native 120 Hz Widgets (`UiNode`)**: {', '.join(DECLARATIVE_UI_WIDGETS)}.",
-        f"- **9 Local-Only Actions (`SwlAction`)**: {', '.join(DECLARATIVE_SWL_ACTIONS)}.",
-        "- **Responsive Layout Rules**: Use `HStack(wrap_on_compact: true)` and `Grid(columns: {compact: 1, flagship: 2, foldable: 3, tablet: 3})` so `compact` `<390pt` screens (iPhone SE, Galaxy S24, Z Fold cover) never clip horizontally and `foldable` inner displays expand cleanly.",
+        f"- **{len(DECLARATIVE_UI_WIDGETS)} Native 120 Hz Widgets (`UiNode`)**: {', '.join(DECLARATIVE_UI_WIDGETS)}.",
+        f"- **{len(DECLARATIVE_SWL_ACTIONS)} Local-Only Actions (`SwlAction`)**: {', '.join(DECLARATIVE_SWL_ACTIONS)}.",
+        "- **Responsive Layout Rules**: Use `HStack(wrap_on_compact: true)` and `Grid(columns: {compact: 1, flagship: 2, foldable: 3, tablet: 4})` so `compact` `<390pt` screens (iPhone SE, Galaxy S24, Z Fold cover) never clip horizontally and `foldable`/`tablet` displays expand cleanly.",
         "- **Phi Mascot Clearance**: Keep primary interactive controls clear of the floating Phi Orb / caption safe area (`overlap == 0`).",
         "",
         "## 3. 12-Interface Phone Peripheral HAL (`PeripheralInterface` + `PeripheralCommand`)",

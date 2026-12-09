@@ -3085,7 +3085,16 @@ impl NativeGemma3Engine {
         kv_precision: Option<KvPrecision>,
         context_explicit: bool,
     ) -> Result<Self> {
-        let gguf = GgufModelFile::open(path)?;
+        let is_onnx = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("onnx"));
+        let resolved_path = if is_onnx {
+            crate::engine::onnx_loader::ensure_gemma3_gguf_cache_from_onnx(path)?
+        } else {
+            path.to_path_buf()
+        };
+        let gguf = GgufModelFile::open(&resolved_path)?;
         let mut engine =
             Self::from_gguf_with_kv_opts(gguf, max_context, kv_precision, context_explicit)?;
         if engine.model_id == "gemma3" {

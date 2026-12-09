@@ -216,7 +216,8 @@ pub unsafe extern "C" fn sw_mobile_init(
         let ledger = PrivacyLedger::new(mode);
         let device_profile = probe_host_device_profile(mode);
         let runtime_plan = plan_mobile_runtime(&device_profile);
-        let neural = MobileNeuralRuntime::new(mode);
+        let mut neural = MobileNeuralRuntime::new(mode);
+        neural.sync_default_builder_kv_precision(&device_profile);
 
         let handle = Box::new(SwMobileHandle {
             state: Mutex::new(MobileRuntimeState {
@@ -1650,7 +1651,17 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
                 }
             }
         }
-        state.runtime_plan = plan_mobile_runtime(&state.device_profile);
+        let profile_snapshot = state.device_profile.clone();
+        state
+            .neural
+            .sync_default_builder_kv_precision(&profile_snapshot);
+        state.runtime_plan = plan_mobile_runtime(&profile_snapshot);
+        if state.neural.kv_precision_override().is_some() {
+            state.runtime_plan.kv_precision = crate::voice_router::mobile_kv_precision_label(
+                state.neural.active_builder_kv_precision(),
+            )
+            .to_string();
+        }
         0
     }));
 
@@ -4652,19 +4663,18 @@ pub unsafe extern "C" fn sw_mobile_build_capability_prompt_json(
 ) -> *mut c_char {
     json_ffi_boundary(|| {
         let state = lock_handle(handle)?;
-        let map_opt = if device_service_map_json_or_null.is_null() {
-            None
+        let base_map = if device_service_map_json_or_null.is_null() {
+            base_device_service_map_for_state(&state)
         } else {
             let raw = read_c_str(device_service_map_json_or_null)?;
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                None
+                base_device_service_map_for_state(&state)
             } else {
                 let parsed: Value = serde_json::from_str(trimmed)
                     .map_err(|e| format!("invalid device_service_map_json: {e}"))?;
-                let map = crate::voice_router::DeviceServiceMap::from_json_value(&parsed)
-                    .map_err(|e| format!("invalid DeviceServiceMap: {e}"))?;
-                Some(map)
+                crate::voice_router::DeviceServiceMap::from_json_value(&parsed)
+                    .map_err(|e| format!("invalid DeviceServiceMap: {e}"))?
             }
         };
         let app_id_opt = if app_id_or_null.is_null() {
@@ -4678,10 +4688,18 @@ pub unsafe extern "C" fn sw_mobile_build_capability_prompt_json(
                 Some(trimmed.to_string())
             }
         };
-        let budget = crate::voice_router::build_capability_tiered_prompt(
-            map_opt.as_ref(),
+        let effective_map = resolve_effective_service_map_at(
+            &base_map,
+            &state.peripherals,
+            app_id_opt.as_deref(),
+            state.ledger.privacy_mode,
+            current_unix_ms(),
+        );
+        let budget = crate::voice_router::build_capability_tiered_prompt_with_kv_override(
+            Some(&effective_map),
             &state.device_profile,
             app_id_opt.as_deref(),
+            state.neural.kv_precision_override(),
         );
         Ok(json!({
             "ok": true,
@@ -4692,7 +4710,7 @@ pub unsafe extern "C" fn sw_mobile_build_capability_prompt_json(
 }
 
 /// Set or reset the active mobile builder KV-cache quantization precision (`"auto"`,
-/// `"rotated_q4_0"`, `"rotated_q4k2v"`, `"turboquant_k3v2"` / `"turboquant"`,
+/// `"rotated_q4_0"`, `"gsq_q4_0"`, `"rotated_q4k2v"`, `"turboquant_k3v2"` / `"turboquant"`,
 /// `"rotated_q2_0"`, `"q8_0"`, `"f16"`, `"f32"`).
 ///
 /// # Safety
@@ -4713,7 +4731,7 @@ pub unsafe extern "C" fn sw_mobile_set_kv_precision_json(
         } else {
             let parsed = crate::engine::KvPrecision::from_cli_str(trimmed).ok_or_else(|| {
                 format!(
-                    "unsupported kv precision '{trimmed}' (expected auto, rotated_q4_0, rotated_q4k2v, turboquant_k3v2, rotated_q2_0, q8_0, f16, f32)"
+                    "unsupported kv precision '{trimmed}' (expected auto, rotated_q4_0, gsq_q4_0, rotated_q4k2v, turboquant_k3v2, rotated_q2_0, q8_0, f16, f32)"
                 )
             })?;
             Some(parsed)
@@ -4728,6 +4746,186 @@ pub unsafe extern "C" fn sw_mobile_set_kv_precision_json(
             "override_active": override_prec.is_some(),
             "compression_vs_f16": active_prec.compression_vs_f16(128),
             "compression_vs_f32": active_prec.compression_vs_f32(128),
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// List all 10 built-in default iOS/Android replacement Micro-App scaffolds and their
+/// 30 composable evolution pathways (`0 B` cloud egress).
+///
+/// # Safety
+/// `handle` may be NULL (uses default `"Q8_0"` KV precision) or a valid handle from
+/// [`sw_mobile_init`]. Free the returned pointer with [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_list_default_app_scaffolds_json(
+    handle: *const SwMobileHandle,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let kv_label = if handle.is_null() {
+            "Q8_0".to_string()
+        } else {
+            let state = lock_const_handle(handle)?;
+            state.runtime_plan.kv_precision.clone()
+        };
+        let scaffolds = crate::default_app_scaffolds::list_default_app_scaffolds(&kv_label);
+        let pathway_count: usize = scaffolds.iter().map(|s| s.pathways.len()).sum();
+        Ok(json!({
+            "ok": true,
+            "scaffold_count": scaffolds.len(),
+            "pathway_count": pathway_count,
+            "scaffolds": scaffolds,
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Install a built-in `v1` default phone app scaffold into the encrypted vault, optionally
+/// seeding realistic offline demo records, and return the active bundle, rendered state, and
+/// available evolution pathways (`0 B` cloud egress).
+///
+/// # Safety
+/// `handle` must be a valid handle from [`sw_mobile_init`]. `scaffold_id_utf8` must be a valid
+/// NUL-terminated UTF-8 C string. Free the returned pointer with [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_install_default_app_scaffold_json(
+    handle: *mut SwMobileHandle,
+    scaffold_id_utf8: *const c_char,
+    seed_demo_data: bool,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let scaffold_id = read_c_str(scaffold_id_utf8)?;
+        let (mut bundle, mut rendered_state, pathways) =
+            crate::default_app_scaffolds::install_default_app_scaffold(
+                &state.vault,
+                scaffold_id,
+                &state.runtime_plan.kv_precision,
+                seed_demo_data,
+            )
+            .map_err(|e| e.to_string())?;
+        let mut hardware_adaptations = Vec::new();
+        if let Some(inv) = state.peripheral_inventory.as_ref() {
+            hardware_adaptations =
+                crate::default_app_scaffolds::adapt_bundle_to_device_inventory(&mut bundle, inv);
+            if !hardware_adaptations.is_empty() {
+                bundle = state
+                    .vault
+                    .put_or_upgrade_bundle(bundle, PrivacyMode::SovereignDeviceOnly)
+                    .map_err(|e| e.to_string())?;
+                let store = state
+                    .vault
+                    .load_data(&bundle.id)
+                    .map_err(|e| e.to_string())?;
+                rendered_state = render_app_state(&bundle, &store, None, None);
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "scaffold_id": bundle.id,
+            "active_pathways": crate::default_app_scaffolds::active_pathways_on_bundle(&bundle),
+            "hardware_adaptations": hardware_adaptations,
+            "bundle": bundle,
+            "rendered_state": rendered_state,
+            "pathways": pathways,
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Evolve an installed default phone app scaffold along one of its composable evolution pathways,
+/// creating an immutable rollback snapshot while preserving all encrypted user records (`0 B` egress).
+///
+/// # Safety
+/// `handle` must be a valid handle from [`sw_mobile_init`]. `scaffold_id_utf8` and
+/// `pathway_id_utf8` must be valid NUL-terminated UTF-8 C strings. Free the returned pointer with
+/// [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_evolve_default_app_pathway_json(
+    handle: *mut SwMobileHandle,
+    scaffold_id_utf8: *const c_char,
+    pathway_id_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let scaffold_id = read_c_str(scaffold_id_utf8)?;
+        let pathway_id = read_c_str(pathway_id_utf8)?;
+        let mut receipt = crate::default_app_scaffolds::evolve_default_app_pathway(
+            &state.vault,
+            scaffold_id,
+            pathway_id,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut hardware_adaptations = Vec::new();
+        if let Some(inv) = state.peripheral_inventory.as_ref() {
+            hardware_adaptations = crate::default_app_scaffolds::adapt_bundle_to_device_inventory(
+                &mut receipt.bundle,
+                inv,
+            );
+            if !hardware_adaptations.is_empty() {
+                receipt.bundle = state
+                    .vault
+                    .put_or_upgrade_bundle(receipt.bundle, PrivacyMode::SovereignDeviceOnly)
+                    .map_err(|e| e.to_string())?;
+                receipt.new_version = receipt.bundle.version;
+                let store = state
+                    .vault
+                    .load_data(&receipt.bundle.id)
+                    .map_err(|e| e.to_string())?;
+                receipt.rendered_state = render_app_state(&receipt.bundle, &store, None, None);
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "scaffold_id": receipt.scaffold_id,
+            "pathway_id": receipt.pathway_id,
+            "pathway_title": receipt.pathway_title,
+            "pillar": receipt.pillar,
+            "previous_version": receipt.previous_version,
+            "new_version": receipt.new_version,
+            "active_pathways": receipt.active_pathways,
+            "hardware_adaptations": hardware_adaptations,
+            "bundle": receipt.bundle,
+            "rendered_state": receipt.rendered_state,
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Apply a direct in-place user edit patch (`DirectAppEditPatch` JSON) to any installed micro-app
+/// in the encrypted vault, saving an immutable rollback snapshot while preserving 100% of records.
+///
+/// # Safety
+/// `handle` must be a valid handle from [`sw_mobile_init`]. `app_id_utf8` and `patch_json_utf8`
+/// must be valid NUL-terminated UTF-8 C strings. Free the returned pointer with
+/// [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_edit_micro_app_direct_json(
+    handle: *mut SwMobileHandle,
+    app_id_utf8: *const c_char,
+    patch_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let app_id = read_c_str(app_id_utf8)?;
+        let patch_raw = read_c_str(patch_json_utf8)?;
+        let patch: crate::default_app_scaffolds::DirectAppEditPatch =
+            serde_json::from_str(patch_raw)
+                .map_err(|e| format!("invalid DirectAppEditPatch JSON: {e}"))?;
+        let receipt = crate::default_app_scaffolds::apply_direct_user_edit_in_vault(
+            &state.vault,
+            app_id,
+            &patch,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "app_id": receipt.app_id,
+            "previous_version": receipt.previous_version,
+            "new_version": receipt.new_version,
+            "applied_changes": receipt.applied_changes,
+            "bundle": receipt.bundle,
+            "rendered_state": receipt.rendered_state,
             "cloud_egress_bytes": 0,
         }))
     })

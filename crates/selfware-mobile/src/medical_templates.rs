@@ -36,10 +36,10 @@ use crate::runtime::{
 };
 use crate::vault::{EncryptedVault, MicroAppDataStore};
 use crate::voice_router::{
-    build_phone_tooling_prompt_with_policy, extract_accent_hex, plan_mobile_runtime,
-    route_voice_intent_deterministic_with_active, DeviceServiceMap, MobileDeviceProfile,
-    MobilePlatform, ModelTier, ThermalState, MOBILE_KV_PRECISION, TIER1_ROUTER_MODEL_ID,
-    TIER2_BUILDER_MODEL_ID,
+    build_phone_tooling_prompt_with_policy, extract_accent_hex, mobile_kv_precision_label,
+    plan_mobile_runtime, route_voice_intent_deterministic_with_active, DeviceServiceMap,
+    MobileDeviceProfile, MobilePlatform, ModelTier, ThermalState, MOBILE_KV_PRECISION,
+    TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID,
 };
 use crate::workspace_scm::{CommitReceipt, WorkspaceScm};
 
@@ -4355,7 +4355,7 @@ pub fn select_clinical_model_tier(probe: &ClinicalTierProbeInput) -> ClinicalMod
                 None
             },
             recommended_context,
-            kv_precision: MOBILE_KV_PRECISION.to_string(),
+            kv_precision: mobile_kv_precision_label(cap.kv_precision).to_string(),
             reason: cap.reason,
             hai_def_disclaimer: HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER.to_string(),
         };
@@ -4390,7 +4390,7 @@ pub fn select_clinical_model_tier(probe: &ClinicalTierProbeInput) -> ClinicalMod
                 TIER2_BUILDER_MODEL_ID,
                 "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf",
                 "IQ4_XS_RCO",
-                MOBILE_KV_PRECISION,
+                plan.kv_precision.as_str(),
                 4096usize,
             )
         };

@@ -24,6 +24,98 @@ pub const MAX_UI_NODE_COUNT: usize = 256;
 /// Maximum permitted byte length of an `app_id`.
 pub const MAX_APP_ID_LEN: usize = 48;
 
+/// Single canonical source-of-truth list of all 11 top-level [`MicroAppBundle`] JSON keys.
+pub const CANONICAL_MICRO_APP_ROOT_KEYS: &[&str; 11] = &[
+    "id",
+    "title",
+    "version",
+    "description",
+    "accent_hex",
+    "swl_workflow",
+    "ui_tree",
+    "created_by_model",
+    "kv_precision",
+    "layout_template",
+    "ambient_curve",
+];
+
+/// Single canonical source-of-truth list of all 25 native 120 Hz [`UiNode`] variants.
+pub const CANONICAL_UI_NODE_TYPES: &[&str; 25] = &[
+    "VStack",
+    "HStack",
+    "Grid",
+    "Card",
+    "Text",
+    "Markdown",
+    "Metric",
+    "LineChart",
+    "List",
+    "Table",
+    "Form",
+    "TextInput",
+    "Toggle",
+    "Button",
+    "Timer",
+    "VoicePromptButton",
+    "TabGroup",
+    "Slider",
+    "ProgressBar",
+    "BarChart",
+    "Checklist",
+    "NumberInput",
+    "SegmentedControl",
+    "DatePicker",
+    "SearchBar",
+];
+
+/// Single canonical source-of-truth list of all 10 local-only [`SwlAction`] variants.
+pub const CANONICAL_SWL_ACTION_TYPES: &[&str; 10] = &[
+    "AppendRecord",
+    "UpdateRecord",
+    "DeleteRecord",
+    "ToggleRecordField",
+    "IncrementField",
+    "SetStateValue",
+    "ComputeSummary",
+    "SpeakText",
+    "ExportLocalFile",
+    "InvokePeripheral",
+];
+
+/// Single canonical source-of-truth list of all 3 [`SwlTrigger`] variants.
+pub const CANONICAL_SWL_TRIGGER_TYPES: &[&str; 3] = &["VoicePhrase", "ButtonTap", "DailyReminder"];
+
+/// Single canonical source-of-truth list of all 6 [`GuardrailCheck`] variants.
+pub const CANONICAL_GUARDRAIL_CHECK_TYPES: &[&str; 6] = &[
+    "RequireNonEmptyField",
+    "MaxFieldLength",
+    "NumericRange",
+    "ForbidNetworkEgress",
+    "RequireLocalStorageOnly",
+    "MaxRecordsPerCollection",
+];
+
+/// Single canonical source-of-truth list of the 7 scalar [`SummaryOp`] variants
+/// (the 8th variant is `{"percent_of_goal":{"goal":N}}`).
+pub const CANONICAL_SUMMARY_OPS: &[&str; 7] =
+    &["count", "sum", "average", "min", "max", "latest", "streak"];
+
+/// Single canonical source-of-truth list of all 3 [`ExportFormat`] variants.
+pub const CANONICAL_EXPORT_FORMATS: &[&str; 3] = &["json", "csv", "markdown"];
+
+/// Single canonical source-of-truth list of all 6 [`AppLayoutTemplate`] wire names.
+pub const CANONICAL_LAYOUT_TEMPLATES: &[&str; 6] = &[
+    "dashboard_grid",
+    "master_detail_split",
+    "focus_stage",
+    "tracker_log",
+    "feed_journal",
+    "hardware_console",
+];
+
+/// Single canonical source-of-truth list of all 4 [`CurvePolarity`] wire names.
+pub const CANONICAL_CURVE_POLARITIES: &[&str; 4] = &["rising", "flat", "drawdown", "volatile"];
+
 /// Typed validation and guardrail errors for declarative Micro-Apps.
 #[derive(Debug, Error, Clone, PartialEq)]
 pub enum MicroAppError {

@@ -513,7 +513,7 @@ public enum ApplePeripheralBridge {
         status: String,
         platform: String
     ) -> [[String: Any]] {
-        if status == "hardware_absent" || status == "restricted_by_air_gap" {
+        if status == "hardware_absent" || status == "restricted_by_airgap" || status == "restricted_by_air_gap" {
             return []
         }
         let isAppleMobile = (platform == "ios" || platform == "ios_simulator")
@@ -1338,7 +1338,10 @@ public enum ApplePeripheralBridge {
         if isSimulator {
             return (false, "simulator_no_taptic_engine,core_haptics=\(supportsCoreHaptics)")
         }
-        return (true, "core_haptics=\(supportsCoreHaptics)")
+        if !supportsCoreHaptics {
+            return (false, "device_no_taptic_engine,core_haptics=false")
+        }
+        return (true, "core_haptics=true")
         #else
         return (false, "macos_no_mobile_taptic_engine")
         #endif

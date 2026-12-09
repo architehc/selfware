@@ -13,8 +13,8 @@ android {
         // API 31+ is required for SpeechRecognizer.createOnDeviceSpeechRecognizer(context).
         minSdk = 31
         targetSdk = 35
-        versionCode = 915
-        versionName = "0.9.15"
+        versionCode = 917
+        versionName = "0.9.17"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -88,6 +88,12 @@ android {
                 version = "3.22.1"
             }
         }
+    }
+
+    androidResources {
+        // Keep pre-bundled FunctionGemma GGUF / ONNX-GQA weights uncompressed in APK/AAB
+        // for fast first-boot staging & zero-copy memory mapping (`openFd()`).
+        noCompress += listOf("gguf", "onnx", "onnx_data")
     }
 
     packaging {

@@ -68,11 +68,19 @@ struct SelfwareSubstrateIOSAppEntry: App {
 
     var body: some Scene {
         WindowGroup {
-            SelfwareSubstrateRootView(
-                coordinator: coordinator,
-                orbController: orbController,
-                initialSheet: initialSheet
-            )
+            if ProcessInfo.processInfo.arguments.contains("--selfware-tool-verify") {
+                RealDeviceToolExecutionView()
+            } else if ProcessInfo.processInfo.arguments.contains("--selfware-device-probe") {
+                DeviceLibraryAndEndpointProbeView()
+            } else if ProcessInfo.processInfo.arguments.contains("--selfware-default-apps-showcase") {
+                DefaultAppScaffoldsShowcaseView()
+            } else {
+                SelfwareSubstrateRootView(
+                    coordinator: coordinator,
+                    orbController: orbController,
+                    initialSheet: initialSheet
+                )
+            }
         }
     }
 }

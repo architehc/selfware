@@ -5695,6 +5695,65 @@ pub fn classify_device_capability_tier(profile: &MobileDeviceProfile) -> DeviceC
     DeviceCapabilityTier::Tier2Flagship12GbPlus
 }
 
+/// Compact a full phone-tooling prompt for Tier 1 (8 GB) devices while **always**
+/// preserving `[UNAVAILABLE / RESTRICTED TOOLS]` and HAL Firewall safety rules
+/// (never blindly truncating the tail with `.take(N)`).
+fn compact_phone_tooling_preserving_restrictions(full_tooling: &str) -> String {
+    let mut out = Vec::new();
+    let mut in_available_or_perm = false;
+    let mut kept_in_section = 0usize;
+    let mut omitted_in_section = 0usize;
+
+    for line in full_tooling.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("[UNAVAILABLE")
+            || trimmed.starts_with("HAL FIREWALL")
+            || trimmed.starts_with("CRITICAL HARDWARE")
+            || trimmed.starts_with("MANDATORY")
+        {
+            if omitted_in_section > 0 {
+                out.push(format!(
+                    "  ... ({omitted_in_section} additional tool entries condensed for Tier 1 budget)"
+                ));
+                omitted_in_section = 0;
+            }
+            in_available_or_perm = false;
+            out.push(line.to_string());
+            continue;
+        }
+        if trimmed.starts_with("[AVAILABLE") || trimmed.starts_with("[PERMISSION-REQUIRED") {
+            if omitted_in_section > 0 {
+                out.push(format!(
+                    "  ... ({omitted_in_section} additional tool entries condensed for Tier 1 budget)"
+                ));
+                omitted_in_section = 0;
+            }
+            in_available_or_perm = true;
+            kept_in_section = 0;
+            out.push(line.to_string());
+            continue;
+        }
+        if in_available_or_perm {
+            if kept_in_section < 8 || trimmed.is_empty() {
+                out.push(line.to_string());
+                if !trimmed.is_empty() {
+                    kept_in_section += 1;
+                }
+            } else {
+                omitted_in_section += 1;
+            }
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    if omitted_in_section > 0 {
+        out.push(format!(
+            "  ... ({omitted_in_section} additional tool entries condensed for Tier 1 budget)"
+        ));
+    }
+    out.join("\n")
+}
+
 /// Build capability-tiered Router, Builder, and Clinical prompts tailored to a device's
 /// measured RAM, Jetsam/LMK headroom, compute backend, thermal state, and optional probed
 /// [`DeviceServiceMap`].
@@ -5702,6 +5761,17 @@ pub fn build_capability_tiered_prompt(
     map: Option<&DeviceServiceMap>,
     profile: &MobileDeviceProfile,
     app_id: Option<&str>,
+) -> CapabilityPromptBudget {
+    build_capability_tiered_prompt_with_kv_override(map, profile, app_id, None)
+}
+
+/// Same as [`build_capability_tiered_prompt`], honoring an active builder KV-cache precision
+/// override (e.g., from `sw_mobile_set_kv_precision_json`).
+pub fn build_capability_tiered_prompt_with_kv_override(
+    map: Option<&DeviceServiceMap>,
+    profile: &MobileDeviceProfile,
+    app_id: Option<&str>,
+    kv_override: Option<crate::engine::KvPrecision>,
 ) -> CapabilityPromptBudget {
     let tier = classify_device_capability_tier(profile);
     let plan = plan_mobile_runtime(profile);
@@ -5727,7 +5797,9 @@ pub fn build_capability_tiered_prompt(
         max_widgets = (max_widgets * 3 / 4).max(4);
     }
 
-    let kv_label = plan.kv_precision.clone();
+    let kv_label = kv_override
+        .map(|p| mobile_kv_precision_label(p).to_string())
+        .unwrap_or_else(|| plan.kv_precision.clone());
     let app_scope = app_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -5750,30 +5822,35 @@ pub fn build_capability_tiered_prompt(
         }
     };
 
-    let hardware_header = format!(
-        "Device tier={} ({} MiB RAM, {} MiB avail, {}P/{}E cores, backend={}, kv={}, ctx={}).{}",
+    let device_header = format!(
+        "Device tier={} ({} MiB RAM, {} MiB avail, {}P/{}E cores, backend={}).{}",
         tier.label(),
         profile.total_ram_mb,
         profile.available_ram_mb,
         profile.performance_cores,
         profile.efficiency_cores,
         backend_label,
-        kv_label,
-        plan.max_context_tokens,
         thermal_clause,
     );
+    let builder_hardware_header = format!(
+        "{device_header} Builder kv={kv_label}, ctx={}.",
+        plan.max_context_tokens,
+    );
+    let canonical_widgets = crate::micro_app::CANONICAL_UI_NODE_TYPES.join(", ");
+    let canonical_actions = crate::micro_app::CANONICAL_SWL_ACTION_TYPES.join(", ");
+    let canonical_exports = crate::micro_app::CANONICAL_EXPORT_FORMATS.join("/");
 
     let router_system_prompt = match tier {
         DeviceCapabilityTier::Tier0Constrained4Gb => format!(
             "You are a model that can do function calling with the following functions.\n\
              Route every user request to exactly one declared tool (use create_micro_app for any new tracker, log, timer, or personal app; never refuse). \
-             Selfware Mobile Router (FunctionGemma-270M, 0 B cloud egress). {hardware_header}{app_scope} Max {max_router_tokens} tokens."
+             Selfware Mobile Router (FunctionGemma-270M IT, Q8_0 KV, ctx=4096, 0 B cloud egress). {device_header}{app_scope} Max {max_router_tokens} tokens."
         ),
         DeviceCapabilityTier::Tier1Balanced8Gb | DeviceCapabilityTier::Tier2Flagship12GbPlus => {
             let mut prompt = format!(
                 "You are a model that can do function calling with the following functions.\n\
-                 Route every user voice command to exactly one declared tool (use create_micro_app for any new tracker, log, checklist, or personal app; edit_micro_app to modify an active app; check_privacy_ledger for privacy/egress checks; never refuse).\n\
-                 Selfware Mobile Router (FunctionGemma-270M IT, Q8_0 KV, 0 B cloud egress). {hardware_header}{app_scope} Max {max_router_tokens} tokens."
+                 Route every user voice command to exactly one declared tool (use create_micro_app for any new tracker, log, checklist, or personal app; edit_micro_app to modify an active app; run_micro_app_action to dispatch an action; check_privacy_ledger for privacy/egress checks; never refuse).\n\
+                 Selfware Mobile Router (FunctionGemma-270M IT, Q8_0 KV, ctx=4096, 0 B cloud egress). {device_header}{app_scope} Max {max_router_tokens} tokens."
             );
             if let Some(service_map) = map {
                 let avail_count = service_map
@@ -5799,27 +5876,22 @@ pub fn build_capability_tiered_prompt(
     let builder_system_prompt = match tier {
         DeviceCapabilityTier::Tier0Constrained4Gb => format!(
             "Selfware Micro-App Builder (compact Tier 0, 0 B cloud egress, local-only).\n\
-             {hardware_header}{app_scope}\n\
+             {builder_hardware_header}{app_scope}\n\
              Output ONLY one minified single-line MicroAppBundle JSON object (<= {max_builder_tokens} tokens, <= {max_widgets} UI widgets).\n\
-             Required keys: id, title, version, description, accent_hex, swl_workflow(name,triggers,actions,guardrails), ui_tree, created_by_model, kv_precision=\"{kv_label}\".\n\
+             Required keys: id, title, version, description, swl_workflow(name,triggers,actions,guardrails), ui_tree, created_by_model, kv_precision=\"{kv_label}\". Optional: accent_hex, layout_template, ambient_curve.\n\
              Keep to 1 Metric + 1 Form (<= 2 inputs) + 1 primary Button. Always include ForbidNetworkEgress and RequireLocalStorageOnly."
         ),
         DeviceCapabilityTier::Tier1Balanced8Gb => {
             let mut p = format!(
                 "You are Selfware Mobile Builder (LFM3-1.7B GSQ-RCO, {kv_label} KV, 100% sovereign on-device, 0 B cloud egress).\n\
-                 {hardware_header}{app_scope}\n\
+                 {builder_hardware_header}{app_scope}\n\
                  Output ONLY one valid minified MicroAppBundle JSON object (<= {max_builder_tokens} tokens, <= {max_widgets} UI widgets).\n\
-                 Allowed widgets: VStack, HStack, Text, Metric, ProgressBar, Chart, Form, TextInput, Slider, Toggle, Button, List, Card, Badge, Divider, Tabs, Table.\n\
-                 Chained SWL actions allowed (AppendRecord -> ComputeSummary -> SpeakText). Always enforce ForbidNetworkEgress + RequireLocalStorageOnly."
+                 Allowed UiNode widgets (25): {canonical_widgets}.\n\
+                 Allowed SwlAction actions (10): {canonical_actions}. Exports: {canonical_exports}. Always enforce ForbidNetworkEgress + RequireLocalStorageOnly."
             );
             if let Some(service_map) = map {
                 let tooling = build_phone_tooling_prompt_with_metadata(service_map, None, app_id);
-                // Keep Tier 1 prompt crisp by appending hardware/tool availability lines.
-                let compact_tooling: String = tooling
-                    .lines()
-                    .take(28)
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let compact_tooling = compact_phone_tooling_preserving_restrictions(&tooling);
                 p.push_str("\n\n");
                 p.push_str(&compact_tooling);
             }
@@ -5828,9 +5900,10 @@ pub fn build_capability_tiered_prompt(
         DeviceCapabilityTier::Tier2Flagship12GbPlus => {
             let mut p = format!(
                 "You are Selfware Mobile Flagship Builder (LFM3-1.7B GSQ-RCO / SLQ, {kv_label} KV, 100% sovereign on-device, 0 B cloud egress).\n\
-                 {hardware_header}{app_scope}\n\
+                 {builder_hardware_header}{app_scope}\n\
                  Output ONLY one valid minified MicroAppBundle JSON object (<= {max_builder_tokens} tokens, <= {max_widgets} UI widgets).\n\
-                 Full design freedom: multi-tab views, sparkline/bar Charts, Tables, chained SWL workflows, local JSON/CSV export, and optional ambient_curve backdrops.\n\
+                 Allowed UiNode widgets (25): {canonical_widgets}.\n\
+                 Allowed SwlAction actions (10): {canonical_actions}. Exports: {canonical_exports}. Optional: layout_template, ambient_curve.\n\
                  Always enforce ForbidNetworkEgress + RequireLocalStorageOnly and ask explicit user permission before invoking PermissionRequired hardware peripherals."
             );
             if let Some(service_map) = map {
@@ -5843,18 +5916,20 @@ pub fn build_capability_tiered_prompt(
     };
 
     let clinical_system_prompt = if plan.medgemma_e4b_supported {
-        let mode_note = match plan.medgemma_e4b_residency_tier {
-            crate::engine::MedGemmaE4bResidencyTier::SingleResidentSwap => {
-                "SingleResidentSwap mode (TurboQuantK3V2 KV, text-only clinical synthesis; sibling router/builder evicted)."
-            }
-            crate::engine::MedGemmaE4bResidencyTier::FullResident => {
-                "FullResident mode (co-resident with multimodal clinical encoders when thermal is Nominal/Fair)."
-            }
-            _ => "Standby.",
+        let (clinical_kv, mode_note) = match plan.medgemma_e4b_residency_tier {
+            crate::engine::MedGemmaE4bResidencyTier::SingleResidentSwap => (
+                "TurboQuantK3V2",
+                "SingleResidentSwap mode (TurboQuantK3V2 KV, text-only clinical synthesis; sibling router/builder evicted).",
+            ),
+            crate::engine::MedGemmaE4bResidencyTier::FullResident => (
+                "RotatedQ4_0",
+                "FullResident mode (co-resident with multimodal clinical encoders when thermal is Nominal/Fair).",
+            ),
+            _ => ("RotatedQ4_0", "Standby."),
         };
         Some(format!(
             "You are MedGemma 2 E4B running 100% locally inside Selfware Health Air-Gap (0 B cloud egress, ephemeral zeroize-on-burn).\n\
-             {hardware_header} MedGemma tier={:?}, max_ctx={}. {mode_note}\n\
+             {device_header} MedGemma tier={:?}, kv={clinical_kv}, max_ctx={}. {mode_note}\n\
              Provide non-diagnostic clinical triage education only. Never diagnose or prescribe; flag red-flag emergency symptoms immediately (call local emergency services). \
              Be concise, structured (Summary, Key Questions for Clinician, Red Flags), and verify units/ranges explicitly.",
             plan.medgemma_e4b_residency_tier, plan.medgemma_e4b_max_context

@@ -776,7 +776,7 @@ impl McpServer {
     ) -> (Option<Value>, Option<JsonRpcError>) {
         let prompts = vec![serde_json::json!({
             "name": "mobile_substrate_capabilities",
-            "description": "Token-measured system prompt mapping all 7 FunctionGemma router tools, 12 PeripheralInterface HAL building blocks, 15 PeripheralCommands, 25 UiNode widgets, 9 SwlActions, and Solana Seeker + BrowserStack iPhone/Android capabilities & fallbacks.",
+            "description": "Token-measured system prompt mapping all 7 FunctionGemma router tools, 12 PeripheralInterface HAL building blocks, 15 PeripheralCommands, 25 UiNode widgets, 10 SwlActions, and Solana Seeker + BrowserStack iPhone/Android capabilities & fallbacks.",
             "arguments": [
                 {
                     "name": "devices",

@@ -8,7 +8,15 @@
 #include <jni.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <dlfcn.h>
+#include <unistd.h>
+#if defined(__linux__) && defined(__aarch64__)
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#endif
 
 #include "selfware_mobile.h"
 
@@ -1975,6 +1983,95 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSetKvPrecisionJson(
     return take_rust_json_to_jstring(env, raw);
 }
 
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeListDefaultAppScaffoldsJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle
+) {
+    (void)clazz;
+    char *raw = sw_mobile_list_default_app_scaffolds_json(handle_from_jlong(handle));
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeInstallDefaultAppScaffoldJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring scaffold_id_utf8,
+    jboolean seed_demo_data
+) {
+    (void)clazz;
+    char *id_c = jstring_dup_utf8(env, scaffold_id_utf8);
+    if (id_c == NULL) {
+        return NULL;
+    }
+    char *raw = sw_mobile_install_default_app_scaffold_json(
+        handle_from_jlong(handle),
+        id_c,
+        seed_demo_data == JNI_TRUE
+    );
+    zeroize_and_free_cstr(id_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeEvolveDefaultAppPathwayJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring scaffold_id_utf8,
+    jstring pathway_id_utf8
+) {
+    (void)clazz;
+    char *id_c = jstring_dup_utf8(env, scaffold_id_utf8);
+    if (id_c == NULL) {
+        return NULL;
+    }
+    char *pw_c = jstring_dup_utf8(env, pathway_id_utf8);
+    if (pw_c == NULL) {
+        zeroize_and_free_cstr(id_c);
+        return NULL;
+    }
+    char *raw = sw_mobile_evolve_default_app_pathway_json(
+        handle_from_jlong(handle),
+        id_c,
+        pw_c
+    );
+    zeroize_and_free_cstr(pw_c);
+    zeroize_and_free_cstr(id_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeEditMicroAppDirectJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring app_id_utf8,
+    jstring patch_json_utf8
+) {
+    (void)clazz;
+    char *id_c = jstring_dup_utf8(env, app_id_utf8);
+    if (id_c == NULL) {
+        return NULL;
+    }
+    char *patch_c = jstring_dup_utf8(env, patch_json_utf8);
+    if (patch_c == NULL) {
+        zeroize_and_free_cstr(id_c);
+        return NULL;
+    }
+    char *raw = sw_mobile_edit_micro_app_direct_json(
+        handle_from_jlong(handle),
+        id_c,
+        patch_c
+    );
+    zeroize_and_free_cstr(patch_c);
+    zeroize_and_free_cstr(id_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
 JNIEXPORT void JNICALL
 Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDestroy(
     JNIEnv *env,
@@ -1984,4 +2081,346 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDestroy(
     (void)env;
     (void)clazz;
     sw_mobile_destroy(handle_from_jlong(handle));
+}
+
+/* --- Live Hardware, CPU ISA, Vulkan, NNAPI & Dynamic Library Probe --- */
+
+static void append_json_escaped(char *buf, size_t cap, size_t *pos, const char *s) {
+    if (!s || *pos + 2 >= cap) return;
+    for (const unsigned char *p = (const unsigned char *)s; *p && *pos + 6 < cap; ++p) {
+        if (*p == '"' || *p == '\\') {
+            buf[(*pos)++] = '\\';
+            buf[(*pos)++] = (char)*p;
+        } else if (*p >= 0x20 && *p < 0x7f) {
+            buf[(*pos)++] = (char)*p;
+        } else {
+            buf[(*pos)++] = ' ';
+        }
+    }
+    buf[*pos] = '\0';
+}
+
+/* Minimal Vulkan ABI struct definitions to query physical GPU cleanly via dlsym without headers */
+typedef int32_t SwVkResult;
+typedef uint32_t SwVkFlags;
+typedef void *SwVkInstance;
+typedef void *SwVkPhysicalDevice;
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    const char *pApplicationName;
+    uint32_t applicationVersion;
+    const char *pEngineName;
+    uint32_t engineVersion;
+    uint32_t apiVersion;
+} SwVkApplicationInfo;
+typedef struct {
+    uint32_t sType;
+    const void *pNext;
+    SwVkFlags flags;
+    const SwVkApplicationInfo *pApplicationInfo;
+    uint32_t enabledLayerCount;
+    const char *const *ppEnabledLayerNames;
+    uint32_t enabledExtensionCount;
+    const char *const *ppEnabledExtensionNames;
+} SwVkInstanceCreateInfo;
+typedef struct {
+    uint32_t apiVersion;
+    uint32_t driverVersion;
+    uint32_t vendorID;
+    uint32_t deviceID;
+    uint32_t deviceType;
+    char deviceName[256];
+    uint8_t pipelineCacheUUID[16];
+    uint8_t pad[1024]; /* covers VkPhysicalDeviceLimits + SparseProperties safely */
+} SwVkPhysicalDeviceProperties;
+typedef struct {
+    char extensionName[256];
+    uint32_t specVersion;
+} SwVkExtensionProperties;
+typedef struct {
+    uint32_t sType;
+    void *pNext;
+    uint32_t subgroupSize;
+    uint32_t supportedStages;
+    uint32_t supportedOperations;
+    uint32_t quadOperationsInAllStages;
+} SwVkSubgroupProperties;
+typedef struct {
+    uint32_t sType;
+    void *pNext;
+    SwVkPhysicalDeviceProperties properties;
+} SwVkPhysicalDeviceProperties2;
+typedef struct {
+    uint32_t propertyFlags;
+    uint32_t heapIndex;
+} SwVkMemoryType;
+typedef struct {
+    uint64_t size;
+    uint32_t flags;
+    uint32_t pad;
+} SwVkMemoryHeap;
+typedef struct {
+    uint32_t memoryTypeCount;
+    SwVkMemoryType memoryTypes[32];
+    uint32_t memoryHeapCount;
+    SwVkMemoryHeap memoryHeaps[16];
+} SwVkPhysicalDeviceMemoryProperties;
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrariesJson(
+    JNIEnv *env,
+    jclass clazz
+) {
+    (void)clazz;
+    static const char *kLibs[] = {
+        "libselfware_mobile.so",
+        "libvulkan.so",
+        "libneuralnetworks.so",
+        "libOpenCL.so",
+        "/vendor/lib64/libOpenCL.so",
+        "libOpenCL-pixel.so",
+        "libQnnHtp.so",
+        "libQnnSystem.so",
+        "libcdsprpc.so",
+        "libadsprpc.so",
+        "libedgetpu_dba.so",
+        "libGLESv3.so",
+        "libEGL.so",
+        "libaaudio.so",
+        "libcamera2ndk.so",
+        "libmediandk.so",
+        "libjnigraphics.so",
+        "libandroid.so"
+    };
+    const size_t nlibs = sizeof(kLibs) / sizeof(kLibs[0]);
+    const size_t cap = 32768;
+    char *out = (char *)calloc(1, cap);
+    if (!out) return NULL;
+    size_t pos = 0;
+
+    long page_size = sysconf(_SC_PAGESIZE);
+    unsigned long hwcap = 0;
+    unsigned long hwcap2 = 0;
+#if defined(__linux__) && defined(__aarch64__)
+    hwcap = getauxval(AT_HWCAP);
+    hwcap2 = getauxval(AT_HWCAP2);
+#endif
+
+    /* ARM64 HWCAP bit masks from Linux arch/arm64/include/uapi/asm/hwcap.h */
+    bool has_asimd   = (hwcap & (1UL << 1)) != 0;
+    bool has_aes     = (hwcap & (1UL << 3)) != 0;
+    bool has_sha2    = (hwcap & (1UL << 6)) != 0;
+    bool has_fp16    = (hwcap & (1UL << 10)) != 0; /* ASIMDHP */
+    bool has_sha3    = (hwcap & (1UL << 17)) != 0;
+    bool has_dotprod = (hwcap & (1UL << 20)) != 0; /* ASIMDDP */
+    bool has_sve     = (hwcap & (1UL << 22)) != 0;
+    bool has_fp16fml = (hwcap & (1UL << 24)) != 0; /* ASIMDFHM */
+    bool has_sve2    = (hwcap2 & (1UL << 1)) != 0;
+    bool has_i8mm    = (hwcap2 & (1UL << 13)) != 0;
+    bool has_bf16    = (hwcap2 & (1UL << 14)) != 0;
+    bool has_sme     = (hwcap2 & (1UL << 23)) != 0;
+
+    pos += (size_t)snprintf(
+        out + pos, cap - pos,
+        "{\"page_size_bytes\":%ld,\"hwcap_hex\":\"0x%lx\",\"hwcap2_hex\":\"0x%lx\","
+        "\"arm64_isa\":{\"asimd\":%s,\"fp16\":%s,\"dotprod\":%s,\"fp16_fml\":%s,"
+        "\"i8mm\":%s,\"bf16\":%s,\"sve\":%s,\"sve2\":%s,\"sme\":%s,"
+        "\"aes\":%s,\"sha2\":%s,\"sha3\":%s},\"libraries\":{",
+        page_size, hwcap, hwcap2,
+        has_asimd ? "true" : "false",
+        has_fp16 ? "true" : "false",
+        has_dotprod ? "true" : "false",
+        has_fp16fml ? "true" : "false",
+        has_i8mm ? "true" : "false",
+        has_bf16 ? "true" : "false",
+        has_sve ? "true" : "false",
+        has_sve2 ? "true" : "false",
+        has_sme ? "true" : "false",
+        has_aes ? "true" : "false",
+        has_sha2 ? "true" : "false",
+        has_sha3 ? "true" : "false"
+    );
+
+    uint32_t vk_instance_ver = 0;
+    uint32_t vk_dev_api_ver = 0;
+    uint32_t vk_vendor_id = 0;
+    uint32_t vk_driver_ver = 0;
+    uint32_t vk_dev_type = 0;
+    uint32_t vk_subgroup_size = 0;
+    uint32_t vk_ext_count = 0;
+    uint64_t vk_device_local_mb = 0;
+    bool vk_ext_fp16_int8 = false;
+    bool vk_ext_16bit_storage = false;
+    bool vk_ext_8bit_storage = false;
+    bool vk_ext_int_dotprod = false;
+    bool vk_ext_coop_matrix = false;
+    bool vk_ext_subgroup_ext = false;
+    char vk_dev_name[256] = {0};
+    int64_t nnapi_feature_level = -1;
+    uint32_t opencl_platforms = 0;
+
+    for (size_t i = 0; i < nlibs; ++i) {
+        if (i > 0 && pos + 2 < cap) out[pos++] = ',';
+        void *already = dlopen(kLibs[i], RTLD_NOLOAD | RTLD_LOCAL);
+        void *h = already ? already : dlopen(kLibs[i], RTLD_NOW | RTLD_LOCAL);
+        const char *err = h ? NULL : dlerror();
+
+        pos += (size_t)snprintf(out + pos, cap - pos, "\"");
+        append_json_escaped(out, cap, &pos, kLibs[i]);
+        pos += (size_t)snprintf(out + pos, cap - pos, "\":{\"loaded\":%s", h ? "true" : "false");
+        if (!h && err) {
+            pos += (size_t)snprintf(out + pos, cap - pos, ",\"error\":\"");
+            append_json_escaped(out, cap, &pos, err);
+            pos += (size_t)snprintf(out + pos, cap - pos, "\"");
+        }
+        if (pos + 2 < cap) out[pos++] = '}';
+
+        if (h && strcmp(kLibs[i], "libvulkan.so") == 0) {
+            typedef SwVkResult (*FnEnumVer)(uint32_t *);
+            typedef SwVkResult (*FnCreateInst)(const SwVkInstanceCreateInfo *, const void *, SwVkInstance *);
+            typedef void (*FnDestroyInst)(SwVkInstance, const void *);
+            typedef SwVkResult (*FnEnumPhys)(SwVkInstance, uint32_t *, SwVkPhysicalDevice *);
+            typedef void (*FnGetProps)(SwVkPhysicalDevice, SwVkPhysicalDeviceProperties *);
+            typedef void (*FnGetProps2)(SwVkPhysicalDevice, SwVkPhysicalDeviceProperties2 *);
+            typedef void (*FnGetMemProps)(SwVkPhysicalDevice, SwVkPhysicalDeviceMemoryProperties *);
+            typedef SwVkResult (*FnEnumExt)(SwVkPhysicalDevice, const char *, uint32_t *, SwVkExtensionProperties *);
+
+            FnEnumVer fn_ver = (FnEnumVer)dlsym(h, "vkEnumerateInstanceVersion");
+            if (fn_ver) fn_ver(&vk_instance_ver);
+            FnCreateInst fn_create = (FnCreateInst)dlsym(h, "vkCreateInstance");
+            FnDestroyInst fn_destroy = (FnDestroyInst)dlsym(h, "vkDestroyInstance");
+            FnEnumPhys fn_enum = (FnEnumPhys)dlsym(h, "vkEnumeratePhysicalDevices");
+            FnGetProps fn_props = (FnGetProps)dlsym(h, "vkGetPhysicalDeviceProperties");
+            FnGetProps2 fn_props2 = (FnGetProps2)dlsym(h, "vkGetPhysicalDeviceProperties2");
+            FnGetMemProps fn_mem = (FnGetMemProps)dlsym(h, "vkGetPhysicalDeviceMemoryProperties");
+            FnEnumExt fn_ext = (FnEnumExt)dlsym(h, "vkEnumerateDeviceExtensionProperties");
+            if (fn_create && fn_destroy && fn_enum && fn_props) {
+                SwVkApplicationInfo app_info = {0};
+                app_info.sType = 0; /* VK_STRUCTURE_TYPE_APPLICATION_INFO */
+                app_info.pApplicationName = "selfware-probe";
+                app_info.apiVersion = (1u << 22) | (1u << 12); /* 1.1 */
+                SwVkInstanceCreateInfo create_info = {0};
+                create_info.sType = 1; /* VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO */
+                create_info.pApplicationInfo = &app_info;
+                SwVkInstance inst = NULL;
+                if (fn_create(&create_info, NULL, &inst) == 0 && inst != NULL) {
+                    uint32_t dev_count = 0;
+                    if (fn_enum(inst, &dev_count, NULL) == 0 && dev_count > 0) {
+                        SwVkPhysicalDevice phys[4] = {0};
+                        uint32_t fetch_n = dev_count > 4 ? 4 : dev_count;
+                        if (fn_enum(inst, &fetch_n, phys) == 0 && fetch_n > 0) {
+                            SwVkPhysicalDeviceProperties props;
+                            memset(&props, 0, sizeof(props));
+                            fn_props(phys[0], &props);
+                            vk_dev_api_ver = props.apiVersion;
+                            vk_vendor_id = props.vendorID;
+                            vk_driver_ver = props.driverVersion;
+                            vk_dev_type = props.deviceType;
+                            memcpy(vk_dev_name, props.deviceName, sizeof(vk_dev_name) - 1);
+                            vk_dev_name[sizeof(vk_dev_name) - 1] = '\0';
+
+                            /* Query Vulkan 1.1+ Subgroup/Warp Size */
+                            if (fn_props2 && vk_dev_api_ver >= ((1u << 22) | (1u << 12))) {
+                                SwVkSubgroupProperties sg;
+                                memset(&sg, 0, sizeof(sg));
+                                sg.sType = 1000094000u; /* VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES */
+                                SwVkPhysicalDeviceProperties2 p2;
+                                memset(&p2, 0, sizeof(p2));
+                                p2.sType = 1000059001u; /* VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 */
+                                p2.pNext = &sg;
+                                fn_props2(phys[0], &p2);
+                                vk_subgroup_size = sg.subgroupSize;
+                            }
+
+                            /* Query Device-Local Memory Heaps */
+                            if (fn_mem) {
+                                SwVkPhysicalDeviceMemoryProperties mp;
+                                memset(&mp, 0, sizeof(mp));
+                                fn_mem(phys[0], &mp);
+                                uint64_t best_bytes = 0;
+                                uint32_t hcount = mp.memoryHeapCount > 16 ? 16 : mp.memoryHeapCount;
+                                for (uint32_t hi = 0; hi < hcount; ++hi) {
+                                    if ((mp.memoryHeaps[hi].flags & 1u) != 0 && mp.memoryHeaps[hi].size > best_bytes) {
+                                        best_bytes = mp.memoryHeaps[hi].size;
+                                    }
+                                }
+                                vk_device_local_mb = best_bytes / (1024ull * 1024ull);
+                            }
+
+                            /* Query Key LLM Compute Extensions */
+                            if (fn_ext) {
+                                uint32_t ec = 0;
+                                if (fn_ext(phys[0], NULL, &ec, NULL) == 0 && ec > 0 && ec < 2048) {
+                                    vk_ext_count = ec;
+                                    SwVkExtensionProperties *exts = (SwVkExtensionProperties *)calloc(ec, sizeof(SwVkExtensionProperties));
+                                    if (exts) {
+                                        if (fn_ext(phys[0], NULL, &ec, exts) == 0) {
+                                            for (uint32_t ei = 0; ei < ec; ++ei) {
+                                                const char *en = exts[ei].extensionName;
+                                                if (strcmp(en, "VK_KHR_shader_float16_int8") == 0) vk_ext_fp16_int8 = true;
+                                                else if (strcmp(en, "VK_KHR_16bit_storage") == 0) vk_ext_16bit_storage = true;
+                                                else if (strcmp(en, "VK_KHR_8bit_storage") == 0) vk_ext_8bit_storage = true;
+                                                else if (strcmp(en, "VK_KHR_shader_integer_dot_product") == 0) vk_ext_int_dotprod = true;
+                                                else if (strcmp(en, "VK_KHR_cooperative_matrix") == 0) vk_ext_coop_matrix = true;
+                                                else if (strcmp(en, "VK_KHR_shader_subgroup_extended_types") == 0) vk_ext_subgroup_ext = true;
+                                            }
+                                        }
+                                        free(exts);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    fn_destroy(inst, NULL);
+                }
+            }
+        } else if (h && strcmp(kLibs[i], "libneuralnetworks.so") == 0) {
+            typedef int64_t (*FnNnapiLevel)(void);
+            FnNnapiLevel fn_lvl = (FnNnapiLevel)dlsym(h, "ANeuralNetworks_getRuntimeFeatureLevel");
+            if (fn_lvl) nnapi_feature_level = fn_lvl();
+        } else if (h && opencl_platforms == 0 &&
+                   (strcmp(kLibs[i], "libOpenCL.so") == 0 || strcmp(kLibs[i], "libOpenCL-pixel.so") == 0)) {
+            typedef int32_t (*FnClGetPlatforms)(uint32_t, void **, uint32_t *);
+            FnClGetPlatforms fn_cl = (FnClGetPlatforms)dlsym(h, "clGetPlatformIDs");
+            if (fn_cl) {
+                uint32_t np = 0;
+                if (fn_cl(0, NULL, &np) == 0) opencl_platforms = np;
+            }
+        }
+
+        if (h && !already && strcmp(kLibs[i], "libselfware_mobile.so") != 0 && strcmp(kLibs[i], "libvulkan.so") != 0) {
+            dlclose(h);
+        }
+    }
+
+    pos += (size_t)snprintf(
+        out + pos, cap - pos,
+        "},\"vulkan\":{\"instance_version\":\"%u.%u.%u\",\"device_api_version\":\"%u.%u.%u\","
+        "\"vendor_id_hex\":\"0x%x\",\"driver_version\":%u,\"device_type\":%u,"
+        "\"subgroup_size\":%u,\"device_local_vram_mb\":%llu,\"extension_count\":%u,"
+        "\"ext_fp16_int8\":%s,\"ext_16bit_storage\":%s,\"ext_8bit_storage\":%s,"
+        "\"ext_int_dotprod\":%s,\"ext_coop_matrix\":%s,\"ext_subgroup_extended_types\":%s,"
+        "\"device_name\":\"",
+        (vk_instance_ver >> 22) & 0x7fu, (vk_instance_ver >> 12) & 0x3ffu, vk_instance_ver & 0xfffu,
+        (vk_dev_api_ver >> 22) & 0x7fu, (vk_dev_api_ver >> 12) & 0x3ffu, vk_dev_api_ver & 0xfffu,
+        vk_vendor_id, vk_driver_ver, vk_dev_type,
+        vk_subgroup_size, (unsigned long long)vk_device_local_mb, vk_ext_count,
+        vk_ext_fp16_int8 ? "true" : "false",
+        vk_ext_16bit_storage ? "true" : "false",
+        vk_ext_8bit_storage ? "true" : "false",
+        vk_ext_int_dotprod ? "true" : "false",
+        vk_ext_coop_matrix ? "true" : "false",
+        vk_ext_subgroup_ext ? "true" : "false"
+    );
+    append_json_escaped(out, cap, &pos, vk_dev_name);
+    pos += (size_t)snprintf(
+        out + pos, cap - pos,
+        "\"},\"nnapi_runtime_feature_level\":%lld,\"opencl_platforms\":%u}",
+        (long long)nnapi_feature_level, opencl_platforms
+    );
+
+    jstring res = (*env)->NewStringUTF(env, out);
+    free(out);
+    return res;
 }

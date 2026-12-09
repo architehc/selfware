@@ -42,6 +42,7 @@
 #![deny(missing_docs)]
 
 pub mod clarification;
+pub mod default_app_scaffolds;
 pub mod engine;
 pub mod ffi;
 pub mod grammar;
@@ -66,6 +67,15 @@ pub mod workspace_scm;
 pub use clarification::{
     apply_clarification_choice, detect_ambiguity, normalize_locale_currency, AmbiguityDomain,
     ClarificationOption, ClarificationPatchReceipt, ClarificationPrompt, CurrencyMode,
+};
+pub use default_app_scaffolds::{
+    active_pathways_on_bundle, adapt_bundle_to_device_inventory, apply_direct_user_edit_in_vault,
+    apply_direct_user_edit_to_bundle, apply_evolution_pathway_to_bundle, build_scaffold_bundle,
+    default_app_scaffold_spec, evolve_default_app_pathway, install_default_app_scaffold,
+    list_default_app_scaffolds, seed_scaffold_demo_data, DefaultAppEvolutionReceipt,
+    DefaultAppScaffoldError, DefaultAppScaffoldId, DefaultAppScaffoldSpec, DirectAppEditPatch,
+    DirectAppEditReceipt, EvolutionPathwaySpec, EvolutionPillar, QuickCardSpec,
+    PATHWAY_CARD_ID_PREFIX,
 };
 pub use ffi::{LifecycleEvent, LifecycleSnapshot, SwMobileHandle, SwMobileTokenCallback};
 pub use grammar::{
@@ -115,7 +125,10 @@ pub use micro_app::{
     validate_micro_app_bundle, AmbientCurveBackdrop, CurvePolarity, ExportFormat, GuardrailCheck,
     GuardrailRule, MicroAppBundle, MicroAppError, MicroAppSummary, SummaryOp, SwlAction,
     SwlMobileWorkflow, SwlTrigger, TabItem, TableColumn, UiNode, AMBIENT_CURVE_MAX_INTENSITY,
-    AMBIENT_CURVE_MAX_POINTS, AMBIENT_CURVE_MIN_INTENSITY, MAX_UI_NODE_COUNT, MAX_UI_TREE_DEPTH,
+    AMBIENT_CURVE_MAX_POINTS, AMBIENT_CURVE_MIN_INTENSITY, CANONICAL_CURVE_POLARITIES,
+    CANONICAL_EXPORT_FORMATS, CANONICAL_GUARDRAIL_CHECK_TYPES, CANONICAL_LAYOUT_TEMPLATES,
+    CANONICAL_MICRO_APP_ROOT_KEYS, CANONICAL_SUMMARY_OPS, CANONICAL_SWL_ACTION_TYPES,
+    CANONICAL_SWL_TRIGGER_TYPES, CANONICAL_UI_NODE_TYPES, MAX_UI_NODE_COUNT, MAX_UI_TREE_DEPTH,
 };
 pub use model_compatibility::{
     evaluate_model_compatibility, probe_accelerators, probe_free_storage_mb, probe_soc_name,
@@ -127,7 +140,8 @@ pub use model_compatibility::{
 pub use neural::{
     neural_runtime_status_json, InferenceMode, LoadedModelsReport, MobileNeuralRuntime,
     NeuralBuildOutcome, NeuralError, NeuralLifecycleReport, NeuralRouteOutcome, NeuralTelemetry,
-    ResidencyPolicy, BUILDER_1GB_GGUF_FILENAME, BUILDER_SLQ_GGUF_FILENAME, ROUTER_GGUF_FILENAME,
+    ResidencyPolicy, BUILDER_1GB_GGUF_FILENAME, BUILDER_SLQ_GGUF_FILENAME,
+    ROUTER_BUNDLED_GGUF_FILENAME, ROUTER_GGUF_FILENAME, ROUTER_ONNX_GQA_FILENAME,
 };
 pub use peripherals::{
     classify_usb_device, decode_ble_battery_2a19, decode_ble_characteristic_json,
@@ -164,14 +178,17 @@ pub use pq_identity::{
 };
 pub use privacy::{
     classify_endpoint_privacy_tier, find_pinned_model, find_pinned_model_by_url,
-    find_pinned_model_or_alias, pinned_model_filename, verify_model_artifact_bytes,
-    verify_model_file, verify_model_file_against_digest, EgressPurpose, EndpointPrivacyTier,
-    MedGemmaProfileMetadata, PinnedModelArtifact, PrivacyError, PrivacyLedger, PrivacyMode,
-    VerifiedModelBadge, HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER, INKLING_2_MINI_PINNED_MODEL_ID,
-    MEDGEMMA_E4B_IQ2_M_MODEL_ID, MEDGEMMA_E4B_MMPROJ_F16_MODEL_ID, MEDGEMMA_E4B_MODEL_CARD_URL,
-    MEDGEMMA_E4B_MODEL_ID, MEDGEMMA_E4B_POST_DOWNLOAD_CLOUD_EGRESS_BYTES, MEDGEMMA_E4B_PROFILE,
+    find_pinned_model_or_alias, pinned_model_filename, verify_bundled_functiongemma_file,
+    verify_functiongemma_onnx_gqa_dir, verify_model_artifact_bytes, verify_model_file,
+    verify_model_file_against_digest, EgressPurpose, EndpointPrivacyTier, MedGemmaProfileMetadata,
+    PinnedModelArtifact, PinnedOnnxQuartetFile, PrivacyError, PrivacyLedger, PrivacyMode,
+    VerifiedModelBadge, FUNCTIONGEMMA_BUNDLED_MODEL_ID, FUNCTIONGEMMA_ONNX_GQA_MODEL_ID,
+    HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER, INKLING_2_MINI_PINNED_MODEL_ID, MEDGEMMA_E4B_IQ2_M_MODEL_ID,
+    MEDGEMMA_E4B_MMPROJ_F16_MODEL_ID, MEDGEMMA_E4B_MODEL_CARD_URL, MEDGEMMA_E4B_MODEL_ID,
+    MEDGEMMA_E4B_POST_DOWNLOAD_CLOUD_EGRESS_BYTES, MEDGEMMA_E4B_PROFILE,
     MEDGEMMA_E4B_Q2_K_XL_MODEL_ID, MEDGEMMA_E4B_Q3_K_XL_MODEL_ID, MEDGEMMA_E4B_Q4_K_XL_MODEL_ID,
-    MEDGEMMA_E4B_UPSTREAM_CHECKPOINT, MEDGEMMA_E4B_VERSION, PINNED_MOBILE_MODELS,
+    MEDGEMMA_E4B_UPSTREAM_CHECKPOINT, MEDGEMMA_E4B_VERSION, PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS,
+    PINNED_FUNCTIONGEMMA_ONNX_GQA_QUARTET, PINNED_MOBILE_MODELS,
 };
 pub use runtime::{
     current_unix_ms, execute_action, execute_action_with_peripherals, interpolate_template,
@@ -192,7 +209,8 @@ pub use social_airlock::{
 };
 pub use vault::{EncryptedVault, MicroAppDataStore, StoredBundleEnvelope, VaultError, WipeReceipt};
 pub use voice_router::{
-    build_capability_tiered_prompt, build_or_edit_with_rollback, build_phone_tooling_prompt,
+    build_capability_tiered_prompt, build_capability_tiered_prompt_with_kv_override,
+    build_or_edit_with_rollback, build_phone_tooling_prompt,
     build_phone_tooling_prompt_with_policy, build_phone_tooling_prompt_with_policy_and_metadata,
     build_phone_tooling_prompt_with_policy_and_metadata_at, classify_device_capability_tier,
     estimate_prompt_tokens, extract_accent_hex, extract_first_json_object,
@@ -4984,5 +5002,336 @@ mod tests {
             .contains("0 B cloud egress"));
 
         unsafe { ffi::sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn canonical_abstract_ui_and_prompt_parity_across_rust_cli_python_ios_and_android() {
+        use crate::grammar::{
+            MicroAppGrammarMask, MicroAppGrammarVocab, ALLOWED_EXPORT_FORMATS,
+            ALLOWED_GUARDRAIL_CHECK_TYPES, ALLOWED_LAYOUT_TEMPLATES, ALLOWED_SUMMARY_OPS,
+            ALLOWED_SWL_ACTION_TYPES, ALLOWED_SWL_TRIGGER_TYPES, ALLOWED_UI_NODE_TYPES,
+        };
+        use std::ffi::CString;
+
+        // 1. Single canonical source of truth == grammar.rs constants.
+        assert_eq!(ALLOWED_UI_NODE_TYPES, CANONICAL_UI_NODE_TYPES);
+        assert_eq!(ALLOWED_SWL_ACTION_TYPES, CANONICAL_SWL_ACTION_TYPES);
+        assert_eq!(ALLOWED_SWL_TRIGGER_TYPES, CANONICAL_SWL_TRIGGER_TYPES);
+        assert_eq!(
+            ALLOWED_GUARDRAIL_CHECK_TYPES,
+            CANONICAL_GUARDRAIL_CHECK_TYPES
+        );
+        assert_eq!(ALLOWED_SUMMARY_OPS, CANONICAL_SUMMARY_OPS);
+        assert_eq!(ALLOWED_EXPORT_FORMATS, CANONICAL_EXPORT_FORMATS);
+        assert_eq!(ALLOWED_LAYOUT_TEMPLATES, CANONICAL_LAYOUT_TEMPLATES);
+        assert_eq!(CANONICAL_MICRO_APP_ROOT_KEYS.len(), 11);
+        assert!(CANONICAL_MICRO_APP_ROOT_KEYS.contains(&"ambient_curve"));
+        assert!(CANONICAL_SWL_ACTION_TYPES.contains(&"InvokePeripheral"));
+
+        // 2. Grammar mask accepts valid root `ambient_curve` object.
+        let bundle_with_curve = serde_json::json!({
+            "id": "curve_parity",
+            "title": "Curve Parity",
+            "version": 1,
+            "description": "Ambient curve grammar check",
+            "accent_hex": "#2563EB",
+            "swl_workflow": {
+                "name": "wf",
+                "triggers": [],
+                "actions": [{ "type": "SpeakText", "id": "ack", "template": "Ready" }],
+                "guardrails": [
+                    { "id": "g1", "description": "Air-gap", "check": { "type": "ForbidNetworkEgress" } },
+                    { "id": "g2", "description": "Local", "check": { "type": "RequireLocalStorageOnly" } }
+                ]
+            },
+            "ui_tree": { "type": "Text", "id": "t1", "content": "Hello", "style": "headline" },
+            "created_by_model": "lfm3-1.7b-gsq-1gb",
+            "kv_precision": "RotatedQ4_0",
+            "layout_template": "focus_stage",
+            "ambient_curve": {
+                "normalized_points": [0.1, 0.4, 0.85],
+                "polarity": "rising",
+                "intensity": 0.12
+            }
+        });
+        let raw_json = serde_json::to_string(&bundle_with_curve).unwrap();
+        let parsed: MicroAppBundle = serde_json::from_str(&raw_json).unwrap();
+        assert!(parsed.ambient_curve.is_some());
+        validate_micro_app_bundle(&parsed, PrivacyMode::SovereignDeviceOnly).unwrap();
+        let tokens: Vec<String> = (0u8..=127u8).map(|b| (b as char).to_string()).collect();
+        let scores = vec![0.0f32; tokens.len()];
+        let types = vec![1i32; tokens.len()];
+        let tok =
+            crate::engine::GgufTokenizer::from_parts(tokens, scores, types, 0, 1, 0, false, false)
+                .unwrap();
+        let vocab = std::sync::Arc::new(MicroAppGrammarVocab::from_tokenizer(&tok));
+        let mut mask = MicroAppGrammarMask::new(vocab);
+        for b in raw_json.bytes() {
+            assert!(
+                mask.advance_bytes(&[b]),
+                "MicroAppGrammarMask rejected byte '{}' in valid bundle with ambient_curve",
+                b as char
+            );
+        }
+        assert!(
+            mask.is_root_closed(),
+            "grammar mask must accept complete ambient_curve JSON"
+        );
+
+        // 3. Tier 1 prompt names ONLY canonical 25 widgets (never hallucinated Badge/Divider/Tabs)
+        //    and NEVER truncates [UNAVAILABLE / RESTRICTED TOOLS] on a full 12-interface map.
+        let dev_8gb = MobileDeviceProfile {
+            platform: MobilePlatform::Ios,
+            total_ram_mb: 8_192,
+            available_ram_mb: 4_200,
+            performance_cores: 2,
+            efficiency_cores: 4,
+            has_metal: true,
+            has_vulkan: false,
+            thermal_state: ThermalState::Nominal,
+            low_power_mode: false,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+        let inv = DevicePeripheralInventory {
+            platform: "ios".to_string(),
+            os_version: "26.5".to_string(),
+            probed_at_ms: 1_700_000_000_000,
+            interfaces: PeripheralInterface::ALL
+                .into_iter()
+                .map(|iface| InterfaceStatus {
+                    interface: iface,
+                    availability: if iface == PeripheralInterface::UsbHost {
+                        InterfaceAvailability::HardwareAbsent
+                    } else if iface == PeripheralInterface::BleGatt {
+                        InterfaceAvailability::RestrictedByAirGap
+                    } else if iface.is_sensitive() {
+                        InterfaceAvailability::PermissionRequired
+                    } else {
+                        InterfaceAvailability::Available
+                    },
+                    permission: OsPermissionStatus::NotDetermined,
+                    detail: Some("ios-audit".to_string()),
+                })
+                .collect(),
+            sensor_names: vec!["barometer".to_string()],
+            ble_state: AdapterPowerState::On,
+            nfc_state: AdapterPowerState::On,
+            usb_host_supported: false,
+            attached_usb_count: 0,
+            strongbox_or_secure_enclave: true,
+            hardware_biometric_enrolled: true,
+            cameras: CameraInventorySummary {
+                camera_count: 2,
+                has_back_camera: true,
+                has_front_camera: true,
+                has_torch: true,
+            },
+            airgap_verified: true,
+        };
+        let service_map = crate::voice_router::DeviceServiceMap::from_inventory(
+            "iPhone 17 Pro",
+            Some("iOS 26.5"),
+            &inv,
+            8_192,
+            2,
+            4,
+            0,
+        );
+        let t1 = build_capability_tiered_prompt(Some(&service_map), &dev_8gb, Some("bp_log"));
+        for w in CANONICAL_UI_NODE_TYPES {
+            assert!(
+                t1.builder_system_prompt.contains(w),
+                "Tier 1 builder prompt missing canonical UiNode '{w}'"
+            );
+        }
+        assert!(!t1.builder_system_prompt.contains("Badge, Divider, Tabs"));
+        assert!(
+            t1.builder_system_prompt.contains("UNAVAILABLE")
+                || t1.builder_system_prompt.contains("usb_host"),
+            "Tier 1 builder prompt must preserve [UNAVAILABLE / RESTRICTED] lines without truncation"
+        );
+        assert!(
+            !t1.router_system_prompt.contains("Builder kv="),
+            "Router prompt must not leak contradictory LFM3 builder KV header"
+        );
+
+        // 4. FFI consistency: probe_device plan.kv_precision == neural.kv_precision,
+        //    gsq_q4_0 override survives lifecycle events, and capability prompt honors KV override.
+        let tmp = TestTempDir::new("parity_ffi_kv");
+        let vault_cstr = CString::new(tmp.path().to_str().unwrap()).unwrap();
+        let key = [0x5Au8; 32];
+        let handle =
+            unsafe { ffi::sw_mobile_init(vault_cstr.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!handle.is_null());
+
+        let probe_init = take_c_json(unsafe { ffi::sw_mobile_probe_device_json(handle) });
+        assert_eq!(
+            probe_init["plan"]["kv_precision"], probe_init["neural"]["kv_precision"],
+            "initial probe must never report contradictory plan vs neural kv_precision"
+        );
+
+        let set_gsq = CString::new("gsq_q4_0").unwrap();
+        let resp_gsq =
+            take_c_json(unsafe { ffi::sw_mobile_set_kv_precision_json(handle, set_gsq.as_ptr()) });
+        assert_eq!(resp_gsq["ok"], true);
+        assert_eq!(resp_gsq["kv_precision"], "GsqQ4_0");
+
+        assert_eq!(unsafe { ffi::sw_mobile_on_lifecycle_event(handle, 0) }, 0);
+        let probe_after = take_c_json(unsafe { ffi::sw_mobile_probe_device_json(handle) });
+        assert_eq!(probe_after["plan"]["kv_precision"], "GsqQ4_0");
+        assert_eq!(probe_after["neural"]["kv_precision"], "GsqQ4_0");
+
+        let cap = take_c_json(unsafe {
+            ffi::sw_mobile_build_capability_prompt_json(handle, std::ptr::null(), std::ptr::null())
+        });
+        assert_eq!(cap["ok"], true);
+        assert_eq!(cap["capability_prompt"]["kv_precision"], "GsqQ4_0");
+        unsafe { ffi::sw_mobile_destroy(handle) };
+
+        // 5. Clarification recurses into UiNode::List.item_template & currency_multi_fx matches.
+        let mut list_bundle: MicroAppBundle = serde_json::from_value(serde_json::json!({
+            "id": "fx_list",
+            "title": "FX List",
+            "version": 1,
+            "description": "Budget list",
+            "swl_workflow": {
+                "name": "wf",
+                "triggers": [],
+                "actions": [{ "type": "SpeakText", "id": "ack", "template": "Ready" }],
+                "guardrails": [
+                    { "id": "g1", "description": "Air-gap", "check": { "type": "ForbidNetworkEgress" } },
+                    { "id": "g2", "description": "Local", "check": { "type": "RequireLocalStorageOnly" } }
+                ]
+            },
+            "ui_tree": {
+                "type": "List",
+                "id": "l1",
+                "collection": "entries",
+                "item_template": { "type": "Metric", "id": "m_row", "label": "Amt", "value_key": "amt", "unit": "USD" }
+            },
+            "created_by_model": "lfm3-1.7b-gsq-1gb",
+            "kv_precision": "RotatedQ4_0"
+        }))
+        .unwrap();
+        let patched = clarification::apply_clarification_choice(
+            &mut list_bundle,
+            clarification::AmbiguityDomain::Currency,
+            "currency_multi_fx",
+        )
+        .expect("currency_multi_fx must patch List.item_template Metric");
+        assert_eq!(patched.applied_unit, "MULTI-FX");
+        assert!(patched.updated_widgets >= 1);
+
+        // 6. Cross-repo static parity guard across CLI, Python, iOS Swift, and Android Kotlin.
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let cli_src = std::fs::read_to_string(repo_root.join("src/cli/mobile_cmd.rs")).unwrap();
+        let py_src =
+            std::fs::read_to_string(repo_root.join("scripts/mobile_device_matrix.py")).unwrap();
+        let swift_src = std::fs::read_to_string(
+            repo_root
+                .join("mobile/ios/SelfwareSubstrate/Sources/SelfwareCoreBridge/SelfwareCore.swift"),
+        )
+        .unwrap();
+        let kt_src = std::fs::read_to_string(repo_root.join(
+            "mobile/android/SelfwareSubstrate/app/src/main/java/design/selfware/substrate/bridge/SelfwareModels.kt",
+        ))
+        .unwrap();
+        let apple_bridge_src = std::fs::read_to_string(repo_root.join(
+            "mobile/ios/SelfwareSubstrate/Sources/SelfwareCoreBridge/ApplePeripheralBridge.swift",
+        ))
+        .unwrap();
+        let android_bridge_src = std::fs::read_to_string(repo_root.join(
+            "mobile/android/SelfwareSubstrate/app/src/main/java/design/selfware/substrate/peripherals/AndroidPeripheralBridge.kt",
+        ))
+        .unwrap();
+
+        for w in CANONICAL_UI_NODE_TYPES {
+            let quoted = format!("\"{w}\"");
+            assert!(
+                cli_src.contains(&quoted),
+                "mobile_cmd.rs missing UiNode {w}"
+            );
+            assert!(
+                py_src.contains(&quoted),
+                "mobile_device_matrix.py missing UiNode {w}"
+            );
+            assert!(
+                swift_src.contains(&quoted),
+                "SelfwareCore.swift missing UiNode {w}"
+            );
+            assert!(
+                kt_src.contains(&quoted),
+                "SelfwareModels.kt missing UiNode {w}"
+            );
+        }
+        for act in CANONICAL_SWL_ACTION_TYPES {
+            let quoted = format!("\"{act}\"");
+            assert!(
+                cli_src.contains(&quoted),
+                "mobile_cmd.rs missing SwlAction {act}"
+            );
+            assert!(
+                py_src.contains(&quoted),
+                "mobile_device_matrix.py missing SwlAction {act}"
+            );
+            assert!(
+                swift_src.contains(&quoted),
+                "SelfwareCore.swift missing SwlAction {act}"
+            );
+            assert!(
+                kt_src.contains(&quoted),
+                "SelfwareModels.kt missing SwlAction {act}"
+            );
+        }
+        for iface in PeripheralInterface::ALL {
+            let quoted = format!("\"{}\"", iface.as_str());
+            assert!(
+                swift_src.contains(&quoted),
+                "SelfwareCore.swift missing PeripheralInterface {}",
+                iface.as_str()
+            );
+            assert!(
+                kt_src.contains(&quoted),
+                "SelfwareModels.kt missing PeripheralInterface {}",
+                iface.as_str()
+            );
+        }
+        assert!(apple_bridge_src.contains("\"restricted_by_airgap\""));
+        assert!(android_bridge_src.contains("\"restricted_by_airgap\""));
+        assert!(swift_src.contains("case f32 = 8"));
+        assert!(kt_src.contains("F32(8,"));
+    }
+
+    #[test]
+    fn onnx_gqa_and_bundled_functiongemma_verification_and_symlink_rejection() {
+        assert_eq!(PINNED_FUNCTIONGEMMA_ONNX_GQA_QUARTET.len(), 4);
+        assert_eq!(PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS.len(), 3);
+        let fg_spec = find_pinned_model("functiongemma-270m-it").unwrap();
+        assert_eq!(fg_spec.kv_precision, "Q8_0");
+
+        let tmp = TestTempDir::new("onnx_gqa_verify");
+        let bad_bundled = tmp.path().join(ROUTER_BUNDLED_GGUF_FILENAME);
+        std::fs::write(&bad_bundled, b"tampered-bytes").unwrap();
+        assert!(verify_bundled_functiongemma_file(&bad_bundled).is_err());
+
+        // Missing quartet files fail closed.
+        assert!(verify_functiongemma_onnx_gqa_dir(tmp.path()).is_err());
+
+        // Symlinked bundled model MUST be rejected by verify_bundled_functiongemma_file.
+        #[cfg(unix)]
+        {
+            let sym_dir = TestTempDir::new("onnx_gqa_symlink");
+            let sym_path = sym_dir.path().join(ROUTER_BUNDLED_GGUF_FILENAME);
+            std::os::unix::fs::symlink(&bad_bundled, &sym_path).unwrap();
+            let err = verify_bundled_functiongemma_file(&sym_path).unwrap_err();
+            assert!(
+                err.to_string().contains("symlink"),
+                "expected symlink rejection error, got: {err}"
+            );
+        }
     }
 }

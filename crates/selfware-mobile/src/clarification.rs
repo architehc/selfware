@@ -318,7 +318,7 @@ pub fn detect_ambiguity(
             ClarificationOption {
                 id: "currency_multi_fx".to_string(),
                 label: "Multi-FX".to_string(),
-                patch_unit: format!("{primary}/FX"),
+                patch_unit: "MULTI-FX".to_string(),
                 preference: CurrencyMode::MultiCurrencyFx {
                     base_currency: primary.to_string(),
                     tracked: vec![
@@ -583,10 +583,12 @@ fn patch_ui_node_units(node: &mut UiNode, new_unit: &str, updated: &mut usize) {
                 patch_ui_node_units(&mut tab.content, new_unit, updated);
             }
         }
+        UiNode::List { item_template, .. } => {
+            patch_ui_node_units(item_template, new_unit, updated);
+        }
         UiNode::Text { .. }
         | UiNode::Markdown { .. }
         | UiNode::LineChart { .. }
-        | UiNode::List { .. }
         | UiNode::Table { .. }
         | UiNode::TextInput { .. }
         | UiNode::Toggle { .. }

@@ -450,6 +450,38 @@ object SelfwareCoreJni {
     @JvmStatic
     external fun nativeSetKvPrecisionJson(handle: Long, precisionStrUtf8: String): String?
 
+    /** Maps to `sw_mobile_list_default_app_scaffolds_json(...)`. */
+    @JvmStatic
+    external fun nativeListDefaultAppScaffoldsJson(handle: Long): String?
+
+    /** Live POSIX dlopen + ARM64 HWCAP + Vulkan + NNAPI runtime capability probe. */
+    @JvmStatic
+    external fun nativeProbeRuntimeLibrariesJson(): String?
+
+    /** Maps to `sw_mobile_install_default_app_scaffold_json(...)`. */
+    @JvmStatic
+    external fun nativeInstallDefaultAppScaffoldJson(
+        handle: Long,
+        scaffoldIdUtf8: String,
+        seedDemoData: Boolean
+    ): String?
+
+    /** Maps to `sw_mobile_evolve_default_app_pathway_json(...)`. */
+    @JvmStatic
+    external fun nativeEvolveDefaultAppPathwayJson(
+        handle: Long,
+        scaffoldIdUtf8: String,
+        pathwayIdUtf8: String
+    ): String?
+
+    /** Maps to `sw_mobile_edit_micro_app_direct_json(handle, app_id, patch_json)`. */
+    @JvmStatic
+    external fun nativeEditMicroAppDirectJson(
+        handle: Long,
+        appIdUtf8: String,
+        patchJsonUtf8: String
+    ): String?
+
     /** Maps to `sw_mobile_destroy(SwMobileHandle* handle)`. */
     @JvmStatic
     external fun nativeDestroy(handle: Long)
@@ -1442,6 +1474,43 @@ class SelfwareSubstrateClient(
     /** Typed runtime KV-cache precision override (`Auto`, `TurboQuantK3V2`, `RotatedQ4_0`, etc.). */
     fun setKvPrecision(precision: String): SetKvPrecisionResponse =
         SelfwareJsonParser.parseSetKvPrecisionResponse(setKvPrecisionJson(precision).toString())
+
+    /** List all 10 built-in default iOS/Android replacement Micro-App scaffolds and 30 pathways. */
+    fun listDefaultAppScaffoldsJson(): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeListDefaultAppScaffoldsJson(h)
+            ?: error("sw_mobile_list_default_app_scaffolds_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Install a built-in v1 default phone app scaffold into the encrypted vault. */
+    fun installDefaultAppScaffoldJson(
+        scaffoldId: String,
+        seedDemoData: Boolean = true
+    ): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeInstallDefaultAppScaffoldJson(h, scaffoldId, seedDemoData)
+            ?: error("sw_mobile_install_default_app_scaffold_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Evolve an installed default phone app scaffold along one of its composable pathways. */
+    fun evolveDefaultAppPathwayJson(
+        scaffoldId: String,
+        pathwayId: String
+    ): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeEvolveDefaultAppPathwayJson(h, scaffoldId, pathwayId)
+            ?: error("sw_mobile_evolve_default_app_pathway_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Apply a structured direct in-place user edit patch (`DirectAppEditPatch` JSON) to any installed micro-app. */
+    fun editMicroAppDirectJson(
+        appId: String,
+        patchJson: String
+    ): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeEditMicroAppDirectJson(h, appId, patchJson)
+            ?: error("sw_mobile_edit_micro_app_direct_json returned null")
+        JSONObject(raw)
+    }
 
     override fun close() {
         lock.withLock {

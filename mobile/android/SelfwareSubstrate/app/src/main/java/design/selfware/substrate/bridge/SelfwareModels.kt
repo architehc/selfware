@@ -36,7 +36,7 @@ object HexColor {
 /** Honest inference path identifier reported by `sw_mobile_voice_command`. */
 enum class InferenceMode(val wireValue: String, val displayLabel: String) {
     NEURAL_LIVE("neural_live", "Neural Live (FunctionGemma + LFM3)"),
-    OFFLINE_DETERMINISTIC("offline_deterministic", "Offline Deterministic");
+    OFFLINE_DETERMINISTIC("deterministic_fallback", "Offline Deterministic");
 
     companion object {
         fun fromWire(raw: String?): InferenceMode = when (raw?.trim()?.lowercase(Locale.US)) {
@@ -83,7 +83,34 @@ enum class KvPrecision(val wireValue: Byte, val label: String) {
     ROTATED_Q4K2V(4, "RotatedQ4K2V (4-bit K / 2-bit V)"),
     TURBOQUANT_K3V2(5, "TurboQuantK3V2 (3.5-bit QJL K / 2.25-bit V)"),
     ROTATED_Q2_0(6, "RotatedQ2_0 (2.25-bit FWHT)"),
-    GSQ_Q4_0(7, "GsqQ4_0 (3.05x GSQ 4-bit + FP16 salient)");
+    GSQ_Q4_0(7, "GsqQ4_0 (3.05x GSQ 4-bit + FP16 salient)"),
+    F32(8, "F32 (32-bit uncompressed)");
+
+    val blockDescriptor: String
+        get() = when (this) {
+            AUTO -> "adaptive"
+            ROTATED_Q4_0 -> "18B / 32-elem FWHT"
+            GSQ_Q4_0 -> "GSQ 4-bit + FP16 salient"
+            Q8_0 -> "34B / 32-elem Q8_0"
+            F16 -> "2B / elem F16"
+            F32 -> "4B / elem F32"
+            ROTATED_Q4K2V -> "4-bit K / 2-bit V FWHT"
+            TURBOQUANT_K3V2 -> "3.5-bit QJL K / 2.25-bit V"
+            ROTATED_Q2_0 -> "2.25-bit FWHT"
+        }
+
+    val shortBadgeLabel: String
+        get() = when (this) {
+            AUTO -> "AUTO ADAPTIVE KV"
+            ROTATED_Q4_0 -> "4-BIT FWHT ACTIVE"
+            GSQ_Q4_0 -> "GSQ 4-BIT ACTIVE"
+            Q8_0 -> "8-BIT Q8_0 ACTIVE"
+            F16 -> "16-BIT F16 ACTIVE"
+            F32 -> "32-BIT F32 ACTIVE"
+            ROTATED_Q4K2V -> "4B-K / 2B-V ACTIVE"
+            TURBOQUANT_K3V2 -> "TURBOQUANT K3V2"
+            ROTATED_Q2_0 -> "2.25-BIT FWHT"
+        }
 
     companion object {
         fun fromWire(value: Int): KvPrecision =
@@ -91,12 +118,13 @@ enum class KvPrecision(val wireValue: Byte, val label: String) {
 
         fun fromJsonAny(raw: Any?): KvPrecision = when (raw) {
             is Number -> fromWire(raw.toInt())
-            is String -> when (raw.lowercase()) {
+            is String -> when (raw.trim().lowercase(Locale.US)) {
                 "auto" -> AUTO
-                "gsqq4_0", "gsq_q4_0", "gsq-q4-0", "gsq" -> GSQ_Q4_0
-                "rotatedq4_0", "rotated_q4_0", "q4_0" -> ROTATED_Q4_0
-                "q8_0", "q8" -> Q8_0
-                "f16", "fp16" -> F16
+                "gsqq4_0", "gsq_q4_0", "gsq-q4-0", "gsq", "q4_gsq", "q4_salient" -> GSQ_Q4_0
+                "rotatedq4_0", "rotated_q4_0", "q4_0", "q4_rot", "q4" -> ROTATED_Q4_0
+                "q8_0", "q8", "int8" -> Q8_0
+                "f16", "fp16", "float16" -> F16
+                "f32", "fp32", "float32" -> F32
                 "rotatedq4k2v", "rotated_q4k2v", "q4k2v", "k4v2", "tq" -> ROTATED_Q4K2V
                 "turboquantk3v2", "turboquant_k3v2", "turboquant", "tq32", "k3v2", "qjl" -> TURBOQUANT_K3V2
                 "rotatedq2_0", "rotated_q2_0", "q2_0", "q2_rot", "tq2" -> ROTATED_Q2_0
@@ -301,6 +329,10 @@ data class UiNode(
     val valueKey: String? = null,
     val unit: String? = null,
     val delta: String? = null,
+    val trendKey: String? = null,
+    val style: String? = null,
+    val multiline: Boolean? = null,
+    val maxPoints: Int? = null,
     val placeholder: String? = null,
     val stateKey: String? = null,
     val collection: String? = null,
@@ -421,6 +453,96 @@ data class ClarificationPromptModel(
     val dismissible: Boolean = true
 )
 
+/** All 3 canonical `SwlTrigger` discriminants matching Rust `micro_app::CANONICAL_SWL_TRIGGER_TYPES`. */
+enum class SwlTriggerKind(val wireName: String) {
+    VOICE_PHRASE("VoicePhrase"),
+    BUTTON_TAP("ButtonTap"),
+    DAILY_REMINDER("DailyReminder");
+}
+
+/** All 10 canonical local-only `SwlAction` discriminants matching Rust `micro_app::CANONICAL_SWL_ACTION_TYPES`. */
+enum class SwlActionKind(val wireName: String) {
+    APPEND_RECORD("AppendRecord"),
+    UPDATE_RECORD("UpdateRecord"),
+    DELETE_RECORD("DeleteRecord"),
+    TOGGLE_RECORD_FIELD("ToggleRecordField"),
+    INCREMENT_FIELD("IncrementField"),
+    SET_STATE_VALUE("SetStateValue"),
+    COMPUTE_SUMMARY("ComputeSummary"),
+    SPEAK_TEXT("SpeakText"),
+    EXPORT_LOCAL_FILE("ExportLocalFile"),
+    INVOKE_PERIPHERAL("InvokePeripheral");
+}
+
+/** All 8 canonical `SummaryOp` variants (7 scalar + `percent_of_goal`). */
+enum class SummaryOpKind(val wireName: String) {
+    COUNT("count"),
+    SUM("sum"),
+    AVERAGE("average"),
+    MIN("min"),
+    MAX("max"),
+    LATEST("latest"),
+    STREAK("streak"),
+    PERCENT_OF_GOAL("percent_of_goal");
+}
+
+/** All 3 canonical `ExportFormat` wire values matching Rust `micro_app::CANONICAL_EXPORT_FORMATS`. */
+enum class ExportFormatKind(val wireName: String) {
+    JSON("json"),
+    CSV("csv"),
+    MARKDOWN("markdown");
+}
+
+/** All 6 canonical `GuardrailCheck` discriminants matching Rust `micro_app::CANONICAL_GUARDRAIL_CHECK_TYPES`. */
+enum class GuardrailCheckKind(val wireName: String) {
+    REQUIRE_NON_EMPTY_FIELD("RequireNonEmptyField"),
+    MAX_FIELD_LENGTH("MaxFieldLength"),
+    NUMERIC_RANGE("NumericRange"),
+    FORBID_NETWORK_EGRESS("ForbidNetworkEgress"),
+    REQUIRE_LOCAL_STORAGE_ONLY("RequireLocalStorageOnly"),
+    MAX_RECORDS_PER_COLLECTION("MaxRecordsPerCollection");
+}
+
+/** All 3 canonical `DeviceCapabilityTier` wire values. */
+enum class DeviceCapabilityTierKind(val wireName: String) {
+    TIER0_CONSTRAINED_4GB("tier0_constrained_4gb"),
+    TIER1_BALANCED_8GB("tier1_balanced_8gb"),
+    TIER2_FLAGSHIP_12GB_PLUS("tier2_flagship_12gb_plus");
+}
+
+/** All 12 canonical `PeripheralInterface` wire values. */
+enum class PeripheralInterfaceKind(val wireName: String) {
+    AUDIO_MIC("audio_mic"),
+    AUDIO_SPEAKER("audio_speaker"),
+    CAMERA_OPTICAL("camera_optical"),
+    BLE_GATT("ble_gatt"),
+    NFC_NDEF("nfc_ndef"),
+    USB_HOST("usb_host"),
+    IMU_MOTION("imu_motion"),
+    ENVIRONMENT_SENSORS("environment_sensors"),
+    LOCAL_GNSS("local_gnss"),
+    HAPTICS("haptics"),
+    BIOMETRIC_HSM("biometric_hsm"),
+    SYSTEM_TELEMETRY("system_telemetry");
+}
+
+/** All 5 canonical `AmbiguityDomain` wire values. */
+enum class AmbiguityDomainKind(val wireName: String) {
+    CURRENCY("currency"),
+    MEASUREMENT_UNIT("measurement_unit"),
+    TIME_WINDOW("time_window"),
+    RELATIVE_VS_ABSOLUTE("relative_vs_absolute"),
+    ASSET_TICKER("asset_ticker");
+}
+
+/** Decoded summary of a Micro-App's declarative `swl_workflow` block. */
+data class SwlMobileWorkflowModel(
+    val name: String,
+    val triggerTypes: List<String> = emptyList(),
+    val actionTypes: List<String> = emptyList(),
+    val guardrailTypes: List<String> = emptyList()
+)
+
 /** Complete declarative Micro-App bundle decrypted from AES-256-GCM vault. */
 data class MicroAppBundle(
     val appId: String,
@@ -434,7 +556,10 @@ data class MicroAppBundle(
     val accentHex: String? = null,
     val renderedState: RenderedAppState? = null,
     val layoutTemplate: AppLayoutTemplate? = null,
-    val ambientCurve: AmbientCurveBackdropModel? = null
+    val ambientCurve: AmbientCurveBackdropModel? = null,
+    val swlWorkflow: SwlMobileWorkflowModel? = null,
+    val createdByModel: String? = null,
+    val kvPrecision: String? = null
 ) {
     val canRollback: Boolean
         get() = previousVersions.isNotEmpty() || version > 1
@@ -1392,6 +1517,41 @@ object SelfwareJsonParser {
         val ambientCurve = (obj.optJSONObject("ambient_curve") ?: obj.optJSONObject("ambientCurve"))
             ?.let { parseAmbientCurveObject(it) }
 
+        val swlWorkflow = (obj.optJSONObject("swl_workflow") ?: obj.optJSONObject("swlWorkflow"))
+            ?.let { wf ->
+                val wfName = wf.firstString("name") ?: "${appId}_workflow"
+                val triggers = buildList {
+                    wf.optJSONArray("triggers")?.let { arr ->
+                        for (i in 0 until arr.length()) {
+                            arr.optJSONObject(i)?.firstString("type")?.let { add(it) }
+                        }
+                    }
+                }
+                val actions = buildList {
+                    wf.optJSONArray("actions")?.let { arr ->
+                        for (i in 0 until arr.length()) {
+                            arr.optJSONObject(i)?.firstString("type")?.let { add(it) }
+                        }
+                    }
+                }
+                val guardrails = buildList {
+                    wf.optJSONArray("guardrails")?.let { arr ->
+                        for (i in 0 until arr.length()) {
+                            val gr = arr.optJSONObject(i) ?: continue
+                            val checkType = gr.optJSONObject("check")?.firstString("type")
+                                ?: gr.firstString("type")
+                            if (checkType != null) add(checkType)
+                        }
+                    }
+                }
+                SwlMobileWorkflowModel(
+                    name = wfName,
+                    triggerTypes = triggers,
+                    actionTypes = actions,
+                    guardrailTypes = guardrails
+                )
+            }
+
         return MicroAppBundle(
             appId = appId,
             name = name,
@@ -1404,7 +1564,10 @@ object SelfwareJsonParser {
             accentHex = obj.firstString("accent_hex", "accentHex") ?: renderedState?.accentHex,
             renderedState = renderedState,
             layoutTemplate = layoutTemplate,
-            ambientCurve = ambientCurve
+            ambientCurve = ambientCurve,
+            swlWorkflow = swlWorkflow,
+            createdByModel = obj.firstString("created_by_model", "createdByModel"),
+            kvPrecision = obj.firstString("kv_precision", "kvPrecision")
         )
     }
 
@@ -1580,7 +1743,6 @@ object SelfwareJsonParser {
         val rawValue = when {
             obj.has("value") && !obj.isNull("value") -> formatScalarValue(obj.opt("value"))
             obj.has("default_value") && !obj.isNull("default_value") -> formatScalarValue(obj.opt("default_value"))
-            valueKey != null -> valueKey
             else -> null
         }
         val duration = when {
@@ -1608,7 +1770,11 @@ object SelfwareJsonParser {
             value = rawValue,
             valueKey = valueKey,
             unit = obj.firstString("unit"),
-            delta = obj.firstString("delta", "trend_key"),
+            delta = obj.firstString("delta"),
+            trendKey = obj.firstString("trend_key", "trendKey"),
+            style = obj.firstString("style"),
+            multiline = obj.firstNullableBool("multiline"),
+            maxPoints = obj.firstNullableInt("max_points", "maxPoints"),
             placeholder = obj.firstString("placeholder"),
             stateKey = obj.firstString(
                 "field",
@@ -2122,6 +2288,10 @@ object SelfwareJsonParser {
 
     fun parseCapabilityPromptBudget(json: String): CapabilityPromptBudget {
         val root = JSONObject(json)
+        if (root.has("ok") && !root.optBoolean("ok", true)) {
+            val err = root.firstNonBlankString("error") ?: "capability prompt error"
+            throw IllegalArgumentException("sw_mobile_build_capability_prompt_json failed: $err")
+        }
         val src = root.optJSONObject("capability_prompt") ?: root
         return CapabilityPromptBudget(
             tier = src.firstNonBlankString("tier") ?: "tier1_balanced_8gb",

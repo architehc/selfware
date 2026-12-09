@@ -319,6 +319,25 @@ public struct SubstrateRendererView: View {
         "\(bundle.appId)-v\(bundle.version)"
     }
 
+    private var bundleSearchFilterFields: [String: [String]] {
+        var map: [String: [String]] = [:]
+        func walk(_ node: UiNode, depth: Int) {
+            guard depth < 24 else { return }
+            if node.kind == .searchBar, !node.filterFields.isEmpty {
+                let targetKey = node.collection ?? node.stateKey ?? "*"
+                map[targetKey] = node.filterFields
+            }
+            for child in node.children {
+                walk(child, depth: depth + 1)
+            }
+            for tab in node.tabs {
+                walk(tab.content, depth: depth + 1)
+            }
+        }
+        walk(bundle.ui, depth: 0)
+        return map
+    }
+
     private var inferenceBadgeLabel: String {
         guard inferenceMode == .neuralLive else {
             return "OFFLINE DETERMINISTIC"
@@ -375,6 +394,7 @@ public struct SubstrateRendererView: View {
                                             onVoicePrompt: onVoicePrompt
                                         )
                                         .withBundleAccentHex(effectiveAccentHex)
+                                        .withSearchFilterFields(bundleSearchFilterFields)
                                     }
                                 }
                                 .frame(width: masterWidth, alignment: .topLeading)
@@ -397,6 +417,7 @@ public struct SubstrateRendererView: View {
                                             onVoicePrompt: onVoicePrompt
                                         )
                                         .withBundleAccentHex(effectiveAccentHex)
+                                        .withSearchFilterFields(bundleSearchFilterFields)
                                     }
                                 }
                                 .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -418,6 +439,7 @@ public struct SubstrateRendererView: View {
                                 onVoicePrompt: onVoicePrompt
                             )
                             .withBundleAccentHex(effectiveAccentHex)
+                            .withSearchFilterFields(bundleSearchFilterFields)
                         }
                     }
                 }
@@ -507,6 +529,7 @@ public struct UiNodeView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.self) private var environment
     private var bundleAccentHex: String? = nil
+    private var searchFilterFields: [String: [String]] = [:]
 
     public init(
         node: UiNode,
@@ -631,8 +654,8 @@ public struct UiNodeView: View {
 
         case .text:
             Text(node.text ?? node.title ?? "")
-                .font(.body)
-                .foregroundStyle(SelfwarePalette.textPrimary)
+                .font(resolvedTextFont(node.style))
+                .foregroundStyle(resolvedTextColor(node.style))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityLabel(node.text ?? node.title ?? "")
 
@@ -646,7 +669,7 @@ public struct UiNodeView: View {
             SubstrateLineChartView(
                 title: node.title,
                 unit: node.unit,
-                points: resolvedChartPoints(maxCount: nil),
+                points: resolvedChartPoints(maxCount: node.maxPoints),
                 accentColor: accentColor,
                 accentInkColor: accentInkColor
             )
@@ -777,12 +800,39 @@ public struct UiNodeView: View {
             onVoicePrompt: onVoicePrompt
         )
         .withBundleAccentHex(bundleAccentHex)
+        .withSearchFilterFields(searchFilterFields)
     }
 
     internal func withBundleAccentHex(_ hex: String?) -> UiNodeView {
         var copy = self
         copy.bundleAccentHex = hex
         return copy
+    }
+
+    internal func withSearchFilterFields(_ map: [String: [String]]) -> UiNodeView {
+        var copy = self
+        copy.searchFilterFields = map
+        return copy
+    }
+
+    private func resolvedTextFont(_ style: String?) -> Font {
+        switch style?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "headline", "title":
+            return .headline
+        case "caption", "footnote":
+            return .caption
+        default:
+            return .body
+        }
+    }
+
+    private func resolvedTextColor(_ style: String?) -> Color {
+        switch style?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "caption", "footnote":
+            return SelfwarePalette.textSecondary
+        default:
+            return SelfwarePalette.textPrimary
+        }
     }
 
     private var resolvedAccentHexString: String? {
@@ -1026,7 +1076,7 @@ public struct UiNodeView: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         guard !query.isEmpty else { return records }
-        let fields = node.filterFields
+        let fields = searchFilterFields[key] ?? searchFilterFields["*"] ?? node.filterFields
         return records.filter { record in
             if !fields.isEmpty {
                 return fields.contains { field in
@@ -1168,12 +1218,23 @@ public struct UiNodeView: View {
             return node.value ?? "—"
         }()
 
+        let resolvedTrend: String? = {
+            if let tk = node.trendKey, !tk.isEmpty {
+                if let live = renderedState?.metrics[tk], !live.isEmpty { return live }
+                if let stateVal = renderedState?.stateValues[tk]?.stringValue, !stateVal.isEmpty { return stateVal }
+                if let local = appState[tk], !local.isEmpty { return local }
+            }
+            if let inline = node.delta, !inline.isEmpty {
+                return renderedState?.metrics[inline] ?? inline
+            }
+            return nil
+        }()
+
         let cleanUnit = SelfwareUnitFormatter.cleanUnit(node.unit)
         let formattedAccessibilityValue: String = {
             let base = SelfwareUnitFormatter.format(value: resolvedValue, unit: cleanUnit)
-            if let delta = node.delta, !delta.isEmpty {
-                let resolvedDelta = renderedState?.metrics[delta] ?? delta
-                return "\(base) \(resolvedDelta)"
+            if let trend = resolvedTrend {
+                return "\(base) \(trend)"
             }
             return base
         }()
@@ -1206,8 +1267,7 @@ public struct UiNodeView: View {
                     }
                 }
             }
-            if let delta = node.delta, !delta.isEmpty {
-                let resolvedDelta = renderedState?.metrics[delta] ?? delta
+            if let resolvedDelta = resolvedTrend {
                 Text(resolvedDelta)
                     .font(.caption.monospaced())
                     .foregroundStyle(
@@ -1388,10 +1448,18 @@ public struct UiNodeView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(SelfwarePalette.textSecondary)
             }
-            TextField(node.placeholder ?? "Enter value", text: binding)
-                .textFieldStyle(.roundedBorder)
-                .font(.body)
-                .accessibilityLabel(node.title ?? node.placeholder ?? "Text Input")
+            if node.multiline == true {
+                TextField(node.placeholder ?? "Enter value", text: binding, axis: .vertical)
+                    .lineLimit(3...6)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.body)
+                    .accessibilityLabel(node.title ?? node.placeholder ?? "Text Input")
+            } else {
+                TextField(node.placeholder ?? "Enter value", text: binding)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.body)
+                    .accessibilityLabel(node.title ?? node.placeholder ?? "Text Input")
+            }
         }
     }
 
@@ -1423,24 +1491,46 @@ public struct UiNodeView: View {
         .accessibilityLabel(node.title ?? "Toggle")
     }
 
+    @ViewBuilder
     private var buttonView: some View {
-        Button {
+        let styleKind = node.style?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "primary"
+        let actionBtn = Button {
             dispatchWithContext(actionId: node.action ?? node.id, inputs: typedInputsFromAppState())
         } label: {
             Text(node.title ?? node.text ?? "Run Action")
                 .font(.callout.weight(.semibold))
-                .foregroundStyle(prominentButtonForeground)
+                .foregroundStyle(
+                    styleKind == "secondary"
+                        ? borderedButtonInkColor
+                        : (styleKind == "destructive" ? Color.white : prominentButtonForeground)
+                )
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(prominentButtonTint)
         .accessibilityLabel(node.title ?? node.text ?? "Action Button")
+
+        switch styleKind {
+        case "secondary":
+            actionBtn
+                .buttonStyle(.bordered)
+                .tint(borderedButtonInkColor)
+        case "destructive":
+            actionBtn
+                .buttonStyle(.borderedProminent)
+                .tint(SelfwarePalette.statusBlocked)
+        default:
+            actionBtn
+                .buttonStyle(.borderedProminent)
+                .tint(prominentButtonTint)
+        }
     }
 
     private var voicePromptButtonView: some View {
         let prompt = node.prompt ?? node.text ?? node.title ?? "Modify this micro-app"
         return Button {
+            if let actionId = node.action, !actionId.isEmpty {
+                appState["voice_target_action_id"] = actionId
+            }
             onVoicePrompt(prompt)
         } label: {
             HStack(spacing: 8) {
@@ -1541,8 +1631,8 @@ public struct UiNodeView: View {
     private var sliderView: some View {
         let key = node.stateKey ?? node.id
         let minVal = node.minValue ?? 0.0
-        let maxVal = max(node.maxValue ?? 10.0, minVal + 1.0)
-        let stepVal = max(node.stepValue ?? 1.0, 0.01)
+        let maxVal = max(node.maxValue ?? 10.0, minVal + 1e-6)
+        let stepVal = max(node.stepValue ?? 1.0, 1e-6)
         let initialVal = Double(node.value ?? "") ?? renderedState?.stateValues[key]?.doubleValue ?? minVal
 
         let currentBinding = Binding<Double>(
@@ -1674,9 +1764,9 @@ public struct UiNodeView: View {
 
     private var numberInputView: some View {
         let key = node.stateKey ?? node.id
-        let minVal = node.minValue ?? 0.0
-        let maxVal = max(node.maxValue ?? 9999.0, minVal)
-        let stepVal = max(node.stepValue ?? 1.0, 0.01)
+        let optMin = node.minValue
+        let optMax = node.maxValue
+        let stepVal = max(node.stepValue ?? 1.0, 1e-6)
 
         let textBinding = Binding<String>(
             get: { appState[key] ?? renderedState?.stateValues[key]?.stringValue ?? node.value ?? "" },
@@ -1684,9 +1774,11 @@ public struct UiNodeView: View {
         )
 
         func nudge(_ delta: Double) {
-            let current = Double(textBinding.wrappedValue) ?? minVal
-            let clamped = min(max(current + delta, minVal), maxVal)
-            textBinding.wrappedValue = formatCompactNumber(clamped)
+            let current = Double(textBinding.wrappedValue) ?? (optMin ?? 0.0)
+            var next = current + delta
+            if let lo = optMin { next = max(next, lo) }
+            if let hi = optMax { next = min(next, hi) }
+            textBinding.wrappedValue = formatCompactNumber(next)
         }
 
         return VStack(alignment: .leading, spacing: 6) {
@@ -1779,7 +1871,7 @@ public struct UiNodeView: View {
 
     private var datePickerView: some View {
         let key = node.stateKey ?? node.id
-        let includeTime = node.includeTime ?? true
+        let includeTime = node.includeTime ?? false
         let binding = Binding<Date>(
             get: {
                 if let raw = appState[key] ?? renderedState?.stateValues[key]?.stringValue,
@@ -2326,6 +2418,8 @@ private struct SubstrateTimerView: View {
                     Text(formattedTime)
                         .font(.title.monospaced().weight(.bold))
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                         .foregroundStyle(remainingSeconds == 0 ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.textPrimary)
                 }
                 Spacer()
@@ -2389,6 +2483,12 @@ private struct SubstrateTimerView: View {
     }
 
     private var formattedTime: String {
+        if remainingSeconds >= 3600 {
+            let hours = remainingSeconds / 3600
+            let minutes = (remainingSeconds % 3600) / 60
+            let seconds = remainingSeconds % 60
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
         let minutes = remainingSeconds / 60
         let seconds = remainingSeconds % 60
         return String(format: "%02d:%02d", minutes, seconds)
