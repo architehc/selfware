@@ -680,6 +680,7 @@ data class LoadedModelsReport(
 data class VoiceCommandResult(
     val ok: Boolean,
     val inferenceMode: InferenceMode,
+    val routerInferenceMode: InferenceMode = inferenceMode,
     val toolName: String,
     val spokenReply: String,
     val activeAppId: String? = null,
@@ -2044,9 +2045,14 @@ object SelfwareJsonParser {
             ?: builderTelemetry?.firstNullableLong("peak_rss_mb", "peakRssMb")
             ?: routerTelemetry?.firstNullableLong("peak_rss_mb", "peakRssMb")
 
+        val overallMode = InferenceMode.fromWire(obj.firstString("inference_mode", "inferenceMode"))
+        val routerModeRaw = routerTelemetry?.firstNonBlankString("inference_mode", "inferenceMode")
+        val routerMode = if (routerModeRaw != null) InferenceMode.fromWire(routerModeRaw) else overallMode
+
         return VoiceCommandResult(
             ok = obj.optBoolean("ok", false),
-            inferenceMode = InferenceMode.fromWire(obj.firstString("inference_mode", "inferenceMode")),
+            inferenceMode = overallMode,
+            routerInferenceMode = routerMode,
             toolName = obj.firstString("tool_name", "toolName", "tool") ?: "",
             spokenReply = obj.firstString("spoken_reply", "spokenReply") ?: "",
             activeAppId = obj.firstString("active_app_id", "activeAppId") ?: bundle?.appId ?: renderedState?.appId,

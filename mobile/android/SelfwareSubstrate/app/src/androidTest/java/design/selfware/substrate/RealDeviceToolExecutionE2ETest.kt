@@ -6,6 +6,7 @@ import android.os.Process
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import design.selfware.substrate.bridge.InferenceMode
 import design.selfware.substrate.bridge.KvPrecision
 import design.selfware.substrate.bridge.PrivacyMode
 import design.selfware.substrate.bridge.SelfwareSubstrateClient
@@ -354,7 +355,77 @@ class RealDeviceToolExecutionE2ETest {
                 assertTrue("OpenCL 1024f GPU compute smoke MUST pass when platform available: $clObj", clObj.optBoolean("passed"))
             }
             if (vkObj.optBoolean("available")) {
-                assertTrue("Vulkan 10-kernel SPIR-V GPU parity MUST pass on real GPU: $vkObj", vkObj.optBoolean("passed"))
+                assertTrue("Vulkan SPIR-V GPU parity MUST pass on real GPU: $vkObj", vkObj.optBoolean("passed"))
+            }
+
+            // 13B. Optional Live Bundled 158 MiB FunctionGemma-270M v3 GGUF Neural Routing E2E
+            //      Activates automatically when `assets/models/functiongemma-270m-it-bundled.gguf`
+            //      is staged in the test APK (cleanly skipped in lightweight git/CI builds).
+            val assetModels = runCatching { ctx.assets.list("models")?.toList().orEmpty() }.getOrDefault(emptyList())
+            if (assetModels.contains("functiongemma-270m-it-bundled.gguf")) {
+                val tStage = System.nanoTime()
+                val dstGguf = File(modelsDir, "functiongemma-270m-it-bundled.gguf")
+                ctx.assets.open("models/functiongemma-270m-it-bundled.gguf").use { inp ->
+                    dstGguf.outputStream().use { out -> inp.copyTo(out, bufferSize = 256 * 1024) }
+                }
+                val loadReport = client.loadModels(modelsDir)
+                val loadMs = (System.nanoTime() - tStage) / 1_000_000.0
+                val shaOk = loadReport.verifiedModels.any { it.sha256Verified }
+                val routerReadyOrSwap = loadReport.routerReady || loadReport.memoryMode == "single_resident_swap"
+                assertTrue("Bundled v3 GGUF must pass SHA-256 & prepare router: $loadReport", loadReport.ok && routerReadyOrSwap && shaOk)
+
+                // Ensure default_reminders_nfc has Pathway C (`export_tasks_csv` ExportLocalFile) installed
+                // so live FunctionGemma v3 Turn 4 executes an actual local CSV export on disk with 0 B egress.
+                val remExportEvolved = client.evolveDefaultAppPathwayJson("default_reminders_nfc", "family_handoff_pack")
+                assertTrue("Evolving family_handoff_pack on default_reminders_nfc must succeed: $remExportEvolved", remExportEvolved.optBoolean("ok"))
+
+                val neuralProbes = listOf(
+                    Triple("Switch layout to tracker_log and change accent color to emerald #059669", "default_reminders_nfc", "edit_micro_app_direct"),
+                    Triple("Show my privacy ledger and verify 0 bytes cloud egress", null, "check_privacy_ledger"),
+                    Triple("Create an offline espresso shot dial-in tracker with grind and yield log", null, "create_micro_app"),
+                    Triple("Export all records from default_reminders_nfc locally with zero cloud upload", "default_reminders_nfc", "run_micro_app_action")
+                )
+                val turnsArr = JSONArray()
+                var liveTurns = 0
+                var hits = 0
+                for ((prompt, activeId, expectedTool) in neuralProbes) {
+                    val tTurn = System.nanoTime()
+                    val res = client.voiceCommand(transcript = prompt, activeAppId = activeId)
+                    val turnMs = (System.nanoTime() - tTurn) / 1_000_000.0
+                    val isLive = res.routerInferenceMode == InferenceMode.NEURAL_LIVE
+                    val matched = res.toolName == expectedTool
+                    if (isLive) liveTurns += 1
+                    if (isLive && matched) hits += 1
+                    turnsArr.put(
+                        JSONObject()
+                            .put("expected_tool", expectedTool)
+                            .put("pred_tool", res.toolName)
+                            .put("inference_mode", res.inferenceMode.name)
+                            .put("router_inference_mode", res.routerInferenceMode.name)
+                            .put("tool_match", matched)
+                            .put("elapsed_ms", Math.round(turnMs * 10.0) / 10.0)
+                            .put("reused_prefix_tokens", res.reusedPrefixTokens)
+                            .put("generated_tokens", res.generatedTokens)
+                    )
+                }
+                val postBench = client.benchmarkLiveInferenceJson("turboquant_k3v2", 512)
+                val postMem = postBench.optJSONObject("memory_endurance") ?: JSONObject()
+                val neuralObj = JSONObject()
+                    .put("pass", liveTurns == neuralProbes.size && hits >= 3)
+                    .put("sha256_verified", shaOk)
+                    .put("memory_mode", loadReport.memoryMode)
+                    .put("router_ready_at_load", loadReport.routerReady)
+                    .put("load_ms", Math.round(loadMs * 10.0) / 10.0)
+                    .put("neural_live_turns", liveTurns)
+                    .put("tool_hits", hits)
+                    .put("total_turns", neuralProbes.size)
+                    .put("post_load_rss_mb", postMem.optDouble("rss_after_mb", -1.0))
+                    .put("post_load_avail_mb", postMem.optDouble("avail_after_mb", -1.0))
+                    .put("turns", turnsArr)
+                suites.put("14_live_bundled_functiongemma_v3_neural", neuralObj)
+                Log.i(TAG, "SELFWARE_V3_NEURAL_LIVE:$neuralObj")
+                assertEquals("All bundled FunctionGemma v3 turns must execute in NEURAL_LIVE mode: $neuralObj", neuralProbes.size, liveTurns)
+                assertTrue("Bundled FunctionGemma v3 live neural routing accuracy >= 3/4: $neuralObj", hits >= 3)
             }
 
             // 14. Strict Air-Gap 0 B Cloud Ledger + 0 B Kernel UID TX Delta (verified LAST after GPU/KV endurance!)

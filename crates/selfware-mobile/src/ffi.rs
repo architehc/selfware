@@ -263,20 +263,25 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
                 let parity_selftest = if hw_avail {
                     #[cfg(unix)]
                     {
-                        static VULKAN_PARITY_ONCE: std::sync::OnceLock<Result<bool, String>> =
-                            std::sync::OnceLock::new();
+                        static VULKAN_PARITY_ONCE: std::sync::OnceLock<
+                            Result<(bool, crate::engine::VulkanParityReport), String>,
+                        > = std::sync::OnceLock::new();
                         match VULKAN_PARITY_ONCE.get_or_init(|| {
                             VulkanComputeBackend::try_new()
                                 .and_then(|vk| {
                                     let sg = vk.device_info().should_use_subgroups();
-                                    crate::engine::verify_vulkan_backend_cpu_parity(&vk)?;
-                                    Ok(sg)
+                                    let rep =
+                                        crate::engine::verify_vulkan_backend_cpu_parity_detailed(
+                                            &vk,
+                                        )?;
+                                    Ok((sg, rep))
                                 })
                                 .map_err(|err| err.to_string())
                         }) {
-                            Ok(sg) => json!({
+                            Ok((sg, rep)) => json!({
                                 "ok": true,
-                                "kernels_verified": 19,
+                                "kernels_verified": rep.kernels_verified,
+                                "guarded_qtypes": rep.guarded_qtypes,
                                 "subgroups_enabled": sg,
                             }),
                             Err(err) => json!({ "ok": false, "error": err }),
@@ -5082,8 +5087,8 @@ pub unsafe extern "C" fn sw_mobile_benchmark_live_inference_json(
             match VulkanComputeBackend::new_on_device(0) {
                 Ok(vk) => {
                     let info = vk.device_info().clone();
-                    match crate::engine::verify_vulkan_backend_cpu_parity(&vk) {
-                        Ok(()) => {
+                    match crate::engine::verify_vulkan_backend_cpu_parity_detailed(&vk) {
+                        Ok(rep) => {
                             let ms = t0.elapsed().as_secs_f64() * 1000.0;
                             json!({
                                 "available": true,
@@ -5091,7 +5096,8 @@ pub unsafe extern "C" fn sw_mobile_benchmark_live_inference_json(
                                 "device_name": info.name,
                                 "vendor_family": format!("{:?}", info.vendor_family),
                                 "api_version": format!("{}.{}.{}", info.api_version.0, info.api_version.1, info.api_version.2),
-                                "kernels_verified": 10,
+                                "kernels_verified": rep.kernels_verified,
+                                "guarded_qtypes": rep.guarded_qtypes,
                                 "elapsed_ms": (ms * 100.0).round() / 100.0,
                             })
                         }
@@ -5101,9 +5107,9 @@ pub unsafe extern "C" fn sw_mobile_benchmark_live_inference_json(
                             let t_fb = Instant::now();
                             match VulkanComputeBackend::new_on_device_with_subgroups(0, false)
                                 .and_then(|vk_fb| {
-                                    crate::engine::verify_vulkan_backend_cpu_parity(&vk_fb)
+                                    crate::engine::verify_vulkan_backend_cpu_parity_detailed(&vk_fb)
                                 }) {
-                                Ok(()) => {
+                                Ok(rep) => {
                                     let fb_ms = t_fb.elapsed().as_secs_f64() * 1000.0;
                                     json!({
                                         "available": true,
@@ -5113,7 +5119,8 @@ pub unsafe extern "C" fn sw_mobile_benchmark_live_inference_json(
                                         "device_name": info.name,
                                         "vendor_family": format!("{:?}", info.vendor_family),
                                         "api_version": format!("{}.{}.{}", info.api_version.0, info.api_version.1, info.api_version.2),
-                                        "kernels_verified": 10,
+                                        "kernels_verified": rep.kernels_verified,
+                                        "guarded_qtypes": rep.guarded_qtypes,
                                         "elapsed_ms": (fb_ms * 100.0).round() / 100.0,
                                     })
                                 }
@@ -5127,6 +5134,7 @@ pub unsafe extern "C" fn sw_mobile_benchmark_live_inference_json(
                                         "vendor_family": format!("{:?}", info.vendor_family),
                                         "api_version": format!("{}.{}.{}", info.api_version.0, info.api_version.1, info.api_version.2),
                                         "kernels_verified": 0,
+                                        "guarded_qtypes": info.guarded_qtypes().iter().map(|q| q.name()).collect::<Vec<_>>(),
                                         "elapsed_ms": (ms * 100.0).round() / 100.0,
                                         "error": first_err.to_string(),
                                         "fallback_error": fb_err.to_string(),

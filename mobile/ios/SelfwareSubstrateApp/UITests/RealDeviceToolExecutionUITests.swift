@@ -14,7 +14,7 @@ final class RealDeviceToolExecutionUITests: XCTestCase {
         let passedBadge = app.staticTexts["tool_verify_passed"]
         let failedBadge = app.staticTexts["tool_verify_failed"]
         let start = Date()
-        while Date().timeIntervalSince(start) < 40 {
+        while Date().timeIntervalSince(start) < 180 {
             if passedBadge.exists || failedBadge.exists {
                 break
             }

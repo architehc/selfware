@@ -3050,6 +3050,7 @@ pub struct NativeGemma3Engine {
     kv_cache: KvCache,
     cached_prompt_tokens: Vec<u32>,
     cached_prefix_checkpoint: Option<Gemma3PrefixCheckpoint>,
+    pinned_prefix_checkpoint: Option<Gemma3PrefixCheckpoint>,
     token_cache: IncrementalTokenState,
     inv_freq_global: Vec<f64>,
     inv_freq_local: Vec<f64>,
@@ -3521,6 +3522,7 @@ impl NativeGemma3Engine {
             kv_cache,
             cached_prompt_tokens: Vec::new(),
             cached_prefix_checkpoint: None,
+            pinned_prefix_checkpoint: None,
             token_cache: IncrementalTokenState::default(),
             inv_freq_global,
             inv_freq_local,
@@ -3631,7 +3633,50 @@ impl NativeGemma3Engine {
         }
         self.cached_prompt_tokens.clear();
         self.cached_prefix_checkpoint = None;
+        self.pinned_prefix_checkpoint = None;
         self.token_cache.clear();
+    }
+
+    /// Pin a reusable KV-cache checkpoint at a shared static prefix boundary
+    /// (for example, a `<developer>` + tool-declarations header shared across
+    /// distinct user voice turns).
+    ///
+    /// On sliding-window Gemma 3 models (`sliding_window < prompt_len`),
+    /// autoregressive decode wraps the SWA ring past the shared prefix boundary;
+    /// keeping a pinned SWA checkpoint at `prefix_prompt` lets every subsequent
+    /// distinct turn restore the shared prefix in sub-millisecond time instead
+    /// of cold-prefilling the entire tool schema from token 0.
+    ///
+    /// Returns the number of pinned prefix tokens (`0` if `prefix_prompt` is
+    /// empty or exceeds `max_context - 1`).
+    pub fn pin_prefix_checkpoint(&mut self, prefix_prompt: &str) -> Result<usize> {
+        let (prefix_ids, state, _) = self.tokenizer.encode_incremental(prefix_prompt, None);
+        if prefix_ids.is_empty() || prefix_ids.len() >= self.config.max_context {
+            return Ok(0);
+        }
+        let hash = KvPrefixCheckpoint::hash_token_ids(&prefix_ids);
+        if self
+            .pinned_prefix_checkpoint
+            .as_ref()
+            .is_some_and(|ckpt| ckpt.seq_len() == prefix_ids.len() && ckpt.token_hash() == hash)
+            && self.cached_prompt_tokens.len() == self.live_seq_len()
+            && self.cached_prompt_tokens.len() >= prefix_ids.len()
+            && self.cached_prompt_tokens[..prefix_ids.len()] == prefix_ids[..]
+        {
+            return Ok(prefix_ids.len());
+        }
+        self.reset_kv();
+        if let Err(err) = self.prefill_tokens_with_logits_copy(&prefix_ids, 0, false, false) {
+            self.reset_kv();
+            return Err(err);
+        }
+        self.cached_prompt_tokens = prefix_ids.clone();
+        self.token_cache = state;
+        debug_assert_eq!(self.cached_prompt_tokens.len(), self.live_seq_len());
+        if self.kv_cache.min_swa_window().is_some() {
+            self.pinned_prefix_checkpoint = self.capture_prefix_checkpoint(hash);
+        }
+        Ok(prefix_ids.len())
     }
 
     /// Clear all KV caches before starting a fresh sequence (alias for [`Self::reset_kv`]).
@@ -3697,6 +3742,7 @@ impl NativeGemma3Engine {
     pub fn forward_logits(&mut self, token_id: u32, pos: usize) -> Result<&[f32]> {
         self.cached_prompt_tokens.clear();
         self.cached_prefix_checkpoint = None;
+        self.pinned_prefix_checkpoint = None;
         self.token_cache.clear();
         if pos == 0 {
             self.kv_cache.clear();
@@ -5620,20 +5666,30 @@ impl NativeGemma3Engine {
                 {
                     self.cached_prefix_checkpoint = None;
                 }
+                if self
+                    .pinned_prefix_checkpoint
+                    .as_ref()
+                    .is_some_and(|c| c.seq_len() > max_reuse)
+                {
+                    self.pinned_prefix_checkpoint = None;
+                }
                 max_reuse
             } else if max_reuse > 0 {
-                let matching_ckpt = self.cached_prefix_checkpoint.as_ref().and_then(|ckpt| {
+                let matching_ckpt = [
+                    self.cached_prefix_checkpoint.as_ref(),
+                    self.pinned_prefix_checkpoint.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|ckpt| {
                     let c_len = ckpt.seq_len();
-                    if c_len > 0
+                    c_len > 0
                         && c_len <= max_reuse
                         && ckpt.token_hash()
                             == KvPrefixCheckpoint::hash_token_ids(&prompt_ids[..c_len])
-                    {
-                        Some(ckpt.clone())
-                    } else {
-                        None
-                    }
-                });
+                })
+                .max_by_key(|ckpt| ckpt.seq_len())
+                .cloned();
                 if let Some(ckpt) = matching_ckpt {
                     match self.restore_prefix_checkpoint(&ckpt) {
                         Ok(()) => {
@@ -6918,6 +6974,72 @@ mod tests {
         assert_eq!(engine.cached_prefix_len(), 0);
         assert!(engine.cached_prompt_tokens.is_empty());
         assert!(engine.cached_prefix_checkpoint.is_none());
+        assert!(engine.pinned_prefix_checkpoint.is_none());
+
+        // Pin a shared static prefix (longer than SWA window) and verify two
+        // completely distinct user turns reuse the pinned prefix bit-exact vs cold runs!
+        let static_prefix = "abcdefghijkl";
+        let pinned_len = engine
+            .pin_prefix_checkpoint(static_prefix)
+            .expect("pin static prefix");
+        assert_eq!(pinned_len, 13);
+        assert!(engine.pinned_prefix_checkpoint.is_some());
+
+        let turn_a = "abcdefghijklmno";
+        let (warm_a, reuse_a) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            turn_a,
+            6,
+            0.0,
+            40,
+            0.95,
+            42,
+            &mut nop,
+        )
+        .expect("Turn A after pin");
+        assert_eq!(
+            reuse_a, 13,
+            "Turn A must continue directly from pinned prefix"
+        );
+
+        // Turn B diverges immediately after `static_prefix` (shorter than Turn A's prompt!)
+        // — previously missed `cached_prefix_checkpoint` and cold-prefilled from 0!
+        let turn_b = "abcdefghijklpqr";
+        let (warm_b2, reuse_b2) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            turn_b,
+            6,
+            0.0,
+            40,
+            0.95,
+            42,
+            &mut nop,
+        )
+        .expect("Turn B distinct branch after SWA wrap");
+        assert_eq!(
+            reuse_b2, 13,
+            "Distinct Turn B must restore pinned SWA prefix checkpoint bit-exact"
+        );
+
+        engine.reset_kv();
+        let (cold_b2, cold_reuse_b2) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            turn_b,
+            6,
+            0.0,
+            40,
+            0.95,
+            42,
+            &mut nop,
+        )
+        .expect("Cold Turn B reference");
+        assert_eq!(cold_reuse_b2, 0);
+        assert_eq!(
+            warm_b2.token_ids, cold_b2.token_ids,
+            "Pinned SWA prefix restore must produce 100% bit-exact tokens vs cold run"
+        );
+        assert_eq!(warm_b2.text, cold_b2.text);
+        let _ = warm_a;
     }
 
     #[test]

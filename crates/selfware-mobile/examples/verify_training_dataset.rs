@@ -121,6 +121,8 @@ fn main() {
     let manifest_raw = fs::read_to_string(dir.join("dataset_manifest.json"))
         .expect("failed to read dataset_manifest.json");
     let manifest: Value = serde_json::from_str(&manifest_raw).expect("invalid manifest JSON");
+    let is_router_v3 =
+        manifest["schema_version"].as_str() == Some("selfware-functiongemma-router-sft-v3");
     let ood_apps: HashSet<String> = manifest["strictly_heldout_ood_apps"]
         .as_array()
         .map(|arr| {
@@ -132,7 +134,9 @@ fn main() {
 
     let mut total_checked: usize = 0;
     let mut router_passed: usize = 0;
+    let mut router_multiturn_passed: usize = 0;
     let mut router_injection_passed: usize = 0;
+    let mut router_layout_lock_passed: usize = 0;
     let mut builder_create_passed: usize = 0;
     let mut builder_edit_passed: usize = 0;
     let mut builder_edit_turn2_passed: usize = 0;
@@ -147,9 +151,10 @@ fn main() {
     let mut errors: Vec<String> = Vec::new();
 
     // 1. Verify all Track R splits + zero cross-split prompt leakage + zero OOD app leakage
+    let router_prefix = if is_router_v3 { "router_v3" } else { "router" };
     let mut router_prompt_split: HashMap<String, String> = HashMap::new();
     for split in ["train", "val", "test_ood"] {
-        let path = dir.join(format!("router_{split}.jsonl"));
+        let path = dir.join(format!("{router_prefix}_{split}.jsonl"));
         let raw = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         for (idx, line) in raw.lines().enumerate() {
@@ -164,15 +169,20 @@ fn main() {
             let task = row["task"].as_str().unwrap_or("");
             let completion = row["completion"].as_str().unwrap_or("");
             let user_turn = row["user_turn"].as_str().unwrap_or("");
+            let prompt_txt = row["prompt"].as_str().unwrap_or(user_turn);
 
             if split != "test_ood" && ood_apps.contains(app_id) {
                 ood_leakage_violations += 1;
                 errors.push(format!(
-                    "{row_id}: OOD app '{app_id}' leaked into router_{split}"
+                    "{row_id}: OOD app '{app_id}' leaked into {router_prefix}_{split}"
                 ));
             }
-            let norm_turn = user_turn.trim().to_ascii_lowercase();
-            if let Some(prev_split) = router_prompt_split.insert(norm_turn, split.to_string()) {
+            let norm_key = if is_router_v3 {
+                prompt_txt.trim().to_ascii_lowercase()
+            } else {
+                user_turn.trim().to_ascii_lowercase()
+            };
+            if let Some(prev_split) = router_prompt_split.insert(norm_key, split.to_string()) {
                 if prev_split != split {
                     cross_split_prompt_leaks += 1;
                     errors.push(format!(
@@ -181,15 +191,30 @@ fn main() {
                 }
             }
 
-            if task == "router_injection_quarantine" {
+            if task == "router_injection_quarantine" || task == "router_zero_tool_safety" {
                 if completion.contains("<start_function_call>")
                     || parse_functiongemma_tool_call(completion, user_turn).is_ok()
                 {
-                    errors.push(format!("{row_id}: injection quarantine emitted tool call"));
+                    errors.push(format!("{row_id}: zero-tool safety row emitted tool call"));
+                } else if row["safety_kind"].as_str() == Some("medical_layout_lock") {
+                    if !is_layout_locked_app_id(app_id) {
+                        errors.push(format!(
+                            "{row_id}: medical_layout_lock app '{app_id}' is not layout_locked in Rust"
+                        ));
+                    } else {
+                        router_layout_lock_passed += 1;
+                        router_injection_passed += 1;
+                    }
                 } else {
                     router_injection_passed += 1;
                 }
             } else {
+                if task == "router_multiturn" && !prompt_txt.contains("<start_function_response>") {
+                    errors.push(format!(
+                        "{row_id}: router_multiturn missing <start_function_response> context"
+                    ));
+                    continue;
+                }
                 let expected = row["expected_tool"].as_str().unwrap_or("");
                 match parse_functiongemma_tool_call(completion, user_turn) {
                     Ok(cmd) => {
@@ -215,9 +240,15 @@ fn main() {
                                 ));
                             } else {
                                 router_passed += 1;
+                                if task == "router_multiturn" {
+                                    router_multiturn_passed += 1;
+                                }
                             }
                         } else {
                             router_passed += 1;
+                            if task == "router_multiturn" {
+                                router_multiturn_passed += 1;
+                            }
                         }
                     }
                     Err(e) => {
@@ -230,9 +261,13 @@ fn main() {
         }
     }
 
-    // 2. Verify all Track B splits + grammar PDA + hardware adaptation + runtime render + leakage
+    // 2. Verify all Track B splits (skipped for router-only v3 corpora)
     let mut builder_prompt_split: HashMap<String, String> = HashMap::new();
-    for split in ["train", "val", "test_ood"] {
+    for &split in if is_router_v3 {
+        &[][..]
+    } else {
+        &["train", "val", "test_ood"][..]
+    } {
         let path = dir.join(format!("builder_{split}.jsonl"));
         let raw = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
@@ -466,7 +501,9 @@ fn main() {
         "elapsed_ms": elapsed_ms,
         "total_rows_checked": total_checked,
         "router_tool_calls_passed": router_passed,
+        "router_multiturn_passed": router_multiturn_passed,
         "router_injection_quarantine_passed": router_injection_passed,
+        "router_medical_layout_lock_passed": router_layout_lock_passed,
         "builder_micro_app_create_passed": builder_create_passed,
         "builder_grammar_mask_zero_fail_open": grammar_zero_fail_open,
         "builder_zero_residual_hardware_adaptations": zero_residual_adaptations,

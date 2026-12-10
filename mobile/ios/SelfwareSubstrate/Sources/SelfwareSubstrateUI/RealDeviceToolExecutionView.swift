@@ -353,6 +353,110 @@ public struct RealDeviceToolExecutionView: View {
                 jsonMap["14_live_inference_kv_jetsam_endurance_raw"] = benchObj
             }
             record("14_live_inference_kv_jetsam_endurance", "14. Live Q4_0 + KV + Jetsam Endurance", benchOk, benchDetail)
+
+            // 15. Optional Live Bundled 158 MiB FunctionGemma-270M v3 Neural Routing E2E
+            //     Automatically activates when `Models/functiongemma-270m-it-bundled.gguf` is
+            //     packaged inside the app bundle (skipped cleanly in lightweight CI builds).
+            if let bundledUrl = Bundle.main.resourceURL?
+                .appendingPathComponent("Models", isDirectory: true)
+                .appendingPathComponent("functiongemma-270m-it-bundled.gguf"),
+               FileManager.default.fileExists(atPath: bundledUrl.path)
+            {
+                let tStage = Date()
+                let dstGguf = modelsDir.appendingPathComponent("functiongemma-270m-it-bundled.gguf")
+                if FileManager.default.fileExists(atPath: dstGguf.path) {
+                    try? FileManager.default.removeItem(at: dstGguf)
+                }
+                try FileManager.default.copyItem(at: bundledUrl, to: dstGguf)
+                let loadRep = try client.loadModels(modelsDir: modelsDir)
+                let loadMs = Date().timeIntervalSince(tStage) * 1000.0
+                let shaOk = loadRep.verifiedModels.contains { $0.sha256Verified }
+
+                // Ensure default_reminders_nfc has Pathway C (`export_tasks_csv` ExportLocalFile) installed
+                // so live FunctionGemma v3 Turn 4 executes an actual local CSV export on disk with 0 B egress.
+                _ = try client.evolveDefaultAppPathway(scaffoldId: "default_reminders_nfc", pathwayId: "family_handoff_pack")
+
+                let neuralProbes: [(String, String?, String)] = [
+                    (
+                        "Switch layout to tracker_log and change accent color to emerald #059669",
+                        "default_reminders_nfc",
+                        "edit_micro_app_direct"
+                    ),
+                    (
+                        "Show my privacy ledger and verify 0 bytes cloud egress",
+                        nil,
+                        "check_privacy_ledger"
+                    ),
+                    (
+                        "Create an offline espresso shot dial-in tracker with grind and yield log",
+                        nil,
+                        "create_micro_app"
+                    ),
+                    (
+                        "Export all records from default_reminders_nfc locally with zero cloud upload",
+                        "default_reminders_nfc",
+                        "run_micro_app_action"
+                    ),
+                ]
+                var turns: [[String: Any]] = []
+                var neuralHits = 0
+                var neuralLiveCount = 0
+                for (prompt, activeId, expectedTool) in neuralProbes {
+                    let tTurn = Date()
+                    let res = try client.voiceCommand(transcript: prompt, activeAppId: activeId)
+                    let turnMs = Date().timeIntervalSince(tTurn) * 1000.0
+                    let isLive = res.routerInferenceMode == .neuralLive
+                    let toolMatch = res.toolName == expectedTool
+                    if isLive { neuralLiveCount += 1 }
+                    if isLive && toolMatch { neuralHits += 1 }
+                    turns.append([
+                        "expected_tool": expectedTool,
+                        "pred_tool": res.toolName,
+                        "inference_mode": res.inferenceMode.rawValue,
+                        "router_inference_mode": res.routerInferenceMode.rawValue,
+                        "tool_match": toolMatch,
+                        "elapsed_ms": (turnMs * 10.0).rounded() / 10.0,
+                        "reused_prefix_tokens": res.reusedPrefixTokens,
+                        "generated_tokens": res.generatedTokens,
+                    ])
+                }
+                let postBenchRaw = try client.benchmarkLiveInferenceJson(kvPrecision: "turboquant_k3v2", numTokens: 512)
+                var postRssMb = 0.0
+                var postJetsamMb: Int? = nil
+                if let pData = postBenchRaw.data(using: .utf8),
+                   let pObj = try? JSONSerialization.jsonObject(with: pData) as? [String: Any],
+                   let pMem = pObj["memory_endurance"] as? [String: Any]
+                {
+                    postRssMb = (pMem["rss_after_mb"] as? Double) ?? 0.0
+                    postJetsamMb = pMem["ios_jetsam_after_mb"] as? Int
+                }
+                let postLedger = try client.privacyLedger()
+                let routerReadyOrSwap = loadRep.routerReady || loadRep.memoryMode == "single_resident_swap"
+                let neuralPass = loadRep.ok && routerReadyOrSwap && shaOk
+                    && neuralLiveCount == neuralProbes.count
+                    && neuralHits >= 3
+                    && postLedger.cloudBytesSent == 0
+                let jetsamPostTxt = postJetsamMb.map { "\($0)MB Jetsam" } ?? "sim/macOS"
+                let neuralDetail = String(
+                    format: "v3 GGUF SHA256=%@ mode=%@ load=%.0fms neural_live=%d/%d acc=%d/%d RSS=%.1fMB %@ egress=%dB",
+                    shaOk ? "OK" : "FAIL", loadRep.memoryMode, loadMs, neuralLiveCount, neuralProbes.count,
+                    neuralHits, neuralProbes.count, postRssMb, jetsamPostTxt, postLedger.cloudBytesSent
+                )
+                jsonMap["15_live_bundled_functiongemma_v3_neural_raw"] = [
+                    "router_ready": loadRep.routerReady,
+                    "memory_mode": loadRep.memoryMode,
+                    "sha256_verified": shaOk,
+                    "load_ms": (loadMs * 10.0).rounded() / 10.0,
+                    "neural_live_turns": neuralLiveCount,
+                    "tool_hits": neuralHits,
+                    "total_turns": neuralProbes.count,
+                    "post_load_rss_mb": postRssMb,
+                    "post_load_jetsam_mb": postJetsamMb as Any,
+                    "cloud_bytes_sent": postLedger.cloudBytesSent,
+                    "turns": turns,
+                ]
+                record("15_live_bundled_functiongemma_v3_neural", "15. Live 158MB FunctionGemma v3 GGUF", neuralPass, neuralDetail)
+            }
         } catch {
             record("fatal_error", "Fatal Error", false, error.localizedDescription)
         }

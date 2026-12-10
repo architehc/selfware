@@ -120,10 +120,10 @@ pub use gpu_metal::{
     MetalWeightRegion,
 };
 #[cfg(unix)]
-pub use gpu_vulkan::verify_vulkan_backend_cpu_parity;
+pub use gpu_vulkan::{verify_vulkan_backend_cpu_parity, verify_vulkan_backend_cpu_parity_detailed};
 pub use gpu_vulkan::{
     VulkanComputeBackend, VulkanDeviceInfo, VulkanKernelKind, VulkanMatvecJob, VulkanMultiTokenJob,
-    VulkanProbeStatus, VulkanVendorFamily, VulkanWeightRegion,
+    VulkanParityReport, VulkanProbeStatus, VulkanVendorFamily, VulkanWeightRegion,
 };
 pub use hardware_probe::{
     clamp_memory_to_cgroup, has_hardware_vulkan_icd_files, is_m5_metal_quirk_target,

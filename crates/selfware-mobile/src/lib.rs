@@ -5327,7 +5327,7 @@ mod tests {
     #[test]
     fn onnx_gqa_and_bundled_functiongemma_verification_and_symlink_rejection() {
         assert_eq!(PINNED_FUNCTIONGEMMA_ONNX_GQA_QUARTET.len(), 4);
-        assert_eq!(PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS.len(), 3);
+        assert_eq!(PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS.len(), 4);
         let fg_spec = find_pinned_model("functiongemma-270m-it").unwrap();
         assert_eq!(fg_spec.kv_precision, "Q8_0");
 

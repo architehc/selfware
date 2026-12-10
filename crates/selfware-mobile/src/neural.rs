@@ -1008,6 +1008,17 @@ impl MobileNeuralRuntime {
             .as_mut()
             .ok_or_else(|| NeuralError::Engine("FunctionGemma engine missing".to_string()))?;
 
+        // Pin the static `<developer>` + 8-tool-declarations KV checkpoint once so
+        // every subsequent distinct voice turn restores the ~1,175-token tool schema
+        // across Gemma 3's 512-token SWA ring in < 1 ms instead of cold-prefilling it.
+        const USER_TURN_MARKER: &str = "<start_of_turn>user\n";
+        if let Some(marker_idx) = prompt.find(USER_TURN_MARKER) {
+            let static_prefix = &prompt[..marker_idx + USER_TURN_MARKER.len()];
+            if let Err(err) = engine.pin_prefix_checkpoint(static_prefix) {
+                warn!(error = %err, "FunctionGemma static tool-schema prefix pin skipped");
+            }
+        }
+
         let mut streamed = String::new();
         let mut on_piece = |piece: &str| -> bool {
             streamed.push_str(piece);

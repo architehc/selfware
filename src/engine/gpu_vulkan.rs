@@ -167,6 +167,59 @@ impl VulkanDeviceInfo {
             && self.subgroup_size <= spirv::LOCAL_SIZE_X
             && spirv::LOCAL_SIZE_X.is_multiple_of(self.subgroup_size)
     }
+
+    /// Returns `true` when this Vulkan driver matches the empirically isolated
+    /// Qualcomm Adreno 840 `qglc` quantized byte-unpack SPIR-V miscompile
+    /// (observed on physical `Samsung Galaxy S26 Ultra` / `Adreno (TM) 840`
+    /// Vulkan `1.4.295`, where `SiluMulF32`, `RmsNormF32`, and `F32` pass CPU
+    /// parity while sub-32-bit packed quantized matvec formats `Q8_0` and `Q4_0`
+    /// fail numeric parity on both subgroup Path A and shared-memory Path B;
+    /// Adreno 610/619/740/750/830, Mali, Xclipse 940, and PowerVR all pass `10/10`).
+    ///
+    /// When `true`, all 7 quantized matvec formats (`Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`,
+    /// `Q6_K`, `IQ4_XS`, `IQ3_S`) are guarded off Vulkan so engines automatically
+    /// route quantized weights to ARMv9 SME2/NEON or OpenCL while keeping verified
+    /// `F32`, `SiluMulF32`, and `RmsNormF32` Vulkan compute kernels active.
+    pub fn has_adreno840_quant_driver_quirk(&self) -> bool {
+        self.vendor_family == VulkanVendorFamily::QualcommAdreno
+            && self.name.to_ascii_lowercase().contains("adreno")
+            && self.name.contains("840")
+            && self.api_version <= (1, 4, 295)
+    }
+
+    /// Quantized formats explicitly guarded off Vulkan on this physical device/driver
+    /// due to empirically isolated shader-compiler quirks.
+    pub fn guarded_qtypes(&self) -> &'static [GgmlType] {
+        if self.has_adreno840_quant_driver_quirk() {
+            &[
+                GgmlType::Q8_0,
+                GgmlType::Q4_0,
+                GgmlType::Q4K,
+                GgmlType::Q5K,
+                GgmlType::Q6K,
+                GgmlType::Iq4Xs,
+                GgmlType::Iq3S,
+            ]
+        } else {
+            &[]
+        }
+    }
+
+    /// Returns `true` when Vulkan provides an unguarded native SPIR-V matvec kernel
+    /// for `qtype` on this specific physical device/driver.
+    pub fn supports_qtype_without_quirk(&self, qtype: GgmlType) -> bool {
+        VulkanComputeBackend::supports_qtype(qtype) && !self.guarded_qtypes().contains(&qtype)
+    }
+}
+
+/// Honest structured report returned by [`verify_vulkan_backend_cpu_parity_detailed`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VulkanParityReport {
+    /// Number of Vulkan compute kernels actually executed and verified against CPU scalar reference
+    /// (`10` when all formats are unguarded; fewer when a driver quirk guards a format).
+    pub kernels_verified: usize,
+    /// Quantized formats explicitly guarded off Vulkan on this driver (never falsely counted green).
+    pub guarded_qtypes: Vec<String>,
 }
 
 /// Result of probing Vulkan compute hardware on the current host.
@@ -6044,6 +6097,25 @@ impl VulkanComputeBackend {
         VulkanKernelKind::matvec_for_ggml(qtype).is_some()
     }
 
+    /// Returns `true` when this live Vulkan device supports `qtype` without a driver quirk guard.
+    pub fn supports_qtype_for_device(&self, qtype: GgmlType) -> bool {
+        self.info.supports_qtype_without_quirk(qtype)
+    }
+
+    #[cfg(unix)]
+    fn ensure_qtype_allowed_on_device(&self, qtype: GgmlType) -> Result<()> {
+        ensure!(
+            self.supports_qtype_for_device(qtype),
+            "Vulkan {} guarded on {} (API {}.{}.{}): routing to CPU SIMD/OpenCL",
+            qtype.name(),
+            self.info.name,
+            self.info.api_version.0,
+            self.info.api_version.1,
+            self.info.api_version.2,
+        );
+        Ok(())
+    }
+
     /// Upload a full GGUF weight slab into persistent Vulkan storage buffer chunk(s)
     /// (`<= maxStorageBufferRange`, `<= 2 GiB - 4 KiB` per chunk).
     #[cfg(not(unix))]
@@ -6175,6 +6247,7 @@ impl VulkanComputeBackend {
             x_batch.len() == batch_size * in_cols && out_batch.len() == batch_size * out_rows,
             "Vulkan multi-token matvec length mismatch"
         );
+        self.ensure_qtype_allowed_on_device(qtype)?;
         let use_t4 = batch_size >= 4;
         let kind = if use_t4 {
             VulkanKernelKind::matvec_t4_for_ggml(qtype)
@@ -6347,6 +6420,7 @@ impl VulkanComputeBackend {
                     && j.out.len() == j.out_rows,
                 "Vulkan batch matvec dimension mismatch"
             );
+            self.ensure_qtype_allowed_on_device(j.qtype)?;
             let kind = VulkanKernelKind::matvec_for_ggml(j.qtype).ok_or_else(|| {
                 anyhow::anyhow!("Vulkan SPIR-V matvec unsupported for {}", j.qtype.name())
             })?;
@@ -6551,6 +6625,7 @@ impl VulkanComputeBackend {
                     && j.out_batch.len() == batch_size * j.out_rows,
                 "Vulkan multi-token batch dimension mismatch"
             );
+            self.ensure_qtype_allowed_on_device(j.qtype)?;
             let kind = if use_t4 {
                 VulkanKernelKind::matvec_t4_for_ggml(j.qtype)
             } else {
@@ -6752,6 +6827,9 @@ impl VulkanComputeBackend {
                 VulkanKernelKind::matvec_for_ggml(qt)
             }
         };
+        self.ensure_qtype_allowed_on_device(g_qtype)?;
+        self.ensure_qtype_allowed_on_device(u_qtype)?;
+        self.ensure_qtype_allowed_on_device(d_qtype)?;
         let g_kind = pick_kind(g_qtype)
             .ok_or_else(|| anyhow::anyhow!("unsupported Vulkan gate qtype {}", g_qtype.name()))?;
         let u_kind = pick_kind(u_qtype)
@@ -7088,6 +7166,7 @@ impl VulkanComputeBackend {
         x: &[f32],
         out: &mut [f32],
     ) -> Result<()> {
+        self.ensure_qtype_allowed_on_device(qtype)?;
         let kind = VulkanKernelKind::matvec_for_ggml(qtype).ok_or_else(|| {
             anyhow::anyhow!("Vulkan SPIR-V matvec unsupported for {}", qtype.name())
         })?;
@@ -7695,12 +7774,21 @@ unsafe fn alloc_host_buffer_raw(
     })
 }
 
-/// Verify numeric parity between all 10 live Vulkan SPIR-V compute kernels (`SiluMulF32`,
+/// Verify numeric parity between all unguarded live Vulkan SPIR-V compute kernels (`SiluMulF32`,
 /// `RmsNormF32`, `F32`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `IQ3_S`,
 /// multi-token `B=4`, batched `matvec_quant_batch`, and `fused_swiglu_ffn`) and the
 /// exact CPU reference implementation.
 #[cfg(unix)]
 pub fn verify_vulkan_backend_cpu_parity(vk: &VulkanComputeBackend) -> Result<()> {
+    verify_vulkan_backend_cpu_parity_detailed(vk).map(|_| ())
+}
+
+/// Detailed live numeric parity check returning the exact number of verified kernels and
+/// any driver-guarded quantized formats (AGENTS.md Rule 3: never count guarded formats green).
+#[cfg(unix)]
+pub fn verify_vulkan_backend_cpu_parity_detailed(
+    vk: &VulkanComputeBackend,
+) -> Result<VulkanParityReport> {
     use super::k_quants::{
         row_byte_size, vec_dot_row_f32, BYTES_IQ3_S, BYTES_IQ4_XS, BYTES_Q4_K, BYTES_Q5_K,
     };
@@ -7877,7 +7965,13 @@ pub fn verify_vulkan_backend_cpu_parity(vk: &VulkanComputeBackend) -> Result<()>
     }
 
     let region = vk.upload_weight_region(&slab)?;
+    let mut verified_matvec_formats = 0usize;
+    let mut guarded_qtypes: Vec<String> = Vec::new();
     for (qtype, off, raw_w) in &layouts {
+        if !vk.supports_qtype_for_device(*qtype) {
+            guarded_qtypes.push(qtype.name().to_string());
+            continue;
+        }
         let row_bytes = row_byte_size(*qtype, cols)?;
         let byte_len = row_bytes * rows;
         ensure!(
@@ -7934,13 +8028,26 @@ pub fn verify_vulkan_backend_cpu_parity(vk: &VulkanComputeBackend) -> Result<()>
                 );
             }
         }
+        verified_matvec_formats += 1;
     }
 
     // 3. Single-submit batched matvec_quant_batch + fused_swiglu_ffn parity
+    //    Use Q4_K + IQ4_XS on unguarded GPUs; fall back to two unguarded F32 batch jobs
+    //    when quantized formats are guarded off Vulkan on a driver-quirk GPU (e.g. Adreno 840 <= 1.4.295).
     let mut b_out0 = vec![0.0f32; rows];
     let mut b_out1 = vec![0.0f32; rows];
-    let (qt0, off0, raw0) = &layouts[3]; // Q4_K
-    let (qt1, off1, raw1) = &layouts[6]; // IQ4_XS
+    let use_quant_batch = vk.supports_qtype_for_device(GgmlType::Q4K)
+        && vk.supports_qtype_for_device(GgmlType::Iq4Xs);
+    let (qt0, off0, raw0) = if use_quant_batch {
+        &layouts[3] // Q4_K
+    } else {
+        &layouts[0] // F32
+    };
+    let (qt1, off1, raw1) = if use_quant_batch {
+        &layouts[6] // IQ4_XS
+    } else {
+        &layouts[0] // F32
+    };
     let x0 = &x_batch[..cols];
     {
         let mut jobs = [
@@ -7970,10 +8077,15 @@ pub fn verify_vulkan_backend_cpu_parity(vk: &VulkanComputeBackend) -> Result<()>
         let exp1 = vec_dot_row_f32(*qt1, &raw1[r * rb1..(r + 1) * rb1], x0, CpuIsa::Scalar)?;
         let t0 = 1e-3f32.max(exp0.abs() * 1e-3);
         let t1 = 1e-3f32.max(exp1.abs() * 1e-3);
-        ensure!((b_out0[r] - exp0).abs() <= t0, "batch Q4_K mismatch at {r}");
+        ensure!(
+            (b_out0[r] - exp0).abs() <= t0,
+            "batch {} mismatch at {r}",
+            qt0.name()
+        );
         ensure!(
             (b_out1[r] - exp1).abs() <= t1,
-            "batch IQ4_XS mismatch at {r}"
+            "batch {} mismatch at {r}",
+            qt1.name()
         );
     }
 
@@ -8046,7 +8158,10 @@ pub fn verify_vulkan_backend_cpu_parity(vk: &VulkanComputeBackend) -> Result<()>
         }
     }
 
-    Ok(())
+    Ok(VulkanParityReport {
+        kernels_verified: 2 + verified_matvec_formats,
+        guarded_qtypes,
+    })
 }
 
 #[cfg(test)]
@@ -8170,6 +8285,75 @@ mod tests {
         assert!(swiftshader.is_software_rasterizer());
         assert!(!swiftshader.supports_selfware_compute(false));
         assert!(swiftshader.supports_selfware_compute(true));
+
+        let make_dev = |name: &str, vid: u32, api: (u32, u32, u32)| VulkanDeviceInfo {
+            ordinal: 0,
+            name: name.into(),
+            vendor_id: vid,
+            device_id: 0,
+            vendor_family: VulkanVendorFamily::classify(vid, name),
+            api_version: api,
+            device_type: 1,
+            unified_memory: true,
+            device_local_memory_bytes: 8 * 1024 * 1024 * 1024,
+            subgroup_size: 64,
+            supports_subgroup_arithmetic: true,
+            max_storage_buffer_range: 128 * 1024 * 1024,
+            max_compute_workgroup_invocations: 1024,
+            max_compute_shared_memory_size: 32768,
+            compute_queue_family: 0,
+        };
+
+        // Empirically isolated Adreno 840 Vulkan 1.4.295 qglc quantized byte-unpack guard:
+        let adreno840_buggy = make_dev("Adreno (TM) 840", 0x5143, (1, 4, 295));
+        assert!(adreno840_buggy.has_adreno840_quant_driver_quirk());
+        assert_eq!(
+            adreno840_buggy.guarded_qtypes(),
+            &[
+                GgmlType::Q8_0,
+                GgmlType::Q4_0,
+                GgmlType::Q4K,
+                GgmlType::Q5K,
+                GgmlType::Q6K,
+                GgmlType::Iq4Xs,
+                GgmlType::Iq3S,
+            ]
+        );
+        assert!(adreno840_buggy.supports_qtype_without_quirk(GgmlType::F32));
+        for qt in [
+            GgmlType::Q8_0,
+            GgmlType::Q4_0,
+            GgmlType::Q4K,
+            GgmlType::Q5K,
+            GgmlType::Q6K,
+            GgmlType::Iq4Xs,
+            GgmlType::Iq3S,
+        ] {
+            assert!(
+                !adreno840_buggy.supports_qtype_without_quirk(qt),
+                "Adreno 840 1.4.295 must guard quantized format {}",
+                qt.name()
+            );
+        }
+
+        // Future fixed Adreno 840 driver (> 1.4.295) and verified Adreno 830 / 740 / 610 / Mali / Xclipse:
+        for (nm, vid, api) in [
+            ("Adreno (TM) 840", 0x5143, (1, 4, 300)),
+            ("Adreno (TM) 830", 0x5143, (1, 4, 295)),
+            ("Adreno (TM) 740", 0x5143, (1, 3, 128)),
+            ("Adreno (TM) 610", 0x5143, (1, 1, 128)),
+            ("Mali-G720-Immortalis MC12", 0x13B5, (1, 3, 247)),
+            ("Samsung Xclipse 940", 0x144D, (1, 3, 231)),
+            ("PowerVR CXTP-48-1536", 0x1010, (1, 4, 317)),
+        ] {
+            let d = make_dev(nm, vid, api);
+            assert!(
+                !d.has_adreno840_quant_driver_quirk(),
+                "{nm} {api:?} must NOT be guarded"
+            );
+            assert!(d.supports_qtype_without_quirk(GgmlType::Q8_0));
+            assert!(d.supports_qtype_without_quirk(GgmlType::Q4_0));
+        }
     }
 
     #[cfg(all(unix, target_pointer_width = "64"))]

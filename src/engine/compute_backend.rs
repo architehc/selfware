@@ -1364,7 +1364,7 @@ impl GpuComputeExecutor {
         match self {
             Self::Metal { .. } => MetalComputeBackend::supports_qtype(qtype),
             Self::Cuda { backend, .. } => backend.supports_qtype(qtype),
-            Self::Vulkan { .. } => VulkanComputeBackend::supports_qtype(qtype),
+            Self::Vulkan { backend, .. } => backend.supports_qtype_for_device(qtype),
             Self::AmdMlir { backend, .. } => match backend.compile_path() {
                 AmdCompilePath::HiprtcRuntimeJit => matches!(
                     qtype,

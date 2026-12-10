@@ -327,9 +327,9 @@ pub const PINNED_FUNCTIONGEMMA_ONNX_GQA_QUARTET: &[PinnedOnnxQuartetFile; 4] = &
     },
 ];
 
-/// Pinned deterministic surgical GGUF bundles derived from `onnx-community/functiongemma-270m-it-ONNX-GQA`
-/// by Selfware's pure-Rust streaming `onnx_loader` (`scripts/stage_bundled_functiongemma.sh`).
-pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact; 3] = &[
+/// Pinned deterministic surgical GGUF bundles for FunctionGemma 270M staged inside iOS
+/// `.app/Models/` or Android `assets/models/` (`scripts/stage_bundled_functiongemma.sh`).
+pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
     PinnedModelArtifact {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
         quant_format: "ONNX-GQA-Q4_0-EMBQ8",
@@ -352,6 +352,14 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact; 3] = &[
         url: "https://huggingface.co/onnx-community/functiongemma-270m-it-ONNX-GQA/resolve/main/onnx/model_q4f16.onnx",
         sha256: "3a09d2d03dcc19e78ad9710a305a24594d78b5520523c383b9cbf2ebcf8477b0",
         size_bytes: 406_899_168,
+        kv_precision: "Q8_0",
+    },
+    PinnedModelArtifact {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+        quant_format: "SELFWARE-V3-Q4_0-EMBQ4",
+        url: "https://huggingface.co/unsloth/functiongemma-270m-it",
+        sha256: "b307b9bedd1fe4f2d4f57f58ffe2cc55bba795dce334f5ca29a331115d53660e",
+        size_bytes: 165_726_688,
         kv_precision: "Q8_0",
     },
 ];
@@ -777,7 +785,8 @@ pub fn verify_functiongemma_onnx_gqa_dir(dir: &Path) -> Result<VerifiedModelBadg
 
 /// Cryptographically verify a pre-bundled FunctionGemma 270M surgical GGUF artifact staged
 /// inside the iOS `.app/Models/` or Android `assets/models/` directory against Selfware's
-/// deterministic ONNX-GQA conversion digests (`EMBQ8` 238 MiB, `EMBQ4` 158 MiB, or `EMBF16` 388 MiB).
+/// pinned SHA-256 digests (`EMBQ8` 238 MiB, `EMBQ4` 158 MiB, fine-tuned v3 `EMBQ4` 158 MiB,
+/// or `EMBF16` 388 MiB).
 pub fn verify_bundled_functiongemma_file(path: &Path) -> Result<VerifiedModelBadge, PrivacyError> {
     let sym_meta = fs::symlink_metadata(path).map_err(|e| PrivacyError::ArtifactReadError {
         model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
@@ -790,23 +799,42 @@ pub fn verify_bundled_functiongemma_file(path: &Path) -> Result<VerifiedModelBad
         });
     }
     let size = sym_meta.len();
-    let matched = PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS
+    let candidates: Vec<&PinnedModelArtifact> = PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS
         .iter()
-        .find(|v| v.size_bytes == size)
-        .ok_or_else(|| PrivacyError::ChecksumMismatch {
+        .filter(|v| v.size_bytes == size)
+        .collect();
+    if candidates.is_empty() {
+        return Err(PrivacyError::ChecksumMismatch {
             model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
-            expected: "pinned ONNX-GQA bundled size (249612768, 165726688, or 406899168 bytes)"
-                .to_string(),
+            expected:
+                "pinned FunctionGemma bundled size (249612768, 165726688, or 406899168 bytes)"
+                    .to_string(),
             actual: format!("size mismatch ({size} bytes)"),
-        })?;
-    verify_model_file_against_digest(
-        matched.model_id,
-        matched.quant_format,
-        matched.kv_precision,
-        path,
-        matched.sha256,
-        matched.size_bytes,
-    )
+        });
+    }
+    let mut last_err = None;
+    for candidate in &candidates {
+        match verify_model_file_against_digest(
+            candidate.model_id,
+            candidate.quant_format,
+            candidate.kv_precision,
+            path,
+            candidate.sha256,
+            candidate.size_bytes,
+        ) {
+            Ok(badge) => return Ok(badge),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| PrivacyError::ChecksumMismatch {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
+        expected: candidates
+            .iter()
+            .map(|c| c.sha256)
+            .collect::<Vec<_>>()
+            .join(" | "),
+        actual: "digest mismatch".to_string(),
+    }))
 }
 
 /// Stream-verify a local GGUF model file against an explicit expected byte size and

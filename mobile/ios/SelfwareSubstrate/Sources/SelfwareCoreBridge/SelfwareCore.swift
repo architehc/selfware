@@ -3483,6 +3483,7 @@ private struct RustLoadedModelsInnerReport: Decodable {
 }
 
 private struct RustNeuralTelemetrySnippet: Decodable {
+    let inference_mode: InferenceMode?
     let elapsed_ms: Double?
     let prefill_ms: Double?
     let decode_ms: Double?
@@ -3886,6 +3887,7 @@ public struct LoadedModelsReport: Codable, Equatable, Sendable {
 public struct VoiceCommandResult: Codable, Equatable, Sendable {
     public let ok: Bool
     public let inferenceMode: InferenceMode
+    public let routerInferenceMode: InferenceMode
     public let toolName: String
     public let spokenReply: String
     public let activeAppId: String?
@@ -3900,6 +3902,7 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
     public init(
         ok: Bool,
         inferenceMode: InferenceMode,
+        routerInferenceMode: InferenceMode? = nil,
         toolName: String,
         spokenReply: String,
         activeAppId: String? = nil,
@@ -3913,6 +3916,7 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
     ) {
         self.ok = ok
         self.inferenceMode = inferenceMode
+        self.routerInferenceMode = routerInferenceMode ?? inferenceMode
         self.toolName = toolName
         self.spokenReply = spokenReply
         self.activeAppId = activeAppId
@@ -3966,6 +3970,7 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         self.privacyLedger = c.decodeFirst(PrivacyLedger.self, forKeys: [.privacy_ledger, .privacyLedger, .ledger])
         let routerTel = try? c.decodeIfPresent(RustNeuralTelemetrySnippet.self, forKey: .router_telemetry)
         let builderTel = try? c.decodeIfPresent(RustNeuralTelemetrySnippet.self, forKey: .builder_telemetry)
+        self.routerInferenceMode = routerTel?.inference_mode ?? self.inferenceMode
 
         if let rawTimings = c.decodeFirst([String: Double].self, forKeys: [.timings_ms, .timingsMs]) {
             self.timingsMs = rawTimings
