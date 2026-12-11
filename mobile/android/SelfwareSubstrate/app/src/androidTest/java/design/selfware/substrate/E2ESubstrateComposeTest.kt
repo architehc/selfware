@@ -4053,7 +4053,7 @@ class E2ESubstrateComposeTest {
                     SemanticsMatcher("Model fit badge") { node ->
                         val text = node.config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.Text)
                             ?.joinToString("") { it.text }.orEmpty()
-                        text == "TIGHT RAM" || text.startsWith("FITS ")
+                        text == "PROBING RAM…" || text == "COMPATIBLE" || text == "TIGHT" || text == "INCOMPATIBLE"
                     }
                 ).onFirst().boundsInRootDp(insideDensity)
                 assertGapOrCleanWrap("ModelManager entry title vs badge", modelTitle, modelTier)

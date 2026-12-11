@@ -48,7 +48,7 @@ struct SelfwareSubstrateIOSAppEntry: App {
             coord.refreshPeripheralAudit()
             sheet = .privacyPeripherals
         } else if env["SELFWARE_SIM_SHEET"] == "models" {
-            coord.evaluateModelCompatibility(verifySha256: false)
+            coord.evaluateModelCompatibility(verifySha256: true)
             sheet = .models
         } else if env["SELFWARE_SIM_SHEET"] == "workspace" {
             sheet = .workspaceScm

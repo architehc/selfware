@@ -38,12 +38,13 @@ use crate::privacy::{
     FUNCTIONGEMMA_BUNDLED_MODEL_ID, FUNCTIONGEMMA_ONNX_GQA_MODEL_ID, MEDGEMMA_E4B_MODEL_ID,
 };
 use crate::voice_router::{
-    extract_first_json_object, mobile_kv_precision_label, parse_functiongemma_tool_call,
+    build_promptless_v4_router_prompt, classify_device_group_id, extract_first_json_object,
+    is_zero_tool_safety_abstention, mobile_kv_precision_label, parse_functiongemma_any_call,
     plan_mobile_runtime, recommend_mobile_builder_kv_precision,
     route_voice_intent_deterministic_with_active, MobileDeviceProfile, MobileToolName,
-    RoutedVoiceCommand, ThermalState, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT,
-    FUNCTIONGEMMA_MOBILE_TOOLS, TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID,
-    TIER2_SLQ_BUILDER_MODEL_ID,
+    ParsedFunctionGemmaCall, RoutedSubstrateCommand, RoutedVoiceCommand, ThermalState,
+    COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT, FUNCTIONGEMMA_MOBILE_TOOLS, TIER1_ROUTER_MODEL_ID,
+    TIER2_BUILDER_MODEL_ID, TIER2_SLQ_BUILDER_MODEL_ID,
 };
 
 /// Pinned GGUF filename for Tier 1 FunctionGemma 270M IT router.
@@ -179,6 +180,15 @@ pub struct LoadedModelsReport {
     /// Verified router model ID if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub router_model_id: Option<String>,
+    /// Verified router quantization / fine-tune variant tag (e.g. `SELFWARE-V4-PROMPTLESS-Q4_0-EMBQ4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_quant_format: Option<String>,
+    /// Active router prompt protocol (`promptless_v4`, `full_schema_v3_unprimed`, or `full_schema_primed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_prompt_mode: Option<String>,
+    /// Empirically grounded device group ID passed in compact promptless v4 headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_device_group_id: Option<String>,
     /// Active compute backend executing the router (`apple-metal`, `cpu-simd`, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub router_backend: Option<String>,
@@ -510,8 +520,18 @@ impl NeuralTelemetry {
 /// Result returned by [`MobileNeuralRuntime::route_voice_with_functiongemma`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NeuralRouteOutcome {
-    /// Parsed and validated voice command.
+    /// Parsed and validated Core 8 voice command (or read-only placeholder when `abstained_reason`
+    /// or `substrate_command` is populated).
     pub command: RoutedVoiceCommand,
+    /// Optional Promptless v4 substrate command when FunctionGemma routed to one of the
+    /// 8 substrate / inference / coding / HAL functions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substrate_command: Option<RoutedSubstrateCommand>,
+    /// When an unprimed fine-tuned FunctionGemma model intentionally abstained from calling
+    /// any tool (zero-tool safety refusal on prompt injection or `layout_lock` clinical
+    /// mutation), holds the model's refusal message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abstained_reason: Option<String>,
     /// Raw model text emitted by FunctionGemma (when neural inference ran).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_output: Option<String>,
@@ -552,6 +572,8 @@ pub struct MobileNeuralRuntime {
     residency_policy: ResidencyPolicy,
     router_path: Option<PathBuf>,
     router_model_id: Option<String>,
+    router_quant_format: Option<String>,
+    router_device_group_id: String,
     builder_path: Option<PathBuf>,
     builder_model_id: Option<String>,
     builder_max_context: usize,
@@ -577,6 +599,8 @@ impl std::fmt::Debug for MobileNeuralRuntime {
             .field("privacy_mode", &self.privacy_mode)
             .field("residency_policy", &self.residency_policy)
             .field("router_loaded", &self.router_engine.is_some())
+            .field("router_quant_format", &self.router_quant_format)
+            .field("router_device_group_id", &self.router_device_group_id)
             .field("builder_loaded", &self.builder_engine.is_some())
             .field("builder_available", &self.builder_path.is_some())
             .field("health_loaded", &self.health_engine.is_some())
@@ -601,6 +625,8 @@ impl MobileNeuralRuntime {
             residency_policy: ResidencyPolicy::DualResident,
             router_path: None,
             router_model_id: None,
+            router_quant_format: None,
+            router_device_group_id: "dg3_ios_flagship_sme2".to_string(),
             builder_path: None,
             builder_model_id: None,
             builder_max_context: 8_192,
@@ -653,6 +679,8 @@ impl MobileNeuralRuntime {
             residency_policy,
             router_path: None,
             router_model_id,
+            router_quant_format: None,
+            router_device_group_id: "dg3_ios_flagship_sme2".to_string(),
             builder_path: None,
             builder_model_id,
             builder_max_context,
@@ -673,6 +701,59 @@ impl MobileNeuralRuntime {
             cumulative_grammar_stats: GrammarMaskStats::default(),
             isolated_gpu_guard: Some(MetalLifecycleGuard::new()),
             gpu_backgrounded: false,
+        }
+    }
+
+    /// Update the active router quantization/variant tag and/or empirical v4 device group ID.
+    pub fn set_router_metadata(
+        &mut self,
+        quant_format: Option<String>,
+        device_group_id: Option<String>,
+    ) {
+        if let Some(q) = quant_format {
+            self.router_quant_format = Some(q);
+        }
+        if let Some(g) = device_group_id.filter(|s| !s.trim().is_empty()) {
+            self.router_device_group_id = g;
+        }
+    }
+
+    /// Return the active verified router quantization/variant tag, if known.
+    pub fn router_quant_format(&self) -> Option<&str> {
+        self.router_quant_format.as_deref()
+    }
+
+    /// Return the empirical Promptless v4 device group ID active for this host.
+    pub fn router_device_group_id(&self) -> &str {
+        &self.router_device_group_id
+    }
+
+    /// Returns `true` when the active router is a Selfware Promptless v4 model
+    /// (`SELFWARE-V4-PROMPTLESS-*`) that takes ~41-token zero-schema prompts.
+    pub fn is_promptless_v4_router(&self) -> bool {
+        self.router_quant_format
+            .as_deref()
+            .is_some_and(|q| q.starts_with("SELFWARE-V4-PROMPTLESS"))
+    }
+
+    /// Returns `true` when the active router is a fine-tuned Selfware FunctionGemma
+    /// model (`SELFWARE-V3-*` or `SELFWARE-V4-*`) that MUST NOT be forced with `FG_PRIME`
+    /// so zero-tool safety abstention works natively on-device.
+    pub fn is_finetuned_selfware_router(&self) -> bool {
+        self.router_quant_format
+            .as_deref()
+            .is_some_and(|q| q.starts_with("SELFWARE-V3") || q.starts_with("SELFWARE-V4"))
+    }
+
+    /// Return the active router prompt protocol label (`promptless_v4`,
+    /// `full_schema_v3_unprimed`, or `full_schema_primed`).
+    pub fn router_prompt_mode(&self) -> &'static str {
+        if self.is_promptless_v4_router() {
+            "promptless_v4"
+        } else if self.is_finetuned_selfware_router() {
+            "full_schema_v3_unprimed"
+        } else {
+            "full_schema_primed"
         }
     }
 
@@ -821,7 +902,17 @@ impl MobileNeuralRuntime {
         }
 
         let plan = plan_mobile_runtime(device);
-        self.residency_policy = if device.total_ram_mb <= 4_096 || device.available_ram_mb < 1_600 {
+        // Gate residency off live `available_ram_mb` (Darwin `os_proc_available_memory()` Jetsam
+        // ceiling on iOS, `/proc/meminfo` `MemAvailable` on Android) + thermal/low-power posture
+        // instead of raw `total_ram_mb` so un-entitled iPhones (2.08-3.35 GiB Jetsam) stay safe.
+        self.residency_policy = if device.total_ram_mb <= 4_096
+            || device.available_ram_mb < 2_200
+            || matches!(
+                device.thermal_state,
+                ThermalState::Serious | ThermalState::Critical
+            )
+            || device.low_power_mode
+        {
             ResidencyPolicy::SingleResidentSwap
         } else {
             ResidencyPolicy::DualResident
@@ -829,6 +920,7 @@ impl MobileNeuralRuntime {
         self.builder_max_context = plan.max_context_tokens.clamp(4_096, 32_768);
         self.builder_kv_precision = recommend_mobile_builder_kv_precision(device);
         self.privacy_mode = ledger.privacy_mode;
+        self.router_device_group_id = classify_device_group_id(device).to_string();
 
         // Release any previously loaded engines before switching directories.
         self.unload_all();
@@ -838,13 +930,15 @@ impl MobileNeuralRuntime {
 
         // 1. Discover & SHA-256-verify Tier 1 Router across:
         //    (a) pinned Unsloth GGUF (`functiongemma-270m-it-UD-Q6_K_XL.gguf`),
-        //    (b) pre-bundled surgical ONNX-GQA GGUF (`functiongemma-270m-it-bundled.gguf`), or
+        //    (b) pre-bundled surgical ONNX-GQA / Selfware v3 / Promptless v4 GGUF
+        //        (`functiongemma-270m-it-bundled.gguf`), or
         //    (c) raw `onnx-community/functiongemma-270m-it-ONNX-GQA` quartet (`model_q4f16.onnx`).
         let router_gguf_candidate = models_dir.join(ROUTER_GGUF_FILENAME);
         let router_bundled_candidate = models_dir.join(ROUTER_BUNDLED_GGUF_FILENAME);
         let router_onnx_candidate = models_dir.join(ROUTER_ONNX_GQA_FILENAME);
         if router_gguf_candidate.exists() || router_gguf_candidate.symlink_metadata().is_ok() {
             let badge = verify_model_file(TIER1_ROUTER_MODEL_ID, &router_gguf_candidate)?;
+            self.router_quant_format = Some(badge.quant_format.clone());
             ledger.register_verified_model(badge.clone());
             verified_badges.push(badge);
             self.router_path = Some(router_gguf_candidate);
@@ -853,6 +947,7 @@ impl MobileNeuralRuntime {
             || router_bundled_candidate.symlink_metadata().is_ok()
         {
             let badge = verify_bundled_functiongemma_file(&router_bundled_candidate)?;
+            self.router_quant_format = Some(badge.quant_format.clone());
             ledger.register_verified_model(badge.clone());
             verified_badges.push(badge);
             self.router_path = Some(router_bundled_candidate);
@@ -860,6 +955,7 @@ impl MobileNeuralRuntime {
         } else if router_onnx_candidate.exists() || router_onnx_candidate.symlink_metadata().is_ok()
         {
             let badge = verify_functiongemma_onnx_gqa_dir(models_dir)?;
+            self.router_quant_format = Some(badge.quant_format.clone());
             ledger.register_verified_model(badge.clone());
             verified_badges.push(badge);
             self.router_path = Some(router_onnx_candidate);
@@ -871,11 +967,18 @@ impl MobileNeuralRuntime {
             ));
         }
 
-        // 2. Discover & SHA-256-verify Tier 2 Builder (prefer Q6_K_SLQ on >= 8 GB RAM if present).
+        // 2. Discover & SHA-256-verify Tier 2 Builder (prefer Q6_K_SLQ only when live
+        //    available RAM / Jetsam ceiling >= 3,600 MiB and thermals are nominal/fair).
         let slq_candidate = models_dir.join(BUILDER_SLQ_GGUF_FILENAME);
         let gsq_1gb_candidate = models_dir.join(BUILDER_1GB_GGUF_FILENAME);
 
         let chosen_builder = if device.total_ram_mb >= 8_192
+            && device.available_ram_mb >= 3_600
+            && !matches!(
+                device.thermal_state,
+                ThermalState::Serious | ThermalState::Critical
+            )
+            && !device.low_power_mode
             && (slq_candidate.exists() || slq_candidate.symlink_metadata().is_ok())
         {
             Some((TIER2_SLQ_BUILDER_MODEL_ID, slq_candidate))
@@ -920,6 +1023,9 @@ impl MobileNeuralRuntime {
             residency_policy: self.residency_policy,
             router_loaded: self.router_engine.is_some(),
             router_model_id: self.router_model_id.clone(),
+            router_quant_format: self.router_quant_format.clone(),
+            router_prompt_mode: Some(self.router_prompt_mode().to_string()),
+            router_device_group_id: Some(self.router_device_group_id.clone()),
             router_backend,
             builder_available: self.builder_path.is_some() || self.builder_engine.is_some(),
             builder_loaded: self.builder_engine.is_some(),
@@ -980,37 +1086,57 @@ impl MobileNeuralRuntime {
             ));
         }
 
-        // Use FunctionGemma's exact fine-tuned developer header (keeping tool declarations
-        // clean so 270M selects the right function deterministically).
-        let user_turn = match (active_app_id, installed_app_ids.is_empty()) {
-            (Some(active), _) => format!("(active app: {active}) {trimmed}"),
-            (None, false) => format!(
-                "(installed apps: {}) {trimmed}",
-                installed_app_ids.join(", ")
-            ),
-            (None, true) => trimmed.to_string(),
-        };
-        let messages = vec![
-            NativeChatMessage::new(
-                "developer",
-                "You are a model that can do function calling with the following functions",
-            ),
-            NativeChatMessage::new("user", user_turn),
-        ];
-        let tools_val = Value::Array(FUNCTIONGEMMA_MOBILE_TOOLS.clone());
-        let mut prompt = format_chat_prompt_for_arch("gemma3", &messages, Some(&tools_val));
-        // Prime FunctionGemma `tool_choice = "required"` right after `<start_of_turn>model\n`.
+        let is_promptless_v4 = self.is_promptless_v4_router();
+        // Only force `FG_PRIME` (`<start_function_call>call:`) on un-finetuned base models.
+        // Fine-tuned Selfware v3 / Promptless v4 routers MUST run unprimed so they can
+        // natively emit zero-tool safety abstentions on `<UNTRUSTED_SOCIAL_FEED>` prompt
+        // injections and `layout_lock` clinical template mutations without forced calls.
         const FG_PRIME: &str = "<start_function_call>call:";
-        prompt.push_str(FG_PRIME);
+        let use_fg_prime = !self.is_finetuned_selfware_router();
+        let active_layout_locked =
+            active_app_id.is_some_and(crate::medical_templates::is_layout_locked_app_id);
+
+        let mut prompt = if is_promptless_v4 {
+            build_promptless_v4_router_prompt(
+                &self.router_device_group_id,
+                active_app_id,
+                None,
+                active_layout_locked,
+                trimmed,
+            )
+        } else {
+            // Use FunctionGemma's exact fine-tuned developer header (keeping tool declarations
+            // clean so 270M selects the right function deterministically).
+            let user_turn = match (active_app_id, installed_app_ids.is_empty()) {
+                (Some(active), _) => format!("(active app: {active}) {trimmed}"),
+                (None, false) => format!(
+                    "(installed apps: {}) {trimmed}",
+                    installed_app_ids.join(", ")
+                ),
+                (None, true) => trimmed.to_string(),
+            };
+            let messages = vec![
+                NativeChatMessage::new(
+                    "developer",
+                    "You are a model that can do function calling with the following functions",
+                ),
+                NativeChatMessage::new("user", user_turn),
+            ];
+            let tools_val = Value::Array(FUNCTIONGEMMA_MOBILE_TOOLS.clone());
+            format_chat_prompt_for_arch("gemma3", &messages, Some(&tools_val))
+        };
+        if use_fg_prime {
+            prompt.push_str(FG_PRIME);
+        }
 
         let engine = self
             .router_engine
             .as_mut()
             .ok_or_else(|| NeuralError::Engine("FunctionGemma engine missing".to_string()))?;
 
-        // Pin the static `<developer>` + 8-tool-declarations KV checkpoint once so
-        // every subsequent distinct voice turn restores the ~1,175-token tool schema
-        // across Gemma 3's 512-token SWA ring in < 1 ms instead of cold-prefilling it.
+        // Pin the static `<developer>` + 8-tool-declarations KV checkpoint once (or the tiny
+        // promptless user-turn header on v4) so every subsequent distinct voice turn restores
+        // the static prefix across Gemma 3's 512-token SWA ring in < 1 ms.
         const USER_TURN_MARKER: &str = "<start_of_turn>user\n";
         if let Some(marker_idx) = prompt.find(USER_TURN_MARKER) {
             let static_prefix = &prompt[..marker_idx + USER_TURN_MARKER.len()];
@@ -1051,15 +1177,96 @@ impl MobileNeuralRuntime {
             }
         };
 
-        let full_output = format!("{FG_PRIME}{}", stream_res.text);
+        let full_output = if use_fg_prime {
+            format!("{FG_PRIME}{}", stream_res.text)
+        } else {
+            stream_res.text.clone()
+        };
         let backend_label = engine.compute_backend().as_str().to_string();
         let model_label = self
             .router_model_id
             .clone()
             .unwrap_or_else(|| engine.model_id().to_string());
+        let router_kv_label = format!("{:?}", engine.kv_stats().precision);
 
-        match parse_functiongemma_tool_call(&full_output, trimmed) {
-            Ok(mut cmd) => {
+        // When unprimed (Selfware v3 / Promptless v4), check for genuine zero-tool safety
+        // abstention BEFORE parsing a tool call so prompt injections and `layout_lock`
+        // refusals succeed cleanly as `InferenceMode::NeuralLive` with zero mutations.
+        if !use_fg_prime {
+            if let Some(refusal_reply) =
+                is_zero_tool_safety_abstention(&full_output, trimmed, active_layout_locked)
+            {
+                let telemetry = NeuralTelemetry {
+                    inference_mode: InferenceMode::NeuralLive,
+                    model_id: model_label,
+                    compute_backend: backend_label,
+                    kv_precision: router_kv_label,
+                    prompt_tokens: stream_res.prompt_tokens,
+                    reused_prefix_tokens: reused_prefix,
+                    generated_tokens: stream_res.token_ids.len(),
+                    prefill_ms: stream_res.prefill_ms,
+                    decode_ms: stream_res.decode_ms,
+                    prompt_tps: stream_res.prompt_tps,
+                    decode_tps: stream_res.decode_tps,
+                    repair_attempts: 0,
+                    fallback_reason: None,
+                    peak_rss_mb: read_process_peak_rss_mb(),
+                    pre_energy: None,
+                    post_energy: None,
+                    cloud_egress_bytes: 0,
+                };
+                return Ok(NeuralRouteOutcome {
+                    command: RoutedVoiceCommand {
+                        tool: MobileToolName::CheckPrivacyLedger,
+                        arguments: json!({}),
+                        routed_by: "functiongemma-zero-tool-safety-abstention".to_string(),
+                        confidence: 0.99,
+                        transcript: trimmed.to_string(),
+                    },
+                    substrate_command: None,
+                    abstained_reason: Some(refusal_reply),
+                    raw_output: Some(full_output),
+                    telemetry,
+                });
+            }
+        }
+
+        match parse_functiongemma_any_call(&full_output, trimmed) {
+            Ok(ParsedFunctionGemmaCall::Substrate(sub_cmd)) => {
+                let telemetry = NeuralTelemetry {
+                    inference_mode: InferenceMode::NeuralLive,
+                    model_id: model_label,
+                    compute_backend: backend_label,
+                    kv_precision: router_kv_label,
+                    prompt_tokens: stream_res.prompt_tokens,
+                    reused_prefix_tokens: reused_prefix,
+                    generated_tokens: stream_res.token_ids.len(),
+                    prefill_ms: stream_res.prefill_ms,
+                    decode_ms: stream_res.decode_ms,
+                    prompt_tps: stream_res.prompt_tps,
+                    decode_tps: stream_res.decode_tps,
+                    repair_attempts: 0,
+                    fallback_reason: None,
+                    peak_rss_mb: read_process_peak_rss_mb(),
+                    pre_energy: None,
+                    post_energy: None,
+                    cloud_egress_bytes: 0,
+                };
+                Ok(NeuralRouteOutcome {
+                    command: RoutedVoiceCommand {
+                        tool: MobileToolName::CheckPrivacyLedger,
+                        arguments: json!({}),
+                        routed_by: format!("functiongemma-v4-substrate:{}", sub_cmd.tool.as_str()),
+                        confidence: sub_cmd.confidence,
+                        transcript: trimmed.to_string(),
+                    },
+                    substrate_command: Some(sub_cmd),
+                    abstained_reason: None,
+                    raw_output: Some(full_output),
+                    telemetry,
+                })
+            }
+            Ok(ParsedFunctionGemmaCall::Core(mut cmd)) => {
                 // Guard against small-model hallucination of `pair_lan_node` without LAN/URL
                 // intent or incomplete `run_micro_app_action` missing required `action_id`.
                 let invalid_reason = if cmd.tool == MobileToolName::PairLanNode
@@ -1114,7 +1321,6 @@ impl MobileNeuralRuntime {
                     fb.telemetry.decode_tps = stream_res.decode_tps;
                     return Ok(fb);
                 }
-                let router_kv_label = format!("{:?}", engine.kv_stats().precision);
                 // Fill contextual `app_id` if FunctionGemma omitted it on an active app command.
                 fill_contextual_app_id(&mut cmd, active_app_id, installed_app_ids);
                 let telemetry = NeuralTelemetry {
@@ -1138,6 +1344,8 @@ impl MobileNeuralRuntime {
                 };
                 Ok(NeuralRouteOutcome {
                     command: cmd,
+                    substrate_command: None,
+                    abstained_reason: None,
                     raw_output: Some(full_output),
                     telemetry,
                 })
@@ -1485,6 +1693,7 @@ impl MobileNeuralRuntime {
         }
         self.router_path = None;
         self.router_model_id = None;
+        self.router_quant_format = None;
         self.builder_path = None;
         self.builder_model_id = None;
         self.health_path = None;
@@ -1577,7 +1786,12 @@ impl MobileNeuralRuntime {
 
         self.residency_policy = if cap.tier == MedGemmaE4bResidencyTier::SingleResidentSwap
             || device.total_ram_mb <= 4_096
-            || device.available_ram_mb < 1_600
+            || device.available_ram_mb < 2_200
+            || matches!(
+                device.thermal_state,
+                ThermalState::Serious | ThermalState::Critical
+            )
+            || device.low_power_mode
         {
             ResidencyPolicy::SingleResidentSwap
         } else {
@@ -1937,6 +2151,8 @@ fn deterministic_route_fallback(
     let telemetry = NeuralTelemetry::deterministic_fallback("deterministic-local-router", reason);
     NeuralRouteOutcome {
         command,
+        substrate_command: None,
+        abstained_reason: None,
         raw_output: None,
         telemetry,
     }
@@ -2765,6 +2981,9 @@ pub fn neural_runtime_status_json(rt: &MobileNeuralRuntime) -> Value {
         "residency_policy": rt.residency_policy(),
         "router_loaded": rt.is_router_loaded(),
         "router_available": rt.has_router(),
+        "router_quant_format": rt.router_quant_format(),
+        "router_prompt_mode": rt.router_prompt_mode(),
+        "router_device_group_id": rt.router_device_group_id(),
         "builder_loaded": rt.is_builder_loaded(),
         "builder_available": rt.has_builder(),
         "health_engine_loaded": rt.is_health_engine_loaded(),
@@ -2780,6 +2999,7 @@ pub fn neural_runtime_status_json(rt: &MobileNeuralRuntime) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice_router::parse_functiongemma_tool_call;
 
     #[test]
     fn apple_a15_functiongemma_missing_closing_brace_and_terminator_recovery() {
@@ -2847,6 +3067,21 @@ mod tests {
             .expect("UTF-8 JSON string missing final '}' before <end_of_turn> must parse");
         assert_eq!(cmd7.tool, MobileToolName::EditMicroApp);
         assert_eq!(cmd7.arguments["instruction"], "Add café — 💊 tracker");
+
+        // 8. Missing closing `<escape>` immediately before `,<ident>:<escape>...<escape>}`
+        //    inside an otherwise properly closed `{...}` call (observed on Q4_0 v4.2).
+        let missing_mid_escape = "<start_function_call>call:create_micro_app{prompt:<escape>Build an offline freelance client time tracker,suggested_id:<escape>client_hours_log<escape>}<end_function_call>";
+        let cmd8 = parse_functiongemma_tool_call(
+            missing_mid_escape,
+            "Build an offline freelance client time tracker, billable hours, and CSV invoice log",
+        )
+        .expect("closed call missing single <escape> before ,suggested_id:<escape> must recover");
+        assert_eq!(cmd8.tool, MobileToolName::CreateMicroApp);
+        assert_eq!(
+            cmd8.arguments["prompt"],
+            "Build an offline freelance client time tracker"
+        );
+        assert_eq!(cmd8.arguments["suggested_id"], "client_hours_log");
     }
 
     #[test]

@@ -517,7 +517,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
     }
 
     /// Probes live Apple hardware metrics and evaluates all 10 pinned 4 GB & MedGemma 2 E4B models.
-    public func evaluateModelCompatibility(verifySha256: Bool = false) {
+    public func evaluateModelCompatibility(verifySha256: Bool = true) {
         guard let coreClient = client as? SelfwareCoreClient else { return }
         let overrideJson = ApplePeripheralBridge.probeCompatibilityProbeOverrideJson(verifySha256: verifySha256)
         if let report = try? coreClient.evaluateModelCompatibility(
@@ -1854,7 +1854,7 @@ public struct SubstrateRootView: View {
             coordinator.refreshPeripheralAudit()
             activeSheet = .privacyPeripherals
         case .models:
-            coordinator.evaluateModelCompatibility(verifySha256: false)
+            coordinator.evaluateModelCompatibility(verifySha256: true)
             activeSheet = .models
         }
     }
@@ -1914,7 +1914,7 @@ public struct SubstrateRootView: View {
                 installer: coordinator.modelInstaller,
                 airGapHardLock: coordinator.airGapHardLock,
                 compatibilityReport: coordinator.modelCompatibilityReport,
-                onEvaluateCompatibility: { coordinator.evaluateModelCompatibility(verifySha256: false) },
+                onEvaluateCompatibility: { coordinator.evaluateModelCompatibility(verifySha256: true) },
                 onReloadModels: { coordinator.loadLocalModels() },
                 onClose: { activeSheet = nil }
             )

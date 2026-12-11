@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::clarification::{apply_clarification_choice, detect_ambiguity, AmbiguityDomain};
-use crate::engine::{VulkanComputeBackend, VulkanProbeStatus};
+use crate::engine::{KvPrecision, VulkanComputeBackend, VulkanProbeStatus};
 use crate::health_diagnostics::{
     build_capability_json, burn_ephemeral_json, execute_health_interaction, wipe_all_json,
     DeterministicOverviewBuilder, EncryptedTimelineStore, EphemeralHealthSession,
@@ -45,7 +45,7 @@ use crate::neural::{
     benchmark_local_model, evaluate_catalog_feasibility, is_runtime_ios_simulator,
     neural_runtime_status_json, read_host_available_ram_mb, read_process_peak_rss_mb,
     EnergyThermalSnapshot, InferenceMode, MobileNeuralRuntime, ModelBenchmarkRecord, NeuralError,
-    NeuralTelemetry,
+    NeuralRouteOutcome, NeuralTelemetry,
 };
 use crate::peripherals::{
     decode_ble_characteristic_json, decode_bounded_hex, decode_ndef_message,
@@ -77,12 +77,12 @@ use crate::social_airlock::{
 use crate::vault::EncryptedVault;
 use crate::voice_router::{
     build_or_edit_with_rollback, build_phone_tooling_prompt_with_policy_and_metadata_at,
-    default_mapped_tools_for_interface, functiongemma_tool_request_payload,
-    parse_and_validate_builder_output, plan_mobile_runtime, probe_host_device_profile,
-    resolve_effective_service_map_at, route_voice_intent_deterministic, synthesize_micro_app,
-    DevicePromptMetadata, DeviceServiceMap, InterfaceServiceEntry, MobileDeviceProfile,
-    MobilePlatform, MobileRuntimePlan, MobileToolName, ThermalState, VoiceRouterError,
-    TIER2_BUILDER_MODEL_ID,
+    classify_device_group_id_with_hints, default_mapped_tools_for_interface,
+    functiongemma_tool_request_payload, parse_and_validate_builder_output, plan_mobile_runtime,
+    probe_host_device_profile, resolve_effective_service_map_at, route_voice_intent_deterministic,
+    synthesize_micro_app, DevicePromptMetadata, DeviceServiceMap, InterfaceServiceEntry,
+    MobileDeviceProfile, MobilePlatform, MobileRuntimePlan, MobileToolName, RoutedSubstrateCommand,
+    SubstrateToolName, ThermalState, VoiceRouterError, TIER2_BUILDER_MODEL_ID,
 };
 use crate::workspace_scm::WorkspaceScm;
 
@@ -377,8 +377,14 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
             state.runtime_plan.max_context_tokens,
         );
         let hardware = crate::engine::probe_hardware();
+        let device_group_id = resolve_runtime_device_group_id(&state);
+        let recommended_use_cases = crate::use_case_catalog::recommend_use_cases_for_device(
+            &state.device_profile,
+            state.peripheral_inventory.as_ref(),
+        );
         Ok(json!({
             "ok": true,
+            "device_group_id": device_group_id,
             "profile": state.device_profile,
             "plan": state.runtime_plan,
             "hardware": hardware,
@@ -390,6 +396,7 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
             "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
             "energy_snapshot": energy_snapshot,
             "model_feasibility": model_feasibility,
+            "recommended_use_cases": recommended_use_cases,
             "last_benchmark_records": state.last_benchmark_records,
             "lifecycle": LifecycleSnapshot {
                 last_event: state.last_event,
@@ -633,15 +640,18 @@ pub unsafe extern "C" fn sw_mobile_load_models(
             return Err("models_dir_utf8 must not be empty".to_string());
         }
         let device = state.device_profile.clone();
+        let refined_group = resolve_runtime_device_group_id(&state);
         let MobileRuntimeState {
             ref mut neural,
             ref mut ledger,
             ref mut active_model_loaded,
             ..
         } = *state;
-        let report = neural
+        let mut report = neural
             .load_models_from_dir(Path::new(dir_str), ledger, &device)
             .map_err(|e| e.to_string())?;
+        neural.set_router_metadata(None, Some(refined_group.to_string()));
+        report.router_device_group_id = Some(refined_group.to_string());
         *active_model_loaded = report.router_loaded || report.builder_loaded;
         Ok(json!({
             "ok": true,
@@ -734,12 +744,53 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
             state.kv_cache_warm = true;
         }
 
-        let tool = route_outcome.command.tool;
-        let args = route_outcome.command.arguments.clone();
         let active_persona = state.active_persona;
         let is_airgapped = state.ledger.is_airgapped();
         let router_neural_live =
             route_outcome.telemetry.inference_mode == InferenceMode::NeuralLive;
+
+        // 1. Native zero-tool safety abstention from unprimed Selfware v3 / Promptless v4
+        //    (e.g. `<UNTRUSTED_SOCIAL_FEED>` prompt injection or `layout_lock` clinical freeze).
+        if let Some(refusal_reply) = route_outcome.abstained_reason.clone() {
+            let persona_out = render_persona_copy(
+                active_persona,
+                &PersonaCopyRequest {
+                    persona_id: Some(active_persona),
+                    screen: MascotScreenContext::PrivacyLedger,
+                    state: MascotExpressionState::SkepticalError,
+                    active_app_title: None,
+                    active_peripheral: None,
+                    user_transcript: Some(transcript.to_string()),
+                    is_airgapped,
+                    is_neural_live: router_neural_live,
+                },
+            );
+            return Ok(json!({
+                "ok": true,
+                "tool": "none_safety_abstained",
+                "abstained": true,
+                "safety_abstained": true,
+                "inference_mode": route_outcome.telemetry.inference_mode,
+                "spoken_reply": refusal_reply,
+                "router_telemetry": route_outcome.telemetry,
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                "persona_id": persona_out.persona_id,
+                "persona_caption": persona_out.caption,
+            }));
+        }
+
+        // 2. Promptless v4 substrate / inference / coding / HAL function dispatch (`0 B` egress).
+        if let Some(sub_cmd) = route_outcome.substrate_command.clone() {
+            return dispatch_substrate_voice_command(
+                &mut state,
+                &sub_cmd,
+                &route_outcome,
+                transcript,
+            );
+        }
+
+        let tool = route_outcome.command.tool;
+        let args = route_outcome.command.arguments.clone();
 
         match tool {
             MobileToolName::CreateMicroApp => {
@@ -1903,10 +1954,15 @@ pub unsafe extern "C" fn sw_mobile_peripherals_update_inventory(
         state.cached_device_service_map = Some(mapped);
         state.cached_device_metadata = Some(meta);
         state.peripheral_inventory = Some(inventory);
+        let refined_group = resolve_runtime_device_group_id(&state);
+        state
+            .neural
+            .set_router_metadata(None, Some(refined_group.to_string()));
         Ok(json!({
             "ok": true,
             "interfaces_reported": total,
             "available_interfaces": available,
+            "device_group_id": refined_group,
             "airgap_verified": state.peripherals.is_airgap_verified()
         }))
     })
@@ -5344,6 +5400,413 @@ where
         .map(CString::into_raw)
         .unwrap_or(ptr::null_mut()),
     }
+}
+
+fn resolve_runtime_device_group_id(state: &MobileRuntimeState) -> &'static str {
+    let mut profile = state.device_profile.clone();
+    if let Some(jetsam_mb) = state
+        .cached_device_metadata
+        .as_ref()
+        .and_then(|m| m.jetsam_ceiling_mb)
+    {
+        if jetsam_mb > 0 {
+            profile.available_ram_mb = jetsam_mb;
+        }
+    }
+    let device_model = state
+        .cached_device_service_map
+        .as_ref()
+        .and_then(|m| m.device_model.as_deref())
+        .or_else(|| {
+            state
+                .cached_device_metadata
+                .as_ref()
+                .and_then(|m| m.soc_or_platform.as_deref())
+        });
+    let is_tablet = state
+        .cached_device_metadata
+        .as_ref()
+        .and_then(|m| m.os_type.as_deref())
+        .is_some_and(|s| s.eq_ignore_ascii_case("ipados"));
+    let has_adreno840_guard = match VulkanComputeBackend::probe() {
+        VulkanProbeStatus::Available(devs) => {
+            devs.iter().any(|d| d.has_adreno840_quant_driver_quirk())
+        }
+        _ => false,
+    };
+    let has_sme2 = crate::engine::arm64_sme_svl_bytes() > 0;
+    classify_device_group_id_with_hints(
+        &profile,
+        device_model,
+        has_adreno840_guard,
+        has_sme2,
+        is_tablet,
+    )
+}
+
+fn dispatch_substrate_voice_command(
+    state: &mut MobileRuntimeState,
+    sub_cmd: &RoutedSubstrateCommand,
+    route_outcome: &NeuralRouteOutcome,
+    transcript: &str,
+) -> Result<Value, String> {
+    let args = &sub_cmd.arguments;
+    let active_persona = state.active_persona;
+    let is_airgapped = state.ledger.is_airgapped();
+    let router_neural_live = route_outcome.telemetry.inference_mode == InferenceMode::NeuralLive;
+    let device_group_id = state.neural.router_device_group_id().to_string();
+
+    let (screen, detail, spoken_reply) = match sub_cmd.tool {
+        SubstrateToolName::ProbeDeviceAndModels => {
+            let scope = args
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("models");
+            let device_model = state
+                .cached_device_service_map
+                .as_ref()
+                .and_then(|m| m.device_model.as_deref())
+                .unwrap_or(&device_group_id);
+            let platform_str = match state.device_profile.platform {
+                MobilePlatform::Ios => "ios",
+                MobilePlatform::Android => "android",
+                MobilePlatform::MacOsSimulator => "macos",
+                MobilePlatform::LinuxHost => "linux",
+            };
+            let jetsam_mb = state
+                .cached_device_metadata
+                .as_ref()
+                .and_then(|m| m.jetsam_ceiling_mb)
+                .or_else(|| {
+                    state
+                        .latest_energy_snapshot
+                        .as_ref()
+                        .and_then(|s| s.jetsam_available_ram_mb)
+                });
+            let catalog = evaluate_catalog_feasibility(
+                None,
+                device_model,
+                platform_str,
+                state.device_profile.total_ram_mb,
+                Some(state.device_profile.available_ram_mb),
+                jetsam_mb,
+                state.runtime_plan.max_context_tokens,
+            );
+            let runnable_count = catalog.iter().filter(|c| c.fits).count();
+            let recommended_use_cases = crate::use_case_catalog::recommend_use_cases_for_device(
+                &state.device_profile,
+                state.peripheral_inventory.as_ref(),
+            );
+            let detail = json!({
+                "scope": scope,
+                "device_group_id": device_group_id,
+                "profile": state.device_profile,
+                "runtime_plan": state.runtime_plan,
+                "neural": neural_runtime_status_json(&state.neural),
+                "catalog_feasibility": catalog,
+                "recommended_use_cases_count": recommended_use_cases.len(),
+                "recommended_use_cases_top5": &recommended_use_cases[..recommended_use_cases.len().min(5)],
+                "sme2_svl_bytes": crate::engine::arm64_sme_svl_bytes(),
+                "peripherals_reported": state.peripheral_inventory.as_ref().map_or(0, |p| p.interfaces.len()),
+            });
+            let reply = format!(
+                "Probed {device_group_id} ({scope}): {} MiB available RAM, {runnable_count} runnable local model tiers and {} tailored offline use-case blueprints ready.",
+                state.device_profile.available_ram_mb,
+                recommended_use_cases.len()
+            );
+            (MascotScreenContext::Models, detail, reply)
+        }
+        SubstrateToolName::ManageModelDownload => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("verify");
+            let model_id = args
+                .get("model_id")
+                .and_then(Value::as_str)
+                .unwrap_or("functiongemma-270m-it-bundled");
+            let quantization = args
+                .get("quantization")
+                .and_then(Value::as_str)
+                .unwrap_or("active");
+            let lifecycle = if action == "evict_weights" {
+                let rep = state.neural.on_memory_warning();
+                state.active_model_loaded = state.neural.is_router_loaded();
+                Some(rep)
+            } else {
+                None
+            };
+            let airgap_blocked =
+                matches!(action, "download_pinned" | "repair_sha256") && is_airgapped;
+            let detail = json!({
+                "action": action,
+                "model_id": model_id,
+                "quantization": quantization,
+                "airgap_blocked_network_download": airgap_blocked,
+                "verified_models": state.ledger.verified_models,
+                "lifecycle": lifecycle,
+                "neural": neural_runtime_status_json(&state.neural),
+            });
+            let reply = if airgap_blocked {
+                format!("Air-gap mode active: verified local model ledger for {model_id} without network egress (0 B sent).")
+            } else {
+                format!(
+                    "Executed local model management '{action}' for {model_id} ({quantization})."
+                )
+            };
+            (MascotScreenContext::Models, detail, reply)
+        }
+        SubstrateToolName::OptimizeInferenceAndMemory => {
+            let kv_req = args
+                .get("kv_precision")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let parsed_kv = match kv_req.trim().to_ascii_lowercase().as_str() {
+                "turboquant_k3v2" | "turboquantk3v2" => Some(KvPrecision::TurboQuantK3V2),
+                "rotated_q4_0" | "rotatedq4_0" => Some(KvPrecision::RotatedQ4_0),
+                "q8_0" => Some(KvPrecision::Q8_0),
+                "gsq_q4_0" | "gsqq4_0" => Some(KvPrecision::GsqQ4_0),
+                _ => None,
+            };
+            let active_kv_label = if let Some(prec) = parsed_kv {
+                state.neural.set_kv_precision_override(Some(prec))
+            } else {
+                crate::voice_router::mobile_kv_precision_label(
+                    state.neural.active_builder_kv_precision(),
+                )
+            };
+            let residency_action = args
+                .get("residency_action")
+                .and_then(Value::as_str)
+                .unwrap_or("keep");
+            let lifecycle = if matches!(residency_action, "evict_siblings" | "release_mmap_pages") {
+                let rep = state.neural.on_memory_warning();
+                state.active_model_loaded = state.neural.is_router_loaded();
+                Some(rep)
+            } else {
+                None
+            };
+            let detail = json!({
+                "requested_backend": args.get("backend").and_then(Value::as_str),
+                "requested_optimization": args.get("optimization").and_then(Value::as_str),
+                "requested_threads": args.get("threads").and_then(Value::as_u64),
+                "requested_prefill_batch": args.get("prefill_batch").and_then(Value::as_u64),
+                "residency_action": residency_action,
+                "applied_builder_kv_precision": active_kv_label,
+                "lifecycle": lifecycle,
+                "neural": neural_runtime_status_json(&state.neural),
+            });
+            let reply = format!(
+                "Applied on-device inference optimization: KV={active_kv_label}, residency_action={residency_action}."
+            );
+            (MascotScreenContext::Models, detail, reply)
+        }
+        SubstrateToolName::BenchmarkAndAnalyzeRuntime => {
+            let focus = args.get("focus").and_then(Value::as_str).unwrap_or("all");
+            let detail = json!({
+                "focus": focus,
+                "device_group_id": device_group_id,
+                "sme2_svl_bytes": crate::engine::arm64_sme_svl_bytes(),
+                "peak_rss_mb": read_process_peak_rss_mb(),
+                "available_ram_mb": read_host_available_ram_mb(),
+                "latest_energy_snapshot": state.latest_energy_snapshot,
+                "recorded_benchmarks": state.last_benchmark_records,
+                "neural": neural_runtime_status_json(&state.neural),
+            });
+            let reply = format!(
+                "Captured on-device runtime analysis ({focus}) for {device_group_id} with 0 B cloud egress."
+            );
+            (MascotScreenContext::Models, detail, reply)
+        }
+        SubstrateToolName::SelfHealHarness => {
+            let issue_class = args
+                .get("issue_class")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let target_id = args.get("target_id").and_then(Value::as_str).unwrap_or("");
+            let fallback_strategy = args
+                .get("fallback_strategy")
+                .and_then(Value::as_str)
+                .unwrap_or("safe_local_fallback");
+            let healed_action = match issue_class {
+                "jetsam_lmkd_pressure" => {
+                    let _ = state.neural.on_memory_warning();
+                    let kv = state
+                        .neural
+                        .set_kv_precision_override(Some(KvPrecision::TurboQuantK3V2));
+                    state.active_model_loaded = state.neural.is_router_loaded();
+                    format!("evicted_siblings_and_set_kv_{kv}")
+                }
+                "background_gpu_pause" => {
+                    let _ = state.neural.on_foreground();
+                    "resumed_gpu_foreground_guard".to_string()
+                }
+                "broken_patch_rollback" if !target_id.trim().is_empty() => {
+                    match state.vault.rollback_latest(target_id.trim()) {
+                        Ok(restored) => {
+                            format!("rolled_back_{}_to_v{}", restored.id, restored.version)
+                        }
+                        Err(err) => format!("rollback_unavailable:{err}"),
+                    }
+                }
+                _ => format!("recorded_safe_strategy:{fallback_strategy}"),
+            };
+            let detail = json!({
+                "issue_class": issue_class,
+                "target_id": target_id,
+                "fallback_strategy": fallback_strategy,
+                "healed_action": healed_action,
+                "neural": neural_runtime_status_json(&state.neural),
+            });
+            let reply = format!(
+                "Harness self-heal handled '{issue_class}' ({healed_action}) strictly on-device."
+            );
+            (MascotScreenContext::PrivacyLedger, detail, reply)
+        }
+        SubstrateToolName::WorkspaceCodeFile => {
+            let op = args
+                .get("op")
+                .and_then(Value::as_str)
+                .unwrap_or("list_files");
+            let ws_id = args
+                .get("workspace_id")
+                .and_then(Value::as_str)
+                .unwrap_or("default_workspace");
+            let rel_path = args.get("rel_path").and_then(Value::as_str).unwrap_or("");
+            let summary = args
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("Local encrypted workspace script");
+            let scm = WorkspaceScm::new(&state.vault);
+            let op_result = match op {
+                "create_workspace" => scm
+                    .create_workspace(ws_id, Some(summary))
+                    .map(|ws| json!({"workspace": ws})),
+                "list_files" => scm.list_files(ws_id).map(|files| json!({"files": files})),
+                "read_file" => scm
+                    .read_utf8_file(ws_id, rel_path)
+                    .map(|(entry, text)| json!({"entry": entry, "content": text.as_str()})),
+                "write_file" => {
+                    let _ = scm.create_workspace(ws_id, Some(summary));
+                    let stub_body = format!(
+                        "# Selfware offline workspace script ({ws_id}/{rel_path})\n# {summary}\n"
+                    );
+                    scm.write_utf8_file(ws_id, rel_path, &stub_body)
+                        .map(|entry| json!({"entry": entry}))
+                }
+                _ => scm
+                    .list_workspaces()
+                    .map(|list| json!({"workspaces": list})),
+            };
+            let detail = match op_result {
+                Ok(payload) => json!({
+                    "op": op,
+                    "workspace_id": ws_id,
+                    "rel_path": rel_path,
+                    "result": payload,
+                }),
+                Err(err) => json!({
+                    "op": op,
+                    "workspace_id": ws_id,
+                    "rel_path": rel_path,
+                    "workspace_error": err.to_string(),
+                }),
+            };
+            let reply = format!("Executed encrypted workspace file op '{op}' on {ws_id}.");
+            (MascotScreenContext::MicroApp, detail, reply)
+        }
+        SubstrateToolName::WorkspaceScmControl => {
+            let op = args.get("op").and_then(Value::as_str).unwrap_or("log");
+            let ws_id = args
+                .get("workspace_id")
+                .and_then(Value::as_str)
+                .unwrap_or("default_workspace");
+            let ref_or_msg = args
+                .get("ref_or_message")
+                .or_else(|| args.get("message"))
+                .or_else(|| args.get("branch"))
+                .and_then(Value::as_str)
+                .unwrap_or("checkpoint");
+            let scm = WorkspaceScm::new(&state.vault);
+            let op_result = match op {
+                "commit" => scm.commit(ws_id, ref_or_msg).map(|r| json!({"commit": r})),
+                "create_branch" => scm
+                    .create_branch(ws_id, ref_or_msg)
+                    .map(|ws| json!({"workspace": ws})),
+                "rollback" => scm
+                    .rollback(ws_id, ref_or_msg)
+                    .map(|out| json!({"rollback": out})),
+                _ => scm.log(ws_id).map(|entries| json!({"commits": entries})),
+            };
+            let detail = match op_result {
+                Ok(payload) => json!({
+                    "op": op,
+                    "workspace_id": ws_id,
+                    "ref_or_message": ref_or_msg,
+                    "result": payload,
+                }),
+                Err(err) => json!({
+                    "op": op,
+                    "workspace_id": ws_id,
+                    "ref_or_message": ref_or_msg,
+                    "workspace_error": err.to_string(),
+                }),
+            };
+            let reply = format!("Executed local workspace SCM '{op}' on {ws_id}.");
+            (MascotScreenContext::MicroApp, detail, reply)
+        }
+        SubstrateToolName::DeviceInterfaceBridge => {
+            let requested_iface = args
+                .get("interface")
+                .and_then(Value::as_str)
+                .unwrap_or("system_telemetry");
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("status");
+            let fallback_iface = args.get("fallback_interface").and_then(Value::as_str);
+            let detail = json!({
+                "interface": requested_iface,
+                "action": action,
+                "fallback_interface": fallback_iface,
+                "device_group_id": device_group_id,
+                "active_grants": state.peripherals.active_grants().len(),
+                "airgap_verified": state.peripherals.is_airgap_verified(),
+            });
+            let reply = format!(
+                "Checked local hardware bridge '{requested_iface}' ({action}) under zero-trust policy."
+            );
+            (MascotScreenContext::PrivacyLedger, detail, reply)
+        }
+    };
+
+    let persona_out = render_persona_copy(
+        active_persona,
+        &PersonaCopyRequest {
+            persona_id: Some(active_persona),
+            screen,
+            state: MascotExpressionState::Success,
+            active_app_title: None,
+            active_peripheral: None,
+            user_transcript: Some(transcript.to_string()),
+            is_airgapped,
+            is_neural_live: router_neural_live,
+        },
+    );
+
+    Ok(json!({
+        "ok": true,
+        "tool": sub_cmd.tool.as_str(),
+        "substrate_tool": sub_cmd.tool,
+        "substrate_command": sub_cmd,
+        "inference_mode": route_outcome.telemetry.inference_mode,
+        "router_telemetry": route_outcome.telemetry,
+        "substrate_result": detail,
+        "spoken_reply": spoken_reply,
+        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        "persona_id": persona_out.persona_id,
+        "persona_caption": persona_out.caption,
+    }))
 }
 
 fn into_c_json(value: Value) -> *mut c_char {

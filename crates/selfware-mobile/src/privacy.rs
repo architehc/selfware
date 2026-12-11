@@ -362,6 +362,14 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         size_bytes: 165_726_688,
         kv_precision: "Q8_0",
     },
+    PinnedModelArtifact {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+        quant_format: "SELFWARE-V4-PROMPTLESS-Q4_0-EMBQ4",
+        url: "https://huggingface.co/unsloth/functiongemma-270m-it",
+        sha256: "28a27299e84dc4637b8850b74ff958a5d45938bf619833574260c1494942b6e1",
+        size_bytes: 165_726_688,
+        kv_precision: "Q8_0",
+    },
 ];
 
 /// Canonical Selfware model identifier for MedGemma 2 4B (E4B).

@@ -352,8 +352,15 @@ fun ModelManagerScreen(
         DefaultAndroidModelCohort.forEach { entry ->
             val state = states[entry.id] ?: ModelDownloadState.NotInstalled
             val compat = compatById[entry.id]
-            val fits = totalRamGiB >= (entry.minRamGiB - 0.8)
             val downloadBlocked = airGapHardLock || compat?.status == ModelCompatibilityStatus.INCOMPATIBLE
+            val (badgeLabel, badgeLevel) = when (compat?.status) {
+                ModelCompatibilityStatus.COMPATIBLE -> "COMPATIBLE" to HonestStatusLevel.VERIFIED
+                ModelCompatibilityStatus.TIGHT -> "TIGHT" to HonestStatusLevel.PARTIAL
+                ModelCompatibilityStatus.INCOMPATIBLE -> "INCOMPATIBLE" to HonestStatusLevel.BLOCKED
+                // AGENTS.md Rule 3: never render an optimistic green "FITS" badge before
+                // the live Rust hardware/RAM compatibility probe completes.
+                null -> "PROBING RAM…" to HonestStatusLevel.PARTIAL
+            }
             Card(
                 colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
                 border = BorderStroke(1.dp, SelfwareColors.Hairline),
@@ -375,10 +382,7 @@ fun ModelManagerScreen(
                             Text(entry.displayName, color = SelfwareColors.TextPrimary, fontWeight = FontWeight.SemiBold)
                             Text(entry.role, style = MaterialTheme.typography.bodySmall, color = SelfwareColors.TextSecondary)
                         }
-                        HonestStatusBadge(
-                            if (fits) "FITS ${entry.minRamGiB}GB+" else "TIGHT RAM",
-                            if (fits) HonestStatusLevel.VERIFIED else HonestStatusLevel.PARTIAL
-                        )
+                        HonestStatusBadge(badgeLabel, badgeLevel)
                     }
 
                     Text(

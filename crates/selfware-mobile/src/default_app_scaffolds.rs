@@ -4422,9 +4422,17 @@ pub struct DirectAppEditPatch {
     /// Optional top-level child node ID to remove/hide from the root stack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remove_node_id: Option<String>,
-    /// Optional quick card appended directly to the app's UI tree.
+    /// Optional quick card appended directly to the app's UI tree (`note`, `timer`, `metric`,
+    /// `progress`, or `checklist`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub add_quick_card: Option<QuickCardSpec>,
+    /// Optional ambient episodic backdrop mood (`calm_growth`, `steady_focus`, `warm_alert`,
+    /// or `night_recovery`) rendered behind the fullscreen canvas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambient_mood: Option<String>,
+    /// When `Some(true)`, injects a local-only CSV `ExportLocalFile` action & button (`0 B` egress).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_local_export: Option<bool>,
 }
 
 /// Typed receipt returned after applying a [`DirectAppEditPatch`] in [`EncryptedVault`].
@@ -4677,6 +4685,18 @@ pub fn direct_edit_patch_from_tool_args(args: &serde_json::Value) -> DirectAppEd
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
     }
+    if patch.ambient_mood.is_none() {
+        patch.ambient_mood = obj
+            .get("ambient_mood")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+    }
+    if patch.add_local_export.is_none() {
+        patch.add_local_export = obj
+            .get("add_local_export")
+            .and_then(serde_json::Value::as_bool);
+    }
 
     patch
 }
@@ -4767,6 +4787,51 @@ pub fn apply_direct_user_edit_to_bundle(
                 unit: None,
                 trend_key: None,
             },
+            "progress" => UiNode::ProgressBar {
+                id: format!("user_prog_{slug}"),
+                label: card.body.clone(),
+                value_key: format!("user_prog_val_{slug}"),
+                goal: f64::from(card.duration_seconds.unwrap_or(100).max(1)),
+                unit: None,
+                accent_hex: edited.accent_hex.clone(),
+            },
+            "checklist" => {
+                let col_name = format!("user_chk_{slug}");
+                let toggle_id = format!("toggle_user_chk_{slug}");
+                let add_id = format!("add_user_chk_{slug}");
+                if !edited
+                    .swl_workflow
+                    .actions
+                    .iter()
+                    .any(|a| a.id() == toggle_id)
+                {
+                    edited
+                        .swl_workflow
+                        .actions
+                        .push(SwlAction::ToggleRecordField {
+                            id: toggle_id.clone(),
+                            collection: col_name.clone(),
+                            key_field: "item".to_string(),
+                            field: "done".to_string(),
+                        });
+                }
+                if !edited.swl_workflow.actions.iter().any(|a| a.id() == add_id) {
+                    edited.swl_workflow.actions.push(SwlAction::AppendRecord {
+                        id: add_id.clone(),
+                        collection: col_name.clone(),
+                        fields: vec!["item".to_string(), "done".to_string()],
+                    });
+                }
+                UiNode::Checklist {
+                    id: format!("user_checklist_{slug}"),
+                    title: card.body.clone(),
+                    collection: col_name,
+                    label_field: "item".to_string(),
+                    checked_field: "done".to_string(),
+                    toggle_action_id: toggle_id,
+                    add_action_id: Some(add_id),
+                }
+            }
             _ => UiNode::Markdown {
                 id: format!("user_md_{slug}"),
                 content: card.body.clone(),
@@ -4783,6 +4848,89 @@ pub fn apply_direct_user_edit_to_bundle(
             children.push(new_card);
         }
         changes.push(format!("added_card:{card_id}"));
+    }
+
+    if let Some(mood) = &patch.ambient_mood {
+        let curve = match mood.trim().to_ascii_lowercase().as_str() {
+            "calm_growth" | "rising" => Some(AmbientCurveBackdrop {
+                normalized_points: vec![0.22, 0.36, 0.50, 0.66, 0.80, 0.92],
+                polarity: CurvePolarity::Rising,
+                intensity: 0.12,
+                observed_subject: Some("calm_growth".to_string()),
+                window_label: Some("7d".to_string()),
+            }),
+            "steady_focus" | "flat" => Some(AmbientCurveBackdrop {
+                normalized_points: vec![0.48, 0.50, 0.52, 0.50, 0.51, 0.50],
+                polarity: CurvePolarity::Flat,
+                intensity: 0.08,
+                observed_subject: Some("steady_focus".to_string()),
+                window_label: Some("24h".to_string()),
+            }),
+            "warm_alert" | "volatile" => Some(AmbientCurveBackdrop {
+                normalized_points: vec![0.25, 0.80, 0.35, 0.85, 0.40, 0.72],
+                polarity: CurvePolarity::Volatile,
+                intensity: 0.12,
+                observed_subject: Some("warm_alert".to_string()),
+                window_label: Some("24h".to_string()),
+            }),
+            "night_recovery" | "drawdown" => Some(AmbientCurveBackdrop {
+                normalized_points: vec![0.84, 0.72, 0.58, 0.45, 0.32, 0.24],
+                polarity: CurvePolarity::Drawdown,
+                intensity: 0.10,
+                observed_subject: Some("night_recovery".to_string()),
+                window_label: Some("24h".to_string()),
+            }),
+            _ => None,
+        };
+        if let Some(backdrop) = curve {
+            edited.ambient_curve = Some(backdrop);
+            changes.push(format!("ambient_mood={}", mood.trim()));
+        }
+    }
+
+    if patch.add_local_export == Some(true) {
+        let export_action_id = "user_export_local_csv".to_string();
+        let target_collection = edited
+            .swl_workflow
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                SwlAction::AppendRecord { collection, .. } => Some(collection.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "entries".to_string());
+        if !edited
+            .swl_workflow
+            .actions
+            .iter()
+            .any(|a| a.id() == export_action_id)
+        {
+            edited
+                .swl_workflow
+                .actions
+                .push(SwlAction::ExportLocalFile {
+                    id: export_action_id.clone(),
+                    collection: target_collection,
+                    format: ExportFormat::Csv,
+                });
+        }
+        let export_card_id = "user_card_local_export".to_string();
+        let export_card = UiNode::Card {
+            id: export_card_id.clone(),
+            title: "Offline Export".to_string(),
+            subtitle: Some("Strictly local CSV · 0 B cloud egress".to_string()),
+            children: vec![UiNode::Button {
+                id: "btn_user_export_local_csv".to_string(),
+                label: "Export Local CSV".to_string(),
+                action_id: export_action_id,
+                style: Some("secondary".to_string()),
+            }],
+        };
+        if let UiNode::VStack { children, .. } = &mut edited.ui_tree {
+            children.retain(|c| c.id() != export_card_id);
+            children.push(export_card);
+        }
+        changes.push("added_local_export_csv".to_string());
     }
 
     edited.version = base.version.saturating_add(1);
@@ -5279,6 +5427,7 @@ mod tests {
                     body: "Oolong Steep".to_string(),
                     duration_seconds: Some(180),
                 }),
+                ..Default::default()
             },
         )
         .expect("direct user edit must succeed");

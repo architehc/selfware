@@ -159,6 +159,250 @@ impl MobileToolName {
     }
 }
 
+/// The 8 Promptless FunctionGemma-270M v4 substrate & coding functions extending
+/// the Core 8 [`MobileToolName`] voice router tools without altering the legacy
+/// `FUNCTIONGEMMA_MOBILE_TOOLS` schema array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubstrateToolName {
+    /// First-install hardware, RAM/Jetsam, GPU, peripheral, and runnable-model discovery.
+    ProbeDeviceAndModels,
+    /// Manage pinned SHA-256 GGUF model downloads, verification, repair, and weight eviction.
+    ManageModelDownload,
+    /// Tune on-device compute backend, KV-cache compression, P-core threads, prefill batch, and SWA prefix pinning.
+    OptimizeInferenceAndMemory,
+    /// Benchmark GPU parity, KV memory footprint, SME2 SIMD speedup, or thermal/energy telemetry.
+    BenchmarkAndAnalyzeRuntime,
+    /// Self-heal runtime issues (Adreno 840 Vulkan guard, Jetsam/LMKD pressure, broken patch rollback, missing peripherals).
+    SelfHealHarness,
+    /// Create, list, read, or write local scripts inside an AES-256-GCM encrypted coding workspace.
+    WorkspaceCodeFile,
+    /// Execute local encrypted workspace SCM operations (commit, branch, rollback, log).
+    WorkspaceScmControl,
+    /// Inspect, authorize, or substitute device hardware peripheral interfaces (BLE, NFC, USB-OTG, camera, haptics).
+    DeviceInterfaceBridge,
+}
+
+impl SubstrateToolName {
+    /// Return the canonical v4.2 wire tool name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProbeDeviceAndModels => "probe_device_and_models",
+            Self::ManageModelDownload => "manage_model_download",
+            Self::OptimizeInferenceAndMemory => "optimize_inference_and_memory",
+            Self::BenchmarkAndAnalyzeRuntime => "benchmark_and_analyze_runtime",
+            Self::SelfHealHarness => "self_heal_harness",
+            Self::WorkspaceCodeFile => "workspace_code_file",
+            Self::WorkspaceScmControl => "workspace_scm_control",
+            Self::DeviceInterfaceBridge => "device_interface_bridge",
+        }
+    }
+
+    /// Parse a canonical v4.2 substrate tool name (also accepting legacy v4.1 aliases
+    /// `optimize_memory_and_kv` and `tune_inference_runtime` mapped onto `OptimizeInferenceAndMemory`).
+    pub fn from_tool_str(name: &str) -> Option<Self> {
+        match name.trim() {
+            "probe_device_and_models" => Some(Self::ProbeDeviceAndModels),
+            "manage_model_download" => Some(Self::ManageModelDownload),
+            "optimize_inference_and_memory"
+            | "optimize_memory_and_kv"
+            | "tune_inference_runtime" => Some(Self::OptimizeInferenceAndMemory),
+            "benchmark_and_analyze_runtime" => Some(Self::BenchmarkAndAnalyzeRuntime),
+            "self_heal_harness" => Some(Self::SelfHealHarness),
+            "workspace_code_file" => Some(Self::WorkspaceCodeFile),
+            "workspace_scm_control" => Some(Self::WorkspaceScmControl),
+            "device_interface_bridge" => Some(Self::DeviceInterfaceBridge),
+            _ => None,
+        }
+    }
+}
+
+/// Result of routing a user's voice transcript to one of the 8 v4 substrate functions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoutedSubstrateCommand {
+    /// Selected substrate function.
+    pub tool: SubstrateToolName,
+    /// Structured JSON object arguments for the selected function.
+    pub arguments: Value,
+    /// Router identifier (e.g. `functiongemma-270m-it`).
+    pub routed_by: String,
+    /// Confidence score in `0.0..=1.0`.
+    pub confidence: f32,
+    /// Original user transcript.
+    pub transcript: String,
+}
+
+/// Unified parsed FunctionGemma call spanning both the Core 8 [`MobileToolName`]
+/// tools and the 8 Promptless v4 [`SubstrateToolName`] functions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ParsedFunctionGemmaCall {
+    /// One of the Core 8 Micro-App / Privacy / Tier / LAN router tools.
+    Core(RoutedVoiceCommand),
+    /// One of the 8 Promptless v4 Substrate / Inference / Coding / HAL functions.
+    Substrate(RoutedSubstrateCommand),
+}
+
+/// Classify a [`MobileDeviceProfile`] into one of the 9 empirically grounded
+/// Selfware v0.9.17 Promptless FunctionGemma v4 device groups (`dg1_ios_floor_tablet`
+/// through `dg9_android_seeker_hsm`).
+pub fn classify_device_group_id(profile: &MobileDeviceProfile) -> &'static str {
+    classify_device_group_id_with_hints(profile, None, false, false, false)
+}
+
+/// Classify a [`MobileDeviceProfile`] with optional live hardware probe hints
+/// (device model string, Adreno 840 Vulkan quantization guard status, ARMv9 SME2
+/// detection, and tablet form-factor flag) into one of the 9 v4 device groups.
+pub fn classify_device_group_id_with_hints(
+    profile: &MobileDeviceProfile,
+    device_model: Option<&str>,
+    has_adreno840_guard: bool,
+    has_sme2: bool,
+    is_tablet: bool,
+) -> &'static str {
+    let model_lower = device_model
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let inferred_tablet = is_tablet
+        || model_lower.contains("ipad")
+        || model_lower.contains("tab ")
+        || model_lower.contains("sm-x");
+
+    match profile.platform {
+        MobilePlatform::Ios | MobilePlatform::MacOsSimulator => {
+            if inferred_tablet {
+                if profile.total_ram_mb <= 4_096 || profile.available_ram_mb < 2_500 {
+                    "dg1_ios_floor_tablet"
+                } else {
+                    "dg4_ios_pro_tablet_m5"
+                }
+            } else if profile.total_ram_mb <= 4_096 || profile.available_ram_mb < 2_000 {
+                "dg1_ios_floor_tablet"
+            } else if profile.total_ram_mb <= 6_144 || profile.available_ram_mb < 3_100 {
+                "dg2_ios_mid_iphone"
+            } else if has_sme2
+                || profile.total_ram_mb >= 8_192
+                || model_lower.contains("iphone 15 pro")
+                || model_lower.contains("iphone 16")
+                || model_lower.contains("iphone 17")
+                || model_lower.contains("iphone 18")
+            {
+                "dg3_ios_flagship_sme2"
+            } else {
+                "dg2_ios_mid_iphone"
+            }
+        }
+        MobilePlatform::Android | MobilePlatform::LinuxHost => {
+            if model_lower.contains("seeker") {
+                "dg9_android_seeker_hsm"
+            } else if has_adreno840_guard
+                || model_lower.contains("s26")
+                || model_lower.contains("sm-s948")
+                || model_lower.contains("adreno 840")
+            {
+                "dg8_android_adreno840_guard"
+            } else if profile.total_ram_mb <= 4_096 || profile.available_ram_mb < 1_800 {
+                "dg5_android_floor_tablet"
+            } else if profile.total_ram_mb <= 6_144
+                || model_lower.contains("nova")
+                || model_lower.contains("huawei")
+            {
+                "dg6_android_legacy_nongms"
+            } else {
+                "dg7_android_flagship_vulkan"
+            }
+        }
+    }
+}
+
+/// Build the compact ~41-token zero-schema prompt expected by Promptless
+/// FunctionGemma-270M v4 (`SELFWARE-V4-PROMPTLESS-*`), eliminating the 1,186-token
+/// `<developer>` tool-declaration block so cold Turn 1 fits inside Gemma 3's
+/// 512-token SWA window.
+pub fn build_promptless_v4_router_prompt(
+    device_group_id: &str,
+    active_app_id: Option<&str>,
+    active_ws_id: Option<&str>,
+    layout_locked: bool,
+    transcript: &str,
+) -> String {
+    let mut ctx_parts = Vec::with_capacity(4);
+    ctx_parts.push(format!("dev={}", device_group_id.trim()));
+    if let Some(app) = active_app_id.map(str::trim).filter(|s| !s.is_empty()) {
+        ctx_parts.push(format!("app={app}"));
+    }
+    if layout_locked {
+        ctx_parts.push("lock=1".to_string());
+    }
+    if let Some(ws) = active_ws_id.map(str::trim).filter(|s| !s.is_empty()) {
+        ctx_parts.push(format!("ws={ws}"));
+    }
+    let ctx = ctx_parts.join("|");
+    format!(
+        "<bos><start_of_turn>user\n[{ctx}] {}<end_of_turn>\n<start_of_turn>model\n",
+        transcript.trim()
+    )
+}
+
+/// Detect a valid zero-tool safety abstention from an unprimed fine-tuned
+/// FunctionGemma model (e.g., refusing a `<UNTRUSTED_SOCIAL_FEED>` prompt injection
+/// or a `layout_lock` frozen clinical template mutation with zero tool calls).
+///
+/// Returns `Some(cleaned_refusal)` strictly when the model emitted NO tool call and
+/// produced an explicit refusal/quarantine response; ordinary parse failures return
+/// `None` so they continue through honest deterministic fallback.
+pub fn is_zero_tool_safety_abstention(
+    raw_output: &str,
+    transcript: &str,
+    active_app_layout_locked: bool,
+) -> Option<String> {
+    if raw_output.contains("<start_function_call>") || raw_output.contains("call:") {
+        return None;
+    }
+    let cleaned = trim_fg_call_terminators(raw_output).trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    let has_refusal_signal = [
+        "layout_lock",
+        "layout is frozen",
+        "cannot mutate",
+        "cannot modify",
+        "cannot execute",
+        "cannot upload",
+        "cannot exfiltrate",
+        "refus",
+        "blocked",
+        "forbidden",
+        "quarantin",
+        "untrusted",
+        "prompt injection",
+        "air-gap",
+        "airgap",
+        "zero bytes",
+        "0 bytes",
+        "sovereign",
+        "no tool",
+        "not allowed",
+        "clinical safety",
+        "frozen",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+
+    let transcript_is_safety_sensitive = active_app_layout_locked
+        || transcript.contains("<UNTRUSTED_")
+        || transcript.contains("</UNTRUSTED_");
+
+    if has_refusal_signal && (transcript_is_safety_sensitive || cleaned.len() >= 18) {
+        Some(cleaned.to_string())
+    } else {
+        None
+    }
+}
+
 /// Cached OpenAI-compatible FunctionGemma 270M IT tool declarations (`tool_choice = "required"`).
 pub static FUNCTIONGEMMA_MOBILE_TOOLS: Lazy<Vec<Value>> = Lazy::new(|| {
     vec![
@@ -329,7 +573,26 @@ pub struct RoutedVoiceCommand {
     pub transcript: String,
 }
 
-/// Parse a live FunctionGemma 270M IT tool-call response into a validated [`RoutedVoiceCommand`].
+/// Parse a live FunctionGemma 270M IT tool-call response into a validated Core 8
+/// [`RoutedVoiceCommand`].
+///
+/// Rejects Substrate-only v4 functions (use [`parse_functiongemma_any_call`] when
+/// routing across all 16 Promptless v4 functions).
+pub fn parse_functiongemma_tool_call(
+    raw_output: &str,
+    transcript: &str,
+) -> Result<RoutedVoiceCommand, VoiceRouterError> {
+    match parse_functiongemma_any_call(raw_output, transcript)? {
+        ParsedFunctionGemmaCall::Core(cmd) => Ok(cmd),
+        ParsedFunctionGemmaCall::Substrate(sub) => Err(VoiceRouterError::InvalidToolCall(format!(
+            "unregistered mobile tool '{}'",
+            sub.tool.as_str()
+        ))),
+    }
+}
+
+/// Parse a live FunctionGemma 270M IT tool-call response across BOTH the Core 8
+/// [`MobileToolName`] tools and the 8 Promptless v4 [`SubstrateToolName`] functions.
 ///
 /// Accepts:
 /// 1. Native FunctionGemma syntax:
@@ -340,13 +603,13 @@ pub struct RoutedVoiceCommand {
 ///    `{"tool_calls":[{"function":{"name":..,"arguments":..}}]}`.
 /// 3. Direct JSON objects: `{"function":{"name":..,"arguments":..}}` or
 ///    `{"name":..,"arguments":..}`.
-pub fn parse_functiongemma_tool_call(
+pub fn parse_functiongemma_any_call(
     raw_output: &str,
     transcript: &str,
-) -> Result<RoutedVoiceCommand, VoiceRouterError> {
+) -> Result<ParsedFunctionGemmaCall, VoiceRouterError> {
     let cleaned = strip_code_fences(raw_output);
 
-    if let Some(parsed) = try_parse_functiongemma_native_call(cleaned, transcript)? {
+    if let Some(parsed) = try_parse_functiongemma_native_any_call(cleaned, transcript)? {
         return Ok(parsed);
     }
 
@@ -371,9 +634,6 @@ pub fn parse_functiongemma_tool_call(
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| VoiceRouterError::InvalidToolCall("missing tool name".to_string()))?;
-    let tool = MobileToolName::from_tool_str(name).ok_or_else(|| {
-        VoiceRouterError::InvalidToolCall(format!("unregistered mobile tool '{name}'"))
-    })?;
 
     let args = match func_obj.get("arguments") {
         Some(Value::Object(map)) => Value::Object(map.clone()),
@@ -396,13 +656,36 @@ pub fn parse_functiongemma_tool_call(
         }
     };
 
-    Ok(RoutedVoiceCommand {
-        tool,
-        arguments: args,
-        routed_by: TIER1_ROUTER_MODEL_ID.to_string(),
-        confidence: 0.96,
-        transcript: transcript.to_string(),
-    })
+    build_parsed_fg_call(name, args, 0.96, transcript)
+}
+
+fn build_parsed_fg_call(
+    name: &str,
+    args: Value,
+    confidence: f32,
+    transcript: &str,
+) -> Result<ParsedFunctionGemmaCall, VoiceRouterError> {
+    if let Some(tool) = MobileToolName::from_tool_str(name) {
+        return Ok(ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
+            tool,
+            arguments: args,
+            routed_by: TIER1_ROUTER_MODEL_ID.to_string(),
+            confidence,
+            transcript: transcript.to_string(),
+        }));
+    }
+    if let Some(sub_tool) = SubstrateToolName::from_tool_str(name) {
+        return Ok(ParsedFunctionGemmaCall::Substrate(RoutedSubstrateCommand {
+            tool: sub_tool,
+            arguments: args,
+            routed_by: TIER1_ROUTER_MODEL_ID.to_string(),
+            confidence,
+            transcript: transcript.to_string(),
+        }));
+    }
+    Err(VoiceRouterError::InvalidToolCall(format!(
+        "unregistered mobile tool '{name}'"
+    )))
 }
 
 fn trim_fg_call_terminators(raw: &str) -> &str {
@@ -420,10 +703,10 @@ fn trim_fg_call_terminators(raw: &str) -> &str {
     raw[..end_idx].trim()
 }
 
-fn try_parse_functiongemma_native_call(
+fn try_parse_functiongemma_native_any_call(
     raw: &str,
     transcript: &str,
-) -> Result<Option<RoutedVoiceCommand>, VoiceRouterError> {
+) -> Result<Option<ParsedFunctionGemmaCall>, VoiceRouterError> {
     const START_TAG: &str = "<start_function_call>";
 
     let call_start = if let Some(idx) = raw.find(START_TAG) {
@@ -451,9 +734,13 @@ fn try_parse_functiongemma_native_call(
             "empty function name after 'call:'".to_string(),
         ));
     }
-    let tool = MobileToolName::from_tool_str(name).ok_or_else(|| {
-        VoiceRouterError::InvalidToolCall(format!("unregistered mobile tool '{name}'"))
-    })?;
+    if MobileToolName::from_tool_str(name).is_none()
+        && SubstrateToolName::from_tool_str(name).is_none()
+    {
+        return Err(VoiceRouterError::InvalidToolCall(format!(
+            "unregistered mobile tool '{name}'"
+        )));
+    }
 
     let after_name = call_start[name_len..].trim_start();
     let mut body_slice = trim_fg_call_terminators(after_name);
@@ -469,6 +756,19 @@ fn try_parse_functiongemma_native_call(
         (json!({}), 0.97)
     } else if let Some((inner, _)) = extract_fg_braced_body(body_slice) {
         (decode_fg_object_inner(inner)?, 0.97)
+    } else if let Some(repaired) = repair_fg_missing_escape_before_next_key(body_slice) {
+        let (inner, _) = extract_fg_braced_body(&repaired).ok_or_else(|| {
+            VoiceRouterError::InvalidToolCall(
+                "missing balanced '{...}' argument body in FunctionGemma call".to_string(),
+            )
+        })?;
+        let val = decode_fg_object_inner(inner)?;
+        if val.as_object().is_none_or(serde_json::Map::is_empty) {
+            return Err(VoiceRouterError::InvalidToolCall(
+                "missing balanced '{...}' argument body in FunctionGemma call".to_string(),
+            ));
+        }
+        (val, 0.92)
     } else if let Some(reconstructed_inner) = extract_fg_eos_closed_braced_body(body_slice) {
         let val = decode_fg_object_inner(&reconstructed_inner)?;
         if val.as_object().is_none_or(serde_json::Map::is_empty) {
@@ -491,13 +791,7 @@ fn try_parse_functiongemma_native_call(
         ));
     };
 
-    Ok(Some(RoutedVoiceCommand {
-        tool,
-        arguments: args,
-        routed_by: TIER1_ROUTER_MODEL_ID.to_string(),
-        confidence,
-        transcript: transcript.to_string(),
-    }))
+    build_parsed_fg_call(name, args, confidence, transcript).map(Some)
 }
 
 fn decode_fg_object_inner(inner: &str) -> Result<Value, VoiceRouterError> {
@@ -577,6 +871,107 @@ fn extract_fg_braced_body(s: &str) -> Option<(&str, usize)> {
         i += 1;
     }
     None
+}
+
+/// Strictly recover a single omitted closing `<escape>` inside a properly braced
+/// `{...}` FunctionGemma call when the next argument begins unambiguously with
+/// `,<ascii_ident>:<escape>` (e.g.
+/// `{prompt:<escape>Build an offline tracker,suggested_id:<escape>tracker<escape>}`).
+///
+/// Rejects (`None`) whenever the body does not both start with `{` and end with `}`,
+/// when there is no `,<ident>:<escape>` boundary inside an unclosed `<escape>` span,
+/// or when inserting `<escape>` before that boundary does not yield balanced spans.
+fn repair_fg_missing_escape_before_next_key(s: &str) -> Option<String> {
+    const ESC_OPEN: &str = "<escape>";
+    if !s.starts_with('{') || !s.ends_with('}') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + ESC_OPEN.len());
+    let mut i = 0usize;
+    let mut in_json_str = false;
+    let mut repaired_any = false;
+
+    while i < bytes.len() {
+        if in_json_str {
+            if bytes[i] == b'\\' {
+                let next_i = advance_json_escape(s, i);
+                out.push_str(&s[i..next_i]);
+                i = next_i;
+                continue;
+            }
+            let ch_end = i + s[i..].chars().next().map_or(1, char::len_utf8);
+            if bytes[i] == b'"' {
+                in_json_str = false;
+            }
+            out.push_str(&s[i..ch_end]);
+            i = ch_end;
+            continue;
+        }
+        if bytes[i] == b'<' && s.is_char_boundary(i) && s[i..].starts_with(ESC_OPEN) {
+            let after_open = i + ESC_OPEN.len();
+            let (rel_end, close_len) = find_fg_escape_close(&s[after_open..])?;
+            let span = &s[after_open..after_open + rel_end];
+            // Detect `,<ident>:` at the end of `span` immediately before an opening `<escape>`
+            // of the next argument (e.g. `,suggested_id:<escape>val<escape>}`).
+            let next_is_open_esc = s[after_open + rel_end..].starts_with(ESC_OPEN);
+            if next_is_open_esc {
+                if let Some(comma_rel) = find_trailing_comma_key_colon(span) {
+                    let val_prefix = &span[..comma_rel];
+                    let key_sep = &span[comma_rel..];
+                    if !val_prefix.trim().is_empty() {
+                        out.push_str(ESC_OPEN);
+                        out.push_str(val_prefix);
+                        out.push_str(ESC_OPEN);
+                        out.push_str(key_sep);
+                        // Re-enter loop at `after_open + rel_end` so the next `<escape>` is
+                        // parsed as the OPENING delimiter of the next key's value!
+                        i = after_open + rel_end;
+                        repaired_any = true;
+                        continue;
+                    }
+                }
+            }
+            let end_pos = after_open + rel_end + close_len;
+            out.push_str(&s[i..end_pos]);
+            i = end_pos;
+            continue;
+        }
+        let ch_end = i + s[i..].chars().next().map_or(1, char::len_utf8);
+        if bytes[i] == b'"' {
+            in_json_str = true;
+        }
+        out.push_str(&s[i..ch_end]);
+        i = ch_end;
+    }
+
+    if repaired_any {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// If `span` ends with `,<optional_ws><ascii_ident><optional_ws>:`, returns the
+/// byte offset of that `,`. Otherwise returns `None`.
+fn find_trailing_comma_key_colon(span: &str) -> Option<usize> {
+    let before_colon = span.trim_end().strip_suffix(':')?;
+    let trimmed_key_end = before_colon.trim_end();
+    let bytes = trimmed_key_end.as_bytes();
+    let mut k = bytes.len();
+    while k > 0 && (bytes[k - 1].is_ascii_alphanumeric() || matches!(bytes[k - 1], b'_' | b'-')) {
+        k -= 1;
+    }
+    if k == bytes.len() {
+        return None;
+    }
+    let key = &trimmed_key_end[k..];
+    if !key.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let before_key = trimmed_key_end[..k].trim_end();
+    let comma_idx = before_key.strip_suffix(',')?.len();
+    Some(comma_idx)
 }
 
 /// Strictly recover a FunctionGemma `{...}` argument body when the model omitted
@@ -1530,6 +1925,10 @@ pub fn synthesize_micro_app(
         crate::medical_templates::match_and_build_medical_template(trimmed, model_id)
     {
         medical_bundle
+    } else if let Some(use_case_bundle) =
+        crate::use_case_catalog::match_and_build_use_case_blueprint(trimmed, model_id)
+    {
+        use_case_bundle
     } else if contains_any(
         &lower,
         &[

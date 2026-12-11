@@ -67,6 +67,7 @@ targets:
         SUPPORTS_MACCATALYST: false
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_ENTITLEMENTS: Resources/SelfwareSubstrate.release.entitlements
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SELFWARE_IOS_APP_ENTRY"
         ENABLE_USER_SCRIPT_SANDBOXING: false
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"

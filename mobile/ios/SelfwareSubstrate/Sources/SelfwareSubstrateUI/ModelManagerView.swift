@@ -651,8 +651,6 @@ public struct ModelManagerView: View {
     private func modelCard(_ item: MobileModelCatalogItem) -> some View {
         let state = installer.state(for: item)
         let compat = compatibilityEntry(for: item)
-        let ramGiB = Double(physicalRamBytes) / Double(1024 * 1024 * 1024)
-        let fitsDevice = ramGiB >= Double(item.minRamGiB) - 0.8
 
         let badgeLabel: String
         let badgeLevel: HonestStatusBadge.Level
@@ -669,8 +667,10 @@ public struct ModelManagerView: View {
                 badgeLevel = .blocked
             }
         } else {
-            badgeLabel = fitsDevice ? "FITS \(item.minRamGiB)GB+" : "TIGHT RAM"
-            badgeLevel = fitsDevice ? .verified : .partial
+            // AGENTS.md Rule 3: never render an optimistic green "FITS" badge before
+            // the live Rust hardware/Jetsam compatibility probe completes.
+            badgeLabel = "PROBING RAM…"
+            badgeLevel = .partial
         }
         let isIncompatible = (compat?.status == .incompatible)
         let buttonDisabled = isIncompatible
