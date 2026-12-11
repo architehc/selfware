@@ -67,6 +67,18 @@ object SelfwareCoreJni {
         callback: TokenStreamCallback?
     ): String?
 
+    /** Maps to `sw_mobile_voice_command_with_context(...)` supporting `[ux=...|vis=...]` state grounding. */
+    @JvmStatic
+    external fun nativeVoiceCommandWithContext(
+        handle: Long,
+        transcriptUtf8: String,
+        activeAppIdUtf8: String?,
+        activeWsIdUtf8: String?,
+        uxContextJsonUtf8: String?,
+        visionDigestJsonUtf8: String?,
+        callback: TokenStreamCallback?
+    ): String?
+
     /** Maps to `sw_mobile_dispatch_action(handle, app_id_utf8, action_payload_json_utf8)`. */
     @JvmStatic
     external fun nativeDispatchAction(
@@ -613,16 +625,36 @@ class SelfwareSubstrateClient(
         transcript: String,
         activeAppId: String? = null,
         onToken: ((String) -> Boolean)? = null
+    ): VoiceCommandResult = voiceCommandWithContext(
+        transcript = transcript,
+        activeAppId = activeAppId,
+        activeWorkspaceId = null,
+        uxContextJson = null,
+        visionDigestJson = null,
+        onToken = onToken
+    )
+
+    /** Runs the full on-device Voice Morph loop with live UX state (`ux=...`) and local Vision digest (`vis=...`). */
+    fun voiceCommandWithContext(
+        transcript: String,
+        activeAppId: String? = null,
+        activeWorkspaceId: String? = null,
+        uxContextJson: String? = null,
+        visionDigestJson: String? = null,
+        onToken: ((String) -> Boolean)? = null
     ): VoiceCommandResult = ensureVaultProvisionedForWriteLocked(
         isSuccess = { it.ok }
     ) { h ->
         val callback = onToken?.let { cb -> TokenStreamCallback { token -> cb(token) } }
-        val json = SelfwareCoreJni.nativeVoiceCommand(
+        val json = SelfwareCoreJni.nativeVoiceCommandWithContext(
             handle = h,
             transcriptUtf8 = transcript,
             activeAppIdUtf8 = activeAppId?.takeIf { it.isNotEmpty() },
+            activeWsIdUtf8 = activeWorkspaceId?.takeIf { it.isNotEmpty() },
+            uxContextJsonUtf8 = uxContextJson?.takeIf { it.isNotEmpty() },
+            visionDigestJsonUtf8 = visionDigestJson?.takeIf { it.isNotEmpty() },
             callback = callback
-        ) ?: error("sw_mobile_voice_command returned null")
+        ) ?: error("sw_mobile_voice_command_with_context returned null")
         val result = SelfwareJsonParser.parseVoiceCommandResult(json)
         if (!result.ok && !result.error.isNullOrEmpty()) {
             throw IllegalStateException(result.error)

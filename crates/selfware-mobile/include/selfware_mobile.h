@@ -111,6 +111,33 @@ char *sw_mobile_voice_command(
 );
 
 /**
+ * Execute the full on-device Voice Morph loop with optional active workspace ID,
+ * live SwiftUI / Jetpack Compose UX state (`UxContextSnapshot` JSON -> `ux=...`),
+ * and strictly local on-device Vision / OCR digest (`VisionContextDigest` JSON ->
+ * `vis=...`, including `<UNTRUSTED_VISION_OCR>` quarantine).
+ *
+ * @param handle                  Active runtime handle.
+ * @param transcript_utf8         NUL-terminated UTF-8 voice transcript.
+ * @param active_app_id_utf8      Optional active Micro-App ID (may be NULL or "").
+ * @param active_ws_id_utf8       Optional active encrypted Workspace ID (may be NULL or "").
+ * @param ux_context_json_utf8    Optional `UxContextSnapshot` JSON (may be NULL or "").
+ * @param vision_digest_json_utf8 Optional `VisionContextDigest` JSON (may be NULL or "").
+ * @param on_token                Optional streaming callback (may be NULL).
+ * @param user_data               Opaque context forwarded to `on_token` (may be NULL).
+ * @return Heap-allocated JSON result; free with `sw_mobile_free_string`.
+ */
+char *sw_mobile_voice_command_with_context(
+    SwMobileHandle *handle,
+    const char *transcript_utf8,
+    const char *active_app_id_utf8,
+    const char *active_ws_id_utf8,
+    const char *ux_context_json_utf8,
+    const char *vision_digest_json_utf8,
+    SwMobileTokenCallback on_token,
+    void *user_data
+);
+
+/**
  * Dispatch a declarative UI/workflow action (`ActionDispatchRequest` JSON) against
  * an installed Micro-App's encrypted `data.enc`, enforcing SWL guardrails before
  * mutation and returning fresh `rendered_state`, optional `spoken_reply`, and

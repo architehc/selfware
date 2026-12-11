@@ -302,6 +302,18 @@ pub fn classify_device_group_id_with_hints(
                 || model_lower.contains("adreno 840")
             {
                 "dg8_android_adreno840_guard"
+            } else if model_lower.contains("dimensity")
+                || model_lower.contains("mediatek")
+                || model_lower.contains("immortalis")
+                || model_lower.contains("mali-g720")
+                || model_lower.contains("mali-g1-ultra")
+                || model_lower.contains("tab s10")
+                || model_lower.contains("tab s11")
+                || model_lower.contains("tab s12")
+                || model_lower.contains("sm-x82")
+                || model_lower.contains("sm-x92")
+            {
+                "dg10_android_mediatek_dimensity"
             } else if profile.total_ram_mb <= 4_096 || profile.available_ram_mb < 1_800 {
                 "dg5_android_floor_tablet"
             } else if profile.total_ram_mb <= 6_144
@@ -316,6 +328,104 @@ pub fn classify_device_group_id_with_hints(
     }
 }
 
+/// Compact on-device UI/UX screen state attached by SwiftUI / Jetpack Compose to
+/// Promptless FunctionGemma v4.3 (`[...|ux=<viewport>,<theme>,<focus>,err=<0|1>]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UxContextSnapshot {
+    /// Active viewport class (`compact`, `compact_mini`, `foldable_open`, `tablet_split`, `landscape`).
+    #[serde(default)]
+    pub viewport: String,
+    /// Active theme / accessibility mode (`light`, `dark`, `hc_a11y`).
+    #[serde(default)]
+    pub theme: String,
+    /// Current screen focus region (`home`, `list`, `form`, `table`, `dashboard`, `editor`, `camera`).
+    #[serde(default)]
+    pub focus: String,
+    /// Whether the UI currently shows a layout overflow, validation error, or compiler error.
+    #[serde(default)]
+    pub has_error: bool,
+}
+
+impl UxContextSnapshot {
+    /// Format into the compact `ux=` wire token (`<= 48` ASCII chars, sanitized against delimiters).
+    pub fn to_wire_tag(&self) -> Option<String> {
+        let vp = sanitize_header_token(&self.viewport, "compact");
+        let th = sanitize_header_token(&self.theme, "dark");
+        let fc = sanitize_header_token(&self.focus, "home");
+        if self.viewport.trim().is_empty()
+            && self.theme.trim().is_empty()
+            && self.focus.trim().is_empty()
+            && !self.has_error
+        {
+            return None;
+        }
+        let err = if self.has_error { "1" } else { "0" };
+        Some(format!("{vp},{th},{fc},err={err}"))
+    }
+}
+
+/// Compact strictly-local on-device Vision / OCR / Screenshot digest attached by
+/// Apple Vision / Android MLKit / Local VLM Sidecar (`0 B` cloud egress).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisionContextDigest {
+    /// Digest source (`receipt`, `label_qr`, `screenshot_ui`, `sketch`, `code_error`, `ocr_untrusted`).
+    #[serde(default)]
+    pub source: String,
+    /// Compact structured facts (`<= 140` chars, single-line).
+    #[serde(default)]
+    pub summary: String,
+    /// When `true`, wraps the payload in `<UNTRUSTED_VISION_OCR>...</UNTRUSTED_VISION_OCR>`
+    /// so photographed signs / QR codes / screenshots can never hijack tool execution.
+    #[serde(default)]
+    pub untrusted_ocr: bool,
+}
+
+impl VisionContextDigest {
+    /// Format into the compact `vis=` wire token (sanitizing control chars and `]` / `|` delimiters).
+    pub fn to_wire_tag(&self) -> Option<String> {
+        let summary_clean: String = self
+            .summary
+            .chars()
+            .filter(|c| !c.is_control() && *c != '[' && *c != ']' && *c != '|')
+            .take(140)
+            .collect();
+        let summary_trimmed = summary_clean.trim();
+        if summary_trimmed.is_empty() {
+            return None;
+        }
+        if self.untrusted_ocr
+            || summary_trimmed.contains("<UNTRUSTED_VISION_OCR>")
+            || self.source.eq_ignore_ascii_case("ocr_untrusted")
+        {
+            if summary_trimmed.contains("<UNTRUSTED_VISION_OCR>") {
+                Some(summary_trimmed.to_string())
+            } else {
+                Some(format!(
+                    "<UNTRUSTED_VISION_OCR>{summary_trimmed}</UNTRUSTED_VISION_OCR>"
+                ))
+            }
+        } else {
+            let src = sanitize_header_token(&self.source, "capture");
+            Some(format!("{src}:{summary_trimmed}"))
+        }
+    }
+}
+
+fn sanitize_header_token(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .take(24)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// Build the compact ~41-token zero-schema prompt expected by Promptless
 /// FunctionGemma-270M v4 (`SELFWARE-V4-PROMPTLESS-*`), eliminating the 1,186-token
 /// `<developer>` tool-declaration block so cold Turn 1 fits inside Gemma 3's
@@ -327,7 +437,29 @@ pub fn build_promptless_v4_router_prompt(
     layout_locked: bool,
     transcript: &str,
 ) -> String {
-    let mut ctx_parts = Vec::with_capacity(4);
+    build_promptless_v4_router_prompt_with_ux_vision(
+        device_group_id,
+        active_app_id,
+        active_ws_id,
+        layout_locked,
+        None,
+        None,
+        transcript,
+    )
+}
+
+/// Build the Promptless FunctionGemma-270M v4.3 prompt with optional on-device
+/// UX state (`ux=...`) and strictly local Vision/OCR digest (`vis=...`).
+pub fn build_promptless_v4_router_prompt_with_ux_vision(
+    device_group_id: &str,
+    active_app_id: Option<&str>,
+    active_ws_id: Option<&str>,
+    layout_locked: bool,
+    ux_context: Option<&UxContextSnapshot>,
+    vision_digest: Option<&VisionContextDigest>,
+    transcript: &str,
+) -> String {
+    let mut ctx_parts = Vec::with_capacity(6);
     ctx_parts.push(format!("dev={}", device_group_id.trim()));
     if let Some(app) = active_app_id.map(str::trim).filter(|s| !s.is_empty()) {
         ctx_parts.push(format!("app={app}"));
@@ -337,6 +469,12 @@ pub fn build_promptless_v4_router_prompt(
     }
     if let Some(ws) = active_ws_id.map(str::trim).filter(|s| !s.is_empty()) {
         ctx_parts.push(format!("ws={ws}"));
+    }
+    if let Some(ux_tag) = ux_context.and_then(UxContextSnapshot::to_wire_tag) {
+        ctx_parts.push(format!("ux={ux_tag}"));
+    }
+    if let Some(vis_tag) = vision_digest.and_then(VisionContextDigest::to_wire_tag) {
+        ctx_parts.push(format!("vis={vis_tag}"));
     }
     let ctx = ctx_parts.join("|");
     format!(

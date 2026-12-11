@@ -6645,6 +6645,33 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         activeAppId: String? = nil,
         onToken: ((String) -> Void)? = nil
     ) throws -> VoiceCommandResult {
+        return try voiceCommandWithContext(
+            transcript: transcript,
+            activeAppId: activeAppId,
+            activeWorkspaceId: nil,
+            uxContextJson: nil,
+            visionDigestJson: nil,
+            onToken: onToken
+        )
+    }
+
+    /// Executes the full on-device Voice Morph loop with optional active workspace ID,
+    /// live SwiftUI UX state JSON (`ux=...`), and strictly local on-device Vision / OCR
+    /// digest JSON (`vis=...`, including `<UNTRUSTED_VISION_OCR>` quarantine).
+    public func voiceCommandWithContext(
+        transcript: String,
+        activeAppId: String? = nil,
+        activeWorkspaceId: String? = nil,
+        uxContextJson: String? = nil,
+        visionDigestJson: String? = nil,
+        onToken: ((String) -> Void)? = nil
+    ) throws -> VoiceCommandResult {
+        func withOptCString<R>(_ value: String?, _ body: (UnsafePointer<CChar>?) -> R) -> R {
+            if let value, !value.isEmpty {
+                return value.withCString { body($0) }
+            }
+            return body(nil)
+        }
         let box = onToken.map { cb in
             TokenCallbackBox { token in
                 cb(token)
@@ -6655,44 +6682,54 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         if let box {
             json = try withExtendedLifetime(box) {
                 let userData = Unmanaged.passUnretained(box).toOpaque()
-                return try invokeStringOperation("sw_mobile_voice_command", ensureActiveVaultForWrite: true) { h in
+                return try invokeStringOperation("sw_mobile_voice_command_with_context", ensureActiveVaultForWrite: true) { h in
                     transcript.withCString { transcriptPtr in
-                        if let activeAppId, !activeAppId.isEmpty {
-                            return activeAppId.withCString { appIdPtr in
-                                sw_mobile_voice_command(
-                                    h,
-                                    transcriptPtr,
-                                    appIdPtr,
-                                    selfwareOnTokenTrampoline,
-                                    userData
-                                )
+                        withOptCString(activeAppId) { appIdPtr in
+                            withOptCString(activeWorkspaceId) { wsIdPtr in
+                                withOptCString(uxContextJson) { uxPtr in
+                                    withOptCString(visionDigestJson) { visPtr in
+                                        sw_mobile_voice_command_with_context(
+                                            h,
+                                            transcriptPtr,
+                                            appIdPtr,
+                                            wsIdPtr,
+                                            uxPtr,
+                                            visPtr,
+                                            selfwareOnTokenTrampoline,
+                                            userData
+                                        )
+                                    }
+                                }
                             }
-                        } else {
-                            return sw_mobile_voice_command(
-                                h,
-                                transcriptPtr,
-                                nil,
-                                selfwareOnTokenTrampoline,
-                                userData
-                            )
                         }
                     }
                 }
             }
         } else {
-            json = try invokeStringOperation("sw_mobile_voice_command", ensureActiveVaultForWrite: true) { h in
+            json = try invokeStringOperation("sw_mobile_voice_command_with_context", ensureActiveVaultForWrite: true) { h in
                 transcript.withCString { transcriptPtr in
-                    if let activeAppId, !activeAppId.isEmpty {
-                        return activeAppId.withCString { appIdPtr in
-                            sw_mobile_voice_command(h, transcriptPtr, appIdPtr, nil, nil)
+                    withOptCString(activeAppId) { appIdPtr in
+                        withOptCString(activeWorkspaceId) { wsIdPtr in
+                            withOptCString(uxContextJson) { uxPtr in
+                                withOptCString(visionDigestJson) { visPtr in
+                                    sw_mobile_voice_command_with_context(
+                                        h,
+                                        transcriptPtr,
+                                        appIdPtr,
+                                        wsIdPtr,
+                                        uxPtr,
+                                        visPtr,
+                                        nil,
+                                        nil
+                                    )
+                                }
+                            }
                         }
-                    } else {
-                        return sw_mobile_voice_command(h, transcriptPtr, nil, nil, nil)
                     }
                 }
             }
         }
-        let result = try decode(VoiceCommandResult.self, from: json, operation: "sw_mobile_voice_command")
+        let result = try decode(VoiceCommandResult.self, from: json, operation: "sw_mobile_voice_command_with_context")
         if !result.ok, let err = result.error, !err.isEmpty {
             throw SelfwareCoreError.backendError(err)
         }

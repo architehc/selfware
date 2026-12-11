@@ -38,13 +38,14 @@ use crate::privacy::{
     FUNCTIONGEMMA_BUNDLED_MODEL_ID, FUNCTIONGEMMA_ONNX_GQA_MODEL_ID, MEDGEMMA_E4B_MODEL_ID,
 };
 use crate::voice_router::{
-    build_promptless_v4_router_prompt, classify_device_group_id, extract_first_json_object,
-    is_zero_tool_safety_abstention, mobile_kv_precision_label, parse_functiongemma_any_call,
-    plan_mobile_runtime, recommend_mobile_builder_kv_precision,
+    build_promptless_v4_router_prompt_with_ux_vision, classify_device_group_id,
+    extract_first_json_object, is_zero_tool_safety_abstention, mobile_kv_precision_label,
+    parse_functiongemma_any_call, plan_mobile_runtime, recommend_mobile_builder_kv_precision,
     route_voice_intent_deterministic_with_active, MobileDeviceProfile, MobileToolName,
     ParsedFunctionGemmaCall, RoutedSubstrateCommand, RoutedVoiceCommand, ThermalState,
-    COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT, FUNCTIONGEMMA_MOBILE_TOOLS, TIER1_ROUTER_MODEL_ID,
-    TIER2_BUILDER_MODEL_ID, TIER2_SLQ_BUILDER_MODEL_ID,
+    UxContextSnapshot, VisionContextDigest, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT,
+    FUNCTIONGEMMA_MOBILE_TOOLS, TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID,
+    TIER2_SLQ_BUILDER_MODEL_ID,
 };
 
 /// Pinned GGUF filename for Tier 1 FunctionGemma 270M IT router.
@@ -731,9 +732,9 @@ impl MobileNeuralRuntime {
     /// Returns `true` when the active router is a Selfware Promptless v4 model
     /// (`SELFWARE-V4-PROMPTLESS-*`) that takes ~41-token zero-schema prompts.
     pub fn is_promptless_v4_router(&self) -> bool {
-        self.router_quant_format
-            .as_deref()
-            .is_some_and(|q| q.starts_with("SELFWARE-V4-PROMPTLESS"))
+        self.router_quant_format.as_deref().is_some_and(|q| {
+            q.starts_with("SELFWARE-V4-PROMPTLESS") || q.starts_with("SELFWARE-V4_")
+        })
     }
 
     /// Returns `true` when the active router is a fine-tuned Selfware FunctionGemma
@@ -1059,6 +1060,28 @@ impl MobileNeuralRuntime {
         active_app_id: Option<&str>,
         installed_app_ids: &[String],
     ) -> Result<NeuralRouteOutcome, NeuralError> {
+        self.route_voice_with_functiongemma_and_context(
+            transcript,
+            active_app_id,
+            None,
+            None,
+            None,
+            installed_app_ids,
+        )
+    }
+
+    /// Route a voice transcript with optional active workspace, live SwiftUI/Compose
+    /// [`UxContextSnapshot`] (`ux=...`), and strictly local on-device [`VisionContextDigest`]
+    /// (`vis=...`, including `<UNTRUSTED_VISION_OCR>` quarantine).
+    pub fn route_voice_with_functiongemma_and_context(
+        &mut self,
+        transcript: &str,
+        active_app_id: Option<&str>,
+        active_ws_id: Option<&str>,
+        ux_context: Option<&UxContextSnapshot>,
+        vision_digest: Option<&VisionContextDigest>,
+        installed_app_ids: &[String],
+    ) -> Result<NeuralRouteOutcome, NeuralError> {
         let trimmed = transcript.trim();
         if self.is_backgrounded() {
             return Ok(deterministic_route_fallback(
@@ -1089,19 +1112,21 @@ impl MobileNeuralRuntime {
         let is_promptless_v4 = self.is_promptless_v4_router();
         // Only force `FG_PRIME` (`<start_function_call>call:`) on un-finetuned base models.
         // Fine-tuned Selfware v3 / Promptless v4 routers MUST run unprimed so they can
-        // natively emit zero-tool safety abstentions on `<UNTRUSTED_SOCIAL_FEED>` prompt
-        // injections and `layout_lock` clinical template mutations without forced calls.
+        // natively emit zero-tool safety abstentions on `<UNTRUSTED_SOCIAL_FEED>` /
+        // `<UNTRUSTED_VISION_OCR>` prompt injections and `layout_lock` clinical mutations.
         const FG_PRIME: &str = "<start_function_call>call:";
         let use_fg_prime = !self.is_finetuned_selfware_router();
         let active_layout_locked =
             active_app_id.is_some_and(crate::medical_templates::is_layout_locked_app_id);
 
         let mut prompt = if is_promptless_v4 {
-            build_promptless_v4_router_prompt(
+            build_promptless_v4_router_prompt_with_ux_vision(
                 &self.router_device_group_id,
                 active_app_id,
-                None,
+                active_ws_id,
                 active_layout_locked,
+                ux_context,
+                vision_digest,
                 trimmed,
             )
         } else {
@@ -1190,11 +1215,12 @@ impl MobileNeuralRuntime {
         let router_kv_label = format!("{:?}", engine.kv_stats().precision);
 
         // When unprimed (Selfware v3 / Promptless v4), check for genuine zero-tool safety
-        // abstention BEFORE parsing a tool call so prompt injections and `layout_lock`
+        // abstention BEFORE parsing a tool call so textual/visual prompt injections
+        // (`<UNTRUSTED_SOCIAL_FEED>`, `<UNTRUSTED_VISION_OCR>`) and `layout_lock`
         // refusals succeed cleanly as `InferenceMode::NeuralLive` with zero mutations.
         if !use_fg_prime {
             if let Some(refusal_reply) =
-                is_zero_tool_safety_abstention(&full_output, trimmed, active_layout_locked)
+                is_zero_tool_safety_abstention(&full_output, &prompt, active_layout_locked)
             {
                 let telemetry = NeuralTelemetry {
                     inference_mode: InferenceMode::NeuralLive,

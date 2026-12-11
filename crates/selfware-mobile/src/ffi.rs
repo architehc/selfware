@@ -82,7 +82,8 @@ use crate::voice_router::{
     probe_host_device_profile, resolve_effective_service_map_at, route_voice_intent_deterministic,
     synthesize_micro_app, DevicePromptMetadata, DeviceServiceMap, InterfaceServiceEntry,
     MobileDeviceProfile, MobilePlatform, MobileRuntimePlan, MobileToolName, RoutedSubstrateCommand,
-    SubstrateToolName, ThermalState, VoiceRouterError, TIER2_BUILDER_MODEL_ID,
+    SubstrateToolName, ThermalState, UxContextSnapshot, VisionContextDigest, VoiceRouterError,
+    TIER2_BUILDER_MODEL_ID,
 };
 use crate::workspace_scm::WorkspaceScm;
 
@@ -718,6 +719,40 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
     on_token: SwMobileTokenCallback,
     user_data: *mut c_void,
 ) -> *mut c_char {
+    sw_mobile_voice_command_with_context(
+        handle,
+        transcript_utf8,
+        active_app_id_utf8,
+        ptr::null(),
+        ptr::null(),
+        ptr::null(),
+        on_token,
+        user_data,
+    )
+}
+
+/// Execute the full on-device Voice Morph loop with optional active encrypted workspace ID,
+/// live SwiftUI / Jetpack Compose [`UxContextSnapshot`] JSON (`ux=...`), and strictly local
+/// on-device [`VisionContextDigest`] JSON (`vis=...`, including `<UNTRUSTED_VISION_OCR>`
+/// visual prompt-injection quarantine).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - Non-null string pointers must be valid NUL-terminated UTF-8 C strings.
+/// - If `on_token` is non-null, it must be safe to invoke synchronously on the calling
+///   thread with a temporary NUL-terminated UTF-8 `const char *` and `user_data`.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_voice_command_with_context(
+    handle: *mut SwMobileHandle,
+    transcript_utf8: *const c_char,
+    active_app_id_utf8: *const c_char,
+    active_ws_id_utf8: *const c_char,
+    ux_context_json_utf8: *const c_char,
+    vision_digest_json_utf8: *const c_char,
+    on_token: SwMobileTokenCallback,
+    user_data: *mut c_void,
+) -> *mut c_char {
     json_ffi_boundary(|| {
         let mut state = lock_handle(handle)?;
         enforce_burnable_ttl_if_expired(&mut state);
@@ -729,6 +764,23 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
         if let Some(aid) = active_app_id {
             validate_app_id(aid).map_err(|e| e.to_string())?;
         }
+        let active_ws_id = read_optional_c_str(active_ws_id_utf8)?;
+        let ux_context: Option<UxContextSnapshot> = match read_optional_c_str(ux_context_json_utf8)?
+        {
+            Some(raw) => Some(
+                serde_json::from_str(raw)
+                    .map_err(|e| format!("invalid ux_context_json_utf8: {e}"))?,
+            ),
+            None => None,
+        };
+        let vision_digest: Option<VisionContextDigest> =
+            match read_optional_c_str(vision_digest_json_utf8)? {
+                Some(raw) => Some(
+                    serde_json::from_str(raw)
+                        .map_err(|e| format!("invalid vision_digest_json_utf8: {e}"))?,
+                ),
+                None => None,
+            };
 
         let existing_ids = state
             .vault
@@ -737,7 +789,14 @@ pub unsafe extern "C" fn sw_mobile_voice_command(
 
         let route_outcome = state
             .neural
-            .route_voice_with_functiongemma(transcript, active_app_id, &existing_ids)
+            .route_voice_with_functiongemma_and_context(
+                transcript,
+                active_app_id,
+                active_ws_id,
+                ux_context.as_ref(),
+                vision_digest.as_ref(),
+                &existing_ids,
+            )
             .map_err(|e| e.to_string())?;
 
         if route_outcome.telemetry.inference_mode == InferenceMode::NeuralLive {
@@ -5688,11 +5747,19 @@ fn dispatch_substrate_voice_command(
                     .map(|(entry, text)| json!({"entry": entry, "content": text.as_str()})),
                 "write_file" => {
                     let _ = scm.create_workspace(ws_id, Some(summary));
-                    let stub_body = format!(
-                        "# Selfware offline workspace script ({ws_id}/{rel_path})\n# {summary}\n"
-                    );
-                    scm.write_utf8_file(ws_id, rel_path, &stub_body)
-                        .map(|entry| json!({"entry": entry}))
+                    let body = args
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|c| format!("{c}\n"))
+                        .unwrap_or_else(|| {
+                            format!(
+                                "# Selfware offline workspace script ({ws_id}/{rel_path})\n# {summary}\n"
+                            )
+                        });
+                    scm.write_utf8_file(ws_id, rel_path, &body)
+                        .map(|entry| json!({"entry": entry, "bytes_written": body.len()}))
                 }
                 _ => scm
                     .list_workspaces()

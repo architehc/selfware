@@ -370,6 +370,14 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         size_bytes: 165_726_688,
         kv_precision: "Q8_0",
     },
+    PinnedModelArtifact {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+        quant_format: "SELFWARE-V4_3-PROMPTLESS-CODING-UX-VIS-Q8L-EMBQ4",
+        url: "https://huggingface.co/unsloth/functiongemma-270m-it",
+        sha256: "672680bec7796859a998af4b181ccc19bd87ce878b977cbcf003186f72439a58",
+        size_bytes: 215_861_728,
+        kv_precision: "Q8_0",
+    },
 ];
 
 /// Canonical Selfware model identifier for MedGemma 2 4B (E4B).
@@ -815,7 +823,7 @@ pub fn verify_bundled_functiongemma_file(path: &Path) -> Result<VerifiedModelBad
         return Err(PrivacyError::ChecksumMismatch {
             model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
             expected:
-                "pinned FunctionGemma bundled size (249612768, 165726688, or 406899168 bytes)"
+                "pinned FunctionGemma bundled size (249612768, 215861728, 165726688, or 406899168 bytes)"
                     .to_string(),
             actual: format!("size mismatch ({size} bytes)"),
         });

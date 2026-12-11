@@ -613,6 +613,55 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVoiceCommand(
 }
 
 JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeVoiceCommandWithContext(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring transcript_utf8,
+    jstring active_app_id_utf8,
+    jstring active_ws_id_utf8,
+    jstring ux_context_json_utf8,
+    jstring vision_digest_json_utf8,
+    jobject callback
+) {
+    (void)clazz;
+    if (transcript_utf8 == NULL) {
+        return NULL;
+    }
+    char *transcript_c = jstring_dup_utf8(env, transcript_utf8);
+    if (transcript_c == NULL) {
+        return NULL;
+    }
+    char *active_app_id_c = active_app_id_utf8 != NULL ? jstring_dup_utf8(env, active_app_id_utf8) : NULL;
+    char *active_ws_id_c = active_ws_id_utf8 != NULL ? jstring_dup_utf8(env, active_ws_id_utf8) : NULL;
+    char *ux_c = ux_context_json_utf8 != NULL ? jstring_dup_utf8(env, ux_context_json_utf8) : NULL;
+    char *vis_c = vision_digest_json_utf8 != NULL ? jstring_dup_utf8(env, vision_digest_json_utf8) : NULL;
+
+    JniTokenContext token_ctx;
+    SwMobileTokenCallback cb_fn = NULL;
+    void *cb_user_data = NULL;
+    init_token_context(env, callback, &token_ctx, &cb_fn, &cb_user_data);
+
+    char *raw = sw_mobile_voice_command_with_context(
+        handle_from_jlong(handle),
+        transcript_c,
+        active_app_id_c,
+        active_ws_id_c,
+        ux_c,
+        vis_c,
+        cb_fn,
+        cb_user_data
+    );
+
+    zeroize_and_free_cstr(vis_c);
+    zeroize_and_free_cstr(ux_c);
+    zeroize_and_free_cstr(active_ws_id_c);
+    zeroize_and_free_cstr(active_app_id_c);
+    zeroize_and_free_cstr(transcript_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
 Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDispatchAction(
     JNIEnv *env,
     jclass clazz,
