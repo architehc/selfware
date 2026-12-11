@@ -1,6 +1,6 @@
-# `selfware.design` — Static Website (`v0.9.15` · Mobile `v0.10.0-alpha.1`)
+# `selfware.design` — Static Website (`v0.9.17` · Mobile `v0.10.0-alpha.1`)
 
-Pure static HTML5 + modern CSS + vanilla ES6 JS + verified JSON data (`data/site_data.json`). Zero build toolchains, zero frameworks, zero trackers, zero fake `setTimeout` telemetry animations.
+Pure static HTML5 + modern CSS + vanilla ES6 JS + verified JSON data (`data/site_data.json`). Zero build toolchains, zero frameworks, zero trackers, zero fake `setTimeout` telemetry animations. Includes interactive verified receipts for all **71 real physical iOS & Android devices**, **36 minimal local FunctionGemma-270M (`205.86 MiB` `Q8L-EMBQ4`) capability cases**, and **24 verified Windows/macOS/Mobile web browsers**.
 
 ## Directory Layout
 

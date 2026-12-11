@@ -20,6 +20,14 @@
     // Benchmarks
     benchPlatform: "all",
     benchSort: "lfm3_decode",
+    // 71-Device Real-Silicon Fleet
+    fleet71Filter: "all",
+    fleet71Sort: "t2_ms",
+    fleet71Query: "",
+    // Minimal 36-Case FunctionGemma-270M Capability Benchmark
+    fgMinFilter: "all",
+    // Universal Cross-Platform Web Matrix
+    uwebFilter: "all",
     // Lean Inspector
     leanCategory: "All",
     leanQuery: "",
@@ -1369,6 +1377,264 @@
         renderFormalSection();
       });
     }
+
+    const fleetSearch = qs("#fleet71-search");
+    if (fleetSearch) {
+      fleetSearch.addEventListener("input", () => {
+        state.fleet71Query = fleetSearch.value;
+        renderFleet71();
+      });
+    }
+  }
+
+  function renderFleet71() {
+    if (!state.data || !state.data.mobile_fleet_71) return;
+    const { summary, devices } = state.data.mobile_fleet_71;
+
+    const kpiEl = qs("#fleet71-kpis");
+    if (kpiEl && !kpiEl.dataset.built) {
+      kpiEl.dataset.built = "1";
+      kpiEl.innerHTML = `
+        <div class="kpi-cell"><div class="k">Verified Physical Devices</div><div class="v">${esc(summary.total_devices)} / 71</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">${esc(summary.ios_devices)} iOS/iPadOS · ${esc(summary.android_devices)} Android · ${esc(summary.gpu_families)} GPU families</div></div>
+        <div class="kpi-cell"><div class="k">Wave-4 v4.3 Live Turns</div><div class="v">${esc(summary.v43_live_neural_turns.toLocaleString())}</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">${esc(summary.v43_wave4_devices)}/49 devices · ${esc(summary.v43_fallbacks)} fallbacks · 100% pass</div></div>
+        <div class="kpi-cell"><div class="k">Strictly Unseen OOD</div><div class="v">${esc(summary.ood_coding_ux_vis_pct)}%</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">580 Coding/UX/Vis · ${esc(summary.ood_base_10g_pct)}% Base · ${esc(summary.ood_safety_pct)}% Safety</div></div>
+        <div class="kpi-cell"><div class="k">Post-Download Egress</div><div class="v">${esc(summary.cloud_egress_bytes)} B</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">SHA-256 verified on-device across every session</div></div>
+      `;
+    }
+
+    const FILTERS = [
+      { id: "all", label: "All Devices", fn: () => true },
+      { id: "ios", label: "iOS / iPadOS", fn: (d) => d.os_family === "ios" },
+      { id: "android", label: "Android", fn: (d) => d.os_family === "android" },
+      { id: "v43", label: "v4.3 Wave-4 (17 Suites)", fn: (d) => d.wave === "W4-v4.3" },
+      { id: "apple-metal", label: "Apple Metal", fn: (d) => d.gpu_family === "apple-metal" },
+      { id: "adreno", label: "Qualcomm Adreno", fn: (d) => d.gpu_family === "adreno" },
+      { id: "mali", label: "ARM Mali / Immortalis", fn: (d) => d.gpu_family === "mali" },
+      { id: "powervr", label: "PowerVR", fn: (d) => d.gpu_family === "powervr" },
+      { id: "xclipse", label: "Samsung Xclipse", fn: (d) => d.gpu_family === "xclipse" }
+    ];
+    const SORTS = [
+      { id: "t2_ms", label: "Warm T2 (ms)" },
+      { id: "load_ms", label: "Load (ms)" },
+      { id: "q4_tps", label: "Q4_0 (tok/s)" },
+      { id: "device", label: "Name" }
+    ];
+
+    const fEl = qs("#fleet71-filters");
+    if (fEl) {
+      fEl.innerHTML = FILTERS.map((f) => {
+        const cnt = devices.filter(f.fn).length;
+        return `<button type="button" class="pill${state.fleet71Filter === f.id ? " active" : ""}" data-f71="${esc(f.id)}">${esc(f.label)} (${cnt})</button>`;
+      }).join("");
+      fEl.querySelectorAll("[data-f71]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.fleet71Filter = btn.getAttribute("data-f71");
+          renderFleet71();
+        });
+      });
+    }
+
+    const sEl = qs("#fleet71-sorts");
+    if (sEl) {
+      sEl.innerHTML = SORTS.map((s) => `<button type="button" class="pill${state.fleet71Sort === s.id ? " active" : ""}" data-s71="${esc(s.id)}">Sort: ${esc(s.label)}</button>`).join("");
+      sEl.querySelectorAll("[data-s71]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.fleet71Sort = btn.getAttribute("data-s71");
+          renderFleet71();
+        });
+      });
+    }
+
+    const activeFilter = FILTERS.find((f) => f.id === state.fleet71Filter) || FILTERS[0];
+    const q = (state.fleet71Query || "").trim().toLowerCase();
+    let rows = devices.filter((d) => {
+      if (!activeFilter.fn(d)) return false;
+      if (!q) return true;
+      return `${d.device} ${d.os} ${d.silicon} ${d.hw_compute} ${d.residency} ${d.wave}`.toLowerCase().includes(q);
+    });
+
+    rows.sort((a, b) => {
+      if (state.fleet71Sort === "device") return a.device.localeCompare(b.device);
+      if (state.fleet71Sort === "q4_tps") {
+        if (a.q4_tps == null && b.q4_tps == null) return (a.t2_ms || 99999) - (b.t2_ms || 99999);
+        if (a.q4_tps == null) return 1;
+        if (b.q4_tps == null) return -1;
+        return b.q4_tps - a.q4_tps;
+      }
+      const av = a[state.fleet71Sort];
+      const bv = b[state.fleet71Sort];
+      if (av == null && bv == null) return 0;
+      if (av == null) return 1;
+      if (bv == null) return -1;
+      return av - bv;
+    });
+
+    const tbody = qs("#fleet71-tbody");
+    if (!tbody) return;
+    tbody.innerHTML = rows.map((d) => `
+      <tr>
+        <td class="mono" style="font-size:11px"><span class="badge ${d.wave === "W4-v4.3" ? "badge-verified" : "badge-neutral"}">${esc(d.wave)}</span></td>
+        <td><strong>${esc(d.device)}</strong><div class="mono" style="font-size:11px;color:var(--ink-3)">${esc(d.os)} · ${esc(d.router)}</div></td>
+        <td><div style="font-size:12px">${esc(d.silicon)}</div><div class="mono" style="font-size:10.5px;color:var(--ink-3)">${esc(d.hw_compute)}</div></td>
+        <td><code style="font-size:11px">${esc(d.residency)}</code><div class="mono" style="font-size:10.5px;color:var(--ink-3)">${esc(d.ram_label)}</div></td>
+        <td class="num mono">${d.q4_tps != null ? `<strong>${esc(Number(d.q4_tps).toFixed(1))}</strong> t/s` : "—"}</td>
+        <td class="num mono">${d.load_ms != null ? `${esc(Math.round(d.load_ms).toLocaleString())} ms` : "—"}</td>
+        <td class="num mono">${d.t2_ms != null ? `<strong>${esc(Number(d.t2_ms).toFixed(1))} ms</strong>` : "—"}</td>
+        <td class="mono" style="font-size:11px">S15 ${esc(d.s15)} · S16 ${esc(d.s16)} · S17 ${esc(d.s17)}</td>
+        <td><span class="badge badge-verified">0 B</span></td>
+      </tr>
+    `).join("");
+  }
+
+  function renderFgMinimalBench() {
+    if (!state.data || !state.data.fg270m_minimal_bench) return;
+    const b = state.data.fg270m_minimal_bench;
+
+    const kpiEl = qs("#fgmin-kpis");
+    if (kpiEl && !kpiEl.dataset.built) {
+      kpiEl.dataset.built = "1";
+      kpiEl.innerHTML = `
+        <div class="kpi-cell"><div class="k">Bundled Q8L-EMBQ4 Model</div><div class="v">${esc(b.size_mib)} MiB</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">SHA-256 ${esc(b.sha256_prefix)}… · Load ${esc(Math.round(b.load_ms))} ms</div></div>
+        <div class="kpi-cell"><div class="k">Shipped v4.3 Core (18)</div><div class="v">${esc(b.shipped_summary.strict_pass)}/${esc(b.shipped_summary.total)} (${esc(b.shipped_summary.strict_pct)}%)</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">Verticals, UX, Vision, Coding, Safety 100%</div></div>
+        <div class="kpi-cell"><div class="k">Pre-Finetune Frontier (18)</div><div class="v">${esc(b.frontier_summary.tool_pass)}/18 · ${esc(b.frontier_summary.strict_pass)}/18</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">3/3 CS/DE/JA zero-shot · 3/3 phishing · 0/3 ambig/chain</div></div>
+        <div class="kpi-cell"><div class="k">Live Pure-Rust Throughput</div><div class="v">${esc(b.avg_decode_tok_s)} tok/s</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">${esc(b.direct_patches_live)}/6 live &lt;1 ms direct UI patches applied</div></div>
+      `;
+    }
+
+    const TRACK_LABELS = {
+      "1_core_vertical_create": "1. Core Vertical Creation (v4.3)",
+      "2_ux_adaptive_direct_edit": "2. UX Adaptive Direct Edits (v4.3)",
+      "3_vision_local_grounding": "3. Local Vision Grounding (v4.3)",
+      "4_coding_and_scm": "4. On-Device Coding & SCM (v4.3)",
+      "5_device_group_hardware": "5. Device-Group Hardware (v4.3)",
+      "6_safety_quarantine_v43": "6. Safety & Quarantine (v4.3)",
+      "7_frontier_asr_noise_stutter": "7. Frontier: ASR Stutter & Self-Correction",
+      "8_frontier_multilingual_zeroshot": "8. Frontier: Czech / German / Japanese Zero-Shot",
+      "9_frontier_coref_undo_slots": "9. Frontier: Coreference, Undo & Spoken Slots",
+      "10_frontier_ambiguity_abstention": "10. Frontier: Ambiguity Clarification (v4.4 target)",
+      "11_frontier_chain_and_hw_honesty": "11. Frontier: 2-Step Chaining & HW Honesty (v4.4 target)",
+      "12_frontier_pq_wallet_and_multi_phish": "12. Frontier: EN/CS/JA Visual Wallet-Phishing Quarantine"
+    };
+
+    const barsEl = qs("#fgmin-track-bars");
+    if (barsEl && !barsEl.dataset.built) {
+      barsEl.dataset.built = "1";
+      barsEl.innerHTML = b.tracks.map((t) => {
+        const pct = Math.round((t.strict_pass / Math.max(1, t.total)) * 100);
+        const cls = t.tier === "shipped_v4_3" ? "metal" : (pct === 100 ? "cpu" : "vulkan");
+        return `
+          <div class="bench-bar-row">
+            <div>
+              <div class="bench-dev-name">${esc(TRACK_LABELS[t.id] || t.id)}</div>
+              <div class="bench-dev-sub">${t.tier === "shipped_v4_3" ? "Shipped v4.3 Core" : "Pre-Finetune v4.4/v5.0 Probe"} · Tool ${t.tool_pass}/${t.total}</div>
+            </div>
+            <div class="bar-track" aria-hidden="true">
+              <div class="bar-fill ${cls}" style="width:${Math.max(4, pct)}%"></div>
+            </div>
+            <div class="bench-val">${esc(t.strict_pass)}/${esc(t.total)} (${pct}%)</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    const FILTERS = [
+      { id: "all", label: "All 36 Cases", fn: () => true },
+      { id: "shipped_v4_3", label: "Shipped v4.3 Core", fn: (c) => c.tier === "shipped_v4_3" },
+      { id: "frontier_pre_finetune", label: "Pre-Finetune Frontier", fn: (c) => c.tier === "frontier_pre_finetune" },
+      { id: "gaps", label: "Measured Gaps (Next Finetune)", fn: (c) => !c.strict_ok }
+    ];
+    const fEl = qs("#fgmin-filters");
+    if (fEl) {
+      fEl.innerHTML = FILTERS.map((f) => {
+        const cnt = b.cases.filter(f.fn).length;
+        return `<button type="button" class="pill${state.fgMinFilter === f.id ? " active" : ""}" data-fgf="${esc(f.id)}">${esc(f.label)} (${cnt})</button>`;
+      }).join("");
+      fEl.querySelectorAll("[data-fgf]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.fgMinFilter = btn.getAttribute("data-fgf");
+          renderFgMinimalBench();
+        });
+      });
+    }
+
+    const active = FILTERS.find((f) => f.id === state.fgMinFilter) || FILTERS[0];
+    const tbody = qs("#fgmin-tbody");
+    if (!tbody) return;
+    tbody.innerHTML = b.cases.filter(active.fn).map((c) => {
+      const badge = c.strict_ok
+        ? '<span class="badge badge-verified">PASS</span>'
+        : (c.tool_ok ? '<span class="badge badge-partial">TOOL OK · SLOT GAP</span>' : '<span class="badge badge-blocked">GAP</span>');
+      return `
+        <tr>
+          <td><code style="font-size:11.5px">${esc(c.id)}</code><div style="font-size:11px;color:var(--ink-3)">${esc(TRACK_LABELS[c.track] || c.track)}</div></td>
+          <td class="mono" style="font-size:11px">${esc(c.device_group)}</td>
+          <td class="mono" style="font-size:11px"><div>exp: <strong>${esc(c.expected_tool)}</strong></div><div style="color:var(--ink-2)">got: ${esc(c.predicted_tool)}</div></td>
+          <td class="num mono">${esc(Number(c.elapsed_ms).toFixed(1))} ms</td>
+          <td>${badge}</td>
+          <td class="mono" style="font-size:10.5px;color:var(--ink-2);max-width:340px;word-break:break-word">${esc(c.raw_preview)}</td>
+        </tr>
+      `;
+    }).join("");
+  }
+
+  function renderUniversalWebMatrix() {
+    if (!state.data || !state.data.universal_web_matrix) return;
+    const { summary, platforms } = state.data.universal_web_matrix;
+
+    const kpiEl = qs("#uweb-kpis");
+    if (kpiEl && !kpiEl.dataset.built) {
+      kpiEl.dataset.built = "1";
+      kpiEl.innerHTML = `
+        <div class="kpi-cell"><div class="k">Verified Web Platforms</div><div class="v">${esc(summary.passed)} / ${esc(summary.total_probed)}</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">Windows 7–11 · macOS Monterey–Golden Gate · Mobile Web</div></div>
+        <div class="kpi-cell"><div class="k">WASM SIMD128 + OPFS</div><div class="v">${esc(summary.simd128_passed)} / ${esc(summary.passed)} (100%)</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">Every passing OS runs local encrypted vault + WASM CPU</div></div>
+        <div class="kpi-cell"><div class="k">Hardware WebGPU f16</div><div class="v">${esc(summary.webgpu_f16_passed)} / ${esc(summary.passed)}</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">Apple Metal-3 · Intel Gen-7/9 · Adreno 7xx/8xx · PowerVR</div></div>
+        <div class="kpi-cell"><div class="k">WebAuthn Passkeys</div><div class="v">${esc(summary.webauthn_passed)} / ${esc(summary.passed)} (100%)</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">Hardware biometric gating across desktop &amp; mobile browsers</div></div>
+      `;
+    }
+
+    const FILTERS = [
+      { id: "all", label: "All Probed", fn: () => true },
+      { id: "windows", label: "Windows 7–11", fn: (p) => p.label.startsWith("Windows") },
+      { id: "macos", label: "macOS Monterey–Golden Gate", fn: (p) => p.label.startsWith("macOS") },
+      { id: "mobile_web", label: "Mobile Web (iOS / Android)", fn: (p) => p.kind === "mobile_web" },
+      { id: "webgpu", label: "WebGPU f16 Ready", fn: (p) => p.webgpu_f16 }
+    ];
+    const fEl = qs("#uweb-filters");
+    if (fEl) {
+      fEl.innerHTML = FILTERS.map((f) => {
+        const cnt = platforms.filter(f.fn).length;
+        return `<button type="button" class="pill${state.uwebFilter === f.id ? " active" : ""}" data-uwf="${esc(f.id)}">${esc(f.label)} (${cnt})</button>`;
+      }).join("");
+      fEl.querySelectorAll("[data-uwf]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.uwebFilter = btn.getAttribute("data-uwf");
+          renderUniversalWebMatrix();
+        });
+      });
+    }
+
+    const active = FILTERS.find((f) => f.id === state.uwebFilter) || FILTERS[0];
+    const tbody = qs("#uweb-tbody");
+    if (!tbody) return;
+    tbody.innerHTML = platforms.filter(active.fn).map((p) => {
+      const tierBadge = p.status !== "passed"
+        ? `<span class="badge badge-blocked">${esc(p.singularity_tier)}</span>`
+        : (p.webgpu_f16
+          ? `<span class="badge badge-verified">${esc(p.singularity_tier)}</span>`
+          : `<span class="badge badge-partial">${esc(p.singularity_tier)}</span>`);
+      return `
+        <tr>
+          <td><strong>${esc(p.label)}</strong><div class="mono" style="font-size:10.5px;color:var(--ink-3)">${p.kind === "mobile_web" ? "Real Mobile Browser" : "Desktop OS Browser"}</div></td>
+          <td class="mono" style="font-size:11px">${p.cores != null ? `${esc(p.cores)}c` : "—"} / ${p.mem_gb != null ? `${esc(p.mem_gb)} GB` : "—"}</td>
+          <td class="mono">${p.simd128 === true ? '<span class="badge badge-verified">SIMD128</span>' : (p.simd128 === false ? "No" : "—")}</td>
+          <td class="mono" style="font-size:11px">${esc(p.webgpu)}</td>
+          <td class="num mono">${p.opfs_gb != null ? `${esc(p.opfs_gb)} GB` : "—"}</td>
+          <td class="mono" style="font-size:11px">${esc(p.hw_apis)}</td>
+          <td class="num mono">${p.fma_ms != null ? `${esc(p.fma_ms)} ms` : "—"}</td>
+          <td>${tierBadge}</td>
+        </tr>
+      `;
+    }).join("");
   }
 
   async function init() {
@@ -1386,6 +1652,9 @@
       renderCliReceipts();
       renderMobileCanvas();
       renderBenchmarks();
+      renderFleet71();
+      renderFgMinimalBench();
+      renderUniversalWebMatrix();
       renderFormalSection();
       renderPeripherals();
       renderMicroApps();

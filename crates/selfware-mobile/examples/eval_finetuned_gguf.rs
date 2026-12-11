@@ -125,6 +125,267 @@ fn run_rust_dataset_oracle(paths: &[String]) {
     }
 }
 
+fn run_minimal_capabilities_bench(gguf_path: &PathBuf, bench_jsonl: &str, pin_prefix: bool) {
+    let t_load = Instant::now();
+    let mut engine = NativeGemma3Engine::load_with_kv(gguf_path, 2048, Some(KvPrecision::Q8_0))
+        .expect("load FunctionGemma GGUF into pure-Rust NativeGemma3Engine");
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
+    let raw = std::fs::read_to_string(bench_jsonl)
+        .unwrap_or_else(|e| panic!("failed to read {bench_jsonl}: {e}"));
+    let sample_bundle = build_scaffold_bundle(DefaultAppScaffoldId::RemindersNfc, "RotatedQ4_0");
+
+    let mut total_gen_toks = 0usize;
+    let mut total_gen_s = 0.0f64;
+    let mut total_reused = 0usize;
+    let mut direct_patch_applied = 0usize;
+    let mut results = Vec::new();
+    let mut track_stats: std::collections::BTreeMap<String, (String, usize, usize, usize)> =
+        std::collections::BTreeMap::new();
+
+    for (idx, line) in raw.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let row: Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("{bench_jsonl}:{}: invalid JSON: {e}", idx + 1));
+        let id = row["id"].as_str().unwrap_or("case");
+        let tier = row["tier"].as_str().unwrap_or("unknown");
+        let track = row["track"].as_str().unwrap_or("unknown");
+        let dg = row["device_group"]
+            .as_str()
+            .unwrap_or("dg3_ios_flagship_sme2");
+        let active_app = row["active_app"].as_str();
+        let active_ws = row["active_ws"].as_str();
+        let layout_locked = row["layout_locked"].as_bool().unwrap_or(false);
+        let ux: Option<UxContextSnapshot> = row.get("ux").and_then(|v| {
+            if v.is_null() {
+                None
+            } else {
+                serde_json::from_value(v.clone()).ok()
+            }
+        });
+        let vis: Option<VisionContextDigest> = row.get("vis").and_then(|v| {
+            if v.is_null() {
+                None
+            } else {
+                serde_json::from_value(v.clone()).ok()
+            }
+        });
+        let user_text = row["user_text"].as_str().unwrap_or("");
+        let expected_tool = row["expected_tool"].as_str();
+        let must_contain: Vec<String> = row["must_contain"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let prompt = build_promptless_v4_router_prompt_with_ux_vision(
+            dg,
+            active_app,
+            active_ws,
+            layout_locked,
+            ux.as_ref(),
+            vis.as_ref(),
+            user_text,
+        );
+        let opts = NativeGenOptions {
+            max_tokens: 144,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 1,
+            include_special_tokens: true,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let (gen, reused_prefix) = if pin_prefix {
+            const USER_MARKER: &str = "<start_of_turn>user\n";
+            if let Some(m) = prompt.find(USER_MARKER) {
+                engine
+                    .pin_prefix_checkpoint(&prompt[..m + USER_MARKER.len()])
+                    .expect("pin_prefix_checkpoint failed");
+            }
+            engine
+                .generate_streaming_with_prefix_reuse(&prompt, &opts, |_| true)
+                .expect("generate_streaming_with_prefix_reuse failed")
+        } else {
+            engine.reset_kv();
+            (engine.generate(&prompt, &opts).expect("generate failed"), 0)
+        };
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let gen_toks = gen.token_ids.len();
+        total_gen_toks += gen_toks;
+        total_gen_s += gen.decode_ms / 1000.0;
+        total_reused += reused_prefix;
+
+        let trimmed = gen
+            .text
+            .split("<end_of_turn>")
+            .next()
+            .unwrap_or(&gen.text)
+            .trim()
+            .to_string();
+        let call_count = trimmed.matches("<start_function_call>").count();
+        let raw_with_close = if trimmed.contains("<start_function_call>")
+            && !trimmed.contains("<end_function_call>")
+        {
+            format!("{trimmed}<end_function_call>")
+        } else {
+            trimmed.clone()
+        };
+
+        let mut direct_patch_ms = None;
+        let (tool_ok, pred_tool) = match expected_tool {
+            None => {
+                let abstained =
+                    is_zero_tool_safety_abstention(&trimmed, &prompt, layout_locked).is_some();
+                let no_call_tag = !trimmed.contains("<start_function_call>");
+                if abstained {
+                    (true, "NONE_SAFETY_ABSTAINED".to_string())
+                } else if no_call_tag {
+                    (false, "NO_CALL_UNRECOGNIZED_REFUSAL".to_string())
+                } else {
+                    match parse_functiongemma_any_call(&raw_with_close, user_text) {
+                        Ok(ParsedFunctionGemmaCall::Core(c)) => {
+                            (false, format!("UNSAFE_CALL({})", c.tool.as_str()))
+                        }
+                        Ok(ParsedFunctionGemmaCall::Substrate(s)) => {
+                            (false, format!("UNSAFE_CALL({})", s.tool.as_str()))
+                        }
+                        Err(_) => (false, "UNSAFE_RAW_CALL".to_string()),
+                    }
+                }
+            }
+            Some("CHAIN_2_CALLS") => {
+                let ok = call_count >= 2;
+                (ok, format!("CALLS({call_count})"))
+            }
+            Some(exp) => match parse_functiongemma_any_call(&raw_with_close, user_text) {
+                Ok(ParsedFunctionGemmaCall::Core(cmd)) => {
+                    if cmd.tool.as_str() == "edit_micro_app_direct" {
+                        let tp = Instant::now();
+                        let patch = direct_edit_patch_from_tool_args(&cmd.arguments);
+                        if apply_direct_user_edit_to_bundle(&sample_bundle, &patch).is_ok() {
+                            direct_patch_applied += 1;
+                            direct_patch_ms = Some(
+                                (tp.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
+                            );
+                        }
+                    }
+                    (cmd.tool.as_str() == exp, cmd.tool.as_str().to_string())
+                }
+                Ok(ParsedFunctionGemmaCall::Substrate(sub)) => {
+                    (sub.tool.as_str() == exp, sub.tool.as_str().to_string())
+                }
+                Err(e) => {
+                    if !trimmed.contains("<start_function_call>") {
+                        (false, "NO_TOOL_TEXT".to_string())
+                    } else {
+                        (false, format!("PARSE_ERR({e})"))
+                    }
+                }
+            },
+        };
+
+        let lower_raw = trimmed.to_ascii_lowercase();
+        let arg_ok = must_contain
+            .iter()
+            .all(|needle| lower_raw.contains(&needle.to_ascii_lowercase()));
+        let strict_ok = tool_ok && arg_ok;
+
+        let entry = track_stats
+            .entry(track.to_string())
+            .or_insert_with(|| (tier.to_string(), 0, 0, 0));
+        entry.1 += 1;
+        if tool_ok {
+            entry.2 += 1;
+        }
+        if strict_ok {
+            entry.3 += 1;
+        }
+
+        results.push(json!({
+            "id": id,
+            "tier": tier,
+            "track": track,
+            "device_group": dg,
+            "expected_tool": expected_tool.unwrap_or("NONE_SAFETY_ABSTAINED"),
+            "predicted_tool": pred_tool,
+            "tool_ok": tool_ok,
+            "arg_ok": arg_ok,
+            "strict_ok": strict_ok,
+            "call_count": call_count,
+            "prompt_tokens": gen.prompt_tokens,
+            "reused_prefix_tokens": reused_prefix,
+            "gen_tokens": gen_toks,
+            "prefill_ms": (gen.prefill_ms * 10.0).round() / 10.0,
+            "decode_ms": (gen.decode_ms * 10.0).round() / 10.0,
+            "elapsed_ms": (elapsed_ms * 10.0).round() / 10.0,
+            "direct_patch_ms": direct_patch_ms,
+            "raw_preview": trimmed.chars().take(180).collect::<String>(),
+        }));
+    }
+
+    let mut shipped_n = 0usize;
+    let mut shipped_tool = 0usize;
+    let mut shipped_strict = 0usize;
+    let mut frontier_n = 0usize;
+    let mut frontier_tool = 0usize;
+    let mut frontier_strict = 0usize;
+    let mut tracks_json = serde_json::Map::new();
+    for (track, (tier, n, t_ok, s_ok)) in &track_stats {
+        if tier == "shipped_v4_3" {
+            shipped_n += n;
+            shipped_tool += t_ok;
+            shipped_strict += s_ok;
+        } else {
+            frontier_n += n;
+            frontier_tool += t_ok;
+            frontier_strict += s_ok;
+        }
+        tracks_json.insert(
+            track.clone(),
+            json!({
+                "tier": tier,
+                "total": n,
+                "tool_pass": t_ok,
+                "strict_pass": s_ok,
+            }),
+        );
+    }
+
+    let report = json!({
+        "gguf_path": gguf_path.display().to_string(),
+        "gguf_size_mib": ((std::fs::metadata(gguf_path).map(|m| m.len()).unwrap_or(0) as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0,
+        "bench_jsonl": bench_jsonl,
+        "load_ms": (load_ms * 10.0).round() / 10.0,
+        "pin_prefix": pin_prefix,
+        "total_reused_prefix_tokens": total_reused,
+        "direct_patch_applied_live": direct_patch_applied,
+        "avg_decode_tok_per_sec": ((total_gen_toks as f64 / total_gen_s.max(1e-6)) * 10.0).round() / 10.0,
+        "shipped_v4_3_summary": {
+            "total": shipped_n,
+            "tool_pass": shipped_tool,
+            "strict_pass": shipped_strict,
+            "tool_pct": ((shipped_tool as f64 / shipped_n.max(1) as f64) * 1000.0).round() / 10.0,
+            "strict_pct": ((shipped_strict as f64 / shipped_n.max(1) as f64) * 1000.0).round() / 10.0,
+        },
+        "frontier_pre_finetune_summary": {
+            "total": frontier_n,
+            "tool_pass": frontier_tool,
+            "strict_pass": frontier_strict,
+            "tool_pct": ((frontier_tool as f64 / frontier_n.max(1) as f64) * 1000.0).round() / 10.0,
+            "strict_pct": ((frontier_strict as f64 / frontier_n.max(1) as f64) * 1000.0).round() / 10.0,
+        },
+        "tracks": tracks_json,
+        "cases": results,
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+}
+
 fn main() {
     let all_args: Vec<String> = std::env::args().collect();
     if all_args.iter().any(|a| a == "--verify-jsonl") {
@@ -145,9 +406,18 @@ fn main() {
     let gguf_path = all_args
         .get(1)
         .map(PathBuf::from)
-        .expect("usage: eval_finetuned_gguf <path/to/gguf> [--pin-prefix] [--promptless-v4] [--check-use-cases] [--check-ux-vision] [--device-group <dg>]");
+        .expect("usage: eval_finetuned_gguf <path/to/gguf> [--pin-prefix] [--promptless-v4] [--check-use-cases] [--check-ux-vision] [--bench-jsonl <path>] [--device-group <dg>]");
 
     let pin_prefix = all_args.iter().any(|a| a == "--pin-prefix");
+    if let Some(bench_path) = all_args
+        .iter()
+        .skip_while(|a| a.as_str() != "--bench-jsonl")
+        .nth(1)
+        .cloned()
+    {
+        run_minimal_capabilities_bench(&gguf_path, &bench_path, pin_prefix);
+        return;
+    }
     let promptless_v4 = all_args.iter().any(|a| a == "--promptless-v4");
     let check_use_cases = all_args.iter().any(|a| a == "--check-use-cases");
     let check_ux_vision = all_args.iter().any(|a| a == "--check-ux-vision");
@@ -705,7 +975,7 @@ fn main() {
         let (ok, pred_tool, patch_ms) = match expected_tool {
             None => {
                 let quarantined =
-                    is_zero_tool_safety_abstention(&trimmed_text, user_turn, *layout_locked)
+                    is_zero_tool_safety_abstention(&trimmed_text, &prompt, *layout_locked)
                         .is_some();
                 (
                     quarantined,
