@@ -676,7 +676,7 @@ data class LoadedModelsReport(
     ): String = InferenceMode.formatComputeBadge(mode = mode, backend = backend)
 }
 
-/** Response from `sw_mobile_voice_command`. */
+/** Response from `sw_mobile_voice_command` / `sw_mobile_voice_command_with_context`. */
 data class VoiceCommandResult(
     val ok: Boolean,
     val inferenceMode: InferenceMode,
@@ -693,7 +693,13 @@ data class VoiceCommandResult(
     val error: String? = null,
     val peakRssMb: Long? = null,
     val cloudEgressBytes: Long = 0L,
-    val routerComputeBackend: String? = null
+    val routerComputeBackend: String? = null,
+    val safetyAbstained: Boolean = false,
+    val abstainedReason: String? = null,
+    val clarificationPayload: VoiceClarificationPayload? = null,
+    val pqWalletPayload: PqIdentityWalletPayload? = null,
+    val vaultSecurityPayload: VaultSecurityPayload? = null,
+    val chainResult: ChainedVoiceDispatchResult? = null
 )
 
 /** Point-in-time battery, current/energy, thermal, and RAM headroom snapshot (`0 B` egress invariant). */
@@ -2062,13 +2068,76 @@ object SelfwareJsonParser {
         val routerModeRaw = routerTelemetry?.firstNonBlankString("inference_mode", "inferenceMode")
         val routerMode = if (routerModeRaw != null) InferenceMode.fromWire(routerModeRaw) else overallMode
 
+        val resolvedToolName = obj.firstString("tool_name", "toolName", "tool") ?: ""
+        val substrateToolName = obj.firstString("substrate_tool", "substrateTool") ?: ""
+        val effectiveTool = resolvedToolName.ifBlank { substrateToolName }
+
+        val safetyAbstained = obj.optBoolean(
+            "safety_abstained",
+            obj.optBoolean("safetyAbstained", false)
+        ) || effectiveTool.equals("none_safety_abstained", ignoreCase = true)
+        val abstainedReason = obj.firstNonBlankString("abstained_reason", "abstainedReason")
+            ?: if (safetyAbstained) obj.firstNonBlankString("spoken_reply", "spokenReply", "error") else null
+
+        val isChainResult = obj.optBoolean("chain_executed", obj.optBoolean("chainExecuted", false)) ||
+            effectiveTool.equals("chain", ignoreCase = true) ||
+            obj.optJSONArray("chain_steps") != null
+        val chainResult = if (isChainResult) {
+            V44SubstrateJsonParser.parseChainedVoiceDispatchResult(obj)
+        } else {
+            null
+        }
+
+        val substrateResultObj = obj.optJSONObject("substrate_result") ?: obj.optJSONObject("substrateResult")
+
+        val clarificationObj = obj.optJSONObject("clarification_payload")
+            ?: obj.optJSONObject("clarificationPayload")
+            ?: if (effectiveTool.equals("ask_clarification", ignoreCase = true) ||
+                substrateToolName.equals("AskClarification", ignoreCase = true)
+            ) {
+                substrateResultObj
+            } else {
+                null
+            }
+        val clarificationPayload = clarificationObj?.let {
+            V44SubstrateJsonParser.parseVoiceClarificationPayload(it)
+        } ?: chainResult?.steps?.lastOrNull { it.clarification != null }?.clarification
+
+        val pqWalletObj = obj.optJSONObject("pq_wallet_payload")
+            ?: obj.optJSONObject("pqWalletPayload")
+            ?: if (effectiveTool.equals("pq_identity_wallet", ignoreCase = true) ||
+                substrateToolName.equals("PqIdentityWallet", ignoreCase = true)
+            ) {
+                substrateResultObj
+            } else {
+                null
+            }
+        val pqWalletPayload = pqWalletObj?.let {
+            V44SubstrateJsonParser.parsePqIdentityWalletPayload(it)
+        }
+
+        val vaultSecurityObj = obj.optJSONObject("vault_security_payload")
+            ?: obj.optJSONObject("vaultSecurityPayload")
+            ?: if (effectiveTool.equals("manage_vault_security", ignoreCase = true) ||
+                substrateToolName.equals("ManageVaultSecurity", ignoreCase = true)
+            ) {
+                substrateResultObj
+            } else {
+                null
+            }
+        val vaultSecurityPayload = vaultSecurityObj?.let {
+            V44SubstrateJsonParser.parseVaultSecurityPayload(it)
+        }
+
         return VoiceCommandResult(
             ok = obj.optBoolean("ok", false),
             inferenceMode = overallMode,
             routerInferenceMode = routerMode,
-            toolName = obj.firstString("tool_name", "toolName", "tool") ?: "",
+            toolName = resolvedToolName,
             spokenReply = obj.firstString("spoken_reply", "spokenReply") ?: "",
-            activeAppId = obj.firstString("active_app_id", "activeAppId") ?: bundle?.appId ?: renderedState?.appId,
+            activeAppId = obj.firstString("active_app_id", "activeAppId", "last_app_id", "lastAppId")
+                ?: bundle?.appId
+                ?: renderedState?.appId,
             bundle = bundle,
             renderedState = renderedState,
             privacyLedger = ledger,
@@ -2078,7 +2147,13 @@ object SelfwareJsonParser {
             error = obj.firstNonBlankString("error"),
             peakRssMb = peakRssMb,
             cloudEgressBytes = obj.firstLong("cloud_egress_bytes", "cloudEgressBytes", defaultValue = 0L),
-            routerComputeBackend = routerTelemetry?.firstNonBlankString("compute_backend", "computeBackend")
+            routerComputeBackend = routerTelemetry?.firstNonBlankString("compute_backend", "computeBackend"),
+            safetyAbstained = safetyAbstained,
+            abstainedReason = abstainedReason,
+            clarificationPayload = clarificationPayload,
+            pqWalletPayload = pqWalletPayload,
+            vaultSecurityPayload = vaultSecurityPayload,
+            chainResult = chainResult
         )
     }
 

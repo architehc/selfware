@@ -5905,9 +5905,42 @@ pub unsafe extern "C" fn sw_mobile_confirm_biometric_intent_json(
             .remove(&nonce)
             .ok_or_else(|| format!("unknown or expired biometric confirmation nonce '{nonce}'"))?;
 
-        proof
-            .validate_for_intent(&intent.nonce, &intent.intent_sha256, now_unix, 60)
-            .map_err(|e| format!("biometric proof verification failed: {e}"))?;
+        let mut expected_digests = vec![intent.intent_sha256.clone()];
+        if let Some(opt) = selected_option.as_deref().filter(|s| !s.trim().is_empty()) {
+            use sha2::Digest as _;
+            let mut h = sha2::Sha256::new();
+            h.update(
+                format!(
+                    "{}|{}|{}|{}|{}",
+                    intent.nonce,
+                    intent.op,
+                    intent.tool,
+                    intent.target.as_deref().unwrap_or("none"),
+                    opt.trim()
+                )
+                .as_bytes(),
+            );
+            expected_digests.push(hex::encode(h.finalize()));
+        }
+        let mut last_err = None;
+        let mut validated = false;
+        for expected in &expected_digests {
+            match proof.validate_for_intent(&intent.nonce, expected, now_unix, 60) {
+                Ok(()) => {
+                    validated = true;
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if !validated {
+            return Err(format!(
+                "biometric proof verification failed: {}",
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "intent digest mismatch".to_string())
+            ));
+        }
 
         Ok(json!({
             "ok": true,
@@ -7035,13 +7068,28 @@ fn dispatch_substrate_voice_command(
                     .get("requires_biometric")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-            let nonce = format!(
-                "swconf_{:016x}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(1)
-            );
+            let pending_tool = args.get("pending_tool").and_then(Value::as_str);
+            let pending_target = args.get("pending_target").and_then(Value::as_str);
+            let (nonce, intent_sha256) = if requires_biometric {
+                let (n, sha) = register_pending_biometric_intent(
+                    state,
+                    pending_tool.unwrap_or("clarification"),
+                    domain,
+                    pending_target,
+                );
+                (n, Some(sha))
+            } else {
+                (
+                    format!(
+                        "swconf_{:016x}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(1)
+                    ),
+                    None,
+                )
+            };
             let detail = json!({
                 "domain": domain,
                 "question": question,
@@ -7050,8 +7098,9 @@ fn dispatch_substrate_voice_command(
                 "requires_biometric": requires_biometric,
                 "dismissible": !gated_critical,
                 "confirmation_nonce": nonce,
-                "pending_tool": args.get("pending_tool").and_then(Value::as_str),
-                "pending_target": args.get("pending_target").and_then(Value::as_str),
+                "intent_sha256": intent_sha256,
+                "pending_tool": pending_tool,
+                "pending_target": pending_target,
             });
             (
                 MascotScreenContext::PrivacyLedger,
@@ -7156,15 +7205,25 @@ fn dispatch_substrate_voice_command(
                 "open_recovery_kit_ceremony"
                 | "toggle_travel_border_mode"
                 | "request_vault_shred"
-                | "panic_wipe_confirm" => json!({
-                    "op": op,
-                    "scope": scope,
-                    "status": "requires_biometric_ceremony",
-                    "requires_biometric_hsm": true,
-                    "flag_secure_sheet": true,
-                    "kit_format": args.get("kit_format").and_then(Value::as_str),
-                    "cloud_egress_bytes": 0,
-                }),
+                | "panic_wipe_confirm" => {
+                    let (nonce, intent_sha256) = register_pending_biometric_intent(
+                        state,
+                        "manage_vault_security",
+                        op,
+                        Some(scope),
+                    );
+                    json!({
+                        "op": op,
+                        "scope": scope,
+                        "status": "requires_biometric_ceremony",
+                        "requires_biometric_hsm": true,
+                        "flag_secure_sheet": true,
+                        "confirmation_nonce": nonce,
+                        "intent_sha256": intent_sha256,
+                        "kit_format": args.get("kit_format").and_then(Value::as_str),
+                        "cloud_egress_bytes": 0,
+                    })
+                }
                 _ => {
                     let pq_pub = crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(
                         &state.vault,
@@ -7217,15 +7276,25 @@ fn dispatch_substrate_voice_command(
                     | "cold_sign_qr"
                     | "pair_lan_did"
             );
+            let recipient = args.get("recipient").and_then(Value::as_str);
+            let (nonce_opt, intent_sha_opt) = if is_prepare {
+                let (n, sha) =
+                    register_pending_biometric_intent(state, "pq_identity_wallet", op, recipient);
+                (Some(n), Some(sha))
+            } else {
+                (None, None)
+            };
             let detail = json!({
                 "op": op,
                 "prepare_only": true,
                 "autonomous_signing_allowed": false,
                 "requires_biometric_hsm": is_prepare,
+                "confirmation_nonce": nonce_opt,
+                "intent_sha256": intent_sha_opt,
                 "chain": args.get("chain").and_then(Value::as_str),
                 "asset": args.get("asset").and_then(Value::as_str),
                 "amount": args.get("amount").and_then(Value::as_str),
-                "recipient": args.get("recipient").and_then(Value::as_str),
+                "recipient": recipient,
                 "signing_mode": args.get("signing_mode").and_then(Value::as_str).unwrap_or("auto_best_hsm"),
                 "sub_identity_label": args.get("sub_identity_label").and_then(Value::as_str),
                 "disclose_claims": args.get("disclose_claims").and_then(Value::as_str),

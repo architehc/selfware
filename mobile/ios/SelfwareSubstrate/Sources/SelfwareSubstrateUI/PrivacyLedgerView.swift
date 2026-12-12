@@ -24,6 +24,7 @@ public struct PrivacyLedgerView: View {
     public let onGrantInterface: ((_ appId: String, _ interfaceId: String) -> Void)?
     public let onRevokeInterface: ((_ appId: String, _ interfaceId: String) -> Void)?
     public let onRevokeAllKillSwitch: (() -> Void)?
+    public let onOpenPqWallet: (() -> Void)?
     public let onClose: (() -> Void)?
 
     @State private var isPromptPreviewExpanded: Bool = true
@@ -48,6 +49,7 @@ public struct PrivacyLedgerView: View {
         onGrantInterface: ((_ appId: String, _ interfaceId: String) -> Void)? = nil,
         onRevokeInterface: ((_ appId: String, _ interfaceId: String) -> Void)? = nil,
         onRevokeAllKillSwitch: (() -> Void)? = nil,
+        onOpenPqWallet: (() -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         self.ledger = ledger
@@ -69,6 +71,7 @@ public struct PrivacyLedgerView: View {
         self.onGrantInterface = onGrantInterface
         self.onRevokeInterface = onRevokeInterface
         self.onRevokeAllKillSwitch = onRevokeAllKillSwitch
+        self.onOpenPqWallet = onOpenPqWallet
         self.onClose = onClose
     }
 
@@ -727,6 +730,35 @@ public struct PrivacyLedgerView: View {
             }
             telemetryRow("Keychain Protection", value: "AfterFirstUnlockThisDeviceOnly")
             telemetryRow("iCloud Keychain / Backup", value: "Disabled (Excluded)")
+
+            if let onOpenPqWallet {
+                Button(action: onOpenPqWallet) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.callout.weight(.semibold))
+                        Text("Open Post-Quantum Identity & Wallet")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(SelfwarePalette.chromeAccent.opacity(0.12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(SelfwarePalette.chromeAccent.opacity(0.45), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
+                .accessibilityIdentifier("privacy_open_pq_wallet_btn")
+                .accessibilityLabel("Open Post-Quantum Identity and Wallet")
+            }
         }
         .padding(14)
         .background(SelfwarePalette.panel)

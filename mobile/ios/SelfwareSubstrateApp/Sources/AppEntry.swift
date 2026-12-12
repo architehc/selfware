@@ -52,6 +52,8 @@ struct SelfwareSubstrateIOSAppEntry: App {
             sheet = .models
         } else if env["SELFWARE_SIM_SHEET"] == "workspace" {
             sheet = .workspaceScm
+        } else if env["SELFWARE_SIM_SHEET"] == "pq_wallet" {
+            sheet = .pqWallet
         } else if env["SELFWARE_SIM_SHEET"] == "switch" {
             coord.refreshMedicalTemplates()
             sheet = .switchApp

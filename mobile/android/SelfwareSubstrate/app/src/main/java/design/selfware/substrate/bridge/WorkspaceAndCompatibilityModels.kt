@@ -155,7 +155,10 @@ data class WorkspaceCommitResult(
     val microAppCheckpointCount: Int = 0,
     val message: String = "",
     val cloudEgressBytes: Long = 0L,
-    val error: String? = null
+    val error: String? = null,
+    val pqSigned: Boolean = false,
+    val pqAlg: String? = null,
+    val pqSignerFingerprintHex: String? = null
 )
 
 data class WorkspaceCommitEntry(
@@ -166,7 +169,10 @@ data class WorkspaceCommitEntry(
     val message: String = "",
     val fileCount: Int = 0,
     val checkpointedApps: Int = 0,
-    val createdAtUnix: Long = 0L
+    val createdAtUnix: Long = 0L,
+    val pqSigned: Boolean = false,
+    val pqAlg: String? = null,
+    val pqSignerFingerprintHex: String? = null
 ) {
     val commitHash: String
         get() = commitId
@@ -630,7 +636,11 @@ object WorkspaceAndCompatibilityJsonParser {
             microAppCheckpointCount = obj.optInt("micro_app_checkpoint_count", 0),
             message = obj.optString("message", ""),
             cloudEgressBytes = obj.optLong("cloud_egress_bytes", 0L),
-            error = obj.optNullable("error")
+            error = obj.optNullable("error"),
+            pqSigned = obj.optBoolean("pq_signed", obj.optBoolean("pqSigned", false)),
+            pqAlg = obj.optNullable("pq_alg") ?: obj.optNullable("pqAlg"),
+            pqSignerFingerprintHex = obj.optNullable("pq_signer_fingerprint_hex")
+                ?: obj.optNullable("pqSignerFingerprintHex")
         )
     }
 
@@ -651,7 +661,11 @@ object WorkspaceAndCompatibilityJsonParser {
                         message = item.optString("message", ""),
                         fileCount = item.optInt("file_count", 0),
                         checkpointedApps = item.optInt("checkpointed_apps", 0),
-                        createdAtUnix = item.optLong("created_at_unix", 0L)
+                        createdAtUnix = item.optLong("created_at_unix", 0L),
+                        pqSigned = item.optBoolean("pq_signed", item.optBoolean("pqSigned", false)),
+                        pqAlg = item.optNullable("pq_alg") ?: item.optNullable("pqAlg"),
+                        pqSignerFingerprintHex = item.optNullable("pq_signer_fingerprint_hex")
+                            ?: item.optNullable("pqSignerFingerprintHex")
                     )
                 )
             }

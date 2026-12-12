@@ -5,6 +5,7 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.os.PowerManager
@@ -45,6 +46,7 @@ import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -66,6 +68,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -98,6 +101,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import design.selfware.substrate.bridge.BiometricApprovalProofModel
+import design.selfware.substrate.bridge.ChainRollbackState
+import design.selfware.substrate.bridge.ChainedVoiceDispatchResult
 import design.selfware.substrate.bridge.ClinicalModelRoutingResult
 import design.selfware.substrate.bridge.DevicePromptPreview
 import design.selfware.substrate.bridge.InferenceMode
@@ -117,6 +123,7 @@ import design.selfware.substrate.bridge.PersonaCopyContext
 import design.selfware.substrate.bridge.PersonaCopyOutput
 import design.selfware.substrate.bridge.PersonaId
 import design.selfware.substrate.bridge.PersonaProfile
+import design.selfware.substrate.bridge.PqIdentityWalletPayload
 import design.selfware.substrate.bridge.PrivacyLedger
 import design.selfware.substrate.bridge.PrivacyMode
 import design.selfware.substrate.bridge.RenderedAppState
@@ -124,9 +131,14 @@ import design.selfware.substrate.bridge.SelfwareCoreJni
 import design.selfware.substrate.bridge.SelfwarePersonaFallback
 import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
+import design.selfware.substrate.bridge.VaultSecurityPayload
 import design.selfware.substrate.bridge.ViewportClass
+import design.selfware.substrate.bridge.VoiceClarificationPayload
 import design.selfware.substrate.peripherals.AndroidPeripheralBridge
 import design.selfware.substrate.ui.AmbientCurveBackdrop
+import design.selfware.substrate.ui.AndroidBiometricGateManager
+import design.selfware.substrate.ui.ChainExecutionTimelineCard
+import design.selfware.substrate.ui.ClarificationSheet
 import design.selfware.substrate.ui.CustomizeAppSheet
 import design.selfware.substrate.ui.FloatingPhiOrbController
 import design.selfware.substrate.ui.FloatingPhiOrbOverlay
@@ -147,6 +159,8 @@ import design.selfware.substrate.ui.PhiPersonaCaption
 import design.selfware.substrate.ui.PhiPersonaVoiceBridge
 import design.selfware.substrate.ui.PhiStatusPill
 import design.selfware.substrate.ui.PhiViseme
+import design.selfware.substrate.ui.PqSovereignWalletCallbacks
+import design.selfware.substrate.ui.PqSovereignWalletScreen
 import design.selfware.substrate.ui.PrivacyLedgerScreen
 import design.selfware.substrate.ui.SafeAreaInsets
 import design.selfware.substrate.ui.SelfwareColors
@@ -179,6 +193,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private lateinit var modelsDir: File
     private lateinit var vaultDir: File
     private lateinit var keystoreManager: StrongBoxKeystoreManager
+    private lateinit var biometricGateManager: AndroidBiometricGateManager
     private lateinit var voiceGuide: VoiceGuideManager
     private var powerManager: PowerManager? = null
     private var client by mutableStateOf<SelfwareSubstrateClient?>(null)
@@ -224,6 +239,13 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private var medicalTemplates by mutableStateOf<List<MedicalTemplateEntry>>(emptyList())
     private var clinicalModelRouting by mutableStateOf<ClinicalModelRoutingResult?>(null)
     private var activeClarification by mutableStateOf<ClarificationPromptModel?>(null)
+    private var activeWorkspaceId by mutableStateOf<String?>(null)
+    private var activeVoiceClarification by mutableStateOf<VoiceClarificationPayload?>(null)
+    private var activeChainExecution by mutableStateOf<ChainedVoiceDispatchResult?>(null)
+    private var pendingPqWalletIntent by mutableStateOf<PqIdentityWalletPayload?>(null)
+    private var activeVaultSecurityPayload by mutableStateOf<VaultSecurityPayload?>(null)
+    private var showPqWalletSheet by mutableStateOf(false)
+    private var lastVoiceTranscript by mutableStateOf<String?>(null)
     private var heroHasInteracted by mutableStateOf(false)
     private var heroIdleMillis by mutableStateOf(0L)
 
@@ -271,6 +293,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         stageBundledModelsFromAssetsIfPresent(modelsDir)
         vaultDir = File(noBackupFilesDir, "vault").apply { mkdirs() }
         keystoreManager = StrongBoxKeystoreManager(this)
+        biometricGateManager = AndroidBiometricGateManager(this, keystoreManager)
         strongBoxBacked = keystoreManager.isStrongBoxSupportedByDevice
         reduceMotionEnabled = readSystemReduceMotion()
 
@@ -339,6 +362,71 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                 modifier = Modifier.clickable(enabled = false) {}
                             )
                         }
+                    }
+
+                    // v4.4 Post-Quantum Identity & Sovereign Wallet Modal Sheet (FLAG_SECURE guarded inside)
+                    if (showPqWalletSheet) {
+                        val hwSecurityLevel = remember(strongBoxBacked) {
+                            runCatching { keystoreManager.wrappingKeySecurityLevelName() }
+                                .getOrDefault(if (strongBoxBacked) "STRONGBOX" else "TRUSTED_ENVIRONMENT")
+                        }
+                        val walletCallbacks = remember(client) { buildPqWalletCallbacks() }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.55f))
+                                .clickable {
+                                    showPqWalletSheet = false
+                                    pendingPqWalletIntent = null
+                                }
+                                .testTag("pq_wallet_modal_scrim"),
+                            contentAlignment = Alignment.BottomCenter
+                        ) {
+                            Surface(
+                                color = SelfwareColors.Canvas,
+                                contentColor = SelfwareColors.TextPrimary,
+                                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                                tonalElevation = 8.dp,
+                                shadowElevation = 12.dp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .widthIn(max = 720.dp)
+                                    .windowInsetsPadding(WindowInsets.systemBars)
+                                    .clickable(enabled = false) {}
+                                    .testTag("sheet_pq_wallet")
+                            ) {
+                                PqSovereignWalletScreen(
+                                    callbacks = walletCallbacks,
+                                    biometricGate = biometricGateManager,
+                                    hardwareSecurityLevelName = hwSecurityLevel,
+                                    pendingWalletIntent = pendingPqWalletIntent,
+                                    initialVaultSecurity = activeVaultSecurityPayload,
+                                    onClose = {
+                                        showPqWalletSheet = false
+                                        pendingPqWalletIntent = null
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    // v4.4 Voice Clarification & Fail-Closed Biometric Confirmation Sheet
+                    activeVoiceClarification?.let { clarPayload ->
+                        val modalAccent = parseHexColorOrAccent(activeRenderedState?.accentHex ?: activeApp?.accentHex)
+                        ClarificationSheet(
+                            payload = clarPayload,
+                            biometricGate = biometricGateManager,
+                            onSelectOption = { option, proof ->
+                                resolveVoiceClarificationOption(clarPayload, option, proof)
+                            },
+                            onCancel = {
+                                activeVoiceClarification = null
+                                if (clarPayload.isBiometricGated) {
+                                    statusMessage = "Cancelled critical action — zero changes applied."
+                                }
+                            },
+                            accentColor = modalAccent
+                        )
                     }
                 }
             }
@@ -718,27 +806,11 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         )
                     }
 
-                    // 2. Transient Prefill/Decode Telemetry Ribbon (visible only while actively morphing)
-                    if (isMorphing) {
+                    // 2. Transient Prefill/Decode Telemetry Ribbon + v4.4 Chain Execution Timeline Card
+                    val currentChain = activeChainExecution
+                    if (isMorphing || currentChain != null) {
                         val sa = viewportMetrics.safeArea.sanitized()
-                        val panelAltInk = accessibleAccentInk(
-                            accent = accentColor,
-                            background = SelfwareColors.PanelAlt,
-                            isDark = SelfwareColors.IsDark
-                        )
-                        val tokenPillContainer = compositeColorOver(
-                            foreground = accentColor.copy(alpha = 0.14f),
-                            background = SelfwareColors.PanelAlt
-                        )
-                        val tokenPillInk = accessibleAccentInk(
-                            accent = accentColor,
-                            background = tokenPillContainer,
-                            isDark = SelfwareColors.IsDark
-                        )
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = SelfwareColors.PanelAlt.copy(alpha = 0.96f)),
-                            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.6f)),
-                            shape = RoundedCornerShape(14.dp),
+                        Column(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .padding(
@@ -747,65 +819,98 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                     end = (sa.trailing + 12f).dp
                                 )
                                 .widthIn(max = 720.dp)
-                                .fillMaxWidth()
+                                .fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                FlowRow(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                            if (isMorphing) {
+                                val panelAltInk = accessibleAccentInk(
+                                    accent = accentColor,
+                                    background = SelfwareColors.PanelAlt,
+                                    isDark = SelfwareColors.IsDark
+                                )
+                                val tokenPillContainer = compositeColorOver(
+                                    foreground = accentColor.copy(alpha = 0.14f),
+                                    background = SelfwareColors.PanelAlt
+                                )
+                                val tokenPillInk = accessibleAccentInk(
+                                    accent = accentColor,
+                                    background = tokenPillContainer,
+                                    isDark = SelfwareColors.IsDark
+                                )
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.PanelAlt.copy(alpha = 0.96f)),
+                                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.6f)),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Text(
-                                        text = if (isNeuralLiveActive) "MORPHING · LFM3-1.7B GSQ-RCO" else "MORPHING · LOCAL SYNTHESIS",
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 11.sp,
-                                        color = panelAltInk,
-                                        modifier = Modifier.align(Alignment.CenterVertically)
-                                    )
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.align(Alignment.CenterVertically)
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        if (lastReusedPrefixTokens > 0) {
-                                            KvReusePulseBadge(
-                                                reusedPrefixTokens = lastReusedPrefixTokens,
-                                                pulseActive = kvReusePulseActive
-                                            )
-                                        }
-                                        if (streamedTokenCount > 0) {
+                                        FlowRow(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
                                             Text(
-                                                text = "$streamedTokenCount tok",
+                                                text = if (isNeuralLiveActive) "MORPHING · LFM3-1.7B GSQ-RCO" else "MORPHING · LOCAL SYNTHESIS",
                                                 fontFamily = FontFamily.Monospace,
-                                                fontWeight = FontWeight.SemiBold,
-                                                fontSize = 10.sp,
-                                                color = tokenPillInk,
-                                                modifier = Modifier
-                                                    .background(accentColor.copy(alpha = 0.14f), RoundedCornerShape(999.dp))
-                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 11.sp,
+                                                color = panelAltInk,
+                                                modifier = Modifier.align(Alignment.CenterVertically)
+                                            )
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.align(Alignment.CenterVertically)
+                                            ) {
+                                                if (lastReusedPrefixTokens > 0) {
+                                                    KvReusePulseBadge(
+                                                        reusedPrefixTokens = lastReusedPrefixTokens,
+                                                        pulseActive = kvReusePulseActive
+                                                    )
+                                                }
+                                                if (streamedTokenCount > 0) {
+                                                    Text(
+                                                        text = "$streamedTokenCount tok",
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        fontSize = 10.sp,
+                                                        color = tokenPillInk,
+                                                        modifier = Modifier
+                                                            .background(accentColor.copy(alpha = 0.14f), RoundedCornerShape(999.dp))
+                                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                                PhiStatusPill(mood = phiMood)
+                                            }
+                                        }
+                                        LivingTelemetryShimmerRibbon(accentColor = accentColor, calmMode = calmMode)
+                                        Text(
+                                            text = "\"$morphPrompt\"",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = SelfwareColors.TextPrimary
+                                        )
+                                        if (morphStreamPreview.isNotEmpty()) {
+                                            Text(
+                                                text = morphStreamPreview.takeLast(96),
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 11.sp,
+                                                color = panelAltInk
                                             )
                                         }
-                                        PhiStatusPill(mood = phiMood)
                                     }
                                 }
-                                LivingTelemetryShimmerRibbon(accentColor = accentColor, calmMode = calmMode)
-                                Text(
-                                    text = "\"$morphPrompt\"",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = SelfwareColors.TextPrimary
+                            }
+
+                            if (currentChain != null) {
+                                ChainExecutionTimelineCard(
+                                    chain = currentChain,
+                                    onAtomicRollback = { chain -> rollbackActiveChain(chain) },
+                                    onDismiss = { activeChainExecution = null },
+                                    accentColor = accentColor
                                 )
-                                if (morphStreamPreview.isNotEmpty()) {
-                                    Text(
-                                        text = morphStreamPreview.takeLast(96),
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 11.sp,
-                                        color = panelAltInk
-                                    )
-                                }
                             }
                         }
                     }
@@ -920,6 +1025,10 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                     refreshInterfaceTogglesAndPrompt(selectedPermissionAppId)
                                 },
                                 onReenableAllGlobal = { reenableAllGlobalInterfaces() },
+                                onOpenPqWallet = {
+                                    orbController.dismissSheet()
+                                    showPqWalletSheet = true
+                                },
                                 modifier = Modifier.fillMaxSize()
                             )
                         },
@@ -949,6 +1058,9 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                     if (wasPending && !healthWipePendingReinit) {
                                         loadLocalModels()
                                     }
+                                },
+                                onActiveWorkspaceChanged = { wsId ->
+                                    activeWorkspaceId = wsId
                                 },
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -1751,6 +1863,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             try {
                 runCatching { activeClient.syncPeripheralInventory(appContext) }
                 val loadedApps = activeClient.listMicroApps()
+                val workspacesReport = runCatching { activeClient.listWorkspaces() }.getOrNull()
                 val currentLedger = activeClient.privacyLedger()
                 val togglesReport = runCatching { activeClient.getInterfaceToggles(scopeAppId) }.getOrNull()
                 val promptPreview = runCatching {
@@ -1774,6 +1887,13 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 }.getOrNull()
                 withContext(Dispatchers.Main) {
                     apps = loadedApps
+                    workspacesReport?.let { wsRep ->
+                        if (wsRep.ok) {
+                            activeWorkspaceId = wsRep.activeWorkspaceId
+                                ?: wsRep.workspaces.firstOrNull { it.isActive }?.workspaceId
+                                ?: wsRep.workspaces.firstOrNull()?.workspaceId
+                        }
+                    }
                     activeApp?.let { current ->
                         loadedApps.firstOrNull { it.appId == current.appId }?.let { selectApp(it) }
                     }
@@ -2019,6 +2139,253 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
     }
 
+    private fun buildUxContextJson(): String = JSONObject().apply {
+        activeApp?.let { app ->
+            put("active_app_id", app.appId)
+            put("active_app_name", app.name)
+            put("active_app_version", app.version)
+        }
+        activeWorkspaceId?.let { put("active_workspace_id", it) }
+        put("installed_app_count", apps.size)
+        put("air_gap_hard_lock", airGapHardLock)
+        val isDarkUi = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        put("dark_mode", isDarkUi)
+        put("thermal_level", thermalLevel.label.lowercase(Locale.US))
+    }.toString()
+
+    private fun buildPqWalletCallbacks(): PqSovereignWalletCallbacks {
+        fun requireClient(): SelfwareSubstrateClient = client
+            ?: throw IllegalStateException(
+                resolveSubstrateUnavailableMessage(
+                    jniLoaded = SelfwareCoreJni.isLoaded,
+                    jniLoadError = SelfwareCoreJni.loadError,
+                    clientInitError = clientInitError
+                )
+            )
+        return PqSovereignWalletCallbacks(
+            onLoadIdentity = { requireClient().getOrCreatePqIdentityTyped() },
+            onExportRecoveryKey = { _ -> requireClient().exportPqRecoveryKeyTyped() },
+            onSplitShamirShares = { m, n, _ -> requireClient().splitPqShamirShares(m, n) },
+            onDecodeShamirShare = { share -> requireClient().decodePqShamirShare(share) },
+            onReconstructShamirShares = { shares, _ ->
+                requireClient().reconstructPqFromShamirShares(shares, persistToVault = true)
+            },
+            onApprovePreparedIntent = { intent, proof ->
+                val activeClient = requireClient()
+                val nonce = intent.confirmationNonce
+                if (!nonce.isNullOrBlank()) {
+                    val resp = activeClient.confirmBiometricIntent(
+                        nonce = nonce,
+                        selectedOption = intent.op,
+                        proof = proof
+                    )
+                    if (!resp.optBoolean("ok", false) || !resp.optBoolean("approved", false)) {
+                        throw IllegalStateException(
+                            resp.optString("error", "Biometric confirmation rejected by Rust core.")
+                        )
+                    }
+                    "Approved prepared intent '${intent.op}' with ${proof.hsmPosture} proof (0 B cloud)."
+                } else {
+                    "Hardware biometric proof signed for prepared intent '${intent.op}' (${proof.hsmPosture}, prepare-only · 0 B cloud)."
+                }
+            },
+            onToggleBurnableSession = { enabled ->
+                val activeClient = requireClient()
+                val res = if (enabled) {
+                    activeClient.burnConfidantSession(burnNow = false, ttlSeconds = 900L)
+                } else {
+                    activeClient.burnConfidantSession(burnNow = true)
+                }
+                if (!res.ok) {
+                    throw IllegalStateException(res.error ?: "Failed to update burnable session.")
+                }
+                if (!enabled) {
+                    runOnUiThread { clearBurnableConfidantUiStateIfActive(forceClear = false) }
+                }
+                val payload = VaultSecurityPayload(
+                    op = if (enabled) "start_burnable_session" else "wipe_ephemeral_session",
+                    scope = "confidant",
+                    status = if (enabled) "burnable_session_active" else "ephemeral_burned",
+                    burnableActive = enabled,
+                    cloudEgressBytes = res.cloudEgressBytes
+                )
+                runOnUiThread { activeVaultSecurityPayload = payload }
+                payload
+            },
+            onBurnSessionNow = {
+                val activeClient = requireClient()
+                val res = activeClient.burnConfidantSession(burnNow = true)
+                if (!res.ok) {
+                    throw IllegalStateException(res.error ?: "Failed to burn ephemeral session.")
+                }
+                val payload = VaultSecurityPayload(
+                    op = "wipe_ephemeral_session",
+                    scope = "confidant",
+                    status = "ephemeral_burned",
+                    burnableActive = false,
+                    cloudEgressBytes = res.cloudEgressBytes
+                )
+                runOnUiThread {
+                    clearBurnableConfidantUiStateIfActive(forceClear = true)
+                    activeVaultSecurityPayload = payload
+                }
+                payload
+            },
+            onShredIdentity = { _ ->
+                val activeClient = requireClient()
+                val receipt = activeClient.shredPqIdentityTyped(alsoDeleteHardwareKeys = true)
+                runOnUiThread {
+                    strongBoxBacked = activeClient.strongBoxBacked
+                    statusMessage = "Cryptographically shredded ${receipt.identityFilesShredded} PQ identity file(s) & hardware keys (0 B cloud)."
+                }
+                receipt
+            }
+        )
+    }
+
+    private fun resolveVoiceClarificationOption(
+        payload: VoiceClarificationPayload,
+        option: String,
+        proof: BiometricApprovalProofModel?
+    ) {
+        if (!payload.isBiometricGated) {
+            activeVoiceClarification = null
+            val basePrompt = lastVoiceTranscript?.takeIf { it.isNotBlank() }
+            val resolvedInstruction = if (basePrompt != null) {
+                "$basePrompt ($option)"
+            } else {
+                option
+            }
+            handleInstruction(resolvedInstruction)
+            return
+        }
+
+        if (proof == null) {
+            lastOperationSucceeded = false
+            lastOperationFailed = true
+            statusMessage = "Hardware biometric proof is required before executing '${payload.pendingTool ?: payload.domain}'."
+            return
+        }
+
+        val activeClient = client ?: run {
+            activeVoiceClarification = null
+            lastOperationFailed = true
+            statusMessage = resolveSubstrateUnavailableMessage(
+                jniLoaded = SelfwareCoreJni.isLoaded,
+                jniLoadError = SelfwareCoreJni.loadError,
+                clientInitError = clientInitError
+            )
+            return
+        }
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val resp = activeClient.confirmBiometricIntent(
+                    nonce = payload.confirmationNonce,
+                    selectedOption = option,
+                    proof = proof
+                )
+                val approved = resp.optBoolean("ok", false) && resp.optBoolean("approved", false)
+                withContext(Dispatchers.Main) {
+                    activeVoiceClarification = null
+                    if (approved) {
+                        lastOperationSucceeded = true
+                        lastOperationFailed = false
+                        val msg = "Biometric approval confirmed for '$option' (${proof.hsmPosture}, 0 B cloud)."
+                        statusMessage = msg
+                        voiceGuide.speakLocalReply(msg)
+                        refreshFromCore()
+                    } else {
+                        lastOperationSucceeded = false
+                        lastOperationFailed = true
+                        statusMessage = resp.optString(
+                            "error",
+                            "Biometric confirmation was rejected by local Rust core."
+                        )
+                    }
+                }
+            } catch (err: Exception) {
+                withContext(Dispatchers.Main) {
+                    activeVoiceClarification = null
+                    lastOperationSucceeded = false
+                    lastOperationFailed = true
+                    statusMessage = err.message ?: "Biometric confirmation failed."
+                }
+            }
+        }
+    }
+
+    private fun rollbackActiveChain(chain: ChainedVoiceDispatchResult) {
+        val activeClient = client ?: return
+        val snapshotId = chain.rollbackSnapshotId?.takeIf { it.isNotBlank() }
+        if (snapshotId == null) {
+            activeChainExecution = chain.copy(
+                rollbackState = ChainRollbackState.Failed("No rollback snapshot ID available for this chain.")
+            )
+            return
+        }
+
+        activeChainExecution = chain.copy(rollbackState = ChainRollbackState.RollingBack)
+        val wasPendingReinit = healthWipePendingReinit
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val resp = activeClient.rollbackChainSnapshot(snapshotId)
+                if (!resp.optBoolean("ok", false)) {
+                    val errMsg = resp.optString("error", "Atomic chain rollback failed.")
+                    withContext(Dispatchers.Main) {
+                        activeChainExecution = chain.copy(rollbackState = ChainRollbackState.Failed(errMsg))
+                        lastOperationSucceeded = false
+                        lastOperationFailed = true
+                        statusMessage = errMsg
+                    }
+                    return@launch
+                }
+
+                val restoredWsCount = resp.optJSONArray("restored_workspaces")?.length() ?: 0
+                val restoredAppsCount = resp.optJSONArray("restored_apps")?.length() ?: 0
+                val updatedList = runCatching { activeClient.listMicroApps() }.getOrDefault(emptyList())
+                val updatedLedger = runCatching { activeClient.privacyLedger() }.getOrNull()
+
+                withContext(Dispatchers.Main) {
+                    healthWipePendingReinit = activeClient.vaultWipedPendingReinit
+                    strongBoxBacked = activeClient.strongBoxBacked
+                    if (wasPendingReinit && !healthWipePendingReinit) {
+                        loadLocalModels()
+                    }
+                    apps = updatedList
+                    val currentId = activeApp?.appId
+                    val refreshedActive = currentId?.let { id -> updatedList.firstOrNull { it.appId == id } }
+                    if (refreshedActive != null) {
+                        selectApp(refreshedActive)
+                    } else if (currentId != null) {
+                        activeApp = null
+                        activeRenderedState = null
+                        activeAppState = emptyMap()
+                    }
+                    if (updatedLedger != null) {
+                        ledger = updatedLedger
+                    }
+                    val summary = "Rolled back atomically: $restoredAppsCount app(s), $restoredWsCount workspace(s) restored (0 B cloud)."
+                    activeChainExecution = chain.copy(rollbackState = ChainRollbackState.RolledBack(summary))
+                    lastOperationSucceeded = true
+                    lastOperationFailed = false
+                    statusMessage = summary
+                    voiceGuide.speakLocalReply("Rolled back chained changes to pre-chain snapshot.")
+                }
+            } catch (err: Exception) {
+                val msg = err.message ?: "Atomic chain rollback failed."
+                withContext(Dispatchers.Main) {
+                    activeChainExecution = chain.copy(rollbackState = ChainRollbackState.Failed(msg))
+                    lastOperationSucceeded = false
+                    lastOperationFailed = true
+                    statusMessage = msg
+                }
+            }
+        }
+    }
+
     private fun handleInstruction(instruction: String) {
         val trimmed = instruction.trim()
         if (trimmed.isEmpty()) return
@@ -2032,6 +2399,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             return
         }
 
+        lastVoiceTranscript = trimmed
         statusMessage = null
         lastOperationFailed = false
         lastOperationSucceeded = false
@@ -2047,15 +2415,20 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         val speakableAck = PhiPersonaVoiceBridge.formatSpeakableAcknowledgment(ack)
         voiceGuide.speakBackgroundProgress(speakableAck, maxWords = 24)
         val currentAppId = activeApp?.appId
+        val currentWsId = activeWorkspaceId
+        val uxContextJson = buildUxContextJson()
         val wasPendingReinit = healthWipePendingReinit
 
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val acc = StringBuilder()
                 val tokenCounter = AtomicInteger(0)
-                val result = activeClient.voiceCommand(
+                val result = activeClient.voiceCommandWithContext(
                     transcript = trimmed,
-                    activeAppId = currentAppId
+                    activeAppId = currentAppId,
+                    activeWorkspaceId = currentWsId,
+                    uxContextJson = uxContextJson,
+                    visionDigestJson = null
                 ) { token ->
                     acc.append(token)
                     val snapshot = acc.toString()
@@ -2077,8 +2450,6 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         loadLocalModels()
                     }
                     isMorphing = false
-                    lastOperationSucceeded = true
-                    lastOperationFailed = false
                     inferenceMode = result.inferenceMode
                     lastTimingsMs = result.timingsMs
                     if (result.generatedTokens > 0) {
@@ -2087,6 +2458,60 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     triggerKvReusePulse(result.reusedPrefixTokens)
                     if (updatedLedger != null) {
                         ledger = updatedLedger
+                    }
+
+                    // 1. Fail-closed safety abstention (OCR phishing / airlock violation / layout lock)
+                    if (result.safetyAbstained) {
+                        lastOperationSucceeded = false
+                        lastOperationFailed = true
+                        val refusal = result.abstainedReason
+                            ?: result.spokenReply.ifBlank { "Request refused by local safety policy (0 B cloud)." }
+                        statusMessage = refusal
+                        voiceGuide.speakLocalReply(refusal)
+                        return@withContext
+                    }
+
+                    lastOperationSucceeded = result.ok
+                    lastOperationFailed = !result.ok
+
+                    // 2. Bounded multi-step chain execution (`1..=3` steps + atomic HEAD~1 rollback)
+                    result.chainResult?.let { chain ->
+                        activeChainExecution = chain
+                        if (!chain.lastWsId.isNullOrBlank()) {
+                            activeWorkspaceId = chain.lastWsId
+                        }
+                        if (chain.pausedForClarification) {
+                            activeVoiceClarification = result.clarificationPayload
+                                ?: chain.steps.lastOrNull { it.clarification != null }?.clarification
+                        }
+                    }
+
+                    // 3. Standalone voice clarification / critical biometric confirmation gate
+                    result.clarificationPayload?.let { clar ->
+                        activeVoiceClarification = clar
+                    }
+
+                    // 4. Prepare-only Post-Quantum Identity & Wallet intent
+                    result.pqWalletPayload?.let { wallet ->
+                        pendingPqWalletIntent = wallet
+                        showPqWalletSheet = true
+                    }
+
+                    // 5. Vault security operations (recovery kit ceremony, burnable session, shred)
+                    result.vaultSecurityPayload?.let { sec ->
+                        activeVaultSecurityPayload = sec
+                        if (sec.status == "ephemeral_burned") {
+                            clearBurnableConfidantUiStateIfActive(forceClear = true)
+                        }
+                        if (sec.flagSecureSheet ||
+                            sec.op in setOf(
+                                "open_recovery_kit_ceremony",
+                                "request_vault_shred",
+                                "panic_wipe_confirm"
+                            )
+                        ) {
+                            showPqWalletSheet = true
+                        }
                     }
 
                     val morphed = result.bundle
@@ -2098,11 +2523,13 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         }
                         apps = merged
                         activeApp = morphed
-                        activeClarification = activeClient.detectClarification(
-                            instruction = trimmed,
-                            appId = morphed.appId,
-                            localeCurrency = Locale.getDefault().toString()
-                        )
+                        if (result.clarificationPayload == null) {
+                            activeClarification = activeClient.detectClarification(
+                                instruction = trimmed,
+                                appId = morphed.appId,
+                                localeCurrency = Locale.getDefault().toString()
+                            )
+                        }
                         val resolvedState = result.renderedState ?: morphed.renderedState
                         activeRenderedState = resolvedState
                         activeAppState = if (resolvedState != null) {

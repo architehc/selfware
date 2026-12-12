@@ -22,6 +22,9 @@ public final class WorkspaceScmViewModel: ObservableObject {
     @Published public var statusBanner: String?
     @Published public var errorMessage: String?
     @Published public var cloudEgressBytes: UInt64 = 0
+    @Published public var pqChainVerification: WorkspacePqChainVerificationModel? = nil
+    @Published public var pqVerificationError: String? = nil
+    @Published public var isVerifyingPqChain: Bool = false
 
     private let client: SelfwareCoreClient?
 
@@ -231,6 +234,39 @@ public final class WorkspaceScmViewModel: ObservableObject {
         }
     }
 
+    /// Cryptographically verifies the active workspace's SHA-256 + NIST FIPS 204 `ML-DSA-65`
+    /// commit chain (`sw_mobile_workspace_verify_pq_chain_json`, `0 B` cloud egress).
+    public func verifyPqChain() {
+        guard let client else {
+            pqChainVerification = nil
+            pqVerificationError = "Native Rust substrate client unavailable."
+            errorMessage = pqVerificationError
+            return
+        }
+        let wsId = currentWorkspace?.workspaceId ?? selectedWorkspaceId
+        isVerifyingPqChain = true
+        errorMessage = nil
+        pqVerificationError = nil
+        do {
+            let verification = try client.verifyWorkspacePqChain(workspaceId: wsId)
+            cloudEgressBytes = max(cloudEgressBytes, verification.cloudEgressBytes)
+            pqChainVerification = verification
+            if verification.valid {
+                pqVerificationError = nil
+                statusBanner = "Verified \(verification.pqSignedCommits)/\(verification.commitsChecked) ML-DSA-65 signed commit(s) on '\(verification.branch)' (0 B cloud)."
+            } else {
+                let err = verification.error ?? "Post-quantum commit chain verification failed."
+                pqVerificationError = err
+                errorMessage = err
+            }
+        } catch {
+            pqChainVerification = nil
+            pqVerificationError = error.localizedDescription
+            errorMessage = error.localizedDescription
+        }
+        isVerifyingPqChain = false
+    }
+
     private func ensureSelectedWorkspaceExists(client: SelfwareCoreClient) throws -> String {
         if workspaces.contains(where: { $0.workspaceId == selectedWorkspaceId }) {
             return selectedWorkspaceId
@@ -244,6 +280,11 @@ public final class WorkspaceScmViewModel: ObservableObject {
     }
 
     private func refreshFilesAndLog(workspaceId: String, client: SelfwareCoreClient) throws {
+        // Reset cryptographic verification state whenever reloading commits (AGENTS.md Rule 3:
+        // never display green ML-DSA-65 VERIFIED until the current commit chain is freshly checked).
+        pqChainVerification = nil
+        pqVerificationError = nil
+
         let fileList = try client.listWorkspaceFiles(workspaceId: workspaceId)
         files = fileList.files
         cloudEgressBytes = max(cloudEgressBytes, fileList.cloudEgressBytes)
@@ -515,12 +556,54 @@ public struct WorkspaceScmView: View {
 
     private var commitHistoryCard: some View {
         cardContainer {
-            HStack {
+            HStack(spacing: 8) {
                 Text("VAULT SCM COMMIT LOG & ROLLBACK")
                     .font(.caption.monospaced().weight(.semibold))
                     .foregroundStyle(SelfwarePalette.textMuted)
-                Spacer()
+                Spacer(minLength: 4)
                 HonestStatusBadge("\(viewModel.commits.count) COMMIT(S)", level: .info)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    viewModel.verifyPqChain()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.shield.fill")
+                            .font(.caption.weight(.semibold))
+                        Text(viewModel.isVerifyingPqChain ? "Verifying ML-DSA-65..." : "Verify PQ Chain")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(SelfwarePalette.chromeAccent.opacity(0.12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(SelfwarePalette.chromeAccent.opacity(0.45), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.commits.isEmpty || viewModel.isVerifyingPqChain)
+                .accessibilityIdentifier("workspace_verify_pq_chain_btn")
+                .accessibilityLabel("Verify ML-DSA-65 post-quantum commit chain")
+
+                Spacer(minLength: 4)
+
+                if viewModel.pqVerificationError != nil || viewModel.pqChainVerification?.valid == false {
+                    HonestStatusBadge("CHAIN TAMPER DETECTED", level: .blocked)
+                        .accessibilityIdentifier("workspace_pq_chain_summary_badge")
+                } else if let verified = viewModel.pqChainVerification, verified.valid {
+                    HonestStatusBadge(
+                        "VERIFIED (\(verified.pqSignedCommits)/\(verified.commitsChecked) ML-DSA-65)",
+                        level: .verified
+                    )
+                    .accessibilityIdentifier("workspace_pq_chain_summary_badge")
+                } else {
+                    HonestStatusBadge("UNVERIFIED", level: .partial)
+                        .accessibilityIdentifier("workspace_pq_chain_summary_badge")
+                }
             }
 
             if viewModel.commits.isEmpty {
@@ -529,22 +612,38 @@ public struct WorkspaceScmView: View {
                     .foregroundStyle(SelfwarePalette.textSecondary)
             } else {
                 ForEach(viewModel.commits) { commit in
-                    HStack(alignment: .center, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("\(commit.commitId.prefix(10)) · \(commit.message)")
-                                .font(.caption.monospaced().weight(.semibold))
-                                .foregroundStyle(SelfwarePalette.textPrimary)
-                            Text("branch=\(commit.branch) · files=\(commit.fileCount)")
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(SelfwarePalette.textMuted)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .center, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(commit.commitId.prefix(10)) · \(commit.message)")
+                                    .font(.caption.monospaced().weight(.semibold))
+                                    .foregroundStyle(SelfwarePalette.textPrimary)
+                                Text("branch=\(commit.branch) · files=\(commit.fileCount)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(SelfwarePalette.textMuted)
+                            }
+                            Spacer()
+                            Button("Rollback") {
+                                viewModel.rollback(to: commit.commitId)
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .tint(SelfwarePalette.statusPartialInk)
                         }
-                        Spacer()
-                        Button("Rollback") {
-                            viewModel.rollback(to: commit.commitId)
+
+                        HStack(spacing: 6) {
+                            WorkspaceCommitPqBadgeView(
+                                commitIdPrefix: String(commit.commitId.prefix(8)),
+                                pqSigned: commit.pqSigned,
+                                verification: viewModel.pqChainVerification,
+                                verificationError: viewModel.pqVerificationError
+                            )
+                            if let fp = commit.pqSignerFingerprintHex, !fp.isEmpty {
+                                Text("fp:\(fp.prefix(10))")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(SelfwarePalette.textMuted)
+                            }
                         }
-                        .font(.caption2.weight(.semibold))
-                        .buttonStyle(.bordered)
-                        .tint(SelfwarePalette.statusPartialInk)
                     }
                     .padding(8)
                     .background(SelfwarePalette.panelAlt)

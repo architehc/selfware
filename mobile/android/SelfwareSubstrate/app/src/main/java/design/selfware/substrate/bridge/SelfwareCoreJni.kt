@@ -1668,6 +1668,13 @@ class SelfwareSubstrateClient(
         JSONObject(raw)
     }
 
+    /** Statelessly decode non-secret metadata from a Bech32m `swpqs1...` Shamir share (`0 B` egress). */
+    fun pqDecodeShamirShareJson(share: String): JSONObject {
+        val raw = SelfwareCoreJni.nativePqDecodeShamirShareJson(share)
+            ?: error("sw_mobile_pq_decode_shamir_share_json returned null")
+        return JSONObject(raw)
+    }
+
     /** Reconstruct sovereign PQ identity from `>= M` `swpqs1...` Shamir shares (`0 B` egress). */
     fun pqReconstructShamirJson(sharesJsonArray: String, persistToVault: Boolean): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativePqReconstructShamirJson(h, sharesJsonArray, persistToVault)
@@ -1699,6 +1706,90 @@ class SelfwareSubstrateClient(
             ?: error("sw_mobile_rollback_chain_snapshot_json returned null")
         JSONObject(raw)
     }
+
+    // MARK: - v4.4 Typed Convenience Wrappers (Preserving All Raw *Json Methods Above)
+
+    /** Typed wrapper around `getOrCreatePqIdentity()` (`ML-KEM-768` + `ML-DSA-65`, `0 B` cloud egress). */
+    fun getOrCreatePqIdentityTyped(): PqDeviceIdentityPublic {
+        val obj = getOrCreatePqIdentity()
+        if (!obj.optBoolean("ok", false)) {
+            throw IllegalStateException(obj.optString("error", "Failed to load or create PQ identity"))
+        }
+        return V44SubstrateJsonParser.parsePqDeviceIdentityPublic(obj.toString())
+    }
+
+    /** Typed wrapper around `exportPqRecoveryKey()` (`swpq1...` offline recovery key, `0 B` egress). */
+    fun exportPqRecoveryKeyTyped(): PqRecoveryKeyExport {
+        val obj = exportPqRecoveryKey()
+        if (!obj.optBoolean("ok", false)) {
+            throw IllegalStateException(obj.optString("error", "Failed to export swpq1 recovery key"))
+        }
+        return V44SubstrateJsonParser.parsePqRecoveryKeyExport(obj.toString())
+    }
+
+    /** Typed wrapper around `shredPqIdentity(alsoDeleteHardwareKeys)` (`0 B` cloud egress). */
+    fun shredPqIdentityTyped(alsoDeleteHardwareKeys: Boolean = true): PqKeyShredReceipt {
+        val obj = shredPqIdentity(alsoDeleteHardwareKeys = alsoDeleteHardwareKeys)
+        if (!obj.optBoolean("ok", false)) {
+            throw IllegalStateException(obj.optString("error", "Failed to shred PQ identity"))
+        }
+        return V44SubstrateJsonParser.parsePqKeyShredReceipt(obj.toString())
+    }
+
+    /** Typed wrapper splitting `R_pq` into `M`-of-`N` Bech32m `swpqs1...` Shamir shares (`0 B` egress). */
+    fun splitPqShamirShares(thresholdM: Int, totalN: Int): ShamirRecoveryKitModel {
+        val obj = pqSplitShamirJson(thresholdM, totalN)
+        if (!obj.optBoolean("ok", false)) {
+            throw IllegalStateException(obj.optString("error", "Shamir split failed"))
+        }
+        return V44SubstrateJsonParser.parseShamirRecoveryKit(obj.toString())
+    }
+
+    /** Stateless typed decoder returning non-secret metadata for a `swpqs1...` Shamir share (`0 B` egress). */
+    fun decodePqShamirShare(share: String): ShamirShareMetadataModel {
+        val obj = pqDecodeShamirShareJson(share)
+        if (!obj.optBoolean("ok", false)) {
+            throw IllegalStateException(obj.optString("error", "Invalid swpqs1 Shamir share"))
+        }
+        return V44SubstrateJsonParser.parseShamirShareMetadata(obj.toString())
+    }
+
+    /** Typed wrapper reconstructing and optionally vault-sealing PQ identity from `>= M` `swpqs1...` shares. */
+    fun reconstructPqFromShamirShares(
+        shares: List<String>,
+        persistToVault: Boolean = true
+    ): PqDeviceIdentityPublic {
+        val sharesArray = org.json.JSONArray()
+        shares.forEach { sharesArray.put(it) }
+        val obj = pqReconstructShamirJson(sharesArray.toString(), persistToVault)
+        if (!obj.optBoolean("ok", false)) {
+            throw IllegalStateException(obj.optString("error", "Shamir reconstruction failed"))
+        }
+        return V44SubstrateJsonParser.parsePqDeviceIdentityPublic(obj.toString())
+    }
+
+    /**
+     * Typed wrapper verifying a workspace's `ML-DSA-65` commit chain (`0 B` egress).
+     * Does not throw on tamper detection; returns `valid = false` with honest `error`.
+     */
+    fun verifyWorkspacePqChain(workspaceId: String): WorkspacePqChainVerificationModel {
+        val obj = verifyWorkspacePqChainJson(workspaceId)
+        return V44SubstrateJsonParser.parseWorkspacePqChainVerification(obj.toString())
+    }
+
+    /** Typed wrapper submitting a hardware-bound [BiometricApprovalProofModel] to Rust core. */
+    fun confirmBiometricIntent(
+        nonce: String,
+        selectedOption: String?,
+        proof: BiometricApprovalProofModel
+    ): JSONObject = confirmBiometricIntentJson(
+        nonce = nonce,
+        selectedOption = selectedOption,
+        proofJson = proof.toJsonString()
+    )
+
+    /** Typed convenience wrapper rolling back a multi-step voice chain snapshot atomically (`0 B` egress). */
+    fun rollbackChainSnapshot(snapshotId: String): JSONObject = rollbackChainSnapshotJson(snapshotId)
 
     /** Run live OpenCL 1024f GPU compute smoke via dynamically loaded `libOpenCL.so`. */
     fun runOpenClComputeSmokeJson(): JSONObject {

@@ -257,7 +257,9 @@ public struct DeviceLibraryAndEndpointProbeView: View {
             if dev.supportsFamily(.metal3) { families.append("metal3") }
             if #available(iOS 26.0, macOS 26.0, *) {
                 if dev.supportsFamily(.apple10) { families.append("apple10") }
+                #if !targetEnvironment(simulator)
                 if dev.supportsFamily(.metal4) { families.append("metal4") }
+                #endif
             }
             metalInfo = [
                 "available": true,

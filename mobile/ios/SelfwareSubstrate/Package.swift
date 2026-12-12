@@ -91,6 +91,7 @@ var targets: [Target] = [
             .linkedFramework("Metal"),
             .linkedFramework("CoreML"),
             .linkedFramework("LocalAuthentication"),
+            .linkedFramework("CoreImage"),
             .linkedFramework("CoreMotion", .when(platforms: [.iOS])),
             .linkedFramework("CoreHaptics", .when(platforms: [.iOS])),
             .linkedFramework("CoreNFC", .when(platforms: [.iOS])),

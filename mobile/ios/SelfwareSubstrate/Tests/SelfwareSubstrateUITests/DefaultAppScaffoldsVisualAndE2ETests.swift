@@ -286,8 +286,8 @@ final class DefaultAppScaffoldsVisualAndE2ETests: XCTestCase {
 
     func testRealDeviceToolExecutionAll13SuitesAndMetalGpuCompute() throws {
         let outcome = RealDeviceToolExecutionView.runAll13ToolSuites()
-        XCTAssertEqual(outcome.rows.count, 14, "Expected 14 suites, got \(outcome.rows.count): \(outcome.json)")
-        XCTAssertTrue(outcome.allPassed, "Expected all 14 Apple tool + Metal GPU + KV endurance suites to pass: \(outcome.json)")
+        XCTAssertEqual(outcome.rows.count, 15, "Expected 15 suites (incl. selfware-device-probe-v2), got \(outcome.rows.count): \(outcome.json)")
+        XCTAssertTrue(outcome.allPassed, "Expected all 15 Apple tool + Metal GPU + KV endurance + probe_v2 suites to pass: \(outcome.json)")
     }
 
     func testCustomizeAppSheetDraftEncodingAndDirectEditRoundtrip() throws {

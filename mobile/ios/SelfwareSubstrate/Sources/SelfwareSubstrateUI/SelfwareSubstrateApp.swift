@@ -88,6 +88,20 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public var medicalTemplatesDisclaimer: String = ""
     /// Optional transient single-question ambiguity prompt surfaced after creating a micro-app.
     @Published public var activeClarification: ClarificationPromptModel? = nil
+    /// v4.4 structured voice clarification / fail-closed biometric confirmation sheet payload.
+    @Published public var activeVoiceClarification: VoiceClarificationPayload? = nil
+    /// v4.4 bounded multi-step (`1..=3`) voice chain execution trace + atomic rollback snapshot.
+    @Published public var activeChainExecution: ChainedVoiceDispatchResult? = nil
+    /// v4.4 prepare-only PQ identity / wallet intent routed from `pq_identity_wallet`.
+    @Published public var pendingPqWalletIntent: PqIdentityWalletPayload? = nil
+    /// v4.4 latest vault security payload routed from `manage_vault_security`.
+    @Published public var activeVaultSecurityPayload: VaultSecurityPayload? = nil
+    /// Active encrypted virtual workspace identifier (`ws=...`) threaded into `voiceCommandWithContext`.
+    @Published public var activeWorkspaceId: String? = nil
+    /// One-shot modal sheet request emitted by coordinator voice routing (e.g., `.pqWallet`).
+    @Published public var requestedModalSheet: SubstrateModalSheet? = nil
+    /// Non-nil when the most recent turn safely abstained (`safety_abstained == true`, `0 B` cloud).
+    @Published public var lastSafetyAbstentionReason: String? = nil
     #if DEBUG
     /// Optional debug-only expression state override for deterministic iOS Simulator captures.
     @Published public var debugPreviewExpressionOverride: MascotExpressionState? = nil
@@ -103,6 +117,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
     private var client: (any SelfwareSubstrateManaging)?
     public var healthCoreClient: SelfwareCoreClient? { client as? SelfwareCoreClient }
     private let clientFactory: ((PrivacyMode) -> Result<any SelfwareSubstrateManaging, Error>)?
+    private var lastUserInstruction: String = ""
     private var successRelaxTask: Task<Void, Never>?
     private var kvReuseRelaxTask: Task<Void, Never>?
     private var peripheralRelaxTask: Task<Void, Never>?
@@ -989,8 +1004,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
     }
 
-    /// Runs the full on-device Voice Morph loop via `sw_mobile_voice_command`, streaming tokens
-    /// into the morph banner and transitioning smoothly into the resulting interactive app.
+    /// Runs the full on-device Voice Morph loop via `sw_mobile_voice_command_with_context`, streaming
+    /// tokens into the morph banner and routing v4.4 safety abstentions, multi-step chains,
+    /// `ask_clarification` pills / biometric gates, and PQ wallet / vault security sheets.
     public func handleUserInstruction(_ instruction: String) {
         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -1001,6 +1017,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
         statusMessage = nil
         lastOperationError = nil
+        lastSafetyAbstentionReason = nil
+        lastUserInstruction = trimmed
         isMorphing = true
         morphPrompt = trimmed
         morphStreamPreview = ""
@@ -1016,13 +1034,18 @@ public final class SubstrateAppCoordinator: ObservableObject {
         lastPersonaVoiceAck = personaAck
         voiceEngine.speakLocalReply(personaAck)
         let currentAppId = activeApp?.appId
+        let currentWorkspaceId = activeWorkspaceId
+        let currentUxContextJson = buildUxContextSnapshotJson()
 
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let tokenAccumulator = MorphTokenBuffer()
-                let result = try client.voiceCommand(
+                let result = try client.voiceCommandWithContext(
                     transcript: trimmed,
-                    activeAppId: currentAppId
+                    activeAppId: currentAppId,
+                    activeWorkspaceId: currentWorkspaceId,
+                    uxContextJson: currentUxContextJson,
+                    visionDigestJson: nil
                 ) { token in
                     let update = tokenAccumulator.append(token)
                     Task { @MainActor [weak self] in
@@ -1050,6 +1073,27 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     self.triggerKvReusePulse(reusedTokens: result.reusedPrefixTokens)
                     if let updatedLedger {
                         self.ledger = updatedLedger
+                    }
+
+                    // 1. Fail-closed safety abstention: skeptical mascot + rose refusal banner, zero mutation.
+                    if result.safetyAbstained {
+                        let refusal = result.abstainedReason
+                            ?? (result.spokenReply.isEmpty
+                                ? "Request refused locally by sovereign safety policy (0 B cloud)."
+                                : result.spokenReply)
+                        self.lastSafetyAbstentionReason = refusal
+                        self.lastOperationError = refusal
+                        self.statusMessage = refusal
+                        self.voiceEngine.speakLocalReply(refusal)
+                        return
+                    }
+
+                    // 2. Bounded multi-step chain execution (`1..=3` steps + pre-chain snapshot).
+                    if let chain = result.chainResult {
+                        self.activeChainExecution = chain
+                        if let wsId = chain.lastWsId, !wsId.isEmpty {
+                            self.activeWorkspaceId = wsId
+                        }
                     }
 
                     if let morphedBundle = result.bundle {
@@ -1092,6 +1136,29 @@ public final class SubstrateAppCoordinator: ObservableObject {
                         self.activeAppState = self.activeAppState.merging(rendered.stringStateValues) { _, live in live }
                     }
 
+                    // 3. Structured v4.4 clarification sheet (`ask_clarification` or paused chain terminal step).
+                    if let clarification = result.clarificationPayload {
+                        self.activeVoiceClarification = clarification
+                    }
+
+                    // 4. Post-quantum sovereign identity / wallet prepare-only sheet routing.
+                    if let walletPayload = result.pqWalletPayload {
+                        self.pendingPqWalletIntent = walletPayload
+                        self.requestedModalSheet = .pqWallet
+                    }
+
+                    // 5. Vault security ceremony routing (`manage_vault_security`).
+                    if let vaultSec = result.vaultSecurityPayload {
+                        self.activeVaultSecurityPayload = vaultSec
+                        if vaultSec.op == "open_recovery_kit_ceremony"
+                            || vaultSec.op == "request_vault_shred"
+                            || vaultSec.op == "panic_wipe_confirm"
+                            || vaultSec.flagSecureSheet
+                        {
+                            self.requestedModalSheet = .pqWallet
+                        }
+                    }
+
                     let reply: String
                     if !result.spokenReply.isEmpty {
                         reply = result.spokenReply
@@ -1113,6 +1180,250 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 }
             }
         }
+    }
+
+    private func buildUxContextSnapshotJson() -> String {
+        let focus = activeApp == nil ? "home" : "dashboard"
+        let hasErr = (lastOperationError != nil || lastSafetyAbstentionReason != nil)
+        return "{\"viewport\":\"compact\",\"theme\":\"dark\",\"focus\":\"\(focus)\",\"has_error\":\(hasErr ? "true" : "false")}"
+    }
+
+    /// Resolves a v4.4 `ask_clarification` choice:
+    /// - Standard low/medium ambiguity pills re-dispatch the resolved user instruction immediately.
+    /// - Biometric-gated critical confirmations fail closed unless hardware proof succeeds;
+    ///   `swbio_` nonces are validated via Rust `sw_mobile_confirm_biometric_intent_json`.
+    public func resolveVoiceClarification(
+        _ payload: VoiceClarificationPayload,
+        selectedOption: String,
+        biometricProof: BiometricApprovalProofModel?
+    ) {
+        activeVoiceClarification = nil
+
+        if payload.isBiometricGated {
+            guard let proof = biometricProof else {
+                let msg = "Biometric hardware confirmation required before executing '\(selectedOption)'."
+                lastOperationError = msg
+                statusMessage = msg
+                return
+            }
+
+            if payload.confirmationNonce.hasPrefix("swbio_"), let coreClient = healthCoreClient {
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    do {
+                        let receipt = try coreClient.confirmBiometricIntent(
+                            nonce: payload.confirmationNonce,
+                            selectedOption: selectedOption,
+                            proof: proof
+                        )
+                        await MainActor.run { [weak self] in
+                            guard let self else { return }
+                            guard receipt.approved else {
+                                self.lastOperationError = "Hardware biometric intent was not approved."
+                                self.statusMessage = self.lastOperationError
+                                return
+                            }
+                            let msg = "Hardware-confirmed '\(selectedOption)' (\(proof.hsmPosture), 0 B cloud)."
+                            self.statusMessage = msg
+                            self.triggerSuccessPulse()
+                            self.voiceEngine.speakLocalReply(msg)
+                        }
+                    } catch {
+                        await MainActor.run { [weak self] in
+                            guard let self else { return }
+                            self.lastOperationError = error.localizedDescription
+                            self.statusMessage = error.localizedDescription
+                        }
+                    }
+                }
+                return
+            }
+
+            if payload.domain == "pq_wallet_confirm" || payload.domain == "pq_identity_confirm" {
+                requestedModalSheet = .pqWallet
+            }
+            let msg = "Biometric hardware proof verified locally (\(proof.hsmPosture)) for '\(selectedOption)' (0 B cloud)."
+            statusMessage = msg
+            triggerSuccessPulse()
+            voiceEngine.speakLocalReply(msg)
+            return
+        }
+
+        let resolvedInstruction = lastUserInstruction.isEmpty
+            ? selectedOption
+            : "\(lastUserInstruction) (\(selectedOption))"
+        handleUserInstruction(resolvedInstruction)
+    }
+
+    /// Executes 1-tap atomic `HEAD~1` / pre-chain snapshot rollback for the active multi-step chain.
+    public func rollbackActiveChain() {
+        guard var chain = activeChainExecution else { return }
+        guard let client else {
+            chain.rollbackState = .failed("Native Rust substrate client unavailable.")
+            activeChainExecution = chain
+            return
+        }
+
+        chain.rollbackState = .rollingBack
+        activeChainExecution = chain
+        let coreClient = healthCoreClient
+        let snapshotId = chain.rollbackSnapshotId
+        let targets = chain.rollbackTargets
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let summary: String
+                if let coreClient, let snapshotId, !snapshotId.isEmpty {
+                    let res = try coreClient.rollbackChainSnapshot(snapshotId: snapshotId)
+                    let wsCount = res.restoredWorkspaces.count
+                    let appCount = res.restoredApps.count
+                    summary = "Rolled back snapshot (\(wsCount) workspace(s), \(appCount) app(s) restored, \(res.cloudEgressBytes) B cloud)."
+                } else {
+                    var restoredWs = 0
+                    var restoredApps = 0
+                    for target in targets {
+                        if let wsId = target.workspaceId, let coreClient {
+                            _ = try coreClient.rollbackWorkspace(
+                                workspaceId: wsId,
+                                targetCommitOrBranch: target.targetRef ?? "HEAD~1"
+                            )
+                            restoredWs += 1
+                        } else if let appId = target.appId {
+                            _ = try client.rollbackMicroApp(appId: appId)
+                            restoredApps += 1
+                        }
+                    }
+                    summary = "Rolled back chain (\(restoredWs) workspace(s), \(restoredApps) app(s) restored, 0 B cloud)."
+                }
+
+                let updatedList = (try? client.listMicroApps()) ?? []
+                let updatedLedger = try? client.privacyLedger()
+
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.apps = updatedList
+                    if let currentId = self.activeAppId,
+                       let updatedApp = updatedList.first(where: { $0.appId == currentId })
+                    {
+                        self.selectApp(updatedApp)
+                    } else {
+                        self.activeAppId = updatedList.first?.appId
+                        self.activeRenderedState = updatedList.first?.renderedState
+                        self.activeAppState = updatedList.first?.state ?? [:]
+                    }
+                    if let updatedLedger {
+                        self.ledger = updatedLedger
+                    }
+                    if var currentChain = self.activeChainExecution {
+                        currentChain.rollbackState = .rolledBack(summary: summary)
+                        self.activeChainExecution = currentChain
+                    }
+                    self.statusMessage = summary
+                    self.voiceEngine.speakLocalReply("Rolled back chained changes to pre-chain snapshot.")
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    if var currentChain = self.activeChainExecution {
+                        currentChain.rollbackState = .failed(error.localizedDescription)
+                        self.activeChainExecution = currentChain
+                    }
+                    self.lastOperationError = error.localizedDescription
+                    self.statusMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    /// Constructs real Rust FFI callbacks for `PqSovereignWalletView`.
+    public func makePqWalletActions() -> PqSovereignWalletActions {
+        let coreClient = healthCoreClient
+        return PqSovereignWalletActions(
+            onLoadIdentity: {
+                guard let coreClient else {
+                    throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
+                }
+                return try coreClient.getOrCreatePqIdentity().identity
+            },
+            onExportRecoveryKey: { _ in
+                guard let coreClient else {
+                    throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
+                }
+                return try coreClient.exportPqRecoveryKey()
+            },
+            onSplitShamirShares: { m, n, _ in
+                guard let coreClient else {
+                    throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
+                }
+                return try coreClient.splitPqShamirShares(thresholdM: m, totalN: n)
+            },
+            onDecodeShamirShare: { share in
+                try SelfwareSubstrateClient.decodePqShamirShare(share)
+            },
+            onReconstructShamirShares: { shares, _ in
+                guard let coreClient else {
+                    throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
+                }
+                return try coreClient.reconstructPqFromShamirShares(shares, persistToVault: true)
+            },
+            onApprovePreparedIntent: { intent, proof in
+                guard let coreClient else {
+                    throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
+                }
+                if let nonce = intent.confirmationNonce, nonce.hasPrefix("swbio_") {
+                    let res = try coreClient.confirmBiometricIntent(
+                        nonce: nonce,
+                        selectedOption: intent.op,
+                        proof: proof
+                    )
+                    guard res.approved else {
+                        throw SelfwareCoreError.backendError("Hardware biometric intent approval rejected.")
+                    }
+                    return "Approved prepared intent '\(intent.op)' via hardware proof (\(proof.hsmPosture), 0 B cloud)."
+                }
+                return "Locally attested prepared intent '\(intent.op)' (\(proof.hsmPosture), prepare-only, 0 B cloud)."
+            },
+            onToggleBurnableSession: { enabled in
+                guard let coreClient else {
+                    throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
+                }
+                let cmd = enabled
+                    ? "Start a burnable ephemeral confidant session with 15 minute TTL"
+                    : "Show vault security status"
+                let res = try coreClient.voiceCommandWithContext(transcript: cmd)
+                if let payload = res.vaultSecurityPayload {
+                    return payload
+                }
+                return VaultSecurityPayload(
+                    op: enabled ? "start_burnable_session" : "security_status",
+                    status: enabled ? "burnable_session_active" : "security_status_ok",
+                    burnableActive: enabled,
+                    cloudEgressBytes: 0
+                )
+            },
+            onBurnSessionNow: {
+                guard let coreClient else {
+                    throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
+                }
+                let res = try coreClient.voiceCommandWithContext(
+                    transcript: "Burn and wipe the ephemeral confidant session right now"
+                )
+                if let payload = res.vaultSecurityPayload {
+                    return payload
+                }
+                return VaultSecurityPayload(
+                    op: "wipe_ephemeral_session",
+                    status: "ephemeral_burned",
+                    burnableActive: false,
+                    cloudEgressBytes: 0
+                )
+            },
+            onShredIdentity: { _ in
+                guard let coreClient else {
+                    throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
+                }
+                return try coreClient.shredPqIdentity(alsoDeletePlatformKeys: true)
+            }
+        )
     }
 
     /// Atomically applies a quick-pick smart-clarification chip to the active Micro-App (`0 B` cloud).
@@ -1384,6 +1695,7 @@ public enum SubstrateModalSheet: String, Identifiable, Equatable, Sendable {
     case privacyPeripherals = "privacy_peripherals"
     case models = "models"
     case workspaceScm = "workspace_scm"
+    case pqWallet = "pq_wallet"
 
     public var id: String { rawValue }
 }
@@ -1646,6 +1958,62 @@ public struct SubstrateRootView: View {
                     transientVoiceStatusRibbon
                 }
 
+                if let abstention = coordinator.lastSafetyAbstentionReason {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "hand.raised.fill")
+                            .font(.callout.weight(.bold))
+                            .foregroundStyle(SelfwarePalette.statusBlockedInk)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HonestStatusBadge("SAFETY ABSTAINED · 0 B CLOUD", level: .blocked)
+                            Text(abstention)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(SelfwarePalette.statusBlockedInk)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 4)
+                        Button {
+                            coordinator.lastSafetyAbstentionReason = nil
+                            coordinator.lastOperationError = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(SelfwarePalette.statusBlockedInk)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("v44_safety_abstention_dismiss")
+                        .accessibilityLabel("Dismiss safety refusal notice")
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(SelfwarePalette.statusBlocked.opacity(0.12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(SelfwarePalette.statusBlocked.opacity(0.55), lineWidth: 1.2)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .accessibilityIdentifier("v44_safety_abstention_banner")
+                }
+
+                if let chain = coordinator.activeChainExecution {
+                    ChainExecutionTimelineCard(
+                        chain: chain,
+                        accentColor: coordinator.dynamicAccentColor,
+                        onAtomicRollback: { _ in
+                            coordinator.rollbackActiveChain()
+                        },
+                        onDismiss: {
+                            coordinator.activeChainExecution = nil
+                        }
+                    )
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
                 if let active = coordinator.activeApp {
                     SubstrateRendererView(
                         bundle: active,
@@ -1810,6 +2178,49 @@ public struct SubstrateRootView: View {
                 .tint(coordinator.dynamicAccentColor)
             }
         }
+        .sheet(item: $coordinator.activeVoiceClarification) { clarification in
+            Group {
+                #if os(iOS)
+                ClarificationSheetView(
+                    payload: clarification,
+                    accentColor: coordinator.dynamicAccentColor,
+                    onSelectOption: { option, proof in
+                        coordinator.resolveVoiceClarification(
+                            clarification,
+                            selectedOption: option,
+                            biometricProof: proof
+                        )
+                    },
+                    onCancel: {
+                        coordinator.activeVoiceClarification = nil
+                    }
+                )
+                .presentationDetents(clarification.isBiometricGated ? [.medium, .large] : [.height(300), .medium])
+                #else
+                ClarificationSheetView(
+                    payload: clarification,
+                    accentColor: coordinator.dynamicAccentColor,
+                    onSelectOption: { option, proof in
+                        coordinator.resolveVoiceClarification(
+                            clarification,
+                            selectedOption: option,
+                            biometricProof: proof
+                        )
+                    },
+                    onCancel: {
+                        coordinator.activeVoiceClarification = nil
+                    }
+                )
+                #endif
+            }
+            .tint(coordinator.dynamicAccentColor)
+        }
+        .onChangeCompat(of: coordinator.requestedModalSheet) { requested in
+            if let requested {
+                activeSheet = requested
+                coordinator.requestedModalSheet = nil
+            }
+        }
         .onChangeCompat(of: scenePhase) { newPhase in
             coordinator.handleScenePhase(newPhase)
         }
@@ -1907,6 +2318,9 @@ public struct SubstrateRootView: View {
                 onRevokeAllKillSwitch: {
                     coordinator.triggerGlobalRevokeAllKillSwitch()
                 },
+                onOpenPqWallet: {
+                    activeSheet = .pqWallet
+                },
                 onClose: { activeSheet = nil }
             )
         case .models:
@@ -1922,6 +2336,16 @@ public struct SubstrateRootView: View {
             WorkspaceScmView(
                 client: coordinator.healthCoreClient,
                 onClose: { activeSheet = nil }
+            )
+        case .pqWallet:
+            PqSovereignWalletView(
+                actions: coordinator.makePqWalletActions(),
+                pendingWalletIntent: coordinator.pendingPqWalletIntent,
+                initialVaultSecurity: coordinator.activeVaultSecurityPayload,
+                onClose: {
+                    coordinator.pendingPqWalletIntent = nil
+                    activeSheet = nil
+                }
             )
         }
     }

@@ -11,6 +11,7 @@ public struct PqDeviceIdentityPublicModel: Codable, Equatable, Sendable {
     public let sig_algorithm: String
     public let aead_algorithm: String
     public let recovery_fingerprint_hex: String
+    public let did_swpq1: String?
     public let kem_public_key_sha256: String
     public let dsa_public_key_sha256: String
     public let kem_public_key_hex: String
@@ -18,6 +19,45 @@ public struct PqDeviceIdentityPublicModel: Codable, Equatable, Sendable {
     public let kem_public_key_bytes: Int
     public let dsa_public_key_bytes: Int
     public let cloud_bytes_sent: UInt64
+
+    /// Non-secret sovereign DID derived strictly from the public recovery fingerprint
+    /// (`did:swpq1:<recovery_fingerprint_hex>`). Never embeds secret `R_pq` / `swpq1` material.
+    public var resolvedDid: String {
+        if let did = did_swpq1?.trimmingCharacters(in: .whitespacesAndNewlines), !did.isEmpty {
+            return did
+        }
+        return "did:swpq1:\(recovery_fingerprint_hex)"
+    }
+
+    public init(
+        version: UInt8,
+        kem_algorithm: String,
+        sig_algorithm: String,
+        aead_algorithm: String,
+        recovery_fingerprint_hex: String,
+        did_swpq1: String? = nil,
+        kem_public_key_sha256: String,
+        dsa_public_key_sha256: String,
+        kem_public_key_hex: String,
+        dsa_public_key_hex: String,
+        kem_public_key_bytes: Int,
+        dsa_public_key_bytes: Int,
+        cloud_bytes_sent: UInt64
+    ) {
+        self.version = version
+        self.kem_algorithm = kem_algorithm
+        self.sig_algorithm = sig_algorithm
+        self.aead_algorithm = aead_algorithm
+        self.recovery_fingerprint_hex = recovery_fingerprint_hex
+        self.did_swpq1 = did_swpq1
+        self.kem_public_key_sha256 = kem_public_key_sha256
+        self.dsa_public_key_sha256 = dsa_public_key_sha256
+        self.kem_public_key_hex = kem_public_key_hex
+        self.dsa_public_key_hex = dsa_public_key_hex
+        self.kem_public_key_bytes = kem_public_key_bytes
+        self.dsa_public_key_bytes = dsa_public_key_bytes
+        self.cloud_bytes_sent = cloud_bytes_sent
+    }
 }
 
 public struct PqIdentityGetOrCreateResult: Codable, Equatable, Sendable {
@@ -120,6 +160,23 @@ private struct PqOpenBackupEnvelope: Decodable {
 private struct PqShredEnvelope: Decodable {
     let ok: Bool
     let receipt: PqKeyShredReceiptModel
+}
+
+private struct PqSplitShamirEnvelope: Decodable {
+    let ok: Bool
+    let kit: ShamirRecoveryKitModel
+    let cloud_egress_bytes: UInt64?
+}
+
+private struct PqDecodeShamirShareEnvelope: Decodable {
+    let ok: Bool
+    let share: ShamirShareMetadataModel
+}
+
+private struct PqReconstructShamirEnvelope: Decodable {
+    let ok: Bool
+    let persisted: Bool
+    let identity: PqDeviceIdentityPublicModel
 }
 
 // MARK: - Keychain Complete Hardware Key Deletion
@@ -331,5 +388,82 @@ public extension SelfwareSubstrateClient {
             _ = SocialAirlockKeychainTokenStore().deleteAllTokens()
         }
         return receipt
+    }
+
+    /// Split the device's 256-bit `R_pq` sovereign identity into `M`-of-`N` `swpqs1...` Bech32m
+    /// `GF(256)` Shamir shares (`2 <= M <= N <= 7`, `0 B` cloud egress).
+    func splitPqShamirShares(thresholdM: UInt8, totalN: UInt8) throws -> ShamirRecoveryKitModel {
+        let raw = try splitPqShamirSharesJson(thresholdM: thresholdM, totalN: totalN)
+        let envelope = try decode(
+            PqSplitShamirEnvelope.self,
+            from: raw,
+            operation: "sw_mobile_pq_split_shamir_json"
+        )
+        return ShamirRecoveryKitModel(
+            thresholdM: envelope.kit.thresholdM,
+            totalN: envelope.kit.totalN,
+            recoveryFingerprintHex: envelope.kit.recoveryFingerprintHex,
+            sharesBech32m: envelope.kit.sharesBech32m,
+            cloudEgressBytes: envelope.cloud_egress_bytes ?? envelope.kit.cloudEgressBytes
+        )
+    }
+
+    /// Statelessly decode non-secret metadata (`version`, `thresholdM`, `totalN`, `shareIndex`,
+    /// `rootFpPrefixHex`) from a `swpqs1...` Bech32m share (`0 B` cloud egress).
+    static func decodePqShamirShare(_ share: String) throws -> ShamirShareMetadataModel {
+        let raw = try decodePqShamirShareJson(share)
+        guard let data = raw.data(using: .utf8) else {
+            throw SelfwareCoreError.decodingFailed(operation: "sw_mobile_pq_decode_shamir_share_json", detail: "UTF-8")
+        }
+        if let errObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           (errObj["ok"] as? Bool) == false
+        {
+            throw SelfwareCoreError.backendError((errObj["error"] as? String) ?? "Invalid swpqs1 Shamir share")
+        }
+        return try JSONDecoder().decode(PqDecodeShamirShareEnvelope.self, from: data).share
+    }
+
+    /// Reconstruct the device's sovereign NIST FIPS 203/204 Post-Quantum identity from `>= M` valid
+    /// `swpqs1...` Shamir shares and optionally seal it into the encrypted vault (`0 B` cloud egress).
+    func reconstructPqFromShamirShares(
+        _ shares: [String],
+        persistToVault: Bool = true
+    ) throws -> PqDeviceIdentityPublicModel {
+        let encoded = try JSONEncoder().encode(shares)
+        guard let sharesJson = String(data: encoded, encoding: .utf8) else {
+            throw SelfwareCoreError.backendError("Unable to encode Shamir shares array")
+        }
+        let raw = try reconstructPqFromShamirSharesJson(
+            sharesJsonArray: sharesJson,
+            persistToVault: persistToVault
+        )
+        return try decode(
+            PqReconstructShamirEnvelope.self,
+            from: raw,
+            operation: "sw_mobile_pq_reconstruct_shamir_json"
+        ).identity
+    }
+
+    /// Validate a single-use hardware `BiometricApprovalProofModel` against a pending critical
+    /// biometric intent nonce (`0 B` cloud egress, fail-closed on expiry/replay/mismatch).
+    func confirmBiometricIntent(
+        nonce: String,
+        selectedOption: String? = nil,
+        proof: BiometricApprovalProofModel
+    ) throws -> BiometricIntentConfirmationResult {
+        let encoded = try JSONEncoder().encode(proof)
+        guard let proofJson = String(data: encoded, encoding: .utf8) else {
+            throw SelfwareCoreError.backendError("Unable to encode BiometricApprovalProofModel")
+        }
+        let raw = try confirmBiometricIntentJson(
+            nonce: nonce,
+            selectedOption: selectedOption,
+            proofJson: proofJson
+        )
+        return try decode(
+            BiometricIntentConfirmationResult.self,
+            from: raw,
+            operation: "sw_mobile_confirm_biometric_intent_json"
+        )
     }
 }

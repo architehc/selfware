@@ -84,6 +84,8 @@ targets:
       - sdk: AVFoundation.framework
       - sdk: Security.framework
       - sdk: Foundation.framework
+      - sdk: LocalAuthentication.framework
+      - sdk: CoreImage.framework
 
   SelfwareSubstrateTests:
     type: bundle.unit-test

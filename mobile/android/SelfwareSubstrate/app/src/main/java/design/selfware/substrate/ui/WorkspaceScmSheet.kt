@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -44,6 +45,7 @@ import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import design.selfware.substrate.bridge.WorkspaceCommitEntry
 import design.selfware.substrate.bridge.WorkspaceFileEntry
 import design.selfware.substrate.bridge.WorkspaceInfo
+import design.selfware.substrate.bridge.WorkspacePqChainVerificationModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -57,6 +59,7 @@ import kotlinx.coroutines.withContext
 fun WorkspaceScmSheet(
     client: SelfwareSubstrateClient?,
     onVaultStateChanged: () -> Unit = {},
+    onActiveWorkspaceChanged: ((String?) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
@@ -65,6 +68,8 @@ fun WorkspaceScmSheet(
     var activeWorkspaceId by remember { mutableStateOf<String?>(null) }
     var files by remember { mutableStateOf<List<WorkspaceFileEntry>>(emptyList()) }
     var commits by remember { mutableStateOf<List<WorkspaceCommitEntry>>(emptyList()) }
+    var pqChainVerification by remember { mutableStateOf<WorkspacePqChainVerificationModel?>(null) }
+    var pqVerificationError by remember { mutableStateOf<String?>(null) }
 
     var newWorkspaceId by remember { mutableStateOf("") }
     var newWorkspaceDesc by remember { mutableStateOf("") }
@@ -95,8 +100,13 @@ fun WorkspaceScmSheet(
         }
         workspaces = listRes.workspaces
         activeWorkspaceId = resolvedId
+        onActiveWorkspaceChanged?.invoke(resolvedId)
         files = filesRes?.files.orEmpty()
         commits = logRes?.commits.orEmpty()
+        // Honest Rule 3: any reload/commit/switch/rollback invalidates prior PQ chain verification
+        // until cryptographic ML-DSA-65 chain verification is explicitly run again.
+        pqChainVerification = null
+        pqVerificationError = null
         if (!listRes.ok && listRes.error != null) {
             errorText = listRes.error
         }
@@ -615,7 +625,72 @@ fun WorkspaceScmSheet(
                     }
                 }
 
-                // Commit Log + 1-Tap Rollback
+                // Post-Quantum ML-DSA-65 Commit Chain Verification Header
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val activeClient = client ?: return@OutlinedButton
+                            val wsId = activeWorkspaceId ?: return@OutlinedButton
+                            errorText = null
+                            statusText = null
+                            isBusy = true
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    runCatching { activeClient.verifyWorkspacePqChain(wsId) }
+                                }
+                                res.onSuccess { report ->
+                                    pqChainVerification = report
+                                    if (report.valid) {
+                                        pqVerificationError = null
+                                        statusText = "Verified PQ commit chain (${report.pqSignedCommits}/${report.commitsChecked} ML-DSA-65 commits, ${report.cloudEgressBytes} B cloud)."
+                                    } else {
+                                        val err = report.error ?: "PQ commit chain verification failed."
+                                        pqVerificationError = err
+                                        errorText = err
+                                    }
+                                }.onFailure { err ->
+                                    pqChainVerification = null
+                                    val msg = err.message ?: "PQ chain verification failed."
+                                    pqVerificationError = msg
+                                    errorText = msg
+                                }
+                                isBusy = false
+                            }
+                        },
+                        enabled = !isBusy && client != null && activeWorkspaceId != null && commits.isNotEmpty(),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("workspace_verify_pq_chain_button")
+                    ) {
+                        Text("Verify PQ Chain", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+
+                    val chainReport = pqChainVerification
+                    val chainErr = pqVerificationError
+                    if (chainErr != null || chainReport?.valid == false) {
+                        HonestStatusBadge(
+                            label = "CHAIN TAMPER DETECTED",
+                            level = HonestStatusLevel.BLOCKED,
+                            modifier = Modifier
+                                .align(Alignment.CenterVertically)
+                                .testTag("workspace_pq_chain_status_badge")
+                        )
+                    } else if (chainReport?.valid == true) {
+                        HonestStatusBadge(
+                            label = "VERIFIED (${chainReport.pqSignedCommits}/${chainReport.commitsChecked} ML-DSA-65)",
+                            level = HonestStatusLevel.VERIFIED,
+                            modifier = Modifier
+                                .align(Alignment.CenterVertically)
+                                .testTag("workspace_pq_chain_status_badge")
+                        )
+                    }
+                }
+
+                // Commit Log + Honest ML-DSA-65 Attestation Badges + 1-Tap Rollback
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -638,7 +713,7 @@ fun WorkspaceScmSheet(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text(
                                         text = "${cm.shortHash} · ${cm.message}",
                                         style = MaterialTheme.typography.bodySmall,
@@ -646,10 +721,17 @@ fun WorkspaceScmSheet(
                                         color = SelfwareColors.TextPrimary
                                     )
                                     Text(
-                                        text = "${cm.branch} · ${cm.fileCount} files",
+                                        text = "${cm.branch} · ${cm.fileCount} files" +
+                                            (cm.pqSignerFingerprintHex?.take(8)?.let { " · fp:$it" }.orEmpty()),
                                         fontFamily = FontFamily.Monospace,
                                         fontSize = 10.sp,
                                         color = SelfwareColors.TextMuted
+                                    )
+                                    WorkspaceCommitPqBadge(
+                                        shortHash = cm.shortHash,
+                                        pqSigned = cm.pqSigned,
+                                        chainVerification = pqChainVerification,
+                                        verificationError = pqVerificationError
                                     )
                                 }
                                 OutlinedButton(

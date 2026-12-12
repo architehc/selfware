@@ -3901,6 +3901,13 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
     public let generatedTokens: Int
     public let error: String?
     public let routerComputeBackend: String?
+    // v4.4 structured safety, clarification, PQ wallet, vault security & chain payloads
+    public let safetyAbstained: Bool
+    public let abstainedReason: String?
+    public let clarificationPayload: VoiceClarificationPayload?
+    public let pqWalletPayload: PqIdentityWalletPayload?
+    public let vaultSecurityPayload: VaultSecurityPayload?
+    public let chainResult: ChainedVoiceDispatchResult?
 
     public init(
         ok: Bool,
@@ -3916,7 +3923,13 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         reusedPrefixTokens: Int = 0,
         generatedTokens: Int = 0,
         error: String? = nil,
-        routerComputeBackend: String? = nil
+        routerComputeBackend: String? = nil,
+        safetyAbstained: Bool = false,
+        abstainedReason: String? = nil,
+        clarificationPayload: VoiceClarificationPayload? = nil,
+        pqWalletPayload: PqIdentityWalletPayload? = nil,
+        vaultSecurityPayload: VaultSecurityPayload? = nil,
+        chainResult: ChainedVoiceDispatchResult? = nil
     ) {
         self.ok = ok
         self.inferenceMode = inferenceMode
@@ -3932,12 +3945,20 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         self.generatedTokens = generatedTokens
         self.error = error
         self.routerComputeBackend = routerComputeBackend
+        self.safetyAbstained = safetyAbstained
+        self.abstainedReason = abstainedReason
+        self.clarificationPayload = clarificationPayload
+        self.pqWalletPayload = pqWalletPayload
+        self.vaultSecurityPayload = vaultSecurityPayload
+        self.chainResult = chainResult
     }
 
     enum CodingKeys: String, CodingKey {
         case ok
         case inferenceMode, inference_mode
         case toolName, tool_name, tool
+        case substrateTool, substrate_tool
+        case substrateResult, substrate_result
         case spokenReply, spoken_reply
         case activeAppId, active_app_id
         case bundle
@@ -3949,6 +3970,13 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         case router_telemetry, builder_telemetry
         case snapshot_versions
         case error
+        case safetyAbstained, safety_abstained
+        case abstainedReason, abstained_reason
+        case chainExecuted, chain_executed
+        case clarificationPayload, clarification_payload
+        case pqWalletPayload, pq_wallet_payload
+        case vaultSecurityPayload, vault_security_payload
+        case chainResult, chain_result
     }
 
     public init(from decoder: Decoder) throws {
@@ -3957,7 +3985,9 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         self.inferenceMode =
             c.decodeFirst(InferenceMode.self, forKeys: [.inference_mode, .inferenceMode])
             ?? .offlineDeterministic
-        self.toolName = c.decodeFirst(String.self, forKeys: [.tool_name, .toolName, .tool]) ?? ""
+        let decodedToolName = c.decodeFirst(String.self, forKeys: [.tool_name, .toolName, .tool]) ?? ""
+        let decodedSubstrateTool = c.decodeFirst(String.self, forKeys: [.substrate_tool, .substrateTool])
+        self.toolName = decodedToolName.isEmpty ? (decodedSubstrateTool ?? "") : decodedToolName
         self.spokenReply = c.decodeFirst(String.self, forKeys: [.spoken_reply, .spokenReply]) ?? ""
         let decodedState = c.decodeFirst(RenderedAppState.self, forKeys: [.rendered_state, .renderedState])
         self.renderedState = decodedState
@@ -4026,6 +4056,65 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         )
         self.error = try? c.decodeIfPresent(String.self, forKey: .error)
         self.routerComputeBackend = routerTel?.compute_backend
+
+        let rawAbstained = c.decodeFirst(Bool.self, forKeys: [.safety_abstained, .safetyAbstained]) ?? false
+        self.safetyAbstained = rawAbstained || self.toolName == "none_safety_abstained"
+        self.abstainedReason = c.decodeFirst(String.self, forKeys: [.abstained_reason, .abstainedReason])
+
+        let normalizedTool = self.toolName.lowercased()
+        let chainExecuted = c.decodeFirst(Bool.self, forKeys: [.chain_executed, .chainExecuted]) ?? false
+        let decodedChain: ChainedVoiceDispatchResult?
+        if normalizedTool == "chain" || chainExecuted {
+            decodedChain = (try? ChainedVoiceDispatchResult(from: decoder))
+                ?? c.decodeFirst(ChainedVoiceDispatchResult.self, forKeys: [.chain_result, .chainResult])
+        } else {
+            decodedChain = c.decodeFirst(ChainedVoiceDispatchResult.self, forKeys: [.chain_result, .chainResult])
+        }
+        self.chainResult = decodedChain
+
+        let directClarification: VoiceClarificationPayload?
+        if normalizedTool == "ask_clarification" {
+            directClarification = c.decodeFirst(
+                VoiceClarificationPayload.self,
+                forKeys: [.substrate_result, .substrateResult, .clarification_payload, .clarificationPayload]
+            )
+        } else {
+            directClarification = c.decodeFirst(
+                VoiceClarificationPayload.self,
+                forKeys: [.clarification_payload, .clarificationPayload]
+            )
+        }
+        if let directClarification {
+            self.clarificationPayload = directClarification
+        } else if let pausedChain = decodedChain, pausedChain.pausedForClarification {
+            self.clarificationPayload = pausedChain.steps.last(where: { $0.clarification != nil })?.clarification
+        } else {
+            self.clarificationPayload = nil
+        }
+
+        if normalizedTool == "pq_identity_wallet" {
+            self.pqWalletPayload = c.decodeFirst(
+                PqIdentityWalletPayload.self,
+                forKeys: [.substrate_result, .substrateResult, .pq_wallet_payload, .pqWalletPayload]
+            )
+        } else {
+            self.pqWalletPayload = c.decodeFirst(
+                PqIdentityWalletPayload.self,
+                forKeys: [.pq_wallet_payload, .pqWalletPayload]
+            )
+        }
+
+        if normalizedTool == "manage_vault_security" {
+            self.vaultSecurityPayload = c.decodeFirst(
+                VaultSecurityPayload.self,
+                forKeys: [.substrate_result, .substrateResult, .vault_security_payload, .vaultSecurityPayload]
+            )
+        } else {
+            self.vaultSecurityPayload = c.decodeFirst(
+                VaultSecurityPayload.self,
+                forKeys: [.vault_security_payload, .vaultSecurityPayload]
+            )
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -4042,6 +4131,12 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         if reusedPrefixTokens > 0 { try c.encode(reusedPrefixTokens, forKey: .reused_prefix_tokens) }
         if generatedTokens > 0 { try c.encode(generatedTokens, forKey: .generated_tokens) }
         try c.encodeIfPresent(error, forKey: .error)
+        if safetyAbstained { try c.encode(safetyAbstained, forKey: .safety_abstained) }
+        try c.encodeIfPresent(abstainedReason, forKey: .abstained_reason)
+        try c.encodeIfPresent(clarificationPayload, forKey: .clarification_payload)
+        try c.encodeIfPresent(pqWalletPayload, forKey: .pq_wallet_payload)
+        try c.encodeIfPresent(vaultSecurityPayload, forKey: .vault_security_payload)
+        try c.encodeIfPresent(chainResult, forKey: .chain_result)
     }
 }
 
@@ -5997,6 +6092,33 @@ public struct WorkspaceCommitEntry: Codable, Equatable, Sendable, Identifiable {
     public let fileCount: Int
     public let checkpointedApps: [String]?
     public let createdAtUnix: UInt64
+    public let pqSigned: Bool
+    public let pqAlg: String?
+    public let pqSignerFingerprintHex: String?
+
+    public init(
+        commitId: String,
+        parentCommitId: String? = nil,
+        branch: String,
+        message: String,
+        fileCount: Int,
+        checkpointedApps: [String]? = nil,
+        createdAtUnix: UInt64,
+        pqSigned: Bool = false,
+        pqAlg: String? = nil,
+        pqSignerFingerprintHex: String? = nil
+    ) {
+        self.commitId = commitId
+        self.parentCommitId = parentCommitId
+        self.branch = branch
+        self.message = message
+        self.fileCount = fileCount
+        self.checkpointedApps = checkpointedApps
+        self.createdAtUnix = createdAtUnix
+        self.pqSigned = pqSigned
+        self.pqAlg = pqAlg
+        self.pqSignerFingerprintHex = pqSignerFingerprintHex
+    }
 
     enum CodingKeys: String, CodingKey {
         case commitId = "commit_id"
@@ -6006,6 +6128,23 @@ public struct WorkspaceCommitEntry: Codable, Equatable, Sendable, Identifiable {
         case fileCount = "file_count"
         case checkpointedApps = "checkpointed_apps"
         case createdAtUnix = "created_at_unix"
+        case pqSigned = "pq_signed"
+        case pqAlg = "pq_alg"
+        case pqSignerFingerprintHex = "pq_signer_fingerprint_hex"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.commitId = try c.decode(String.self, forKey: .commitId)
+        self.parentCommitId = try c.decodeIfPresent(String.self, forKey: .parentCommitId)
+        self.branch = try c.decode(String.self, forKey: .branch)
+        self.message = try c.decode(String.self, forKey: .message)
+        self.fileCount = try c.decode(Int.self, forKey: .fileCount)
+        self.checkpointedApps = try c.decodeIfPresent([String].self, forKey: .checkpointedApps)
+        self.createdAtUnix = try c.decode(UInt64.self, forKey: .createdAtUnix)
+        self.pqSigned = (try c.decodeIfPresent(Bool.self, forKey: .pqSigned)) ?? false
+        self.pqAlg = try c.decodeIfPresent(String.self, forKey: .pqAlg)
+        self.pqSignerFingerprintHex = try c.decodeIfPresent(String.self, forKey: .pqSignerFingerprintHex)
     }
 }
 
@@ -6478,6 +6617,14 @@ public protocol SelfwareSubstrateManaging: AnyObject, Sendable {
         activeAppId: String?,
         onToken: ((String) -> Void)?
     ) throws -> VoiceCommandResult
+    func voiceCommandWithContext(
+        transcript: String,
+        activeAppId: String?,
+        activeWorkspaceId: String?,
+        uxContextJson: String?,
+        visionDigestJson: String?,
+        onToken: ((String) -> Void)?
+    ) throws -> VoiceCommandResult
     func dispatchAction(
         appId: String,
         actionId: String,
@@ -6502,6 +6649,24 @@ public protocol SelfwareSubstrateManaging: AnyObject, Sendable {
 }
 
 public extension SelfwareSubstrateManaging {
+    func voiceCommandWithContext(
+        transcript: String,
+        activeAppId: String? = nil,
+        activeWorkspaceId: String? = nil,
+        uxContextJson: String? = nil,
+        visionDigestJson: String? = nil,
+        onToken: ((String) -> Void)? = nil
+    ) throws -> VoiceCommandResult {
+        _ = activeWorkspaceId
+        _ = uxContextJson
+        _ = visionDigestJson
+        return try voiceCommand(
+            transcript: transcript,
+            activeAppId: activeAppId,
+            onToken: onToken
+        )
+    }
+
     func listPersonas() throws -> [PersonaProfile] {
         SelfwarePersonaFallback.profiles
     }
@@ -8158,6 +8323,43 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         return raw
     }
 
+    /// Verify a local workspace's SHA-256 + NIST FIPS 204 `ML-DSA-65` commit chain (`0 B` egress).
+    public func verifyWorkspacePqChain(workspaceId: String) throws -> WorkspacePqChainVerificationModel {
+        let raw = try verifyWorkspacePqChainJson(workspaceId: workspaceId)
+        struct VerifyEnvelope: Decodable {
+            let ok: Bool
+            let valid: Bool?
+            let verification: WorkspacePqChainVerificationModel?
+            let error: String?
+            let cloud_egress_bytes: UInt64?
+        }
+        let env = try decode(
+            VerifyEnvelope.self,
+            from: raw,
+            operation: "sw_mobile_workspace_verify_pq_chain_json"
+        )
+        if let verified = env.verification {
+            return WorkspacePqChainVerificationModel(
+                workspaceId: verified.workspaceId,
+                branch: verified.branch,
+                commitsChecked: verified.commitsChecked,
+                pqSignedCommits: verified.pqSignedCommits,
+                valid: verified.valid && (env.valid ?? true),
+                error: env.error ?? verified.error,
+                cloudEgressBytes: env.cloud_egress_bytes ?? verified.cloudEgressBytes
+            )
+        }
+        return WorkspacePqChainVerificationModel(
+            workspaceId: workspaceId,
+            branch: "main",
+            commitsChecked: 0,
+            pqSignedCommits: 0,
+            valid: env.valid ?? false,
+            error: env.error ?? "Missing verification payload",
+            cloudEgressBytes: env.cloud_egress_bytes ?? 0
+        )
+    }
+
     /// Approve a pending biometric-gated critical intent (`0 B` egress).
     public func confirmBiometricIntentJson(
         nonce: String,
@@ -8190,6 +8392,17 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         }
         try checkFfiError(raw)
         return raw
+    }
+
+    /// Atomically roll back the most recent bounded multi-step chain execution (`HEAD~1` / pre-chain
+    /// micro-app versions, `0 B` egress) and return a typed restoration receipt.
+    public func rollbackChainSnapshot(snapshotId: String) throws -> ChainRollbackResultModel {
+        let raw = try rollbackChainSnapshotJson(snapshotId: snapshotId)
+        return try decode(
+            ChainRollbackResultModel.self,
+            from: raw,
+            operation: "sw_mobile_rollback_chain_snapshot_json"
+        )
     }
 
     internal func checkFfiError(_ json: String) throws {

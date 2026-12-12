@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -94,7 +95,8 @@ fun PrivacyLedgerScreen(
     onRevokeInterface: ((appId: String, interfaceId: String) -> Unit)? = null,
     onRevokeAllKillSwitch: (() -> Unit)? = null,
     onRefreshCapabilitiesAndPrompt: (() -> Unit)? = null,
-    onReenableAllGlobal: (() -> Unit)? = null
+    onReenableAllGlobal: (() -> Unit)? = null,
+    onOpenPqWallet: (() -> Unit)? = null
 ) {
     val uid = remember { Process.myUid() }
     var uidTxBytes by remember { mutableLongStateOf(TrafficStats.getUidTxBytes(uid)) }
@@ -402,6 +404,25 @@ fun PrivacyLedgerScreen(
             }
             MetricLine("Vault Cipher", if (ledger.vaultEncrypted) "AES-256-GCM" else "UNENCRYPTED", SelfwareColors.TextPrimary)
             MetricLine("Android Cloud Backup", "Disabled (allowBackup=false)", HonestStatusLevel.VERIFIED.textColor())
+            if (onOpenPqWallet != null) {
+                HorizontalDivider(color = SelfwareColors.Hairline)
+                Button(
+                    onClick = onOpenPqWallet,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SelfwareColors.Accent,
+                        contentColor = contrastContentColor(SelfwareColors.Accent)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("privacy_open_pq_wallet_button")
+                ) {
+                    Text(
+                        text = "Open Post-Quantum Identity & Wallet",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
         }
 
         // 6. Per-Micro-App Device Interface Permission Toggles, Grant & Take Back (Revoke) + Kill-Switch
