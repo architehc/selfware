@@ -41,6 +41,9 @@ use super::gguf_loader::{
 };
 use super::gguf_preflight::GgmlType;
 use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
+use super::gpu_opencl::{
+    OpenClBuffer, OpenClComputeBackend, OpenClKernelKind, OpenClProbeStatus, OpenClWeightRegion,
+};
 use super::gpu_vulkan::{
     VulkanBuffer, VulkanComputeBackend, VulkanKernelKind, VulkanSingleCbOp, VulkanSingleCbPool,
     VulkanWeightRegion,
@@ -369,6 +372,8 @@ impl MatrixRef {
                     | GgmlType::Iq4Nl
                     | GgmlType::Iq4Xs
                     | GgmlType::Iq3S
+                    | GgmlType::Mxfp4
+                    | GgmlType::Nvfp4
             ),
             "tensor `{name}` uses quantization type {} which is not supported by pure-Rust kernels",
             info.qtype.name()
@@ -2133,6 +2138,9 @@ fn matrix_resolvable_on_gpu(gpu: &GpuComputeExecutor, mat: &MatrixRef) -> bool {
         GpuComputeExecutor::Vulkan { weights, .. } => {
             weights.can_resolve_slice(mat.qtype, mat.range.start, mat.range.len())
         }
+        GpuComputeExecutor::OpenCl { .. } => {
+            gpu.can_resolve_slice(mat.qtype, mat.range.start, mat.range.len())
+        }
     }
 }
 
@@ -2845,6 +2853,7 @@ enum Gemma3MetalKvPrecision {
     GsqQ4_0,
     RotatedQ4_0,
     RotatedQ4K2V,
+    TurboQuantK3V2,
     RotatedQ2_0,
 }
 
@@ -2854,7 +2863,8 @@ impl Gemma3MetalKvPrecision {
         match precision {
             KvPrecision::GsqQ4_0 => Self::GsqQ4_0,
             KvPrecision::RotatedQ4_0 => Self::RotatedQ4_0,
-            KvPrecision::RotatedQ4K2V | KvPrecision::TurboQuantK3V2 => Self::RotatedQ4K2V,
+            KvPrecision::RotatedQ4K2V => Self::RotatedQ4K2V,
+            KvPrecision::TurboQuantK3V2 => Self::TurboQuantK3V2,
             KvPrecision::RotatedQ2_0 => Self::RotatedQ2_0,
             KvPrecision::F32 | KvPrecision::F16 | KvPrecision::Q8_0 => Self::F16,
         }
@@ -2867,6 +2877,7 @@ impl Gemma3MetalKvPrecision {
             Self::GsqQ4_0 => KvPrecision::GsqQ4_0,
             Self::RotatedQ4_0 => KvPrecision::RotatedQ4_0,
             Self::RotatedQ4K2V => KvPrecision::RotatedQ4K2V,
+            Self::TurboQuantK3V2 => KvPrecision::TurboQuantK3V2,
             Self::RotatedQ2_0 => KvPrecision::RotatedQ2_0,
         }
     }
@@ -3012,6 +3023,8 @@ struct Gemma3MetalDecodeState {
     ffn_up: MetalBuffer,
     ffn_hidden: MetalBuffer,
     logits: MetalBuffer,
+    inv_freq_local: MetalBuffer,
+    inv_freq_global: MetalBuffer,
     prefill: Option<Gemma3MetalPrefillScratch>,
     gpu_seq_len: usize,
     had_swa_eviction: bool,
@@ -3208,6 +3221,20 @@ impl Gemma3MetalDecodeState {
             "NativeGemma3Engine activated single-command-buffer Metal GPU decode"
         );
 
+        let half_rope = config.rope_dim / 2;
+        let rope_dim_f = config.rope_dim as f64;
+        let base_g = f64::from(config.rope_freq_base_global);
+        let base_l = f64::from(config.rope_freq_base_local);
+        let scale_g = 1.0 / f64::from(config.rope_scaling_factor);
+        let inv_f_local_vec: Vec<f32> = (0..half_rope)
+            .map(|i| base_l.powf(-(2.0 * i as f64) / rope_dim_f) as f32)
+            .collect();
+        let inv_f_global_vec: Vec<f32> = (0..half_rope)
+            .map(|i| (scale_g * base_g.powf(-(2.0 * i as f64) / rope_dim_f)) as f32)
+            .collect();
+        let inv_freq_local = metal.upload_f32(&inv_f_local_vec)?;
+        let inv_freq_global = metal.upload_f32(&inv_f_global_vec)?;
+
         Ok(Some(Self {
             kv_precision,
             layers: gpu_layers,
@@ -3222,6 +3249,8 @@ impl Gemma3MetalDecodeState {
             ffn_up: metal.alloc_shared_f32(config.n_ff)?,
             ffn_hidden: metal.alloc_shared_f32(config.n_ff)?,
             logits: metal.alloc_shared_f32(config.vocab_size)?,
+            inv_freq_local,
+            inv_freq_global,
             prefill: None,
             gpu_seq_len: 0,
             had_swa_eviction: false,
@@ -3239,6 +3268,7 @@ impl Gemma3MetalDecodeState {
                     Gemma3MetalKvPrecision::GsqQ4_0
                     | Gemma3MetalKvPrecision::RotatedQ4_0
                     | Gemma3MetalKvPrecision::RotatedQ4K2V
+                    | Gemma3MetalKvPrecision::TurboQuantK3V2
                     | Gemma3MetalKvPrecision::RotatedQ2_0 => {
                         metal.alloc_shared_bytes(layer.k_buf_bytes)?
                     }
@@ -3251,6 +3281,7 @@ impl Gemma3MetalDecodeState {
                     Gemma3MetalKvPrecision::GsqQ4_0
                     | Gemma3MetalKvPrecision::RotatedQ4_0
                     | Gemma3MetalKvPrecision::RotatedQ4K2V
+                    | Gemma3MetalKvPrecision::TurboQuantK3V2
                     | Gemma3MetalKvPrecision::RotatedQ2_0 => {
                         metal.alloc_shared_bytes(layer.v_buf_bytes)?
                     }
@@ -4192,6 +4223,372 @@ impl Gemma3VulkanDecodeState {
     }
 }
 
+/// Returns `true` unless `SELFWARE_OPENCL_SINGLE_QUEUE=0` disables the GPU-resident
+/// OpenCL Single-Queue decode path.
+fn gemma3_opencl_single_queue_enabled() -> bool {
+    !matches!(
+        std::env::var("SELFWARE_OPENCL_SINGLE_QUEUE")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0" | "false" | "FALSE" | "off" | "OFF")
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gemma3OpenClKvPrecision {
+    F16,
+    GsqQ4_0,
+    RotatedQ4_0,
+    TurboQuantK4V2,
+    RotatedQ2_0,
+    TurboQuantK3V2,
+}
+
+impl Gemma3OpenClKvPrecision {
+    #[inline]
+    fn from_kv_precision(precision: KvPrecision, head_dim: usize) -> Self {
+        if !head_dim.is_multiple_of(32) {
+            return Self::F16;
+        }
+        match precision {
+            KvPrecision::GsqQ4_0 => Self::GsqQ4_0,
+            KvPrecision::RotatedQ4_0 => Self::RotatedQ4_0,
+            KvPrecision::RotatedQ4K2V => Self::TurboQuantK4V2,
+            KvPrecision::RotatedQ2_0 => Self::RotatedQ2_0,
+            KvPrecision::TurboQuantK3V2 => Self::TurboQuantK3V2,
+            KvPrecision::F32 | KvPrecision::F16 | KvPrecision::Q8_0 => Self::F16,
+        }
+    }
+
+    #[inline]
+    fn as_kv_precision(self) -> KvPrecision {
+        match self {
+            Self::F16 => KvPrecision::F16,
+            Self::GsqQ4_0 => KvPrecision::GsqQ4_0,
+            Self::RotatedQ4_0 => KvPrecision::RotatedQ4_0,
+            Self::TurboQuantK4V2 => KvPrecision::RotatedQ4K2V,
+            Self::RotatedQ2_0 => KvPrecision::RotatedQ2_0,
+            Self::TurboQuantK3V2 => KvPrecision::TurboQuantK3V2,
+        }
+    }
+
+    #[inline]
+    fn shader_mode(self) -> u32 {
+        match self {
+            Self::F16 => 0,
+            Self::GsqQ4_0 => 1,
+            Self::RotatedQ4_0 => 2,
+            Self::TurboQuantK4V2 => 3,
+            Self::RotatedQ2_0 => 4,
+            Self::TurboQuantK3V2 => 5,
+        }
+    }
+
+    #[inline]
+    fn kv_head_words(self, head_dim: usize) -> usize {
+        match self {
+            Self::F16 => head_dim,
+            Self::GsqQ4_0 => (head_dim / 32) * 12,
+            Self::RotatedQ4_0 => (head_dim / 32) * 10,
+            Self::TurboQuantK4V2 | Self::TurboQuantK3V2 => (head_dim / 32) * 8,
+            Self::RotatedQ2_0 => (head_dim / 32) * 6,
+        }
+    }
+
+    #[inline]
+    fn kv_pair_head_bytes(self, head_dim: usize) -> usize {
+        self.kv_head_words(head_dim).saturating_mul(4)
+    }
+}
+
+struct Gemma3OpenClLayerState {
+    is_global: bool,
+    kv_cap: usize,
+    kv_ring: OpenClBuffer,
+    attn_norm_off: u32,
+    q_norm_off: u32,
+    k_norm_off: u32,
+    post_attn_norm_off: Option<u32>,
+    ffn_norm_off: u32,
+    post_ffw_norm_off: Option<u32>,
+    wq_qtype: GgmlType,
+    wq_off: u32,
+    wk_qtype: GgmlType,
+    wk_off: u32,
+    wv_qtype: GgmlType,
+    wv_off: u32,
+    wo_qtype: GgmlType,
+    wo_off: u32,
+    wgate_qtype: GgmlType,
+    wgate_off: u32,
+    wup_qtype: GgmlType,
+    wup_off: u32,
+    wdown_qtype: GgmlType,
+    wdown_off: u32,
+}
+
+/// Persistent asynchronous single-command-queue OpenCL GPU-resident decode state for
+/// Gemma 3 / FunctionGemma with Adreno `image2d_t` texture-cached weights and all 6
+/// GSQ / TurboQuant KV modes (`0..=5`, including `TurboQuantK3V2` 3-bit K + 1-bit QJL).
+///
+/// **CRITICAL DROP ORDER**: `opencl_decode: Option<Gemma3OpenClDecodeState>` MUST be
+/// declared strictly BEFORE `gpu: Option<GpuComputeExecutor>`.
+struct Gemma3OpenClDecodeState {
+    kv_precision: Gemma3OpenClKvPrecision,
+    layers: Vec<Gemma3OpenClLayerState>,
+    norms_f32: OpenClBuffer,
+    x: OpenClBuffer,
+    norm: OpenClBuffer,
+    q: OpenClBuffer,
+    k: OpenClBuffer,
+    v: OpenClBuffer,
+    attn_out: OpenClBuffer,
+    proj: OpenClBuffer,
+    ffn_gate: OpenClBuffer,
+    ffn_up: OpenClBuffer,
+    ffn_hidden: OpenClBuffer,
+    logits: OpenClBuffer,
+    argmax_pvals: OpenClBuffer,
+    argmax_pids: OpenClBuffer,
+    argmax_out_id: OpenClBuffer,
+    output_norm_off: u32,
+    lm_qtype: GgmlType,
+    lm_off: u32,
+    gpu_seq_len: usize,
+    had_swa_eviction: bool,
+}
+
+impl Gemma3OpenClDecodeState {
+    #[allow(clippy::too_many_arguments)]
+    fn try_new(
+        cl: &OpenClComputeBackend,
+        weight_region: &OpenClWeightRegion,
+        config: &Gemma3Config,
+        chosen_precision: KvPrecision,
+        output_weight: &MatrixRef,
+        output_norm: &[f32],
+        layers: &[Gemma3LayerWeights],
+    ) -> Result<Option<Self>> {
+        if layers.is_empty()
+            || config.head_dim_k == 0
+            || config.head_dim_k > 256
+            || !config.head_dim_k.is_multiple_of(2)
+            || config.head_dim_k != config.head_dim_v
+            || config.rope_dim != config.head_dim_k
+            || config.n_head_kv == 0
+            || config.n_head_kv > 255
+            || config.n_head < config.n_head_kv
+            || !config.n_head.is_multiple_of(config.n_head_kv)
+            || (config.rope_scaling_factor - 1.0).abs() > 1e-6
+            || config.attn_logit_softcapping != 0.0
+            || !config.query_pre_attn_scalar.is_finite()
+            || config.query_pre_attn_scalar <= 0.0
+            || !config.rms_eps.is_finite()
+            || config.rms_eps <= 0.0
+        {
+            return Ok(None);
+        }
+
+        let check_mat = |m: &MatrixRef| -> Option<(GgmlType, u32)> {
+            OpenClKernelKind::matvec_for_ggml(m.qtype)?;
+            if m.range.end > weight_region.size_bytes() || m.range.start > u32::MAX as usize {
+                return None;
+            }
+            Some((m.qtype, m.range.start as u32))
+        };
+        let Some((lm_qtype, lm_off)) = check_mat(output_weight) else {
+            return Ok(None);
+        };
+        for l in layers {
+            if check_mat(&l.attn_q).is_none()
+                || check_mat(&l.attn_k).is_none()
+                || check_mat(&l.attn_v).is_none()
+                || check_mat(&l.attn_output).is_none()
+                || check_mat(&l.ffn_gate).is_none()
+                || check_mat(&l.ffn_up).is_none()
+                || check_mat(&l.ffn_down).is_none()
+                || l.attn_q_norm.is_empty()
+                || l.attn_k_norm.is_empty()
+            {
+                return Ok(None);
+            }
+        }
+
+        let kv_precision =
+            Gemma3OpenClKvPrecision::from_kv_precision(chosen_precision, config.head_dim_k);
+        let pair_head_bytes = kv_precision.kv_pair_head_bytes(config.head_dim_k);
+
+        let mut norms_flat: Vec<f32> = Vec::new();
+        let mut push_norm = |src: &[f32]| -> u32 {
+            let off = norms_flat.len() as u32;
+            norms_flat.extend_from_slice(src);
+            off
+        };
+        let output_norm_off = push_norm(output_norm);
+
+        let mut cl_layers = Vec::with_capacity(layers.len());
+        for (l_idx, l) in layers.iter().enumerate() {
+            let is_global = config.is_global_layer(l_idx);
+            let kv_cap = if is_global || config.sliding_window == 0 {
+                config.max_context
+            } else {
+                config.sliding_window.min(config.max_context)
+            }
+            .max(1);
+            let kv_bytes = kv_cap
+                .saturating_mul(config.n_head_kv)
+                .saturating_mul(pair_head_bytes)
+                .max(16);
+            let kv_ring = cl.create_buffer(kv_bytes)?;
+            let attn_norm_off = push_norm(&l.attn_norm);
+            let q_norm_off = push_norm(&l.attn_q_norm);
+            let k_norm_off = push_norm(&l.attn_k_norm);
+            let post_attn_norm_off = if l.post_attention_norm.is_empty() {
+                None
+            } else {
+                Some(push_norm(&l.post_attention_norm))
+            };
+            let ffn_norm_off = push_norm(&l.ffn_norm);
+            let post_ffw_norm_off = if l.post_ffw_norm.is_empty() {
+                None
+            } else {
+                Some(push_norm(&l.post_ffw_norm))
+            };
+
+            let (wq_qtype, wq_off) = check_mat(&l.attn_q).unwrap();
+            let (wk_qtype, wk_off) = check_mat(&l.attn_k).unwrap();
+            let (wv_qtype, wv_off) = check_mat(&l.attn_v).unwrap();
+            let (wo_qtype, wo_off) = check_mat(&l.attn_output).unwrap();
+            let (wgate_qtype, wgate_off) = check_mat(&l.ffn_gate).unwrap();
+            let (wup_qtype, wup_off) = check_mat(&l.ffn_up).unwrap();
+            let (wdown_qtype, wdown_off) = check_mat(&l.ffn_down).unwrap();
+
+            cl_layers.push(Gemma3OpenClLayerState {
+                is_global,
+                kv_cap,
+                kv_ring,
+                attn_norm_off,
+                q_norm_off,
+                k_norm_off,
+                post_attn_norm_off,
+                ffn_norm_off,
+                post_ffw_norm_off,
+                wq_qtype,
+                wq_off,
+                wk_qtype,
+                wk_off,
+                wv_qtype,
+                wv_off,
+                wo_qtype,
+                wo_off,
+                wgate_qtype,
+                wgate_off,
+                wup_qtype,
+                wup_off,
+                wdown_qtype,
+                wdown_off,
+            });
+        }
+
+        let norms_f32 = cl.create_buffer(norms_flat.len() * 4)?;
+        cl.write_f32(&norms_f32, &norms_flat, true)?;
+
+        let q_dim = config.n_head * config.head_dim_k;
+        let k_dim = config.n_head_kv * config.head_dim_k;
+        let n_parts = config.vocab_size.div_ceil(1024).max(1);
+
+        Ok(Some(Self {
+            kv_precision,
+            layers: cl_layers,
+            norms_f32,
+            x: cl.create_buffer(config.n_embd * 4)?,
+            norm: cl.create_buffer(config.n_embd * 4)?,
+            q: cl.create_buffer(q_dim * 4)?,
+            k: cl.create_buffer(k_dim * 4)?,
+            v: cl.create_buffer(k_dim * 4)?,
+            attn_out: cl.create_buffer(q_dim * 4)?,
+            proj: cl.create_buffer(config.n_embd * 4)?,
+            ffn_gate: cl.create_buffer(config.n_ff * 4)?,
+            ffn_up: cl.create_buffer(config.n_ff * 4)?,
+            ffn_hidden: cl.create_buffer(config.n_ff * 4)?,
+            logits: cl.create_buffer(config.vocab_size * 4)?,
+            argmax_pvals: cl.create_buffer(n_parts * 4)?,
+            argmax_pids: cl.create_buffer(n_parts * 4)?,
+            argmax_out_id: cl.create_buffer(16)?,
+            output_norm_off,
+            lm_qtype,
+            lm_off,
+            gpu_seq_len: 0,
+            had_swa_eviction: false,
+        }))
+    }
+
+    fn clear_seq(&mut self) {
+        self.gpu_seq_len = 0;
+        self.had_swa_eviction = false;
+    }
+
+    fn can_truncate_prefix_losslessly(&self, target_seq_len: usize) -> bool {
+        if target_seq_len > self.gpu_seq_len {
+            return false;
+        }
+        if target_seq_len == self.gpu_seq_len {
+            return true;
+        }
+        !self.had_swa_eviction
+    }
+
+    fn truncate(&mut self, new_seq_len: usize) {
+        if new_seq_len < self.gpu_seq_len {
+            self.gpu_seq_len = new_seq_len;
+            if new_seq_len == 0 {
+                self.had_swa_eviction = false;
+            }
+        }
+    }
+
+    fn kv_stats(&self, config: &Gemma3Config) -> KvCacheStats {
+        let mut allocated_bytes = 0usize;
+        let mut swa_saved_bytes = 0usize;
+        let pair_head_bytes = self.kv_precision.kv_pair_head_bytes(config.head_dim_k);
+        let logical_f32_bytes = self
+            .layers
+            .len()
+            .saturating_mul(self.gpu_seq_len)
+            .saturating_mul(config.n_head_kv)
+            .saturating_mul(config.head_dim_k)
+            .saturating_mul(2 * 4);
+        for l in &self.layers {
+            allocated_bytes = allocated_bytes.saturating_add(l.kv_ring.size_bytes());
+            if !l.is_global && self.gpu_seq_len > l.kv_cap {
+                let evicted = self.gpu_seq_len - l.kv_cap;
+                swa_saved_bytes = swa_saved_bytes.saturating_add(
+                    evicted
+                        .saturating_mul(config.n_head_kv)
+                        .saturating_mul(pair_head_bytes),
+                );
+            }
+        }
+        let compression_ratio = if allocated_bytes == 0 {
+            1.0
+        } else {
+            (logical_f32_bytes as f64) / (allocated_bytes as f64)
+        };
+        KvCacheStats {
+            precision: self.kv_precision.as_kv_precision(),
+            seq_len: self.gpu_seq_len,
+            max_context: config.max_context,
+            allocated_bytes,
+            logical_f32_bytes,
+            swa_saved_bytes,
+            compression_ratio,
+            pages_allocated: self.layers.len(),
+            recurrent_state_bytes: 0,
+        }
+    }
+}
+
 // ============================================================================
 // Pure-Rust Gemma 3 Neural Inference Engine
 // ============================================================================
@@ -4199,15 +4596,15 @@ impl Gemma3VulkanDecodeState {
 /// Pure-Rust in-process Gemma 3 neural inference engine (`EngineKind::InProcessRust`).
 pub struct NativeGemma3Engine {
     // SAFETY: Rust drops struct fields strictly top-to-bottom:
-    // 1. `metal_decode`, `metal_scratch`, and `vulkan_decode` drop all owned
-    //    `MTLBuffer` / `VulkanBuffer` / `VulkanSingleCbPool` handles BEFORE
-    //    `gpu` releases the GPU device / command queue.
+    // 1. `metal_decode`, `metal_scratch`, `vulkan_decode`, and `opencl_decode`
+    //    drop all owned GPU buffers BEFORE `gpu` releases the GPU context/device.
     // 2. `gpu` MUST be declared BEFORE `gguf` so `GpuComputeExecutor`'s
     //    zero-copy weight mapping (`MetalWeightRegion` / `AmdWeightBacking::Uma`)
     //    is released BEFORE `GgufModelFile` unmaps the backing `mmap`.
     metal_decode: Option<Gemma3MetalDecodeState>,
     metal_scratch: Option<MetalScratchBuffers>,
     vulkan_decode: Option<Gemma3VulkanDecodeState>,
+    opencl_decode: Option<Gemma3OpenClDecodeState>,
     gpu: Option<GpuComputeExecutor>,
     gguf: GgufModelFile,
     model_id: String,
@@ -4239,6 +4636,7 @@ pub struct NativeGemma3Engine {
     last_greedy_argmax: Option<u32>,
     router_vocab_shortlist_base: Option<Vec<u32>>,
     active_turn_shortlist: Vec<u32>,
+    auto_device_selection: bool,
 }
 
 impl NativeGemma3Engine {
@@ -4695,7 +5093,43 @@ impl NativeGemma3Engine {
             gpu = None;
             gpu_dispatches_any = false;
         }
-        if vulkan_decode.is_some() {
+        let opencl_decode = if gemma3_opencl_single_queue_enabled() {
+            if let Some((cl_backend, cl_weights)) =
+                gpu.as_ref().and_then(GpuComputeExecutor::as_opencl)
+            {
+                match Gemma3OpenClDecodeState::try_new(
+                    cl_backend,
+                    cl_weights,
+                    &config,
+                    chosen_precision,
+                    &output_weight,
+                    &output_norm,
+                    &layers,
+                ) {
+                    Ok(state) => state,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "NativeGemma3Engine OpenCL Single-Queue init failed; falling back to CPU SIMD"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if device_pref == ComputeDevicePreference::Auto
+            && gpu.as_ref().is_some_and(|exec| exec.as_opencl().is_some())
+            && opencl_decode.is_none()
+        {
+            gpu = None;
+            gpu_dispatches_any = false;
+        }
+        if vulkan_decode.is_some() || opencl_decode.is_some() {
             gpu_dispatches_any = true;
         }
 
@@ -4727,6 +5161,7 @@ impl NativeGemma3Engine {
             metal_decode,
             metal_scratch,
             vulkan_decode,
+            opencl_decode,
             gpu,
             gguf,
             model_id,
@@ -4758,10 +5193,27 @@ impl NativeGemma3Engine {
             last_greedy_argmax: None,
             router_vocab_shortlist_base: None,
             active_turn_shortlist: Vec::new(),
+            auto_device_selection: device_pref == ComputeDevicePreference::Auto,
         };
 
+        let mut best_auto_ms: Option<f64> = None;
         if engine.vulkan_decode.is_some() {
-            engine.verify_and_gate_vulkan_single_cb(device_pref)?;
+            best_auto_ms = engine.verify_and_gate_vulkan_single_cb(device_pref)?;
+        }
+        if engine.opencl_decode.is_some() {
+            engine.verify_and_gate_opencl_single_queue(device_pref, best_auto_ms)?;
+        } else if device_pref == ComputeDevicePreference::Auto
+            && engine.metal_decode.is_none()
+            && gemma3_opencl_single_queue_enabled()
+            && !matches!(
+                engine.gpu.as_ref().map(GpuComputeExecutor::kind),
+                Some(ComputeBackendKind::NvidiaCuda | ComputeBackendKind::AmdMlirHip)
+            )
+        {
+            // Live 3-way hardware race (CPU SIMD vs Vulkan Single-CB vs OpenCL Single-Queue):
+            // On Android phones exposing OpenCL (Adreno image2d_t, PowerVR, Mali), verify
+            // OpenCL parity & race 3 decode steps against the current winner (CPU or Vulkan).
+            engine.try_race_opencl_single_queue_in_auto(chosen_precision, best_auto_ms);
         }
 
         if let Some(exec) = &engine.gpu {
@@ -4773,6 +5225,7 @@ impl NativeGemma3Engine {
                 dispatches_any = engine.gpu_dispatches_any,
                 metal_single_cb = engine.metal_decode.is_some(),
                 vulkan_single_cb = engine.vulkan_decode.is_some(),
+                opencl_single_queue = engine.opencl_decode.is_some(),
                 "initialized GPU compute executor for NativeGemma3Engine"
             );
         }
@@ -4811,6 +5264,120 @@ impl NativeGemma3Engine {
         } else {
             Some(base_ids)
         };
+        // In Auto mode, once a router installs a compact vocab shortlist, re-race any active
+        // Vulkan/OpenCL GPU backend apples-to-apples against CPU SIMD WITH the shortlist active
+        // (GPU body + 2.5 KiB norm readback + CPU shortlist vs CPU SIMD body + CPU shortlist)
+        // so high-IPC mobile CPUs (e.g. Snapdragon 8 Elite Gen 5) are never held back by
+        // unshortlisted GPU LM-head race bias.
+        if self.auto_device_selection
+            && self.router_vocab_shortlist_base.is_some()
+            && (self.vulkan_decode.is_some() || self.opencl_decode.is_some())
+            && self.config.max_context >= 4
+        {
+            self.recheck_auto_gpu_for_shortlist();
+        }
+    }
+
+    /// Apples-to-apples 3-step shortlisted decode speed gate when `set_router_vocab_shortlist`
+    /// activates on an `Auto`-selected Vulkan or OpenCL engine.
+    fn recheck_auto_gpu_for_shortlist(&mut self) {
+        let Some(base) = self.router_vocab_shortlist_base.as_ref() else {
+            return;
+        };
+        let bos_id = self
+            .tokenizer
+            .bos_id
+            .min(self.config.vocab_size.saturating_sub(1) as u32);
+        let probe_toks = [
+            bos_id,
+            (bos_id + 1) % (self.config.vocab_size as u32),
+            (bos_id + 2) % (self.config.vocab_size as u32),
+            (bos_id + 3) % (self.config.vocab_size as u32),
+        ];
+        self.active_turn_shortlist.clear();
+        self.active_turn_shortlist.extend_from_slice(base);
+        self.reset_kv();
+
+        let is_opencl = self.opencl_decode.is_some();
+        let gpu_name = self
+            .gpu
+            .as_ref()
+            .map(|g| g.device_name().to_string())
+            .unwrap_or_else(|| "gpu".to_string());
+
+        // Time 3 GPU shortlisted steps (body + 2.5 KiB norm readback + CPU shortlist argmax).
+        self.greedy_argmax_only = true;
+        let warm_ok = if is_opencl {
+            self.forward_step_opencl_single_queue(probe_toks[0], 0, false, false)
+                .is_ok()
+        } else {
+            self.forward_step_vulkan_single_cb(probe_toks[0], 0, false, false)
+                .is_ok()
+        };
+        let gpu_t0 = Instant::now();
+        let mut gpu_ok = warm_ok;
+        if gpu_ok {
+            for s in 0..3usize {
+                let step_res = if is_opencl {
+                    self.forward_step_opencl_single_queue(probe_toks[s + 1], s + 1, true, false)
+                } else {
+                    self.forward_step_vulkan_single_cb(probe_toks[s + 1], s + 1, true, false)
+                };
+                if step_res.is_err() {
+                    gpu_ok = false;
+                    break;
+                }
+            }
+        }
+        let gpu_ms = gpu_t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Time 3 CPU SIMD shortlisted steps (P-core pinned).
+        let saved_vk = self.vulkan_decode.take();
+        let saved_cl = self.opencl_decode.take();
+        let saved_disp = self.gpu_dispatches_any;
+        self.gpu_dispatches_any = false;
+        self.kv_cache.clear();
+        let _pin = MobilePcorePinGuard::enter();
+        let _ = self.forward_step(probe_toks[0], 0, false);
+        let cpu_t0 = Instant::now();
+        let mut cpu_ok = true;
+        for s in 0..3usize {
+            if self.forward_step(probe_toks[s + 1], s + 1, true).is_err() {
+                cpu_ok = false;
+                break;
+            }
+        }
+        let cpu_ms = cpu_t0.elapsed().as_secs_f64() * 1000.0;
+        self.greedy_argmax_only = false;
+        self.last_greedy_argmax = None;
+        self.active_turn_shortlist.clear();
+        self.kv_cache.clear();
+        self.vulkan_decode = saved_vk;
+        self.opencl_decode = saved_cl;
+        self.gpu_dispatches_any = saved_disp;
+
+        if !gpu_ok || (cpu_ok && cpu_ms <= gpu_ms) {
+            tracing::info!(
+                gpu = %gpu_name,
+                gpu_shortlist_3tok_ms = format_args!("{gpu_ms:.2}"),
+                cpu_shortlist_3tok_ms = format_args!("{cpu_ms:.2}"),
+                "Gemma3 shortlist speed gate: CPU SIMD beat GPU on shortlisted routing; releasing GPU buffers"
+            );
+            // CRITICAL DROP ORDER: drop decode buffers BEFORE device (`self.gpu`)!
+            self.vulkan_decode = None;
+            self.opencl_decode = None;
+            self.gpu = None;
+            self.gpu_dispatches_any = false;
+        } else {
+            tracing::info!(
+                gpu = %gpu_name,
+                gpu_shortlist_3tok_ms = format_args!("{gpu_ms:.2}"),
+                cpu_shortlist_3tok_ms = format_args!("{cpu_ms:.2}"),
+                speedup = format_args!("{:.2}x", cpu_ms / gpu_ms.max(0.01)),
+                "Gemma3 shortlist speed gate: GPU + 2.5 KiB norm shortlist beat CPU SIMD and stays ACTIVE"
+            );
+        }
+        self.reset_kv();
     }
 
     /// Disable any active vocabulary shortlist (always evaluate full `vocab_size`).
@@ -4829,7 +5396,11 @@ impl NativeGemma3Engine {
         if self.gpu_runtime_fallback.load(Ordering::Acquire) {
             return ComputeBackendKind::CpuSimd;
         }
-        if self.metal_decode.is_some() || self.vulkan_decode.is_some() || self.gpu_dispatches_any {
+        if self.metal_decode.is_some()
+            || self.vulkan_decode.is_some()
+            || self.opencl_decode.is_some()
+            || self.gpu_dispatches_any
+        {
             if let Some(gpu) = &self.gpu {
                 if !gpu.has_runtime_fallback() {
                     return gpu.kind();
@@ -4848,10 +5419,18 @@ impl NativeGemma3Engine {
     }
 
     /// Returns `true` when the single-command-buffer full-GPU Vulkan 1.1+ decode
-    /// pipeline is active (1 `vkQueueSubmit` per token, GPU-resident F16 KV cache).
+    /// pipeline is active (1 `vkQueueSubmit` per token, GPU-resident KV cache).
     pub fn uses_vulkan_single_cb(&self) -> bool {
         !self.gpu_runtime_fallback.load(Ordering::Acquire)
             && self.vulkan_decode.is_some()
+            && self.gpu.as_ref().is_some_and(|g| !g.has_runtime_fallback())
+    }
+
+    /// Returns `true` when the asynchronous single-command-queue OpenCL 1.2+ decode
+    /// pipeline (with Adreno `image2d_t` texture cache & GSQ/TurboQuant KV) is active.
+    pub fn uses_opencl_single_queue(&self) -> bool {
+        !self.gpu_runtime_fallback.load(Ordering::Acquire)
+            && self.opencl_decode.is_some()
             && self.gpu.as_ref().is_some_and(|g| !g.has_runtime_fallback())
     }
 
@@ -4866,12 +5445,14 @@ impl NativeGemma3Engine {
     }
 
     /// Measured runtime telemetry for the paged, quantized KV cache (or live
-    /// GPU `F16` / `RotatedQ4_0` KV buffers when Metal single-CB is active).
+    /// GPU `F16` / GSQ / TurboQuant KV buffers when Metal/Vulkan/OpenCL is active).
     pub fn kv_stats(&self) -> KvCacheStats {
         if let Some(md) = &self.metal_decode {
             md.kv_stats(&self.config)
         } else if let Some(vk) = &self.vulkan_decode {
             vk.kv_stats(&self.config)
+        } else if let Some(cl) = &self.opencl_decode {
+            cl.kv_stats(&self.config)
         } else {
             self.kv_cache.stats()
         }
@@ -4893,6 +5474,8 @@ impl NativeGemma3Engine {
             md.gpu_seq_len
         } else if let Some(vk) = &self.vulkan_decode {
             vk.gpu_seq_len
+        } else if let Some(cl) = &self.opencl_decode {
+            cl.gpu_seq_len
         } else {
             self.kv_cache.seq_len()
         }
@@ -4918,6 +5501,9 @@ impl NativeGemma3Engine {
         }
         if let Some(vk) = &mut self.vulkan_decode {
             vk.clear_seq();
+        }
+        if let Some(cl) = &mut self.opencl_decode {
+            cl.clear_seq();
         }
         self.cached_prompt_tokens.clear();
         self.cached_prefix_checkpoint = None;
@@ -4991,6 +5577,8 @@ impl NativeGemma3Engine {
             md.can_truncate_prefix_losslessly(target_seq_len)
         } else if let Some(vk) = &self.vulkan_decode {
             vk.can_truncate_prefix_losslessly(target_seq_len)
+        } else if let Some(cl) = &self.opencl_decode {
+            cl.can_truncate_prefix_losslessly(target_seq_len)
         } else {
             self.kv_cache.can_truncate_prefix_losslessly(target_seq_len)
         }
@@ -5001,6 +5589,8 @@ impl NativeGemma3Engine {
             md.truncate(new_seq_len);
         } else if let Some(vk) = &mut self.vulkan_decode {
             vk.truncate(new_seq_len);
+        } else if let Some(cl) = &mut self.opencl_decode {
+            cl.truncate(new_seq_len);
         } else {
             self.kv_cache.truncate(new_seq_len);
         }
@@ -5015,6 +5605,9 @@ impl NativeGemma3Engine {
             vk.capture_swa_checkpoint(token_hash)
                 .ok()
                 .map(Gemma3PrefixCheckpoint::Vulkan)
+        } else if self.opencl_decode.is_some() {
+            // OpenCL SWA ring is recomputed cleanly on prefix miss when wrapped; lossless truncation handles non-wrapped prefix hits.
+            None
         } else {
             Some(Gemma3PrefixCheckpoint::Cpu(
                 self.kv_cache
@@ -5050,6 +5643,9 @@ impl NativeGemma3Engine {
             }
             if let Some(vk) = &mut self.vulkan_decode {
                 vk.clear_seq();
+            }
+            if let Some(cl) = &mut self.opencl_decode {
+                cl.clear_seq();
             }
         }
         self.forward_step(token_id, pos, true)?;
@@ -5225,6 +5821,42 @@ impl NativeGemma3Engine {
                     }
                     self.gpu_dispatches_any = false;
                     self.vulkan_decode = None;
+                    if pos > 0 {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        if self.opencl_decode.is_some()
+            && !self.gpu_runtime_fallback.load(Ordering::Acquire)
+            && self
+                .gpu
+                .as_ref()
+                .and_then(GpuComputeExecutor::as_opencl)
+                .is_some()
+        {
+            match self.forward_step_opencl_single_queue(
+                token_id,
+                pos,
+                compute_logits,
+                copy_metal_logits,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if let Some(gpu) = &self.gpu {
+                        record_gpu_fallback(
+                            gpu,
+                            &self.gpu_runtime_fallback,
+                            &mut self.gpu_fallback_warned,
+                            "opencl_single_queue_decode",
+                            &err,
+                        );
+                    } else {
+                        self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    }
+                    self.gpu_dispatches_any = false;
+                    self.opencl_decode = None;
                     if pos > 0 {
                         return Err(err);
                     }
@@ -5649,43 +6281,97 @@ impl NativeGemma3Engine {
             } else {
                 (self.config.rope_freq_base_local, 1.0f32)
             };
-            batch.encode_gemma3_qkv_prep_and_kv_write_precision(
-                kv_prec,
-                &md.q,
-                0,
-                &md.k,
-                0,
-                &md.v,
-                0,
-                weight_region,
-                layer.attn_q_norm_ref.byte_offset,
-                layer.attn_q_norm_ref.qtype,
-                layer.attn_k_norm_ref.byte_offset,
-                layer.attn_k_norm_ref.qtype,
-                k_cache,
-                0,
-                v_cache,
-                0,
-                n_head,
-                n_head_kv,
-                head_dim_k,
-                rope_dim,
-                rope_theta,
-                rope_scaling_factor,
-                pos,
-                gpu_layer.kv_capacity,
-                rms_eps,
-                false,
-            )?;
+            if kv_prec == KvPrecision::TurboQuantK3V2 {
+                let inv_freq_buf = if gpu_layer.is_global {
+                    &md.inv_freq_global
+                } else {
+                    &md.inv_freq_local
+                };
+                batch.encode_lfm3_qkv_prep_and_kv_write_turboquant_k3v2(
+                    &md.q,
+                    0,
+                    &md.k,
+                    0,
+                    &md.v,
+                    0,
+                    weight_region,
+                    layer.attn_q_norm_ref.byte_offset,
+                    layer.attn_q_norm_ref.qtype,
+                    layer.attn_k_norm_ref.byte_offset,
+                    layer.attn_k_norm_ref.qtype,
+                    inv_freq_buf,
+                    0,
+                    k_cache,
+                    0,
+                    v_cache,
+                    0,
+                    n_head,
+                    n_head_kv,
+                    head_dim_k,
+                    rope_dim,
+                    pos,
+                    gpu_layer.kv_capacity,
+                    rms_eps,
+                )?;
+            } else {
+                batch.encode_gemma3_qkv_prep_and_kv_write_precision(
+                    kv_prec,
+                    &md.q,
+                    0,
+                    &md.k,
+                    0,
+                    &md.v,
+                    0,
+                    weight_region,
+                    layer.attn_q_norm_ref.byte_offset,
+                    layer.attn_q_norm_ref.qtype,
+                    layer.attn_k_norm_ref.byte_offset,
+                    layer.attn_k_norm_ref.qtype,
+                    k_cache,
+                    0,
+                    v_cache,
+                    0,
+                    n_head,
+                    n_head_kv,
+                    head_dim_k,
+                    rope_dim,
+                    rope_theta,
+                    rope_scaling_factor,
+                    pos,
+                    gpu_layer.kv_capacity,
+                    rms_eps,
+                    false,
+                )?;
+            }
             batch.memory_barrier()?;
 
-            // 2d. GPU FlashAttention-2 decode (F16 or GSQ / TurboQuant compressed KV).
+            // 2d. GPU FlashAttention-2 decode (F16 or GSQ / TurboQuant+QJL compressed KV).
             let start_pos = if gpu_layer.is_global {
                 0
             } else {
                 end_pos.saturating_sub(gpu_layer.kv_capacity)
             };
-            if is_compressed {
+            if kv_prec == KvPrecision::TurboQuantK3V2 {
+                batch.encode_flash_attn_decode_turboquant_k3v2(
+                    &md.q,
+                    0,
+                    k_cache,
+                    0,
+                    v_cache,
+                    0,
+                    &md.attn_out,
+                    0,
+                    n_head,
+                    n_head_kv,
+                    head_dim_k,
+                    start_pos,
+                    end_pos,
+                    gpu_layer.kv_capacity,
+                    attn_scale,
+                    attn_cap,
+                    false,
+                )?;
+            } else if is_compressed {
                 batch.encode_flash_attn_decode_compressed(
                     kv_prec,
                     &md.q,
@@ -5925,10 +6611,14 @@ impl NativeGemma3Engine {
         }
         vk.x.write_f32(&self.scratch.x)?;
 
+        let use_cpu_shortlist = compute_logits
+            && self.greedy_argmax_only
+            && !copy_logits_to_scratch
+            && !self.active_turn_shortlist.is_empty();
         let use_gpu_argmax = compute_logits
             && self.greedy_argmax_only
             && !copy_logits_to_scratch
-            && self.active_turn_shortlist.is_empty();
+            && !use_cpu_shortlist;
 
         // 2. Encode ALL transformer blocks + optional LM head + argmax into ONE command buffer.
         vk.ops_scratch.clear();
@@ -6146,7 +6836,7 @@ impl NativeGemma3Engine {
             }
         }
 
-        // 3. Final RMSNorm + tied LM head + either 4-byte GPU argmax or full logit readback.
+        // 3. Final RMSNorm + either 2.5 KiB norm readback (shortlist) or tied GPU LM head.
         if compute_logits {
             vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
                 kind: VulkanKernelKind::RmsNormF32,
@@ -6156,51 +6846,53 @@ impl NativeGemma3Engine {
                 groups_y: 1,
                 groups_z: 1,
             });
-            vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
-            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
-                kind: vk.lm_kind,
-                desc_set: vk.ds_lm_head,
-                pc: [vocab_u, n_embd_u, vk.lm_woff, 1, 0, 0],
-                groups_x: vk.lm_gx,
-                groups_y: 1,
-                groups_z: 1,
-            });
-            if use_gpu_argmax {
+            if !use_cpu_shortlist {
                 vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
                 vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
-                    kind: VulkanKernelKind::ArgmaxF32Part1,
-                    desc_set: vk.ds_argmax_p1,
-                    pc: [vocab_u, 0, 0, 0, 0, 0],
-                    groups_x: vk.argmax_num_partials,
+                    kind: vk.lm_kind,
+                    desc_set: vk.ds_lm_head,
+                    pc: [vocab_u, n_embd_u, vk.lm_woff, 1, 0, 0],
+                    groups_x: vk.lm_gx,
                     groups_y: 1,
                     groups_z: 1,
                 });
-                vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
-                vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
-                    kind: VulkanKernelKind::ArgmaxF32Part2,
-                    desc_set: vk.ds_argmax_p2,
-                    pc: [vk.argmax_num_partials, 0, 0, 0, 0, 0],
-                    groups_x: 1,
-                    groups_y: 1,
-                    groups_z: 1,
-                });
-            } else if self.config.final_logit_softcapping > 0.0 {
-                vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
-                vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
-                    kind: VulkanKernelKind::LogitSoftcapF32,
-                    desc_set: vk.ds_softcap,
-                    pc: [
-                        vocab_u,
-                        self.config.final_logit_softcapping.to_bits(),
-                        0,
-                        0,
-                        0,
-                        0,
-                    ],
-                    groups_x: softcap_gx,
-                    groups_y: 1,
-                    groups_z: 1,
-                });
+                if use_gpu_argmax {
+                    vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+                    vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                        kind: VulkanKernelKind::ArgmaxF32Part1,
+                        desc_set: vk.ds_argmax_p1,
+                        pc: [vocab_u, 0, 0, 0, 0, 0],
+                        groups_x: vk.argmax_num_partials,
+                        groups_y: 1,
+                        groups_z: 1,
+                    });
+                    vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+                    vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                        kind: VulkanKernelKind::ArgmaxF32Part2,
+                        desc_set: vk.ds_argmax_p2,
+                        pc: [vk.argmax_num_partials, 0, 0, 0, 0, 0],
+                        groups_x: 1,
+                        groups_y: 1,
+                        groups_z: 1,
+                    });
+                } else if self.config.final_logit_softcapping > 0.0 {
+                    vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+                    vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                        kind: VulkanKernelKind::LogitSoftcapF32,
+                        desc_set: vk.ds_softcap,
+                        pc: [
+                            vocab_u,
+                            self.config.final_logit_softcapping.to_bits(),
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                        groups_x: softcap_gx,
+                        groups_y: 1,
+                        groups_z: 1,
+                    });
+                }
             }
         }
 
@@ -6209,7 +6901,18 @@ impl NativeGemma3Engine {
         vk.record_written_pos(pos);
 
         self.last_greedy_argmax = None;
-        if use_gpu_argmax {
+        if use_cpu_shortlist {
+            vk.norm.read_f32(&mut self.scratch.normed)?;
+            let best_id = self.pool.matvec_argmax(
+                self.gguf.raw_bytes(),
+                &self.output_weight,
+                &self.scratch.normed,
+                &mut self.scratch.act_q8,
+                self.cpu_isa,
+                Some(self.active_turn_shortlist.as_slice()),
+            )?;
+            self.last_greedy_argmax = Some(best_id);
+        } else if use_gpu_argmax {
             let mut out_id = [0u32; 1];
             vk.argmax_out_id.read_u32(&mut out_id)?;
             self.last_greedy_argmax = Some(out_id[0]);
@@ -6231,7 +6934,7 @@ impl NativeGemma3Engine {
     fn verify_and_gate_vulkan_single_cb(
         &mut self,
         device_pref: ComputeDevicePreference,
-    ) -> Result<()> {
+    ) -> Result<Option<f64>> {
         let bos_id = self
             .tokenizer
             .bos_id
@@ -6340,10 +7043,11 @@ impl NativeGemma3Engine {
             self.vulkan_decode = None;
             self.gpu = None;
             self.gpu_dispatches_any = false;
-            return Ok(());
+            return Ok(None);
         }
 
         // Step 3: Measured 3-token decode speed race vs optimized CPU SIMD in Auto mode.
+        let mut best_ms_out: Option<f64> = None;
         let skip_bench = std::env::var("SELFWARE_VULKAN_SKIP_BENCH")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
@@ -6403,6 +7107,9 @@ impl NativeGemma3Engine {
                 self.vulkan_decode = None;
                 self.gpu = None;
                 self.gpu_dispatches_any = false;
+                if cpu_bench_ok {
+                    best_ms_out = Some(cpu_ms);
+                }
             } else {
                 tracing::info!(
                     gpu = %gpu_name,
@@ -6412,6 +7119,7 @@ impl NativeGemma3Engine {
                     speedup = format_args!("{:.2}x", cpu_ms / vk_ms.max(0.01)),
                     "Gemma3 Auto speed gate: Vulkan Single-CB beat CPU SIMD and is ACTIVE"
                 );
+                best_ms_out = Some(vk_ms);
             }
         } else {
             tracing::info!(
@@ -6422,7 +7130,594 @@ impl NativeGemma3Engine {
         }
 
         self.reset_kv();
+        Ok(best_ms_out)
+    }
+
+    /// Execute one autoregressive Gemma 3 decode step asynchronously on the OpenCL
+    /// in-order command queue (zero mid-token `clFinish` syncs, Adreno `image2d_t`
+    /// texture cache + all 6 GSQ/TurboQuant KV modes `0..=5`, 4-byte GPU argmax readback).
+    fn forward_step_opencl_single_queue(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+        compute_logits: bool,
+        copy_full_logits: bool,
+    ) -> Result<()> {
+        let tok_idx = token_id as usize;
+        ensure!(
+            tok_idx < self.config.vocab_size,
+            "token id {token_id} out of range (vocab={})",
+            self.config.vocab_size
+        );
+        ensure!(
+            pos < self.config.max_context,
+            "position {pos} exceeds max_context {}",
+            self.config.max_context
+        );
+
+        let raw_file = self.gguf.raw_bytes();
+        let n_embd = self.config.n_embd;
+        let emb_start = self.token_embd.range.start + tok_idx * self.token_embd.row_bytes;
+        let emb_row = &raw_file[emb_start..emb_start + self.token_embd.row_bytes];
+        dequantize_row(self.token_embd.qtype, emb_row, &mut self.scratch.x)?;
+        let emb_scale = (n_embd as f32).sqrt();
+        for v in &mut self.scratch.x {
+            *v *= emb_scale;
+        }
+
+        let (cl, weights) = self
+            .gpu
+            .as_ref()
+            .and_then(GpuComputeExecutor::as_opencl)
+            .ok_or_else(|| anyhow::anyhow!("OpenCL Single-Queue missing OpenCL executor"))?;
+        let state = self
+            .opencl_decode
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("OpenCL Single-Queue state not initialized"))?;
+
+        // Upload embedding vector async onto the in-order queue (`2.5 KiB`).
+        cl.write_f32(&state.x, &self.scratch.x, false)?;
+
+        let n_embd_u32 = n_embd as u32;
+        let n_ff_u32 = self.config.n_ff as u32;
+        let head_dim_u32 = self.config.head_dim_k as u32;
+        let n_head_u32 = self.config.n_head as u32;
+        let n_head_kv_u32 = self.config.n_head_kv as u32;
+        let q_dim_u32 = n_head_u32 * head_dim_u32;
+        let k_dim_u32 = n_head_kv_u32 * head_dim_u32;
+        let eps = self.config.rms_eps;
+        let attn_scale = 1.0f32 / self.config.query_pre_attn_scalar.sqrt();
+        let kv_mode = state.kv_precision.shader_mode();
+
+        for layer in &state.layers {
+            let rope_theta = if layer.is_global {
+                self.config.rope_freq_base_global
+            } else {
+                self.config.rope_freq_base_local
+            };
+            let end_pos = pos + 1;
+            let start_pos = if !layer.is_global && end_pos > layer.kv_cap {
+                state.had_swa_eviction = true;
+                end_pos - layer.kv_cap
+            } else {
+                0
+            };
+
+            cl.enqueue_rmsnorm(
+                &state.x,
+                &state.norms_f32,
+                &state.norm,
+                n_embd_u32,
+                layer.attn_norm_off,
+                eps,
+            )?;
+            cl.enqueue_matvec(
+                layer.wq_qtype,
+                weights,
+                layer.wq_off,
+                &state.norm,
+                0,
+                &state.q,
+                0,
+                q_dim_u32,
+                n_embd_u32,
+            )?;
+            cl.enqueue_matvec(
+                layer.wk_qtype,
+                weights,
+                layer.wk_off,
+                &state.norm,
+                0,
+                &state.k,
+                0,
+                k_dim_u32,
+                n_embd_u32,
+            )?;
+            cl.enqueue_matvec(
+                layer.wv_qtype,
+                weights,
+                layer.wv_off,
+                &state.norm,
+                0,
+                &state.v,
+                0,
+                k_dim_u32,
+                n_embd_u32,
+            )?;
+
+            cl.enqueue_qk_norm_rope_kv_write(
+                &state.q,
+                &state.norms_f32,
+                &state.v,
+                &layer.kv_ring,
+                head_dim_u32,
+                n_head_u32,
+                false,
+                pos as u32,
+                layer.kv_cap as u32,
+                kv_mode,
+                layer.q_norm_off,
+                rope_theta,
+                eps,
+            )?;
+            cl.enqueue_qk_norm_rope_kv_write(
+                &state.k,
+                &state.norms_f32,
+                &state.v,
+                &layer.kv_ring,
+                head_dim_u32,
+                n_head_kv_u32,
+                true,
+                pos as u32,
+                layer.kv_cap as u32,
+                kv_mode,
+                layer.k_norm_off,
+                rope_theta,
+                eps,
+            )?;
+            cl.enqueue_flash_attn_decode(
+                &state.q,
+                &layer.kv_ring,
+                &state.attn_out,
+                head_dim_u32,
+                n_head_u32,
+                n_head_kv_u32,
+                start_pos as u32,
+                end_pos as u32,
+                layer.kv_cap as u32,
+                kv_mode,
+                attn_scale,
+            )?;
+            cl.enqueue_matvec(
+                layer.wo_qtype,
+                weights,
+                layer.wo_off,
+                &state.attn_out,
+                0,
+                &state.proj,
+                0,
+                n_embd_u32,
+                q_dim_u32,
+            )?;
+            if let Some(post_off) = layer.post_attn_norm_off {
+                cl.enqueue_rmsnorm(
+                    &state.proj,
+                    &state.norms_f32,
+                    &state.norm,
+                    n_embd_u32,
+                    post_off,
+                    eps,
+                )?;
+                cl.enqueue_binary(
+                    OpenClKernelKind::AddF32,
+                    &state.x,
+                    &state.norm,
+                    &state.x,
+                    n_embd_u32,
+                )?;
+            } else {
+                cl.enqueue_binary(
+                    OpenClKernelKind::AddF32,
+                    &state.x,
+                    &state.proj,
+                    &state.x,
+                    n_embd_u32,
+                )?;
+            }
+
+            cl.enqueue_rmsnorm(
+                &state.x,
+                &state.norms_f32,
+                &state.norm,
+                n_embd_u32,
+                layer.ffn_norm_off,
+                eps,
+            )?;
+            cl.enqueue_matvec(
+                layer.wgate_qtype,
+                weights,
+                layer.wgate_off,
+                &state.norm,
+                0,
+                &state.ffn_gate,
+                0,
+                n_ff_u32,
+                n_embd_u32,
+            )?;
+            cl.enqueue_matvec(
+                layer.wup_qtype,
+                weights,
+                layer.wup_off,
+                &state.norm,
+                0,
+                &state.ffn_up,
+                0,
+                n_ff_u32,
+                n_embd_u32,
+            )?;
+            cl.enqueue_binary(
+                OpenClKernelKind::GegluMulF32,
+                &state.ffn_gate,
+                &state.ffn_up,
+                &state.ffn_hidden,
+                n_ff_u32,
+            )?;
+            cl.enqueue_matvec(
+                layer.wdown_qtype,
+                weights,
+                layer.wdown_off,
+                &state.ffn_hidden,
+                0,
+                &state.proj,
+                0,
+                n_embd_u32,
+                n_ff_u32,
+            )?;
+            if let Some(post_ffw) = layer.post_ffw_norm_off {
+                cl.enqueue_rmsnorm(
+                    &state.proj,
+                    &state.norms_f32,
+                    &state.norm,
+                    n_embd_u32,
+                    post_ffw,
+                    eps,
+                )?;
+                cl.enqueue_binary(
+                    OpenClKernelKind::AddF32,
+                    &state.x,
+                    &state.norm,
+                    &state.x,
+                    n_embd_u32,
+                )?;
+            } else {
+                cl.enqueue_binary(
+                    OpenClKernelKind::AddF32,
+                    &state.x,
+                    &state.proj,
+                    &state.x,
+                    n_embd_u32,
+                )?;
+            }
+        }
+
+        let use_cpu_shortlist = compute_logits
+            && self.greedy_argmax_only
+            && !copy_full_logits
+            && !self.active_turn_shortlist.is_empty();
+        let want_gpu_argmax =
+            compute_logits && self.greedy_argmax_only && !copy_full_logits && !use_cpu_shortlist;
+        if compute_logits {
+            let vocab_u32 = self.config.vocab_size as u32;
+            cl.enqueue_rmsnorm(
+                &state.x,
+                &state.norms_f32,
+                &state.norm,
+                n_embd_u32,
+                state.output_norm_off,
+                eps,
+            )?;
+            if !use_cpu_shortlist {
+                cl.enqueue_matvec(
+                    state.lm_qtype,
+                    weights,
+                    state.lm_off,
+                    &state.norm,
+                    0,
+                    &state.logits,
+                    0,
+                    vocab_u32,
+                    n_embd_u32,
+                )?;
+                if self.config.final_logit_softcapping > 0.0 && !want_gpu_argmax {
+                    cl.enqueue_logit_softcap(
+                        &state.logits,
+                        vocab_u32,
+                        self.config.final_logit_softcapping,
+                    )?;
+                }
+                if want_gpu_argmax {
+                    cl.enqueue_argmax(
+                        &state.logits,
+                        &state.argmax_pvals,
+                        &state.argmax_pids,
+                        &state.argmax_out_id,
+                        vocab_u32,
+                    )?;
+                }
+            }
+        }
+
+        state.gpu_seq_len = pos + 1;
+        if use_cpu_shortlist {
+            cl.read_f32_sync(&state.norm, &mut self.scratch.normed)?;
+            let best_id = self.pool.matvec_argmax(
+                self.gguf.raw_bytes(),
+                &self.output_weight,
+                &self.scratch.normed,
+                &mut self.scratch.act_q8,
+                self.cpu_isa,
+                Some(self.active_turn_shortlist.as_slice()),
+            )?;
+            self.last_greedy_argmax = Some(best_id);
+        } else if want_gpu_argmax {
+            let tok = cl.read_u32_sync(&state.argmax_out_id)?;
+            self.last_greedy_argmax = Some(tok);
+        } else if compute_logits {
+            cl.read_f32_sync(&state.logits, &mut self.scratch.logits)?;
+            self.last_greedy_argmax = None;
+        } else {
+            self.last_greedy_argmax = None;
+        }
         Ok(())
+    }
+
+    /// Verify OpenCL Single-Queue full-network cosine/argmax parity vs CPU SIMD and
+    /// (in `Auto` mode) race 3 greedy decode steps against `baseline_ms` (CPU SIMD or Vulkan).
+    fn verify_and_gate_opencl_single_queue(
+        &mut self,
+        device_pref: ComputeDevicePreference,
+        baseline_ms: Option<f64>,
+    ) -> Result<()> {
+        let bos_id = self
+            .tokenizer
+            .bos_id
+            .min(self.config.vocab_size.saturating_sub(1) as u32);
+        let probe_toks = [
+            bos_id,
+            (bos_id + 1) % (self.config.vocab_size as u32),
+            (bos_id + 2) % (self.config.vocab_size as u32),
+            (bos_id + 3) % (self.config.vocab_size as u32),
+        ];
+        let gpu_name = self
+            .gpu
+            .as_ref()
+            .map(|g| g.device_name().to_string())
+            .unwrap_or_else(|| "opencl".to_string());
+
+        let saved_cl = self.opencl_decode.take();
+        let saved_disp = self.gpu_dispatches_any;
+        self.gpu_dispatches_any = false;
+        self.greedy_argmax_only = false;
+        let cpu_res = self.forward_step(probe_toks[0], 0, true);
+        if let Err(err) = cpu_res {
+            self.opencl_decode = saved_cl;
+            self.gpu_dispatches_any = saved_disp;
+            self.reset_kv();
+            return Err(err);
+        }
+        let cpu_logits = self.scratch.logits.clone();
+        let cpu_argmax = crate::engine::gguf_loader::greedy_argmax_f32(&cpu_logits);
+        self.kv_cache.clear();
+        self.opencl_decode = saved_cl;
+        self.gpu_dispatches_any = saved_disp;
+
+        let cl_res = self.forward_step_opencl_single_queue(probe_toks[0], 0, true, true);
+        let mut parity_err: Option<String> = None;
+        let mut cosine = 0.0f64;
+        match cl_res {
+            Err(err) => parity_err = Some(format!("OpenCL Single-Queue execution failed: {err}")),
+            Ok(()) => {
+                let cl_logits = &self.scratch.logits;
+                if !cl_logits.iter().all(|v| v.is_finite()) {
+                    parity_err = Some("OpenCL Single-Queue emitted NaN/Inf logits".to_string());
+                } else {
+                    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+                    for (&a, &b) in cpu_logits.iter().zip(cl_logits.iter()) {
+                        let (af, bf) = (f64::from(a), f64::from(b));
+                        dot += af * bf;
+                        na += af * af;
+                        nb += bf * bf;
+                    }
+                    let denom = (na * nb).sqrt();
+                    cosine = if denom > 0.0 { dot / denom } else { 1.0 };
+                    let cl_logits_argmax = crate::engine::gguf_loader::greedy_argmax_f32(cl_logits);
+                    if let Some(cl) = &mut self.opencl_decode {
+                        cl.clear_seq();
+                    }
+                    self.greedy_argmax_only = true;
+                    let arg_res =
+                        self.forward_step_opencl_single_queue(probe_toks[0], 0, true, false);
+                    self.greedy_argmax_only = false;
+                    let gpu_argmax = self.last_greedy_argmax.take();
+                    let min_cosine = match self.opencl_decode.as_ref().map(|c| c.kv_precision) {
+                        Some(Gemma3OpenClKvPrecision::RotatedQ2_0) => 0.980,
+                        Some(
+                            Gemma3OpenClKvPrecision::TurboQuantK4V2
+                            | Gemma3OpenClKvPrecision::TurboQuantK3V2,
+                        ) => 0.988,
+                        Some(
+                            Gemma3OpenClKvPrecision::GsqQ4_0 | Gemma3OpenClKvPrecision::RotatedQ4_0,
+                        ) => 0.992,
+                        _ => 0.995,
+                    };
+                    if let Err(err) = arg_res {
+                        parity_err = Some(format!("OpenCL GPU argmax failed: {err}"));
+                    } else if cosine < min_cosine
+                        || cl_logits_argmax != cpu_argmax
+                        || gpu_argmax != Some(cpu_argmax)
+                    {
+                        parity_err = Some(format!(
+                            "OpenCL Single-Queue parity mismatch on {gpu_name}: cosine={cosine:.6} (min={min_cosine:.3}), cpu_argmax={cpu_argmax}, cl_argmax={cl_logits_argmax}, gpu_argmax={gpu_argmax:?}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(reason) = parity_err {
+            self.reset_kv();
+            if matches!(
+                device_pref,
+                ComputeDevicePreference::OpenCl | ComputeDevicePreference::OpenClOrdinal(_)
+            ) {
+                bail!("{reason}");
+            }
+            tracing::warn!(gpu = %gpu_name, reason = %reason, "Gemma3 OpenCL Single-Queue failed live parity gate in Auto mode; releasing OpenCL");
+            self.opencl_decode = None;
+            self.gpu = None;
+            self.gpu_dispatches_any = false;
+            return Ok(());
+        }
+
+        let skip_bench = std::env::var("SELFWARE_OPENCL_SKIP_BENCH")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if device_pref == ComputeDevicePreference::Auto
+            && !skip_bench
+            && self.config.max_context >= 4
+        {
+            let steps = 3usize;
+            self.greedy_argmax_only = true;
+            let cl_t0 = Instant::now();
+            let mut cl_ok = true;
+            for s in 0..steps {
+                if self
+                    .forward_step_opencl_single_queue(probe_toks[s + 1], s + 1, true, false)
+                    .is_err()
+                {
+                    cl_ok = false;
+                    break;
+                }
+            }
+            let cl_ms = cl_t0.elapsed().as_secs_f64() * 1000.0;
+            self.greedy_argmax_only = false;
+            self.last_greedy_argmax = None;
+
+            let ref_ms = if let Some(bms) = baseline_ms {
+                bms
+            } else {
+                let saved_cl = self.opencl_decode.take();
+                let saved_disp = self.gpu_dispatches_any;
+                self.gpu_dispatches_any = false;
+                self.kv_cache.clear();
+                let _pin = MobilePcorePinGuard::enter();
+                let _ = self.forward_step(probe_toks[0], 0, false);
+                self.greedy_argmax_only = self.config.vocab_size >= 8_192;
+                let cpu_t0 = Instant::now();
+                for s in 0..steps {
+                    let _ = self.forward_step(probe_toks[s + 1], s + 1, true);
+                }
+                let cms = cpu_t0.elapsed().as_secs_f64() * 1000.0;
+                self.greedy_argmax_only = false;
+                self.last_greedy_argmax = None;
+                self.kv_cache.clear();
+                self.opencl_decode = saved_cl;
+                self.gpu_dispatches_any = saved_disp;
+                cms
+            };
+
+            if !cl_ok || ref_ms <= cl_ms {
+                tracing::info!(
+                    gpu = %gpu_name,
+                    cosine = format_args!("{cosine:.6}"),
+                    opencl_3tok_ms = format_args!("{cl_ms:.2}"),
+                    baseline_3tok_ms = format_args!("{ref_ms:.2}"),
+                    "Gemma3 Auto 3-way race: baseline beat OpenCL Single-Queue; releasing OpenCL"
+                );
+                self.opencl_decode = None;
+                self.gpu = None;
+                self.gpu_dispatches_any = false;
+            } else {
+                tracing::info!(
+                    gpu = %gpu_name,
+                    cosine = format_args!("{cosine:.6}"),
+                    opencl_3tok_ms = format_args!("{cl_ms:.2}"),
+                    baseline_3tok_ms = format_args!("{ref_ms:.2}"),
+                    speedup = format_args!("{:.2}x", ref_ms / cl_ms.max(0.01)),
+                    "Gemma3 Auto 3-way race: OpenCL Single-Queue WON and is ACTIVE"
+                );
+            }
+        }
+        self.reset_kv();
+        Ok(())
+    }
+
+    /// In `Auto` mode on Android/Linux, if an eligible OpenCL GPU (e.g. Adreno `image2d_t`,
+    /// PowerVR, Mali) is present alongside CPU/Vulkan, race OpenCL Single-Queue live and
+    /// promote it ONLY if it passes full-network parity AND measurably beats the incumbent.
+    fn try_race_opencl_single_queue_in_auto(
+        &mut self,
+        chosen_precision: KvPrecision,
+        incumbent_ms: Option<f64>,
+    ) {
+        let OpenClProbeStatus::Available { devices } = OpenClComputeBackend::probe() else {
+            return;
+        };
+        let allow_sw = std::env::var("SELFWARE_ALLOW_SOFTWARE_OPENCL")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if !devices
+            .iter()
+            .any(|d| d.supports_selfware_compute(allow_sw))
+        {
+            return;
+        }
+        let Ok(Some(ocl_exec)) = (unsafe {
+            GpuComputeExecutor::try_open_for_weights(
+                ComputeDevicePreference::OpenCl,
+                self.gguf.raw_bytes(),
+                self.gguf.is_mmap(),
+            )
+        }) else {
+            return;
+        };
+        let Some((cl_backend, cl_weights)) = ocl_exec.as_opencl() else {
+            return;
+        };
+        let Ok(Some(ocl_state)) = Gemma3OpenClDecodeState::try_new(
+            cl_backend,
+            cl_weights,
+            &self.config,
+            chosen_precision,
+            &self.output_weight,
+            &self.output_norm,
+            &self.layers,
+        ) else {
+            return;
+        };
+
+        // Temporarily swap in OpenCL while keeping incumbent Vulkan/CPU state intact for rollback.
+        // CRITICAL DROP ORDER: declare `prev_gpu` BEFORE `prev_vk` so `prev_vk` (VkBuffers)
+        // ALWAYS drops before `prev_gpu` (VkDevice) even on unwind!
+        let prev_gpu = self.gpu.take();
+        let prev_vk = self.vulkan_decode.take();
+        let prev_disp = self.gpu_dispatches_any;
+        self.gpu = Some(ocl_exec);
+        self.opencl_decode = Some(ocl_state);
+        self.gpu_dispatches_any = true;
+
+        let _ =
+            self.verify_and_gate_opencl_single_queue(ComputeDevicePreference::Auto, incumbent_ms);
+        if self.opencl_decode.is_none() {
+            // Incumbent won — restore Vulkan/CPU cleanly (OpenCL already released).
+            self.gpu = prev_gpu;
+            self.vulkan_decode = prev_vk;
+            self.gpu_dispatches_any = prev_disp;
+        } else {
+            // OpenCL won — explicitly release Vulkan buffers BEFORE VkDevice.
+            drop(prev_vk);
+            drop(prev_gpu);
+        }
     }
 
     /// Batched multi-token (`B = 2..=16`) single-command-buffer Apple Metal
@@ -6593,37 +7888,71 @@ impl NativeGemma3Engine {
             let can_batch_kv = gpu_layer.is_global
                 || (start_pos.saturating_add(batch_size) <= gpu_layer.kv_capacity);
 
+            let inv_freq_buf = if gpu_layer.is_global {
+                &md.inv_freq_global
+            } else {
+                &md.inv_freq_local
+            };
             if can_batch_kv {
                 for t in 0..batch_size {
                     let pos = start_pos + t;
-                    batch.encode_gemma3_qkv_prep_and_kv_write_precision(
-                        kv_prec,
-                        &pf.q,
-                        t * q_dim * f32_bytes,
-                        &pf.k,
-                        t * kv_dim * f32_bytes,
-                        &pf.v,
-                        t * kv_dim * f32_bytes,
-                        weight_region,
-                        layer.attn_q_norm_ref.byte_offset,
-                        layer.attn_q_norm_ref.qtype,
-                        layer.attn_k_norm_ref.byte_offset,
-                        layer.attn_k_norm_ref.qtype,
-                        k_cache,
-                        0,
-                        v_cache,
-                        0,
-                        n_head,
-                        n_head_kv,
-                        head_dim_k,
-                        rope_dim,
-                        rope_theta,
-                        rope_scaling_factor,
-                        pos,
-                        gpu_layer.kv_capacity,
-                        rms_eps,
-                        false,
-                    )?;
+                    if kv_prec == KvPrecision::TurboQuantK3V2 {
+                        batch.encode_lfm3_qkv_prep_and_kv_write_turboquant_k3v2(
+                            &pf.q,
+                            t * q_dim * f32_bytes,
+                            &pf.k,
+                            t * kv_dim * f32_bytes,
+                            &pf.v,
+                            t * kv_dim * f32_bytes,
+                            weight_region,
+                            layer.attn_q_norm_ref.byte_offset,
+                            layer.attn_q_norm_ref.qtype,
+                            layer.attn_k_norm_ref.byte_offset,
+                            layer.attn_k_norm_ref.qtype,
+                            inv_freq_buf,
+                            0,
+                            k_cache,
+                            0,
+                            v_cache,
+                            0,
+                            n_head,
+                            n_head_kv,
+                            head_dim_k,
+                            rope_dim,
+                            pos,
+                            gpu_layer.kv_capacity,
+                            rms_eps,
+                        )?;
+                    } else {
+                        batch.encode_gemma3_qkv_prep_and_kv_write_precision(
+                            kv_prec,
+                            &pf.q,
+                            t * q_dim * f32_bytes,
+                            &pf.k,
+                            t * kv_dim * f32_bytes,
+                            &pf.v,
+                            t * kv_dim * f32_bytes,
+                            weight_region,
+                            layer.attn_q_norm_ref.byte_offset,
+                            layer.attn_q_norm_ref.qtype,
+                            layer.attn_k_norm_ref.byte_offset,
+                            layer.attn_k_norm_ref.qtype,
+                            k_cache,
+                            0,
+                            v_cache,
+                            0,
+                            n_head,
+                            n_head_kv,
+                            head_dim_k,
+                            rope_dim,
+                            rope_theta,
+                            rope_scaling_factor,
+                            pos,
+                            gpu_layer.kv_capacity,
+                            rms_eps,
+                            false,
+                        )?;
+                    }
                 }
                 batch.memory_barrier()?;
 
@@ -6634,7 +7963,27 @@ impl NativeGemma3Engine {
                     } else {
                         end_pos.saturating_sub(gpu_layer.kv_capacity)
                     };
-                    if is_compressed {
+                    if kv_prec == KvPrecision::TurboQuantK3V2 {
+                        batch.encode_flash_attn_decode_turboquant_k3v2(
+                            &pf.q,
+                            t * q_dim * f32_bytes,
+                            k_cache,
+                            0,
+                            v_cache,
+                            0,
+                            &pf.attn_out,
+                            t * q_dim * f32_bytes,
+                            n_head,
+                            n_head_kv,
+                            head_dim_k,
+                            attn_start,
+                            end_pos,
+                            gpu_layer.kv_capacity,
+                            attn_scale,
+                            attn_cap,
+                            false,
+                        )?;
+                    } else if is_compressed {
                         batch.encode_flash_attn_decode_compressed(
                             kv_prec,
                             &pf.q,
@@ -6683,36 +8032,85 @@ impl NativeGemma3Engine {
                     let pos = start_pos + t;
                     let end_pos = pos + 1;
                     let attn_start = end_pos.saturating_sub(gpu_layer.kv_capacity);
-                    batch.encode_gemma3_qkv_prep_and_kv_write_precision(
-                        kv_prec,
-                        &pf.q,
-                        t * q_dim * f32_bytes,
-                        &pf.k,
-                        t * kv_dim * f32_bytes,
-                        &pf.v,
-                        t * kv_dim * f32_bytes,
-                        weight_region,
-                        layer.attn_q_norm_ref.byte_offset,
-                        layer.attn_q_norm_ref.qtype,
-                        layer.attn_k_norm_ref.byte_offset,
-                        layer.attn_k_norm_ref.qtype,
-                        k_cache,
-                        0,
-                        v_cache,
-                        0,
-                        n_head,
-                        n_head_kv,
-                        head_dim_k,
-                        rope_dim,
-                        rope_theta,
-                        rope_scaling_factor,
-                        pos,
-                        gpu_layer.kv_capacity,
-                        rms_eps,
-                        false,
-                    )?;
+                    if kv_prec == KvPrecision::TurboQuantK3V2 {
+                        batch.encode_lfm3_qkv_prep_and_kv_write_turboquant_k3v2(
+                            &pf.q,
+                            t * q_dim * f32_bytes,
+                            &pf.k,
+                            t * kv_dim * f32_bytes,
+                            &pf.v,
+                            t * kv_dim * f32_bytes,
+                            weight_region,
+                            layer.attn_q_norm_ref.byte_offset,
+                            layer.attn_q_norm_ref.qtype,
+                            layer.attn_k_norm_ref.byte_offset,
+                            layer.attn_k_norm_ref.qtype,
+                            inv_freq_buf,
+                            0,
+                            k_cache,
+                            0,
+                            v_cache,
+                            0,
+                            n_head,
+                            n_head_kv,
+                            head_dim_k,
+                            rope_dim,
+                            pos,
+                            gpu_layer.kv_capacity,
+                            rms_eps,
+                        )?;
+                    } else {
+                        batch.encode_gemma3_qkv_prep_and_kv_write_precision(
+                            kv_prec,
+                            &pf.q,
+                            t * q_dim * f32_bytes,
+                            &pf.k,
+                            t * kv_dim * f32_bytes,
+                            &pf.v,
+                            t * kv_dim * f32_bytes,
+                            weight_region,
+                            layer.attn_q_norm_ref.byte_offset,
+                            layer.attn_q_norm_ref.qtype,
+                            layer.attn_k_norm_ref.byte_offset,
+                            layer.attn_k_norm_ref.qtype,
+                            k_cache,
+                            0,
+                            v_cache,
+                            0,
+                            n_head,
+                            n_head_kv,
+                            head_dim_k,
+                            rope_dim,
+                            rope_theta,
+                            rope_scaling_factor,
+                            pos,
+                            gpu_layer.kv_capacity,
+                            rms_eps,
+                            false,
+                        )?;
+                    }
                     batch.memory_barrier()?;
-                    if is_compressed {
+                    if kv_prec == KvPrecision::TurboQuantK3V2 {
+                        batch.encode_flash_attn_decode_turboquant_k3v2(
+                            &pf.q,
+                            t * q_dim * f32_bytes,
+                            k_cache,
+                            0,
+                            v_cache,
+                            0,
+                            &pf.attn_out,
+                            t * q_dim * f32_bytes,
+                            n_head,
+                            n_head_kv,
+                            head_dim_k,
+                            attn_start,
+                            end_pos,
+                            gpu_layer.kv_capacity,
+                            attn_scale,
+                            attn_cap,
+                            false,
+                        )?;
+                    } else if is_compressed {
                         batch.encode_flash_attn_decode_compressed(
                             kv_prec,
                             &pf.q,
@@ -7035,6 +8433,47 @@ impl NativeGemma3Engine {
                 }
             }
             if self.vulkan_decode.is_some() {
+                return Ok(());
+            }
+        }
+
+        if self.opencl_decode.is_some()
+            && !self.gpu_runtime_fallback.load(Ordering::Acquire)
+            && self
+                .gpu
+                .as_ref()
+                .and_then(GpuComputeExecutor::as_opencl)
+                .is_some()
+        {
+            for (idx, &tok) in token_ids.iter().enumerate() {
+                let is_last = idx + 1 == batch_size;
+                let want_logits = compute_last_logits && is_last;
+                if let Err(err) = self.forward_step_opencl_single_queue(
+                    tok,
+                    start_pos + idx,
+                    want_logits,
+                    copy_metal_logits && is_last,
+                ) {
+                    if let Some(gpu) = &self.gpu {
+                        record_gpu_fallback(
+                            gpu,
+                            &self.gpu_runtime_fallback,
+                            &mut self.gpu_fallback_warned,
+                            "opencl_single_queue_prefill",
+                            &err,
+                        );
+                    } else {
+                        self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    }
+                    self.gpu_dispatches_any = false;
+                    self.opencl_decode = None;
+                    if start_pos + idx > 0 {
+                        return Err(err);
+                    }
+                    break;
+                }
+            }
+            if self.opencl_decode.is_some() {
                 return Ok(());
             }
         }
@@ -7692,13 +9131,14 @@ impl NativeGemma3Engine {
         let use_greedy_argmax = (opts.temperature <= 0.0 || !opts.temperature.is_finite())
             && self.metal_decode.is_none()
             && (self.vulkan_decode.is_some()
+                || self.opencl_decode.is_some()
                 || (!self.gpu_dispatches_any
                     && (self.config.vocab_size >= 8_192
                         || self.router_vocab_shortlist_base.is_some())));
         self.greedy_argmax_only = use_greedy_argmax;
         self.last_greedy_argmax = None;
         self.active_turn_shortlist.clear();
-        if use_greedy_argmax && self.vulkan_decode.is_none() {
+        if use_greedy_argmax {
             if let Some(base) = self.router_vocab_shortlist_base.as_ref() {
                 self.active_turn_shortlist.extend_from_slice(base);
                 self.active_turn_shortlist.extend_from_slice(&prompt_ids);
@@ -9903,5 +11343,85 @@ mod tests {
             Gemma3VulkanKvPrecision::from_kv_precision(KvPrecision::RotatedQ4_0, 48),
             Gemma3VulkanKvPrecision::F16
         );
+    }
+
+    #[test]
+    fn opencl_compressed_kv_geometry_and_live_single_queue_parity_if_present() {
+        let hd = 256usize;
+        assert_eq!(Gemma3OpenClKvPrecision::F16.kv_pair_head_bytes(hd), 1024);
+        assert_eq!(Gemma3OpenClKvPrecision::GsqQ4_0.kv_pair_head_bytes(hd), 384);
+        assert_eq!(
+            Gemma3OpenClKvPrecision::RotatedQ4_0.kv_pair_head_bytes(hd),
+            320
+        );
+        assert_eq!(
+            Gemma3OpenClKvPrecision::TurboQuantK4V2.kv_pair_head_bytes(hd),
+            256
+        );
+        assert_eq!(
+            Gemma3OpenClKvPrecision::TurboQuantK3V2.kv_pair_head_bytes(hd),
+            256
+        );
+        assert_eq!(
+            Gemma3OpenClKvPrecision::RotatedQ2_0.kv_pair_head_bytes(hd),
+            192
+        );
+        assert_eq!(Gemma3OpenClKvPrecision::TurboQuantK3V2.shader_mode(), 5);
+
+        // If the host exposes OpenCL (e.g. macOS Apple Silicon or Android Adreno/Mali/PowerVR),
+        // verify full-network micro-Gemma3 OpenCL Single-Queue end-to-end parity across F16,
+        // GsqQ4_0, RotatedQ4_0, and TurboQuantK3V2!
+        if let OpenClProbeStatus::Available { .. } = OpenClComputeBackend::probe() {
+            let bytes = build_micro_gemma3_bytes();
+            for prec in [
+                KvPrecision::F16,
+                KvPrecision::GsqQ4_0,
+                KvPrecision::RotatedQ4_0,
+                KvPrecision::TurboQuantK3V2,
+            ] {
+                let gguf_cpu = GgufModelFile::from_bytes(bytes.clone()).unwrap();
+                let mut cpu = NativeGemma3Engine::from_gguf_with_kv_and_device_with_provenance(
+                    gguf_cpu,
+                    32,
+                    Some(KvPrecision::F16),
+                    ComputeDevicePreference::Cpu,
+                    0,
+                    false,
+                    true,
+                )
+                .unwrap();
+                let gguf_cl = GgufModelFile::from_bytes(bytes.clone()).unwrap();
+                let Ok(mut cl) = NativeGemma3Engine::from_gguf_with_kv_and_device_with_provenance(
+                    gguf_cl,
+                    32,
+                    Some(prec),
+                    ComputeDevicePreference::OpenCl,
+                    0,
+                    false,
+                    true,
+                ) else {
+                    continue;
+                };
+                assert!(cl.uses_opencl_single_queue());
+                assert_eq!(cl.compute_backend(), ComputeBackendKind::OpenCl);
+                let mut c_logits = Vec::new();
+                let mut g_logits = Vec::new();
+                for (pos, tok) in [1u32, 5, 9, 12].into_iter().enumerate() {
+                    c_logits = cpu.forward_logits(tok, pos).unwrap().to_vec();
+                    g_logits = cl.forward_logits(tok, pos).unwrap().to_vec();
+                }
+                let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+                for (&a, &b) in c_logits.iter().zip(g_logits.iter()) {
+                    dot += f64::from(a) * f64::from(b);
+                    na += f64::from(a) * f64::from(a);
+                    nb += f64::from(b) * f64::from(b);
+                }
+                let cos = dot / (na * nb).sqrt().max(1e-12);
+                assert!(
+                    cos >= 0.96,
+                    "micro-Gemma3 OpenCL Single-Queue ({prec:?}) 4-step cosine {cos:.5} < 0.96"
+                );
+            }
+        }
     }
 }

@@ -2000,7 +2000,8 @@ fn matrix_resolvable_on_gpu(gpu: &GpuComputeExecutor, mat: &MatrixRef) -> bool {
         }
         GpuComputeExecutor::Cuda { .. }
         | GpuComputeExecutor::AmdMlir { .. }
-        | GpuComputeExecutor::Vulkan { .. } => {
+        | GpuComputeExecutor::Vulkan { .. }
+        | GpuComputeExecutor::OpenCl { .. } => {
             gpu.can_resolve_slice(mat.qtype, mat.range.start, mat.range.len())
         }
     }

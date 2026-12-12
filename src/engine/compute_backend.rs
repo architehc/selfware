@@ -34,6 +34,9 @@ use super::gpu_cuda::{
     CudaDeviceBuffer, CudaProbeStatus,
 };
 use super::gpu_metal::{MetalComputeBackend, MetalDeviceInfo, MetalMatvecJob, MetalWeightRegion};
+use super::gpu_opencl::{
+    OpenClComputeBackend, OpenClKernelKind, OpenClProbeStatus, OpenClWeightRegion,
+};
 use super::gpu_vulkan::{
     VulkanComputeBackend, VulkanMatvecJob, VulkanProbeStatus, VulkanWeightRegion,
 };
@@ -65,6 +68,10 @@ pub enum ComputeDevicePreference {
     Vulkan,
     /// Force a specific Vulkan GPU device ordinal (`vulkan:<N>`).
     VulkanOrdinal(usize),
+    /// Force OpenCL 1.2+ GPU compute (`gpu_opencl`, Adreno `image2d_t` / PowerVR / Mali).
+    OpenCl,
+    /// Force a specific OpenCL GPU device ordinal (`opencl:<N>`).
+    OpenClOrdinal(usize),
 }
 
 impl ComputeDevicePreference {
@@ -79,12 +86,13 @@ impl ComputeDevicePreference {
             Self::Cuda | Self::CudaOrdinal(_) => "cuda",
             Self::AmdMlir | Self::AmdMlirOrdinal(_) => "amd-mlir",
             Self::Vulkan | Self::VulkanOrdinal(_) => "vulkan",
+            Self::OpenCl | Self::OpenClOrdinal(_) => "opencl",
         }
     }
 
     /// Parse a CLI or environment value (`SELFWARE_ENGINE_DEVICE`) into a
     /// [`ComputeDevicePreference`], supporting optional `:<ordinal>` suffixes
-    /// (e.g. `"cuda:0"`, `"cuda:1"`, `"nvidia:1"`, `"amd-mlir:0"`, `"rocm:1"`, `"vulkan:0"`).
+    /// (e.g. `"cuda:0"`, `"cuda:1"`, `"nvidia:1"`, `"amd-mlir:0"`, `"rocm:1"`, `"vulkan:0"`, `"opencl:0"`).
     pub fn from_cli_str(raw: &str) -> Option<Self> {
         let lowered = raw.trim().to_ascii_lowercase();
         if let Some((prefix, suffix)) = lowered.split_once(':') {
@@ -99,6 +107,7 @@ impl ComputeDevicePreference {
                     Some(Self::AmdMlirOrdinal(ord))
                 }
                 "vulkan" | "vk" => Some(Self::VulkanOrdinal(ord)),
+                "opencl" | "ocl" | "cl" => Some(Self::OpenClOrdinal(ord)),
                 _ => None,
             };
         }
@@ -109,6 +118,7 @@ impl ComputeDevicePreference {
             "cuda" | "nvidia" | "ptx" => Some(Self::Cuda),
             "amd" | "rocm" | "hip" | "mlir" | "amd-mlir" | "amdgpu" => Some(Self::AmdMlir),
             "vulkan" | "vk" => Some(Self::Vulkan),
+            "opencl" | "ocl" | "cl" => Some(Self::OpenCl),
             _ => None,
         }
     }
@@ -132,6 +142,7 @@ impl fmt::Display for ComputeDevicePreference {
             Self::CudaOrdinal(ord) => write!(f, "cuda:{ord}"),
             Self::AmdMlirOrdinal(ord) => write!(f, "amd-mlir:{ord}"),
             Self::VulkanOrdinal(ord) => write!(f, "vulkan:{ord}"),
+            Self::OpenClOrdinal(ord) => write!(f, "opencl:{ord}"),
             other => f.write_str(other.as_str()),
         }
     }
@@ -151,6 +162,8 @@ pub enum ComputeBackendKind {
     AmdMlirHip,
     /// Pure-Rust Vulkan 1.1+ SPIR-V 1.3 GPU (`libvulkan` + zero-dependency SPIR-V emitter).
     Vulkan,
+    /// Pure-Rust OpenCL 1.2+ GPU (`libOpenCL.so` + Adreno `image2d_t` / GSQ-RCO / TurboQuant JIT).
+    OpenCl,
 }
 
 impl ComputeBackendKind {
@@ -162,6 +175,7 @@ impl ComputeBackendKind {
             Self::NvidiaCuda => "nvidia-cuda",
             Self::AmdMlirHip => "amd-mlir-hip",
             Self::Vulkan => "vulkan-gpu",
+            Self::OpenCl => "opencl-gpu",
         }
     }
 
@@ -653,7 +667,7 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                         memory_bytes: d.device_local_memory_bytes,
                         simd_width: d.subgroup_size.max(32),
                         detail: format!(
-                            "vulkan:{} {} ({}, vk {}.{}.{}, uma={}, max_ssbo={} MiB, sub={})",
+                            "vulkan:{} {} ({}, vk {}.{}.{}, uma={}, max_ssbo={} MiB, sub={}, int8_dot={}, coop_mat={})",
                             d.ordinal,
                             d.name,
                             d.vendor_family,
@@ -663,6 +677,8 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                             d.unified_memory,
                             d.max_storage_buffer_range / (1024 * 1024),
                             d.subgroup_size,
+                            d.supports_int8_dot_product,
+                            d.supports_cooperative_matrix,
                         ),
                     });
                 }
@@ -674,6 +690,71 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                 available: false,
                 device_name: "unavailable".into(),
                 compiler_pipeline: "spirv-1.3-emitter".into(),
+                unified_memory: false,
+                memory_bytes: 0,
+                simd_width: 0,
+                detail: reason,
+            });
+        }
+    }
+
+    // 4b. OpenCL 1.2+ Compute GPU (Android Adreno image2d_t / PowerVR / Mali + Linux).
+    match OpenClComputeBackend::probe() {
+        OpenClProbeStatus::Available { devices } => {
+            let allow_sw = std::env::var("SELFWARE_ALLOW_SOFTWARE_OPENCL")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let usable: Vec<_> = devices
+                .iter()
+                .filter(|d| d.supports_selfware_compute(allow_sw))
+                .collect();
+            if usable.is_empty() {
+                reports.push(ComputeBackendReport {
+                    kind: ComputeBackendKind::OpenCl,
+                    available: false,
+                    device_name: "unavailable".into(),
+                    compiler_pipeline: "opencl-c-jit".into(),
+                    unified_memory: false,
+                    memory_bytes: 0,
+                    simd_width: 0,
+                    detail: "OpenCL runtime present but no eligible hardware compute GPU found"
+                        .into(),
+                });
+            } else {
+                for d in usable {
+                    reports.push(ComputeBackendReport {
+                        kind: ComputeBackendKind::OpenCl,
+                        available: true,
+                        device_name: format!("opencl:{} — {}", d.ordinal, d.name),
+                        compiler_pipeline: if d.prefers_adreno_image2d_weights() {
+                            "opencl-c-adreno-image2d".into()
+                        } else {
+                            "opencl-c-jit".into()
+                        },
+                        unified_memory: d.unified_memory,
+                        memory_bytes: d.global_mem_bytes,
+                        simd_width: 16,
+                        detail: format!(
+                            "opencl:{} {} ({}, {}, img2d={}, fp16={}, sg={}, qcom_dot8={})",
+                            d.ordinal,
+                            d.name,
+                            d.vendor_family,
+                            d.version,
+                            d.prefers_adreno_image2d_weights(),
+                            d.has_fp16,
+                            d.has_subgroups,
+                            d.has_qcom_dot_product8,
+                        ),
+                    });
+                }
+            }
+        }
+        OpenClProbeStatus::Unavailable { reason } => {
+            reports.push(ComputeBackendReport {
+                kind: ComputeBackendKind::OpenCl,
+                available: false,
+                device_name: "unavailable".into(),
+                compiler_pipeline: "opencl-c-jit".into(),
                 unified_memory: false,
                 memory_bytes: 0,
                 simd_width: 0,
@@ -767,12 +848,32 @@ pub fn select_best_backend(
             }
             Ok(ComputeBackendKind::Vulkan)
         }
+        ComputeDevicePreference::OpenCl => {
+            if is_avail(ComputeBackendKind::OpenCl) {
+                Ok(ComputeBackendKind::OpenCl)
+            } else {
+                bail!("--device opencl requested, but OpenCL 1.2+ compute GPU is unavailable on this host")
+            }
+        }
+        ComputeDevicePreference::OpenClOrdinal(ord) => {
+            let avail_cl = count_avail(ComputeBackendKind::OpenCl);
+            if avail_cl == 0 {
+                bail!("--device opencl:{ord} requested, but OpenCL 1.2+ compute GPU is unavailable on this host")
+            }
+            if ord >= avail_cl {
+                bail!(
+                    "--device opencl:{ord} requested, but only {avail_cl} OpenCL GPU(s) are available on this host"
+                )
+            }
+            Ok(ComputeBackendKind::OpenCl)
+        }
         ComputeDevicePreference::Auto => {
             for candidate in [
                 ComputeBackendKind::AppleMetal,
                 ComputeBackendKind::NvidiaCuda,
                 ComputeBackendKind::AmdMlirHip,
                 ComputeBackendKind::Vulkan,
+                ComputeBackendKind::OpenCl,
                 ComputeBackendKind::CpuSimd,
             ] {
                 if is_avail(candidate) {
@@ -889,6 +990,15 @@ pub enum GpuComputeExecutor {
         weights: VulkanWeightRegion,
         /// Live Vulkan logical device, compute queue, and compiled SPIR-V pipelines (dropped last).
         backend: Box<VulkanComputeBackend>,
+        /// Latched `true` on the first runtime GPU dispatch fallback to CPU.
+        runtime_fallback: AtomicBool,
+    },
+    /// OpenCL 1.2+ Compute GPU (`libOpenCL.so` + Adreno `image2d_t` / GSQ-RCO / TurboQuant).
+    OpenCl {
+        /// Persistent weight buffer + optional Adreno `image2d_t` alias (dropped before `cl_context`).
+        weights: OpenClWeightRegion,
+        /// Live OpenCL context, queue, and JIT-compiled kernels (dropped last).
+        backend: Box<OpenClComputeBackend>,
         /// Latched `true` on the first runtime GPU dispatch fallback to CPU.
         runtime_fallback: AtomicBool,
     },
@@ -1211,6 +1321,71 @@ impl GpuComputeExecutor {
         })
     }
 
+    unsafe fn open_opencl(
+        raw_bytes: &[u8],
+        is_mmap: bool,
+        ordinal: Option<usize>,
+        auto_mode: bool,
+    ) -> Result<Self> {
+        let OpenClProbeStatus::Available { devices } = OpenClComputeBackend::probe() else {
+            bail!("OpenCL 1.2+ GPU unavailable");
+        };
+        let allow_sw = std::env::var("SELFWARE_ALLOW_SOFTWARE_OPENCL")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let chosen = if let Some(ord) = ordinal {
+            devices
+                .iter()
+                .find(|d| d.ordinal == ord)
+                .ok_or_else(|| anyhow::anyhow!("OpenCL device ordinal {ord} not found"))?
+        } else {
+            devices
+                .iter()
+                .find(|d| d.supports_selfware_compute(allow_sw))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "OpenCL runtime present, but no eligible hardware compute GPU found"
+                    )
+                })?
+        };
+        if auto_mode {
+            let need_bytes = (raw_bytes.len() as u64).saturating_add(64 * 1024 * 1024);
+            if chosen.max_mem_alloc_bytes > 0 && chosen.max_mem_alloc_bytes < raw_bytes.len() as u64
+            {
+                bail!(
+                    "OpenCL auto-skip: {} max_mem_alloc ({} MiB) < weights ({} MiB)",
+                    chosen.name,
+                    chosen.max_mem_alloc_bytes / (1024 * 1024),
+                    raw_bytes.len() / (1024 * 1024),
+                );
+            }
+            if chosen.global_mem_bytes > 0 && chosen.global_mem_bytes < need_bytes {
+                bail!(
+                    "OpenCL auto-skip: {} global_mem ({} MiB) < required {} MiB",
+                    chosen.name,
+                    chosen.global_mem_bytes / (1024 * 1024),
+                    need_bytes / (1024 * 1024),
+                );
+            }
+        }
+        let backend = OpenClComputeBackend::open(chosen.ordinal)?;
+        let weights = backend.upload_weights(raw_bytes)?;
+        #[cfg(unix)]
+        if is_mmap && raw_bytes.len() >= 1024 * 1024 {
+            let _ = super::quant_kernels::advise_weight_region_dontneed(
+                raw_bytes.as_ptr(),
+                raw_bytes.len(),
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = is_mmap;
+        Ok(Self::OpenCl {
+            weights,
+            backend: Box::new(backend),
+            runtime_fallback: AtomicBool::new(false),
+        })
+    }
+
     /// Open a GPU compute executor for `raw_bytes` according to `pref`.
     ///
     /// - [`ComputeDevicePreference::Cpu`]: returns `Ok(None)`.
@@ -1286,6 +1461,15 @@ impl GpuComputeExecutor {
                 false,
                 true,
             )?)),
+            ComputeDevicePreference::OpenCl => {
+                Ok(Some(Self::open_opencl(raw_bytes, is_mmap, None, false)?))
+            }
+            ComputeDevicePreference::OpenClOrdinal(ord) => Ok(Some(Self::open_opencl(
+                raw_bytes,
+                is_mmap,
+                Some(ord),
+                false,
+            )?)),
             ComputeDevicePreference::Auto => {
                 match Self::open_metal(raw_bytes, is_mmap) {
                     Ok(exec) => return Ok(Some(exec)),
@@ -1309,6 +1493,10 @@ impl GpuComputeExecutor {
                     Ok(exec) => return Ok(Some(exec)),
                     Err(err) => debug!(error = %err, "auto GPU probe: Vulkan unavailable"),
                 }
+                match Self::open_opencl(raw_bytes, is_mmap, None, true) {
+                    Ok(exec) => return Ok(Some(exec)),
+                    Err(err) => debug!(error = %err, "auto GPU probe: OpenCL unavailable"),
+                }
                 Ok(None)
             }
         }
@@ -1322,6 +1510,7 @@ impl GpuComputeExecutor {
             Self::Cuda { .. } => ComputeBackendKind::NvidiaCuda,
             Self::AmdMlir { .. } => ComputeBackendKind::AmdMlirHip,
             Self::Vulkan { .. } => ComputeBackendKind::Vulkan,
+            Self::OpenCl { .. } => ComputeBackendKind::OpenCl,
         }
     }
 
@@ -1338,6 +1527,9 @@ impl GpuComputeExecutor {
                 runtime_fallback, ..
             }
             | Self::Vulkan {
+                runtime_fallback, ..
+            }
+            | Self::OpenCl {
                 runtime_fallback, ..
             } => runtime_fallback,
         }
@@ -1366,6 +1558,7 @@ impl GpuComputeExecutor {
             Self::Cuda { backend, .. } => &backend.device_info().name,
             Self::AmdMlir { backend, .. } => &backend.device_info().name,
             Self::Vulkan { backend, .. } => &backend.device_info().name,
+            Self::OpenCl { backend, .. } => &backend.device_info().name,
         }
     }
 
@@ -1375,7 +1568,7 @@ impl GpuComputeExecutor {
     pub fn is_zero_copy(&self) -> bool {
         match self {
             Self::Metal { weights, .. } => weights.is_zero_copy(),
-            Self::Cuda { .. } | Self::Vulkan { .. } => false,
+            Self::Cuda { .. } | Self::Vulkan { .. } | Self::OpenCl { .. } => false,
             Self::AmdMlir { weights, .. } => weights.is_zero_copy(),
         }
     }
@@ -1388,6 +1581,7 @@ impl GpuComputeExecutor {
             Self::Cuda { weights, .. } => weights.byte_len(),
             Self::AmdMlir { weights, .. } => weights.byte_len(),
             Self::Vulkan { weights, .. } => weights.byte_len(),
+            Self::OpenCl { weights, .. } => weights.size_bytes(),
         }
     }
 
@@ -1398,6 +1592,7 @@ impl GpuComputeExecutor {
             Self::Metal { .. } => MetalComputeBackend::supports_qtype(qtype),
             Self::Cuda { backend, .. } => backend.supports_qtype(qtype),
             Self::Vulkan { backend, .. } => backend.supports_qtype_for_device(qtype),
+            Self::OpenCl { .. } => OpenClKernelKind::matvec_for_ggml(qtype).is_some(),
             Self::AmdMlir { backend, .. } => match backend.compile_path() {
                 AmdCompilePath::HiprtcRuntimeJit => matches!(
                     qtype,
@@ -1493,6 +1688,13 @@ impl GpuComputeExecutor {
                         .is_some_and(|addr| addr.is_multiple_of(req_align))
             }
             Self::Vulkan { weights, .. } => weights.can_resolve_slice(qtype, byte_offset, byte_len),
+            Self::OpenCl { weights, .. } => {
+                OpenClKernelKind::matvec_for_ggml(qtype).is_some()
+                    && byte_offset
+                        .checked_add(byte_len)
+                        .is_some_and(|end| end <= weights.size_bytes())
+                    && byte_offset <= u32::MAX as usize
+            }
         }
     }
 
@@ -1571,6 +1773,9 @@ impl GpuComputeExecutor {
                     x,
                     out,
                 ),
+                Self::OpenCl {
+                    weights, backend, ..
+                } => backend.matvec_quant(qtype, weights, byte_offset, x, out),
             }
         })();
         if res.is_err() {
@@ -1618,7 +1823,7 @@ impl GpuComputeExecutor {
                 x_batch,
                 out_batch,
             ),
-            Self::Cuda { .. } | Self::AmdMlir { .. } => {
+            Self::Cuda { .. } | Self::AmdMlir { .. } | Self::OpenCl { .. } => {
                 for t in 0..batch_size {
                     let x_t = &x_batch[t * in_cols..(t + 1) * in_cols];
                     let out_t = &mut out_batch[t * out_rows..(t + 1) * out_rows];
@@ -1637,7 +1842,7 @@ impl GpuComputeExecutor {
     /// `gate/up`, MoE experts).
     ///
     /// On Apple Metal and Vulkan, encodes all jobs into a single command buffer
-    /// (deduplicating shared input vectors). On CUDA and AMD HIP, dispatches each job in order.
+    /// (deduplicating shared input vectors). On CUDA, AMD HIP, and OpenCL, dispatches each job in order.
     pub fn matvec_quant_batch(&self, jobs: &mut [GpuMatvecJob<'_>]) -> Result<()> {
         if jobs.is_empty() {
             return Ok(());
@@ -1676,7 +1881,7 @@ impl GpuComputeExecutor {
                     .collect();
                 backend.matvec_quant_batch(weights, &mut vk_jobs)
             }
-            Self::Cuda { .. } | Self::AmdMlir { .. } => {
+            Self::Cuda { .. } | Self::AmdMlir { .. } | Self::OpenCl { .. } => {
                 for job in jobs.iter_mut() {
                     self.matvec_quant(
                         job.qtype,
@@ -1705,7 +1910,10 @@ impl GpuComputeExecutor {
             Self::Metal {
                 weights, backend, ..
             } => Some((backend.as_ref(), weights)),
-            Self::Cuda { .. } | Self::AmdMlir { .. } | Self::Vulkan { .. } => None,
+            Self::Cuda { .. }
+            | Self::AmdMlir { .. }
+            | Self::Vulkan { .. }
+            | Self::OpenCl { .. } => None,
         }
     }
 
@@ -1718,7 +1926,23 @@ impl GpuComputeExecutor {
             Self::Vulkan {
                 weights, backend, ..
             } => Some((backend.as_ref(), weights)),
-            Self::Metal { .. } | Self::Cuda { .. } | Self::AmdMlir { .. } => None,
+            Self::Metal { .. } | Self::Cuda { .. } | Self::AmdMlir { .. } | Self::OpenCl { .. } => {
+                None
+            }
+        }
+    }
+
+    /// Borrow the underlying OpenCL 1.2+ backend and weight region when this
+    /// executor is [`Self::OpenCl`].
+    #[inline]
+    pub fn as_opencl(&self) -> Option<(&OpenClComputeBackend, &OpenClWeightRegion)> {
+        match self {
+            Self::OpenCl {
+                weights, backend, ..
+            } => Some((backend.as_ref(), weights)),
+            Self::Metal { .. } | Self::Cuda { .. } | Self::AmdMlir { .. } | Self::Vulkan { .. } => {
+                None
+            }
         }
     }
 }
@@ -2245,18 +2469,53 @@ pub fn device_kernel_capabilities_for_report(
             compiler_pipeline: report.compiler_pipeline.clone(),
             unified_memory: report.unified_memory,
             simd_width: report.simd_width,
-            supports_int8_dotprod: false,
+            supports_int8_dotprod: report.detail.contains("int8_dot=true"),
             supports_fp16_compute: true,
-            supports_register_fwht: false,
-            supports_flash_attention_2: false,
-            supports_gsq_salient_kv: false,
+            supports_register_fwht: true,
+            supports_flash_attention_2: true,
+            supports_gsq_salient_kv: true,
             supports_turboquant_kv: true,
-            native_compressed_kv_modes: vec![KvPrecision::RotatedQ4K2V, KvPrecision::RotatedQ2_0],
+            native_compressed_kv_modes: vec![
+                KvPrecision::GsqQ4_0,
+                KvPrecision::RotatedQ4_0,
+                KvPrecision::RotatedQ4K2V,
+                KvPrecision::TurboQuantK3V2,
+                KvPrecision::RotatedQ2_0,
+            ],
             kernel_features: vec![
-                "Vulkan-SPIRV-1.3".to_string(),
-                "SubgroupReduce".to_string(),
+                "Vulkan-SPIRV-1.3-SingleCB".to_string(),
+                "SubgroupReduce-R4".to_string(),
                 "MultiToken-T4".to_string(),
-                "TurboQuant-Q2Lloyd".to_string(),
+                "GSQ-RCO-IQ4XS-Q2K-Q4K".to_string(),
+                "GSQ-Q4-Salient".to_string(),
+                "TurboQuant-K4V2/K3V2-QJL/Q2".to_string(),
+            ],
+        },
+        ComputeBackendKind::OpenCl => DeviceKernelCapabilities {
+            backend_kind: report.kind,
+            device_name: report.device_name.clone(),
+            compiler_pipeline: report.compiler_pipeline.clone(),
+            unified_memory: report.unified_memory,
+            simd_width: report.simd_width,
+            supports_int8_dotprod: report.detail.contains("qcom_dot8=true"),
+            supports_fp16_compute: report.detail.contains("fp16=true"),
+            supports_register_fwht: true,
+            supports_flash_attention_2: true,
+            supports_gsq_salient_kv: true,
+            supports_turboquant_kv: true,
+            native_compressed_kv_modes: vec![
+                KvPrecision::GsqQ4_0,
+                KvPrecision::RotatedQ4_0,
+                KvPrecision::RotatedQ4K2V,
+                KvPrecision::TurboQuantK3V2,
+                KvPrecision::RotatedQ2_0,
+            ],
+            kernel_features: vec![
+                "OpenCL-SingleQueue".to_string(),
+                "Adreno-Image2D-TextureCache".to_string(),
+                "GSQ-RCO-IQ4XS-Q2K-Q4K-Q6K".to_string(),
+                "GSQ-Q4-Salient".to_string(),
+                "TurboQuant-K4V2/K3V2-QJL/Q2".to_string(),
             ],
         },
     }

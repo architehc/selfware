@@ -75,6 +75,7 @@ pub mod gguf_preflight;
 pub mod gpu_amd_mlir;
 pub mod gpu_cuda;
 pub mod gpu_metal;
+pub mod gpu_opencl;
 pub mod gpu_vulkan;
 pub mod hardware_probe;
 pub mod iq_lowbit;
@@ -90,6 +91,7 @@ pub mod native_llama;
 pub mod native_server;
 pub mod onnx_loader;
 pub mod quant_kernels;
+pub mod quant_repack;
 pub mod runtime_catalog;
 pub mod strata_client;
 

@@ -422,7 +422,11 @@ class RealDeviceToolExecutionE2ETest {
                 val postBench = client.benchmarkLiveInferenceJson("turboquant_k3v2", 512)
                 val postMem = postBench.optJSONObject("memory_endurance") ?: JSONObject()
                 val minRequiredHits = maxOf(4, neuralProbes.size - 1)
+                val isMxfp4Router = loadReport.verifiedModels.any {
+                    it.quantization.contains("MXFP4")
+                }
                 val variantTag = when {
+                    isV44Router && isMxfp4Router -> "v4.4-awq-rco-mxfp4-pq-chain-multi"
                     isV44Router -> "v4.4-q8l-pq-chain-multi"
                     isPromptlessV4 -> "v4.3-q8l-coding-ux-vis"
                     else -> "v3"

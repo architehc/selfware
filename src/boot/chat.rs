@@ -230,7 +230,8 @@ pub fn onboarding_advisory_timeout(
         crate::engine::ComputeBackendKind::AppleMetal
         | crate::engine::ComputeBackendKind::NvidiaCuda
         | crate::engine::ComputeBackendKind::AmdMlirHip
-        | crate::engine::ComputeBackendKind::Vulkan => std::time::Duration::from_secs(8),
+        | crate::engine::ComputeBackendKind::Vulkan
+        | crate::engine::ComputeBackendKind::OpenCl => std::time::Duration::from_secs(8),
     }
 }
 

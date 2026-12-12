@@ -543,6 +543,8 @@ impl MatrixRef {
                     | GgmlType::Iq4Nl
                     | GgmlType::Iq4Xs
                     | GgmlType::Iq3S
+                    | GgmlType::Mxfp4
+                    | GgmlType::Nvfp4
                     | GgmlType::Iq3Xxs
                     | GgmlType::Iq2Xxs
                     | GgmlType::Iq2Xs

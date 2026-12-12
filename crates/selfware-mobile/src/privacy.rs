@@ -386,6 +386,14 @@ pub const PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS: &[PinnedModelArtifact] = &[
         size_bytes: 215_861_728,
         kv_precision: "Q8_0",
     },
+    PinnedModelArtifact {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+        quant_format: "SELFWARE-V4_4-PROMPTLESS-PQ-CHAIN-MULTI-AWQ-RCO-MXFP4-EMBQ4",
+        url: "https://huggingface.co/unsloth/functiongemma-270m-it",
+        sha256: "07d8c94db9c5753ec87d951b1cfc7c508c3eadd305f228f23892d2f7928a88f6",
+        size_bytes: 195_755_488,
+        kv_precision: "Q8_0",
+    },
 ];
 
 /// Canonical Selfware model identifier for MedGemma 2 4B (E4B).

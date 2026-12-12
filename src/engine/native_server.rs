@@ -61,8 +61,9 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use super::compute_backend::ComputeBackendKind;
-use super::kv_cache::KvCacheStats;
+use super::kv_cache::{KvCacheStats, KvPrecision};
 use super::quant_kernels::CpuIsa;
+use super::quant_repack::QuantRepackMode;
 use super::EngineKind;
 use crate::tool_parser::parse_tool_calls;
 
@@ -1040,6 +1041,7 @@ fn encode_compute_backend(kind: ComputeBackendKind) -> u8 {
         ComputeBackendKind::AmdMlirHip => 2,
         ComputeBackendKind::CpuSimd => 3,
         ComputeBackendKind::Vulkan => 4,
+        ComputeBackendKind::OpenCl => 5,
     }
 }
 
@@ -1050,6 +1052,7 @@ fn decode_compute_backend(raw: u8) -> ComputeBackendKind {
         1 => ComputeBackendKind::NvidiaCuda,
         2 => ComputeBackendKind::AmdMlirHip,
         4 => ComputeBackendKind::Vulkan,
+        5 => ComputeBackendKind::OpenCl,
         _ => ComputeBackendKind::CpuSimd,
     }
 }
@@ -1383,6 +1386,7 @@ struct ServerState {
     live_compute_backend: Arc<AtomicU8>,
     latest_kv_stats: Arc<RwLock<KvCacheStats>>,
     prefix_telemetry: Arc<RwLock<PrefixCacheTelemetry>>,
+    quant_repack: QuantRepackMode,
     job_tx: std_mpsc::SyncSender<InferenceJob>,
 }
 
@@ -1859,6 +1863,75 @@ async fn health_handler(State(state): State<ServerState>) -> impl IntoResponse {
         max_context: state.meta.max_context,
         kv_cache,
         prefix_cache,
+    };
+    (StatusCode::OK, Json(payload))
+}
+
+#[derive(Debug, Serialize)]
+struct RuntimeQuantResponse {
+    status: &'static str,
+    model: String,
+    architecture: String,
+    compute_backend: &'static str,
+    cpu_isa: &'static str,
+    quant_repack_mode: &'static str,
+    supported_weight_formats: &'static [&'static str],
+    kv_precision: &'static str,
+    kv_compression_ratio_vs_f16: f32,
+    turboquant_qjl_active: bool,
+    kv_allocated_bytes: usize,
+    kv_seq_len: usize,
+    kv_swa_saved_bytes: usize,
+    prefix_cache_enabled: bool,
+}
+
+async fn runtime_quant_handler(State(state): State<ServerState>) -> impl IntoResponse {
+    let kv_cache = state
+        .latest_kv_stats
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let prefix_cache = state
+        .prefix_telemetry
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let live_backend = decode_compute_backend(state.live_compute_backend.load(Ordering::Acquire));
+    let ratio = match kv_cache.precision {
+        KvPrecision::F32 => 0.5,
+        KvPrecision::F16 => 1.0,
+        KvPrecision::Q8_0 => 1.88,
+        KvPrecision::GsqQ4_0 => 3.05,
+        KvPrecision::RotatedQ4_0 => 3.56,
+        KvPrecision::RotatedQ4K2V => 4.74,
+        KvPrecision::TurboQuantK3V2 => 5.57,
+        KvPrecision::RotatedQ2_0 => 7.11,
+    };
+    let payload = RuntimeQuantResponse {
+        status: "ok",
+        model: state.meta.model_id.clone(),
+        architecture: state.meta.architecture.clone(),
+        compute_backend: live_backend.as_str(),
+        cpu_isa: state.meta.cpu_isa.label(),
+        quant_repack_mode: state.quant_repack.as_str(),
+        supported_weight_formats: &[
+            "MXFP4",
+            "NVFP4",
+            "GSQ-INT4",
+            "IQ4_XS_RCO",
+            "Q4_K",
+            "Q6_K",
+            "Q4_0",
+            "Q8_0",
+            "Q2_K",
+        ],
+        kv_precision: kv_cache.precision.as_str(),
+        kv_compression_ratio_vs_f16: ratio,
+        turboquant_qjl_active: kv_cache.precision == KvPrecision::TurboQuantK3V2,
+        kv_allocated_bytes: kv_cache.allocated_bytes,
+        kv_seq_len: kv_cache.seq_len,
+        kv_swa_saved_bytes: kv_cache.swa_saved_bytes,
+        prefix_cache_enabled: prefix_cache.enabled,
     };
     (StatusCode::OK, Json(payload))
 }
@@ -2859,6 +2932,8 @@ fn build_sse_stream(
 fn build_router(state: ServerState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
+        .route("/v1/runtime/quant", get(runtime_quant_handler))
+        .route("/runtime/quant", get(runtime_quant_handler))
         .route("/v1/models", get(models_handler))
         .route("/models", get(models_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
@@ -3082,11 +3157,16 @@ pub async fn spawn_native_openai_server_with_config(
         })
         .context("failed to spawn selfware-native-infer worker thread")?;
 
+    let quant_repack = std::env::var("SELFWARE_QUANT_REPACK")
+        .ok()
+        .and_then(|s| QuantRepackMode::parse_cli(&s).ok())
+        .unwrap_or_default();
     let state = ServerState {
         meta: Arc::clone(&meta),
         live_compute_backend: Arc::clone(&live_compute_backend),
         latest_kv_stats,
         prefix_telemetry,
+        quant_repack,
         job_tx: job_tx.clone(),
     };
     let router = build_router(state);

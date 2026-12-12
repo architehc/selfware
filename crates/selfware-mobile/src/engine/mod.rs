@@ -37,6 +37,10 @@ pub mod k_quants;
 pub mod kv_cache;
 
 #[allow(missing_docs, dead_code, unused_imports, rustdoc::all, clippy::all)]
+#[path = "../../../../src/engine/gpu_opencl.rs"]
+pub mod gpu_opencl;
+
+#[allow(missing_docs, dead_code, unused_imports, rustdoc::all, clippy::all)]
 #[path = "../../../../src/engine/gpu_vulkan.rs"]
 pub mod gpu_vulkan;
 
@@ -55,6 +59,10 @@ pub mod native_inkling2;
 #[allow(missing_docs, dead_code, unused_imports, rustdoc::all, clippy::all)]
 #[path = "../../../../src/engine/onnx_loader.rs"]
 pub mod onnx_loader;
+
+#[allow(missing_docs, dead_code, unused_imports, rustdoc::all, clippy::all)]
+#[path = "../../../../src/engine/quant_repack.rs"]
+pub mod quant_repack;
 
 // Includes `gguf_loader`, `quant_kernels`, `gpu_metal`, `compute_backend`,
 // `native_gemma3`, `native_gemma4`, and `native_lfm3` directly from unmodified
@@ -75,6 +83,10 @@ pub use gguf_preflight::{inspect_gguf_file, GgmlType, GgufPreflight};
 pub use gpu_metal::{
     is_gpu_backgrounded, pause_gpu_for_background, resume_gpu_from_background, MetalComputeBackend,
     MetalLifecycleGuard,
+};
+pub use gpu_opencl::{
+    OpenClBuffer, OpenClComputeBackend, OpenClDeviceInfo, OpenClKernelKind, OpenClProbeStatus,
+    OpenClVendorFamily, OpenClWeightRegion,
 };
 #[cfg(unix)]
 pub use gpu_vulkan::{verify_vulkan_backend_cpu_parity, verify_vulkan_backend_cpu_parity_detailed};

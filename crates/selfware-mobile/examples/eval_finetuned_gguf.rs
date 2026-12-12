@@ -188,8 +188,12 @@ fn run_rust_dataset_oracle(paths: &[String]) {
 }
 
 fn run_minimal_capabilities_bench(gguf_path: &PathBuf, bench_jsonl: &str, pin_prefix: bool) {
+    let kv_prec = std::env::var("SELFWARE_KV_PRECISION")
+        .ok()
+        .and_then(|s| KvPrecision::from_cli_str(&s))
+        .unwrap_or(KvPrecision::Q8_0);
     let t_load = Instant::now();
-    let mut engine = NativeGemma3Engine::load_with_kv(gguf_path, 2048, Some(KvPrecision::Q8_0))
+    let mut engine = NativeGemma3Engine::load_with_kv(gguf_path, 2048, Some(kv_prec))
         .expect("load FunctionGemma GGUF into pure-Rust NativeGemma3Engine");
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
@@ -455,9 +459,14 @@ fn run_minimal_capabilities_bench(gguf_path: &PathBuf, bench_jsonl: &str, pin_pr
         );
     }
 
+    let kv_stats = engine.kv_stats();
     let report = json!({
         "gguf_path": gguf_path.display().to_string(),
         "gguf_size_mib": ((std::fs::metadata(gguf_path).map(|m| m.len()).unwrap_or(0) as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0,
+        "compute_backend": engine.compute_backend().as_str(),
+        "kv_precision": format!("{}", kv_stats.precision),
+        "kv_allocated_bytes": kv_stats.allocated_bytes,
+        "kv_compression_ratio_vs_f32": (kv_stats.compression_ratio * 100.0).round() / 100.0,
         "bench_jsonl": bench_jsonl,
         "load_ms": (load_ms * 10.0).round() / 10.0,
         "pin_prefix": pin_prefix,

@@ -428,6 +428,8 @@ pub fn supports_qtype(qtype: GgmlType) -> bool {
             | GgmlType::Iq3Xxs
             | GgmlType::Iq1S
             | GgmlType::Iq1M
+            | GgmlType::Mxfp4
+            | GgmlType::Nvfp4
     )
 }
 
@@ -450,6 +452,7 @@ pub fn supports_fused_multi_token(qtype: GgmlType) -> bool {
             | GgmlType::Iq4Xs
             | GgmlType::Iq3S
             | GgmlType::Ptq1_0
+            | GgmlType::Mxfp4
     )
 }
 
@@ -7067,6 +7070,8 @@ mod imp {
                 (GgmlType::Iq3Xxs, "matvec_iq3_xxs", 64, 4),
                 (GgmlType::Iq1S, "matvec_iq1_s", 64, 4),
                 (GgmlType::Iq1M, "matvec_iq1_m", 64, 4),
+                (GgmlType::Mxfp4, "matvec_mxfp4", 64, 8),
+                (GgmlType::Nvfp4, "matvec_nvfp4", 64, 8),
             ];
 
             let mut matvec_pipelines = HashMap::with_capacity(kernel_specs.len());
@@ -7098,6 +7103,7 @@ mod imp {
                 (GgmlType::Iq4Xs, "matmul_mt_iq4_xs", 128, 4),
                 (GgmlType::Iq3S, "matmul_mt_iq3_s", 128, 4),
                 (GgmlType::Ptq1_0, "matmul_mt_ptq1_0", 128, 4),
+                (GgmlType::Mxfp4, "matmul_mt_mxfp4", 128, 4),
             ];
             let mut multi_token_pipelines = HashMap::with_capacity(mt_specs.len());
             for &(qtype, fn_name, tg_threads, rows_per_tg) in mt_specs {
@@ -8498,6 +8504,33 @@ constant char KVALUES_IQ4NL[16] = {
        1,   13,  25,  38,  53,  69,  89, 113
 };
 
+constant char KVALUES_MXFP4_X2[16] = {
+    0,  1,  2,  3,  4,  6,  8,  12,
+    0, -1, -2, -3, -4, -6, -8, -12
+};
+
+inline float msl_e8m0_to_f32_half(uchar x) {
+    if (x == 255u) return 0.0f;
+    uint bits = (x < 2u) ? (0x00200000u << uint(x)) : ((uint(x) - 1u) << 23);
+    return as_type<float>(bits);
+}
+
+inline float msl_fp8_e4m3_to_f32_half(uchar b) {
+    bool sign = (b & 0x80u) != 0u;
+    uint exp = (b >> 3) & 0x0Fu;
+    uint mant = b & 0x07u;
+    if (exp == 0x0Fu && mant == 0x07u) return 0.0f;
+    float val;
+    if (exp == 0u) {
+        val = float(mant) * (1.0f / 512.0f);
+    } else {
+        int e = int(exp) - 7;
+        val = (1.0f + float(mant) * 0.125f) * as_type<float>(uint(e + 127) << 23);
+    }
+    float half_v = 0.5f * val;
+    return sign ? -half_v : half_v;
+}
+
 inline ushort read_u16(device const uchar* p) {
     return ushort(p[0]) | (ushort(p[1]) << 8);
 }
@@ -8910,6 +8943,122 @@ kernel void matvec_iq4_nl(
         device const uchar* b3 = r3 + boff;
         uchar q3 = b3[2u + j];
         a3 = fma(read_f16(b3), fma(float(KVALUES_IQ4NL[q3 & 0x0fu]), x0, float(KVALUES_IQ4NL[q3 >> 4]) * x1), a3);
+    }
+
+    a0 = simd_sum(a0);
+    a1 = simd_sum(a1);
+    a2 = simd_sum(a2);
+    a3 = simd_sum(a3);
+    if (lane == 0u) {
+        out[row0] = a0;
+        if (row0 + 1u < p.out_rows) out[row0 + 1u] = a1;
+        if (row0 + 2u < p.out_rows) out[row0 + 2u] = a2;
+        if (row0 + 3u < p.out_rows) out[row0 + 3u] = a3;
+    }
+}
+
+// OCP MXFP4 (GGUF ID 39): 32 weights in 17 bytes = 1B E8M0 + 16B FP4 E2M1 nibbles
+kernel void matvec_mxfp4(
+    device const uchar* weights [[buffer(0)]],
+    device const float* x       [[buffer(1)]],
+    device float* out           [[buffer(2)]],
+    constant MatvecParams& p    [[buffer(3)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    const uint row0 = (tg_id * 2u + sg_id) * 4u;
+    if (row0 >= p.out_rows) return;
+
+    device const uchar* base = weights + p.weight_byte_offset;
+    device const uchar* r0 = base + ulong(row0) * p.row_bytes;
+    device const uchar* r1 = (row0 + 1u < p.out_rows) ? (r0 + p.row_bytes) : r0;
+    device const uchar* r2 = (row0 + 2u < p.out_rows) ? (r1 + p.row_bytes) : r0;
+    device const uchar* r3 = (row0 + 3u < p.out_rows) ? (r2 + p.row_bytes) : r0;
+
+    const uint half_id = lane >> 4;
+    const uint j = lane & 15u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (uint b = half_id; b < p.n_blocks; b += 2u) {
+        const ulong boff = ulong(b) * 17ul;
+        const float x0 = x[b * 32u + j];
+        const float x1 = x[b * 32u + 16u + j];
+
+        device const uchar* b0 = r0 + boff;
+        uchar q0 = b0[1u + j];
+        a0 = fma(msl_e8m0_to_f32_half(b0[0]), fma(float(KVALUES_MXFP4_X2[q0 & 0x0fu]), x0, float(KVALUES_MXFP4_X2[q0 >> 4]) * x1), a0);
+
+        device const uchar* b1 = r1 + boff;
+        uchar q1 = b1[1u + j];
+        a1 = fma(msl_e8m0_to_f32_half(b1[0]), fma(float(KVALUES_MXFP4_X2[q1 & 0x0fu]), x0, float(KVALUES_MXFP4_X2[q1 >> 4]) * x1), a1);
+
+        device const uchar* b2 = r2 + boff;
+        uchar q2 = b2[1u + j];
+        a2 = fma(msl_e8m0_to_f32_half(b2[0]), fma(float(KVALUES_MXFP4_X2[q2 & 0x0fu]), x0, float(KVALUES_MXFP4_X2[q2 >> 4]) * x1), a2);
+
+        device const uchar* b3 = r3 + boff;
+        uchar q3 = b3[1u + j];
+        a3 = fma(msl_e8m0_to_f32_half(b3[0]), fma(float(KVALUES_MXFP4_X2[q3 & 0x0fu]), x0, float(KVALUES_MXFP4_X2[q3 >> 4]) * x1), a3);
+    }
+
+    a0 = simd_sum(a0);
+    a1 = simd_sum(a1);
+    a2 = simd_sum(a2);
+    a3 = simd_sum(a3);
+    if (lane == 0u) {
+        out[row0] = a0;
+        if (row0 + 1u < p.out_rows) out[row0 + 1u] = a1;
+        if (row0 + 2u < p.out_rows) out[row0 + 2u] = a2;
+        if (row0 + 3u < p.out_rows) out[row0 + 3u] = a3;
+    }
+}
+
+// NVFP4 (GGUF ID 40): 64 weights in 36 bytes = 4B FP8 E4M3 sub-scales + 32B FP4 E2M1 nibbles
+kernel void matvec_nvfp4(
+    device const uchar* weights [[buffer(0)]],
+    device const float* x       [[buffer(1)]],
+    device float* out           [[buffer(2)]],
+    constant MatvecParams& p    [[buffer(3)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    const uint row0 = (tg_id * 2u + sg_id) * 4u;
+    if (row0 >= p.out_rows) return;
+
+    device const uchar* base = weights + p.weight_byte_offset;
+    device const uchar* r0 = base + ulong(row0) * p.row_bytes;
+    device const uchar* r1 = (row0 + 1u < p.out_rows) ? (r0 + p.row_bytes) : r0;
+    device const uchar* r2 = (row0 + 2u < p.out_rows) ? (r1 + p.row_bytes) : r0;
+    device const uchar* r3 = (row0 + 3u < p.out_rows) ? (r2 + p.row_bytes) : r0;
+
+    const uint sb = lane >> 3;      // 0..3
+    const uint j = lane & 7u;       // 0..7
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (uint b = 0u; b < p.n_blocks; ++b) {
+        const ulong boff = ulong(b) * 36ul;
+        const uint xbase = b * 64u + sb * 16u;
+        const float x0 = x[xbase + j];
+        const float x1 = x[xbase + 8u + j];
+        const uint qoff = 4u + sb * 8u + j;
+
+        device const uchar* b0 = r0 + boff;
+        uchar q0 = b0[qoff];
+        a0 = fma(msl_fp8_e4m3_to_f32_half(b0[sb]), fma(float(KVALUES_MXFP4_X2[q0 & 0x0fu]), x0, float(KVALUES_MXFP4_X2[q0 >> 4]) * x1), a0);
+
+        device const uchar* b1 = r1 + boff;
+        uchar q1 = b1[qoff];
+        a1 = fma(msl_fp8_e4m3_to_f32_half(b1[sb]), fma(float(KVALUES_MXFP4_X2[q1 & 0x0fu]), x0, float(KVALUES_MXFP4_X2[q1 >> 4]) * x1), a1);
+
+        device const uchar* b2 = r2 + boff;
+        uchar q2 = b2[qoff];
+        a2 = fma(msl_fp8_e4m3_to_f32_half(b2[sb]), fma(float(KVALUES_MXFP4_X2[q2 & 0x0fu]), x0, float(KVALUES_MXFP4_X2[q2 >> 4]) * x1), a2);
+
+        device const uchar* b3 = r3 + boff;
+        uchar q3 = b3[qoff];
+        a3 = fma(msl_fp8_e4m3_to_f32_half(b3[sb]), fma(float(KVALUES_MXFP4_X2[q3 & 0x0fu]), x0, float(KVALUES_MXFP4_X2[q3 >> 4]) * x1), a3);
     }
 
     a0 = simd_sum(a0);
@@ -13401,6 +13550,62 @@ kernel void matmul_mt_iq4_nl(
         matmul_mt_iq4_nl_impl<8u>(weights, x, out, p, row, lane);
     } else {
         matmul_mt_iq4_nl_impl<16u>(weights, x, out, p, row, lane);
+    }
+}
+
+template<uint TB>
+inline void matmul_mt_mxfp4_impl(
+    device const uchar* weights,
+    device const float* x,
+    device float* out,
+    constant MatvecMultiTokenParams& p,
+    uint row,
+    uint lane
+) {
+    device const uchar* r0 = weights + p.weight_byte_offset + ulong(row) * p.row_bytes;
+    const uint half_id = lane >> 4;
+    const uint j = lane & 15u;
+    const ulong cols = ulong(p.in_cols);
+
+    float acc[TB];
+    #pragma unroll
+    for (uint t = 0u; t < TB; ++t) acc[t] = 0.0f;
+
+    for (uint b = half_id; b < p.n_blocks; b += 2u) {
+        device const uchar* blk = r0 + ulong(b) * 17ul;
+        const float d_half = msl_e8m0_to_f32_half(blk[0]);
+        const uchar q = blk[1u + j];
+        const float w0 = d_half * float(KVALUES_MXFP4_X2[q & 0x0fu]);
+        const float w1 = d_half * float(KVALUES_MXFP4_X2[q >> 4]);
+        const ulong xoff0 = ulong(b) * 32ul + ulong(j);
+        const ulong xoff1 = xoff0 + 16ul;
+        #pragma unroll
+        for (uint t = 0u; t < TB; ++t) {
+            const uint tb = min(t, p.batch_size - 1u);
+            device const float* xt = x + ulong(tb) * cols;
+            acc[t] = fma(w0, xt[xoff0], fma(w1, xt[xoff1], acc[t]));
+        }
+    }
+    mt_store_row<TB>(acc, out, p, row, lane);
+}
+
+kernel void matmul_mt_mxfp4(
+    device const uchar* weights          [[buffer(0)]],
+    device const float* x                [[buffer(1)]],
+    device float* out                    [[buffer(2)]],
+    constant MatvecMultiTokenParams& p   [[buffer(3)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    const uint row = tg_id * 4u + sg_id;
+    if (row >= p.out_rows) return;
+    if (p.batch_size <= 4u) {
+        matmul_mt_mxfp4_impl<4u>(weights, x, out, p, row, lane);
+    } else if (p.batch_size <= 8u) {
+        matmul_mt_mxfp4_impl<8u>(weights, x, out, p, row, lane);
+    } else {
+        matmul_mt_mxfp4_impl<16u>(weights, x, out, p, row, lane);
     }
 }
 

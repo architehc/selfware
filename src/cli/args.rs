@@ -992,6 +992,10 @@ pub(crate) enum EngineDeviceMode {
     Vulkan,
     /// Force a specific Vulkan GPU device ordinal (`vulkan:<N>`)
     VulkanOrdinal(usize),
+    /// Force pure-Rust OpenCL 1.2+ GPU compute (Adreno `image2d_t` / PowerVR / Mali)
+    OpenCl,
+    /// Force a specific OpenCL GPU device ordinal (`opencl:<N>`)
+    OpenClOrdinal(usize),
 }
 
 impl EngineDeviceMode {
@@ -1008,6 +1012,8 @@ impl EngineDeviceMode {
             }
             Self::Vulkan => crate::engine::ComputeDevicePreference::Vulkan,
             Self::VulkanOrdinal(ord) => crate::engine::ComputeDevicePreference::VulkanOrdinal(ord),
+            Self::OpenCl => crate::engine::ComputeDevicePreference::OpenCl,
+            Self::OpenClOrdinal(ord) => crate::engine::ComputeDevicePreference::OpenClOrdinal(ord),
         }
     }
 
@@ -1024,6 +1030,8 @@ impl EngineDeviceMode {
             }
             crate::engine::ComputeDevicePreference::Vulkan => Self::Vulkan,
             crate::engine::ComputeDevicePreference::VulkanOrdinal(ord) => Self::VulkanOrdinal(ord),
+            crate::engine::ComputeDevicePreference::OpenCl => Self::OpenCl,
+            crate::engine::ComputeDevicePreference::OpenClOrdinal(ord) => Self::OpenClOrdinal(ord),
         }
     }
 }
