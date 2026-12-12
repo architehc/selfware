@@ -1000,6 +1000,7 @@ impl McpServer {
                 let payload = serde_json::json!({
                     "files": listing.files,
                     "total_returned": listing.total_returned,
+                    "omitted_non_utf8": listing.omitted_non_utf8,
                     "truncated": listing.truncated,
                     "max_depth": listing.max_depth,
                     "max_files": listing.max_files,
@@ -1082,6 +1083,27 @@ impl McpServer {
         self.list_project_files_with_limits(8, 10_000).files
     }
 
+    fn discovery_root_refusal_reason(&self, root: &Path) -> Option<&'static str> {
+        if crate::safety::source_context::discovery_root_is_private(root) {
+            return Some("private_root");
+        }
+        let norm_root = crate::safety::checker::normalize_path(root);
+        let probe_denied = if root == self.project_root {
+            self.safety.check_path("__selfware_root_probe__").is_err()
+        } else {
+            self.safety
+                .check_path(&root.join("__selfware_root_probe__").to_string_lossy())
+                .is_err()
+        };
+        if self.safety.is_path_denied(root)
+            || self.safety.is_path_denied(&norm_root)
+            || probe_denied
+        {
+            return Some("denied_root");
+        }
+        None
+    }
+
     fn list_project_files_with_limits(
         &self,
         max_depth: usize,
@@ -1091,81 +1113,128 @@ impl McpServer {
         let mut hit_max_files = false;
         let mut hit_max_depth = false;
         let mut hit_walk_error = false;
+        let mut hit_unsafe_file = false;
+        let mut omitted_non_utf8 = 0usize;
+        let mut hit_non_utf8_dir = false;
+        let root_refusal = self.discovery_root_refusal_reason(&self.project_root);
+        let hit_root_error = root_refusal.is_none()
+            && !std::fs::symlink_metadata(&self.project_root)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
 
-        let walker = walkdir::WalkDir::new(&self.project_root)
-            .max_depth(max_depth.saturating_add(1))
-            .into_iter()
-            .filter_entry(|e| {
-                if e.depth() == 0 {
-                    return !crate::safety::source_context::discovery_root_is_private(e.path());
-                }
-                let name = e.file_name().to_string_lossy();
-                // Skip hidden dirs, target, node_modules, etc.
-                if name.starts_with('.')
-                    || name == "target"
-                    || name == "node_modules"
-                    || name == "__pycache__"
-                    || name == ".git"
-                {
-                    return false;
-                }
-                if let Ok(relative) = e.path().strip_prefix(&self.project_root) {
-                    let rel_str = relative.to_string_lossy();
-                    if self.safety.is_path_denied(relative)
-                        || self.safety.check_path(&rel_str).is_err()
-                    {
+        if root_refusal.is_none() && !hit_root_error {
+            let walker = walkdir::WalkDir::new(&self.project_root)
+                .max_depth(max_depth.saturating_add(1))
+                .into_iter()
+                .filter_entry(|e| {
+                    if e.depth() == 0 {
+                        return true;
+                    }
+                    let raw_name = e.file_name();
+                    if raw_name.as_encoded_bytes().first() == Some(&b'.') {
                         return false;
                     }
-                }
-                true
-            });
-
-        for entry in walker {
-            match entry {
-                Ok(entry) => {
-                    if entry.depth() > max_depth {
-                        let visible_beyond_cap = entry.file_type().is_dir()
-                            || (entry.file_type().is_file()
-                                && crate::safety::source_context::broad_discovery_file_is_safe(
-                                    entry.path(),
-                                ));
-                        if visible_beyond_cap {
-                            hit_max_depth = true;
+                    if let Some(name) = raw_name.to_str() {
+                        // Skip hidden dirs, target, node_modules, etc.
+                        if name.starts_with('.')
+                            || name == "target"
+                            || name == "node_modules"
+                            || name == "__pycache__"
+                            || name == ".git"
+                        {
+                            return false;
                         }
-                        continue;
                     }
-                    if entry.file_type().is_file()
-                        && crate::safety::source_context::broad_discovery_file_is_safe(entry.path())
-                    {
-                        if let Ok(relative) = entry.path().strip_prefix(&self.project_root) {
-                            let rel_str = relative.to_string_lossy();
-                            if !self.safety.is_path_denied(relative)
-                                && self.safety.check_path(&rel_str).is_ok()
-                            {
-                                if files.len() >= max_files {
-                                    hit_max_files = true;
-                                    break;
-                                }
-                                files.push(rel_str.to_string());
+                    if let Ok(relative) = e.path().strip_prefix(&self.project_root) {
+                        if self.safety.is_path_denied(relative) {
+                            return false;
+                        }
+                        if let Some(rel_str) = relative.to_str() {
+                            if self.safety.check_path(rel_str).is_err() {
+                                return false;
                             }
                         }
                     }
-                }
-                Err(_) => {
-                    hit_walk_error = true;
+                    true
+                });
+
+            for entry in walker {
+                match entry {
+                    Ok(entry) => {
+                        if entry.depth() > max_depth {
+                            let visible_beyond_cap = entry.path_is_symlink()
+                                || entry.file_type().is_dir()
+                                || entry.file_type().is_file();
+                            if visible_beyond_cap {
+                                hit_max_depth = true;
+                            }
+                            continue;
+                        }
+                        if entry.depth() > 0 && entry.path_is_symlink() {
+                            hit_unsafe_file = true;
+                            continue;
+                        }
+                        if entry.depth() > 0
+                            && entry.file_type().is_dir()
+                            && entry.file_name().to_str().is_none()
+                        {
+                            hit_non_utf8_dir = true;
+                        }
+                        if entry.file_type().is_file() {
+                            if let Ok(relative) = entry.path().strip_prefix(&self.project_root) {
+                                let Some(rel_str) = relative.to_str() else {
+                                    omitted_non_utf8 = omitted_non_utf8.saturating_add(1);
+                                    continue;
+                                };
+                                if !self.safety.is_path_denied(relative)
+                                    && self.safety.check_path(rel_str).is_ok()
+                                {
+                                    if crate::safety::source_context::broad_discovery_file_is_safe(
+                                        entry.path(),
+                                    ) {
+                                        if files.len() >= max_files {
+                                            hit_max_files = true;
+                                            break;
+                                        }
+                                        files.push(rel_str.to_string());
+                                    } else {
+                                        hit_unsafe_file = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        hit_walk_error = true;
+                    }
                 }
             }
         }
 
+        if hit_non_utf8_dir && omitted_non_utf8 == 0 {
+            omitted_non_utf8 = 1;
+        }
+
         let mut reasons = Vec::new();
+        if let Some(reason) = root_refusal {
+            reasons.push(reason);
+        }
+        if hit_root_error {
+            reasons.push("walk_error");
+        }
         if hit_max_files {
             reasons.push("max_files");
         }
         if hit_max_depth {
             reasons.push("max_depth");
         }
-        if hit_walk_error {
+        if hit_walk_error && !hit_root_error {
             reasons.push("walk_error");
+        }
+        if hit_unsafe_file {
+            reasons.push("unsafe_file");
+        }
+        if omitted_non_utf8 > 0 {
+            reasons.push("invalid_utf8_path");
         }
         let truncated = !reasons.is_empty();
         let stop_reason = if reasons.is_empty() {
@@ -1178,6 +1247,7 @@ impl McpServer {
         ProjectFilesListing {
             files,
             total_returned,
+            omitted_non_utf8,
             truncated,
             max_depth,
             max_files,
@@ -1254,26 +1324,46 @@ impl McpServer {
         tree
     }
 
-    fn is_visible_tree_entry(&self, entry: &std::fs::DirEntry) -> Option<bool> {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || name == "target" || name == "node_modules" {
-            return None;
+    fn classify_tree_entry(&self, entry: &std::fs::DirEntry) -> TreeEntryClass {
+        let raw_name = entry.file_name();
+        if raw_name.as_encoded_bytes().first() == Some(&b'.') {
+            return TreeEntryClass::Ignored;
+        }
+        let Some(name) = raw_name.to_str() else {
+            return TreeEntryClass::NonUtf8;
+        };
+        if name.starts_with('.')
+            || name == "target"
+            || name == "node_modules"
+            || name == "__pycache__"
+        {
+            return TreeEntryClass::Ignored;
         }
         if let Ok(relative) = entry.path().strip_prefix(&self.project_root) {
-            let rel_str = relative.to_string_lossy();
-            if self.safety.is_path_denied(relative) || self.safety.check_path(&rel_str).is_err() {
-                return None;
+            if self.safety.is_path_denied(relative) {
+                return TreeEntryClass::Ignored;
+            }
+            let Some(rel_str) = relative.to_str() else {
+                return TreeEntryClass::NonUtf8;
+            };
+            if self.safety.check_path(rel_str).is_err() {
+                return TreeEntryClass::Ignored;
             }
         }
-        let ft = entry.file_type().ok()?;
+        let Ok(ft) = entry.file_type() else {
+            return TreeEntryClass::UnsafeOrUnreadable;
+        };
+        if ft.is_symlink() {
+            return TreeEntryClass::UnsafeOrUnreadable;
+        }
         if ft.is_dir() {
-            Some(true)
+            TreeEntryClass::Dir
         } else if ft.is_file()
             && crate::safety::source_context::broad_discovery_file_is_safe(&entry.path())
         {
-            Some(false)
+            TreeEntryClass::File
         } else {
-            None
+            TreeEntryClass::UnsafeOrUnreadable
         }
     }
 
@@ -1319,13 +1409,30 @@ impl McpServer {
                     *omitted_capped = true;
                     break;
                 }
-                if let Some(is_dir) = self.is_visible_tree_entry(&entry) {
-                    *omitted = omitted.saturating_add(1);
-                    if *omitted >= max_omitted_scan {
-                        *omitted_capped = true;
+                match self.classify_tree_entry(&entry) {
+                    TreeEntryClass::Ignored => {}
+                    TreeEntryClass::UnsafeOrUnreadable => {
+                        *unreadable_dirs = unreadable_dirs.saturating_add(1);
                     }
-                    if is_dir {
+                    TreeEntryClass::NonUtf8 => {
+                        *omitted = omitted.saturating_add(1);
+                        if *omitted >= max_omitted_scan {
+                            *omitted_capped = true;
+                        }
+                        *unreadable_dirs = unreadable_dirs.saturating_add(1);
+                    }
+                    TreeEntryClass::Dir => {
+                        *omitted = omitted.saturating_add(1);
+                        if *omitted >= max_omitted_scan {
+                            *omitted_capped = true;
+                        }
                         stack.push(entry.path());
+                    }
+                    TreeEntryClass::File => {
+                        *omitted = omitted.saturating_add(1);
+                        if *omitted >= max_omitted_scan {
+                            *omitted_capped = true;
+                        }
                     }
                 }
             }
@@ -1344,8 +1451,15 @@ impl McpServer {
         omitted_capped: &mut bool,
         unreadable_dirs: &mut usize,
     ) -> String {
-        if depth == 0 && crate::safety::source_context::discovery_root_is_private(path) {
-            return String::new();
+        if depth == 0 {
+            if let Some(reason) = self.discovery_root_refusal_reason(path) {
+                let policy = if reason == "private_root" {
+                    "discovery policy"
+                } else {
+                    "safety policy"
+                };
+                return format!("... [truncated: {reason} refused by {policy}]\n");
+            }
         }
         if depth >= max_depth || *remaining == 0 {
             self.count_omitted_tree_entries(
@@ -1361,10 +1475,22 @@ impl McpServer {
         let mut result = String::new();
         let indent = "  ".repeat(depth);
 
-        let dir_name = path
+        let Some(dir_name) = path
             .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.to_string_lossy().to_string());
+            .and_then(|n| n.to_str())
+            .or_else(|| path.to_str())
+        else {
+            if *omitted >= max_omitted_scan {
+                *omitted_capped = true;
+            } else {
+                *omitted = omitted.saturating_add(1);
+                if *omitted >= max_omitted_scan {
+                    *omitted_capped = true;
+                }
+            }
+            *unreadable_dirs = unreadable_dirs.saturating_add(1);
+            return String::new();
+        };
         result.push_str(&format!("{}{}/\n", indent, dir_name));
         *remaining = remaining.saturating_sub(1);
 
@@ -1380,8 +1506,26 @@ impl McpServer {
                 valid_entries.sort_by_key(|e| e.file_name());
 
                 for entry in valid_entries {
-                    let Some(is_dir) = self.is_visible_tree_entry(&entry) else {
-                        continue;
+                    let is_dir = match self.classify_tree_entry(&entry) {
+                        TreeEntryClass::Ignored => continue,
+                        TreeEntryClass::UnsafeOrUnreadable => {
+                            *unreadable_dirs = unreadable_dirs.saturating_add(1);
+                            continue;
+                        }
+                        TreeEntryClass::NonUtf8 => {
+                            if *omitted >= max_omitted_scan {
+                                *omitted_capped = true;
+                            } else {
+                                *omitted = omitted.saturating_add(1);
+                                if *omitted >= max_omitted_scan {
+                                    *omitted_capped = true;
+                                }
+                            }
+                            *unreadable_dirs = unreadable_dirs.saturating_add(1);
+                            continue;
+                        }
+                        TreeEntryClass::Dir => true,
+                        TreeEntryClass::File => false,
                     };
                     if is_dir {
                         result.push_str(&self.build_directory_tree_bounded(
@@ -1404,7 +1548,19 @@ impl McpServer {
                             }
                         }
                     } else {
-                        let name = entry.file_name().to_string_lossy().to_string();
+                        let file_name = entry.file_name();
+                        let Some(name) = file_name.to_str() else {
+                            if *omitted >= max_omitted_scan {
+                                *omitted_capped = true;
+                            } else {
+                                *omitted = omitted.saturating_add(1);
+                                if *omitted >= max_omitted_scan {
+                                    *omitted_capped = true;
+                                }
+                            }
+                            *unreadable_dirs = unreadable_dirs.saturating_add(1);
+                            continue;
+                        };
                         result.push_str(&format!("{}  {}\n", indent, name));
                         *remaining = remaining.saturating_sub(1);
                     }
@@ -1817,10 +1973,20 @@ where
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeEntryClass {
+    Ignored,
+    Dir,
+    File,
+    UnsafeOrUnreadable,
+    NonUtf8,
+}
+
 #[derive(Debug, Clone)]
 struct ProjectFilesListing {
     files: Vec<String>,
     total_returned: usize,
+    omitted_non_utf8: usize,
     truncated: bool,
     max_depth: usize,
     max_files: usize,

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -13,6 +14,119 @@ use super::*;
 
 const DEBUG_LOG_PREVIEW_LINES: usize = 20;
 const RECENT_EVENT_LIMIT: usize = 128;
+
+/// Default maximum `.jsonl` session log files retained in `session_logs/`.
+pub const DEFAULT_MAX_SESSION_LOG_FILES: usize = 200;
+
+/// Default maximum cumulative byte budget (`64 MiB`) across `session_logs/*.jsonl`.
+pub const DEFAULT_MAX_SESSION_LOGS_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(not(test))]
+static SESSION_LOGS_PRUNED_ONCE: std::sync::Once = std::sync::Once::new();
+
+#[cfg(test)]
+static TEST_TEMP_DIRS_SWEPT_ONCE: std::sync::Once = std::sync::Once::new();
+
+/// Prune oldest `.jsonl` files in `dir` so file count stays `<= max_files` and
+/// cumulative size stays `<= max_total_bytes`, never following symlinks or
+/// deleting `protect_file_name`.
+pub fn prune_session_logs_dir(
+    dir: &Path,
+    max_files: usize,
+    max_total_bytes: u64,
+    protect_file_name: Option<&str>,
+) -> (usize, u64) {
+    crate::safety::audit::prune_audit_logs_dir(dir, max_files, max_total_bytes, protect_file_name)
+}
+
+#[cfg(test)]
+const TEST_TEMP_DIR_PREFIXES: &[&str] = &[
+    "selfware-test-session-logs-",
+    "selfware-test-audit-",
+    "selfware-test-state-",
+    "selfware-test-learning-",
+];
+
+#[cfg(all(test, unix))]
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` delivers no signal and only probes whether `pid` exists.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        true
+    } else {
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
+#[cfg(all(test, not(unix)))]
+fn pid_is_alive(pid: u32) -> bool {
+    // Fail safe when `kill(pid, 0)` is unavailable: assume any non-zero PID may
+    // still belong to a live parallel test runner rather than sweeping its temp dir.
+    pid > 0
+}
+
+#[cfg(test)]
+fn extract_test_temp_dir_pid(name: &str) -> Option<u32> {
+    if let Some(prefix) = TEST_TEMP_DIR_PREFIXES
+        .iter()
+        .copied()
+        .find(|p| name.starts_with(p))
+    {
+        let suffix = &name[prefix.len()..];
+        return suffix
+            .split(['-', '_'])
+            .find_map(|tok| tok.parse::<u32>().ok().filter(|&p| p > 0));
+    }
+    if let Some(rest) = name.strip_prefix("selfware-test-") {
+        let first = rest.split(['-', '_']).next()?;
+        return first.parse::<u32>().ok().filter(|&p| p > 0);
+    }
+    None
+}
+
+#[cfg(test)]
+fn should_sweep_test_temp_dir(name: &str, my_pid: u32, is_older_than_cutoff: bool) -> bool {
+    if !is_older_than_cutoff {
+        return false;
+    }
+    let Some(pid) = extract_test_temp_dir_pid(name) else {
+        return false;
+    };
+    if pid == my_pid || pid_is_alive(pid) {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+fn sweep_stale_test_temp_dirs_once() {
+    TEST_TEMP_DIRS_SWEPT_ONCE.call_once(|| {
+        let temp_root = std::env::temp_dir();
+        let Ok(entries) = std::fs::read_dir(&temp_root) else {
+            return;
+        };
+        let my_pid = std::process::id();
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(3600))
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let is_older = meta.modified().map(|m| m < cutoff).unwrap_or(false);
+            if meta.file_type().is_dir() && should_sweep_test_temp_dir(name, my_pid, is_older) {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    });
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -92,6 +206,7 @@ pub struct SessionLogger {
     session_id: String,
     path: PathBuf,
     recent: Arc<Mutex<VecDeque<SessionLogEvent>>>,
+    dropped_events: Arc<AtomicUsize>,
 }
 
 impl SessionLogger {
@@ -103,24 +218,37 @@ impl SessionLogger {
     async fn default_dir() -> Option<PathBuf> {
         #[cfg(test)]
         {
+            sweep_stale_test_temp_dirs_once();
             Some(
                 std::env::temp_dir()
-                    .join(format!("selfware-test-session-logs-{}", std::process::id())),
+                    .join(format!("selfware-test-{}-session-logs", std::process::id())),
             )
         }
         #[cfg(not(test))]
         {
-            let dir = dirs::data_local_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("selfware")
-                .join("session_logs");
+            let dir = Self::production_session_logs_dir()
+                .unwrap_or_else(|| PathBuf::from(".").join("selfware").join("session_logs"));
 
             tokio::fs::create_dir_all(&dir).await.unwrap_or_else(|e| {
                 warn!("Failed to create session log directory {:?}: {}", dir, e);
             });
 
+            let prune_dir = dir.clone();
+            SESSION_LOGS_PRUNED_ONCE.call_once(|| {
+                let _ = prune_session_logs_dir(
+                    &prune_dir,
+                    DEFAULT_MAX_SESSION_LOG_FILES,
+                    DEFAULT_MAX_SESSION_LOGS_TOTAL_BYTES,
+                    None,
+                );
+            });
+
             Some(dir)
         }
+    }
+
+    pub fn production_session_logs_dir() -> Option<PathBuf> {
+        dirs::data_local_dir().map(|d| d.join("selfware").join("session_logs"))
     }
 
     async fn new_in(session_id: &str, dir: PathBuf) -> Option<Self> {
@@ -129,10 +257,13 @@ impl SessionLogger {
         let path = dir.join(format!("{}.jsonl", session_id));
         let (tx, rx) = mpsc::unbounded_channel();
         let recent = Arc::new(Mutex::new(VecDeque::with_capacity(RECENT_EVENT_LIMIT)));
+        let dropped_events = Arc::new(AtomicUsize::new(0));
 
         let writer_path = path.clone();
+        let writer_recent = Arc::clone(&recent);
+        let writer_dropped = Arc::clone(&dropped_events);
         tokio::spawn(async move {
-            Self::writer_loop(rx, writer_path).await;
+            Self::writer_loop(rx, writer_path, writer_recent, writer_dropped).await;
         });
 
         info!("Session execution logging enabled at {:?}", path);
@@ -142,6 +273,7 @@ impl SessionLogger {
             session_id: session_id.to_string(),
             path,
             recent,
+            dropped_events,
         })
     }
 
@@ -151,6 +283,11 @@ impl SessionLogger {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Number of session-log events that failed to serialize, write, or flush.
+    pub fn write_failures(&self) -> usize {
+        self.dropped_events.load(Ordering::SeqCst)
     }
 
     pub fn recent_events(&self, limit: usize) -> Vec<SessionLogEvent> {
@@ -205,16 +342,26 @@ impl SessionLogger {
         // tool `result` (e.g. reading a .env file, or a subprocess echoing
         // an Authorization header) would otherwise be persisted raw.
         redact_session_log_event(&mut event);
+        let prior_failures = self.write_failures();
+        apply_dropped_events_to_session_end(&mut event, prior_failures);
         if let Ok(mut recent) = self.recent.lock() {
             if recent.len() == RECENT_EVENT_LIMIT {
                 recent.pop_front();
             }
             recent.push_back(event.clone());
         }
-        let _ = self.tx.send(event);
+        if self.tx.send(event).is_err() {
+            let total_dropped = self.dropped_events.fetch_add(1, Ordering::SeqCst) + 1;
+            mark_recent_session_end_failed(&self.recent, total_dropped);
+        }
     }
 
-    async fn writer_loop(mut rx: mpsc::UnboundedReceiver<SessionLogEvent>, path: PathBuf) {
+    async fn writer_loop(
+        mut rx: mpsc::UnboundedReceiver<SessionLogEvent>,
+        path: PathBuf,
+        recent: Arc<Mutex<VecDeque<SessionLogEvent>>>,
+        dropped_events: Arc<AtomicUsize>,
+    ) {
         use tokio::io::AsyncWriteExt;
 
         let mut open_options = tokio::fs::OpenOptions::new();
@@ -226,23 +373,102 @@ impl SessionLogger {
             Ok(file) => file,
             Err(e) => {
                 warn!("Failed to open session log {:?}: {}", path, e);
+                rx.close();
+                let mut total_dropped = dropped_events.fetch_add(1, Ordering::SeqCst) + 1;
+                while rx.recv().await.is_some() {
+                    total_dropped = dropped_events.fetch_add(1, Ordering::SeqCst) + 1;
+                }
+                mark_recent_session_end_failed(&recent, total_dropped);
                 return;
             }
         };
 
-        while let Some(event) = rx.recv().await {
+        while let Some(mut event) = rx.recv().await {
+            if event.event_type == SessionEventType::SessionEnd {
+                if let Err(e) = file.flush().await {
+                    warn!(
+                        "Failed to flush session log {:?} before SessionEnd: {}",
+                        path, e
+                    );
+                    dropped_events.fetch_add(1, Ordering::SeqCst);
+                }
+                let dropped = dropped_events.load(Ordering::SeqCst);
+                if dropped > 0 {
+                    apply_dropped_events_to_session_end(&mut event, dropped);
+                    mark_recent_session_end_failed(&recent, dropped);
+                }
+            }
+            let is_session_end = event.event_type == SessionEventType::SessionEnd;
             match serde_json::to_vec(&event) {
                 Ok(mut line) => {
                     line.push(b'\n');
                     if let Err(e) = file.write_all(&line).await {
                         warn!("Failed to write session log event to {:?}: {}", path, e);
+                        let total = dropped_events.fetch_add(1, Ordering::SeqCst) + 1;
+                        mark_recent_session_end_failed(&recent, total);
+                    } else if is_session_end {
+                        if let Err(e) = file.flush().await {
+                            warn!(
+                                "Failed to flush session log {:?} after SessionEnd: {}",
+                                path, e
+                            );
+                            let total = dropped_events.fetch_add(1, Ordering::SeqCst) + 1;
+                            mark_recent_session_end_failed(&recent, total);
+                        }
                     }
                 }
-                Err(e) => warn!("Failed to serialize session log event: {}", e),
+                Err(e) => {
+                    warn!("Failed to serialize session log event: {}", e);
+                    let total = dropped_events.fetch_add(1, Ordering::SeqCst) + 1;
+                    mark_recent_session_end_failed(&recent, total);
+                }
             }
         }
 
+        if let Err(e) = file.flush().await {
+            warn!("Failed to flush session log {:?} on shutdown: {}", path, e);
+            let total = dropped_events.fetch_add(1, Ordering::SeqCst) + 1;
+            mark_recent_session_end_failed(&recent, total);
+        }
+
         debug!("Session log writer exited for {:?}", path);
+    }
+}
+
+fn apply_dropped_events_to_session_end(event: &mut SessionLogEvent, dropped: usize) {
+    if event.event_type != SessionEventType::SessionEnd || dropped == 0 {
+        return;
+    }
+    event.success = Some(false);
+    match event.details.as_mut() {
+        Some(serde_json::Value::Object(map)) => {
+            map.insert("dropped_log_events".to_string(), json!(dropped));
+        }
+        Some(existing) => {
+            let prev = existing.take();
+            event.details = Some(json!({
+                "previous_details": prev,
+                "dropped_log_events": dropped,
+            }));
+        }
+        None => {
+            event.details = Some(json!({
+                "dropped_log_events": dropped,
+            }));
+        }
+    }
+}
+
+fn mark_recent_session_end_failed(recent: &Arc<Mutex<VecDeque<SessionLogEvent>>>, dropped: usize) {
+    if dropped == 0 {
+        return;
+    }
+    if let Ok(mut guard) = recent.lock() {
+        for ev in guard.iter_mut().rev() {
+            if ev.event_type == SessionEventType::SessionEnd {
+                apply_dropped_events_to_session_end(ev, dropped);
+            }
+        }
     }
 }
 
@@ -896,6 +1122,7 @@ impl Drop for Agent {
         }
         if let Some(logger) = &self.session_logger {
             let process_inventory = crate::tools::process::try_process_inventory(5);
+            let dropped = logger.write_failures();
             logger.log(SessionLogEvent {
                 timestamp: Utc::now(),
                 session_id: String::new(),
@@ -908,7 +1135,7 @@ impl Drop for Agent {
                 input: None,
                 arguments: None,
                 result: None,
-                success: Some(true),
+                success: Some(dropped == 0),
                 duration_ms: None,
                 details: Some(json!({
                     "message_count": self.messages.len(),

@@ -143,14 +143,30 @@ impl BrowserTaskExecutor {
     /// The `screenshot_dir` is the root directory where per-task screenshot
     /// subdirectories will be created.
     pub fn new(screenshot_dir: PathBuf) -> anyhow::Result<Self> {
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&screenshot_dir)?;
         std::fs::create_dir_all(&screenshot_dir)?;
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&screenshot_dir)?;
         Ok(Self { screenshot_dir })
     }
 
     /// Execute one task in a fresh browser session and return its trace.
     pub async fn execute(&self, task: &WebTask) -> InteractionTrace {
         let task_screenshot_dir = self.screenshot_dir.join(&task.id);
-        let _ = std::fs::create_dir_all(&task_screenshot_dir);
+        if let Err(e) =
+            crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&task_screenshot_dir)
+                .and_then(|()| {
+                    std::fs::create_dir_all(&task_screenshot_dir)?;
+                    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(
+                        &task_screenshot_dir,
+                    )
+                })
+        {
+            return InteractionRecorder::new(&task.id, &task.name, task_screenshot_dir).finish(
+                TaskOutcome::Error {
+                    message: format!("Invalid screenshot directory: {e}"),
+                },
+            );
+        }
 
         let mut recorder = InteractionRecorder::new(&task.id, &task.name, task_screenshot_dir);
 
@@ -410,3 +426,22 @@ async fn evaluate_criterion_browser(criterion: &SuccessCriterion, tool: &PageCon
 #[cfg(test)]
 #[path = "../../../tests/unit/bench_harness/computer_control/browser_executor/browser_executor_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod symlink_safety_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn browser_task_executor_new_rejects_symlink_dir_and_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside_dir = tmp.path().join("outside_dir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let sym_dir = tmp.path().join("sym_dir");
+        symlink(&outside_dir, &sym_dir).unwrap();
+
+        assert!(BrowserTaskExecutor::new(sym_dir.clone()).is_err());
+        assert!(BrowserTaskExecutor::new(sym_dir.join("screenshots")).is_err());
+        assert!(!outside_dir.join("screenshots").exists());
+    }
+}

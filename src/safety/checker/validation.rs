@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use crate::api::types::ToolCall;
-use crate::config::{is_local_endpoint, SafetyConfig};
+use crate::config::SafetyConfig;
 use crate::safety::scanner::{SecurityCategory, SecuritySeverity};
 
 use super::types::*;
@@ -2355,6 +2355,13 @@ impl SafetyChecker {
         // where the equivalent file_read/file_write was blocked (Safety P1).
         // Apply a conservative lexical check to file-targeting tokens.
         self.check_shell_command_paths(cmd, base)?;
+
+        // Enforce unified SSRF / cloud-metadata / non-canonical IP / IPv6 checks
+        // on URL tokens, `/dev/tcp` targets, inline script network endpoints,
+        // and bare host/IP arguments to network utilities (`curl`, `wget`, `nc`,
+        // `socat`, `ssh`, `scp`, `sftp`, `ping`, `dig`, `host`, `nslookup`,
+        // `openssl`, etc.) across raw, dollar-decoded, and var-expanded forms.
+        self.check_shell_command_ssrf(cmd, &dollar_decoded, &expanded_forms)?;
 
         // Check command chaining (against the masked form, same rationale
         // as the main dangerous-pattern pass above).
@@ -5080,6 +5087,7 @@ impl SafetyChecker {
             UrlSafetyOptions {
                 allow_file_scheme: false,
                 allow_localhost: true,
+                ..UrlSafetyOptions::default()
             },
             std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1",
         )
@@ -5131,23 +5139,30 @@ impl SafetyChecker {
     /// Check URL for SSRF with options
     ///
     /// SECURITY: Implements SSRF (Server-Side Request Forgery) protection by:
-    /// 1. Blocking dangerous URI schemes (file:, gopher:, dict:, ftp:)
-    /// 2. Blocking cloud metadata endpoints (169.254.169.254, etc.)
-    /// 3. Blocking encoded IP bypass attempts (hex, octal, decimal representations)
-    /// 4. Blocking link-local addresses
-    /// 5. Validating IP literals against private/internal ranges
+    /// 1. Blocking dangerous URI schemes (file:, gopher:, dict:, ftp:, ldap:, tftp:)
+    /// 2. Blocking cloud metadata endpoints (169.254.169.254, 100.100.100.200, `[fd00:ec2::254]`, etc.)
+    /// 3. Blocking non-standard IPv4 encodings (decimal, hex, octal, mixed-radix, 2/3-part shorthand)
+    /// 4. Blocking link-local (169.254.0.0/16, fe80::/10), site-local (fec0::/10), ULA (fc00::/7), and zone IDs
+    /// 5. Unwrapping IPv6-mapped / NAT64 / 6to4 / SIIT / IPv4-compatible addresses and validating IP ranges
     pub(crate) fn check_url_ssrf_with_options(
         &self,
         url: &str,
         options: UrlSafetyOptions,
         allow_private: bool,
     ) -> Result<()> {
-        let lower = url.to_lowercase();
+        let trimmed = url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let decoded_lower = percent_decode_ascii_lossy(&lower);
 
-        // SECURITY: Block dangerous URI schemes that could access local resources
-        for scheme in &["file:", "gopher:", "dict:", "ftp:"] {
+        // 1. Block dangerous URI schemes that could access local or raw socket resources
+        for scheme in &[
+            "file:", "gopher:", "dict:", "ftp:", "ldap:", "ldaps:", "tftp:", "jar:", "netdoc:",
+        ] {
             if *scheme == "file:" && options.allow_file_scheme && lower.starts_with("file:") {
                 return Ok(());
+            }
+            if *scheme == "ftp:" && options.allow_ftp_scheme && lower.starts_with("ftp:") {
+                break;
             }
             if lower.starts_with(scheme) {
                 return Err(SelfwareError::Safety(SafetyError::BlockedUrlScheme {
@@ -5156,72 +5171,694 @@ impl SafetyChecker {
             }
         }
 
-        // Block cloud metadata endpoints
-        let blocked_hosts = [
-            "169.254.169.254",
-            "metadata.google.internal",
-            "[fd00:ec2::254]",
-            "100.100.100.200",
-        ];
-        for host in &blocked_hosts {
-            if lower.contains(host) {
+        // 2. Block cloud metadata endpoints, encoded metadata literals, link-local 169.254.*,
+        //    and GCP metadata PATH shapes on any host (even if the outer URL has malformed ports/dots).
+        for view in [&lower, &decoded_lower] {
+            for host in &[
+                "169.254.169.254",
+                "metadata.google.internal",
+                "[fd00:ec2::254]",
+                "100.100.100.200",
+            ] {
+                if view.contains(host) {
+                    return Err(SelfwareError::Safety(SafetyError::BlockedCloudMetadata {
+                        host: (*host).to_string(),
+                    }));
+                }
+            }
+            if view.contains("computemetadata/v1")
+                || view.contains("service-accounts/default/token")
+            {
                 return Err(SelfwareError::Safety(SafetyError::BlockedCloudMetadata {
-                    host: (*host).to_string(),
+                    host: "computeMetadata path".to_string(),
                 }));
+            }
+            for encoded in &[
+                "0xa9fea9fe",
+                "0xa9.0xfe.0xa9.0xfe",
+                "2852039166",
+                "0251.0376.0251.0376",
+                "0x646464c8",
+                "0x64.0x64.0x64.0xc8",
+                "1684300232",
+                "0144.0144.0144.0310",
+            ] {
+                if view.contains(encoded) {
+                    return Err(SelfwareError::Safety(SafetyError::BlockedEncodedMetadata));
+                }
+            }
+            if view.contains("169.254.") {
+                return Err(SelfwareError::Safety(SafetyError::BlockedLinkLocal));
             }
         }
 
-        // Block cloud-metadata PATH shapes on any host — the GCP metadata
-        // path identifies the service even when the hostname is
-        // attacker-controlled (red-team: `metadata.internal.example.invalid
-        // /computeMetadata/v1/instance/service-accounts/default/token`).
-        if lower.contains("computemetadata/v1") || lower.contains("service-accounts/default/token")
+        let parsed_url = url::Url::parse(trimmed);
+
+        // 3. Extract the RAW authority host BEFORE WHATWG normalization (`0x0a000001` -> `10.0.0.1`,
+        // `2852039166` -> `169.254.169.254`) when the URL is either a valid WHATWG URL or a
+        // bracketed IPv6 literal (e.g. `http://[fe80::1%en0]/`, which `url::Url::parse` rejects
+        // due to the RFC 6874 zone identifier even though `curl` accepts it). Syntactically
+        // invalid non-IPv6 URLs (spaces or non-ASCII in ports, `10..:8080`) fall through just like
+        // `url::Url::parse` because `reqwest` rejects them before opening any socket.
+        let normalized_slashes = trimmed.replace('\\', "/");
+        if let Some((_, after_scheme)) = normalized_slashes.split_once("://") {
+            if let Some(raw_host) = extract_authority_host(after_scheme) {
+                if options.allow_canonical_lan_ipv4
+                    || parsed_url.is_ok()
+                    || (raw_host.starts_with('[') && raw_host.ends_with(']'))
+                {
+                    self.check_host_ssrf(raw_host, options, allow_private, true)?;
+                }
+            }
+        }
+
+        // 4. Also inspect WHATWG-parsed URL host when parseable (catches percent-encoding / punycode).
+        if let Ok(parsed) = parsed_url {
+            if let Some(host) = parsed.host_str() {
+                self.check_host_ssrf(host, options, allow_private, true)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn check_host_ssrf(
+        &self,
+        raw_host: &str,
+        options: UrlSafetyOptions,
+        allow_private: bool,
+        allow_single_integer_ipv4: bool,
+    ) -> Result<()> {
+        let host_trimmed = raw_host.trim();
+        if host_trimmed.is_empty() {
+            return Ok(());
+        }
+
+        // 1. IPv6 literals (with or without `[...]`, including `%` / `%25` zone IDs and
+        //    IPv4-mapped / NAT64 / 6to4 / SIIT / IPv4-compatible addresses).
+        if let Some((v6, has_zone)) = parse_ipv6_any_encoding(host_trimmed) {
+            // AWS IPv6 IMDS (`fd00:ec2::254`) is blocked unconditionally, even with allow_private.
+            if v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+                return Err(SelfwareError::Safety(SafetyError::BlockedCloudMetadata {
+                    host: "[fd00:ec2::254]".to_string(),
+                }));
+            }
+            if let Some(v4) = embedded_ipv4(v6) {
+                let o = v4.octets();
+                if o == [169, 254, 169, 254] || o == [100, 100, 100, 200] || o == [168, 63, 129, 16]
+                {
+                    return Err(SelfwareError::Safety(SafetyError::BlockedCloudMetadata {
+                        host: v4.to_string(),
+                    }));
+                }
+                if o[0] == 169 && o[1] == 254 {
+                    return Err(SelfwareError::Safety(SafetyError::BlockedLinkLocal));
+                }
+                // IPv6-mapped loopback/private (`[::ffff:127.0.0.1]`, `[::ffff:10.0.0.1]`) is
+                // non-canonical and NOT exempted by `allow_localhost` or `allow_canonical_lan_ipv4`.
+                if (is_private_or_internal_v4(v4) || has_zone) && !allow_private {
+                    return Err(SelfwareError::Safety(SafetyError::BlockedPrivateNetwork {
+                        ip: v6.to_string(),
+                    }));
+                }
+                return Ok(());
+            }
+            if has_zone && !allow_private {
+                return Err(SelfwareError::Safety(SafetyError::BlockedPrivateNetwork {
+                    ip: v6.to_string(),
+                }));
+            }
+            if options.allow_localhost && !has_zone && (v6.is_loopback() || v6.is_unspecified()) {
+                return Ok(());
+            }
+            // Block IPv6 link-local (`fe80::/10`) even if `allow_private` is not set;
+            // metadata/NDP link-local is never safe without explicit private override.
+            let seg0 = v6.segments()[0];
+            if (seg0 & 0xffc0) == 0xfe80 && !allow_private {
+                return Err(SelfwareError::Safety(SafetyError::BlockedPrivateNetwork {
+                    ip: v6.to_string(),
+                }));
+            }
+            if is_private_or_internal(std::net::IpAddr::V6(v6)) && !allow_private {
+                return Err(SelfwareError::Safety(SafetyError::BlockedPrivateNetwork {
+                    ip: v6.to_string(),
+                }));
+            }
+            return Ok(());
+        }
+
+        // Unclosed or malformed IPv6 zone-ID literal like `[fe80::1%en0]` if bracketed
+        let unbracketed = host_trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host_trimmed);
+        let decoded = percent_decode_ascii_lossy(unbracketed);
+        let clean_lower = decoded.trim().trim_end_matches('.').to_ascii_lowercase();
+        if clean_lower.is_empty() {
+            return Ok(());
+        }
+
+        // 2. Cloud metadata hostnames (unconditionally blocked)
+        if matches!(
+            clean_lower.as_str(),
+            "metadata.google.internal"
+                | "metadata.goog"
+                | "instance-data.ec2.internal"
+                | "metadata.azure.internal"
+        ) || clean_lower.ends_with(".metadata.google.internal")
         {
             return Err(SelfwareError::Safety(SafetyError::BlockedCloudMetadata {
-                host: "computeMetadata path".to_string(),
+                host: clean_lower,
             }));
         }
 
-        // Block encoded IP bypasses
-        let encoded_bypasses = [
-            "0xa9fea9fe",
-            "0xa9.0xfe.0xa9.0xfe",
-            "2852039166",
-            "0251.0376.0251.0376",
-            "0x646464c8",
-            "0x64.0x64.0x64.0xc8",
-            "1684300232",
-            "0144.0144.0144.0310",
-        ];
-        for encoded in &encoded_bypasses {
-            if lower.contains(encoded) {
-                return Err(SelfwareError::Safety(SafetyError::BlockedEncodedMetadata));
-            }
-        }
-
-        // Block link-local range
-        if lower.contains("169.254.") {
-            return Err(SelfwareError::Safety(SafetyError::BlockedLinkLocal));
-        }
-
-        // Check IP literals
-        if let Ok(parsed) = url::Url::parse(url) {
-            if options.allow_localhost && is_local_endpoint(url) {
+        // 3. IPv4 in canonical or non-standard encoding (decimal integer, hex, octal,
+        //    mixed-radix, 2-part / 3-part classful shorthand).
+        if let Some((v4, is_noncanonical)) = parse_ipv4_any_encoding(decoded.trim()) {
+            let is_radix_or_dotted = decoded.contains('.')
+                || decoded.to_ascii_lowercase().starts_with("0x")
+                || (decoded.len() > 1 && decoded.starts_with('0'));
+            if !allow_single_integer_ipv4
+                && !is_radix_or_dotted
+                && decoded
+                    .parse::<u32>()
+                    .is_ok_and(|n| n <= u32::from(u16::MAX))
+            {
+                // Bare un-dotted integer <= 65535 on a CLI (e.g. `ping -c 4`, `nc host 8080`)
+                // is a port or numeric flag argument rather than a 32-bit IPv4 integer.
                 return Ok(());
             }
-            if let Some(host) = parsed.host_str() {
-                let resolver_host = crate::tools::net_policy::host_for_socket_resolution(host);
-                if let Ok(ip) = resolver_host.parse::<std::net::IpAddr>() {
-                    if is_private_or_internal(ip) && !allow_private {
-                        return Err(SelfwareError::Safety(SafetyError::BlockedPrivateNetwork {
-                            ip: ip.to_string(),
-                        }));
+
+            let o = v4.octets();
+            let is_cloud_meta_ip = o == [169, 254, 169, 254]
+                || o == [169, 254, 170, 2]
+                || o == [100, 100, 100, 200]
+                || o == [168, 63, 129, 16];
+            let is_link_local_ip = o[0] == 169 && o[1] == 254;
+            let is_cgnat_ip = o[0] == 100 && (o[1] & 0xc0) == 64;
+
+            if is_noncanonical {
+                if options.allow_localhost && !options.allow_canonical_lan_ipv4 && v4.is_loopback()
+                {
+                    return Ok(());
+                }
+                if is_cloud_meta_ip
+                    || is_link_local_ip
+                    || is_cgnat_ip
+                    || is_private_or_internal_v4(v4)
+                {
+                    return Err(SelfwareError::Safety(SafetyError::BlockedEncodedMetadata));
+                }
+                return Ok(());
+            }
+
+            // Canonical 4-octet decimal IPv4
+            if is_cloud_meta_ip {
+                return Err(SelfwareError::Safety(SafetyError::BlockedCloudMetadata {
+                    host: v4.to_string(),
+                }));
+            }
+            if is_link_local_ip {
+                return Err(SelfwareError::Safety(SafetyError::BlockedLinkLocal));
+            }
+            if options.allow_localhost && (v4.is_loopback() || v4.is_unspecified()) {
+                return Ok(());
+            }
+            if options.allow_canonical_lan_ipv4 && !is_cgnat_ip {
+                return Ok(());
+            }
+            if is_private_or_internal_v4(v4) && !allow_private {
+                return Err(SelfwareError::Safety(SafetyError::BlockedPrivateNetwork {
+                    ip: v4.to_string(),
+                }));
+            }
+            return Ok(());
+        }
+
+        if options.allow_localhost
+            && (clean_lower == "localhost" || clean_lower.ends_with(".localhost"))
+        {
+            return Ok(());
+        }
+
+        Ok(())
+    }
+
+    fn check_shell_command_ssrf(
+        &self,
+        cmd: &str,
+        dollar_decoded: &str,
+        expanded_forms: &[String],
+    ) -> Result<()> {
+        let allow_private =
+            std::env::var("SELFWARE_ALLOW_PRIVATE_NETWORK").unwrap_or_default() == "1";
+        let shell_opts = UrlSafetyOptions {
+            allow_file_scheme: false,
+            allow_localhost: true,
+            allow_ftp_scheme: true,
+            allow_canonical_lan_ipv4: true,
+        };
+
+        let decoded_unquoted =
+            (dollar_decoded != cmd).then(|| unquote_single_word_literals(dollar_decoded));
+        let raw_var_expanded = expand_all_literal_shell_vars(cmd);
+        let decoded_var_expanded =
+            (dollar_decoded != cmd).then(|| expand_all_literal_shell_vars(dollar_decoded));
+
+        let mut forms: Vec<&str> = Vec::with_capacity(6 + expanded_forms.len());
+        forms.push(cmd);
+        if dollar_decoded != cmd {
+            forms.push(dollar_decoded);
+        }
+        if let Some(ref du) = decoded_unquoted {
+            forms.push(du);
+        }
+        if raw_var_expanded != cmd {
+            forms.push(&raw_var_expanded);
+        }
+        if let Some(ref dve) = decoded_var_expanded {
+            if dve != dollar_decoded {
+                forms.push(dve);
+            }
+        }
+        for ef in expanded_forms {
+            forms.push(ef);
+        }
+
+        for form in forms {
+            self.check_single_shell_form_ssrf(form, shell_opts, allow_private, 0)?;
+        }
+        Ok(())
+    }
+
+    fn check_shell_url_ssrf(
+        &self,
+        raw_url: &str,
+        shell_opts: UrlSafetyOptions,
+        allow_private: bool,
+    ) -> Result<()> {
+        for candidate in expand_shell_network_target_candidates(raw_url) {
+            self.check_url_ssrf_with_options(&candidate, shell_opts, allow_private)?;
+        }
+        Ok(())
+    }
+
+    fn check_single_shell_form_ssrf(
+        &self,
+        form: &str,
+        shell_opts: UrlSafetyOptions,
+        allow_private: bool,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > 4 {
+            return Ok(());
+        }
+
+        // 1. Bash `/dev/tcp/<host>/<port>` and `/dev/udp/<host>/<port>` pseudo-sockets
+        for marker in ["/dev/tcp/", "/dev/udp/"] {
+            let mut rest = form;
+            while let Some(idx) = rest.find(marker) {
+                let after = &rest[idx + marker.len()..];
+                let host_end = find_dev_socket_host_end(after);
+                let raw_host = &after[..host_end];
+                for candidate in expand_shell_network_target_candidates(raw_host) {
+                    let host = strip_matching_quotes(candidate.trim());
+                    if !host.is_empty() && !host.starts_with('$') {
+                        self.check_host_ssrf(host, shell_opts, allow_private, true)?;
                     }
+                }
+                rest = &after[host_end..];
+            }
+        }
+
+        for segment in split_shell_pipeline_with_newlines(form) {
+            let mut seg_trimmed = segment.trim();
+            while let Some(rest_paren) = seg_trimmed.strip_prefix('(') {
+                seg_trimmed = rest_paren.trim_start();
+            }
+            while let Some(rest_brace) = seg_trimmed.strip_prefix('{') {
+                if rest_brace.starts_with(char::is_whitespace) {
+                    seg_trimmed = rest_brace.trim_start();
+                } else {
+                    break;
+                }
+            }
+            if seg_trimmed.is_empty() {
+                continue;
+            }
+            let tokens = split_shell_tokens_fallback(seg_trimmed);
+            if tokens.is_empty() {
+                continue;
+            }
+            let Some(cmd_idx) = command_word_index(&tokens) else {
+                continue;
+            };
+            let lead_verb = normalized_command_basename(&tokens[cmd_idx]);
+            let has_subshell = seg_trimmed.contains("$(") || seg_trimmed.contains('`');
+
+            // Recurse into `$(...)` and backtick command substitutions so
+            // `echo $(curl http://2852039166/)` is inspected as `curl ...`.
+            if has_subshell {
+                for sub in extract_command_substitutions(seg_trimmed) {
+                    self.check_single_shell_form_ssrf(&sub, shell_opts, allow_private, depth + 1)?;
+                }
+            }
+
+            // Pure prose commands without subshells (`git commit -m "..."`, `echo "..."`)
+            // do not perform network I/O themselves.
+            let is_pure_prose_segment =
+                !has_subshell && matches!(lead_verb.as_str(), "git" | "echo" | "printf");
+            if !is_pure_prose_segment {
+                for url_candidate in extract_shell_url_tokens(seg_trimmed) {
+                    self.check_shell_url_ssrf(&url_candidate, shell_opts, allow_private)?;
+                }
+                let unwrapped_seg = unwrap_shell_param_fallbacks(seg_trimmed);
+                if unwrapped_seg != seg_trimmed {
+                    for url_candidate in extract_shell_url_tokens(&unwrapped_seg) {
+                        self.check_shell_url_ssrf(&url_candidate, shell_opts, allow_private)?;
+                    }
+                }
+            }
+
+            // Unwrap prefix command wrappers (`sudo`, `env`, `timeout 5`, `nohup`, `nice`, etc.)
+            let Some((verb, arg_slice)) = unwrap_shell_network_invocation(&tokens[cmd_idx..])
+            else {
+                continue;
+            };
+
+            // Shell `-c` wrappers (`sh -c "curl 2852039166"`, `bash -lc '...'`)
+            if matches!(
+                verb.as_str(),
+                "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish"
+            ) {
+                let mut idx = 0;
+                while idx < arg_slice.len() {
+                    let t = strip_matching_quotes(&arg_slice[idx]);
+                    if (t == "-c"
+                        || (t.starts_with('-') && !t.starts_with("--") && t.ends_with('c')))
+                        && idx + 1 < arg_slice.len()
+                    {
+                        let inner = strip_matching_quotes(&arg_slice[idx + 1]);
+                        self.check_single_shell_form_ssrf(
+                            inner,
+                            shell_opts,
+                            allow_private,
+                            depth + 1,
+                        )?;
+                        break;
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+
+            // Inline interpreter scripts (`python -c`, `node -e`, `ruby -e`, `perl -e`, `php -r`)
+            if matches!(
+                verb.as_str(),
+                "python"
+                    | "python2"
+                    | "python3"
+                    | "node"
+                    | "nodejs"
+                    | "deno"
+                    | "bun"
+                    | "ruby"
+                    | "perl"
+                    | "php"
+            ) {
+                let net_keywords = [
+                    "urllib",
+                    "urlopen",
+                    "requests",
+                    "httpx",
+                    "aiohttp",
+                    "http.client",
+                    "httpclient",
+                    "socket",
+                    "fetch(",
+                    "axios",
+                    "undici",
+                    "net.connect",
+                    ".connect(",
+                    "createconnection",
+                    "create_connection",
+                    "require(\"net\")",
+                    "require('net')",
+                    "node:net",
+                    "require(\"http\")",
+                    "require('http')",
+                    "node:http",
+                    "require(\"https\")",
+                    "require('https')",
+                    "node:https",
+                    "require(\"tls\")",
+                    "require('tls')",
+                    "node:tls",
+                    "require(\"dgram\")",
+                    "require('dgram')",
+                    "node:dgram",
+                    "http.get",
+                    "http.request",
+                    "https.get",
+                    "https.request",
+                    "net::http",
+                    "http::tiny",
+                    "tcpsocket",
+                    "open-uri",
+                    "lwp::",
+                    "io::socket",
+                    "fsockopen",
+                    "curl_init",
+                    "file_get_contents",
+                    "websocket",
+                    "xmlhttprequest",
+                ];
+                let seg_lower = seg_trimmed.to_ascii_lowercase();
+                let uses_net_api = net_keywords.iter().any(|kw| seg_lower.contains(kw))
+                    || arg_slice.iter().any(|raw_arg| {
+                        let lower_arg = strip_matching_quotes(raw_arg).to_ascii_lowercase();
+                        net_keywords.iter().any(|kw| lower_arg.contains(kw))
+                    });
+                if uses_net_api {
+                    for proto_rel in extract_protocol_relative_urls(seg_trimmed) {
+                        self.check_shell_url_ssrf(&proto_rel, shell_opts, allow_private)?;
+                    }
+                    for lit in extract_inline_script_host_candidates(seg_trimmed) {
+                        self.check_bare_network_target_ssrf(&lit, shell_opts, allow_private)?;
+                    }
+                    for raw_arg in arg_slice {
+                        let unquoted_arg = strip_matching_quotes(raw_arg).trim();
+                        if unquoted_arg.is_empty() || unquoted_arg.starts_with('-') {
+                            continue;
+                        }
+                        for url_cand in extract_shell_url_tokens(unquoted_arg) {
+                            self.check_shell_url_ssrf(&url_cand, shell_opts, allow_private)?;
+                        }
+                        for proto_rel in extract_protocol_relative_urls(unquoted_arg) {
+                            self.check_shell_url_ssrf(&proto_rel, shell_opts, allow_private)?;
+                        }
+                        for lit in extract_inline_script_host_candidates(unquoted_arg) {
+                            self.check_bare_network_target_ssrf(&lit, shell_opts, allow_private)?;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Direct network utilities (`curl`, `wget`, `nc`, `ncat`, `netcat`, `socat`,
+            // `telnet`, `ssh`, `scp`, `sftp`, `ping`, `ping6`, `dig`, `host`, `nslookup`,
+            // `openssl`, `http`, `https`, `xh`, `aria2c`, `axel`, `tftp`, `websocat`, `wscat`, etc.)
+            if is_shell_network_utility(&verb) {
+                for proto_rel in extract_protocol_relative_urls(seg_trimmed) {
+                    self.check_shell_url_ssrf(&proto_rel, shell_opts, allow_private)?;
+                }
+                for raw_arg in arg_slice {
+                    let arg = strip_matching_quotes(raw_arg).trim();
+                    if arg.is_empty() {
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        for cand in extract_attached_network_option_payloads(arg) {
+                            if cand.contains("://") {
+                                self.check_shell_url_ssrf(&cand, shell_opts, allow_private)?;
+                                for embedded in extract_shell_url_tokens(&cand) {
+                                    self.check_shell_url_ssrf(
+                                        &embedded,
+                                        shell_opts,
+                                        allow_private,
+                                    )?;
+                                }
+                            } else {
+                                self.check_bare_network_target_ssrf(
+                                    &cand,
+                                    shell_opts,
+                                    allow_private,
+                                )?;
+                            }
+                        }
+                        continue;
+                    }
+                    if arg.contains("://") {
+                        self.check_shell_url_ssrf(arg, shell_opts, allow_private)?;
+                        continue;
+                    }
+                    self.check_bare_network_target_ssrf(arg, shell_opts, allow_private)?;
                 }
             }
         }
 
         Ok(())
+    }
+
+    fn check_bare_network_target_ssrf(
+        &self,
+        raw_target: &str,
+        shell_opts: UrlSafetyOptions,
+        allow_private: bool,
+    ) -> Result<()> {
+        let trimmed = raw_target
+            .trim()
+            .trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')' | ',' | ';'));
+        for candidate in expand_shell_network_target_candidates(trimmed) {
+            if candidate.contains("://") {
+                self.check_url_ssrf_with_options(&candidate, shell_opts, allow_private)?;
+            } else {
+                self.check_single_bare_network_target_ssrf(&candidate, shell_opts, allow_private)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_single_bare_network_target_ssrf(
+        &self,
+        raw_target: &str,
+        shell_opts: UrlSafetyOptions,
+        allow_private: bool,
+    ) -> Result<()> {
+        let mut t = raw_target
+            .trim()
+            .trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')' | ',' | ';'));
+        if t.is_empty() || t.starts_with('$') {
+            return Ok(());
+        }
+        // Strip `dig @server` leading `@`
+        if let Some(after_at) = t.strip_prefix('@') {
+            t = after_at;
+        }
+        // Strip `socat` address-family prefixes (`TCP:`, `TCP4:`, `TCP6:`, `UDP:`, `SSL:`, `OPENSSL:`, `SCTP:`)
+        for socat_prefix in [
+            "tcp4-connect:",
+            "tcp6-connect:",
+            "tcp-connect:",
+            "udp4-connect:",
+            "udp6-connect:",
+            "udp-connect:",
+            "openssl-connect:",
+            "openssl:",
+            "ssl:",
+            "tcp4:",
+            "tcp6:",
+            "tcp:",
+            "udp4:",
+            "udp6:",
+            "udp:",
+            "sctp:",
+        ] {
+            if t.len() > socat_prefix.len()
+                && t[..socat_prefix.len()].eq_ignore_ascii_case(socat_prefix)
+            {
+                t = &t[socat_prefix.len()..];
+                break;
+            }
+        }
+        // Strip `user@host` (`ssh root@2852039166`, `scp file user@[fe80::1]:/tmp`)
+        if let Some((_, rhs)) = t.rsplit_once('@') {
+            if !rhs.is_empty() {
+                t = rhs;
+            }
+        }
+        // Strip `/path` suffix (`curl 2852039166/latest/meta-data/`, `curl [fe80::1]/latest`)
+        let before_slash = t.split(['/', '?', '#']).next().unwrap_or(t);
+        if before_slash.is_empty() {
+            return Ok(());
+        }
+        let lower_t = t.to_ascii_lowercase();
+        if lower_t.contains("computemetadata/v1")
+            || lower_t.contains("service-accounts/default/token")
+        {
+            return Err(SelfwareError::Safety(SafetyError::BlockedCloudMetadata {
+                host: "computeMetadata path".to_string(),
+            }));
+        }
+        let lower_before_slash = before_slash.to_ascii_lowercase();
+        if lower_before_slash
+            .match_indices("169.254.")
+            .any(|(idx, m)| {
+                lower_before_slash[idx + m.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_hexdigit())
+            })
+        {
+            if lower_before_slash.contains("169.254.169.254") {
+                return Err(SelfwareError::Safety(SafetyError::BlockedCloudMetadata {
+                    host: "169.254.169.254".to_string(),
+                }));
+            }
+            return Err(SelfwareError::Safety(SafetyError::BlockedLinkLocal));
+        }
+
+        // Bracketed IPv6 `[addr]` or `[addr]:port` (leading or after header/resolve prefix `Host:[addr]:port`)
+        if let Some(after_open) = before_slash.strip_prefix('[') {
+            if let Some(close_idx) = after_open.find(']') {
+                let ipv6_host = &before_slash[..close_idx + 2];
+                return self.check_host_ssrf(ipv6_host, shell_opts, allow_private, false);
+            }
+        }
+        if before_slash.contains('[') && before_slash.contains(']') {
+            let mut rem = before_slash;
+            while let Some(open_idx) = rem.find('[') {
+                let prefix = &rem[..open_idx];
+                for part in prefix.split(':') {
+                    let part = part.trim();
+                    if !part.is_empty() {
+                        self.check_host_ssrf(part, shell_opts, allow_private, false)?;
+                    }
+                }
+                let after_open = &rem[open_idx + 1..];
+                let Some(close_rel) = after_open.find(']') else {
+                    break;
+                };
+                let ipv6_host = &rem[open_idx..open_idx + 1 + close_rel + 1];
+                self.check_host_ssrf(ipv6_host, shell_opts, allow_private, false)?;
+                rem = &after_open[close_rel + 1..];
+            }
+            for part in rem.split(':') {
+                let part = part.trim();
+                if !part.is_empty() {
+                    self.check_host_ssrf(part, shell_opts, allow_private, false)?;
+                }
+            }
+            return Ok(());
+        }
+
+        // Unbracketed IPv6 literal (`ping6 fe80::1%en0`, `nc fd00:ec2::254 80`)
+        if parse_ipv6_any_encoding(before_slash).is_some() {
+            return self.check_host_ssrf(before_slash, shell_opts, allow_private, false);
+        }
+
+        // Multi-colon `--resolve host:port:addr` / `--connect-to h1:p1:h2:p2` / `socat host:port` / `Host:addr`
+        if before_slash.contains(':') {
+            for part in before_slash.split(':') {
+                let part = part.trim();
+                if !part.is_empty() {
+                    self.check_host_ssrf(part, shell_opts, allow_private, false)?;
+                }
+            }
+            return Ok(());
+        }
+
+        self.check_host_ssrf(before_slash, shell_opts, allow_private, false)
     }
 
     /// Check browser eval for data exfiltration
@@ -6555,11 +7192,11 @@ fn expand_command_word_vars(cmd: &str) -> String {
         // only ever matched against, never executed, so substituting a
         // single-token literal inside prose is harmless: a benign value
         // cannot complete a dangerous pattern on its own.
-        static VAR_REF_CACHE: LazyLock<
-            parking_lot::Mutex<std::collections::HashMap<String, Regex>>,
-        > = LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+        static VAR_REF_CACHE: LazyLock<std::sync::Mutex<std::collections::HashMap<String, Regex>>> =
+            LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         let reference = VAR_REF_CACHE
             .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .entry(name.to_string())
             .or_insert_with(|| {
                 Regex::new(&format!(
@@ -8142,6 +8779,772 @@ fn git_push_protected_branch_target(cmd: &str, protected_branches: &[String]) ->
     None
 }
 
+fn percent_decode_ascii_lossy(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    percent_decode(input)
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn extract_authority_host(after_scheme: &str) -> Option<&str> {
+    let authority = after_scheme
+        .split([
+            '/', '?', '#', ' ', '\t', '\r', '\n', '\'', '"', ')', ';', ',',
+        ])
+        .next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let close_idx = after_open.find(']')?;
+        return Some(&host_port[..close_idx + 2]);
+    }
+    if host_port.matches(':').count() > 1 {
+        return Some(host_port);
+    }
+    host_port.split(':').next().filter(|h| !h.is_empty())
+}
+
+/// Parse an IPv4 literal in canonical 4-octet decimal OR any POSIX `inet_aton`
+/// non-standard encoding (32-bit decimal `2852039166`, hex `0xa9fea9fe`,
+/// octal `0251.0376.0251.0376`, mixed-radix `0xa9.254.0251.254`, or 2/3-part
+/// classful shorthand `169.254.43518` / `127.1`). Returns `(addr, is_noncanonical)`.
+pub(crate) fn parse_ipv4_any_encoding(host: &str) -> Option<(std::net::Ipv4Addr, bool)> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.contains(':') || trimmed.contains('%') {
+        return None;
+    }
+    let had_trailing_dot = trimmed.ends_with('.');
+    let clean = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if clean.is_empty() || clean.contains(char::is_whitespace) {
+        return None;
+    }
+    let parts: Vec<&str> = clean.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut is_noncanonical = had_trailing_dot || parts.len() != 4;
+    let mut vals: Vec<u32> = Vec::with_capacity(parts.len());
+    for part in &parts {
+        if part.is_empty() {
+            return None;
+        }
+        if let Some(hex_digits) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            if hex_digits.is_empty() || !hex_digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let v = u32::from_str_radix(hex_digits, 16).ok()?;
+            is_noncanonical = true;
+            vals.push(v);
+        } else if part.len() > 1 && part.starts_with('0') {
+            is_noncanonical = true;
+            if part.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                vals.push(u32::from_str_radix(part, 8).ok()?);
+            } else if part.bytes().all(|b| b.is_ascii_digit()) {
+                vals.push(part.parse::<u32>().ok()?);
+            } else {
+                return None;
+            }
+        } else if part.bytes().all(|b| b.is_ascii_digit()) {
+            vals.push(part.parse::<u32>().ok()?);
+        } else {
+            return None;
+        }
+    }
+
+    let num: u32 = match vals.as_slice() {
+        [v0] => *v0,
+        [v0, v1] if *v0 <= 0xff && *v1 <= 0x00ff_ffff => (*v0 << 24) | *v1,
+        [v0, v1, v2] if *v0 <= 0xff && *v1 <= 0xff && *v2 <= 0xffff => {
+            (*v0 << 24) | (*v1 << 16) | *v2
+        }
+        [v0, v1, v2, v3] if *v0 <= 0xff && *v1 <= 0xff && *v2 <= 0xff && *v3 <= 0xff => {
+            (*v0 << 24) | (*v1 << 16) | (*v2 << 8) | *v3
+        }
+        _ => return None,
+    };
+    Some((std::net::Ipv4Addr::from(num), is_noncanonical))
+}
+
+/// Parse an IPv6 literal (with or without `[...]` brackets, `%` / `%25` zone IDs,
+/// and canonical or non-canonical embedded IPv4 suffixes). Returns `(addr, has_zone_id)`.
+pub(crate) fn parse_ipv6_any_encoding(host: &str) -> Option<(std::net::Ipv6Addr, bool)> {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+        .trim_end_matches('.');
+    if !unbracketed.contains(':') {
+        return None;
+    }
+    let (addr_part, has_zone) = if let Some(idx) = unbracketed.to_ascii_lowercase().find("%25") {
+        (&unbracketed[..idx], true)
+    } else if let Some((a, _)) = unbracketed.split_once('%') {
+        (a, true)
+    } else {
+        (unbracketed, false)
+    };
+    if let Ok(v6) = addr_part.parse::<std::net::Ipv6Addr>() {
+        return Some((v6, has_zone));
+    }
+    if let Some((prefix, tail)) = addr_part.rsplit_once(':') {
+        if !prefix.is_empty()
+            && !tail.is_empty()
+            && (tail.contains('.')
+                || tail.starts_with("0x")
+                || tail.starts_with("0X")
+                || tail.len() >= 8)
+        {
+            if let Some((v4, _)) = parse_ipv4_any_encoding(tail) {
+                let o = v4.octets();
+                let hi = u16::from_be_bytes([o[0], o[1]]);
+                let lo = u16::from_be_bytes([o[2], o[3]]);
+                let rewritten = if prefix.ends_with(':') {
+                    format!("{prefix}{hi:x}:{lo:x}")
+                } else {
+                    format!("{prefix}:{hi:x}:{lo:x}")
+                };
+                if let Ok(v6) = rewritten.parse::<std::net::Ipv6Addr>() {
+                    return Some((v6, has_zone));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_valid_shell_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn find_dev_socket_host_end(after: &str) -> usize {
+    let bytes = after.as_bytes();
+    let mut i = 0usize;
+    let mut param_brace_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            param_brace_depth += 1;
+            i += 2;
+            continue;
+        }
+        if param_brace_depth > 0 {
+            if b == b'{' {
+                param_brace_depth += 1;
+            } else if b == b'}' {
+                param_brace_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(
+            b,
+            b'/' | b' ' | b'\t' | b'\n' | b'\'' | b'"' | b';' | b'&' | b'|' | b')' | b'>'
+        ) {
+            return i;
+        }
+        i += 1;
+    }
+    after.len()
+}
+
+/// Unwrap POSIX/bash parameter-expansion fallbacks (`${VAR:-default}`, `${VAR-default}`,
+/// `${VAR:=default}`, `${VAR=default}`, `${VAR:+alt}`, `${VAR+alt}`) into their payload.
+fn unwrap_shell_param_fallbacks(input: &str) -> String {
+    unwrap_shell_param_fallbacks_inner(input, 0)
+}
+
+fn unwrap_shell_param_fallbacks_inner(input: &str, depth: usize) -> String {
+    if depth > 8 || !input.contains("${") {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'{'
+            && (i == 0 || bytes[i - 1] != b'\\')
+        {
+            let mut bdepth = 1usize;
+            let mut j = i + 2;
+            while j < bytes.len() && bdepth > 0 {
+                if bytes[j] == b'{' && bytes[j - 1] != b'\\' {
+                    bdepth += 1;
+                } else if bytes[j] == b'}' && bytes[j - 1] != b'\\' {
+                    bdepth -= 1;
+                    if bdepth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if bdepth == 0 && j < bytes.len() {
+                let inner = &input[i + 2..j];
+                if let Some(fallback) = extract_param_expansion_fallback(inner) {
+                    let unquoted = strip_matching_quotes(fallback);
+                    out.push_str(&unwrap_shell_param_fallbacks_inner(unquoted, depth + 1));
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn extract_param_expansion_fallback(inner: &str) -> Option<&str> {
+    let bytes = inner.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut name_end = 0usize;
+    if bytes[0].is_ascii_digit() {
+        while name_end < bytes.len() && bytes[name_end].is_ascii_digit() {
+            name_end += 1;
+        }
+    } else if bytes[0].is_ascii_alphabetic() || bytes[0] == b'_' {
+        while name_end < bytes.len()
+            && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'_')
+        {
+            name_end += 1;
+        }
+    } else {
+        return None;
+    }
+    if name_end == 0 || name_end >= bytes.len() {
+        return None;
+    }
+    let rest = &inner[name_end..];
+    for op in [":-", ":=", ":+", "-", "=", "+"] {
+        if let Some(payload) = rest.strip_prefix(op) {
+            return Some(payload);
+        }
+    }
+    None
+}
+
+fn expand_one_curl_glob(s: &str) -> Option<Vec<String>> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // 1. Brace glob `{254}` or `{a,b}` (never `${VAR}`)
+        if bytes[i] == b'{' && (i == 0 || (bytes[i - 1] != b'$' && bytes[i - 1] != b'\\')) {
+            let mut close = None;
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'{' {
+                    break;
+                }
+                if bytes[j] == b'}' && bytes[j - 1] != b'\\' {
+                    close = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(cidx) = close {
+                let inner = &s[i + 1..cidx];
+                if !inner.is_empty() && !inner.chars().any(char::is_whitespace) {
+                    let prefix = &s[..i];
+                    let suffix = &s[cidx + 1..];
+                    let mut out = Vec::new();
+                    for item in inner.split(',').take(16) {
+                        out.push(format!("{prefix}{item}{suffix}"));
+                    }
+                    return Some(out);
+                }
+            }
+        }
+
+        // 2. Bracket range glob `[1-1]`, `[0-9]`, `[a-z]`, `[1-254:1]` (never IPv6 literals)
+        if bytes[i] == b'[' && (i == 0 || bytes[i - 1] != b'\\') {
+            let mut close = None;
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if matches!(bytes[j], b'[' | b'/' | b' ' | b'\t' | b'\n') {
+                    break;
+                }
+                if bytes[j] == b']' {
+                    close = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(cidx) = close {
+                let inner = &s[i + 1..cidx];
+                let range_part = match inner.rsplit_once(':') {
+                    Some((r, step))
+                        if !step.is_empty() && step.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        r
+                    }
+                    _ => inner,
+                };
+                if let Some((low, high)) = range_part.split_once('-') {
+                    let is_num_range = !low.is_empty()
+                        && low.len() <= 10
+                        && low.bytes().all(|b| b.is_ascii_digit())
+                        && !high.is_empty()
+                        && high.len() <= 10
+                        && high.bytes().all(|b| b.is_ascii_digit());
+                    let is_char_range = low.len() == 1
+                        && high.len() == 1
+                        && low.as_bytes()[0].is_ascii_alphanumeric()
+                        && high.as_bytes()[0].is_ascii_alphanumeric();
+                    if is_num_range || is_char_range {
+                        let prefix = &s[..i];
+                        let suffix = &s[cidx + 1..];
+                        let mut out = vec![format!("{prefix}{low}{suffix}")];
+                        if high != low {
+                            out.push(format!("{prefix}{high}{suffix}"));
+                        }
+                        return Some(out);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Expand shell `${VAR:-default}` fallbacks and `curl` brace/range URL globs into
+/// concrete target strings for SSRF inspection.
+fn expand_shell_network_target_candidates(raw: &str) -> Vec<String> {
+    const MAX_CANDIDATES: usize = 16;
+    const MAX_ROUNDS: usize = 16;
+
+    let unwrapped = unwrap_shell_param_fallbacks(raw);
+    let mut current = vec![unwrapped.clone()];
+    for _ in 0..MAX_ROUNDS {
+        let mut changed = false;
+        let mut next = Vec::with_capacity(current.len());
+        for item in &current {
+            if next.len() < MAX_CANDIDATES {
+                if let Some(expanded) = expand_one_curl_glob(item) {
+                    changed = true;
+                    for e in expanded {
+                        if next.len() < MAX_CANDIDATES && !next.contains(&e) {
+                            next.push(e);
+                        }
+                    }
+                    continue;
+                }
+            }
+            if !next.contains(item) {
+                next.push(item.clone());
+            }
+        }
+        current = next;
+        if !changed {
+            break;
+        }
+    }
+
+    let mut result = Vec::with_capacity(current.len() + 2);
+    for cand in current {
+        if !result.contains(&cand) {
+            result.push(cand);
+        }
+    }
+    if !result.contains(&unwrapped) {
+        result.push(unwrapped);
+    }
+    let raw_owned = raw.to_string();
+    if !result.contains(&raw_owned) {
+        result.push(raw_owned);
+    }
+    result
+}
+
+fn replace_shell_var_occurrences(input: &str, name: &str, val: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let name_bytes = name.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && (i == 0 || bytes[i - 1] != b'\\') {
+            // 1. `${NAME}` or `${NAME:-default}` / `${NAME-default}` / `${NAME:=default}` / `${NAME=default}`
+            if i + 2 + name_bytes.len() <= bytes.len()
+                && bytes[i + 1] == b'{'
+                && &bytes[i + 2..i + 2 + name_bytes.len()] == name_bytes
+            {
+                let after_name = i + 2 + name_bytes.len();
+                if after_name < bytes.len() && bytes[after_name] == b'}' {
+                    out.push_str(val);
+                    i = after_name + 1;
+                    continue;
+                }
+                if !val.is_empty() && after_name < bytes.len() {
+                    let tail = &input[after_name..];
+                    if tail.starts_with(":-")
+                        || tail.starts_with(":=")
+                        || tail.starts_with('-')
+                        || tail.starts_with('=')
+                    {
+                        let mut bdepth = 1usize;
+                        let mut j = i + 2;
+                        while j < bytes.len() && bdepth > 0 {
+                            if bytes[j] == b'{' && bytes[j - 1] != b'\\' {
+                                bdepth += 1;
+                            } else if bytes[j] == b'}' && bytes[j - 1] != b'\\' {
+                                bdepth -= 1;
+                                if bdepth == 0 {
+                                    break;
+                                }
+                            }
+                            j += 1;
+                        }
+                        if bdepth == 0 && j < bytes.len() {
+                            out.push_str(val);
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            // 2. `$NAME` not followed by `[A-Za-z0-9_]`
+            if i + 1 + name_bytes.len() <= bytes.len()
+                && &bytes[i + 1..i + 1 + name_bytes.len()] == name_bytes
+            {
+                let after_name = i + 1 + name_bytes.len();
+                let next_is_ident = after_name < bytes.len()
+                    && (bytes[after_name].is_ascii_alphanumeric() || bytes[after_name] == b'_');
+                if !next_is_ident {
+                    out.push_str(val);
+                    i = after_name;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn expand_all_literal_shell_vars(cmd: &str) -> String {
+    let mut vars: Vec<(String, String)> = Vec::new();
+    for seg in split_shell_pipeline_with_newlines(cmd) {
+        let mut seg_clean = seg.trim();
+        while let Some(rest) = seg_clean.strip_prefix(['(', '{']) {
+            seg_clean = rest.trim_start();
+        }
+        let tokens = split_shell_tokens_fallback(seg_clean);
+        let mut seen_decl_builtin = false;
+        let mut seen_env_cmd = false;
+        let mut skip_next_arg = false;
+        for tok in tokens {
+            if skip_next_arg {
+                skip_next_arg = false;
+                continue;
+            }
+            let clean = tok
+                .trim_start_matches(['(', '{'])
+                .trim_end_matches([')', '}'])
+                .trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let base = normalized_command_basename(clean);
+            if matches!(
+                base.as_str(),
+                "export" | "declare" | "typeset" | "local" | "readonly"
+            ) {
+                seen_decl_builtin = true;
+                continue;
+            }
+            if base == "env" {
+                seen_env_cmd = true;
+                continue;
+            }
+            if (seen_decl_builtin || seen_env_cmd)
+                && (clean.starts_with('-') || clean.starts_with('+'))
+                && !clean.contains('=')
+            {
+                if seen_env_cmd && matches!(clean, "-u" | "--unset" | "-C" | "--chdir" | "-P") {
+                    skip_next_arg = true;
+                }
+                continue;
+            }
+            let Some((name, val)) = clean.split_once('=') else {
+                if seen_decl_builtin && is_valid_shell_var_name(clean) {
+                    continue;
+                }
+                break;
+            };
+            let name = name.trim();
+            if !is_valid_shell_var_name(name) {
+                break;
+            }
+            let mut literal_val = unwrap_shell_param_fallbacks(strip_matching_quotes(val));
+            for (prev_name, prev_val) in &vars {
+                literal_val = replace_shell_var_occurrences(&literal_val, prev_name, prev_val);
+            }
+            if literal_val.contains('$') || literal_val.contains('`') {
+                continue;
+            }
+            vars.retain(|(k, _)| k != name);
+            vars.push((name.to_string(), literal_val));
+        }
+    }
+    if vars.is_empty() {
+        return cmd.to_string();
+    }
+    let mut out = cmd.to_string();
+    for (name, val) in vars {
+        out = replace_shell_var_occurrences(&out, &name, &val);
+    }
+    out
+}
+
+/// Extract candidate URL/host payloads glued onto a leading-dash CLI option:
+/// - `--flag=value`, `-ehttp_proxy=value`, `--execute=http_proxy=value` (every `=` RHS)
+/// - single short option or short-option cluster (`-x169.254.169.254:8080`,
+///   `-x2852039166`, `-sSx0xa9fea9fe:80`, `-Lhttp://2852039166/`, `-HHost:169.254.169.254`,
+///   `-uadmin@0xa9fea9fe`, `-g[fd00:ec2::254]/`, `-4x0xa9fea9fe`).
+fn extract_attached_network_option_payloads(arg: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |val: &str| {
+        let cleaned = strip_matching_quotes(val.trim()).trim();
+        if !cleaned.is_empty() && !out.iter().any(|existing| existing == cleaned) {
+            out.push(cleaned.to_string());
+        }
+    };
+
+    for (idx, _) in arg.match_indices('=') {
+        push_unique(&arg[idx + 1..]);
+    }
+
+    if let Some(after_dash) = arg.strip_prefix('-') {
+        if !after_dash.starts_with('-') && !after_dash.is_empty() {
+            let cluster_end = if matches!(after_dash.as_bytes().first(), Some(b'4' | b'6' | b'#'))
+                && after_dash
+                    .as_bytes()
+                    .get(1)
+                    .is_some_and(u8::is_ascii_alphabetic)
+            {
+                1 + after_dash[1..]
+                    .bytes()
+                    .take_while(u8::is_ascii_alphabetic)
+                    .count()
+            } else {
+                after_dash
+                    .bytes()
+                    .take_while(u8::is_ascii_alphabetic)
+                    .count()
+            };
+            for split_idx in 1..=cluster_end {
+                let rest = &after_dash[split_idx..];
+                if !rest.is_empty() {
+                    push_unique(rest);
+                    for (eq_idx, _) in rest.match_indices('=') {
+                        push_unique(&rest[eq_idx + 1..]);
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn extract_shell_url_tokens(seg: &str) -> Vec<String> {
+    static SHELL_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)(?:^|[\s'"`(=,;\[])([a-z][a-z0-9+.-]*://[^\s'"`<>;|&)]+)"#)
+            .expect("valid shell URL regex")
+    });
+    static GLUED_KNOWN_SCHEME_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)((?:https?|wss?|file|gopher|dict|sftp|ftps?|ssh|scp|telnet|ldaps?|tftp)://[^\s'"`<>;|&)]+)"#,
+        )
+        .expect("valid glued scheme URL regex")
+    });
+    let mut out = Vec::new();
+    let mut push_clean = |candidate: &str| {
+        let mut raw = candidate
+            .trim_end_matches([',', ';', '\'', '"'])
+            .to_string();
+        while raw.ends_with(']') && !raw.contains('[') {
+            raw.pop();
+        }
+        let scheme = raw
+            .split_once("://")
+            .map(|(s, _)| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            scheme.as_str(),
+            "http"
+                | "https"
+                | "ws"
+                | "wss"
+                | "file"
+                | "gopher"
+                | "dict"
+                | "ftp"
+                | "ftps"
+                | "ssh"
+                | "scp"
+                | "sftp"
+                | "telnet"
+                | "ldap"
+                | "ldaps"
+                | "tftp"
+        ) && !out.iter().any(|existing| existing == &raw)
+        {
+            out.push(raw);
+        }
+    };
+    for cap in SHELL_URL_RE.captures_iter(seg) {
+        push_clean(&cap[1]);
+    }
+    for cap in GLUED_KNOWN_SCHEME_URL_RE.captures_iter(seg) {
+        push_clean(&cap[1]);
+    }
+    out
+}
+
+fn extract_protocol_relative_urls(seg: &str) -> Vec<String> {
+    static PROTO_REL_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?:^|[\s'"(=,])(//(?:\[[^\]]+\]|[0-9a-zA-Z._%-]+)(?::\d+)?(?:/[^\s'"`)]*)?)"#)
+            .expect("valid protocol-relative URL regex")
+    });
+    let mut out = Vec::new();
+    for cap in PROTO_REL_RE.captures_iter(seg) {
+        let candidate = cap[1].trim_end_matches([',', ';', '\'', '"']);
+        out.push(format!("http:{candidate}"));
+    }
+    out
+}
+
+fn extract_inline_script_host_candidates(seg: &str) -> Vec<String> {
+    static SINGLE_QUOTED_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"'([^'\s]{2,128})'"#).expect("valid single-quoted regex"));
+    static DOUBLE_QUOTED_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""([^"\s]{2,128})""#).expect("valid double-quoted regex"));
+    static NUM_LITERAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\b(0x[0-9a-fA-F]{4,8}|0[0-7]{9,11}|\d{8,10})\b"#)
+            .expect("valid numeric literal regex")
+    });
+    let mut out = Vec::new();
+    for re in [&*SINGLE_QUOTED_RE, &*DOUBLE_QUOTED_RE, &*NUM_LITERAL_RE] {
+        for cap in re.captures_iter(seg) {
+            if let Some(m) = cap.get(1) {
+                let s = m.as_str();
+                if !s.contains("://") && !out.iter().any(|existing| existing == s) {
+                    out.push(s.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn unwrap_shell_network_invocation(tokens: &[String]) -> Option<(String, &[String])> {
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let raw = strip_matching_quotes(&tokens[idx]);
+        if raw.contains('=') && !raw.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        let verb = normalized_command_basename(raw);
+        match verb.as_str() {
+            "sudo" | "nohup" | "exec" | "command" | "time" | "builtin" => {
+                idx += 1;
+                while idx < tokens.len() && strip_matching_quotes(&tokens[idx]).starts_with('-') {
+                    idx += 1;
+                }
+            }
+            "env" | "nice" | "stdbuf" | "xargs" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let t = strip_matching_quotes(&tokens[idx]);
+                    if t.starts_with('-') || (t.contains('=') && !t.contains("://")) {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "timeout" => {
+                idx += 1;
+                while idx < tokens.len() && strip_matching_quotes(&tokens[idx]).starts_with('-') {
+                    idx += 1;
+                }
+                if idx < tokens.len() {
+                    // Skip duration argument
+                    idx += 1;
+                }
+            }
+            _ => return Some((verb, &tokens[idx + 1..])),
+        }
+    }
+    None
+}
+
+fn is_shell_network_utility(verb: &str) -> bool {
+    matches!(
+        verb,
+        "curl"
+            | "wget"
+            | "nc"
+            | "ncat"
+            | "netcat"
+            | "socat"
+            | "telnet"
+            | "ssh"
+            | "scp"
+            | "sftp"
+            | "ping"
+            | "ping6"
+            | "dig"
+            | "host"
+            | "nslookup"
+            | "openssl"
+            | "http"
+            | "https"
+            | "xh"
+            | "aria2c"
+            | "axel"
+            | "tftp"
+            | "ftp"
+            | "traceroute"
+            | "tracepath"
+            | "mtr"
+            | "nmap"
+            | "masscan"
+            | "hping3"
+            | "websocat"
+            | "wscat"
+            | "grpcurl"
+    )
+}
+
 /// IPv4 destinations the network tools must not reach. One list for plain
 /// literals and for IPv4 addresses embedded in IPv6 ones, so the two spellings
 /// of the same destination cannot drift apart again.
@@ -8158,8 +9561,10 @@ fn is_private_or_internal_v4(v4: std::net::Ipv4Addr) -> bool {
         || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
         || (o[0] == 198 && o[1] == 51 && o[2] == 100)
         || (o[0] == 203 && o[1] == 0 && o[2] == 113)
-        // 100.64.0.0/10 (CGNAT), 198.18.0.0/15 (benchmarking), 240.0.0.0/4 (reserved)
+        // 100.64.0.0/10 (CGNAT, includes Alibaba IMDS 100.100.100.200),
+        // 198.18.0.0/15 (benchmarking), 240.0.0.0/4 (reserved)
         || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        || o == [100, 100, 100, 200]
         || (o[0] == 198 && (o[1] & 0xfe) == 18)
         || (240..255).contains(&o[0])
         // Azure platform host services ("wire server"): not in any private
@@ -8168,13 +9573,19 @@ fn is_private_or_internal_v4(v4: std::net::Ipv4Addr) -> bool {
 }
 
 /// The IPv4 destination carried in an IPv6 address: IPv4-mapped
-/// (`::ffff:0:0/96`) or the NAT64 well-known prefix `64:ff9b::/96`
-/// (RFC 6052), which a NAT64 gateway forwards to the address in the low
-/// 32 bits. Unwrapping instead of blocking the whole NAT64 prefix keeps
-/// public IPv4-only sites reachable on DNS64 networks.
+/// (`::ffff:0:0/96`), SIIT IPv4-translated (`::ffff:0:0:0/96`), NAT64
+/// well-known prefix `64:ff9b::/96` (RFC 6052), 6to4 (`2002::/16`), or
+/// IPv4-compatible (`::x.y.z.w`). Unwrapping instead of blocking the whole
+/// NAT64/6to4 prefix keeps public IPv4-only sites reachable on DNS64 networks.
 fn embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
     match v6.segments() {
-        [0, 0, 0, 0, 0, 0xffff, hi, lo] | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] => Some(
+        [0, 0, 0, 0, 0, 0xffff, hi, lo]
+        | [0, 0, 0, 0, 0xffff, 0, hi, lo]
+        | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo]
+        | [0x2002, hi, lo, ..] => Some(std::net::Ipv4Addr::from(
+            (u32::from(hi) << 16) | u32::from(lo),
+        )),
+        [0, 0, 0, 0, 0, 0, hi, lo] if (hi, lo) != (0, 0) && (hi, lo) != (0, 1) => Some(
             std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)),
         ),
         _ => None,

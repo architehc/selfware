@@ -70,8 +70,8 @@ use super::k_quants::{
 };
 use super::kv_cache::{
     fwht_normalized_inplace_simd, measured_available_ram_mb_for_auto_kv,
-    resolve_auto_kv_plan_with_provenance, KvCache, KvCacheStats, KvLayerSpec, KvPrecision,
-    KvPrefixCheckpoint, PagedKvLayer, ShortConvState,
+    resolve_auto_kv_plan_with_provenance, resolve_explicit_kv_context_with_provenance, KvCache,
+    KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint, PagedKvLayer, ShortConvState,
 };
 use super::moe_residency::{ExpertKey, MoeResidencyPlanner, ResidencyTelemetry};
 use super::native_gemma3::{NativeGenOptions, NativeGenResult};
@@ -460,12 +460,15 @@ impl Inkling2Config {
             "inkling2_loop: {n_slot} cache slots exceed maximum {MAX_LOGICAL_SLOTS}"
         );
 
+        if requested_max_context == 0 {
+            bail!("{pfx} requested_max_context must be > 0 (got 0)");
+        }
         let context_length_train = gguf
             .kv_u32(&format!("{pfx}.context_length"))
             .map(|v| v as usize)
             .unwrap_or(1_048_576)
             .max(1);
-        let max_context = requested_max_context.max(1).min(context_length_train);
+        let max_context = requested_max_context.min(context_length_train);
 
         Ok(Self {
             architecture: arch,
@@ -2239,6 +2242,9 @@ impl NativeInkling2Engine {
         device_override: Option<ComputeDevicePreference>,
         context_explicit: bool,
     ) -> Result<Self> {
+        if max_context == 0 {
+            bail!("inkling2_loop requested max_context must be > 0 (got 0)");
+        }
         let mut config = Inkling2Config::from_gguf(&gguf, max_context)?;
         if max_context > config.context_length_train {
             if context_explicit {
@@ -2622,11 +2628,25 @@ impl NativeInkling2Engine {
         }
 
         let hw = probe_hardware();
+        let weight_bytes = gguf.file_len() as u64;
         let (chosen_precision, effective_context) = match kv_precision {
-            Some(explicit) => (explicit, config.max_context),
+            Some(explicit) => {
+                let (capped_ctx, warn_reason) = resolve_explicit_kv_context_with_provenance(
+                    &hw,
+                    explicit,
+                    weight_bytes,
+                    gguf.is_mmap(),
+                    &layer_specs,
+                    config.max_context,
+                    context_explicit,
+                )?;
+                if let Some(reason) = warn_reason {
+                    tracing::warn!("Inkling-2 native explicit KV sizing: {reason}");
+                }
+                (explicit, capped_ctx)
+            }
             None => {
                 let avail_mb = measured_available_ram_mb_for_auto_kv(&hw)?;
-                let weight_bytes = gguf.file_len() as u64;
                 let auto = resolve_auto_kv_plan_with_provenance(
                     avail_mb,
                     weight_bytes,
@@ -8978,5 +8998,23 @@ mod tests {
             })
             .unwrap();
         assert_eq!(warm_r2.token_ids, cold_r2.token_ids);
+    }
+
+    #[test]
+    fn inkling2_constructors_reject_zero_requested_max_context() {
+        let bytes = build_micro_inkling2_gguf(&default_micro_spec());
+        let gguf = GgufModelFile::from_bytes(bytes.clone()).unwrap();
+        assert!(
+            Inkling2Config::from_gguf(&gguf, 0).is_err(),
+            "Inkling2Config::from_gguf must reject requested_max_context == 0"
+        );
+        for kv in [Some(KvPrecision::Q8_0), None] {
+            let g = GgufModelFile::from_bytes(bytes.clone()).unwrap();
+            assert!(
+                NativeInkling2Engine::from_gguf_with_kv(g, 0, kv, "micro-inkling2".to_string())
+                    .is_err(),
+                "NativeInkling2Engine::from_gguf_with_kv must reject max_context == 0 (kv={kv:?})"
+            );
+        }
     }
 }

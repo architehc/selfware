@@ -403,15 +403,14 @@ pub(crate) fn extract_explicit_requested_tools<'a, I>(
 where
     I: IntoIterator<Item = &'a str>,
 {
-    use parking_lot::Mutex;
     use std::collections::HashMap;
-    use std::sync::LazyLock;
+    use std::sync::{LazyLock, Mutex};
 
     static CACHE: LazyLock<Mutex<HashMap<String, Vec<regex::Regex>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
     let mut required = std::collections::BTreeSet::new();
-    let mut cache = CACHE.lock();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
 
     for tool_name in tool_names {
         let regexes = cache.entry(tool_name.to_string()).or_insert_with(|| {

@@ -408,3 +408,46 @@ async fn onboarding_advisory_decouples_slow_prepare_from_bounded_boot_timeout() 
     .await;
     assert!(matches!(timeout_res, Err(("timeout", _))));
 }
+
+#[test]
+fn emit_config_preserves_existing_safety_without_auto_trusting_untrusted_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut plan = plan_in(&dir, "openrouter-free");
+    plan.model_override = Some("custom/updated-model".to_string());
+    std::fs::create_dir_all(plan.config_path.parent().unwrap()).unwrap();
+    let custom_allow = "/Users/ivo/preserved_project/**";
+    std::fs::write(
+        &plan.config_path,
+        format!(
+            "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"boot-assistant\"\n\n[safety]\nallowed_paths = [\"./**\", \"{custom_allow}\"]\nstrict_permissions = true\n"
+        ),
+    )
+    .unwrap();
+
+    // Ensure the temp file was not previously trusted
+    assert!(!crate::config::trust::is_config_trusted(&plan.config_path));
+
+    let written = emit_config(&plan).unwrap();
+    let body = std::fs::read_to_string(&written).unwrap();
+    crate::config::Config::validate_generated_toml(&body).unwrap();
+    let cfg: crate::config::Config = toml::from_str(&body).unwrap();
+
+    // Card fields updated, while [safety] allowed_paths & strict_permissions preserved intact
+    assert_eq!(cfg.model, "custom/updated-model");
+    assert_eq!(cfg.endpoint, plan.card.endpoint);
+    assert!(
+        cfg.safety.allowed_paths.contains(&custom_allow.to_string()),
+        "existing allowed_paths must be preserved: {:?}",
+        cfg.safety.allowed_paths
+    );
+    assert!(
+        cfg.safety.strict_permissions,
+        "strict_permissions = true must be preserved"
+    );
+
+    // Pre-existing untrusted config MUST NOT be auto-trusted by emit_config
+    assert!(
+        !crate::config::trust::is_config_trusted(&written),
+        "emit_config must not auto-trust pre-existing untrusted config"
+    );
+}

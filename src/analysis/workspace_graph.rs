@@ -10,13 +10,13 @@ use crate::analysis::code_graph::{
 use crate::cognitive::intelligence::{ProjectIntelligence, Symbol, SymbolKind};
 use crate::cognitive::knowledge_graph::SemanticLinker;
 use anyhow::{Context, Result};
-use once_cell::sync::Lazy;
 use regex::Regex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
-static IDENTIFIER_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*\b").expect("valid identifier regex"));
+static IDENTIFIER_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*\b").expect("valid identifier regex"));
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceGraphOptions {
@@ -105,19 +105,39 @@ pub fn render_workspace_graph(
             .filter(|s| !s.is_empty()),
     ) {
         let safe_focus = focus.replace(['\r', '\n', '\u{2028}', '\u{2029}'], " ");
+        let trunc_note = graph.truncated.then(|| {
+            format!(
+                "partial workspace graph (truncated=true): omitted {} incomplete or unindexed items",
+                graph.omitted_nodes
+            )
+        });
         return Ok(match format {
             OutputFormat::Ascii => {
-                format!("Focus: {safe_focus} (no matching nodes found)\n{rendered}")
+                match &trunc_note {
+                    Some(note) => {
+                        format!("Focus: {safe_focus} (no matching nodes found)\nNote: {note}\n{rendered}")
+                    }
+                    None => format!("Focus: {safe_focus} (no matching nodes found)\n{rendered}"),
+                }
             }
-            OutputFormat::Dot => {
-                format!("// Focus: {safe_focus} (no matching nodes found)\n{rendered}")
-            }
-            OutputFormat::Mermaid => {
-                format!("%% Focus: {safe_focus} (no matching nodes found)\n{rendered}")
-            }
-            OutputFormat::PlantUml => {
-                format!("' Focus: {safe_focus} (no matching nodes found)\n{rendered}")
-            }
+            OutputFormat::Dot => match &trunc_note {
+                Some(note) => format!(
+                    "// Focus: {safe_focus} (no matching nodes found)\n// Note: {note}\n{rendered}"
+                ),
+                None => format!("// Focus: {safe_focus} (no matching nodes found)\n{rendered}"),
+            },
+            OutputFormat::Mermaid => match &trunc_note {
+                Some(note) => format!(
+                    "%% Focus: {safe_focus} (no matching nodes found)\n%% Note: {note}\n{rendered}"
+                ),
+                None => format!("%% Focus: {safe_focus} (no matching nodes found)\n{rendered}"),
+            },
+            OutputFormat::PlantUml => match &trunc_note {
+                Some(note) => format!(
+                    "' Focus: {safe_focus} (no matching nodes found)\n' Note: {note}\n{rendered}"
+                ),
+                None => format!("' Focus: {safe_focus} (no matching nodes found)\n{rendered}"),
+            },
             OutputFormat::Json => {
                 if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&rendered) {
                     if let Some(obj) = value.as_object_mut() {
@@ -126,6 +146,14 @@ pub fn render_workspace_graph(
                             serde_json::Value::String(focus.to_string()),
                         );
                         obj.insert("focus_matched".to_string(), serde_json::Value::Bool(false));
+                        if let Some(note) = trunc_note {
+                            obj.insert("truncated".to_string(), serde_json::Value::Bool(true));
+                            obj.insert(
+                                "omitted_nodes".to_string(),
+                                serde_json::json!(graph.omitted_nodes),
+                            );
+                            obj.insert("note".to_string(), serde_json::Value::String(note));
+                        }
                     }
                     serde_json::to_string_pretty(&value).unwrap_or(rendered)
                 } else {
@@ -134,25 +162,43 @@ pub fn render_workspace_graph(
             }
         });
     }
-    if graph.truncated {
+    let (cycles, cycles_partial) = graph.find_cycles_with_completeness();
+    if graph.truncated || cycles_partial {
         let focus_opt = options
             .focus
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let note = if focus_opt.is_some() {
+        let cycle_suffix = if cycles_partial {
             format!(
-                "partial focused subgraph: showing {} nodes, omitted {} reachable nodes (max_nodes={}, depth={})",
-                graph.node_count(),
-                graph.omitted_nodes,
-                options.max_nodes,
-                options.neighborhood_depth,
+                "; cycles: {} (cycles_partial=true)",
+                crate::analysis::code_graph::format_cycle_count(cycles.len(), true)
             )
         } else {
+            String::new()
+        };
+        let note = if graph.truncated {
+            if focus_opt.is_some() {
+                format!(
+                    "partial focused subgraph: showing {} nodes, omitted {} reachable nodes (max_nodes={}, depth={}){}",
+                    graph.node_count(),
+                    graph.omitted_nodes,
+                    options.max_nodes,
+                    options.neighborhood_depth,
+                    cycle_suffix,
+                )
+            } else {
+                format!(
+                    "partial workspace graph: showing {} nodes, omitted {} incomplete or unindexed items{}",
+                    graph.node_count(),
+                    graph.omitted_nodes,
+                    cycle_suffix,
+                )
+            }
+        } else {
             format!(
-                "partial workspace graph: showing {} nodes, omitted {} incomplete or unindexed items",
-                graph.node_count(),
-                graph.omitted_nodes,
+                "cycle enumeration capped: cycles={} (cycles_partial=true)",
+                crate::analysis::code_graph::format_cycle_count(cycles.len(), true)
             )
         };
         return Ok(match format {
@@ -170,10 +216,17 @@ pub fn render_workspace_graph(
                             );
                             obj.insert("focus_matched".to_string(), serde_json::Value::Bool(true));
                         }
-                        obj.insert("truncated".to_string(), serde_json::Value::Bool(true));
+                        obj.insert(
+                            "truncated".to_string(),
+                            serde_json::Value::Bool(graph.truncated),
+                        );
                         obj.insert(
                             "omitted_nodes".to_string(),
                             serde_json::json!(graph.omitted_nodes),
+                        );
+                        obj.insert(
+                            "cycles_partial".to_string(),
+                            serde_json::Value::Bool(cycles_partial),
                         );
                         obj.insert("note".to_string(), serde_json::Value::String(note));
                     }
@@ -236,9 +289,11 @@ pub fn summarize_graph(graph: &CodeGraph) -> WorkspaceGraphSummary {
 
 fn build_full_graph(options: &WorkspaceGraphOptions) -> Result<CodeGraph> {
     let root = canonicalize_root(&options.root)?;
+    let root_str = root.to_str();
     let workspace_name = root
         .file_name()
-        .map(|name| name.to_string_lossy().to_string())
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
         .unwrap_or_else(|| "workspace".to_string());
 
     let mut intelligence = ProjectIntelligence::new(root.clone());
@@ -258,15 +313,24 @@ fn build_full_graph(options: &WorkspaceGraphOptions) -> Result<CodeGraph> {
     };
 
     let mut graph = CodeGraph::new(&workspace_name);
+    // `completeness.is_incomplete()` / `omitted_count()` include non-Rust source
+    // files (`unsupported_symbol_files`) alongside walk, skipped-file, and
+    // partial-Rust-symbol omissions so polyglot and non-Rust trees never report
+    // exact complete node or file counts.
     if completeness.is_incomplete() {
         graph.truncated = true;
         graph.omitted_nodes = completeness.omitted_count();
     }
-    let package_id = graph.add_node(
-        GraphNode::new(&format!("pkg::{workspace_name}"), NodeType::Package)
-            .with_qualified_name(&workspace_name)
-            .in_file(&root.to_string_lossy()),
-    );
+    if root_str.is_none() {
+        graph.truncated = true;
+        graph.omitted_nodes = graph.omitted_nodes.saturating_add(1);
+    }
+    let mut pkg_node = GraphNode::new(&format!("pkg::{workspace_name}"), NodeType::Package)
+        .with_qualified_name(&workspace_name);
+    if let Some(valid_root) = root_str {
+        pkg_node = pkg_node.in_file(valid_root);
+    }
+    let package_id = graph.add_node(pkg_node);
 
     let mut file_nodes = HashMap::<PathBuf, String>::new();
     let mut indexed_symbols = Vec::<IndexedSymbol>::new();
@@ -281,7 +345,11 @@ fn build_full_graph(options: &WorkspaceGraphOptions) -> Result<CodeGraph> {
             .map_err(|_| anyhow::anyhow!("failed to acquire symbol index"))?;
 
         for file in &rust_files {
-            let relative = relative_display(file, &root);
+            let Some(relative) = strict_relative_utf8(file, &root) else {
+                graph.truncated = true;
+                graph.omitted_nodes = graph.omitted_nodes.saturating_add(1);
+                continue;
+            };
             let file_name = format!("file::{relative}");
             let file_id = graph.add_node(
                 GraphNode::new(&file_name, NodeType::File)
@@ -294,8 +362,13 @@ fn build_full_graph(options: &WorkspaceGraphOptions) -> Result<CodeGraph> {
 
             if let Some(file_symbols) = symbols.in_file(file) {
                 for symbol in file_symbols {
-                    let unique_name = symbol_unique_name(symbol, &root);
-                    let qualified = symbol_qualified_name(symbol, &root);
+                    let Some(sym_rel) = strict_relative_utf8(&symbol.file, &root) else {
+                        graph.truncated = true;
+                        graph.omitted_nodes = graph.omitted_nodes.saturating_add(1);
+                        continue;
+                    };
+                    let unique_name = format!("symbol::{sym_rel}::{}:{}", symbol.name, symbol.line);
+                    let qualified = format!("{sym_rel}::{}", symbol.name);
                     let mut node =
                         GraphNode::new(&unique_name, symbol_kind_to_node_type(&symbol.kind))
                             .with_qualified_name(&qualified)
@@ -333,6 +406,9 @@ fn build_full_graph(options: &WorkspaceGraphOptions) -> Result<CodeGraph> {
         let linker = SemanticLinker::new();
 
         for file in &rust_files {
+            if !file_nodes.contains_key(file) {
+                continue;
+            }
             let content = crate::evolve::graph::read_broad_discovery_utf8(file)
                 .with_context(|| format!("failed to read Rust source '{}'", file.display()))?;
 
@@ -378,24 +454,11 @@ fn canonicalize_root(root: &Path) -> Result<PathBuf> {
         .with_context(|| format!("failed to resolve workspace root '{}'", root.display()))
 }
 
-fn relative_display(path: &Path, root: &Path) -> String {
+fn strict_relative_utf8(path: &Path, root: &Path) -> Option<String> {
     path.strip_prefix(root)
         .unwrap_or(path)
-        .to_string_lossy()
-        .to_string()
-}
-
-fn symbol_unique_name(symbol: &Symbol, root: &Path) -> String {
-    format!(
-        "symbol::{}::{}:{}",
-        relative_display(&symbol.file, root),
-        symbol.name,
-        symbol.line
-    )
-}
-
-fn symbol_qualified_name(symbol: &Symbol, root: &Path) -> String {
-    format!("{}::{}", relative_display(&symbol.file, root), symbol.name)
+        .to_str()
+        .map(str::to_string)
 }
 
 fn symbol_kind_to_node_type(kind: &SymbolKind) -> NodeType {

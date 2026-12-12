@@ -104,7 +104,10 @@ fn init_scaffold_git_repo(dir: &Path, initial_commit: bool) {
 
 /// Scaffolds a new greenfield Rust project.
 pub fn scaffold_rust(name: &str, dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir.join("src"))?;
+    let src_dir = dir.join("src");
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&src_dir)?;
+    std::fs::create_dir_all(&src_dir)?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&src_dir)?;
 
     // Cargo.toml
     let cargo_toml = format!(
@@ -123,7 +126,7 @@ edition = "2021"
 
     // src/lib.rs
     crate::session::checkpoint::write_bytes_atomically(
-        &dir.join("src/lib.rs"),
+        &src_dir.join("lib.rs"),
         b"// Implement here\n",
         0o644,
     )?;
@@ -135,7 +138,9 @@ edition = "2021"
 
 /// Scaffolds a new Python project.
 pub fn scaffold_python(dir: &Path) -> std::io::Result<()> {
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dir)?;
     std::fs::create_dir_all(dir)?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dir)?;
 
     init_scaffold_git_repo(dir, false);
 
@@ -144,7 +149,9 @@ pub fn scaffold_python(dir: &Path) -> std::io::Result<()> {
 
 /// Scaffolds a new Go project.
 pub fn scaffold_go(module: &str, dir: &Path) -> std::io::Result<()> {
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dir)?;
     std::fs::create_dir_all(dir)?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dir)?;
 
     // go.mod
     let go_mod = format!(
@@ -200,34 +207,123 @@ pub fn scaffold_template(template: &str, templates_dir: &Path, dir: &Path) -> st
     Ok(())
 }
 
-/// Recursively copy a directory, refusing symlinks.
+fn read_regular_file_no_symlink(src: &Path) -> std::io::Result<(Vec<u8>, u32)> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(src)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing to copy non-regular file in template: {}",
+                    src.display()
+                ),
+            ));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        file.read_to_end(&mut buf)?;
+        Ok((buf, if mode == 0 { 0o644 } else { mode }))
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(src)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing to copy non-regular file in template: {}",
+                    src.display()
+                ),
+            ));
+        }
+        Ok((std::fs::read(src)?, 0o644))
+    }
+}
+
+/// Recursively copy a directory, refusing symlinks on source, destination, and ancestors.
 fn copy_dir_all(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> {
-    let src_meta = std::fs::symlink_metadata(&src)?;
-    if src_meta.file_type().is_symlink() {
+    let src = src.as_ref();
+    let dst = dst.as_ref();
+    let src_meta = std::fs::symlink_metadata(src)?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
-                "Refusing to copy symlink template directory: {}",
-                src.as_ref().display()
+                "Refusing to copy symlink or non-directory template directory: {}",
+                src.display()
             ),
         ));
     }
-    std::fs::create_dir_all(&dst)?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dst)?;
+    std::fs::create_dir_all(dst)?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
-        let ty = entry.file_type()?;
+        let entry_path = entry.path();
+        let src_entry_meta = std::fs::symlink_metadata(&entry_path)?;
+        let ty = src_entry_meta.file_type();
         if ty.is_symlink() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!(
                     "Refusing to copy symlink in template: {}",
-                    entry.path().display()
+                    entry_path.display()
                 ),
             ));
-        } else if ty.is_dir() {
-            copy_dir_all(entry.path(), dst.as_ref().join(entry.file_name()))?;
+        }
+        let dst_entry = dst.join(entry.file_name());
+        match std::fs::symlink_metadata(&dst_entry) {
+            Ok(dst_meta) if dst_meta.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing to overwrite symlink destination: {}",
+                        dst_entry.display()
+                    ),
+                ));
+            }
+            Ok(dst_meta) if ty.is_dir() && !dst_meta.is_dir() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing to replace non-directory destination with directory: {}",
+                        dst_entry.display()
+                    ),
+                ));
+            }
+            Ok(dst_meta) if !ty.is_dir() && !dst_meta.file_type().is_file() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing to overwrite non-regular destination: {}",
+                        dst_entry.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if ty.is_dir() {
+            copy_dir_all(&entry_path, &dst_entry)?;
+        } else if ty.is_file() {
+            let (bytes, mode) = read_regular_file_no_symlink(&entry_path)?;
+            crate::session::checkpoint::write_bytes_atomically(&dst_entry, &bytes, mode)?;
         } else {
-            std::fs::copy(entry.path(), dst.as_ref().join(entry.file_name()))?;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing to copy special file in template: {}",
+                    entry_path.display()
+                ),
+            ));
         }
     }
     Ok(())
@@ -294,3 +390,58 @@ pub struct ProjectResult {
 #[cfg(test)]
 #[path = "../../../tests/unit/bench_harness/long_running/project/project_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod symlink_safety_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn scaffolds_and_copy_dir_all_reject_symlink_ancestors_and_planted_destinations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside_dir = tmp.path().join("outside_dir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let outside_file = tmp.path().join("outside_sentinel.txt");
+        std::fs::write(&outside_file, b"OUTSIDE_SENTINEL").unwrap();
+
+        let sym_anc = tmp.path().join("sym_anc");
+        symlink(&outside_dir, &sym_anc).unwrap();
+
+        assert!(scaffold_rust("calc", &sym_anc.join("rust_proj")).is_err());
+        assert!(!outside_dir.join("rust_proj").exists());
+
+        assert!(scaffold_python(&sym_anc.join("py_proj")).is_err());
+        assert!(!outside_dir.join("py_proj").exists());
+
+        assert!(scaffold_go("example.com/app", &sym_anc.join("go_proj")).is_err());
+        assert!(!outside_dir.join("go_proj").exists());
+
+        let src_tpl = tmp.path().join("src_tpl");
+        std::fs::create_dir_all(src_tpl.join("sub")).unwrap();
+        std::fs::write(src_tpl.join("README.md"), b"hello\n").unwrap();
+        std::fs::write(src_tpl.join("sub").join("lib.rs"), b"pub fn ok() {}\n").unwrap();
+
+        // copy_dir_all under symlinked ancestor -> rejected before create_dir_all.
+        assert!(copy_dir_all(&src_tpl, sym_anc.join("copied")).is_err());
+        assert!(!outside_dir.join("copied").exists());
+
+        // copy_dir_all over planted destination symlink -> rejected without modifying outside_file.
+        let planted_dst = tmp.path().join("planted_dst");
+        std::fs::create_dir_all(&planted_dst).unwrap();
+        symlink(&outside_file, planted_dst.join("README.md")).unwrap();
+        assert!(copy_dir_all(&src_tpl, &planted_dst).is_err());
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"OUTSIDE_SENTINEL");
+
+        // Valid copy_dir_all -> succeeds.
+        let clean_dst = tmp.path().join("clean_dst");
+        copy_dir_all(&src_tpl, &clean_dst).unwrap();
+        assert_eq!(
+            std::fs::read(clean_dst.join("README.md")).unwrap(),
+            b"hello\n"
+        );
+        assert_eq!(
+            std::fs::read(clean_dst.join("sub").join("lib.rs")).unwrap(),
+            b"pub fn ok() {}\n"
+        );
+    }
+}

@@ -204,8 +204,12 @@ pub(crate) fn render_hard_compress_boundary(raw_task: Option<&str>, task_room: u
         if best > 0 {
             return format_truncated(best);
         }
+        let zero = format_truncated(0);
+        if estimate_content_tokens(&zero) <= task_room {
+            return zero;
+        }
     }
-    format_truncated(0)
+    COMPRESSED_NOTE.to_string()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2368,6 +2372,8 @@ impl Agent {
             .map(|s| s.token_count)
             .sum();
         let mut omitted_rs_files = 0usize;
+        let mut unreadable_rs_files = 0usize;
+        let mut empty_rs_files = 0usize;
 
         for (idx, path) in files_at_tree.iter().enumerate() {
             if self.context_map.remaining() < 20
@@ -2384,6 +2390,10 @@ impl Agent {
 
             // Check measured budget before loading (`AGENTS.md` Rule 4).
             let estimate = self.context_map.can_load(path, ContextMode::Lite).await;
+            if estimate.used_fallback {
+                unreadable_rs_files += 1;
+                continue;
+            }
             if !estimate.fits
                 || total_skeleton_tokens.saturating_add(estimate.estimated_tokens)
                     > skeleton_token_budget
@@ -2395,12 +2405,16 @@ impl Agent {
             let full_path = root.join(path);
             let content = match read_discovered_context_file(&full_path).await {
                 Some(content) => content,
-                None => continue,
+                None => {
+                    unreadable_rs_files += 1;
+                    continue;
+                }
             };
 
             let content = self.sanitize_context_data(path, &content);
             let skeleton = extract_rust_skeleton(path, &content);
             if skeleton.items.is_empty() {
+                empty_rs_files += 1;
                 continue;
             }
             if total_skeleton_tokens.saturating_add(skeleton.token_count) > skeleton_token_budget {
@@ -2424,20 +2438,30 @@ impl Agent {
         // Repository content retains data provenance; it must never become a
         // system instruction merely because a helper loaded it automatically.
         if loaded > 0 {
-            let coverage_line =
-                if loaded == total_rs_files && non_rs_files == 0 && omitted_rs_files == 0 {
-                    format!(
-                        "Loaded signatures for all {loaded} Rust files in workspace: \
-                         use `file_read` for implementation bodies you need in full detail."
-                    )
-                } else {
-                    format!(
-                        "Loaded signatures for {loaded} of {total_rs_files} Rust files \
-                         ({non_rs_files} non-Rust files in workspace; {omitted_rs_files} Rust \
-                         files omitted for budget — use directory_tree / symbol_search / \
-                         file_read for the rest)."
-                    )
-                };
+            let coverage_line = if loaded == total_rs_files
+                && non_rs_files == 0
+                && omitted_rs_files == 0
+                && unreadable_rs_files == 0
+                && empty_rs_files == 0
+            {
+                format!(
+                    "Loaded signatures for all {loaded} Rust files in workspace: \
+                     use `file_read` for implementation bodies you need in full detail."
+                )
+            } else {
+                let mut skip_breakdown =
+                    format!("{omitted_rs_files} Rust files omitted for budget");
+                if unreadable_rs_files > 0 || empty_rs_files > 0 {
+                    skip_breakdown.push_str(&format!(
+                        ", {unreadable_rs_files} unreadable, {empty_rs_files} empty outline"
+                    ));
+                }
+                format!(
+                    "Loaded signatures for {loaded} of {total_rs_files} Rust files \
+                     ({non_rs_files} non-Rust files in workspace; {skip_breakdown} — use \
+                     directory_tree / symbol_search / file_read for the rest)."
+                )
+            };
             let mut skeleton_text = format!(
                 "\n\n## Codebase Overview ({loaded} Rust files, function/struct signatures)\n\
                  {coverage_line}\n\n"
@@ -2456,10 +2480,12 @@ impl Agent {
 
         let stats = self.context_map.stats();
         tracing::info!(
-            "Review mode: loaded {} of {} Rust skeletons ({} omitted for budget, {} non-Rust; {} tokens, {:.0}% of budget)",
+            "Review mode: loaded {} of {} Rust skeletons ({} omitted for budget, {} unreadable, {} empty outline, {} non-Rust; {} tokens, {:.0}% of budget)",
             loaded,
             total_rs_files,
             omitted_rs_files,
+            unreadable_rs_files,
+            empty_rs_files,
             non_rs_files,
             stats.l2_tokens,
             self.context_map.usage_fraction() * 100.0
@@ -2480,22 +2506,31 @@ impl Agent {
         let key =
             super::context::canonical_workspace_path(path, Some(self.path_key_root.as_path()));
         let p = Path::new(&key);
-        // Estimate before loading.
+        // Estimate before loading. When `p` is not readable on disk (e.g. an
+        // in-memory read passed directly), measure the already-sanitized
+        // `content` rather than compressing from a byte-size fallback.
         let estimate = self
             .context_map
             .can_load(p, crate::evolve::ContextMode::Full)
             .await;
         if !estimate.fits {
-            // Auto-compress to make room. compress_to_fit takes the TOTAL
-            // free room required (the full estimate), not the additional
-            // deficit over remaining().
-            let freed = self.context_map.compress_to_fit(estimate.estimated_tokens);
-            tracing::debug!(
-                "Auto-compressed {} tokens to fit {} (estimate {})",
-                freed,
-                path,
+            let needed = if estimate.used_fallback {
+                crate::token_count::estimate_content_tokens(&content)
+            } else {
                 estimate.estimated_tokens
-            );
+            };
+            if self.context_map.remaining() < needed {
+                // Auto-compress to make room. compress_to_fit takes the TOTAL
+                // free room required (the full measured cost), not the
+                // additional deficit over remaining().
+                let freed = self.context_map.compress_to_fit(needed);
+                tracing::debug!(
+                    "Auto-compressed {} tokens to fit {} (estimate {})",
+                    freed,
+                    path,
+                    needed
+                );
+            }
         }
         self.context_map.load_full(p, content);
     }
@@ -2541,21 +2576,27 @@ impl Agent {
                     continue;
                 }
 
-                // Check budget.
+                let content = self.sanitize_context_data(&path, &content);
+                let token_count = crate::token_count::estimate_content_tokens(&content);
+
+                // Check budget using the measured cost (never an unmeasured fallback).
                 let estimate = self.context_map.can_load(&path, ContextMode::Full).await;
-                if !estimate.fits {
+                let needed = if estimate.used_fallback {
+                    token_count
+                } else {
+                    estimate.estimated_tokens
+                };
+                if !estimate.fits || self.context_map.remaining() < needed {
                     // Try to compress existing content to make room.
                     // compress_to_fit takes the TOTAL free room required
                     // (the full estimate), not the additional deficit.
-                    self.context_map.compress_to_fit(estimate.estimated_tokens);
-                    if self.context_map.remaining() < estimate.estimated_tokens {
+                    self.context_map.compress_to_fit(needed);
+                    if self.context_map.remaining() < needed {
                         skipped += 1;
                         continue; // Can't fit even after compression.
                     }
                 }
 
-                let content = self.sanitize_context_data(&path, &content);
-                let token_count = crate::token_count::estimate_content_tokens(&content);
                 self.context_map.load_full(&path, content);
                 tokens_added += token_count;
                 loaded += 1;

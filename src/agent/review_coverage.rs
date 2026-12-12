@@ -31,8 +31,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::Serialize;
 
@@ -203,13 +203,13 @@ pub(crate) struct ReviewSession {
     shard_evidence: Vec<super::citation_check::ShardEvidence>,
 }
 
-static FINDING_LINE: Lazy<Regex> = Lazy::new(|| {
+static FINDING_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)^\s*(?:[-*•]\s*)?(?:\*\*)?finding(?:\*\*)?\s*(?:\d+\s*)?[:\-–—]\s*(?:\*\*)?\s*(.+)$",
     )
     .expect("valid regex")
 });
-static CITATION: Lazy<Regex> = Lazy::new(|| {
+static CITATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:[A-Za-z0-9_.\-]+/)*[A-Za-z0-9_\-]+\.[A-Za-z0-9]{1,6}:\d+").expect("valid regex")
 });
 
@@ -551,28 +551,8 @@ impl ReviewSession {
         let bare = format!("{head}\n{close}");
         let bare_tokens = estimate_content_tokens(&bare);
         if bare_tokens > budget {
-            let empty_wrapped = format!("{open}\n{close}");
-            let tag_overhead = estimate_content_tokens(&empty_wrapped) + 4;
-            if tag_overhead > budget {
-                return String::new();
-            }
             let inner = head.strip_prefix(open).unwrap_or(&head).trim_start();
-            let mut inner_budget = budget.saturating_sub(tag_overhead);
-            loop {
-                let shrunk = super::context::shrink_text_head_tail_to_tokens(inner, inner_budget);
-                let candidate = format!("{open}\n{shrunk}\n{close}");
-                if estimate_content_tokens(&candidate) <= budget {
-                    return candidate;
-                }
-                if inner_budget == 0 {
-                    return if estimate_content_tokens(&empty_wrapped) <= budget {
-                        empty_wrapped
-                    } else {
-                        String::new()
-                    };
-                }
-                inner_budget = (inner_budget * 9) / 10;
-            }
+            return Self::fit_wrapped_review_note(open, inner, close, budget);
         }
         let mut room = budget.saturating_sub(bare_tokens);
         let mut body: Vec<String> = Vec::new();
@@ -949,6 +929,42 @@ impl ReviewSession {
         lines.join("\n")
     }
 
+    /// Fit `<open>\n<inner>\n<close>` strictly within `budget` tokens by
+    /// subtracting the exact measured overflow on each miss rather than a
+    /// heuristic 9/10 haircut (`AGENTS.md` Rule 4).
+    fn fit_wrapped_review_note(open: &str, inner: &str, close: &str, budget: usize) -> String {
+        if budget == 0 {
+            return String::new();
+        }
+        let empty_wrapped = format!("{open}\n{close}");
+        let empty_tokens = estimate_content_tokens(&empty_wrapped);
+        if empty_tokens > budget {
+            return String::new();
+        }
+        let full = format!("{open}\n{inner}\n{close}");
+        if estimate_content_tokens(&full) <= budget {
+            return full;
+        }
+        let mut inner_budget = budget.saturating_sub(empty_tokens);
+        loop {
+            let shrunk = super::context::shrink_text_head_tail_to_tokens(inner, inner_budget);
+            let candidate = if shrunk.is_empty() {
+                empty_wrapped.clone()
+            } else {
+                format!("{open}\n{shrunk}\n{close}")
+            };
+            let measured = estimate_content_tokens(&candidate);
+            if measured <= budget {
+                return candidate;
+            }
+            if inner_budget == 0 {
+                return empty_wrapped;
+            }
+            let overflow = measured.saturating_sub(budget).max(1);
+            inner_budget = inner_budget.saturating_sub(overflow);
+        }
+    }
+
     /// The per-turn status note (reading or synthesis), within `budget`
     /// tokens (measured).
     pub(crate) fn turn_note(
@@ -1040,61 +1056,21 @@ impl ReviewSession {
             return String::new();
         }
         let header = out.join("\n");
+        let open = "<review_status>";
         let close = "</review_status>";
+        let header_inner = header.strip_prefix(open).unwrap_or(&header).trim_start();
         if self.findings.is_empty() {
-            let candidate = format!("{header}\nFindings recorded so far: none.\n{close}");
-            if estimate_content_tokens(&candidate) <= budget {
-                return candidate;
-            }
-            let tag_overhead =
-                estimate_content_tokens("<review_status>") + estimate_content_tokens(close) + 4;
-            if tag_overhead > budget {
-                return String::new();
-            }
-            let inner = header
-                .strip_prefix("<review_status>")
-                .unwrap_or(&header)
-                .trim_start();
-            let shrunk = super::context::shrink_text_head_tail_to_tokens(
-                inner,
-                budget.saturating_sub(tag_overhead),
-            );
-            return format!("<review_status>\n{shrunk}\n{close}");
+            let inner = format!("{header_inner}\nFindings recorded so far: none.");
+            return Self::fit_wrapped_review_note(open, &inner, close, budget);
         }
         let findings_title = format!("Findings recorded so far ({}):", self.findings.len());
         let bare_with_title = format!("{header}\n{findings_title}\n{close}");
-        let fixed_cost = estimate_content_tokens(&bare_with_title) + 2;
-        if fixed_cost > budget {
-            let empty_wrapped = format!("<review_status>\n{close}");
-            let tag_overhead = estimate_content_tokens(&empty_wrapped) + 4;
-            if tag_overhead > budget {
-                return String::new();
-            }
-            let inner = format!(
-                "{}\n{findings_title}",
-                header
-                    .strip_prefix("<review_status>")
-                    .unwrap_or(&header)
-                    .trim_start()
-            );
-            let mut inner_budget = budget.saturating_sub(tag_overhead);
-            loop {
-                let shrunk = super::context::shrink_text_head_tail_to_tokens(&inner, inner_budget);
-                let candidate = format!("<review_status>\n{shrunk}\n{close}");
-                if estimate_content_tokens(&candidate) <= budget {
-                    return candidate;
-                }
-                if inner_budget == 0 {
-                    return if estimate_content_tokens(&empty_wrapped) <= budget {
-                        empty_wrapped
-                    } else {
-                        String::new()
-                    };
-                }
-                inner_budget = (inner_budget * 9) / 10;
-            }
+        let bare_cost = estimate_content_tokens(&bare_with_title);
+        let inner_with_title = format!("{header_inner}\n{findings_title}");
+        if bare_cost > budget {
+            return Self::fit_wrapped_review_note(open, &inner_with_title, close, budget);
         }
-        let mut room = budget.saturating_sub(fixed_cost);
+        let mut room = budget.saturating_sub(bare_cost);
         loop {
             let rendered_findings = self.render_findings(room);
             let candidate = if rendered_findings.is_empty() {
@@ -1102,10 +1078,15 @@ impl ReviewSession {
             } else {
                 format!("{header}\n{findings_title}\n{rendered_findings}\n{close}")
             };
-            if estimate_content_tokens(&candidate) <= budget || room == 0 {
+            let measured = estimate_content_tokens(&candidate);
+            if measured <= budget {
                 return candidate;
             }
-            room = (room * 9) / 10;
+            if room == 0 {
+                return Self::fit_wrapped_review_note(open, &inner_with_title, close, budget);
+            }
+            let overflow = measured.saturating_sub(budget).max(1);
+            room = room.saturating_sub(overflow);
         }
     }
 
@@ -1514,28 +1495,68 @@ impl Agent {
         let scope = crate::analysis::repo_inventory::resolve_review_scope(&task, &inventory);
         let plan = inventory.review_plan(scope);
         crate::output::review_inventory(&inventory.render_text(Some(&plan)));
-        let wrapper_sample = format!(
-            "{REVIEW_INVENTORY_NOTE_MARKER}\n\
-             This is a REVIEW. The harness inventoried the repository deterministically:\n\n\n\
-             How this review works: read every file in the reading plan with file_read (whole file, \
-             or consecutive line_range chunks for large files); outlines, directory listings and grep \
-             hits do not count as reading. Record each finding as soon as you see it, as its own line \
-             `FINDING: path:line — what is wrong and why` — recorded findings survive context \
-             compaction. A final answer is refused while planned files remain unread (unless the \
-             budget runs out; the review is then reported as PARTIAL). The final review cites \
-             path:line for every finding.\n\
-             </selfware_context_note>"
-        );
-        let used_before_inventory = crate::token_count::estimate_messages_tokens(&self.messages)
+        let format_inventory_note = |compact: &str| {
+            let intro = if compact.is_empty() {
+                "This is a REVIEW. The harness inventoried the repository deterministically \
+                 (compact inventory omitted to fit context budget)."
+                    .to_string()
+            } else {
+                format!(
+                    "This is a REVIEW. The harness inventoried the repository deterministically:\n{compact}"
+                )
+            };
+            format!(
+                "{REVIEW_INVENTORY_NOTE_MARKER}\n\
+                 {intro}\n\n\
+                 How this review works: read every file in the reading plan with file_read (whole file, \
+                 or consecutive line_range chunks for large files); outlines, directory listings and grep \
+                 hits do not count as reading. Record each finding as soon as you see it, as its own line \
+                 `FINDING: path:line — what is wrong and why` — recorded findings survive context \
+                 compaction. A final answer is refused while planned files remain unread (unless the \
+                 budget runs out; the review is then reported as PARTIAL). The final review cites \
+                 path:line for every finding.\n\
+                 </selfware_context_note>"
+            )
+        };
+        let used_without_note = crate::token_count::estimate_messages_tokens(&self.messages)
             .saturating_add(super::context::work_ledger_token_cap(
                 self.max_context_tokens,
             ))
-            .saturating_add(estimate_content_tokens(&wrapper_sample))
             .saturating_add(256);
-        let inventory_budget = self
-            .max_context_tokens
-            .saturating_sub(used_before_inventory);
-        let compact = inventory.render_compact(&plan, inventory_budget);
+        let note_msg_budget = self.max_context_tokens.saturating_sub(used_without_note);
+        let msg_overhead = crate::token_count::estimate_message_tokens(&Message::user(""));
+        let note_content_budget = note_msg_budget.saturating_sub(msg_overhead);
+        let empty_note = format_inventory_note("");
+        let empty_note_tokens = estimate_content_tokens(&empty_note);
+        let fitted_note = if empty_note_tokens >= note_content_budget {
+            let inner = empty_note
+                .strip_prefix(REVIEW_INVENTORY_NOTE_MARKER)
+                .unwrap_or(&empty_note)
+                .strip_suffix("</selfware_context_note>")
+                .unwrap_or(&empty_note)
+                .trim();
+            ReviewSession::fit_wrapped_review_note(
+                REVIEW_INVENTORY_NOTE_MARKER,
+                inner,
+                "</selfware_context_note>",
+                note_content_budget,
+            )
+        } else {
+            let mut inv_budget = note_content_budget.saturating_sub(empty_note_tokens);
+            loop {
+                let compact = inventory.render_compact(&plan, inv_budget);
+                let candidate = format_inventory_note(&compact);
+                let measured = estimate_content_tokens(&candidate);
+                if measured <= note_content_budget {
+                    break candidate;
+                }
+                if inv_budget == 0 {
+                    break empty_note;
+                }
+                let excess = measured.saturating_sub(note_content_budget).max(1);
+                inv_budget = inv_budget.saturating_sub(excess);
+            }
+        };
         let mut session = ReviewSession::new(&inventory, plan);
         if let Some(snapshot) = pending.as_ref() {
             session.restore(snapshot);
@@ -1557,26 +1578,15 @@ impl Agent {
                 .messages
                 .iter()
                 .any(|m| m.content.text().contains(REVIEW_INVENTORY_NOTE_MARKER));
-        if !has_note {
-            self.push_review_inventory_note(&compact);
+        if !has_note && !fitted_note.is_empty() {
+            self.push_review_inventory_note(fitted_note);
         }
         let mut state = self.review.lock().unwrap_or_else(|e| e.into_inner());
         state.session = session.needed().then(|| Box::new(session));
     }
 
-    fn push_review_inventory_note(&mut self, compact: &str) {
-        self.messages.push(Message::user(format!(
-            "{REVIEW_INVENTORY_NOTE_MARKER}\n\
-             This is a REVIEW. The harness inventoried the repository deterministically:\n{compact}\n\n\
-             How this review works: read every file in the reading plan with file_read (whole file, \
-             or consecutive line_range chunks for large files); outlines, directory listings and grep \
-             hits do not count as reading. Record each finding as soon as you see it, as its own line \
-             `FINDING: path:line — what is wrong and why` — recorded findings survive context \
-             compaction. A final answer is refused while planned files remain unread (unless the \
-             budget runs out; the review is then reported as PARTIAL). The final review cites \
-             path:line for every finding.\n\
-             </selfware_context_note>"
-        )));
+    fn push_review_inventory_note(&mut self, fitted_note: String) {
+        self.messages.push(Message::user(fitted_note));
     }
 
     /// The `file_read` ranges `messages` deliver to the model, as
@@ -2643,6 +2653,18 @@ mod tests {
             s.turn_note(ReviewPhase::Reading, None, 0).is_empty(),
             "0-token free room must not emit a 400-token floor turn_note"
         );
+
+        // Empty-findings `turn_note` must also remeasure its wrapped output and
+        // never exceed tight budgets (`S2-5`).
+        let empty_session = session(&[("src/a.rs", 100)]);
+        for tight_budget in [1, 4, 8, 12, 16, 24, 40, 80] {
+            let note = empty_session.turn_note(ReviewPhase::Reading, None, tight_budget);
+            let measured = estimate_content_tokens(&note);
+            assert!(
+                measured <= tight_budget,
+                "empty-findings turn_note ({measured} tok) exceeded tight budget {tight_budget}: {note:?}"
+            );
+        }
     }
 }
 

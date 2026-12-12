@@ -1193,3 +1193,266 @@ fn test_is_denied_catches_nonexistent_file_under_symlinked_subdir() {
         "non-existent regular file inside real src/ dir must remain allowed"
     );
 }
+
+#[test]
+fn test_corrupt_symlink_and_unreadable_history_latches_load_failure_and_refuses_overwrite() {
+    let _lock = crate::safety::killswitch::KILLSWITCH_TEST_LOCK.lock();
+    crate::safety::killswitch::reset_in_process();
+
+    let dir = tempfile::tempdir().unwrap();
+    let project_root = dir.path().join("project");
+    std::fs::create_dir_all(project_root.join("src")).unwrap();
+    std::fs::write(
+        project_root.join("src/todo.rs"),
+        "pub fn work() -> usize {\n    1 // TODO: real inline target\n}\n",
+    )
+    .unwrap();
+
+    let sample_record = || ImprovementRecord {
+        target_id: "imp-latch".to_string(),
+        category: ImprovementCategory::ErrorHandling,
+        description: "attempt".to_string(),
+        before_metrics: None,
+        after_metrics: None,
+        git_commits: vec![],
+        verified: true,
+        rolled_back: false,
+        effectiveness_score: 0.4,
+        completed_at: now_secs(),
+        status: ProposalStatus::EvaluatedSuccess,
+    };
+
+    // 1. Corrupt JSON latches history_load_failed, fails closed, and preserves original bytes.
+    let corrupt_path = dir.path().join("corrupt_history.json");
+    std::fs::write(&corrupt_path, "{corrupt-history-json").unwrap();
+    assert!(SelfEditOrchestrator::load_history(&corrupt_path).is_err());
+
+    let mut corrupt =
+        SelfEditOrchestrator::with_history_path(project_root.clone(), corrupt_path.clone());
+    assert!(corrupt.history_load_failed());
+    assert!(corrupt.history_load_error().is_some());
+    assert!(corrupt.try_record_result(sample_record()).is_err());
+    assert!(corrupt.record_result(sample_record()).is_err());
+    assert!(
+        corrupt.history().is_empty(),
+        "failed record_result must not leave unpersisted entry in memory"
+    );
+    assert!(corrupt.save_history().is_err());
+    assert!(corrupt.try_analyze_self().is_err());
+    assert!(
+        corrupt.analyze_self().is_empty(),
+        "analyze_self must fail closed when history_load_failed is latched"
+    );
+    assert!(corrupt
+        .try_recently_failed_categories(FAILURE_COOLDOWN_SECS)
+        .is_err());
+    assert_eq!(
+        corrupt
+            .recently_failed_categories(FAILURE_COOLDOWN_SECS)
+            .len(),
+        7,
+        "recently_failed_categories must fail closed by blocking all 7 categories"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&corrupt_path).unwrap(),
+        "{corrupt-history-json",
+        "corrupt history.json must never be overwritten"
+    );
+
+    // Removing the corrupt file and calling reload_history clears the latch (NotFound).
+    std::fs::remove_file(&corrupt_path).unwrap();
+    corrupt.reload_history().unwrap();
+    assert!(!corrupt.history_load_failed());
+    assert!(corrupt.history_load_error().is_none());
+    corrupt.record_result(sample_record()).unwrap();
+    assert_eq!(corrupt.history().len(), 1);
+    assert!(corrupt_path.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 2. Dangling symlink must NOT be treated as NotFound.
+        let dangling = dir.path().join("dangling_history.json");
+        std::os::unix::fs::symlink(dir.path().join("missing_target.json"), &dangling).unwrap();
+        assert!(SelfEditOrchestrator::load_history(&dangling).is_err());
+        let mut dangling_orch =
+            SelfEditOrchestrator::with_history_path(project_root.clone(), dangling.clone());
+        assert!(dangling_orch.history_load_failed());
+        assert!(dangling_orch.record_result(sample_record()).is_err());
+        assert!(dangling_orch.try_analyze_self().is_err());
+        assert!(std::fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // 3. Live symlink is rejected and neither target nor symlink is overwritten.
+        let real_target = dir.path().join("real_history_target.json");
+        std::fs::write(&real_target, "[]").unwrap();
+        let live_link = dir.path().join("live_history_link.json");
+        std::os::unix::fs::symlink(&real_target, &live_link).unwrap();
+        let mut live_orch =
+            SelfEditOrchestrator::with_history_path(project_root.clone(), live_link.clone());
+        assert!(live_orch.history_load_failed());
+        assert!(live_orch.record_result(sample_record()).is_err());
+        assert!(live_orch.try_analyze_self().is_err());
+        assert_eq!(std::fs::read_to_string(&real_target).unwrap(), "[]");
+        assert!(std::fs::symlink_metadata(&live_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // 4. Symlinked ancestor directory is rejected fail-closed.
+        let outside_dir = dir.path().join("outside_history_dir");
+        std::fs::create_dir_all(outside_dir.join("improvements")).unwrap();
+        let linked_anc = dir.path().join("linked_selfware");
+        std::os::unix::fs::symlink(&outside_dir, &linked_anc).unwrap();
+        let via_linked_anc = linked_anc.join("improvements/history.json");
+        let mut anc_orch =
+            SelfEditOrchestrator::with_history_path(project_root.clone(), via_linked_anc);
+        assert!(anc_orch.history_load_failed());
+        assert!(anc_orch.record_result(sample_record()).is_err());
+
+        // 5. Unreadable chmod 000 regular file latches load failure and is never overwritten.
+        if unsafe { libc::geteuid() } != 0 {
+            let unreadable = dir.path().join("unreadable_history.json");
+            std::fs::write(&unreadable, "[]").unwrap();
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+            let mut locked_orch =
+                SelfEditOrchestrator::with_history_path(project_root, unreadable.clone());
+            assert!(locked_orch.history_load_failed());
+            assert!(locked_orch.record_result(sample_record()).is_err());
+            assert!(locked_orch.try_analyze_self().is_err());
+
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&unreadable).unwrap(),
+                "[]",
+                "unreadable regular history.json must not be replaced"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_introspect_performance_and_analyze_self_fail_closed_on_bad_metrics() {
+    let _lock = crate::safety::killswitch::KILLSWITCH_TEST_LOCK.lock();
+    crate::safety::killswitch::reset_in_process();
+
+    let dir = tempfile::tempdir().unwrap();
+    let project_root = dir.path().join("project");
+    std::fs::create_dir_all(project_root.join("src/agent")).unwrap();
+    std::fs::write(
+        project_root.join("src/agent/execution.rs"),
+        "pub fn exec() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project_root.join("src/agent/mod.rs"),
+        "pub mod execution;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project_root.join("src/todo.rs"),
+        "pub fn item() -> usize {\n    7 // TODO: code-bearing marker\n}\n",
+    )
+    .unwrap();
+
+    let history_path = dir.path().join("clean_history.json");
+    let global_fallback = dir.path().join("global_snapshots.jsonl");
+    let global_store = MetricsStore::with_path(global_fallback.clone());
+    for i in 0..5 {
+        global_store
+            .record(&aggregate_snapshot(
+                10 + i,
+                0.6,
+                9.0,
+                18.0,
+                0.5,
+                Some(0.3),
+                2.0,
+            ))
+            .unwrap();
+    }
+
+    let make_orch = || {
+        SelfEditOrchestrator::with_history_path(project_root.clone(), history_path.clone())
+            .with_fallback_metrics_path(global_fallback.clone())
+    };
+
+    // 1. Genuine NotFound project `.selfware/metrics.jsonl` falls back to global store.
+    let clean_orch = make_orch();
+    let fallback_targets = clean_orch.introspect_performance().unwrap();
+    assert!(
+        !fallback_targets.is_empty(),
+        "genuine NotFound project metrics store should fall back to global store"
+    );
+    assert!(!clean_orch.try_analyze_self().unwrap().is_empty());
+
+    // 2. Corrupt project `.selfware/metrics.jsonl` returns Err instead of falling back to global.
+    let selfware_dir = project_root.join(".selfware");
+    std::fs::create_dir_all(&selfware_dir).unwrap();
+    let project_metrics = selfware_dir.join("metrics.jsonl");
+    std::fs::write(&project_metrics, "{corrupt-jsonl-line\n").unwrap();
+
+    let orch = make_orch();
+    assert!(orch.introspect_performance().is_err());
+    assert!(orch.try_analyze_self().is_err());
+    assert!(
+        orch.analyze_self().is_empty(),
+        "corrupt project metrics must fail closed instead of falling back to global or returning TODOs"
+    );
+
+    // 3. Legacy schema-less JSONL line in project `.selfware/metrics.jsonl` also returns Err.
+    std::fs::write(
+        &project_metrics,
+        r#"{"timestamp":1790352541,"task_success_rate":1.0,"avg_iterations":12.0,"avg_tool_calls":16.0,"error_recovery_rate":1.0,"first_try_verification_rate":1.0,"avg_tokens":68.0,"test_pass_rate":1.0,"compilation_errors_per_task":0.0}"#,
+    )
+    .unwrap();
+    assert!(orch.introspect_performance().is_err());
+    assert!(orch.try_analyze_self().is_err());
+    assert!(orch.analyze_self().is_empty());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 4. Dangling and live symlinks at `.selfware/metrics.jsonl` return Err.
+        std::fs::remove_file(&project_metrics).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing_metrics.jsonl"), &project_metrics)
+            .unwrap();
+        assert!(orch.introspect_performance().is_err());
+        assert!(orch.try_analyze_self().is_err());
+        assert!(orch.analyze_self().is_empty());
+
+        std::fs::remove_file(&project_metrics).unwrap();
+        std::os::unix::fs::symlink(&global_fallback, &project_metrics).unwrap();
+        assert!(orch.introspect_performance().is_err());
+        assert!(orch.try_analyze_self().is_err());
+        assert!(orch.analyze_self().is_empty());
+
+        // 5. Unreadable chmod 000 `.selfware/metrics.jsonl` returns Err.
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::remove_file(&project_metrics).unwrap();
+            std::fs::write(&project_metrics, "").unwrap();
+            std::fs::set_permissions(&project_metrics, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            let introspect_res = orch.introspect_performance();
+            let analyze_res = orch.try_analyze_self();
+            let fallback_vec = orch.analyze_self();
+            std::fs::set_permissions(&project_metrics, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            assert!(introspect_res.is_err());
+            assert!(analyze_res.is_err());
+            assert!(fallback_vec.is_empty());
+        }
+    }
+
+    // 6. Genuine NotFound project metrics + corrupt global fallback store also propagates Err.
+    std::fs::remove_file(&project_metrics).unwrap();
+    std::fs::write(&global_fallback, "{corrupt-global-metrics\n").unwrap();
+    assert!(orch.introspect_performance().is_err());
+    assert!(orch.try_analyze_self().is_err());
+    assert!(orch.analyze_self().is_empty());
+}

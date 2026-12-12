@@ -2112,7 +2112,327 @@ async fn compress_with_task_preserves_long_messages_within_budget_and_scales_hea
     assert!(many_truncated);
     let measured_many = crate::token_count::estimate_content_tokens(&many_rendered);
     assert!(
-        measured_many <= 2_250,
-        "80-message summarizer prompt must obey 2048-token budget (got {measured_many})"
+        measured_many <= 2_048,
+        "80-message summarizer prompt must strictly obey 2048-token budget (got {measured_many})"
     );
+
+    // Tiny `shrink_text_head_tail_to_tokens` budgets and multi-tool-call
+    // summarizer messages must never overrun their caller budgets (`S2-8`).
+    let sample = "alpha beta gamma delta epsilon zeta eta theta iota kappa".repeat(40);
+    for b in [0, 1, 2, 3, 4, 6, 10, 20] {
+        let shrunk = crate::agent::context::shrink_text_head_tail_to_tokens(&sample, b);
+        let tok = crate::token_count::estimate_content_tokens(&shrunk);
+        assert!(
+            tok <= b,
+            "shrink_text_head_tail_to_tokens({b}) produced {tok} tokens: {shrunk:?}"
+        );
+    }
+
+    let mut multi_calls = Message::assistant("running batch".repeat(20));
+    multi_calls.tool_calls = Some(
+        (0..25)
+            .map(|i| crate::api::types::ToolCall {
+                id: format!("c_{i}"),
+                call_type: "function".to_string(),
+                function: crate::api::types::ToolFunction {
+                    name: format!("tool_handler_{i}"),
+                    arguments: format!(r#"{{"index":{i},"payload":"{}"}}"#, "x".repeat(120)),
+                },
+            })
+            .collect(),
+    );
+    for b in [1, 5, 15, 30, 60, 120] {
+        let (fmt_calls, trunc_calls) =
+            crate::agent::context::format_messages_for_summarizer_with_meta(
+                std::slice::from_ref(&multi_calls),
+                b,
+            );
+        assert!(trunc_calls);
+        let tok = crate::token_count::estimate_content_tokens(&fmt_calls);
+        assert!(
+            tok <= b,
+            "25-call summarizer message at budget {b} produced {tok} tokens: {fmt_calls:?}"
+        );
+    }
+}
+
+#[test]
+fn fit_directory_listing_skips_zero_budget_and_counts_truncation_footer_inside_budget() {
+    use crate::agent::context_files::fit_directory_listing_to_tokens;
+    use crate::token_count::estimate_content_tokens;
+
+    let mut listing = String::from("Directory tree for src:\n");
+    for i in 0..80 {
+        listing.push_str(&format!("  src/module_{i:02}/handler_{i:02}.rs\n"));
+    }
+
+    // remaining_tokens == 0 or tiny budgets where header + footer cannot fit
+    // skip expansion completely (never emit a headerless footer-only block).
+    assert!(fit_directory_listing_to_tokens(&listing, 0, 5, false, 0).is_none());
+    for tiny in [1usize, 5, 12] {
+        assert!(
+            fit_directory_listing_to_tokens(&listing, 0, 0, false, tiny).is_none(),
+            "tiny budget {tiny} must return None rather than a footer-only block"
+        );
+        assert!(
+            fit_directory_listing_to_tokens(&listing, 12, 7, true, tiny).is_none(),
+            "tiny budget {tiny} with omission counts must return None"
+        );
+    }
+
+    // Any budget where a block is returned must hold `estimate_content_tokens(&block) <= budget`
+    // INCLUDING the `Directory tree for ...:` header and `\n[truncated: ...]` footer.
+    for budget in [1usize, 5, 15, 25, 40, 60, 120, 250] {
+        if let Some((block, reported_tokens, shown, truncated)) =
+            fit_directory_listing_to_tokens(&listing, 12, 7, true, budget)
+        {
+            let measured = estimate_content_tokens(&block);
+            assert_eq!(measured, reported_tokens);
+            assert!(
+                measured <= budget,
+                "directory listing + footer ({measured} tokens) exceeded budget {budget}:\n{block}"
+            );
+            assert!(
+                block.starts_with("Directory tree for src:"),
+                "must retain directory header rather than footer-only output:\n{block}"
+            );
+            assert!(shown >= 1, "shown_lines must include header line");
+            assert!(
+                block.contains("[truncated:"),
+                "expected footer in:\n{block}"
+            );
+            if budget < 200 {
+                assert!(truncated);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn expand_file_references_directory_charges_footer_to_budget_and_skips_tiny_room() {
+    let server = crate::testing::mock_api::MockLlmServer::builder()
+        .with_response("ok")
+        .build()
+        .await;
+    let config = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+    let mut agent = crate::agent::Agent::new(config).await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    agent
+        .config
+        .safety
+        .allowed_paths
+        .push(format!("{}/**", dir.path().display()));
+    let d1 = dir.path().join("alpha_dir");
+    let d2 = dir.path().join("beta_dir");
+    std::fs::create_dir_all(&d1).unwrap();
+    std::fs::create_dir_all(&d2).unwrap();
+    for i in 0..40 {
+        std::fs::write(d1.join(format!("mod_{i:02}.rs")), "pub fn a() {}\n").unwrap();
+        std::fs::write(d2.join(format!("mod_{i:02}.rs")), "pub fn b() {}\n").unwrap();
+    }
+
+    let input = format!("inspect @{}/ and @{}/", d1.display(), d2.display());
+    let base_used = agent
+        .estimate_messages_tokens()
+        .saturating_add(crate::token_count::estimate_content_tokens(&input))
+        .saturating_add(256);
+
+    // 1. Tiny remaining room (`5` tokens, smaller than the ~15+ token footer) skips
+    // directory expansion completely rather than forcing a footer-only block in.
+    agent.max_context_tokens = base_used + 5;
+    let (tiny_expanded, tiny_files) = agent.expand_file_references(&input).await;
+    assert!(
+        tiny_files.is_empty(),
+        "5-token room must skip @dir/ expansion completely, got: {tiny_files:?}"
+    );
+    assert_eq!(tiny_expanded, input);
+
+    // 2. Tight room (`140` tokens) truncates `@alpha_dir/` with `[truncated: ...]`
+    // measured inside the budget and deducts the full measured block from `remaining_tokens`.
+    let attachment_budget = 140usize;
+    agent.max_context_tokens = base_used + attachment_budget;
+    let (expanded, files) = agent.expand_file_references(&input).await;
+    assert!(
+        !files.is_empty(),
+        "first @dir/ listing should fit 140-token room"
+    );
+    assert!(
+        expanded.contains("[truncated:"),
+        "truncated @dir/ expansion must include footer:\n{expanded}"
+    );
+    let inserted = expanded.strip_prefix("inspect ").unwrap_or(&expanded);
+    let measured = crate::token_count::estimate_content_tokens(inserted);
+    let unexpanded_tail = if files.len() < 2 {
+        crate::token_count::estimate_content_tokens(&format!(" and @{}/", d2.display()))
+    } else {
+        crate::token_count::estimate_content_tokens(" and ")
+    };
+    assert!(
+        measured <= attachment_budget + unexpanded_tail,
+        "@dir/ expansion + footer ({measured} tok) must fit attachment budget ({attachment_budget} + {unexpanded_tail}):\n{expanded}"
+    );
+
+    server.stop().await;
+}
+
+#[cfg(unix)]
+#[test]
+fn canonical_workspace_path_unifies_symlink_aliases_across_context_presence_and_created_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let non_canon_root = temp.path().to_path_buf();
+    let canon_root = std::fs::canonicalize(&non_canon_root).unwrap();
+    let file_path = canon_root.join("foo.rs");
+    std::fs::write(&file_path, "pub fn foo() -> usize { 1 }\n").unwrap();
+    std::os::unix::fs::symlink(".", canon_root.join("sub_link")).unwrap();
+
+    let non_canon_file = non_canon_root.join("foo.rs").to_string_lossy().into_owned();
+    let canon_file = canon_root.join("foo.rs").to_string_lossy().into_owned();
+    let symlink_rel = "sub_link/foo.rs";
+    let symlink_new = "sub_link/brand_new.rs";
+
+    for root in [&non_canon_root, &canon_root] {
+        assert_eq!(
+            canonical_workspace_path(&non_canon_file, Some(root)),
+            "foo.rs"
+        );
+        assert_eq!(canonical_workspace_path(&canon_file, Some(root)), "foo.rs");
+        assert_eq!(canonical_workspace_path(symlink_rel, Some(root)), "foo.rs");
+        assert_eq!(
+            canonical_workspace_path(symlink_new, Some(root)),
+            "brand_new.rs"
+        );
+    }
+
+    let mut compressor = ContextCompressor::new(64_000);
+    compressor.set_key_root(non_canon_root.clone());
+
+    // Created via `sub_link/brand_new.rs`, cleared via canonical path: exact same key.
+    compressor.note_session_created_file(symlink_new);
+    let canon_new = canon_root
+        .join("brand_new.rs")
+        .to_string_lossy()
+        .into_owned();
+    assert!(compressor.can_overwrite_existing_file(&canon_new, &[]));
+    compressor.clear_session_created_file(&canon_new);
+    assert!(!compressor.can_overwrite_existing_file(symlink_new, &[]));
+
+    // Read via non-canonical root path, checked via symlink alias and canonical path.
+    let history = vec![
+        Message::system("sys"),
+        Message::user("check foo.rs"),
+        call(
+            "r1",
+            "file_read",
+            serde_json::json!({"path": non_canon_file}),
+        ),
+        read_result("r1", "pub fn foo() -> usize { 1 }\n"),
+    ];
+    assert!(compressor.is_file_whole_in_context(symlink_rel, &history));
+    assert!(compressor.is_file_whole_in_context(&canon_file, &history));
+    assert!(compressor.can_overwrite_existing_file(symlink_rel, &history));
+}
+
+#[test]
+fn work_ledger_tracks_and_renders_count_cap_evictions_within_budget() {
+    use crate::token_count::estimate_content_tokens;
+
+    let mut ledger = WorkLedger::new();
+    let mut history = vec![Message::system("sys"), Message::user("task")];
+
+    // 1. Exceed LEDGER_MAX_WRITES (64) by writing 66 distinct files -> 2 evicted writes.
+    for i in 0..66 {
+        ledger.begin_turn(Some("task"));
+        let id = format!("w{i}");
+        history.push(call(
+            &id,
+            "file_write",
+            serde_json::json!({"path": format!("out/gen_{i:03}.rs"), "content": "x"}),
+        ));
+        history.push(Message::tool(
+            serde_json::json!({"success": true}).to_string(),
+            &id,
+        ));
+    }
+
+    // 2. Exceed LEDGER_MAX_SEARCHES (32) by running 35 distinct searches -> 3 evicted searches.
+    for i in 0..35 {
+        let id = format!("s{i}");
+        history.push(call(
+            &id,
+            "grep_search",
+            serde_json::json!({"pattern": format!("needle_{i:02}"), "path": "src"}),
+        ));
+        history.push(Message::tool(
+            serde_json::json!({"total_matches": 1}).to_string(),
+            &id,
+        ));
+    }
+
+    // 3. Exceed LEDGER_MAX_FILES (128) AND LEDGER_MAX_SYMBOLS (512):
+    // read 130 distinct files, with the newest file carrying 520 `pub fn` items -> 2 evicted files, 8 truncated symbols.
+    let many_symbols = (0..520)
+        .map(|k| format!("pub fn item_{k:03}() {{}}\n"))
+        .collect::<String>();
+    for i in 0..130 {
+        let id = format!("r{i}");
+        let body = if i == 129 {
+            many_symbols.as_str()
+        } else {
+            "pub fn small() {}\n"
+        };
+        history.push(call(
+            &id,
+            "file_read",
+            serde_json::json!({"path": format!("src/f_{i:03}.rs")}),
+        ));
+        history.push(read_result(&id, body));
+    }
+
+    ledger.observe(&history, None);
+    assert_eq!(ledger.evicted_writes(), 2);
+    assert_eq!(ledger.evicted_searches(), 3);
+    assert_eq!(ledger.evicted_files(), 2);
+    assert_eq!(ledger.truncated_symbols(), 8);
+
+    // Wide budget: every section header AND the cap-eviction footer report exact counts.
+    let wide = ledger.render(8_000).expect("renders wide ledger");
+    assert!(
+        estimate_content_tokens(&wide) <= 8_000,
+        "wide ledger must fit 8,000 tokens"
+    );
+    assert!(
+        wide.contains(
+            "Deliverables (files you wrote/edited successfully; 2 older evicted at 64 cap):"
+        ),
+        "{wide}"
+    );
+    assert!(
+        wide.contains("Files already read (newest first; 2 older evicted at 128 cap):"),
+        "{wide}"
+    );
+    assert!(
+        wide.contains("Searches already run (3 older evicted at 32 cap):"),
+        "{wide}"
+    );
+    assert!(
+        wide.contains(
+            "(older entries evicted at ledger cap: 2 older writes, 2 older files, 3 older searches, 8 symbol/hit digest items)"
+        ),
+        "{wide}"
+    );
+
+    // Tight budgets: footer stays strictly inside the measured token budget.
+    for budget in [160usize, 300, 600, 1_200] {
+        let bounded = ledger.render(budget).expect("renders at tight budget");
+        let measured = estimate_content_tokens(&bounded);
+        assert!(
+            measured <= budget,
+            "rendered ledger ({measured} tok) exceeded {budget}-token budget:\n{bounded}"
+        );
+        assert!(
+            bounded.contains("older entries evicted at ledger cap:"),
+            "cap-eviction footer must survive within {budget}-token budget:\n{bounded}"
+        );
+    }
 }

@@ -599,7 +599,8 @@ async fn test_code_map_focus_blocks_whitespace_src_prefix_and_hard_link_bypasses
         );
     }
 
-    // Single-file focus on a hard-linked `.rs` file must omit it (enforcing nlink == 1).
+    // Single-file focus on a hard-linked `.rs` file must omit it (enforcing nlink == 1)
+    // and report `truncated: true` + an omission message instead of claiming `not found` (`S5-6`).
     #[cfg(unix)]
     {
         let out = crate::tools::workspace_root::scope(
@@ -610,9 +611,17 @@ async fn test_code_map_focus_blocks_whitespace_src_prefix_and_hard_link_bypasses
             ),
         )
         .await
-        .expect("hard-link focus returns empty not_found");
+        .expect("hard-link focus returns empty omitted response");
         assert_eq!(out["focus_found"], false, "{out}");
+        assert_eq!(out["focus_omitted"], true, "{out}");
+        assert_eq!(out["truncated"], true, "{out}");
+        assert_eq!(out["unreadable_files"], 1, "{out}");
         assert!(out["nodes"].as_object().unwrap().is_empty(), "{out}");
+        let msg = out["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains("omitted") && !msg.contains("not found"),
+            "refused hard-link focus must say omitted, not 'not found': {msg}"
+        );
     }
 }
 
@@ -695,5 +704,41 @@ async fn test_code_map_missing_src_outside_rs_and_unreadable_zero_tokens() {
             assert_eq!(locked_out["unreadable_files"], 1, "{locked_out}");
             assert_eq!(locked_out["truncated"], true, "{locked_out}");
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_paths_are_omitted_without_lossy_replacement_and_mark_truncated() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("src")).expect("create src");
+    std::fs::write(root.join("src/lib.rs"), "pub fn valid_root() {}\n").expect("write lib");
+
+    // 1. Single-file focus when `strip_prefix` falls back to `rs_file` (or non-UTF-8 focus path):
+    // pass a non-UTF-8 root that does not prefix `root/src/lib.rs` vs a non-UTF-8 candidate.
+    let bad_focus = root.join("src").join(OsStr::from_bytes(b"bad_\xff_focus"));
+    let bad_focus_res = build_code_map_for_resolved_focus(root, Some(&bad_focus), 2);
+    assert!(bad_focus_res.nodes.is_empty());
+
+    // 2. If `rs_file` itself has non-UTF-8 bytes (via filesystem if supported, or via
+    // non-UTF-8 root fallback when `rs_file` is outside `root`), no U+FFFD node is emitted.
+    let bad_file = root.join("src").join(OsStr::from_bytes(b"bad_\xff.rs"));
+    if std::fs::write(&bad_file, "pub fn non_utf8() {}\n").is_ok() {
+        let single_res = build_code_map_for_resolved_focus(root, Some(&bad_file), 2);
+        assert!(!single_res.focus_found);
+        assert!(single_res.focus_omitted);
+        assert!(single_res.truncated);
+        assert_eq!(single_res.non_utf8_paths, 1);
+        assert!(single_res.nodes.is_empty());
+
+        let scan_res = build_code_map_for_resolved_focus(root, None, 2);
+        assert!(scan_res.truncated);
+        assert_eq!(scan_res.non_utf8_paths, 1);
+        assert!(scan_res.nodes.contains_key("src/lib.rs"));
+        assert!(scan_res.nodes.keys().all(|k| !k.contains('\u{fffd}')));
     }
 }

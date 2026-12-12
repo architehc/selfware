@@ -46,10 +46,12 @@ async fn test_resource_manager_pressure_computation_does_not_panic() {
 
 #[tokio::test]
 async fn test_resource_manager_shared_pressure_handle_starts_at_none() {
+    // R2-10: Shared pressure handle starts at `Unknown` (`!is_measured()`) until
+    // `monitor_loop` records a real probe, never false calm `None`.
     let config = ResourcesConfig::default();
     let manager = ResourceManager::new(&config).await.unwrap();
     let handle = manager.shared_pressure();
-    assert_eq!(*handle.read().unwrap(), ResourcePressure::None);
+    assert_eq!(*handle.read().unwrap(), ResourcePressure::Unknown);
 }
 
 // ---- monitor_loop shutdown tests ----
@@ -142,6 +144,7 @@ fn test_resource_usage_clone() {
         memory_total_bytes: 16_000_000_000,
         gpu_memory_used_bytes: 4_000_000_000,
         gpu_memory_total_bytes: 24_000_000_000,
+        gpu_absent: false,
         gpu_utilization: 80.0,
         gpu_temperature: 72,
         disk_used_bytes: 500_000_000_000,
@@ -269,5 +272,173 @@ async fn test_unmeasured_usage_reports_unknown_pressure_not_idle_none() {
     assert!(
         measured_pressure.is_measured(),
         "expected measured pressure when host RAM/disk is present, got {measured_pressure:?}"
+    );
+
+    // Partial unmeasured RAM (memory_total_bytes == 0) with calm measured disk must report Unknown, not None.
+    manager
+        .set_usage_for_test(ResourceUsage {
+            memory_total_bytes: 0,
+            memory_used_bytes: 0,
+            disk_total_bytes: 100_000_000_000,
+            disk_used_bytes: 10_000_000_000,
+            ..ResourceUsage::default()
+        })
+        .await;
+    assert_eq!(
+        manager.get_resource_pressure().await,
+        ResourcePressure::Unknown
+    );
+
+    // Partial unmeasured disk (disk_total_bytes == 0) with calm measured RAM must report Unknown, not None.
+    manager
+        .set_usage_for_test(ResourceUsage {
+            memory_total_bytes: 16_000_000_000,
+            memory_used_bytes: 2_000_000_000,
+            disk_total_bytes: 0,
+            disk_used_bytes: 0,
+            ..ResourceUsage::default()
+        })
+        .await;
+    assert_eq!(
+        manager.get_resource_pressure().await,
+        ResourcePressure::Unknown
+    );
+
+    // Unmeasured GPU (`gpu_memory_total_bytes == 0, gpu_absent == false`) must report Unknown, not idle None.
+    manager
+        .set_usage_for_test(ResourceUsage {
+            memory_total_bytes: 16_000_000_000,
+            memory_used_bytes: 2_000_000_000,
+            disk_total_bytes: 100_000_000_000,
+            disk_used_bytes: 10_000_000_000,
+            gpu_memory_total_bytes: 0,
+            gpu_absent: false,
+            ..ResourceUsage::default()
+        })
+        .await;
+    assert_eq!(
+        manager.get_resource_pressure().await,
+        ResourcePressure::Unknown
+    );
+
+    // Positively absent discrete GPU (`gpu_memory_total_bytes == 0, gpu_absent == true`) with calm measured RAM+disk reports None.
+    manager
+        .set_usage_for_test(ResourceUsage {
+            memory_total_bytes: 16_000_000_000,
+            memory_used_bytes: 2_000_000_000,
+            disk_total_bytes: 100_000_000_000,
+            disk_used_bytes: 10_000_000_000,
+            gpu_memory_total_bytes: 0,
+            gpu_absent: true,
+            ..ResourceUsage::default()
+        })
+        .await;
+    assert_eq!(
+        manager.get_resource_pressure().await,
+        ResourcePressure::None
+    );
+
+    // Omitted `gpu_absent` in JSON defaults to `false` (unmeasured, never silently absent).
+    let deserialized: ResourceUsage = serde_json::from_str(
+        r#"{"memory_total_bytes":16000000000,"disk_total_bytes":100000000000}"#,
+    )
+    .unwrap();
+    assert!(!deserialized.gpu_absent);
+
+    // Elevated measured pressure on one subsystem still surfaces High/Critical even if the other is unmeasured.
+    manager
+        .set_usage_for_test(ResourceUsage {
+            memory_total_bytes: 0,
+            disk_total_bytes: 100_000_000_000,
+            disk_used_bytes: 99_000_000_000,
+            ..ResourceUsage::default()
+        })
+        .await;
+    assert_eq!(
+        manager.get_resource_pressure().await,
+        ResourcePressure::High
+    );
+}
+
+#[tokio::test]
+async fn test_pci_display_controller_with_unmeasured_vram_keeps_pressure_unknown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let nic_dir = tmp.path().join("nic_pci");
+    std::fs::create_dir_all(nic_dir.join("0000:00:02.0")).unwrap();
+    std::fs::write(nic_dir.join("0000:00:02.0/class"), "0x020000\n").unwrap();
+    assert!(super::gpu::linux_pci_sysfs_confirms_no_display_controller(
+        &nic_dir
+    ));
+
+    let gpu_dir = tmp.path().join("gpu_pci");
+    std::fs::create_dir_all(gpu_dir.join("0000:00:02.0")).unwrap();
+    std::fs::write(gpu_dir.join("0000:00:02.0/class"), "0x020000\n").unwrap();
+    std::fs::create_dir_all(gpu_dir.join("0000:01:00.0")).unwrap();
+    std::fs::write(gpu_dir.join("0000:01:00.0/class"), "0x030000\n").unwrap();
+    let gpu_absent = super::gpu::linux_pci_sysfs_confirms_no_display_controller(&gpu_dir);
+    assert!(!gpu_absent);
+
+    let manager = ResourceManager::new(&ResourcesConfig::default())
+        .await
+        .unwrap();
+    manager
+        .set_usage_for_test(ResourceUsage {
+            memory_total_bytes: 16_000_000_000,
+            memory_used_bytes: 2_000_000_000,
+            disk_total_bytes: 100_000_000_000,
+            disk_used_bytes: 10_000_000_000,
+            gpu_memory_total_bytes: 0,
+            gpu_absent,
+            ..ResourceUsage::default()
+        })
+        .await;
+    assert_eq!(
+        manager.get_resource_pressure().await,
+        ResourcePressure::Unknown
+    );
+}
+
+#[tokio::test]
+async fn test_non_linux_nvml_zero_and_windows_zero_adapter_ram_keep_pressure_unknown() {
+    let win_empty = crate::engine::HardwareProfile::from_json_str(
+        r#"{"os":"windows","arch":"x86_64","cpu_brand":"AMD Ryzen","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":16384,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    assert!(!super::gpu::non_linux_profile_confirms_no_discrete_gpu(
+        &win_empty,
+        Some(Ok(0))
+    ));
+
+    let cim_gpus = crate::engine::hardware_probe::parse_windows_video_controllers_json(
+        br#"{"Name":"AMD Radeon RX 7800 XT","AdapterRAM":0}"#,
+    );
+    assert_eq!(cim_gpus.len(), 1);
+    assert_eq!(cim_gpus[0].vram_total_mb, 0);
+    assert!(!cim_gpus[0].vram_free_measured);
+    assert!(!cim_gpus[0].unified_memory);
+
+    let mut win_unmeasured = win_empty;
+    win_unmeasured.gpus = cim_gpus;
+    let gpu_absent =
+        super::gpu::non_linux_profile_confirms_no_discrete_gpu(&win_unmeasured, Some(Ok(0)));
+    assert!(!gpu_absent);
+
+    let manager = ResourceManager::new(&ResourcesConfig::default())
+        .await
+        .unwrap();
+    manager
+        .set_usage_for_test(ResourceUsage {
+            memory_total_bytes: 32_000_000_000,
+            memory_used_bytes: 4_000_000_000,
+            disk_total_bytes: 200_000_000_000,
+            disk_used_bytes: 20_000_000_000,
+            gpu_memory_total_bytes: 0,
+            gpu_absent,
+            ..ResourceUsage::default()
+        })
+        .await;
+    assert_eq!(
+        manager.get_resource_pressure().await,
+        ResourcePressure::Unknown
     );
 }

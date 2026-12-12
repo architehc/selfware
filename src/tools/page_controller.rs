@@ -1033,7 +1033,10 @@ where
     if !allow_private {
         if let Some(host) = parsed.host_str() {
             let resolver_host = net_policy::host_for_socket_resolution(host);
-            if let Ok(ip) = resolver_host.parse::<IpAddr>() {
+            if let Some((ip, has_zone)) = net_policy::parse_host_ip_with_zone(host) {
+                if has_zone {
+                    bail!("Blocked IPv6 zone-ID literal in URL host: {}", host);
+                }
                 allowed_ips.push(ip);
             } else if !net_policy::is_private_network_host(host) {
                 let port = parsed.port_or_known_default().unwrap_or(80);
@@ -1176,6 +1179,48 @@ impl PageController {
             .await
     }
 
+    async fn enforce_reset_blank_or_terminate(
+        bridge_slot: &mut Option<PlaywrightBridge>,
+        ws_root_str: &str,
+    ) -> Result<()> {
+        let reset_result = match bridge_slot.as_ref() {
+            Some(bridge) => {
+                bridge
+                    .send(
+                        json!({
+                            "action": "reset_blank",
+                            "selfware_workspace_root": ws_root_str,
+                        }),
+                        5_000,
+                    )
+                    .await
+            }
+            None => return Ok(()),
+        };
+        match reset_result {
+            Ok(resp) if resp.get("url").and_then(Value::as_str) == Some("about:blank") => Ok(()),
+            Ok(resp) => {
+                let actual = resp
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<missing>");
+                if let Some(poisoned) = bridge_slot.take() {
+                    let _ = poisoned.shutdown().await;
+                }
+                bail!(
+                    "reset_blank failed to reach about:blank (remained at '{}'); terminated bridge",
+                    actual
+                )
+            }
+            Err(reset_err) => {
+                if let Some(poisoned) = bridge_slot.take() {
+                    let _ = poisoned.shutdown().await;
+                }
+                Err(reset_err.context("reset_blank failed; terminated poisoned bridge"))
+            }
+        }
+    }
+
     async fn send_command_with_allow_private(
         &self,
         mut command: Value,
@@ -1183,10 +1228,7 @@ impl PageController {
         allow_private: bool,
     ) -> Result<Value> {
         self.ensure_bridge().await?;
-        let bridge = self.bridge.lock().await;
-        let bridge = bridge
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Bridge not initialized"))?;
+        let mut bridge_guard = self.bridge.lock().await;
 
         // These fields are bridge-internal and must never be accepted from a
         // model-authored tool call. Derive them only from Rust's validated
@@ -1218,7 +1260,9 @@ impl PageController {
                 if matches!(parsed.scheme(), "http" | "https") {
                     let policy = net_policy::validate_url_target(&parsed, allow_private)?;
                     let origin = if policy.allow_localhost && !policy.allow_private {
-                        bridge.allow_local_url(&parsed);
+                        if let Some(bridge) = bridge_guard.as_ref() {
+                            bridge.allow_local_url(&parsed);
+                        }
                         Some(parsed.origin().ascii_serialization())
                     } else {
                         None
@@ -1240,10 +1284,35 @@ impl PageController {
                 }
             }
         }
-        let response = bridge.send(command, timeout_ms).await?;
-        if action.as_deref() != Some("shutdown") {
+        let send_outcome = {
+            let bridge = bridge_guard
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Bridge not initialized"))?;
+            bridge.send(command, timeout_ms).await
+        };
+        let response = match send_outcome {
+            Ok(resp) => resp,
+            Err(send_err) => {
+                if !matches!(action.as_deref(), Some("shutdown" | "reset_blank")) {
+                    if send_err.downcast_ref::<BridgeTransportError>().is_some() {
+                        if let Some(poisoned) = bridge_guard.take() {
+                            let _ = poisoned.shutdown().await;
+                        }
+                    } else if let Err(reset_err) =
+                        Self::enforce_reset_blank_or_terminate(&mut bridge_guard, &ws_root_str)
+                            .await
+                    {
+                        return Err(anyhow::anyhow!(
+                            "{send_err:#}; error-recovery reset_blank also failed: {reset_err:#}"
+                        ));
+                    }
+                }
+                return Err(send_err);
+            }
+        };
+        if !matches!(action.as_deref(), Some("shutdown" | "reset_blank")) {
             if let Some(final_url) = response.get("url").and_then(Value::as_str) {
-                if !final_url.is_empty() && !final_url.starts_with("about:") {
+                if !matches!(final_url, "" | "about:blank" | "about:srcdoc") {
                     let matches_allowed_local = !allow_private
                         && url::Url::parse(final_url)
                             .ok()
@@ -1255,15 +1324,19 @@ impl PageController {
                     if !matches_allowed_local {
                         if let Err(err) = validate_url_with_allow_private(final_url, allow_private)
                         {
-                            let _ = bridge
-                                .send(
-                                    json!({
-                                        "action": "reset_blank",
-                                        "selfware_workspace_root": ws_root_str,
-                                    }),
-                                    5_000,
-                                )
-                                .await;
+                            if let Err(reset_err) = Self::enforce_reset_blank_or_terminate(
+                                &mut bridge_guard,
+                                &ws_root_str,
+                            )
+                            .await
+                            {
+                                return Err(anyhow::anyhow!(
+                                    "Post-action URL '{}' violated network/file policy ({:#}); reset_blank also failed: {:#}",
+                                    final_url,
+                                    err,
+                                    reset_err
+                                ));
+                            }
                             return Err(err.context(format!(
                                 "Post-action URL '{}' violated network/file policy",
                                 final_url
@@ -1489,14 +1562,34 @@ impl Tool for PageControlTool {
         }
 
         // Send to bridge and get result
+        let requested_path = args.get("path").and_then(|v| v.as_str()).map(str::to_owned);
         let result = self.controller.send_command(command, timeout_ms).await;
 
         match result {
-            Ok(value) => Ok(json!({
-                "success": true,
-                "action": action,
-                "result": value
-            })),
+            Ok(value) => {
+                let verify_action = action.to_string();
+                let verify_val = value.clone();
+                let verified = crate::tools::workspace_root::spawn_blocking(move || {
+                    validate_page_control_capture_result(
+                        &verify_action,
+                        &verify_val,
+                        requested_path.as_deref(),
+                    )
+                })
+                .await?;
+                if let Err(e) = verified {
+                    return Ok(json!({
+                        "success": false,
+                        "action": action,
+                        "error": e.to_string()
+                    }));
+                }
+                Ok(json!({
+                    "success": true,
+                    "action": action,
+                    "result": value
+                }))
+            }
             Err(e) => {
                 // Return error as structured JSON rather than propagating
                 // so the agent can see what went wrong and retry.
@@ -1507,6 +1600,59 @@ impl Tool for PageControlTool {
                 }))
             }
         }
+    }
+}
+
+pub(crate) fn validate_page_control_capture_result(
+    action: &str,
+    value: &Value,
+    requested_path: Option<&str>,
+) -> Result<()> {
+    match action {
+        "screenshot" => {
+            let size = value.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            if size == 0 {
+                bail!("Screenshot capture produced empty 0-byte buffer");
+            }
+            let out_path = requested_path
+                .or_else(|| value.get("path").and_then(|v| v.as_str()))
+                .filter(|s| !s.is_empty());
+            if let Some(p) = out_path {
+                crate::tools::browser::verify_captured_screenshot_file(Path::new(p))?;
+            } else {
+                let b64 = value
+                    .get("base64")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if b64.is_empty() {
+                    bail!("Screenshot capture returned empty base64 image payload");
+                }
+                use base64::Engine as _;
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .context("Screenshot capture returned invalid base64 payload")?;
+                if decoded.is_empty() {
+                    bail!("Screenshot capture decoded to empty 0-byte image");
+                }
+                crate::tools::vision::validate_image_magic(&decoded, "page_control screenshot")?;
+            }
+            Ok(())
+        }
+        "pdf" => {
+            let size = value.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            if size == 0 {
+                bail!("PDF capture produced empty 0-byte buffer");
+            }
+            let out_path = requested_path
+                .or_else(|| value.get("path").and_then(|v| v.as_str()))
+                .filter(|s| !s.is_empty());
+            if let Some(p) = out_path {
+                crate::tools::browser::verify_captured_pdf_file(Path::new(p))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 

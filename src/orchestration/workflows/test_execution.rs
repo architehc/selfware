@@ -3366,3 +3366,239 @@ async fn test_shell_step_rejects_private_discovery_dirs_and_scopes_checker_to_wo
         "{err}"
     );
 }
+
+#[tokio::test]
+#[cfg(unix)]
+async fn test_literal_shell_step_rejects_non_file_verb_private_discovery_and_symlink_operands() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("README.md"), "line one\nline two\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".CLAUDE")).unwrap();
+    std::fs::write(dir.path().join(".CLAUDE/secret.txt"), "top-secret\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".codex")).unwrap();
+    std::fs::write(dir.path().join(".codex/key"), "codex-secret\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".agents")).unwrap();
+    std::fs::write(dir.path().join(".agents/secret"), "agent-secret\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".qwen")).unwrap();
+    std::fs::write(dir.path().join(".qwen/cfg"), "qwen-secret\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".superpowers")).unwrap();
+    std::fs::write(dir.path().join(".superpowers/db"), "sp-secret\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".selfware")).unwrap();
+    std::fs::write(dir.path().join(".selfware/state.json"), "{}\n").unwrap();
+
+    symlink(dir.path().join(".git"), dir.path().join("git_alias")).unwrap();
+    // Dangling symlink pointing into `.claude/secret` (target does not exist on disk).
+    symlink(".claude/secret", dir.path().join("bad_alias")).unwrap();
+    assert!(
+        !dir.path().join("bad_alias").exists(),
+        "bad_alias must be a dangling symlink"
+    );
+
+    let mut ctx = WorkflowContext::new(dir.path());
+    let exec = WorkflowExecutor::new();
+
+    for blocked_cmd in [
+        "wc .git/HEAD",
+        "stat .CLAUDE/secret.txt",
+        "tree .codex",
+        "awk 1 .agents/secret",
+        "sed '' .qwen/cfg",
+        "strings .superpowers/db",
+        "file .selfware/state.json",
+        "wc git_alias/HEAD",
+        "stat git_alias",
+        "wc bad_alias",
+        "wc bad_alias/nested",
+        "echo $(wc .git/HEAD)",
+        "echo `stat .CLAUDE/secret.txt`",
+        "wc < git_alias/HEAD",
+        "echo leaked > .selfware/out.txt",
+        "grep --exclude-from=.CLAUDE/secret.txt line README.md",
+        "awk -f.git/HEAD README.md",
+    ] {
+        let Err(err) = exec
+            .execute_step_inner(
+                &StepType::Shell {
+                    command: blocked_cmd.to_string(),
+                    working_dir: None,
+                },
+                &mut ctx,
+            )
+            .await
+        else {
+            panic!("literal shell command `{blocked_cmd}` must be rejected");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("private discovery") || msg.to_ascii_lowercase().contains("blocked"),
+            "unexpected error for `{blocked_cmd}`: {msg}"
+        );
+    }
+
+    // Direct-argv `${op_cmd}` must also reject symlink and dangling-symlink private discovery operands.
+    for blocked_argv in [
+        "wc git_alias/HEAD",
+        "wc bad_alias",
+        "awk -f.git/HEAD README.md",
+    ] {
+        ctx.set_var("op_cmd", blocked_argv);
+        let Err(err) = exec
+            .execute_step_inner(
+                &StepType::Shell {
+                    command: "${op_cmd}".to_string(),
+                    working_dir: None,
+                },
+                &mut ctx,
+            )
+            .await
+        else {
+            panic!("direct-argv command `{blocked_argv}` must be rejected");
+        };
+        assert!(
+            err.to_string().contains("private discovery"),
+            "unexpected error for `{blocked_argv}`: {err}"
+        );
+    }
+
+    // Benign literal shell commands with operators, pipes, quotes, and regular workspace files succeed.
+    let pipeline_out = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "echo hello && printf '%s\\n' ok | wc -l".to_string(),
+                working_dir: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect("benign literal pipeline must succeed");
+    let pipeline_str = pipeline_out.as_string().unwrap_or_default();
+    assert!(
+        pipeline_str.contains("hello") && pipeline_str.contains('1'),
+        "unexpected pipeline output: {pipeline_str:?}"
+    );
+
+    let wc_out = exec
+        .execute_step_inner(
+            &StepType::Shell {
+                command: "wc README.md".to_string(),
+                working_dir: None,
+            },
+            &mut ctx,
+        )
+        .await
+        .expect("benign literal `wc README.md` must succeed");
+    assert!(
+        wc_out.as_string().unwrap_or_default().contains("README.md"),
+        "unexpected wc output: {wc_out:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_step_id_with_at_sign_rejected_by_validator_and_fails_closed_at_runtime() {
+    // 1. validate_loaded_workflow rejects `@` in user-declared step IDs.
+    let mut val_exec = WorkflowExecutor::new();
+    val_exec
+        .load_yaml(
+            r#"
+name: at_sign_wf
+steps:
+  - id: req@step
+    name: Bad id
+    type: log
+    message: hi
+"#,
+        )
+        .unwrap();
+    let issues = val_exec.validate_loaded_workflow("at_sign_wf");
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.contains("req@step") && i.contains("'@'")),
+        "expected '@' validation error, got: {issues:?}"
+    );
+
+    // 2. Even if executed directly without calling validate_loaded_workflow, an
+    // optional loop whose required body step ID contains `@` (`req@step`) stores
+    // `req@step@0` as Failed and must leave the workflow Failed (not Completed).
+    let mut loop_exec = WorkflowExecutor::new().with_llm_handler(|_p: &str, _c: &[String]| {
+        Err::<String, anyhow::Error>(anyhow::anyhow!("boom"))
+    });
+    loop_exec
+        .load_yaml(
+            r#"
+name: opt_loop_req_at_body
+steps:
+  - id: opt_loop
+    name: Optional loop
+    type: loop
+    for: item
+    in: "a,b"
+    do: [req@step]
+    required: false
+  - id: req@step
+    name: Required body with at sign
+    type: llm
+    prompt: fail
+    required: true
+"#,
+        )
+        .unwrap();
+    let loop_res = loop_exec
+        .execute(
+            "opt_loop_req_at_body",
+            HashMap::new(),
+            PathBuf::from("/tmp"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        loop_res.step_results["req@step@0"].status,
+        StepStatus::Failed
+    );
+    assert_eq!(
+        loop_res.status,
+        WorkflowStatus::Failed,
+        "required failed loop body with '@' in id must fail the workflow"
+    );
+
+    // 3. An `until` step whose required body step ID contains `@` (`req@step` or
+    // `req@0`) and fails must also leave the workflow Failed even when `until`
+    // exits Ok via condition or `on_exhausted: continue`.
+    for bad_id in ["req@step", "req@0"] {
+        let mut until_exec = WorkflowExecutor::new().with_llm_handler(|_p: &str, _c: &[String]| {
+            Err::<String, anyhow::Error>(anyhow::anyhow!("boom"))
+        });
+        until_exec
+            .load_yaml(&format!(
+                r#"
+name: until_req_at_body
+steps:
+  - id: spin
+    name: Until loop
+    type: until
+    do: [{bad_id}]
+    until: "true"
+    max_iterations: 2
+  - id: {bad_id}
+    name: Required until body
+    type: llm
+    prompt: fail
+    required: true
+"#
+            ))
+            .unwrap();
+        let until_res = until_exec
+            .execute("until_req_at_body", HashMap::new(), PathBuf::from("/tmp"))
+            .await
+            .unwrap();
+        assert_eq!(until_res.step_results[bad_id].status, StepStatus::Failed);
+        assert_eq!(
+            until_res.status,
+            WorkflowStatus::Failed,
+            "required failed until body '{bad_id}' must fail the workflow"
+        );
+    }
+}

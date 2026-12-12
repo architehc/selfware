@@ -448,11 +448,19 @@ fn main() {
     // Ctrl+C handler
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
-    ctrlc::set_handler(move || {
-        eprintln!("\n[frame_analyzer] Shutting down...");
-        r.store(false, Ordering::SeqCst);
-    })
-    .expect("Failed to set Ctrl+C handler");
+    std::thread::spawn(move || {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            rt.block_on(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    eprintln!("\n[frame_analyzer] Shutting down...");
+                    r.store(false, Ordering::SeqCst);
+                }
+            });
+        }
+    });
 
     // HTTP client with generous timeout for VLM inference
     let client = reqwest::blocking::Client::builder()

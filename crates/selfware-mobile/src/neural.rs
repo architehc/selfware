@@ -26,13 +26,15 @@ use crate::grammar::{
 };
 use crate::micro_app::{validate_micro_app_bundle, MicroAppBundle};
 use crate::privacy::{
-    verify_model_file, PrivacyError, PrivacyLedger, PrivacyMode, VerifiedModelBadge,
+    is_desktop_only_model, verify_model_file, EgressPurpose, PrivacyError, PrivacyLedger,
+    PrivacyMode, VerifiedModelBadge,
 };
 use crate::voice_router::{
-    extract_first_json_object, parse_functiongemma_tool_call, plan_mobile_runtime,
-    route_voice_intent_deterministic_with_active, MobileDeviceProfile, MobileToolName,
-    RoutedVoiceCommand, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT, FUNCTIONGEMMA_MOBILE_TOOLS,
-    MOBILE_KV_PRECISION, TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID, TIER2_SLQ_BUILDER_MODEL_ID,
+    extract_first_json_object, parse_functiongemma_tool_call_strict, plan_mobile_runtime,
+    route_voice_intent_deterministic_with_active, validate_mobile_tool_call, MobileDeviceProfile,
+    MobileToolName, ModelTier, RoutedVoiceCommand, ThermalState,
+    COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT, FUNCTIONGEMMA_MOBILE_TOOLS, MOBILE_KV_PRECISION,
+    TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID, TIER2_SLQ_BUILDER_MODEL_ID,
 };
 
 /// Pinned GGUF filename for Tier 1 FunctionGemma 270M IT router.
@@ -104,6 +106,12 @@ pub enum NeuralError {
     /// Builder model is not loaded or available on this device/state.
     #[error("on-device builder model unavailable: {0}")]
     BuilderUnavailable(String),
+    /// Requested model-tier switch violated device RAM, thermal, background, privacy, or mobile-platform constraints.
+    #[error("model tier switch rejected: {reason}")]
+    TierSwitchRejected {
+        /// Human-readable reason the tier switch was denied.
+        reason: String,
+    },
     /// Builder output still failed strict schema/Air-Gap validation after bounded repair.
     #[error("builder JSON failed strict validation after {attempts} attempt(s): {last_error}")]
     ValidationFailed {
@@ -225,13 +233,40 @@ pub struct NeuralLifecycleReport {
     pub router_kv_reset: bool,
 }
 
+/// Result returned by [`MobileNeuralRuntime::switch_model_tier`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelTierSwitchReport {
+    /// Active mobile model tier after the transition.
+    pub active_tier: ModelTier,
+    /// Previous mobile model tier before the transition.
+    pub previous_tier: ModelTier,
+    /// Whether the Tier 1 FunctionGemma 270M router is currently loaded in RAM.
+    pub router_loaded: bool,
+    /// Whether a Tier 2 builder engine is currently loaded in RAM.
+    pub builder_loaded: bool,
+    /// Active Tier 2 builder model identifier (if applicable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder_model_id: Option<String>,
+    /// KV-cache precision enforced on the Tier 1 router (`Q8_0`).
+    pub router_kv_precision: String,
+    /// KV-cache precision configured for the Tier 2 builder (`RotatedQ4_0`).
+    pub builder_kv_precision: String,
+    /// Active maximum context window for the Tier 2 builder.
+    pub builder_max_context: usize,
+    /// Diagnostic explanation of the transition.
+    pub notes: String,
+}
+
 /// Live on-device Dual-Tier Neural Engine Orchestrator.
 pub struct MobileNeuralRuntime {
     privacy_mode: PrivacyMode,
     residency_policy: ResidencyPolicy,
+    active_tier: ModelTier,
     router_path: Option<PathBuf>,
     router_model_id: Option<String>,
     builder_path: Option<PathBuf>,
+    builder_1gb_path: Option<PathBuf>,
+    builder_slq_path: Option<PathBuf>,
     builder_model_id: Option<String>,
     builder_max_context: usize,
     router_engine: Option<NativeGemma3Engine>,
@@ -248,6 +283,7 @@ impl std::fmt::Debug for MobileNeuralRuntime {
         f.debug_struct("MobileNeuralRuntime")
             .field("privacy_mode", &self.privacy_mode)
             .field("residency_policy", &self.residency_policy)
+            .field("active_tier", &self.active_tier)
             .field("router_loaded", &self.router_engine.is_some())
             .field("builder_loaded", &self.builder_engine.is_some())
             .field("builder_available", &self.builder_path.is_some())
@@ -268,9 +304,12 @@ impl MobileNeuralRuntime {
         Self {
             privacy_mode,
             residency_policy: ResidencyPolicy::DualResident,
+            active_tier: ModelTier::Tier1RouterOnly,
             router_path: None,
             router_model_id: None,
             builder_path: None,
+            builder_1gb_path: None,
+            builder_slq_path: None,
             builder_model_id: None,
             builder_max_context: 8_192,
             router_engine: None,
@@ -303,6 +342,11 @@ impl MobileNeuralRuntime {
         let builder_model_id = builder_engine
             .as_ref()
             .map(|e| NativeCausalModel::model_id(e).to_string());
+        let active_tier = match builder_model_id.as_deref() {
+            Some(id) if id == TIER2_SLQ_BUILDER_MODEL_ID => ModelTier::Tier2BuilderSlq1_6Gb,
+            Some(_) => ModelTier::Tier2Builder1Gb,
+            None => ModelTier::Tier1RouterOnly,
+        };
         let builder_max_context = builder_engine
             .as_ref()
             .map(NativeCausalModel::max_context)
@@ -313,9 +357,12 @@ impl MobileNeuralRuntime {
         Self {
             privacy_mode,
             residency_policy,
+            active_tier,
             router_path: None,
             router_model_id,
             builder_path: None,
+            builder_1gb_path: None,
+            builder_slq_path: None,
             builder_model_id,
             builder_max_context,
             router_engine,
@@ -365,6 +412,41 @@ impl MobileNeuralRuntime {
     /// Current RAM residency policy.
     pub const fn residency_policy(&self) -> ResidencyPolicy {
         self.residency_policy
+    }
+
+    /// Current active model tier.
+    pub const fn active_tier(&self) -> ModelTier {
+        self.active_tier
+    }
+
+    /// Current configured maximum context window for the Tier 2 builder.
+    pub const fn builder_max_context(&self) -> usize {
+        self.builder_max_context
+    }
+
+    /// Current verified Tier 1 router model identifier, if discovered or loaded.
+    pub fn router_model_id(&self) -> Option<&str> {
+        self.router_model_id.as_deref()
+    }
+
+    /// Current verified Tier 2 builder model identifier, if discovered or loaded.
+    pub fn builder_model_id(&self) -> Option<&str> {
+        self.builder_model_id.as_deref()
+    }
+
+    /// Update the configured Tier 2 builder context window (clamped to safe mobile bounds).
+    pub fn set_builder_max_context(&mut self, ctx_size: usize) {
+        self.builder_max_context = ctx_size.clamp(2_048, 32_768);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_active_model_ids_for_test(
+        &mut self,
+        router_model_id: Option<&str>,
+        builder_model_id: Option<&str>,
+    ) {
+        self.router_model_id = router_model_id.map(str::to_string);
+        self.builder_model_id = builder_model_id.map(str::to_string);
     }
 
     /// Grammar constraint telemetry recorded on the most recent LFM3 synthesis turn.
@@ -423,29 +505,50 @@ impl MobileNeuralRuntime {
             ));
         }
 
-        // 2. Discover & SHA-256-verify Tier 2 Builder (prefer Q6_K_SLQ on >= 8 GB RAM if present).
+        // 2. Discover & SHA-256-verify both Tier 2 Builder variants if present so
+        //    `switch_model_tier` can transition cleanly between 1GB and SLQ.
         let slq_candidate = models_dir.join(BUILDER_SLQ_GGUF_FILENAME);
         let gsq_1gb_candidate = models_dir.join(BUILDER_1GB_GGUF_FILENAME);
 
-        let chosen_builder = if device.total_ram_mb >= 8_192
-            && (slq_candidate.exists() || slq_candidate.symlink_metadata().is_ok())
-        {
-            Some((TIER2_SLQ_BUILDER_MODEL_ID, slq_candidate))
-        } else if gsq_1gb_candidate.exists() || gsq_1gb_candidate.symlink_metadata().is_ok() {
-            Some((TIER2_BUILDER_MODEL_ID, gsq_1gb_candidate))
-        } else if slq_candidate.exists() || slq_candidate.symlink_metadata().is_ok() {
-            Some((TIER2_SLQ_BUILDER_MODEL_ID, slq_candidate))
-        } else {
-            None
-        };
-
-        if let Some((builder_id, builder_path)) = chosen_builder {
-            let badge = verify_model_file(builder_id, &builder_path)?;
+        if gsq_1gb_candidate.exists() || gsq_1gb_candidate.symlink_metadata().is_ok() {
+            let badge = verify_model_file(TIER2_BUILDER_MODEL_ID, &gsq_1gb_candidate)?;
             ledger.register_verified_model(badge.clone());
             verified_badges.push(badge);
+            self.builder_1gb_path = Some(gsq_1gb_candidate);
+        }
+        if slq_candidate.exists() || slq_candidate.symlink_metadata().is_ok() {
+            let badge = verify_model_file(TIER2_SLQ_BUILDER_MODEL_ID, &slq_candidate)?;
+            ledger.register_verified_model(badge.clone());
+            verified_badges.push(badge);
+            self.builder_slq_path = Some(slq_candidate);
+        }
+
+        let chosen_builder = if device.total_ram_mb >= 8_192 && self.builder_slq_path.is_some() {
+            self.builder_slq_path.clone().map(|p| {
+                (
+                    TIER2_SLQ_BUILDER_MODEL_ID,
+                    p,
+                    ModelTier::Tier2BuilderSlq1_6Gb,
+                )
+            })
+        } else if let Some(p) = self.builder_1gb_path.clone() {
+            Some((TIER2_BUILDER_MODEL_ID, p, ModelTier::Tier2Builder1Gb))
+        } else {
+            self.builder_slq_path.clone().map(|p| {
+                (
+                    TIER2_SLQ_BUILDER_MODEL_ID,
+                    p,
+                    ModelTier::Tier2BuilderSlq1_6Gb,
+                )
+            })
+        };
+
+        if let Some((builder_id, builder_path, tier)) = chosen_builder {
             self.builder_path = Some(builder_path);
             self.builder_model_id = Some(builder_id.to_string());
+            self.active_tier = tier;
         } else {
+            self.active_tier = ModelTier::Tier1RouterOnly;
             warnings.push(format!(
                 "Tier 2 builder GGUF ('{BUILDER_1GB_GGUF_FILENAME}' or '{BUILDER_SLQ_GGUF_FILENAME}') not found in {}",
                 models_dir.display()
@@ -555,6 +658,7 @@ impl MobileNeuralRuntime {
         const FG_PRIME: &str = "<start_function_call>call:";
         prompt.push_str(FG_PRIME);
 
+        let app_in_foreground = !self.is_backgrounded();
         let engine = self
             .router_engine
             .as_mut()
@@ -597,11 +701,18 @@ impl MobileNeuralRuntime {
             .clone()
             .unwrap_or_else(|| engine.model_id().to_string());
 
-        match parse_functiongemma_tool_call(&full_output, trimmed) {
+        match parse_functiongemma_tool_call_strict(&full_output, trimmed) {
             Ok(mut cmd) => {
                 // Guard against small-model hallucination of `pair_lan_node` without LAN/URL
-                // intent or incomplete `run_micro_app_action` missing required `action_id`.
-                let invalid_reason = if cmd.tool == MobileToolName::PairLanNode
+                // intent, incomplete `run_micro_app_action` missing required `action_id`,
+                // or mobile guardrail violations.
+                let guardrail_err =
+                    validate_mobile_tool_call(cmd.tool, &cmd.arguments, app_in_foreground)
+                        .err()
+                        .map(|e| e.to_string());
+                let invalid_reason = if let Some(err_msg) = guardrail_err {
+                    Some(err_msg)
+                } else if cmd.tool == MobileToolName::PairLanNode
                     && !transcript_has_lan_intent(trimmed)
                 {
                     Some(format!(
@@ -934,7 +1045,8 @@ impl MobileNeuralRuntime {
 
     /// Real OS MemoryWarning lifecycle hook:
     /// - Evicts the heavy LFM3-1.7B builder (`Option::take()` + GPU/RAM buffer drop)
-    /// - Trims FunctionGemma 270M KV cache via `reset_kv()`.
+    /// - Trims FunctionGemma 270M KV cache via `reset_kv()`
+    /// - Resets active tier to [`ModelTier::Tier1RouterOnly`].
     pub fn on_memory_warning(&mut self) -> NeuralLifecycleReport {
         let mut weight_pages_released = false;
         let builder_evicted = if let Some(builder) = self.builder_engine.take() {
@@ -952,12 +1064,245 @@ impl MobileNeuralRuntime {
         } else {
             false
         };
+        self.active_tier = ModelTier::Tier1RouterOnly;
         NeuralLifecycleReport {
             gpu_backgrounded: self.gpu_backgrounded,
             weight_pages_released,
             builder_evicted,
             router_kv_reset,
         }
+    }
+
+    /// Real OS ThermalChange lifecycle hook:
+    /// - `ThermalState::Serious`: halves `builder_max_context` (min 4096) and trims builder KV cache.
+    /// - `ThermalState::Critical`: evicts the Tier 2 builder, resets router KV, and downgrades
+    ///   `active_tier` to [`ModelTier::Tier1RouterOnly`].
+    pub fn on_thermal_change(&mut self, thermal: ThermalState) -> NeuralLifecycleReport {
+        match thermal {
+            ThermalState::Nominal | ThermalState::Fair => NeuralLifecycleReport {
+                gpu_backgrounded: self.gpu_backgrounded,
+                weight_pages_released: false,
+                builder_evicted: false,
+                router_kv_reset: false,
+            },
+            ThermalState::Serious => {
+                self.builder_max_context = (self.builder_max_context / 2).max(4_096);
+                let mut weight_pages_released = false;
+                if let Some(builder) = self.builder_engine.as_mut() {
+                    builder.reset_kv();
+                    weight_pages_released |= builder.advise_release_weight_pages();
+                }
+                NeuralLifecycleReport {
+                    gpu_backgrounded: self.gpu_backgrounded,
+                    weight_pages_released,
+                    builder_evicted: false,
+                    router_kv_reset: false,
+                }
+            }
+            ThermalState::Critical => {
+                self.builder_max_context = 2_048;
+                self.on_memory_warning()
+            }
+        }
+    }
+
+    /// Switch the active mobile model tier while enforcing background, thermal, RAM,
+    /// `PrivacyMode`, and verified-weights gates, and preserving `ROUTER_KV_PRECISION = Q8_0`.
+    pub fn switch_model_tier(
+        &mut self,
+        requested_tier: ModelTier,
+        device: &MobileDeviceProfile,
+        ledger: &mut PrivacyLedger,
+    ) -> Result<ModelTierSwitchReport, NeuralError> {
+        let previous_tier = self.active_tier;
+        let plan = plan_mobile_runtime(device);
+
+        match requested_tier {
+            ModelTier::Tier1RouterOnly => {
+                if let Some(builder) = self.builder_engine.take() {
+                    let _ = builder.advise_release_weight_pages();
+                }
+                self.builder_grammar_vocab = None;
+                self.active_tier = ModelTier::Tier1RouterOnly;
+                Ok(ModelTierSwitchReport {
+                    active_tier: self.active_tier,
+                    previous_tier,
+                    router_loaded: self.router_engine.is_some(),
+                    builder_loaded: false,
+                    builder_model_id: None,
+                    router_kv_precision: format!("{ROUTER_KV_PRECISION:?}"),
+                    builder_kv_precision: MOBILE_KV_PRECISION.to_string(),
+                    builder_max_context: self.builder_max_context,
+                    notes: "Switched to Tier 1 FunctionGemma 270M router only (Q8_0 KV preserved)."
+                        .to_string(),
+                })
+            }
+            ModelTier::Tier2Builder1Gb => {
+                if self.is_backgrounded() {
+                    return Err(NeuralError::TierSwitchRejected {
+                        reason: "cannot activate tier2_builder_1gb while app is backgrounded"
+                            .to_string(),
+                    });
+                }
+                if device.thermal_state == ThermalState::Critical {
+                    return Err(NeuralError::TierSwitchRejected {
+                        reason: "cannot activate tier2_builder_1gb under Critical thermal posture"
+                            .to_string(),
+                    });
+                }
+                if device.total_ram_mb <= 4_096 || device.available_ram_mb < 2_048 {
+                    return Err(NeuralError::TierSwitchRejected {
+                        reason: format!(
+                            "insufficient RAM for tier2_builder_1gb (total={} MiB, available={} MiB; requires >4096 total and >=2048 available)",
+                            device.total_ram_mb, device.available_ram_mb
+                        ),
+                    });
+                }
+                let has_1gb_loaded = self
+                    .builder_engine
+                    .as_ref()
+                    .is_some_and(|e| NativeCausalModel::model_id(e) == TIER2_BUILDER_MODEL_ID);
+                if self.builder_1gb_path.is_none() && !has_1gb_loaded {
+                    return Err(NeuralError::BuilderUnavailable(format!(
+                        "verified Tier 2 1GB builder weights ({BUILDER_1GB_GGUF_FILENAME}) are not present"
+                    )));
+                }
+                if let Some(path) = self.builder_1gb_path.clone() {
+                    if !has_1gb_loaded {
+                        if let Some(prev) = self.builder_engine.take() {
+                            let _ = prev.advise_release_weight_pages();
+                        }
+                        self.builder_grammar_vocab = None;
+                    }
+                    self.builder_path = Some(path);
+                }
+                self.builder_model_id = Some(TIER2_BUILDER_MODEL_ID.to_string());
+                self.builder_max_context = plan.max_context_tokens.clamp(4_096, 32_768);
+                self.active_tier = ModelTier::Tier2Builder1Gb;
+                Ok(ModelTierSwitchReport {
+                    active_tier: self.active_tier,
+                    previous_tier,
+                    router_loaded: self.router_engine.is_some(),
+                    builder_loaded: self.builder_engine.is_some(),
+                    builder_model_id: self.builder_model_id.clone(),
+                    router_kv_precision: format!("{ROUTER_KV_PRECISION:?}"),
+                    builder_kv_precision: MOBILE_KV_PRECISION.to_string(),
+                    builder_max_context: self.builder_max_context,
+                    notes: "Switched to Tier 2 LFM3-1.7B GSQ-1GB builder (RotatedQ4_0 KV)."
+                        .to_string(),
+                })
+            }
+            ModelTier::Tier2BuilderSlq1_6Gb => {
+                if self.is_backgrounded() {
+                    return Err(NeuralError::TierSwitchRejected {
+                        reason: "cannot activate tier2_builder_slq while app is backgrounded"
+                            .to_string(),
+                    });
+                }
+                if device.thermal_state == ThermalState::Critical {
+                    return Err(NeuralError::TierSwitchRejected {
+                        reason: "cannot activate tier2_builder_slq under Critical thermal posture"
+                            .to_string(),
+                    });
+                }
+                if device.total_ram_mb <= 6_144 || device.available_ram_mb < 3_072 {
+                    return Err(NeuralError::TierSwitchRejected {
+                        reason: format!(
+                            "insufficient RAM for tier2_builder_slq (total={} MiB, available={} MiB; requires >6144 total and >=3072 available)",
+                            device.total_ram_mb, device.available_ram_mb
+                        ),
+                    });
+                }
+                let has_slq_loaded = self
+                    .builder_engine
+                    .as_ref()
+                    .is_some_and(|e| NativeCausalModel::model_id(e) == TIER2_SLQ_BUILDER_MODEL_ID);
+                if self.builder_slq_path.is_none() && !has_slq_loaded {
+                    return Err(NeuralError::BuilderUnavailable(format!(
+                        "verified Tier 2 SLQ builder weights ({BUILDER_SLQ_GGUF_FILENAME}) are not present"
+                    )));
+                }
+                if let Some(path) = self.builder_slq_path.clone() {
+                    if !has_slq_loaded {
+                        if let Some(prev) = self.builder_engine.take() {
+                            let _ = prev.advise_release_weight_pages();
+                        }
+                        self.builder_grammar_vocab = None;
+                    }
+                    self.builder_path = Some(path);
+                }
+                self.builder_model_id = Some(TIER2_SLQ_BUILDER_MODEL_ID.to_string());
+                self.builder_max_context = plan.max_context_tokens.clamp(4_096, 32_768);
+                self.active_tier = ModelTier::Tier2BuilderSlq1_6Gb;
+                Ok(ModelTierSwitchReport {
+                    active_tier: self.active_tier,
+                    previous_tier,
+                    router_loaded: self.router_engine.is_some(),
+                    builder_loaded: self.builder_engine.is_some(),
+                    builder_model_id: self.builder_model_id.clone(),
+                    router_kv_precision: format!("{ROUTER_KV_PRECISION:?}"),
+                    builder_kv_precision: MOBILE_KV_PRECISION.to_string(),
+                    builder_max_context: self.builder_max_context,
+                    notes: "Switched to Tier 2 LFM3-1.7B GSQ-SLQ builder (RotatedQ4_0 KV)."
+                        .to_string(),
+                })
+            }
+            ModelTier::PairedLanOffload => {
+                if ledger.privacy_mode != PrivacyMode::AllowPrivateLanPairing {
+                    ledger.egress_blocks = ledger.egress_blocks.saturating_add(1);
+                    return Err(NeuralError::Privacy(PrivacyError::AirGapBlocked {
+                        purpose: EgressPurpose::LanPairing,
+                    }));
+                }
+                self.active_tier = ModelTier::PairedLanOffload;
+                Ok(ModelTierSwitchReport {
+                    active_tier: self.active_tier,
+                    previous_tier,
+                    router_loaded: self.router_engine.is_some(),
+                    builder_loaded: self.builder_engine.is_some(),
+                    builder_model_id: self.builder_model_id.clone(),
+                    router_kv_precision: format!("{ROUTER_KV_PRECISION:?}"),
+                    builder_kv_precision: MOBILE_KV_PRECISION.to_string(),
+                    builder_max_context: self.builder_max_context,
+                    notes: "Switched to paired private LAN offload (AllowPrivateLanPairing)."
+                        .to_string(),
+                })
+            }
+        }
+    }
+
+    /// Parse a tier identifier or model slug and delegate to [`Self::switch_model_tier`],
+    /// explicitly rejecting desktop-only models (`bonsai`, `inkling`) on mobile.
+    pub fn switch_model_tier_by_name(
+        &mut self,
+        tier_or_slug: &str,
+        device: &MobileDeviceProfile,
+        ledger: &mut PrivacyLedger,
+    ) -> Result<ModelTierSwitchReport, NeuralError> {
+        let trimmed = tier_or_slug.trim();
+        if is_desktop_only_model(trimmed) {
+            return Err(NeuralError::TierSwitchRejected {
+                reason: format!(
+                    "desktop-only model '{trimmed}' exceeds mobile RAM and cannot run locally on mobile"
+                ),
+            });
+        }
+        let tier = match trimmed.to_ascii_lowercase().as_str() {
+            "tier1_router_only" | "boot-assistant" | "functiongemma-270m-it" | "gemma" => {
+                ModelTier::Tier1RouterOnly
+            }
+            "tier2_builder_1gb" | "lfm3-1.7b-gsq-1gb" | "lfm3" => ModelTier::Tier2Builder1Gb,
+            "tier2_builder_slq" | "tier2_builder_slq1_6gb" | "lfm3-1.7b-gsq-slq" | "slq" => {
+                ModelTier::Tier2BuilderSlq1_6Gb
+            }
+            "paired_lan_offload" => ModelTier::PairedLanOffload,
+            _ => {
+                return Err(NeuralError::TierSwitchRejected {
+                    reason: format!("unknown mobile model tier or slug '{trimmed}'"),
+                });
+            }
+        };
+        self.switch_model_tier(tier, device, ledger)
     }
 
     /// Real OS Foreground lifecycle hook:
@@ -986,9 +1331,12 @@ impl MobileNeuralRuntime {
         if let Some(router) = self.router_engine.take() {
             let _ = router.advise_release_weight_pages();
         }
+        self.active_tier = ModelTier::Tier1RouterOnly;
         self.router_path = None;
         self.router_model_id = None;
         self.builder_path = None;
+        self.builder_1gb_path = None;
+        self.builder_slq_path = None;
         self.builder_model_id = None;
     }
 
@@ -1188,13 +1536,17 @@ fn deterministic_route_fallback(
 pub fn neural_runtime_status_json(rt: &MobileNeuralRuntime) -> Value {
     json!({
         "residency_policy": rt.residency_policy(),
+        "active_tier": rt.active_tier(),
         "router_loaded": rt.is_router_loaded(),
         "router_available": rt.has_router(),
         "builder_loaded": rt.is_builder_loaded(),
         "builder_available": rt.has_builder(),
+        "builder_model_id": rt.builder_model_id(),
+        "builder_max_context": rt.builder_max_context(),
         "grammar_vocab_cached": rt.builder_grammar_vocab.is_some(),
         "last_grammar_stats": rt.last_grammar_stats(),
         "cumulative_grammar_stats": rt.cumulative_grammar_stats(),
+        "router_kv_precision": format!("{ROUTER_KV_PRECISION:?}"),
         "kv_precision": MOBILE_KV_PRECISION,
         "gpu_backgrounded": rt.is_backgrounded(),
     })

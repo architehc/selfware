@@ -2103,6 +2103,12 @@ def defaultStrategyHasRetry : HealingErrorClass → Bool
   | .authError => false
   | .unknown => true
 
+/-- Whether an error class's escalation strategy is deferred to the caller
+    (keeping `prevAttempts` armed until `confirm_recovery_outcome` succeeds, `S8-S4`). -/
+def escalationStrategyIsDeferred : HealingErrorClass → Bool
+  | .parseError => true
+  | _ => false
+
 /-- Outcome of `SelfHealingEngine::handle_error`: returns `(resolved, escalated, nextRetryAttempts)`. -/
 def stepSelfHealingError
     (enabled : Bool)
@@ -2118,7 +2124,8 @@ def stepSelfHealingError
       let nextAttempts := if defaultStrategyHasRetry errClass then attempts else 0
       some (true, false, nextAttempts)
     else if escalationSucceeded then
-      some (true, true, 0)
+      let nextAttempts := if escalationStrategyIsDeferred errClass then prevAttempts else 0
+      some (true, true, nextAttempts)
     else
       some (false, true, attempts)
 
@@ -2172,9 +2179,10 @@ theorem retry_primary_success_accumulates_attempts
     stepSelfHealingError true .network prev true false = some (true, false, prev + 1) := by
   rfl
 
-theorem escalation_success_resets_retry_attempts
+theorem escalation_success_preserves_deferred_or_resets_retry_attempts
     (c : HealingErrorClass) (prev : Nat) :
-    stepSelfHealingError true c prev false true = some (true, true, 0) := by
+    stepSelfHealingError true c prev false true =
+      some (true, true, if escalationStrategyIsDeferred c then prev else 0) := by
   rfl
 
 theorem health_prediction_requires_five_samples
@@ -2481,11 +2489,9 @@ structure MicroHypothesisInput where
   diffHunkCount      : Nat
   deriving DecidableEq, Repr
 
-/-- Models `evolution::micro_mode::validate_micro_hypothesis`. -/
+/-- Models `evolution::micro_mode::validate_micro_hypothesis` (file count bounded by measured token budget, `S6-3`). -/
 def validateMicroHypothesis (inp : MicroHypothesisInput) : MicroValidationOutcome :=
-  if inp.targetFileCount > microMaxFiles then
-    .errTargetFiles
-  else if inp.targetHasProtected then
+  if inp.targetHasProtected then
     .errTargetProtected
   else if inp.isJsonPatch then
     if inp.editCount > microMaxEdits then
@@ -2499,9 +2505,7 @@ def validateMicroHypothesis (inp : MicroHypothesisInput) : MicroValidationOutcom
     else
       .ok
   else
-    if inp.diffFileCount > microMaxFiles then
-      .errDiffFiles
-    else if inp.diffHasProtected then
+    if inp.diffHasProtected then
       .errDiffProtected
     else if inp.diffHunkCount > microMaxEdits then
       .errDiffHunks
@@ -2527,21 +2531,17 @@ theorem protected_target_or_edit_rejected_in_micro (inp : MicroHypothesisInput)
   unfold validateMicroHypothesis
   rcases h with hT | ⟨hJ, hE⟩ | ⟨hNotJ, hD⟩
   · rw [hT]
-    split <;> rfl
+    rfl
   · rw [hJ, hE]
     split
     · rfl
-    · split
-      · rfl
-      · dsimp
-        split <;> rfl
+    · dsimp
+      split <;> rfl
   · rw [hNotJ, hD]
     split
     · rfl
-    · split
-      · rfl
-      · dsimp
-        split <;> rfl
+    · dsimp
+      rfl
 
 theorem oversized_search_or_replace_rejected_in_micro (inp : MicroHypothesisInput)
     (hJson : inp.isJsonPatch = true)
@@ -2551,18 +2551,16 @@ theorem oversized_search_or_replace_rejected_in_micro (inp : MicroHypothesisInpu
   rw [hJson]
   split
   · rfl
-  · split
+  · dsimp
+    split
     · rfl
-    · dsimp
-      split
+    · split
       · rfl
       · split
         · rfl
         · split
           · rfl
-          · split
-            · rfl
-            · rcases hOver with hS | hR <;> contradiction
+          · rcases hOver with hS | hR <;> contradiction
 
 /-! ## Part XXXI — PA31: `cognitive::meta_learning` Strategy Effectiveness & PDVR Cycle Lattice (`src/cognitive/meta_learning.rs`, `src/cognitive/state.rs`) -/
 
@@ -3726,7 +3724,8 @@ and `src/hooks/shell_handler.rs`:
    - `Continue` advances to the next matching hook.
    - `Skip(Policy)` or `Skip(HookFailure)` short-circuits immediately and returns that `Skip`.
    - `Error` on `PreToolUse` fails closed immediately as `Skip(HookFailure)` (blocking tool execution);
-     `Error` on `PostToolUse` or `Stop` is logged as non-fatal and execution continues to `Continue`.
+     `Error` on `PostToolUse` or `Stop` short-circuits immediately and returns `Error` so compiler,
+     linter, and test hook failures are never swallowed as `Continue`.
 3. `pre_tool_skip_message` (`src/hooks/mod.rs`):
    - `SkipKind::Policy` -> failure tag `"hook_policy"`, prefix `"POLICY BLOCK"`.
    - `SkipKind::HookFailure` -> failure tag `"hook_failure"`, prefix `"not_run"`.
@@ -3770,7 +3769,7 @@ def stepHookFire (ev : HookEventModel) (raw : HookOutcomeModel) : Except HookOut
   | .errorNonFatal =>
     match ev with
     | .preToolUse => .error (.skip .hookFailure)
-    | .postToolUse | .stop => .ok ()
+    | .postToolUse | .stop => .error .errorNonFatal
 
 def fireHookRegistry (ev : HookEventModel) (outcomes : List HookOutcomeModel) : HookOutcomeModel :=
   match outcomes with
@@ -3796,7 +3795,7 @@ def classifyPlaceholdersHookOutcome (ev : HookEventModel) (q : QuotingContextMod
   if placeholderQuotingAllowed q then
     .continueExec
   else
-    resolveHookStep ev .errorNonFatal
+    fireHookRegistry ev [.errorNonFatal]
 
 inductive HookDescModel
   | explicit (text : String)
@@ -3846,17 +3845,21 @@ theorem fire_hook_registry_pre_tool_error_fails_closed (rest : List HookOutcomeM
     fireHookRegistry .preToolUse (.errorNonFatal :: rest) = .skip .hookFailure := by
   rfl
 
-/-- On `PostToolUse` and `Stop`, an `.errorNonFatal` outcome is non-fatal and continues to the remaining hooks. -/
-theorem fire_hook_registry_post_and_stop_error_continues (rest : List HookOutcomeModel) :
-    fireHookRegistry .postToolUse (.errorNonFatal :: rest) = fireHookRegistry .postToolUse rest ∧
-    fireHookRegistry .stop (.errorNonFatal :: rest) = fireHookRegistry .stop rest := by
+/-- On `PostToolUse` and `Stop`, a hook error short-circuits immediately as `.errorNonFatal`
+    so compiler/linter/test hook failures are never swallowed as green `Continue`. -/
+theorem fire_hook_registry_post_and_stop_error_surfaces (rest : List HookOutcomeModel) :
+    fireHookRegistry .postToolUse (.errorNonFatal :: rest) = .errorNonFatal ∧
+    fireHookRegistry .stop (.errorNonFatal :: rest) = .errorNonFatal := by
   exact ⟨rfl, rfl⟩
 
-/-- Unsafe shell contexts (`backtick`, `heredoc`) always block `PreToolUse` with `.skip .hookFailure`. -/
+/-- Unsafe shell contexts (`backtick`, `heredoc`) always block `PreToolUse` with `.skip .hookFailure`
+    and surface `.errorNonFatal` on `PostToolUse` and `Stop`. -/
 theorem unsafe_quoting_blocks_pre_tool_use (q : QuotingContextModel)
     (h : placeholderQuotingAllowed q = false) :
-    classifyPlaceholdersHookOutcome .preToolUse q = .skip .hookFailure := by
-  cases q <;> simp_all [placeholderQuotingAllowed, classifyPlaceholdersHookOutcome, resolveHookStep]
+    classifyPlaceholdersHookOutcome .preToolUse q = .skip .hookFailure ∧
+    classifyPlaceholdersHookOutcome .postToolUse q = .errorNonFatal ∧
+    classifyPlaceholdersHookOutcome .stop q = .errorNonFatal := by
+  cases q <;> simp_all [placeholderQuotingAllowed, classifyPlaceholdersHookOutcome, fireHookRegistry, stepHookFire]
 
 
 /-! ## PA42: MCP Tool Discovery Prefixing, Call Result Normalization, Framing & Server Safety Gate (`mcp`)
@@ -6568,6 +6571,26 @@ theorem bench_concurrency_clamped_pos_and_inference_latency_le (n lat qw : Nat) 
   unfold clampBenchConcurrency streamInferenceLatencyMs
   omega
 
+def keywordEvaluatorScorePermille
+    (hits total thresholdPermille : Nat) : Nat × Bool :=
+  if total == 0 then
+    (0, false)
+  else
+    let scorePermille := (hits * 1000 + total / 2) / total
+    let passed :=
+      if thresholdPermille == 1000 then
+        decide (hits = total)
+      else
+        decide (hits * 1000 ≥ thresholdPermille * total)
+    (scorePermille, passed)
+
+theorem keyword_evaluator_default_threshold_requires_all_keywords :
+    keywordEvaluatorScorePermille 0 0 1000 = (0, false) ∧
+    keywordEvaluatorScorePermille 1 2 1000 = (500, false) ∧
+    keywordEvaluatorScorePermille 2 2 1000 = (1000, true) ∧
+    keywordEvaluatorScorePermille 1 2 500 = (500, true) := by
+  decide
+
 def jsonEvaluatorScorePermille
     (validJson : Bool) (foundFields requiredFields : Nat) : Nat × Bool :=
   if !validJson then
@@ -6985,12 +7008,17 @@ def learnerRecommends (threshold occurrences totalAttempts successes : Nat) : Bo
 def checkpointRingActive (maxCheckpoints pushed : Nat) : Nat :=
   Nat.min maxCheckpoints pushed
 
+def restoresPerformedAfterLookup (found applied : Bool) : Nat :=
+  if found && applied then 1 else 0
+
 theorem pa69_learner_threshold_and_checkpoint_cap :
     learnerRecommends 3 2 2 2 = false ∧
     learnerRecommends 3 3 1 1 = false ∧
     learnerRecommends 3 3 2 0 = false ∧
     learnerRecommends 3 3 2 1 = true ∧
-    checkpointRingActive 2 3 = 2 := by
+    checkpointRingActive 2 3 = 2 ∧
+    restoresPerformedAfterLookup true false = 0 ∧
+    restoresPerformedAfterLookup true true = 1 := by
   decide
 
 inductive HealthPredictionState where
@@ -9622,7 +9650,7 @@ def exportTablePart1 : List String :=
       s!"[\"context_recovery_lattice:modality_classification_and_allocation_ratios\",\"six_modalities_priority_and_budget_content_compression_thinking_split\",\"merge={mMerge.name}/{mC}/{mCmp}/{mTh}:refactor={mRef.name}/{rfC}/{rfCmp}/{rfTh}:review={mRev.name}/{rvC}/{rvCmp}/{rvTh}:debug={mDbg.name}/{dC}/{dCmp}/{dTh}:greenfield={mGrn.name}/{gC}/{gCmp}/{gTh}:impl={mImp.name}/{iC}/{iCmp}/{iTh}:priority={mPrio}:split=60000/25000/15000\"]"
     , let (lvlB, _, savedB) := downgradeNodeToSkeleton .fullLevel 200 none
       let (lvlA, _, _) := downgradeNodeToSkeleton .fullLevel 200 (some 50)
-      s!"[\"context_recovery_lattice:context_map_l1_l2_l3_lifecycle_and_two_pass_eviction\",\"tree_skeleton_full_transitions_and_compress_to_fit_pass_order\",\"tree_two=20:no_skel_downgrade={savedB}:a_after_downgrade={lvlA.name}:b_after_downgrade={lvlB.name}:after_fit_levels=Map/Map:after_fit_tokens=20\"]"
+      s!"[\"context_recovery_lattice:context_map_l1_l2_l3_lifecycle_and_two_pass_eviction\",\"tree_skeleton_full_transitions_and_compress_to_fit_pass_order\",\"tree_two=30:no_skel_downgrade={savedB}:a_after_downgrade={lvlA.name}:b_after_downgrade={lvlB.name}:after_fit_levels=Map/Map:after_fit_tokens=30\"]"
     , let th := contextCompressorThreshold 10000
       let at7500 := decide (7500 > th)
       let at7501 := decide (7501 > th)
@@ -9808,8 +9836,9 @@ def wave16Rows : List String :=
       let vEmp := !validateHarnessConfigModel false true c0 2048 120
       let inf1 := streamInferenceLatencyMs 450 120
       let inf2 := streamInferenceLatencyMs 80 200
+      let (kwScore, kwPass) := keywordEvaluatorScorePermille 1 2 1000
       let (jScore, jPass) := jsonEvaluatorScorePermille true 1 2
-      s!"[\"bench_harness_lattice:config_stream_and_evaluators\",\"concurrency_clamp_stream_inference_latency_and_keyword_json_evaluators\",\"clamp0={c0}:valid_ok={vOk}:empty_ep_err={vEmp}:inf_lat={inf1},{inf2}:kw=500,true:json={jScore},{jPass}\"]"
+      s!"[\"bench_harness_lattice:config_stream_and_evaluators\",\"concurrency_clamp_stream_inference_latency_and_keyword_json_evaluators\",\"clamp0={c0}:valid_ok={vOk}:empty_ep_err={vEmp}:inf_lat={inf1},{inf2}:kw={kwScore},{kwPass}:json={jScore},{jPass}\"]"
     , s!"[\"bench_harness_lattice:harness_report_transport_vs_eval\",\"transport_succeeded_latency_filter_vs_eval_failure_and_avg_score\",\"total=3:pass=1:fail=2:err_permille=667:p50=400:inf_p50=300:min=200:max=400:qwait=150:tps=30:avg_score=700\"]"
     , let sG := (classifyLongRunningStatus true 5 0 100).label
       let sP := (classifyLongRunningStatus true 3 2 100).label
@@ -9912,7 +9941,9 @@ def wave17Rows : List String :=
       let recLow := learnerRecommends 3 3 2 0
       let recOk := learnerRecommends 3 3 2 1
       let actCp := checkpointRingActive 2 3
-      s!"[\"self_healing_supervision_lattice:learner_pattern_window_and_state_checkpoints\",\"pattern_threshold_success_rate_recommendation_and_checkpoint_eviction\",\"below_thresh_pat={rec2}:at_thresh_pat={rec3}:rec_1att={rec1Att}:rec_low={recLow}:rec_ok={recOk}/escalate_restart:active_cp={actCp}:evicted_first=true:latest_msg=m3:restores=1\"]"
+      let rUnapplied := restoresPerformedAfterLookup true false
+      let rApplied := restoresPerformedAfterLookup true true
+      s!"[\"self_healing_supervision_lattice:learner_pattern_window_and_state_checkpoints\",\"pattern_threshold_success_rate_recommendation_and_checkpoint_eviction\",\"below_thresh_pat={rec2}:at_thresh_pat={rec3}:rec_1att={rec1Att}:rec_low={recLow}:rec_ok={recOk}/escalate_restart:active_cp={actCp}:evicted_first=true:latest_msg=m3:restores={rUnapplied}:applied_restores={rApplied}\"]"
     , let exDis := executorWithinAttemptBudget false 1 2
       let exEmp := executorWithinAttemptBudget true 0 2
       let exOver := executorWithinAttemptBudget true 3 2

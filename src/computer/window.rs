@@ -1834,7 +1834,6 @@ pub(crate) async fn linux_resize_window_with_ops(
 ) -> Result<()> {
     let owned = linux_enforce_ownership_with_ops(policy, ops, id, "resize").await?;
     let region = policy.and_then(|p| p.visible_region);
-    let verify = policy.map(|p| p.verify_after_move).unwrap_or(true);
     let scale = policy.map(|p| p.request_scale).unwrap_or(1);
     let orig_was_maximized = ops.is_window_maximized(id.0).await;
 
@@ -1855,13 +1854,11 @@ pub(crate) async fn linux_resize_window_with_ops(
             );
         }
         Some((info.x, info.y, info.width, info.height))
-    } else if verify {
+    } else {
         linux_current_window_info_with_ops(ops, id, owned, "resize")
             .await
             .ok()
             .map(|info| (info.x, info.y, info.width, info.height))
-    } else {
-        None
     };
 
     ops.clear_maximized(id.0).await;
@@ -1870,35 +1867,33 @@ pub(crate) async fn linux_resize_window_with_ops(
         ops.xdotool_resize(id.0, width, height).await?;
     }
 
-    if verify {
-        let expected_size = Some((width, height));
-        let geometry =
-            linux_verify_placement_settled_with_ops(ops, id, None, expected_size, region).await?;
-        match geometry {
-            Some(geom) if placement_matches_expectations(geom, None, expected_size, region) => {}
-            Some((lx, ly, lw, lh)) => {
-                linux_rollback_window_placement_with_ops(
-                    ops,
-                    id,
-                    orig_geom,
-                    orig_was_maximized,
-                    scale,
-                    region,
-                )
-                .await;
-                anyhow::bail!(
-                    "window 0x{:x} is at device ({lx}, {ly}) {lw}x{lh} after requesting resize \
-                     to {width}x{height} — did not reach requested size or visible region \
-                     (computer.window_policy)",
-                    id.0
-                );
-            }
-            None => anyhow::bail!(
-                "window 0x{:x} not found in `wmctrl -lG` after the resize — cannot verify \
-                 it (computer.window_policy.verify_after_move)",
+    let expected_size = Some((width, height));
+    let geometry =
+        linux_verify_placement_settled_with_ops(ops, id, None, expected_size, region).await?;
+    match geometry {
+        Some(geom) if placement_matches_expectations(geom, None, expected_size, region) => {}
+        Some((lx, ly, lw, lh)) => {
+            linux_rollback_window_placement_with_ops(
+                ops,
+                id,
+                orig_geom,
+                orig_was_maximized,
+                scale,
+                region,
+            )
+            .await;
+            anyhow::bail!(
+                "window 0x{:x} is at device ({lx}, {ly}) {lw}x{lh} after requesting resize \
+                 to {width}x{height} — did not reach requested size or visible region \
+                 (computer.window_policy)",
                 id.0
-            ),
+            );
         }
+        None => anyhow::bail!(
+            "window 0x{:x} not found in `wmctrl -lG` after the resize — cannot verify \
+             it (computer.window_policy.verify_after_move)",
+            id.0
+        ),
     }
     Ok(())
 }
@@ -1916,11 +1911,6 @@ async fn linux_move_window_xdotool_with_ops(
     scale: u32,
 ) -> Result<()> {
     ops.xdotool_move(id.0, x, y).await?;
-    let verify = policy.map(|p| p.verify_after_move).unwrap_or(true);
-    if !verify {
-        debug!("Moved window {} to {}, {} via xdotool", id.0, x, y);
-        return Ok(());
-    }
     let region = policy.and_then(|p| p.visible_region);
     let expected_pos = Some((x, y));
     let geometry =
@@ -1967,7 +1957,7 @@ pub(crate) async fn linux_move_window_with_ops(
 ) -> Result<()> {
     let owned = linux_enforce_ownership_with_ops(policy, ops, id, "move").await?;
     let region = policy.and_then(|p| p.visible_region);
-    let verify = policy.map(|p| p.verify_after_move).unwrap_or(true);
+    let allow_auto_correct = policy.map(|p| p.verify_after_move).unwrap_or(true);
     let scale = policy.map(|p| p.request_scale).unwrap_or(1);
     let orig_was_maximized = ops.is_window_maximized(id.0).await;
 
@@ -2014,15 +2004,13 @@ pub(crate) async fn linux_move_window_with_ops(
             );
         }
         (Some(saved_orig), info.width, info.height)
-    } else if verify {
+    } else {
         let orig = linux_current_window_info_with_ops(ops, id, owned, "move")
             .await
             .ok()
             .map(|info| (info.x, info.y, info.width, info.height));
         let (w, h) = orig.map(|(_, _, w, h)| (w, h)).unwrap_or((0, 0));
         (orig, w, h)
-    } else {
-        (None, 0, 0)
     };
 
     if !unmaximized_early {
@@ -2051,11 +2039,6 @@ pub(crate) async fn linux_move_window_with_ops(
             .await;
         }
 
-        if !verify {
-            debug!("Moved window {} to {}, {}", id.0, target_x, target_y);
-            return Ok(());
-        }
-
         let expected_pos = Some((target_x, target_y));
         match linux_verify_placement_settled_with_ops(ops, id, expected_pos, None, region).await {
             Ok(Some(geom @ (lx, ly, _, _)))
@@ -2065,7 +2048,7 @@ pub(crate) async fn linux_move_window_with_ops(
                 return Ok(());
             }
             Ok(geometry) => {
-                let Some(region) = region.filter(|_| attempt < 2) else {
+                let Some(region) = region.filter(|_| allow_auto_correct && attempt < 2) else {
                     linux_rollback_window_placement_with_ops(
                         ops,
                         id,

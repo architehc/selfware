@@ -272,6 +272,67 @@ pub fn init_tracing_verbose() {
     init_tracing_with_filter("info")
 }
 
+/// Validate and create `log_dir` without traversing any symlinked ancestor,
+/// and refuse any pre-existing symlinked or non-regular `log_prefix*` file.
+pub(crate) fn prepare_safe_tracing_log_dir(
+    log_dir: &std::path::Path,
+    log_prefix: &str,
+) -> std::io::Result<()> {
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(log_dir)?;
+    std::fs::create_dir_all(log_dir)?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(log_dir)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let directory = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(log_dir)?;
+        if directory.metadata()?.uid() != unsafe { libc::geteuid() } {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing log directory not owned by current user: {}",
+                    log_dir.display()
+                ),
+            ));
+        }
+        let _ = directory.set_permissions(std::fs::Permissions::from_mode(0o700));
+    }
+
+    let exact_log = log_dir.join(log_prefix);
+    if let Ok(meta) = std::fs::symlink_metadata(&exact_log) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing log file that is a symlink or non-regular file: {}",
+                    exact_log.display()
+                ),
+            ));
+        }
+    }
+
+    for entry_res in std::fs::read_dir(log_dir)? {
+        let entry = entry_res?;
+        let fname = entry.file_name();
+        if fname.to_string_lossy().starts_with(log_prefix) {
+            let meta = std::fs::symlink_metadata(entry.path())?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing rolling log file that is a symlink or non-regular file: {}",
+                        entry.path().display()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Initialize with custom filter string, file log rotation, and OpenTelemetry
 pub fn init_tracing_with_filter(filter: &str) {
     // Skip if already initialized
@@ -291,22 +352,27 @@ pub fn init_tracing_with_filter(filter: &str) {
             .compact()
             .with_writer(RedactingMakeWriter::new(TuiSafeStderr)); // Write to stderr only outside TUI
 
-        // Implement Log Rotation with daily rolling
+        // Implement Log Rotation with daily rolling (refusing symlinked ancestors or log files)
         let log_dir = dirs::data_local_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("."))
             .join("selfware")
             .join("logs");
-        let _ = std::fs::create_dir_all(&log_dir);
-        let file_appender = tracing_appender::rolling::daily(log_dir, "selfware.log");
-        let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-        // Store the guard so the background thread stays alive; drop via shutdown_tracing()
-        let _ = TRACING_GUARD.set(Mutex::new(Some(guard)));
-
-        let file_layer = tracing_subscriber::fmt::layer()
-            .with_writer(RedactingMakeWriter::new(non_blocking))
-            .with_ansi(false)
-            .with_file(true)
-            .with_line_number(true);
+        let (file_layer, log_dir_err) = match prepare_safe_tracing_log_dir(&log_dir, "selfware.log")
+        {
+            Ok(()) => {
+                let file_appender = tracing_appender::rolling::daily(&log_dir, "selfware.log");
+                let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+                // Store the guard so the background thread stays alive; drop via shutdown_tracing()
+                let _ = TRACING_GUARD.set(Mutex::new(Some(guard)));
+                let layer = tracing_subscriber::fmt::layer()
+                    .with_writer(RedactingMakeWriter::new(non_blocking))
+                    .with_ansi(false)
+                    .with_file(true)
+                    .with_line_number(true);
+                (Some(layer), None)
+            }
+            Err(err) => (None, Some(err)),
+        };
 
         // OpenTelemetry setup (if endpoint provided via env)
         let subscriber = tracing_subscriber::registry()
@@ -329,6 +395,13 @@ pub fn init_tracing_with_filter(filter: &str) {
                 {
                     let telemetry = tracing_opentelemetry::layer().with_tracer(tracer);
                     let _ = subscriber.with(telemetry).try_init();
+                    if let Some(err) = log_dir_err {
+                        tracing::warn!(
+                            "Refused file log appender in {}: {}",
+                            log_dir.display(),
+                            err
+                        );
+                    }
                     return; // Early return to avoid double init
                 }
             }
@@ -336,6 +409,13 @@ pub fn init_tracing_with_filter(filter: &str) {
             {
                 let _ = endpoint;
                 let _ = subscriber.try_init();
+                if let Some(err) = log_dir_err {
+                    tracing::warn!(
+                        "Refused file log appender in {}: {}",
+                        log_dir.display(),
+                        err
+                    );
+                }
                 tracing::warn!(
                     "OTEL_EXPORTER_OTLP_ENDPOINT is set, but selfware was built without `--features telemetry`; OTLP export is inactive"
                 );
@@ -344,6 +424,13 @@ pub fn init_tracing_with_filter(filter: &str) {
         }
 
         let _ = subscriber.try_init();
+        if let Some(err) = log_dir_err {
+            tracing::warn!(
+                "Refused file log appender in {}: {}",
+                log_dir.display(),
+                err
+            );
+        }
     });
 }
 
@@ -728,3 +815,42 @@ pub fn init_test_tracing() {
 #[cfg(test)]
 #[path = "../../tests/unit/observability/telemetry/telemetry_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod slice10_ancestor_symlink_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn prepare_safe_tracing_log_dir_rejects_symlinked_ancestor_and_symlinked_log_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let confine = tmp.path().join("confine");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&confine).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let sym_selfware = confine.join("selfware");
+        symlink(&outside, &sym_selfware).unwrap();
+
+        let log_dir = sym_selfware.join("logs");
+        assert!(
+            prepare_safe_tracing_log_dir(&log_dir, "selfware.log").is_err(),
+            "symlinked ancestor must refuse creating log directory"
+        );
+        assert!(
+            !outside.join("logs").exists(),
+            "outside/logs must NOT be created through a symlinked ancestor"
+        );
+
+        let real_logs = tmp.path().join("real_selfware").join("logs");
+        std::fs::create_dir_all(&real_logs).unwrap();
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, "intact").unwrap();
+        symlink(&victim, real_logs.join("selfware.log.2026-12-12")).unwrap();
+        assert!(
+            prepare_safe_tracing_log_dir(&real_logs, "selfware.log").is_err(),
+            "symlinked rolling log file must be refused"
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "intact");
+    }
+}

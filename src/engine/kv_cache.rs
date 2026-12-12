@@ -7058,6 +7058,126 @@ pub fn resolve_auto_kv_plan_with_provenance(
     Ok(auto)
 }
 
+/// Validate or safely cap `requested_ctx` for an explicitly requested
+/// [`KvPrecision`] (`--kv`) against measured host RAM (`AGENTS.md` Rule 4 & 5).
+///
+/// - Fails closed (`Err`) when `requested_ctx == 0` or `!hw.ram_available_measured`
+///   (matching [`measured_available_ram_mb_for_auto_kv`] so native servers never
+///   skip the RAM fit check or advertise an unverified `max_context` on `/health`).
+/// - When `hw.ram_available_measured` is `true`, enforces the same weight +
+///   recurrent state + OS headroom (or demand-paged `mmap` streaming dirty
+///   budget) fit check as [`resolve_auto_kv_plan_with_provenance`]: returns a
+///   typed error when `context_explicit` and `requested_ctx` cannot fit, and
+///   safely caps an implicit context window (`!context_explicit`) to avoid OOM.
+pub fn resolve_explicit_kv_context_with_provenance(
+    hw: &super::hardware_probe::HardwareProfile,
+    explicit_precision: KvPrecision,
+    weight_bytes: u64,
+    is_mmap: bool,
+    layer_specs: &[KvLayerSpec],
+    requested_ctx: usize,
+    context_explicit: bool,
+) -> Result<(usize, Option<String>)> {
+    ensure!(
+        requested_ctx > 0,
+        "cannot initialize {explicit_precision} KV cache with zero context window (`requested_ctx == 0`)"
+    );
+    let available_ram_mb = measured_available_ram_mb_for_auto_kv(hw).map_err(|_| {
+        anyhow::anyhow!(
+            "cannot verify {explicit_precision} KV cache fit for ctx={requested_ctx}: host available RAM could not be measured"
+        )
+    })?;
+    ensure!(
+        available_ram_mb > 0,
+        "insufficient RAM to safely initialize {explicit_precision} KV cache: measured available host RAM is 0 MiB"
+    );
+
+    let budget_for_ram_mb = |ram_mb: u64, counted_weights: u64| -> Option<u64> {
+        let ram_bytes = ram_mb.saturating_mul(1024 * 1024);
+        let fifteen_pct = ram_bytes.saturating_mul(15) / 100;
+        let os_headroom = fifteen_pct
+            .clamp(MIN_OS_HEADROOM_BYTES, MAX_OS_HEADROOM_BYTES)
+            .min(ram_bytes / 2);
+        let usable = ram_bytes.saturating_sub(os_headroom);
+        if counted_weights > usable {
+            return None;
+        }
+        let kv_budget = usable - counted_weights;
+        let recurrent = measure_recurrent_state_bytes(layer_specs);
+        if recurrent > kv_budget {
+            return None;
+        }
+        Some(kv_budget - recurrent)
+    };
+
+    let (kv_only_budget, mmap_streaming) = match budget_for_ram_mb(available_ram_mb, weight_bytes) {
+        Some(b) => (b, false),
+        None => {
+            if !is_mmap {
+                bail!(
+                    "insufficient RAM to safely initialize {explicit_precision} KV cache (non-mmap heap weights, {} MiB weights vs {available_ram_mb} MiB available RAM)",
+                    bytes_to_mib_ceil(weight_bytes),
+                );
+            }
+            let dirty_budget_mb = available_ram_mb / 2;
+            ensure!(
+                dirty_budget_mb > 0,
+                "insufficient RAM even for demand-paged mmap streaming + {explicit_precision} KV: available host RAM is {available_ram_mb} MiB"
+            );
+            let Some(b) = budget_for_ram_mb(dirty_budget_mb, 0) else {
+                bail!(
+                    "insufficient RAM even for demand-paged mmap streaming + {explicit_precision} KV ({available_ram_mb} MiB available)"
+                );
+            };
+            (b, true)
+        }
+    };
+
+    if measure_kv_bytes(layer_specs, explicit_precision, requested_ctx) <= kv_only_budget {
+        let warn_reason = mmap_streaming.then(|| {
+            format!(
+                "Weights ({} MiB) exceed immediately free RAM ({available_ram_mb} MiB); using read-only mmap demand paging + explicit {explicit_precision} KV at ctx={requested_ctx}",
+                bytes_to_mib_ceil(weight_bytes),
+            )
+        });
+        return Ok((requested_ctx, warn_reason));
+    }
+
+    let mut lo = 0usize;
+    let mut hi = requested_ctx;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if measure_kv_bytes(layer_specs, explicit_precision, mid) <= kv_only_budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let max_fit_ctx = if lo >= DEFAULT_KV_PAGE_TOKENS && lo < requested_ctx {
+        (lo / DEFAULT_KV_PAGE_TOKENS) * DEFAULT_KV_PAGE_TOKENS
+    } else {
+        lo
+    };
+
+    if context_explicit {
+        bail!(
+            "explicitly configured context window ({requested_ctx} tokens) exceeds safe host RAM budget ({available_ram_mb} MiB available) with explicit {explicit_precision} KV: maximum fitting context is {max_fit_ctx} tokens. Lower `--ctx-size` / `context_length` to <= {max_fit_ctx} or free host RAM (or use `RotatedQ4_0` / `--kv q4-rot`)",
+        );
+    }
+
+    ensure!(
+        max_fit_ctx > 0,
+        "insufficient RAM to safely initialize explicit {explicit_precision} KV cache ({available_ram_mb} MiB available)"
+    );
+
+    let reason = format!(
+        "Capped context from {requested_ctx} to {max_fit_ctx} with explicit {explicit_precision} KV ({} MiB) to stay within {} MiB KV budget without OOM",
+        bytes_to_mib_ceil(measure_kv_bytes(layer_specs, explicit_precision, max_fit_ctx)),
+        bytes_to_mib_ceil(kv_only_budget),
+    );
+    Ok((max_fit_ctx, Some(reason)))
+}
+
 /// Resolve a compressed-first (`GSQ` / `TurboQuant`) automatic KV-cache plan
 /// starting from `preferred_compressed` (`GsqQ4_0` or `RotatedQ4K2V`) rather
 /// than uncompressed/8-bit `F16`/`Q8_0`, stepping down along the sub-byte

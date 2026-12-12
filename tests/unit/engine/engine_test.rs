@@ -1326,6 +1326,44 @@ fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positi
         live_report.model_id.as_deref(),
         Some("ternary-bonsai-2.5-27b-ptq1")
     );
+
+    // 5. Slot telemetry without `health.model` (`{"status":"ok","slots_idle":1}`) paired with a
+    // bare `/v1/models` row lacking `owned_by` (`{"id":"boot-assistant"}`) MUST NOT satisfy
+    // neural ownership in `probe_local_engine_port` / `probe_local_engine_status` (G9-1).
+    let slots_bare_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let slots_bare_port = slots_bare_listener.local_addr().unwrap().port();
+    let slots_bare_handle = std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = slots_bare_listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let body = if req.starts_with("GET /v1/models") {
+                    r#"{"object":"list","data":[{"id":"boot-assistant"}]}"#
+                } else {
+                    r#"{"status":"ok","slots_idle":1}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+    let slots_bare_report = probe_local_engine_status(
+        &hw,
+        [slots_bare_port],
+        None,
+        Some(&fake_bin),
+        Duration::from_millis(250),
+    );
+    slots_bare_handle.join().unwrap();
+    assert_eq!(slots_bare_report.kind, EngineKind::StandbyNoServer);
+    assert!(!slots_bare_report.neural_inference);
+    assert!(slots_bare_report.endpoint.is_none());
+    assert!(slots_bare_report.model_id.is_none());
 }
 
 #[tokio::test]
@@ -1791,7 +1829,7 @@ async fn strata_serve_client_startup_err_and_process_group_cleanup_on_timeout_an
     std::fs::set_permissions(&hang_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let timeout_err =
-        match StrataServeClient::spawn(&hang_bin, &[], &[], Duration::from_millis(1500)).await {
+        match StrataServeClient::spawn(&hang_bin, &[], &[], Duration::from_millis(4000)).await {
             Ok(_) => panic!("hung startup must time out"),
             Err(e) => e,
         };
@@ -1826,7 +1864,7 @@ async fn strata_serve_client_startup_err_and_process_group_cleanup_on_timeout_an
     .unwrap();
     std::fs::set_permissions(&drop_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let client = StrataServeClient::spawn(&drop_bin, &[], &[], Duration::from_secs(5))
+    let client = StrataServeClient::spawn(&drop_bin, &[], &[], Duration::from_secs(10))
         .await
         .expect("spawn drop mock");
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -4028,4 +4066,357 @@ async fn strata_ready_banner_rejects_missing_or_undercut_max_context() {
         assert_eq!(banner.max_context, Some(32_768));
         assert!(transport.is_ready());
     }
+}
+
+#[test]
+fn clamp_memory_to_cgroup_preserves_measured_host_avail_when_cgroup_usage_is_zero() {
+    use crate::engine::hardware_probe::clamp_memory_to_cgroup;
+
+    let gib = 1024u64 * 1024 * 1024;
+    // Measured host (64 GiB total, 12 GiB free) inside a 16 GiB cgroup whose
+    // free and rss counters both read 0: total clamps to 16 GiB, host free RAM
+    // (12 GiB) and measured=true stay intact (never zeroed to 0 MiB free).
+    assert_eq!(
+        clamp_memory_to_cgroup(64 * gib, 12 * gib, 52 * gib, 16 * gib, 0, 0),
+        (16_384, 12_288, true)
+    );
+    // Unmeasured host (avail=0, used=0) with cgroup limit and free=0, rss=0 stays unmeasured.
+    assert_eq!(
+        clamp_memory_to_cgroup(64 * gib, 0, 0, 16 * gib, 0, 0),
+        (16_384, 0, false)
+    );
+    // 2 GiB container on 64 GiB host with 50 GiB free host RAM and zero cgroup free/rss counters
+    // MUST clamp avail to total (2 GiB), never reporting (2 GiB, 50 GiB, true)!
+    assert_eq!(
+        clamp_memory_to_cgroup(64 * gib, 50 * gib, 14 * gib, 2 * gib, 0, 0),
+        (2_048, 2_048, true)
+    );
+    assert_eq!(
+        clamp_memory_to_cgroup(64 * gib, 0, 14 * gib, 2 * gib, 0, 0),
+        (2_048, 2_048, true)
+    );
+}
+
+#[test]
+fn resolve_explicit_kv_context_with_provenance_enforces_measured_ram_and_preserves_unmeasured_escape(
+) {
+    use crate::engine::hardware_probe::HardwareProfile;
+    use crate::engine::kv_cache::{
+        resolve_explicit_kv_context_with_provenance, KvLayerSpec, KvPrecision,
+    };
+
+    let specs: Vec<KvLayerSpec> = (0..24)
+        .map(|l| KvLayerSpec::full_attention(l, 8, 128))
+        .collect();
+    let weight_bytes = 2 * 1024 * 1024 * 1024; // 2 GiB
+
+    let measured_tight = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":3072,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+
+    // 1. Measured tight RAM + explicit `--kv f16` + explicit `--ctx-size 262144` fails closed.
+    let err = resolve_explicit_kv_context_with_provenance(
+        &measured_tight,
+        KvPrecision::F16,
+        weight_bytes,
+        true,
+        &specs,
+        262_144,
+        true,
+    )
+    .expect_err("explicit F16 KV exceeding measured RAM with explicit ctx must fail");
+    let msg = err.to_string();
+    assert!(msg.contains("262144"), "{msg}");
+    assert!(msg.contains("--ctx-size"), "{msg}");
+
+    // 2. Measured tight RAM + explicit `--kv f16` + implicit context caps safely below OOM.
+    let (capped, warn_reason) = resolve_explicit_kv_context_with_provenance(
+        &measured_tight,
+        KvPrecision::F16,
+        weight_bytes,
+        true,
+        &specs,
+        262_144,
+        false,
+    )
+    .expect("implicit context with explicit KV should cap safely");
+    assert!(capped > 0 && capped < 262_144, "capped={capped}");
+    assert!(warn_reason.is_some());
+
+    // 3. Unmeasured RAM or zero context fails closed (no unverified max_context escape hatch).
+    let unmeasured = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":0,"ram_available_measured":false,"gpus":[]}"#,
+    )
+    .unwrap();
+    for explicit_flag in [true, false] {
+        let err = resolve_explicit_kv_context_with_provenance(
+            &unmeasured,
+            KvPrecision::Q8_0,
+            weight_bytes,
+            true,
+            &specs,
+            32_768,
+            explicit_flag,
+        );
+        assert!(
+            err.is_err(),
+            "unmeasured RAM must fail closed for explicit --kv (context_explicit={explicit_flag}): {err:?}"
+        );
+    }
+
+    let zero_ctx = resolve_explicit_kv_context_with_provenance(
+        &measured_tight,
+        KvPrecision::Q8_0,
+        weight_bytes,
+        true,
+        &specs,
+        0,
+        true,
+    );
+    assert!(
+        zero_ctx.is_err(),
+        "requested_ctx == 0 must fail closed for explicit --kv: {zero_ctx:?}"
+    );
+
+    // 4. Native engine file-backed constructor also refuses `max_context == 0` fail-closed
+    // instead of clamping `0 -> 1` before KV planning (G9-2).
+    let gguf_bytes = build_synthetic_micro_gemma3_gguf();
+    let tmp = tempfile::NamedTempFile::new().expect("temp micro gemma3 gguf");
+    std::fs::write(tmp.path(), &gguf_bytes).unwrap();
+    for (kv, explicit_flag) in [
+        (Some(KvPrecision::Q8_0), true),
+        (Some(KvPrecision::Q8_0), false),
+        (None, true),
+        (None, false),
+    ] {
+        let res = NativeGemma3Engine::load_with_kv_opts(tmp.path(), 0, kv, explicit_flag);
+        assert!(
+            res.is_err(),
+            "NativeGemma3Engine::load_with_kv_opts must reject max_context == 0 (kv={kv:?}, explicit={explicit_flag})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn probe_local_engine_status_and_cli_rendering_reflect_live_health_cpu_simd_fallback() {
+    use crate::cli::engine_cmd::render_engine_status_report;
+    use crate::engine::kv_cache::{KvCacheStats, KvPrecision};
+    use crate::engine::native_server::{
+        spawn_native_openai_server, NativeCausalModel, NativeStreamResult,
+    };
+    use crate::engine::runtime_catalog::{
+        parse_health_accelerator_backend, parse_health_compute_backend_kind,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    // 1. Every `ComputeBackendKind` and `AcceleratorBackend` canonical string round-trips 1-to-1.
+    for kind in [
+        ComputeBackendKind::CpuSimd,
+        ComputeBackendKind::AppleMetal,
+        ComputeBackendKind::NvidiaCuda,
+        ComputeBackendKind::AmdMlirHip,
+    ] {
+        assert_eq!(parse_health_compute_backend_kind(kind.as_str()), Some(kind));
+    }
+    for accel in [
+        AcceleratorBackend::AppleMetal,
+        AcceleratorBackend::NvidiaCuda,
+        AcceleratorBackend::AmdRocmHip,
+        AcceleratorBackend::Vulkan,
+        AcceleratorBackend::CpuSimd,
+        AcceleratorBackend::CpuArm64Neon,
+        AcceleratorBackend::CpuX86Avx512,
+        AcceleratorBackend::CpuX86Avx2,
+        AcceleratorBackend::CpuPortable,
+    ] {
+        assert_eq!(
+            parse_health_accelerator_backend(accel.as_str()),
+            Some(accel)
+        );
+    }
+    assert_eq!(
+        parse_health_accelerator_backend("apple-metal"),
+        Some(AcceleratorBackend::AppleMetal)
+    );
+    assert_eq!(
+        parse_health_accelerator_backend("nvidia-cuda"),
+        Some(AcceleratorBackend::NvidiaCuda)
+    );
+    assert_eq!(
+        parse_health_accelerator_backend("amd-mlir-hip"),
+        Some(AcceleratorBackend::AmdRocmHip)
+    );
+    assert_eq!(
+        parse_health_accelerator_backend("vulkan-wgpu"),
+        Some(AcceleratorBackend::Vulkan)
+    );
+
+    // 2. Live native server falling back from GPU (`apple-metal`) to `cpu-simd` on hosts whose
+    //    `HardwareProfile::preferred_backend()` is `AppleMetal` or `NvidiaCuda`.
+    struct StatusFallbackMock {
+        fell_back: Arc<AtomicBool>,
+    }
+
+    impl NativeCausalModel for StatusFallbackMock {
+        fn model_id(&self) -> &str {
+            "status-fallback-model"
+        }
+        fn architecture(&self) -> &str {
+            "gemma3"
+        }
+        fn cpu_isa(&self) -> CpuIsa {
+            CpuIsa::Arm64NeonDotProd
+        }
+        fn compute_backend(&self) -> ComputeBackendKind {
+            if self.fell_back.load(Ordering::Acquire) {
+                ComputeBackendKind::CpuSimd
+            } else {
+                ComputeBackendKind::AppleMetal
+            }
+        }
+        fn max_context(&self) -> usize {
+            4096
+        }
+        fn kv_stats(&self) -> KvCacheStats {
+            KvCacheStats {
+                precision: KvPrecision::RotatedQ4_0,
+                seq_len: 0,
+                max_context: 4096,
+                allocated_bytes: 0,
+                logical_f32_bytes: 0,
+                swa_saved_bytes: 0,
+                compression_ratio: 1.0,
+                pages_allocated: 0,
+                recurrent_state_bytes: 0,
+            }
+        }
+        fn generate_streaming(
+            &mut self,
+            _prompt: &str,
+            _max_tokens: usize,
+            _temperature: f32,
+            _top_k: usize,
+            _top_p: f32,
+            _seed: u64,
+            on_piece: &mut dyn FnMut(&str) -> bool,
+        ) -> anyhow::Result<NativeStreamResult> {
+            self.fell_back.store(true, Ordering::Release);
+            let _ = on_piece("ok");
+            Ok(NativeStreamResult {
+                text: "ok".to_string(),
+                token_ids: vec![1],
+                prompt_tokens: 2,
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+                prompt_tps: 2000.0,
+                decode_tps: 1000.0,
+                finish_reason: "stop".to_string(),
+                kv_stats: self.kv_stats(),
+            })
+        }
+        fn reset_kv(&mut self) {}
+    }
+
+    let fell_back = Arc::new(AtomicBool::new(false));
+    let handle = spawn_native_openai_server(
+        Box::new(StatusFallbackMock {
+            fell_back: Arc::clone(&fell_back),
+        }),
+        "127.0.0.1",
+        0,
+    )
+    .await
+    .expect("spawn status fallback mock server");
+    let port = handle.port();
+
+    let hw_apple = HardwareProfile::from_json_str(
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M3","cpu_cores":8,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":16384,"ram_available_mb":12288,"ram_available_measured":true,"gpus":[{"vendor":"Apple","name":"Apple M3","vram_total_mb":16384,"vram_free_mb":12288,"vram_free_measured":true,"unified_memory":true}]}"#,
+    )
+    .unwrap();
+    assert_eq!(hw_apple.preferred_backend(), AcceleratorBackend::AppleMetal);
+
+    let hw_cuda = HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD Ryzen","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":24576,"ram_available_measured":true,"cuda_driver_version":[12,8],"gpus":[{"vendor":"Nvidia","name":"RTX 4090","vram_total_mb":24576,"vram_free_mb":22000,"vram_free_measured":true,"unified_memory":false}]}"#,
+    )
+    .unwrap();
+    assert_eq!(hw_cuda.preferred_backend(), AcceleratorBackend::NvidiaCuda);
+
+    // Pre-fallback: `/health` reports `apple-metal`, so live status reports `AppleMetal` even on `hw_cuda`.
+    let hw_cuda_pre = hw_cuda.clone();
+    let (pre_port_health, pre_status) = tokio::task::spawn_blocking(move || {
+        let lp = probe_local_engine_port(port, Duration::from_secs(2)).expect("live port");
+        let rep =
+            probe_local_engine_status(&hw_cuda_pre, [port], None, None, Duration::from_secs(2));
+        (lp, rep)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        pre_port_health.compute_backend,
+        Some(ComputeBackendKind::AppleMetal)
+    );
+    assert_eq!(pre_status.backend, AcceleratorBackend::AppleMetal);
+
+    // Trigger runtime GPU -> CPU SIMD fallback.
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let resp = client
+        .post(format!("{}/chat/completions", handle.base_url()))
+        .json(&serde_json::json!({
+            "model": "status-fallback-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 4,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    // Post-fallback: `/health` reports `"compute_backend": "cpu-simd"`, and BOTH `hw_apple` and
+    // `hw_cuda` status probes + `engine status` rendering MUST report `cpu-simd`, never GPU!
+    let hw_apple_post = hw_apple.clone();
+    let hw_cuda_post = hw_cuda.clone();
+    let (post_port_health, apple_rep, cuda_rep) = tokio::task::spawn_blocking(move || {
+        let lp = probe_local_engine_port(port, Duration::from_secs(2)).expect("live port");
+        let rep_apple =
+            probe_local_engine_status(&hw_apple_post, [port], None, None, Duration::from_secs(2));
+        let rep_cuda =
+            probe_local_engine_status(&hw_cuda_post, [port], None, None, Duration::from_secs(2));
+        (lp, rep_apple, rep_cuda)
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        post_port_health.compute_backend,
+        Some(ComputeBackendKind::CpuSimd)
+    );
+    assert_eq!(
+        post_port_health.compute_backend.map(|k| k.as_str()),
+        Some("cpu-simd")
+    );
+    for rep in [&apple_rep, &cuda_rep] {
+        assert_eq!(rep.kind, EngineKind::InProcessRust);
+        assert!(rep.neural_inference);
+        assert_eq!(rep.backend, AcceleratorBackend::CpuSimd);
+        assert_eq!(rep.backend.as_str(), "cpu-simd");
+        assert!(!rep.backend.is_gpu());
+
+        let rendered_text = render_engine_status_report(rep, false).unwrap();
+        assert!(
+            rendered_text.contains("  Backend          : cpu-simd"),
+            "expected `Backend : cpu-simd` in status output, got:\n{rendered_text}"
+        );
+        let rendered_json = render_engine_status_report(rep, true).unwrap();
+        let parsed_json: EngineStatusReport = serde_json::from_str(&rendered_json).unwrap();
+        assert_eq!(parsed_json.backend, AcceleratorBackend::CpuSimd);
+    }
+
+    handle.shutdown().await;
 }

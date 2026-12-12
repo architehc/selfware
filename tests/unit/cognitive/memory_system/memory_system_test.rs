@@ -121,6 +121,8 @@ fn test_discover_workspace_guidance_finds_agents_files_up_to_home() {
 // A checkout can ship its guidance/memory names as symlinks. They must be
 // refused, not followed: a link out of the checkout (`../.ssh/id_ed25519`)
 // or to a denied file (`.env`) would otherwise land in the system prompt.
+// Under R2-49F, refusals must ALSO surface visibly rather than looking
+// indistinguishable from an empty project with no candidate files.
 #[cfg(unix)]
 #[test]
 fn test_discover_refuses_symlinked_guidance_and_memory_files() {
@@ -131,8 +133,10 @@ fn test_discover_refuses_symlinked_guidance_and_memory_files() {
         .unwrap_or_else(|_| temp.path().to_path_buf());
     let home = temp_root.join("home");
     let project = home.join("project");
+    let empty_project = home.join("empty_project");
     std::fs::create_dir_all(home.join(".ssh")).unwrap();
     std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&empty_project).unwrap();
 
     std::fs::write(home.join(".ssh").join("id_ed25519"), "PRIVATE KEY").unwrap();
     std::fs::write(project.join(".env"), "DATABASE_PASSWORD=hunter2").unwrap();
@@ -144,12 +148,121 @@ fn test_discover_refuses_symlinked_guidance_and_memory_files() {
     let env = crate::test_support::EnvGuard::capture(&["HOME"]);
     env.set("HOME", &home);
 
-    let guidance = MemorySystem::discover_workspace_guidance(&project);
-    assert_eq!(guidance.len(), 1);
-    assert_eq!(guidance[0].path, project.join("AGENTS.md"));
-    assert_eq!(guidance[0].content, "real guidance");
+    // Genuinely empty project still returns empty discovery and Ok([]).
+    assert!(MemorySystem::discover(&empty_project).is_empty());
+    assert!(MemorySystem::discover_checked(&empty_project)
+        .unwrap()
+        .is_empty());
 
-    assert!(MemorySystem::discover(&project).is_empty());
+    // Workspace guidance loads AGENTS.md while visibly reporting CLAUDE.md and .claude.md refusals.
+    let guidance_err = MemorySystem::discover_workspace_guidance_checked(&project).unwrap_err();
+    assert_eq!(guidance_err.refused.len(), 2);
+    let guidance = MemorySystem::discover_workspace_guidance(&project);
+    assert_eq!(guidance.len(), 3);
+    let loaded_guidance: Vec<_> = guidance.iter().filter(|g| !g.is_refused()).collect();
+    let refused_guidance: Vec<_> = guidance.iter().filter(|g| g.is_refused()).collect();
+    assert_eq!(loaded_guidance.len(), 1);
+    assert_eq!(loaded_guidance[0].path, project.join("AGENTS.md"));
+    assert_eq!(loaded_guidance[0].content, "real guidance");
+    assert_eq!(refused_guidance.len(), 2);
+    let formatted_guidance =
+        MemorySystem::format_workspace_guidance_for_prompt(&guidance, &project);
+    assert!(!formatted_guidance.contains("PRIVATE KEY"));
+    assert!(formatted_guidance.contains("real guidance"));
+    assert!(formatted_guidance.contains("### Refused \"CLAUDE.md\""));
+    assert!(formatted_guidance.contains("symlink"));
+
+    // `.selfware.md` -> `.env`: secret is 100% absent AND symlink refusal is visibly reported.
+    let mem_err = MemorySystem::discover_checked(&project).unwrap_err();
+    assert_eq!(mem_err.refused.len(), 1);
+    assert_eq!(mem_err.refused[0].path, project.join(".selfware.md"));
+    assert!(mem_err.to_string().contains("symlink"));
+
+    let discovered_mem = MemorySystem::discover(&project);
+    assert_eq!(
+        discovered_mem.len(),
+        1,
+        "refused .selfware.md must not look like an empty project"
+    );
+    assert!(discovered_mem[0].is_refused());
+    assert!(!discovered_mem[0].content.contains("DATABASE_PASSWORD"));
+    assert!(!discovered_mem[0].content.contains("hunter2"));
+
+    let formatted_mem = MemorySystem::format_for_prompt(&discovered_mem);
+    assert!(!formatted_mem.contains("DATABASE_PASSWORD"));
+    assert!(!formatted_mem.contains("hunter2"));
+    assert!(!formatted_mem.contains("<memory_file"));
+    assert!(formatted_mem.contains("Refused"));
+    assert!(formatted_mem.contains("symlink"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_discover_visibly_refuses_dangling_symlinks_hardlinks_unreadable_and_non_utf8() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let temp_root = temp
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| temp.path().to_path_buf());
+    let home = temp_root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let env = crate::test_support::EnvGuard::capture(&["HOME"]);
+    env.set("HOME", &home);
+
+    // 1. Dangling symlink must be refused visibly, not treated as NotFound.
+    let p_dangling = home.join("dangling_proj");
+    std::fs::create_dir_all(&p_dangling).unwrap();
+    std::os::unix::fs::symlink(
+        p_dangling.join("missing_target.md"),
+        p_dangling.join(".selfware.md"),
+    )
+    .unwrap();
+    assert!(MemorySystem::discover_checked(&p_dangling).is_err());
+    let d_entries = MemorySystem::discover(&p_dangling);
+    assert_eq!(d_entries.len(), 1);
+    assert!(d_entries[0].is_refused());
+
+    // 2. Hard-linked file (nlink == 2) must be refused visibly without loading target bytes.
+    let p_hardlink = home.join("hardlink_proj");
+    std::fs::create_dir_all(&p_hardlink).unwrap();
+    let secret_src = p_hardlink.join("secret.txt");
+    std::fs::write(&secret_src, "HARDLINK_SECRET_PAYLOAD").unwrap();
+    std::fs::hard_link(&secret_src, p_hardlink.join("AGENTS.md")).unwrap();
+    let hl_err = MemorySystem::discover_workspace_guidance_checked(&p_hardlink).unwrap_err();
+    assert!(hl_err.to_string().contains("hard-linked"));
+    let hl_entries = MemorySystem::discover_workspace_guidance(&p_hardlink);
+    assert_eq!(hl_entries.len(), 1);
+    assert!(hl_entries[0].is_refused());
+    assert!(!hl_entries[0].content.contains("HARDLINK_SECRET_PAYLOAD"));
+
+    // 3. Invalid UTF-8 bytes must be refused visibly without injecting partial content.
+    let p_bad_utf8 = home.join("utf8_proj");
+    std::fs::create_dir_all(&p_bad_utf8).unwrap();
+    std::fs::write(
+        p_bad_utf8.join(".selfware.md"),
+        [0xff, 0xfe, b's', b'e', b'c'],
+    )
+    .unwrap();
+    let utf8_err = MemorySystem::discover_checked(&p_bad_utf8).unwrap_err();
+    assert!(utf8_err.to_string().contains("UTF-8"));
+
+    // 4. Unreadable file (chmod 000, when not root) must be refused visibly.
+    if unsafe { libc::geteuid() } != 0 {
+        let p_perm = home.join("perm_proj");
+        std::fs::create_dir_all(&p_perm).unwrap();
+        let locked = p_perm.join("AGENTS.md");
+        std::fs::write(&locked, "LOCKED_GUIDANCE_TEXT").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let perm_res = MemorySystem::discover_workspace_guidance_checked(&p_perm);
+        let perm_entries = MemorySystem::discover_workspace_guidance(&p_perm);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(perm_res.is_err());
+        assert_eq!(perm_entries.len(), 1);
+        assert!(perm_entries[0].is_refused());
+        assert!(!perm_entries[0].content.contains("LOCKED_GUIDANCE_TEXT"));
+    }
 }
 
 #[test]

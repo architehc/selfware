@@ -1,6 +1,6 @@
 use anyhow::Result;
 use colored::Colorize;
-#[cfg(feature = "bench-harness")]
+#[cfg(any(feature = "bench-harness", test))]
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
@@ -70,6 +70,88 @@ pub(crate) fn bench_run_succeeded(
     } else {
         suites_failed == 0
     }
+}
+
+/// Require at least one `ProjectStatus::Green` project before reporting long-test
+/// process success (AGENTS.md Rule 3: Honest status over optimistic success).
+#[cfg(any(feature = "bench-harness", test))]
+pub(crate) fn ensure_long_test_succeeded(green_count: usize, total_projects: usize) -> Result<()> {
+    if total_projects == 0 {
+        anyhow::bail!("Long-running test failed: 0 projects executed");
+    }
+    if green_count == 0 {
+        anyhow::bail!(
+            "Long-running test failed: 0/{} projects finished GREEN",
+            total_projects
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "bench-harness", test))]
+pub(crate) fn prepare_long_test_dir(dir: &Path) -> Result<()> {
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dir).map_err(|e| {
+        anyhow::anyhow!(
+            "Refusing invalid or symlinked long-test directory '{}': {}",
+            dir.display(),
+            e
+        )
+    })?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| anyhow::anyhow!("Failed to create directory '{}': {}", dir.display(), e))?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dir).map_err(|e| {
+        anyhow::anyhow!(
+            "Refusing invalid or symlinked long-test directory '{}': {}",
+            dir.display(),
+            e
+        )
+    })?;
+    Ok(())
+}
+
+#[cfg(any(feature = "bench-harness", test))]
+pub(crate) fn persist_long_test_report(
+    report: &crate::bench_harness::long_running::LongRunningReport,
+    output_dir: &Path,
+) -> Result<PathBuf> {
+    report.write_to_dir(output_dir).map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to save long-running test report to '{}': {}",
+            output_dir.display(),
+            e
+        )
+    })?;
+    Ok(output_dir.join("report.md"))
+}
+
+/// Build the deterministic throughput benchmark task list with answer-grading
+/// `KeywordEvaluator`s matching each prompt (AGENTS.md Rule 3: never mark
+/// unchecked or wrong answers as passed).
+#[cfg(any(feature = "bench-harness", test))]
+pub(crate) fn build_throughput_bench_tasks(
+    concurrent: usize,
+) -> Vec<crate::bench_harness::BenchTask> {
+    use crate::api::types::Message;
+    use crate::bench_harness::{BenchTask, KeywordEvaluator};
+
+    const PROMPTS_AND_KEYWORDS: [(&str, &str); 4] = [
+        ("What is 2+2? Answer with just the number.", "4"),
+        ("Name the capital of France in one word.", "paris"),
+        ("Is Rust a compiled language? Yes or no.", "yes"),
+        ("What color is the sky? One word.", "blue"),
+    ];
+
+    (0..concurrent)
+        .map(|i| {
+            let (prompt, keyword) = PROMPTS_AND_KEYWORDS[i % PROMPTS_AND_KEYWORDS.len()];
+            BenchTask {
+                id: format!("bench-{i}"),
+                description: format!("Quick test {i}"),
+                messages: vec![Message::system("Answer concisely."), Message::user(prompt)],
+                evaluator: Box::new(KeywordEvaluator::new(vec![keyword.into()])),
+            }
+        })
+        .collect()
 }
 
 pub(crate) async fn handle_bench_command(
@@ -152,7 +234,6 @@ pub(crate) async fn handle_bench_command(
 
         #[cfg(feature = "bench-harness")]
         {
-            use crate::api::types::Message;
             use crate::bench_harness::*;
 
             let bench_config = HarnessConfig {
@@ -169,25 +250,7 @@ pub(crate) async fn handle_bench_command(
             };
 
             let runner = HarnessRunner::new(bench_config)?;
-            let tasks: Vec<BenchTask> = (0..concurrent)
-                .map(|i| {
-                    let prompts = [
-                        "What is 2+2? Answer with just the number.",
-                        "Name the capital of France in one word.",
-                        "Is Rust a compiled language? Yes or no.",
-                        "What color is the sky? One word.",
-                    ];
-                    BenchTask {
-                        id: format!("bench-{i}"),
-                        description: format!("Quick test {i}"),
-                        messages: vec![
-                            Message::system("Answer concisely."),
-                            Message::user(prompts[i % prompts.len()]),
-                        ],
-                        evaluator: Box::new(NoopEvaluator),
-                    }
-                })
-                .collect();
+            let tasks = build_throughput_bench_tasks(concurrent);
 
             match runner.run(tasks).await {
                 Ok(report) => {
@@ -462,6 +525,9 @@ pub(crate) async fn handle_long_test_command(
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("system_tests/projecte2e/templates"));
 
+        let output_path = Path::new(&output);
+        prepare_long_test_dir(output_path)?;
+
         let test_config = LongRunningConfig::new(ep, mdl)
             .with_duration(Duration::from_secs(hours * 3600))
             .with_project_timeout(timeout)
@@ -510,8 +576,8 @@ pub(crate) async fn handle_long_test_command(
                 prompt: "Create a Calculator in src/lib.rs with add, subtract, multiply, divide (returns Result for div by zero). Write 5 unit tests. Run cargo test.".into(),
             }];
 
-            let round_dir = PathBuf::from(&output).join(format!("round_{}", round_num));
-            std::fs::create_dir_all(&round_dir).ok();
+            let round_dir = output_path.join(format!("round_{}", round_num));
+            prepare_long_test_dir(&round_dir)?;
 
             let mut round_results = Vec::new();
             for task in tasks {
@@ -549,39 +615,40 @@ pub(crate) async fn handle_long_test_command(
 
             // Save progress after each round
             report.set_duration(start.elapsed().as_secs());
-            if let Err(e) = report.write_to_dir(Path::new(&output)) {
-                println!("    {} Failed to save report: {}", "⚠".yellow(), e);
-            }
+            persist_long_test_report(&report, output_path)?;
         }
+
+        report.set_duration(start.elapsed().as_secs());
+        let saved_report_path = persist_long_test_report(&report, output_path)?;
 
         println!();
         let counts = report.count_by_status();
-        println!("{} Test complete!\n", "✓".green());
-        println!("  Total projects: {}", report.results.len());
-        println!(
-            "  🟢 GREEN: {}",
-            counts.get(&ProjectStatus::Green).copied().unwrap_or(0)
-        );
-        println!(
-            "  🟡 PARTIAL: {}",
-            counts.get(&ProjectStatus::Partial).copied().unwrap_or(0)
-        );
-        println!(
-            "  🔵 COMPILES: {}",
-            counts.get(&ProjectStatus::Compiles).copied().unwrap_or(0)
-        );
-        println!(
-            "  ⚪ WROTE: {}",
-            counts.get(&ProjectStatus::Wrote).copied().unwrap_or(0)
-        );
-        println!(
-            "  🔴 FAIL: {}",
-            counts.get(&ProjectStatus::Fail).copied().unwrap_or(0)
-        );
+        let total_projects = report.results.len();
+        let green_count = counts.get(&ProjectStatus::Green).copied().unwrap_or(0);
+        let partial_count = counts.get(&ProjectStatus::Partial).copied().unwrap_or(0);
+        let compiles_count = counts.get(&ProjectStatus::Compiles).copied().unwrap_or(0);
+        let wrote_count = counts.get(&ProjectStatus::Wrote).copied().unwrap_or(0);
+        let fail_count = counts.get(&ProjectStatus::Fail).copied().unwrap_or(0);
+        if green_count > 0 && total_projects > 0 {
+            println!("{} Test complete!\n", "✓".green());
+        } else {
+            println!(
+                "{} Long-running test failed ({}/{} GREEN)!\n",
+                "✗".red(),
+                green_count,
+                total_projects
+            );
+        }
+        println!("  Total projects: {}", total_projects);
+        println!("  🟢 GREEN: {}", green_count);
+        println!("  🟡 PARTIAL: {}", partial_count);
+        println!("  🔵 COMPILES: {}", compiles_count);
+        println!("  ⚪ WROTE: {}", wrote_count);
+        println!("  🔴 FAIL: {}", fail_count);
         println!();
-        println!("  Report saved to: {}/report.md", output);
+        println!("  Report saved to: {}", saved_report_path.display());
         println!();
-        Ok(())
+        ensure_long_test_succeeded(green_count, total_projects)
     }
 
     #[cfg(not(feature = "bench-harness"))]
@@ -800,6 +867,7 @@ pub(crate) fn run_swebench_diagnose(output_dir: &str) -> Result<()> {
     if !output_path.exists() {
         anyhow::bail!("Output directory does not exist: {}", output_dir);
     }
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(output_path)?;
 
     // Find all trace.jsonl files recursively.
     let mut trace_files = Vec::new();
@@ -839,12 +907,11 @@ pub(crate) fn run_swebench_diagnose(output_dir: &str) -> Result<()> {
 
         // Write per-run diagnosis next to the trace file.
         let diagnosis_path = path.with_file_name("diagnosis.json");
-        let diag_bytes = serde_json::to_vec_pretty(&diag)?;
-        if let Err(e) =
-            crate::session::checkpoint::write_bytes_atomically(&diagnosis_path, &diag_bytes, 0o600)
-        {
-            eprintln!("  ⚠ failed to write {}: {}", diagnosis_path.display(), e);
+        if let Some(parent) = diagnosis_path.parent() {
+            crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)?;
         }
+        let diag_bytes = serde_json::to_vec_pretty(&diag)?;
+        crate::session::checkpoint::write_bytes_atomically(&diagnosis_path, &diag_bytes, 0o600)?;
 
         diagnoses.push((trace, diag));
     }
@@ -865,4 +932,121 @@ pub(crate) fn run_swebench_diagnose(output_dir: &str) -> Result<()> {
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        bench_run_succeeded, build_throughput_bench_tasks, classify_bench_suite,
+        ensure_long_test_succeeded, BenchSuiteStatus,
+    };
+
+    #[test]
+    fn throughput_bench_tasks_grade_answers_and_reject_empty_or_wrong_responses() {
+        let tasks = build_throughput_bench_tasks(8);
+        assert_eq!(tasks.len(), 8);
+
+        let expected_valid = ["4", "Paris", "Yes", "Blue"];
+        let wrong_answers = ["5", "London", "No", "Green"];
+
+        // Empty and whitespace responses must fail every throughput task.
+        for (idx, task) in tasks.iter().enumerate() {
+            for blank in ["", "   \n\t  "] {
+                let eval = task.evaluator.evaluate(blank);
+                assert!(
+                    !eval.passed,
+                    "task {idx} ({}) must reject empty/blank response {blank:?}",
+                    task.id
+                );
+                assert_eq!(eval.score, 0.0);
+            }
+
+            let wrong = wrong_answers[idx % wrong_answers.len()];
+            let wrong_eval = task.evaluator.evaluate(wrong);
+            assert!(
+                !wrong_eval.passed,
+                "task {idx} ({}) must reject wrong answer {wrong:?}",
+                task.id
+            );
+            assert_eq!(wrong_eval.score, 0.0);
+
+            let valid = expected_valid[idx % expected_valid.len()];
+            let ok_eval = task.evaluator.evaluate(valid);
+            assert!(
+                ok_eval.passed,
+                "task {idx} ({}) must accept correct answer {valid:?}",
+                task.id
+            );
+            assert_eq!(ok_eval.score, 1.0);
+
+            let lower_eval = task.evaluator.evaluate(&valid.to_ascii_lowercase());
+            assert!(lower_eval.passed);
+            assert_eq!(lower_eval.score, 1.0);
+        }
+
+        // Honest suite status: 0/8 correct answers fails the suite and run.
+        assert_eq!(
+            classify_bench_suite(0, tasks.len()),
+            BenchSuiteStatus::Failed
+        );
+        assert!(!bench_run_succeeded(true, 1, 1));
+
+        // 8/8 correct answers passes the suite and run.
+        assert_eq!(
+            classify_bench_suite(tasks.len(), tasks.len()),
+            BenchSuiteStatus::Passed
+        );
+        assert!(bench_run_succeeded(true, 1, 0));
+    }
+
+    #[test]
+    fn long_test_requires_at_least_one_green_project() {
+        assert!(ensure_long_test_succeeded(0, 0).is_err());
+        assert!(ensure_long_test_succeeded(0, 4).is_err());
+        assert!(ensure_long_test_succeeded(1, 4).is_ok());
+        assert!(ensure_long_test_succeeded(4, 4).is_ok());
+    }
+
+    #[test]
+    fn long_test_dir_and_report_helpers_reject_symlinks_and_propagate_write_errors() {
+        use super::{persist_long_test_report, prepare_long_test_dir};
+        use crate::bench_harness::long_running::LongRunningReport;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let report = LongRunningReport::new();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside_dir = tmp.path().join("outside_dir");
+            std::fs::create_dir(&outside_dir).unwrap();
+            let outside_file = tmp.path().join("outside_sentinel.txt");
+            std::fs::write(&outside_file, b"OUTSIDE_SENTINEL").unwrap();
+
+            let sym_out = tmp.path().join("sym_out");
+            symlink(&outside_dir, &sym_out).unwrap();
+
+            // Symlinked output and round_1 ancestor directories must fail closed.
+            assert!(prepare_long_test_dir(&sym_out).is_err());
+            assert!(prepare_long_test_dir(&sym_out.join("round_1")).is_err());
+            assert!(!outside_dir.join("round_1").exists());
+
+            // Report save errors must propagate rather than being swallowed as warnings.
+            assert!(persist_long_test_report(&report, &sym_out).is_err());
+
+            let real_out = tmp.path().join("real_out");
+            prepare_long_test_dir(&real_out).unwrap();
+            symlink(&outside_file, real_out.join("report.md")).unwrap();
+            assert!(persist_long_test_report(&report, &real_out).is_err());
+            assert_eq!(std::fs::read(&outside_file).unwrap(), b"OUTSIDE_SENTINEL");
+        }
+
+        // Clean real directory succeeds and returns the saved report path.
+        let clean_out = tmp.path().join("clean_out");
+        prepare_long_test_dir(&clean_out).unwrap();
+        let saved = persist_long_test_report(&report, &clean_out).unwrap();
+        assert_eq!(saved, clean_out.join("report.md"));
+        assert!(saved.is_file());
+    }
 }

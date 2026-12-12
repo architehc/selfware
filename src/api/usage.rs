@@ -65,16 +65,24 @@ impl UsageCoverage {
         self.prompt || self.completion || self.total
     }
     pub fn from_json(value: &serde_json::Value) -> Self {
+        let prompt = value
+            .get("prompt_tokens")
+            .and_then(serde_json::Value::as_u64);
+        let completion = value
+            .get("completion_tokens")
+            .and_then(serde_json::Value::as_u64);
+        let total = value
+            .get("total_tokens")
+            .and_then(serde_json::Value::as_u64);
+        let any_nonzero =
+            prompt.unwrap_or(0) > 0 || completion.unwrap_or(0) > 0 || total.unwrap_or(0) > 0;
+        if !any_nonzero {
+            return Self::default();
+        }
         Self {
-            prompt: value
-                .get("prompt_tokens")
-                .is_some_and(serde_json::Value::is_u64),
-            completion: value
-                .get("completion_tokens")
-                .is_some_and(serde_json::Value::is_u64),
-            total: value
-                .get("total_tokens")
-                .is_some_and(serde_json::Value::is_u64),
+            prompt: prompt.is_some(),
+            completion: completion.is_some(),
+            total: total.is_some(),
         }
     }
     pub fn union(self, other: Self) -> Self {
@@ -100,7 +108,9 @@ pub struct UsageAttempt {
     pub outcome: AttemptOutcome,
     pub http_status: Option<u16>,
     pub usage: Option<Usage>,
-    /// Which token fields the provider actually supplied (zero is a valid value).
+    /// Which token fields the provider actually supplied (an all-zero `0/0/0`
+    /// snapshot is not complete provider coverage, while a zero component beside
+    /// non-zero usage stays valid).
     pub reported_fields: UsageCoverage,
     /// Measured token-count fallback, kept separate from provider claims.
     pub estimated_usage: Option<Usage>,
@@ -462,6 +472,18 @@ impl AttemptGuard {
         }
     }
 
+    pub fn reported_fields(&self) -> UsageCoverage {
+        let state = self.ledger.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.generation != self.generation {
+            return UsageCoverage::default();
+        }
+        state
+            .attempts
+            .get(self.index)
+            .map(|a| a.reported_fields)
+            .unwrap_or_default()
+    }
+
     /// Record raw provider usage for this attempt, assuming full coverage.
     #[cfg(test)]
     pub fn record(&self, usage: &Usage) {
@@ -473,6 +495,12 @@ impl AttemptGuard {
     /// while deriving full budget charges from available token counts
     /// (prompt + completion) in `attempt.usage` and the ledger.
     pub fn record_with_coverage(&self, usage: &Usage, coverage: UsageCoverage) {
+        let effective_coverage = if usage.is_complete_for_budget() {
+            coverage
+        } else {
+            UsageCoverage::default()
+        };
+
         // Validate raw per-attempt provider report before normalization or aggregation (Rule 3).
         // Only warn when total_tokens is reported (non-zero); omitted totals deserialize to 0 routinely.
         if usage.total_tokens != 0 && !usage.is_reconciled() {
@@ -502,21 +530,67 @@ impl AttemptGuard {
             *last = usage.clone();
         }
         attempt.raw_usage = Some(usage.clone());
-        if coverage.prompt && usage.effective_prompt_tokens_for_floor() > 0 {
+        let prior_had_nonzero_prompt = attempt
+            .usage
+            .as_ref()
+            .is_some_and(|u| u.effective_prompt_tokens_for_floor() > 0);
+        if effective_coverage.prompt {
+            if let Some(floor) = attempt.expected_prompt_floor {
+                let snapshot_effective = usage.effective_prompt_tokens_for_floor();
+                if snapshot_effective > 0 {
+                    let ok = usage.verifies_prompt_floor(floor);
+                    attempt.prompt_floor_verified = if prior_had_nonzero_prompt {
+                        Some(attempt.prompt_floor_verified.unwrap_or(true) && ok)
+                    } else {
+                        Some(ok)
+                    };
+                    if !ok {
+                        tracing::warn!(
+                            model = %attempt.model,
+                            reported_prompt_tokens = usage.prompt_tokens,
+                            effective_prompt_tokens = snapshot_effective,
+                            expected_prompt_floor = floor,
+                            "Provider reported prompt_tokens below expected prompt floor on attempt"
+                        );
+                    }
+                } else if !prior_had_nonzero_prompt {
+                    let ok = usage.verifies_prompt_floor(floor);
+                    attempt.prompt_floor_verified = Some(ok);
+                    if !ok {
+                        tracing::warn!(
+                            model = %attempt.model,
+                            reported_prompt_tokens = usage.prompt_tokens,
+                            effective_prompt_tokens = 0,
+                            expected_prompt_floor = floor,
+                            "Provider reported 0 prompt_tokens on attempt with armed prompt floor"
+                        );
+                    }
+                }
+            }
+        } else if !usage.is_complete_for_budget() && !prior_had_nonzero_prompt {
             if let Some(floor) = attempt.expected_prompt_floor {
                 let ok = usage.verifies_prompt_floor(floor);
-                attempt.prompt_floor_verified =
-                    Some(attempt.prompt_floor_verified.unwrap_or(true) && ok);
+                attempt.prompt_floor_verified = Some(ok);
                 if !ok {
                     tracing::warn!(
                         model = %attempt.model,
-                        reported_prompt_tokens = usage.prompt_tokens,
-                        effective_prompt_tokens = usage.effective_prompt_tokens_for_floor(),
                         expected_prompt_floor = floor,
-                        "Provider reported prompt_tokens below expected prompt floor on attempt"
+                        "Provider reported 0/0/0 usage on attempt with armed prompt floor"
                     );
                 }
             }
+        }
+
+        let valid_cost = usage.cost.filter(|c| c.is_finite() && *c >= 0.0);
+        if attempt.usage.is_none()
+            && !usage.is_complete_for_budget()
+            && valid_cost.is_none()
+            && usage.reasoning_tokens.is_none()
+            && usage.estimated_reasoning_tokens.is_none()
+            && usage.completion_tokens_details.is_none()
+            && usage.prompt_tokens_details.is_none()
+        {
+            return;
         }
 
         let prior = attempt.usage.clone().unwrap_or_default();
@@ -663,7 +737,7 @@ impl AttemptGuard {
             prompt_tokens_details: delta_prompt_details,
         };
         attempt.usage = Some(current);
-        attempt.reported_fields = attempt.reported_fields.union(coverage);
+        attempt.reported_fields = attempt.reported_fields.union(effective_coverage);
         add_usage(&mut state.total, &delta);
         add_usage(&mut state.pending, &delta);
     }
@@ -693,6 +767,20 @@ impl AttemptGuard {
         let Some(attempt) = state.attempts.get_mut(self.index) else {
             return;
         };
+        let prior_had_nonzero_prompt = attempt
+            .usage
+            .as_ref()
+            .is_some_and(|u| u.effective_prompt_tokens_for_floor() > 0);
+        if !attempt.reported_fields.prompt && !prior_had_nonzero_prompt {
+            if let Some(floor) = attempt.expected_prompt_floor.filter(|&f| f > 0) {
+                attempt.prompt_floor_verified = Some(false);
+                tracing::warn!(
+                    model = %attempt.model,
+                    expected_prompt_floor = floor,
+                    "Provider omitted non-zero prompt_tokens on attempt with armed prompt floor"
+                );
+            }
+        }
         if attempt.estimated_usage.is_some() {
             return;
         }
@@ -1232,5 +1320,50 @@ mod tests {
         assert_eq!(ledger.total().total_tokens, 125);
 
         attempt.complete();
+    }
+
+    #[test]
+    fn explicit_all_zero_usage_keeps_coverage_incomplete_and_charges_fallback() {
+        let zero_json = serde_json::json!({
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0
+        });
+        assert_eq!(
+            UsageCoverage::from_json(&zero_json),
+            UsageCoverage::default()
+        );
+
+        let zero_completion_json = serde_json::json!({
+            "prompt_tokens": 42,
+            "completion_tokens": 0,
+            "total_tokens": 42
+        });
+        assert_eq!(
+            UsageCoverage::from_json(&zero_completion_json),
+            UsageCoverage::all()
+        );
+
+        let ledger = UsageLedger::default();
+        let attempt = ledger.begin("m");
+        attempt.set_expected_prompt_floor(Some(2_000));
+        let recorded = attempt
+            .record_json(r#"{"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}"#);
+        assert!(recorded.is_some());
+        assert_eq!(attempt.reported_fields(), UsageCoverage::default());
+
+        attempt.record_fallback(3_500, 120);
+        attempt.complete();
+
+        let snap = &ledger.attempts()[0];
+        assert_eq!(snap.reported_fields, UsageCoverage::default());
+        assert!(snap.usage.is_none());
+        assert_eq!(snap.raw_usage.as_ref().unwrap().total_tokens, 0);
+        assert_eq!(snap.prompt_floor_verified, Some(false));
+        let est = snap.estimated_usage.as_ref().expect("fallback estimate");
+        assert_eq!(est.prompt_tokens, 3_500);
+        assert_eq!(est.completion_tokens, 120);
+        assert_eq!(est.total_tokens, 3_620);
+        assert_eq!(ledger.total().total_tokens, 3_620);
     }
 }

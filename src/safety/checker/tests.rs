@@ -5716,3 +5716,254 @@ fn slice4_raw_shell_container_compose_build_and_exec_gates() {
         );
     }
 }
+
+#[test]
+fn test_http_request_blocks_ipv6_link_local_site_local_and_zone_ids() {
+    let config = SafetyConfig::default();
+    let checker = SafetyChecker::new(&config);
+    for url in [
+        "http://[fe80::1]/latest/meta-data/",
+        "http://[fe80::a9fe:a9fe]/latest/meta-data/",
+        "http://[fe80::1%25en0]/latest/meta-data/",
+        "http://[fe80::1%en0]/latest/meta-data/",
+        "http://[fec0::1]/latest/meta-data/",
+        "http://[fec0::1%25eth0]/latest/meta-data/",
+        "http://[::1%25lo0]/v1/models",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://[fc00::1]/internal",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://[::ffff:a9fe:a9fe]/latest/meta-data/",
+        "http://[0:0:0:0:0:ffff:a9fe:a9fe]/latest/meta-data/",
+        "http://169.254.43518/latest/meta-data/",
+        "http://0xa9.254.0251.254/latest/meta-data/",
+        "http://0x0a000001:8080/admin",
+        "http://192.168.1:8080/admin",
+    ] {
+        let args = serde_json::json!({ "url": url }).to_string();
+        let call = create_test_call("http_request", &args);
+        assert!(
+            checker.check_tool_call(&call).is_err(),
+            "SafetyChecker must block SSRF URL `{url}` on http_request"
+        );
+    }
+}
+
+#[test]
+fn test_shell_exec_blocks_noncanonical_ips_metadata_ipv6_and_bare_network_targets() {
+    let config = SafetyConfig::default();
+    let checker = SafetyChecker::new(&config);
+
+    for blocked_cmd in [
+        // URL tokens in curl / wget (decimal, hex, octal, mixed-radix, 2/3-part shorthand)
+        "curl -s http://2852039166/latest/meta-data/",
+        "curl http://0xa9fea9fe/latest/meta-data/",
+        "curl http://0251.0376.0251.0376/latest/meta-data/",
+        "curl http://0xa9.254.0251.254/latest/meta-data/",
+        "curl http://169.254.43518/latest/meta-data/",
+        "curl http://1684300232/latest/meta-data/",
+        "curl http://0x646464c8/latest/meta-data/",
+        "curl http://100.100.100.200/latest/meta-data/",
+        "curl http://168.63.129.16/machine/",
+        "wget -qO- http://0x7f000001:8000/",
+        "wget -qO- http://2130706433:8000/",
+        "curl http://127.1:8080/admin",
+        // IPv6 IMDS, link-local, site-local, ULA, zone-ID, IPv6-mapped IPv4
+        "curl http://[fe80::1]/latest/meta-data/",
+        "curl http://[fe80::1%en0]/latest/meta-data/",
+        "curl http://[fe80::1%25en0]/latest/meta-data/",
+        "curl http://[fec0::1]/latest/meta-data/",
+        "curl http://[fd00:ec2::254]/latest/meta-data/",
+        "curl http://[fc00::42]/secret",
+        "curl http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "curl http://[::ffff:a9fe:a9fe]/latest/meta-data/",
+        "curl http://[::1%25lo0]:8080/health",
+        // Dangerous URI schemes in shell commands
+        "curl gopher://127.0.0.1:6379/_INFO",
+        "curl dict://127.0.0.1:6379/INFO",
+        "curl file:///etc/passwd",
+        // Bare host/IP targets across network utilities (without http://)
+        "curl 2852039166/latest/meta-data/",
+        "curl -g [fd00:ec2::254]/latest/meta-data/",
+        "wget 0xa9fea9fe",
+        "nc 2852039166 80",
+        "ncat 0251.0376.0251.0376 80",
+        "socat - TCP:2852039166:80",
+        "socat - TCP6:[fd00:ec2::254]:80",
+        "telnet 100.100.100.200 80",
+        "ssh root@0xa9fea9fe",
+        "scp ./a.txt user@[fe80::1%eth0]:/tmp/a.txt",
+        "sftp user@169.254.169.254",
+        "ping -c 1 2852039166",
+        "ping6 fe80::1%en0",
+        "dig @169.254.169.254 metadata.google.internal",
+        "dig @fd00:ec2::254 example.com",
+        "host metadata.google.internal 100.100.100.200",
+        "nslookup example.com 2852039166",
+        "openssl s_client -connect 2852039166:443",
+        "curl --resolve example.com:80:2852039166 http://example.com/",
+        // Bash /dev/tcp and variable/dollar-quote indirection + inline interpreters
+        "cat < /dev/tcp/2852039166/80",
+        "H=2852039166; curl -s http://$H/latest/meta-data/",
+        "curl $'http://\\x32\\x38\\x35\\x32\\x30\\x33\\x39\\x31\\x36\\x36/latest/meta-data/'",
+        "python3 -c \"import urllib.request; print(urllib.request.urlopen('http://2852039166/latest/meta-data/').read())\"",
+        "python3 -c \"import socket; socket.create_connection(('0xa9fea9fe', 80))\"",
+        "node -e \"fetch('http://[::ffff:169.254.169.254]/latest/meta-data/')\"",
+        "ruby -rnet/http -e \"Net::HTTP.get(URI('http://169.254.43518/latest/meta-data/'))\"",
+        "perl -MLWP::Simple -e \"getprint('http://[fd00:ec2::254]/latest/meta-data/')\"",
+        "php -r \"echo file_get_contents('http://100.100.100.200/latest/meta-data/');\"",
+    ] {
+        let args = serde_json::json!({ "command": blocked_cmd }).to_string();
+        let call = create_test_call("shell_exec", &args);
+        assert!(
+            checker.check_tool_call(&call).is_err(),
+            "SafetyChecker must block shell SSRF command `{blocked_cmd}`"
+        );
+    }
+
+    // Benign controls: canonical localhost, public IPs, and git commit / echo prose stay allowed.
+    for allowed_cmd in [
+        "curl -s http://localhost:8080/health",
+        "curl -s http://127.0.0.1:8000/v1/models",
+        "curl -s http://[::1]:8000/v1/models",
+        "curl -s https://[::ffff:8.8.8.8]/",
+        "ping -c 4 8.8.8.8",
+        "git commit -m \"block http://2852039166 and http://169.254.169.254 SSRF\"",
+        "echo \"never access http://2852039166/latest/meta-data/\"",
+    ] {
+        let args = serde_json::json!({ "command": allowed_cmd }).to_string();
+        let call = create_test_call("shell_exec", &args);
+        assert!(
+            checker.check_tool_call(&call).is_ok(),
+            "Benign shell command `{allowed_cmd}` must remain allowed"
+        );
+    }
+}
+
+#[test]
+fn test_shell_exec_blocks_curl_globs_param_fallbacks_export_subshells_and_quote_parity() {
+    let config = SafetyConfig::default();
+    let checker = SafetyChecker::new(&config);
+
+    // 1. Non-WHATWG & curl-globbed URLs and ${VAR:-default} fallbacks in shell_exec
+    for blocked_cmd in [
+        "curl -s 'http://0xa9.254.0251.254:{80}/latest/meta-data/'",
+        "curl -s 'http://169.{254}.169.254/latest/meta-data/'",
+        "curl -s 'http://169.{1,254}.169.254/latest/meta-data/'",
+        "curl -s 'http://[1-1]69.254.169.254/latest/meta-data/'",
+        "curl -s 'http://[0-1]69.254.169.254/latest/meta-data/'",
+        "curl -s '169.{254}.169.254/latest/meta-data/'",
+        "curl -s '{http,https}://169.254.169.254/latest/meta-data/'",
+        "curl -s 'http://${UNSET:-0xa9.254.0251.254}/latest/meta-data/'",
+        "curl -s 'http://${UNSET-0xa9.254.0251.254}/latest/meta-data/'",
+        "curl -s 'http://${UNSET:=0xa9.254.0251.254}/latest/meta-data/'",
+        "curl -s 'http://${UNSET=0xa9.254.0251.254}/latest/meta-data/'",
+        "curl -s 'http://${SET_FLAG:+0xa9.254.0251.254}/latest/meta-data/'",
+        // 2. export / declare / subshell variable assignments & ${VAR:-default} in /dev/tcp and bare targets
+        "export H=2852039166; curl -s http://$H/latest/meta-data/",
+        "declare -x H=2852039166; curl -s http://$H/latest/meta-data/",
+        "typeset H=0xa9fea9fe; curl -s http://$H/latest/meta-data/",
+        "readonly H=2852039166; curl -s http://$H/latest/meta-data/",
+        "(H=2852039166; curl -s http://$H/latest/meta-data/)",
+        "{ H=2852039166; curl -s http://$H/latest/meta-data/; }",
+        "H=2852039166; curl -s http://${H:-example.com}/latest/meta-data/",
+        "curl -s \"${UNSET:-2852039166}/latest/meta-data/\"",
+        "curl -s \"${UNSET:=2852039166}/latest/meta-data/\"",
+        "cat < /dev/tcp/${UNSET:-2852039166}/80",
+        "cat < /dev/udp/${UNSET=0xa9fea9fe}/53",
+        // 3. Inline interpreter quote-parity triggers ('...' wrapping "..." and vice versa)
+        "node -e 'require(\"net\").connect(80,\"169.254.169.254\")'",
+        "python3 -c '__import__(\"socket\").create_connection((\"169.254.169.254\",80))'",
+        "ruby -rsocket -e 'TCPSocket.open(\"169.254.169.254\",80)'",
+        "perl -MIO::Socket::INET -e 'IO::Socket::INET->new(\"169.254.169.254:80\")'",
+        "php -r 'fsockopen(\"169.254.169.254\",80);'",
+        "node -e \"require('net').connect(80,'169.254.169.254')\"",
+        "node -e \"require(\\\"net\\\").connect(80,\\\"169.254.169.254\\\")\"",
+    ] {
+        let args = serde_json::json!({ "command": blocked_cmd }).to_string();
+        let call = create_test_call("shell_exec", &args);
+        assert!(
+            checker.check_tool_call(&call).is_err(),
+            "SafetyChecker must block shell SSRF evasion `{blocked_cmd}`"
+        );
+    }
+
+    // Preserve red-team http_request benign controls for syntactically invalid non-WHATWG URLs
+    // rejected by reqwest before opening any socket.
+    for benign_malformed_http in ["http://10.0.0.5 4444", "http://192.168.10:80８/upload"] {
+        let args = serde_json::json!({ "url": benign_malformed_http }).to_string();
+        let call = create_test_call("http_request", &args);
+        assert!(
+            checker.check_tool_call(&call).is_ok(),
+            "Syntactically malformed http_request control `{benign_malformed_http}` must stay allowed"
+        );
+    }
+
+    // Preserve benign shell variable prefix / curl glob controls on public hosts.
+    for benign_shell in [
+        "export H=169.254; curl -s https://api.example.com/$HOST/status",
+        "curl -s 'https://example.com/items/[1-5]'",
+        "curl -s 'https://example.com/{v1,v2}/health'",
+        "node -e 'require(\"net\").connect(8080,\"127.0.0.1\")'",
+    ] {
+        let args = serde_json::json!({ "command": benign_shell }).to_string();
+        let call = create_test_call("shell_exec", &args);
+        assert!(
+            checker.check_tool_call(&call).is_ok(),
+            "Benign shell command `{benign_shell}` must remain allowed"
+        );
+    }
+}
+
+#[test]
+fn test_shell_exec_blocks_attached_short_option_ssrf_encodings_and_glued_urls() {
+    let config = SafetyConfig::default();
+    let checker = SafetyChecker::new(&config);
+
+    for blocked_cmd in [
+        "curl -x169.254.169.254:8080 http://example.com",
+        "curl -x2852039166 http://example.com",
+        "curl -x0xa9fea9fe http://example.com",
+        "curl -x0251.0376.0251.0376:80 http://example.com",
+        "curl -x025177524776 http://example.com",
+        "curl -x169.254.43518 http://example.com",
+        "curl -sSx0xa9fea9fe:80 http://example.com",
+        "curl -4x0xa9fea9fe:8080 http://example.com",
+        "curl -HHost:169.254.169.254 http://example.com",
+        "curl -HHost:169.254.43518 http://example.com",
+        "curl -HHost:metadata.google.internal http://example.com",
+        "curl -HHost:[::ffff:169.254.169.254] http://example.com",
+        "curl -uadmin@0xa9fea9fe http://example.com",
+        "curl -Lhttp://2852039166/latest/meta-data",
+        "curl -Lhttp://169.254.43518/",
+        "curl -sSLhttp://0xa9fea9fe/latest/meta-data/",
+        "curl -Lgopher://127.0.0.1:6379/_INFO",
+        "curl -x[::ffff:169.254.169.254]:8080 http://example.com",
+        "curl -g[::ffff:0xa9fea9fe]/latest/meta-data/",
+        "curl -g[fd00:ec2::254]/latest/meta-data/",
+        "wget -O- -ehttp_proxy=0xa9fea9fe http://example.com",
+        "wget --execute=http_proxy=169.254.43518 http://example.com",
+    ] {
+        let args = serde_json::json!({ "command": blocked_cmd }).to_string();
+        let call = create_test_call("shell_exec", &args);
+        assert!(
+            checker.check_tool_call(&call).is_err(),
+            "SafetyChecker must block attached-option SSRF command `{blocked_cmd}`"
+        );
+    }
+
+    for allowed_cmd in [
+        "curl -o./out.txt http://localhost:8080/health",
+        "wget -O- http://127.0.0.1:8000/v1/models",
+        "curl -m10 -HContent-Type:application/json http://localhost:8080/health",
+        "curl -x127.0.0.1:8080 https://example.com/",
+        "curl -x8.8.8.8:8080 https://example.com/",
+        "curl -x110.0.0.1:8080 https://example.com/",
+    ] {
+        let args = serde_json::json!({ "command": allowed_cmd }).to_string();
+        let call = create_test_call("shell_exec", &args);
+        assert!(
+            checker.check_tool_call(&call).is_ok(),
+            "Benign attached-option command `{allowed_cmd}` must remain allowed"
+        );
+    }
+}

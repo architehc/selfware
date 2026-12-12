@@ -68,6 +68,15 @@ pub struct RSIOrchestrator {
     max_iterations_per_run: usize,
     /// Path to the persisted RSI state file.
     state_path: PathBuf,
+    /// Latched true when `rsi_state.json` failed to load for any reason other
+    /// than genuine `NotFound` (e.g. corrupt JSON, symlink, non-regular file,
+    /// or `PermissionDenied`). Keeps the circuit breaker open and blocks
+    /// `save_state` from overwriting the unreadable file.
+    state_load_failed: bool,
+    /// Human-readable error from the failed state load, if latched.
+    state_load_error: Option<String>,
+    /// Most recent baseline metrics load error encountered during improvement recording.
+    last_metrics_error: Option<String>,
 }
 
 /// Default per-run iteration ceiling (10 iterations = 20 paid e2e suites).
@@ -108,34 +117,70 @@ impl RSIOrchestrator {
             max_consecutive_failures: 5,
             max_iterations_per_run: max_iterations_per_run_from_env(),
             state_path,
+            state_load_failed: false,
+            state_load_error: None,
+            last_metrics_error: None,
         };
-        // Restore previous state if available.
-        if let Ok(state) = orch.load_state() {
-            // Decay the stored failure streak on load instead of carrying it
-            // across verbatim. A state file saved on a tripped breaker
-            // (5 consecutive failures) would otherwise re-abort iteration 1 of
-            // every future run: the first non-improving cycle would trip the
-            // breaker again instantly, locking the loop across restarts until
-            // the state file is deleted by hand. Halving preserves the
-            // breaker's hysteresis — a transient bad run ages out
-            // geometrically, while a persistently broken environment still
-            // re-engages the breaker within two or three failures, keeping
-            // the paid-suite budget protection.
-            let loaded = state.consecutive_failures;
-            let decayed = loaded / 2;
-            info!(
-                "Restored RSI state: {} iterations completed; failure streak {} decayed to {} \
-                 on restart so a tripped breaker cannot instantly re-abort the loop",
-                state.total_iterations, loaded, decayed
-            );
-            orch.total_iterations = state.total_iterations;
-            orch.consecutive_failures = decayed;
-        }
+        let _ = orch.reload_state();
         orch
     }
 
     fn default_state_path(project_root: &Path) -> PathBuf {
         project_root.join(".selfware").join("rsi_state.json")
+    }
+
+    /// Whether the most recent `rsi_state.json` load failed (non-`NotFound`).
+    pub fn state_load_failed(&self) -> bool {
+        self.state_load_failed
+    }
+
+    /// Diagnostic message when `state_load_failed()` is true.
+    pub fn state_load_error(&self) -> Option<&str> {
+        self.state_load_error.as_deref()
+    }
+
+    /// Most recent baseline metrics load error from `record_improvement`, if any.
+    pub fn last_metrics_error(&self) -> Option<&str> {
+        self.last_metrics_error.as_deref()
+    }
+
+    /// Whether the RSI circuit breaker is currently open (either due to a
+    /// latched state/history/meta-learner load failure or reaching `max_consecutive_failures`).
+    pub fn is_circuit_breaker_open(&self) -> bool {
+        self.state_load_failed
+            || self.edit_orchestrator.history_load_failed()
+            || self.meta_learner.state_load_failed()
+            || self.consecutive_failures >= self.max_consecutive_failures
+    }
+
+    fn check_persistence_latches(&self) -> Result<()> {
+        if self.state_load_failed {
+            return Err(SelfwareError::Internal(format!(
+                "RSI circuit breaker open: refusing to run because RSI state {} failed to load ({})",
+                self.state_path.display(),
+                self.state_load_error
+                    .as_deref()
+                    .unwrap_or("state load failed")
+            )));
+        }
+        if self.edit_orchestrator.history_load_failed() {
+            return Err(SelfwareError::Internal(format!(
+                "RSI circuit breaker open: refusing to run because improvement history failed to load ({})",
+                self.edit_orchestrator
+                    .history_load_error()
+                    .unwrap_or("history load failed")
+            )));
+        }
+        if self.meta_learner.state_load_failed() {
+            let reason = self
+                .meta_learner
+                .state_load_error()
+                .unwrap_or_else(|| "meta-learner state load failed".to_string());
+            return Err(SelfwareError::Internal(format!(
+                "RSI circuit breaker open: refusing to run because meta-learner state failed to load ({reason})"
+            )));
+        }
+        Ok(())
     }
 
     /// Override the per-run iteration ceiling (see
@@ -152,16 +197,42 @@ impl RSIOrchestrator {
     /// directory, is fsynced, then renamed over the target — a crash
     /// mid-write can never leave a truncated `rsi_state.json` (same pattern
     /// as `session::chat_store`).
+    ///
+    /// Refuses to overwrite the existing file when a previous load failed.
     pub fn save_state(&self) -> std::result::Result<(), std::io::Error> {
+        if self.state_load_failed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to overwrite RSI state {} after failed load: {}",
+                    self.state_path.display(),
+                    self.state_load_error
+                        .as_deref()
+                        .unwrap_or("state load failed")
+                ),
+            ));
+        }
+        check_rsi_state_parent_dir(&self.state_path, true)?;
+        match std::fs::symlink_metadata(&self.state_path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to overwrite symlink or non-regular RSI state {}",
+                        self.state_path.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         let state = RSIState {
             total_iterations: self.total_iterations,
             consecutive_failures: self.consecutive_failures,
             max_iterations: self.max_iterations,
             max_consecutive_failures: self.max_consecutive_failures,
         };
-        if let Some(parent) = self.state_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(&state).map_err(std::io::Error::other)?;
 
         crate::session::checkpoint::write_bytes_atomically(
@@ -177,15 +248,97 @@ impl RSIOrchestrator {
         &self.metrics
     }
 
-    /// Load previously persisted state.
-    fn load_state(&self) -> std::result::Result<RSIState, std::io::Error> {
+    fn load_state_optional(&self) -> std::result::Result<Option<RSIState>, std::io::Error> {
+        if !check_rsi_state_parent_dir(&self.state_path, false)? {
+            return Ok(None);
+        }
+        match std::fs::symlink_metadata(&self.state_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to load symlink or non-regular RSI state {}",
+                            self.state_path.display()
+                        ),
+                    ));
+                }
+            }
+        }
         let data = crate::tools::file::read_to_string_capped(
             &self.state_path,
             crate::tools::file::MAX_SOURCE_READ_SIZE,
         )
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-        serde_json::from_str(&data)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        .map_err(|e| match e.downcast_ref::<std::io::Error>() {
+            Some(ioe) => std::io::Error::new(ioe.kind(), e.to_string()),
+            None => std::io::Error::other(e.to_string()),
+        })?;
+        let parsed = serde_json::from_str(&data)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok(Some(parsed))
+    }
+
+    /// Load previously persisted state (`Err(NotFound)` when genuinely absent).
+    pub fn load_state(&self) -> std::result::Result<RSIState, std::io::Error> {
+        match self.load_state_optional()? {
+            Some(state) => Ok(state),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("RSI state file not found: {}", self.state_path.display()),
+            )),
+        }
+    }
+
+    /// Load or reload persisted state from `state_path`, latching the circuit
+    /// breaker open if `rsi_state.json` exists or is blocked by an unreadable /
+    /// symlink / corrupt entry. Only genuine `NotFound` initializes fresh state.
+    pub fn reload_state(&mut self) -> std::result::Result<(), std::io::Error> {
+        match self.load_state_optional() {
+            Ok(None) => {
+                self.state_load_failed = false;
+                self.state_load_error = None;
+                Ok(())
+            }
+            Ok(Some(state)) => {
+                self.state_load_failed = false;
+                self.state_load_error = None;
+                // Decay the stored failure streak on load instead of carrying it
+                // across verbatim. A state file saved on a tripped breaker
+                // (5 consecutive failures) would otherwise re-abort iteration 1 of
+                // every future run: the first non-improving cycle would trip the
+                // breaker again instantly, locking the loop across restarts until
+                // the state file is deleted by hand. Halving preserves the
+                // breaker's hysteresis — a transient bad run ages out
+                // geometrically, while a persistently broken environment still
+                // re-engages the breaker within two or three failures, keeping
+                // the paid-suite budget protection.
+                let loaded = state.consecutive_failures;
+                let decayed = loaded / 2;
+                info!(
+                    "Restored RSI state: {} iterations completed; failure streak {} decayed to {} \
+                     on restart so a tripped breaker cannot instantly re-abort the loop",
+                    state.total_iterations, loaded, decayed
+                );
+                self.total_iterations = state.total_iterations;
+                self.consecutive_failures = decayed;
+                Ok(())
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                error!(
+                    "Failed to load RSI state from {}: {}; latching circuit breaker OPEN and refusing overwrites",
+                    self.state_path.display(),
+                    msg
+                );
+                self.state_load_failed = true;
+                self.state_load_error = Some(msg);
+                self.consecutive_failures =
+                    self.consecutive_failures.max(self.max_consecutive_failures);
+                Err(err)
+            }
+        }
     }
 
     /// Record one failed (or non-improving) cycle: bump `consecutive_failures`,
@@ -236,6 +389,7 @@ impl RSIOrchestrator {
     /// - `max_consecutive_failures` failures occur in a row (circuit breaker).
     /// - `stop()` is called externally.
     pub async fn run_loop(&mut self) -> Result<()> {
+        self.check_persistence_latches()?;
         self.is_running = true;
         // Don't reset consecutive_failures — the restored value from disk
         // carries over so the circuit breaker state survives restarts.
@@ -361,6 +515,8 @@ impl RSIOrchestrator {
     async fn execute_improvement_cycle(&mut self) -> Result<CycleOutcome> {
         info!("Beginning new improvement cycle");
 
+        self.check_persistence_latches()?;
+
         // Fail-closed killswitch check before starting cycle
         if let Err(err) = crate::safety::killswitch::check_killswitch(Some(&self.project_root)) {
             warn!("Killswitch active in RSI orchestrator: {err}; halting cycle");
@@ -377,8 +533,8 @@ impl RSIOrchestrator {
         // therefore run FIRST so mutations that cannot matter never burn a
         // paid suite.
 
-        // 1. Consult meta-learner for strategy priorities
-        let strategy_rankings = self.meta_learner.analyze_strategies();
+        // 1. Consult meta-learner for strategy priorities (fail-closed if latched)
+        let strategy_rankings = self.meta_learner.try_analyze_strategies()?;
         if !strategy_rankings.is_empty() {
             info!(
                 "Meta-learner strategy rankings (top 3): {:?}",
@@ -386,8 +542,8 @@ impl RSIOrchestrator {
             );
         }
 
-        // 2. Identify Target (Introspect)
-        let mut targets = self.edit_orchestrator.analyze_self();
+        // 2. Identify Target (Introspect — fail-closed if history or metrics failed to load)
+        let mut targets = self.edit_orchestrator.try_analyze_self()?;
         if targets.is_empty() {
             info!("No improvement targets found in this cycle.");
             return Ok(CycleOutcome::NoEligibleMutation);
@@ -397,7 +553,7 @@ impl RSIOrchestrator {
         for target in &mut targets {
             target.priority = self
                 .meta_learner
-                .weight_priority(&target.category, target.priority);
+                .try_weight_priority(&target.category, target.priority)?;
         }
         // Re-sort by weighted priority (highest first)
         targets.sort_by(|a, b| {
@@ -607,6 +763,17 @@ impl RSIOrchestrator {
                 "Mutation improved fitness ({} > {}). Merging.",
                 new_score, baseline_score
             );
+            // Validate baseline metrics store before merging sandbox changes so a
+            // corrupt/symlinked metrics store fails closed prior to workspace mutation.
+            if let Err(err) = self.metrics.running_average(5) {
+                let err_msg = err.to_string();
+                self.last_metrics_error = Some(err_msg.clone());
+                let _ = sandbox.cleanup();
+                return Err(SelfwareError::Internal(format!(
+                    "Refusing to merge and record improvement '{}' because baseline metrics store failed to load: {}",
+                    target.id, err_msg
+                )));
+            }
             self.merge_sandbox(sandbox, &applied).await?;
 
             // Record success
@@ -1088,7 +1255,20 @@ impl RSIOrchestrator {
         status: crate::cognitive::self_edit::ProposalStatus,
     ) -> Result<()> {
         let effectiveness_score = new_score.map_or(0.0, |score| score - baseline_score);
-        let before_metrics = self.metrics.running_average(5).ok().flatten();
+        let before_metrics = match self.metrics.running_average(5) {
+            Ok(avg) => {
+                self.last_metrics_error = None;
+                avg
+            }
+            Err(err) => {
+                let err_msg = err.to_string();
+                self.last_metrics_error = Some(err_msg.clone());
+                return Err(SelfwareError::Internal(format!(
+                    "Refusing to record improvement '{}' with unreadable or corrupt baseline metrics store: {}",
+                    target.id, err_msg
+                )));
+            }
+        };
         let record = ImprovementRecord {
             target_id: target.id.clone(),
             category: target.category.clone(),
@@ -1107,7 +1287,9 @@ impl RSIOrchestrator {
         };
         // Update meta-learner weights based on the outcome so future cycles
         // can prioritise categories that historically succeed.
-        self.meta_learner.update_weights(&record);
+        if let Err(err) = self.meta_learner.try_update_weights(&record) {
+            warn!("Failed to persist meta-learner weights: {}", err);
+        }
 
         self.edit_orchestrator.record_result(record)?;
         Ok(())
@@ -1115,13 +1297,32 @@ impl RSIOrchestrator {
 
     #[cfg(test)]
     fn with_paths(project_root: PathBuf, state_path: PathBuf, history_path: PathBuf) -> Self {
-        Self {
+        let meta_path = project_root.join(".selfware/test-meta-learner.json");
+        let metrics_path = project_root.join(".selfware/test-metrics.jsonl");
+        Self::with_all_paths(
+            project_root,
+            state_path,
+            history_path,
+            meta_path,
+            metrics_path,
+        )
+    }
+
+    #[cfg(test)]
+    fn with_all_paths(
+        project_root: PathBuf,
+        state_path: PathBuf,
+        history_path: PathBuf,
+        meta_path: PathBuf,
+        metrics_path: PathBuf,
+    ) -> Self {
+        let mut orch = Self {
             edit_orchestrator: SelfEditOrchestrator::with_history_path(
                 project_root.clone(),
                 history_path,
             ),
-            meta_learner: MetaLearner::new(),
-            metrics: MetricsStore::with_path(project_root.join(".selfware/test-metrics.jsonl")),
+            meta_learner: MetaLearner::with_path(meta_path),
+            metrics: MetricsStore::with_path(metrics_path),
             project_root,
             is_running: false,
             max_iterations: 100,
@@ -1130,8 +1331,79 @@ impl RSIOrchestrator {
             max_consecutive_failures: 5,
             max_iterations_per_run: DEFAULT_MAX_ITERATIONS_PER_RUN,
             state_path,
+            state_load_failed: false,
+            state_load_error: None,
+            last_metrics_error: None,
+        };
+        let _ = orch.reload_state();
+        orch
+    }
+}
+
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    cfg!(target_os = "macos") && matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+}
+
+fn check_rsi_state_parent_dir(path: &Path, create_missing: bool) -> std::io::Result<bool> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(true);
+    };
+    let mut parent_exists = false;
+    for (idx, anc) in parent.ancestors().enumerate() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if is_macos_system_root_symlink(anc) {
+            if idx == 0 {
+                parent_exists = true;
+            }
+            continue;
+        }
+        match std::fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing symlink or non-directory RSI state ancestor {}",
+                            anc.display()
+                        ),
+                    ));
+                }
+                if idx == 0 {
+                    parent_exists = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
         }
     }
+    if parent_exists {
+        return Ok(true);
+    }
+    if !create_missing {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(parent)?;
+    for anc in parent.ancestors() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if is_macos_system_root_symlink(anc) {
+            continue;
+        }
+        let pm = std::fs::symlink_metadata(anc)?;
+        if pm.file_type().is_symlink() || !pm.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing symlink or non-directory RSI state ancestor {}",
+                    anc.display()
+                ),
+            ));
+        }
+    }
+    Ok(true)
 }
 
 /// Scenario outcome parsed from benchmark reports.
@@ -1462,3 +1734,245 @@ fn code_lines(content: &str, strip_hash: bool, strip_asterisk: bool) -> Vec<&str
 #[cfg(test)]
 #[path = "../../tests/unit/cognitive/rsi_orchestrator/rsi_orchestrator_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod state_latch_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn corrupt_or_symlink_rsi_state_latches_breaker_open_and_refuses_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_root = dir.path().to_path_buf();
+        let selfware_dir = project_root.join(".selfware");
+        std::fs::create_dir_all(&selfware_dir).unwrap();
+        let state_path = selfware_dir.join("rsi_state.json");
+
+        // 1. Corrupt JSON state file must NOT disarm the breaker or get overwritten.
+        std::fs::write(&state_path, "{corrupt-rsi-state").unwrap();
+        let mut orch = RSIOrchestrator::new(project_root.clone());
+        assert!(orch.state_load_failed());
+        assert!(orch.is_circuit_breaker_open());
+        assert!(orch.consecutive_failures >= orch.max_consecutive_failures);
+        assert!(orch.load_state().is_err());
+        assert!(orch.save_state().is_err());
+        assert!(orch.run_loop().await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&state_path).unwrap(),
+            "{corrupt-rsi-state",
+            "corrupt rsi_state.json must not be overwritten"
+        );
+
+        // Removing the corrupt file and calling reload_state clears the latch (NotFound).
+        std::fs::remove_file(&state_path).unwrap();
+        orch.reload_state().unwrap();
+        assert!(!orch.state_load_failed());
+        orch.consecutive_failures = 0;
+        orch.save_state().unwrap();
+        assert!(state_path.is_file());
+
+        // 2. Dangling symlink at `rsi_state.json` must latch failure, not start clean.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&state_path).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("missing-target.json"), &state_path)
+                .unwrap();
+            let mut linked = RSIOrchestrator::new(project_root.clone());
+            assert!(linked.state_load_failed());
+            assert!(linked.is_circuit_breaker_open());
+            assert!(linked.save_state().is_err());
+            assert!(linked.run_loop().await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn latched_history_meta_learner_or_corrupt_metrics_aborts_rsi_cycle_and_loop() {
+        {
+            let _lock = crate::safety::killswitch::KILLSWITCH_TEST_LOCK.lock();
+            crate::safety::killswitch::reset_in_process();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let project_root = dir.path().join("project");
+        let selfware_dir = project_root.join(".selfware");
+        std::fs::create_dir_all(project_root.join("src")).unwrap();
+        std::fs::create_dir_all(&selfware_dir).unwrap();
+        std::fs::write(
+            project_root.join("src/lib.rs"),
+            "pub fn f() -> usize {\n    42 // TODO: candidate\n}\n",
+        )
+        .unwrap();
+
+        let state_path = selfware_dir.join("rsi_state.json");
+        let clean_history = selfware_dir.join("clean_history.json");
+        let clean_meta = selfware_dir.join("clean_meta.json");
+        let clean_metrics = selfware_dir.join("clean_metrics.jsonl");
+
+        // 1. Corrupt improvement history aborts execute_improvement_cycle and run_loop immediately.
+        let corrupt_history = selfware_dir.join("corrupt_history.json");
+        std::fs::write(&corrupt_history, "{corrupt-history").unwrap();
+        let mut bad_hist_orch = RSIOrchestrator::with_all_paths(
+            project_root.clone(),
+            state_path.clone(),
+            corrupt_history.clone(),
+            clean_meta.clone(),
+            clean_metrics.clone(),
+        );
+        assert!(bad_hist_orch.edit_orchestrator.history_load_failed());
+        assert!(bad_hist_orch.is_circuit_breaker_open());
+        assert!(bad_hist_orch.execute_improvement_cycle().await.is_err());
+        assert!(bad_hist_orch.run_loop().await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&corrupt_history).unwrap(),
+            "{corrupt-history"
+        );
+
+        // 2. Corrupt meta_learner.json aborts execute_improvement_cycle and run_loop without 0.7 priors.
+        let corrupt_meta = selfware_dir.join("corrupt_meta.json");
+        std::fs::write(&corrupt_meta, "{corrupt-meta").unwrap();
+        let mut bad_meta_orch = RSIOrchestrator::with_all_paths(
+            project_root.clone(),
+            state_path.clone(),
+            clean_history.clone(),
+            corrupt_meta.clone(),
+            clean_metrics.clone(),
+        );
+        assert!(bad_meta_orch.meta_learner.state_load_failed());
+        assert!(bad_meta_orch.is_circuit_breaker_open());
+        assert!(bad_meta_orch.execute_improvement_cycle().await.is_err());
+        assert!(bad_meta_orch.run_loop().await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&corrupt_meta).unwrap(),
+            "{corrupt-meta"
+        );
+
+        // 3. Corrupt project `.selfware/metrics.jsonl` propagates Err out of execute_improvement_cycle.
+        let project_metrics = selfware_dir.join("metrics.jsonl");
+        std::fs::write(&project_metrics, "{corrupt-project-metrics\n").unwrap();
+        let mut bad_metrics_orch = RSIOrchestrator::with_all_paths(
+            project_root,
+            state_path,
+            clean_history,
+            clean_meta,
+            clean_metrics,
+        );
+        assert!(bad_metrics_orch.execute_improvement_cycle().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn record_improvement_fails_closed_on_corrupt_or_symlinked_metrics_and_preserves_clean_none(
+    ) {
+        use crate::cognitive::metrics::{PerformanceSnapshot, TerminalOutcome, TerminalRunStats};
+        use crate::cognitive::self_edit::ProposalStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project_root = dir.path().join("project");
+        let selfware_dir = project_root.join(".selfware");
+        std::fs::create_dir_all(&selfware_dir).unwrap();
+
+        let state_path = selfware_dir.join("rsi_state.json");
+        let history_path = selfware_dir.join("history.json");
+        let meta_path = selfware_dir.join("meta.json");
+        let metrics_path = selfware_dir.join("metrics.jsonl");
+
+        let mut orch = RSIOrchestrator::with_all_paths(
+            project_root,
+            state_path,
+            history_path,
+            meta_path,
+            metrics_path.clone(),
+        );
+        let target = ImprovementTarget::new(
+            ImprovementCategory::CodeQuality,
+            "Address TODO at src/lib.rs:1: // TODO: test",
+            "rationale",
+            ImprovementSource::TechDebt,
+        )
+        .with_file("src/lib.rs");
+
+        // 1. Genuinely missing metrics file -> Ok(None) -> records before_metrics: None cleanly.
+        orch.record_improvement(
+            &target,
+            Some(95.0),
+            90.0,
+            true,
+            false,
+            ProposalStatus::EvaluatedSuccess,
+        )
+        .await
+        .unwrap();
+        assert!(orch.last_metrics_error().is_none());
+        assert_eq!(orch.edit_orchestrator.history().len(), 1);
+        assert!(orch.edit_orchestrator.history()[0].before_metrics.is_none());
+
+        // 2. Valid snapshot in metrics file -> records before_metrics: Some(...).
+        let snap = PerformanceSnapshot::from_terminal_run(&TerminalRunStats {
+            outcome: TerminalOutcome::Completed,
+            failure_mode: None,
+            loop_turns: 4,
+            tool_calls: 6,
+            errors_total: 0,
+            errors_recovered: 0,
+            first_verification_passed: Some(true),
+            final_verification_passed: Some(true),
+            llm_total_tokens: 1200,
+            clean_success: true,
+        });
+        orch.metrics.record(&snap).unwrap();
+        orch.record_improvement(
+            &target,
+            Some(96.0),
+            90.0,
+            true,
+            false,
+            ProposalStatus::EvaluatedSuccess,
+        )
+        .await
+        .unwrap();
+        assert!(orch.last_metrics_error().is_none());
+        assert_eq!(orch.edit_orchestrator.history().len(), 2);
+        assert!(orch.edit_orchestrator.history()[1].before_metrics.is_some());
+
+        // 3. Corrupt/legacy metrics file -> record_improvement fails closed (Err) without persisting fake None.
+        std::fs::write(&metrics_path, "{corrupt-metrics-line\n").unwrap();
+        let err = orch
+            .record_improvement(
+                &target,
+                Some(97.0),
+                90.0,
+                true,
+                false,
+                ProposalStatus::EvaluatedSuccess,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("baseline metrics store"));
+        assert!(orch.last_metrics_error().is_some());
+        assert_eq!(
+            orch.edit_orchestrator.history().len(),
+            2,
+            "corrupt baseline metrics must not persist a misleading record with before_metrics: None"
+        );
+
+        // 4. Symlinked metrics file also fails closed without appending to history.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&metrics_path).unwrap();
+            let target_file = dir.path().join("outside_metrics.jsonl");
+            std::fs::write(&target_file, "").unwrap();
+            std::os::unix::fs::symlink(&target_file, &metrics_path).unwrap();
+            assert!(orch
+                .record_improvement(
+                    &target,
+                    None,
+                    0.0,
+                    false,
+                    true,
+                    ProposalStatus::VerificationFailed,
+                )
+                .await
+                .is_err());
+            assert!(orch.last_metrics_error().is_some());
+            assert_eq!(orch.edit_orchestrator.history().len(), 2);
+        }
+    }
+}

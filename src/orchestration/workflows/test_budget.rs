@@ -840,3 +840,210 @@ steps:
     assert_eq!(result.telemetry.total_tokens, 75);
     assert_eq!(result.telemetry.unmetered_llm_calls, 0);
 }
+
+#[tokio::test]
+async fn zero_token_usage_struct_latches_unmetered_and_stops_token_budget() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cl = calls.clone();
+    let mut executor = WorkflowExecutor::new().with_llm_handler(move |_p: &str, _c: &[String]| {
+        calls_cl.fetch_add(1, Ordering::SeqCst);
+        Ok(LlmCallOutput::text("ok").with_usage(LlmTokenUsage {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+        }))
+    });
+    executor.load_yaml(THREE_LLM_STEPS).unwrap();
+
+    let result = executor
+        .execute("three_calls", HashMap::new(), PathBuf::from("/tmp"))
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, WorkflowStatus::Failed);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "all-zero Some(usage) must latch unmetered_llm_calls and halt before step two"
+    );
+    assert_eq!(result.telemetry.llm_calls, 1);
+    assert_eq!(result.telemetry.unmetered_llm_calls, 1);
+    assert!(!result.step_results.contains_key("two"));
+    assert_eq!(
+        result.stop_reason,
+        Some(WorkflowStopReason::TokenBudget {
+            max_tokens: 100,
+            used_tokens: 0,
+            unmetered_llm_calls: 1,
+        })
+    );
+}
+
+#[tokio::test]
+async fn late_zero_token_settlement_never_clears_timeout_unmetered_latch() {
+    let mut executor = WorkflowExecutor::new().with_llm_handler(|_p: &str, _c: &[String]| {
+        std::thread::sleep(Duration::from_millis(1200));
+        Ok(LlmCallOutput::text("late-zero").with_usage(LlmTokenUsage::default()))
+    });
+    executor
+        .load_yaml(
+            r#"
+name: late_zero_settlement_budget
+max_tokens: 100
+steps:
+  - id: timed_out_llm
+    name: Timed out LLM
+    type: llm
+    prompt: slow
+    required: false
+    timeout_secs: 1
+  - id: after
+    name: After
+    type: log
+    message: must_not_run
+"#,
+        )
+        .unwrap();
+
+    // Give the background worker enough wall time after the run returns as well,
+    // and also test explicit drain on WorkflowContext directly.
+    let result = executor
+        .execute(
+            "late_zero_settlement_budget",
+            HashMap::new(),
+            PathBuf::from("/tmp"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.status, WorkflowStatus::Failed);
+    assert_eq!(result.telemetry.unmetered_llm_calls, 1);
+    assert!(!result.step_results.contains_key("after"));
+
+    // Direct drain test: pushing late `None` and `Some(0/0/0)` settlements must
+    // never decrement an existing timeout unmetered latch.
+    let mut ctx = WorkflowContext::new(PathBuf::from("/tmp"));
+    ctx.telemetry.llm_calls = 1;
+    ctx.telemetry.unmetered_llm_calls = 1;
+    {
+        let mut q = ctx.late_llm_settlements.lock().unwrap();
+        q.push(LlmCallOutput::text("late-none"));
+        q.push(LlmCallOutput::text("late-zero").with_usage(LlmTokenUsage::default()));
+    }
+    ctx.drain_late_llm_settlements();
+    assert_eq!(
+        ctx.telemetry.unmetered_llm_calls, 1,
+        "late None or 0/0/0 usage must never clear an existing unmetered latch"
+    );
+}
+
+#[tokio::test]
+async fn omitted_provider_field_retains_telemetry_latches_unmetered_and_stops_token_budget() {
+    // 1. Omitted `total_tokens` (client derived 25 = 15 + 10, `has_unmetered_rounds = true`)
+    // books 15/10/25 into telemetry AND latches `unmetered_llm_calls = 1` so step two never starts.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cl = calls.clone();
+    let mut executor = WorkflowExecutor::new().with_llm_handler(move |_p: &str, _c: &[String]| {
+        calls_cl.fetch_add(1, Ordering::SeqCst);
+        Ok(LlmCallOutput::text("ok")
+            .with_usage(LlmTokenUsage {
+                prompt_tokens: 15,
+                completion_tokens: 10,
+                total_tokens: 25,
+            })
+            .with_unmetered_rounds(true))
+    });
+    executor.load_yaml(THREE_LLM_STEPS).unwrap();
+
+    let result = executor
+        .execute("three_calls", HashMap::new(), PathBuf::from("/tmp"))
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, WorkflowStatus::Failed);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "omitted provider usage field must stop token-capped workflow before step two"
+    );
+    assert_eq!(result.telemetry.prompt_tokens, 15);
+    assert_eq!(result.telemetry.completion_tokens, 10);
+    assert_eq!(result.telemetry.total_tokens, 25);
+    assert_eq!(result.telemetry.unmetered_llm_calls, 1);
+    assert!(!result.step_results.contains_key("two"));
+    assert_eq!(
+        result.stop_reason,
+        Some(WorkflowStopReason::TokenBudget {
+            max_tokens: 100,
+            used_tokens: 25,
+            unmetered_llm_calls: 1,
+        })
+    );
+
+    // 2. Late settlement with omitted field (`has_unmetered_rounds = true`) retains numbers
+    // in telemetry without clearing `unmetered_llm_calls`.
+    let mut ctx = WorkflowContext::new(PathBuf::from("/tmp"));
+    ctx.telemetry.llm_calls = 1;
+    ctx.telemetry.unmetered_llm_calls = 1;
+    ctx.late_llm_settlements.lock().unwrap().push(
+        LlmCallOutput::text("late-partial")
+            .with_usage(LlmTokenUsage {
+                prompt_tokens: 12,
+                completion_tokens: 0,
+                total_tokens: 12,
+            })
+            .with_unmetered_rounds(true),
+    );
+    ctx.drain_late_llm_settlements();
+    assert_eq!(ctx.telemetry.prompt_tokens, 12);
+    assert_eq!(ctx.telemetry.total_tokens, 12);
+    assert_eq!(ctx.telemetry.unmetered_llm_calls, 1);
+
+    // 3. Explicit 0 completion with all three provider fields present (`has_unmetered_rounds = false`)
+    // stays cap-complete and runs subsequent steps while under `max_tokens`.
+    let zero_comp_calls = Arc::new(AtomicUsize::new(0));
+    let zero_comp_cl = zero_comp_calls.clone();
+    let mut complete_exec =
+        WorkflowExecutor::new().with_llm_handler(move |_p: &str, _c: &[String]| {
+            zero_comp_cl.fetch_add(1, Ordering::SeqCst);
+            Ok(LlmCallOutput::text("ok")
+                .with_usage(LlmTokenUsage {
+                    prompt_tokens: 20,
+                    completion_tokens: 0,
+                    total_tokens: 20,
+                })
+                .with_unmetered_rounds(false))
+        });
+    complete_exec.load_yaml(THREE_LLM_STEPS).unwrap();
+    let complete_res = complete_exec
+        .execute("three_calls", HashMap::new(), PathBuf::from("/tmp"))
+        .await
+        .unwrap();
+    assert_eq!(complete_res.status, WorkflowStatus::Completed);
+    assert_eq!(zero_comp_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(complete_res.telemetry.total_tokens, 60);
+    assert_eq!(complete_res.telemetry.unmetered_llm_calls, 0);
+}
+
+#[test]
+fn token_budget_stop_reason_display_accounts_for_partial_provider_reports() {
+    let reason = WorkflowStopReason::TokenBudget {
+        max_tokens: 100,
+        used_tokens: 25,
+        unmetered_llm_calls: 1,
+    };
+    let rendered = reason.to_string();
+    assert!(
+        rendered.contains("token budget exhausted: 25 measured tokens used, max_tokens=100"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "1 LLM call(s) had missing or incomplete provider token accounting; any partial token fields were included in measured totals and halted the budget"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("reported no usage and are not counted"),
+        "{rendered}"
+    );
+}

@@ -5223,3 +5223,761 @@ async fn test_verified_passing_test_summary_and_build_candidate_metrics_reject_m
         "expected Io error for missing test summary, got {err:?}"
     );
 }
+
+#[test]
+fn test_capture_tested_diff_for_targets_rejects_out_of_target_dirty_and_stages_only_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_ok(root, &["init"]);
+    git_ok(root, &["config", "user.email", "evo@example.com"]);
+    git_ok(root, &["config", "user.name", "Evo Test"]);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/target.rs"),
+        "pub fn target() -> usize { 1 }\n",
+    )
+    .unwrap();
+    // Deliberately unformatted out-of-target file committed in HEAD:
+    // target-scoped rustfmt + target-scoped staging must NEVER rewrite or stage it.
+    std::fs::write(
+        root.join("src/unrelated.rs"),
+        "pub fn   unrelated(  x : usize ) ->usize{x+1}\n",
+    )
+    .unwrap();
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-m", "initial"]);
+
+    let worktree = ast_tools::create_shadow_worktree(root).unwrap();
+    std::fs::write(
+        worktree.join("src/target.rs"),
+        "pub fn target() -> usize { 2 }\n",
+    )
+    .unwrap();
+
+    let targets = crate::evolution::MutationTargets {
+        prompt_logic: vec![PathBuf::from("src/target.rs")],
+        tool_code: vec![],
+        cognitive: vec![],
+        config_keys: vec![],
+    };
+    let declared = vec![PathBuf::from("src/target.rs")];
+
+    // 1. Clean in-target edit captures ONLY `src/target.rs` and leaves `src/unrelated.rs` untouched.
+    let clean_diff = capture_tested_diff_for_targets(&worktree, Some(&declared), Some(&targets))
+        .expect("in-target edit must succeed")
+        .expect("diff present");
+    assert_eq!(patch_edited_paths(&clean_diff), declared);
+    assert!(!clean_diff.contains("unrelated.rs"), "{clean_diff}");
+
+    // 2. If an out-of-target file is dirtied (e.g. stray fmt rewrite or untracked file),
+    // `capture_tested_diff_for_targets` and `verify_worktree_dirty_within_targets` fail closed!
+    std::fs::write(
+        worktree.join("src/unrelated.rs"),
+        "pub fn unrelated(x: usize) -> usize {\n    x + 1\n}\n",
+    )
+    .unwrap();
+    let err = capture_tested_diff_for_targets(&worktree, Some(&declared), Some(&targets))
+        .expect_err("out-of-target dirty file must fail closed before scoring/staging");
+    assert!(
+        err.contains("unrelated.rs"),
+        "error must name out-of-target dirty path: {err}"
+    );
+
+    // Restore `unrelated.rs` and test an unexpected untracked file as well.
+    git_ok(&worktree, &["checkout", "--", "src/unrelated.rs"]);
+    std::fs::write(worktree.join("src/stray.rs"), "pub fn stray() {}\n").unwrap();
+    let untracked_err = capture_tested_diff_for_targets(&worktree, Some(&declared), Some(&targets))
+        .expect_err("unexpected untracked file must fail closed");
+    assert!(untracked_err.contains("stray.rs"), "{untracked_err}");
+
+    ast_tools::cleanup_worktree(root, &worktree).unwrap();
+}
+
+#[tokio::test]
+async fn test_format_rustfmt_targets_via_stdin_skips_out_of_line_mods_and_redacts_git_stderr() {
+    let _exec = crate::test_support::ExecGuard::hold();
+    crate::reset_shutdown_for_test();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+
+    // Target file declares BOTH an out-of-line `mod child;` and `#[path = "..."] mod tests;`,
+    // and starts unformatted.
+    let unformatted_target = "\
+mod child;
+#[cfg(test)]
+#[path = \"../tests/linked_test.rs\"]
+mod tests;
+
+pub fn   target_calc(  x : usize ) ->usize{x+1}
+";
+    let unformatted_child = "pub fn   untouched_child(  a : i32 ) ->i32{a+2}\n";
+    let unformatted_linked_test = "#[test] fn   untouched_linked_test( ){assert_eq!(1,1);}\n";
+
+    std::fs::write(root.join("src/target.rs"), unformatted_target).unwrap();
+    std::fs::write(root.join("src/child.rs"), unformatted_child).unwrap();
+    std::fs::write(root.join("tests/linked_test.rs"), unformatted_linked_test).unwrap();
+
+    let targets = vec![PathBuf::from("src/target.rs")];
+    let rewritten = format_rustfmt_targets_via_stdin(
+        root,
+        &targets,
+        "2021",
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .expect("stdin rustfmt on valid target must succeed");
+    assert_eq!(rewritten, 1);
+
+    let formatted_target = std::fs::read_to_string(root.join("src/target.rs")).unwrap();
+    assert!(
+        formatted_target.contains("pub fn target_calc(x: usize) -> usize {"),
+        "target file must be formatted in place:\n{formatted_target}"
+    );
+    // Out-of-line module files outside `hyp_edited_paths` must remain byte-for-byte untouched!
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/child.rs")).unwrap(),
+        unformatted_child,
+        "stdin rustfmt must never traverse or format out-of-line `mod child;`"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("tests/linked_test.rs")).unwrap(),
+        unformatted_linked_test,
+        "stdin rustfmt must never traverse or format out-of-line `#[path = ...] mod tests;`"
+    );
+
+    // Re-running on an already-formatted file performs 0 writes.
+    let rewritten_again = format_rustfmt_targets_via_stdin(
+        root,
+        &targets,
+        "2021",
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rewritten_again, 0);
+
+    // Syntax error in target fails closed without clobbering the file.
+    let broken_src = "pub fn broken( {\n";
+    std::fs::write(root.join("src/target.rs"), broken_src).unwrap();
+    let err = format_rustfmt_targets_via_stdin(
+        root,
+        &targets,
+        "2021",
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .expect_err("broken syntax must return RustfmtTargetsError::Failed");
+    assert!(matches!(err, RustfmtTargetsError::Failed(_)), "{err:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/target.rs")).unwrap(),
+        broken_src
+    );
+
+    // Verify `ast_tools::redact_git_stderr` redacts raw credentials in git stderr strings.
+    let raw_stderr = b"fatal: Authentication failed for 'https://oauth2:ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij12@github.com/org/repo.git/' (Bearer sk-live-secret-token-xyz123456)\n";
+    let redacted = ast_tools::redact_git_stderr(raw_stderr, true);
+    assert!(
+        !redacted.contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij12")
+            && !redacted.contains("sk-live-secret-token-xyz123456"),
+        "git stderr secrets must be redacted: {redacted}"
+    );
+}
+
+#[test]
+fn test_mutation_target_token_budget_has_no_hardcoded_256_floor_and_rejects_oversized_micro_pack() {
+    // context_length = 2000, max_tokens = 1500 -> output_reserve = min(1500, 1000) = 1000.
+    // Remaining after prompt_overhead = 900 is exactly 100 (< 256), with no artificial floor.
+    let budget = mutation_target_token_budget(2_000, 1_500, 900);
+    assert_eq!(budget, 100);
+    assert!(budget < 256);
+    assert_eq!(mutation_target_token_budget(2_000, 1_500, 1_200), 0);
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(temp.path().join("src")).unwrap();
+    // Construct a target whose rendered micro block is ~190 tokens (> 100 remainder, < old 256 floor).
+    let mut body = String::new();
+    for i in 0..8 {
+        body.push_str(&format!(
+            "pub fn target_item_{i:02}(v: usize) -> usize {{ v + {i} }}\n"
+        ));
+    }
+    let rel = PathBuf::from("src/tight_target.rs");
+    std::fs::write(temp.path().join(&rel), &body).unwrap();
+    let rendered_probe = crate::evolution::micro_mode::select_micro_targets_detailed(
+        std::slice::from_ref(&rel),
+        temp.path(),
+        1_000,
+    );
+    assert_eq!(rendered_probe.targets.len(), 1);
+    let pack_tokens = crate::token_count::estimate_content_tokens(
+        &crate::evolution::micro_mode::build_micro_context(&rendered_probe.targets),
+    );
+    assert!(
+        (160..=245).contains(&pack_tokens),
+        "expected ~200-token target pack between 100 and 256, got {pack_tokens}"
+    );
+
+    let selection = crate::evolution::micro_mode::select_micro_targets_detailed(
+        std::slice::from_ref(&rel),
+        temp.path(),
+        budget,
+    );
+    assert!(
+        selection.targets.is_empty() && selection.omitted_targets == vec![rel],
+        "100-token measured remainder must omit and reject a {pack_tokens}-token target pack: {selection:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_evolution_max_tokens_gate_and_sub_128_target_reader_and_omission_refusal() {
+    // 1. G6-2: context=2000, max_tokens=100, input=1800 fits (1800 + 100 <= 2000) -> sends 100.
+    let small_max = LlmConfig {
+        context_length: 2_000,
+        max_tokens: 100,
+        ..LlmConfig::default()
+    };
+    assert_eq!(
+        resolve_evolution_max_tokens(&small_max, 1_800).unwrap(),
+        100
+    );
+    assert!(
+        resolve_evolution_max_tokens(&small_max, 1_950).is_err(),
+        "1950 + 100 > 2000 must be refused"
+    );
+
+    // Clamped reserve when max_tokens > context_length / 2.
+    let large_max = LlmConfig {
+        context_length: 2_000,
+        max_tokens: 1_500,
+        ..LlmConfig::default()
+    };
+    assert_eq!(
+        resolve_evolution_max_tokens(&large_max, 1_000).unwrap(),
+        1_000
+    );
+    assert!(resolve_evolution_max_tokens(&large_max, 1_050).is_err());
+
+    // 2. G6-3: `read_mutation_targets_detailed` includes a target that fits in a 100-token
+    // budget (< 128) and records skipped targets in `omitted_targets`.
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(temp.path().join("src")).unwrap();
+    let tiny_rel = PathBuf::from("src/tiny.rs");
+    std::fs::write(temp.path().join(&tiny_rel), "const K: usize = 1;\n").unwrap();
+    let single_targets = super::super::MutationTargets {
+        prompt_logic: vec![tiny_rel.clone()],
+        tool_code: vec![],
+        cognitive: vec![],
+        config_keys: vec![],
+    };
+    let read_ok = read_mutation_targets_detailed(&single_targets, temp.path(), 100);
+    assert!(
+        read_ok.context.contains("const K: usize = 1;"),
+        "target fitting in <128 tokens must not be dropped by a 128-token early break: {read_ok:?}"
+    );
+    assert!(read_ok.omitted_targets.is_empty(), "{read_ok:?}");
+
+    let extra_rel = PathBuf::from("src/overflow.rs");
+    let overflow_body = (0..40)
+        .map(|i| format!("pub fn overflow_fn_{i}(x: usize) -> usize {{ x + {i} }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(temp.path().join(&extra_rel), &overflow_body).unwrap();
+    let two_targets = super::super::MutationTargets {
+        prompt_logic: vec![tiny_rel, extra_rel.clone()],
+        tool_code: vec![],
+        cognitive: vec![],
+        config_keys: vec![],
+    };
+    let read_partial = read_mutation_targets_detailed(&two_targets, temp.path(), 100);
+    assert_eq!(read_partial.omitted_targets, vec![extra_rel]);
+
+    // Non-micro generation refuses when any configured target was omitted.
+    let mut cfg = EvolutionConfig::default();
+    cfg.llm.model = "claude-3-5-sonnet".to_string();
+    cfg.mutation_targets = two_targets;
+    let refused = generate_single_action_hypothesis(
+        &cfg,
+        "",
+        "",
+        &read_partial.context,
+        &read_partial.omitted_targets,
+        "",
+        temp.path(),
+    )
+    .await;
+    assert!(
+        refused.is_none(),
+        "non-micro path must refuse generation when any configured target was omitted"
+    );
+    let log_text = std::fs::read_to_string(temp.path().join(".evolution-log.jsonl")).unwrap();
+    assert!(
+        log_text.contains("mutation_targets_omitted"),
+        "expected mutation_targets_omitted log event: {log_text}"
+    );
+}
+
+#[tokio::test]
+async fn test_read_mutation_targets_packs_targets_before_git_log_preface() {
+    // 1. Measure the exact rendered target block size outside a git repo first.
+    let plain_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(plain_dir.path().join("src")).unwrap();
+    let target_src = (1..=28)
+        .map(|i| format!("pub fn target_step_{i:02}(val: usize) -> usize {{ val + {i} }}\n"))
+        .collect::<String>();
+    std::fs::write(plain_dir.path().join("src/target.rs"), &target_src).unwrap();
+    let targets = super::super::MutationTargets {
+        prompt_logic: vec![PathBuf::from("src/target.rs")],
+        tool_code: vec![],
+        cognitive: vec![],
+        config_keys: vec![],
+    };
+    let target_only_read = read_mutation_targets_detailed(&targets, plain_dir.path(), 10_000);
+    let target_block_tokens =
+        crate::token_count::estimate_content_tokens(&target_only_read.context);
+    assert!(
+        target_block_tokens >= 300,
+        "expected >=300-token target block, got {target_block_tokens}"
+    );
+
+    // 2. Build a git repo with the identical target file plus 10 commits so `git log --oneline -10`
+    // is non-trivial (~80-120 tokens <= tight_budget / 3), which previously stole budget before
+    // packing targets and truncated `src/target.rs`.
+    let repo_dir = tempfile::tempdir().unwrap();
+    let root = repo_dir.path();
+    git_ok(root, &["init"]);
+    git_ok(root, &["config", "user.email", "evo@example.com"]);
+    git_ok(root, &["config", "user.name", "Evo Test"]);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/target.rs"), &target_src).unwrap();
+    git_ok(root, &["add", "src/target.rs"]);
+    git_ok(root, &["commit", "-m", "initial target implementation"]);
+    for i in 1..=9 {
+        std::fs::write(root.join("NOTES.md"), format!("iteration {i}\n")).unwrap();
+        git_ok(root, &["add", "NOTES.md"]);
+        git_ok(
+            root,
+            &[
+                "commit",
+                "-m",
+                &format!("commit {i}: refine evolution pipeline metrics and verification"),
+            ],
+        );
+    }
+
+    let recent = get_recent_git_changes(root, 10).expect("git log must succeed");
+    let git_block = format!("## Recent Git Changes\n{recent}\n\n");
+    let git_tokens = crate::token_count::estimate_content_tokens(&git_block);
+    let tight_budget = target_block_tokens + 5;
+    assert!(
+        git_tokens > 15 && git_tokens <= tight_budget / 3,
+        "git_tokens ({git_tokens}) must fit old `<= budget/3` check ({}) while overflowing leftover 5 tokens",
+        tight_budget / 3
+    );
+
+    // Target fits `tight_budget` in full: git preface MUST NOT truncate it!
+    let tight_read = read_mutation_targets_detailed(&targets, root, tight_budget);
+    assert!(
+        !tight_read.context.contains("[truncated at line"),
+        "target fitting token_budget must never be truncated by git log preface:\n{}",
+        tight_read.context
+    );
+    assert!(
+        tight_read.context.contains("pub fn target_step_28("),
+        "last line of target must be preserved in full:\n{}",
+        tight_read.context
+    );
+    assert!(
+        !tight_read.context.contains("## Recent Git Changes"),
+        "git preface must be omitted when leftover budget cannot hold it"
+    );
+    assert!(tight_read.omitted_targets.is_empty());
+    assert!(tight_read.truncated_targets.is_empty());
+    assert!(tight_read.incomplete_targets().is_empty());
+
+    // When ample budget remains after all targets fit in full, git preface IS prepended.
+    let wide_read =
+        read_mutation_targets_detailed(&targets, root, target_block_tokens + git_tokens + 100);
+    assert!(
+        wide_read.context.starts_with("## Recent Git Changes\n"),
+        "git preface should be prepended when leftover budget fits it:\n{}",
+        wide_read.context
+    );
+    assert!(wide_read.context.contains("pub fn target_step_28("));
+    assert!(wide_read.incomplete_targets().is_empty());
+
+    // When a target genuinely exceeds budget and is line-truncated, `truncated_targets` and
+    // `incomplete_targets()` record it so non-micro hypothesis generation refuses partial input.
+    let partial_read = read_mutation_targets_detailed(&targets, root, target_block_tokens / 2);
+    assert!(partial_read.context.contains("[truncated at line"));
+    assert!(!partial_read.context.contains("## Recent Git Changes"));
+    assert_eq!(
+        partial_read.truncated_targets,
+        vec![PathBuf::from("src/target.rs")]
+    );
+    assert_eq!(
+        partial_read.incomplete_targets(),
+        vec![PathBuf::from("src/target.rs")]
+    );
+    let mut cfg = EvolutionConfig::default();
+    cfg.llm.model = "claude-3-5-sonnet".to_string();
+    cfg.mutation_targets = targets;
+    let refused = generate_single_action_hypothesis(
+        &cfg,
+        "",
+        "",
+        &partial_read.context,
+        &partial_read.incomplete_targets(),
+        "",
+        root,
+    )
+    .await;
+    assert!(
+        refused.is_none(),
+        "non-micro generation must refuse when a target was truncated"
+    );
+}
+
+#[test]
+fn test_capture_tested_diff_for_targets_surfaces_staging_and_diff_failures_with_redacted_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_ok(root, &["init"]);
+    git_ok(root, &["config", "user.email", "evo@example.com"]);
+    git_ok(root, &["config", "user.name", "Evo Test"]);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/target.rs"),
+        "pub fn target() -> usize { 1 }\n",
+    )
+    .unwrap();
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-m", "initial"]);
+
+    let targets = crate::evolution::MutationTargets {
+        prompt_logic: vec![PathBuf::from("src/target.rs")],
+        tool_code: vec![],
+        cognitive: vec![],
+        config_keys: vec![],
+    };
+    let declared = vec![PathBuf::from("src/target.rs")];
+
+    let worktree = ast_tools::create_shadow_worktree(root).unwrap();
+
+    // 1. Clean tree (exit 0, empty diff) returns `Ok(None)`.
+    let clean = capture_tested_diff_for_targets(&worktree, Some(&declared), Some(&targets))
+        .expect("clean worktree must return Ok(None)");
+    assert!(
+        clean.is_none(),
+        "clean tree must produce None, got: {clean:?}"
+    );
+
+    // 2. Scoped & unscoped `git add` failures (index.lock contention) return `Err` with exit status.
+    std::fs::write(
+        worktree.join("src/target.rs"),
+        "pub fn target() -> usize { 2 }\n",
+    )
+    .unwrap();
+    let index_lock_rel = git_stdout(&worktree, &["rev-parse", "--git-path", "index.lock"]);
+    let index_lock_path = {
+        let p = PathBuf::from(index_lock_rel.trim());
+        if p.is_absolute() {
+            p
+        } else {
+            worktree.join(p)
+        }
+    };
+    std::fs::write(&index_lock_path, "locked").unwrap();
+
+    let scoped_add_err =
+        capture_tested_diff_for_targets(&worktree, Some(&declared), Some(&targets))
+            .expect_err("scoped git add failure must return Err, not Ok(None)");
+    assert!(
+        scoped_add_err.contains("git add on target paths failed")
+            && scoped_add_err.contains("index.lock"),
+        "scoped add error must carry status and stderr: {scoped_add_err}"
+    );
+
+    let unscoped_add_err = capture_tested_diff_for_targets(&worktree, None, None)
+        .expect_err("unscoped git add -A failure must return Err, not Ok(None)");
+    assert!(
+        unscoped_add_err.contains("git add -A failed") && unscoped_add_err.contains("index.lock"),
+        "unscoped add error must carry status and stderr: {unscoped_add_err}"
+    );
+
+    std::fs::remove_file(&index_lock_path).unwrap();
+    ast_tools::cleanup_worktree(root, &worktree).unwrap();
+
+    // 3. Git stderr containing credentials is redacted before returning `Err`.
+    let broken_wt = tempfile::tempdir().unwrap();
+    let secret_token = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij12";
+    std::fs::write(
+        broken_wt.path().join(".git"),
+        format!("gitdir: /nonexistent/{secret_token}/gitdir\n"),
+    )
+    .unwrap();
+    let redacted_err = capture_tested_diff_for_targets(broken_wt.path(), None, None)
+        .expect_err("broken gitdir must return Err");
+    assert!(
+        redacted_err.contains("git add -A failed") && !redacted_err.contains(secret_token),
+        "stderr secrets must be redacted in staging error: {redacted_err}"
+    );
+
+    // 4. `git diff --cached` failure (missing HEAD tree object after staging succeeds) returns `Err`.
+    let corrupt_dir = tempfile::tempdir().unwrap();
+    let croot = corrupt_dir.path();
+    git_ok(croot, &["init"]);
+    git_ok(croot, &["config", "user.email", "evo@example.com"]);
+    git_ok(croot, &["config", "user.name", "Evo Test"]);
+    std::fs::create_dir_all(croot.join("src")).unwrap();
+    std::fs::write(croot.join("src/target.rs"), "pub fn v() -> usize { 1 }\n").unwrap();
+    git_ok(croot, &["add", "."]);
+    git_ok(croot, &["commit", "-m", "init"]);
+    std::fs::write(croot.join("src/target.rs"), "pub fn v() -> usize { 2 }\n").unwrap();
+    let head_tree = git_stdout(croot, &["rev-parse", "HEAD^{tree}"])
+        .trim()
+        .to_string();
+    let tree_obj = croot
+        .join(".git/objects")
+        .join(&head_tree[..2])
+        .join(&head_tree[2..]);
+    assert!(
+        tree_obj.exists(),
+        "loose HEAD tree object expected: {tree_obj:?}"
+    );
+    let mut perms = std::fs::metadata(&tree_obj).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&tree_obj, perms).unwrap();
+    std::fs::remove_file(&tree_obj).unwrap();
+
+    let diff_err = capture_tested_diff_for_targets(croot, None, None)
+        .expect_err("git diff --cached failure must return Err, not Ok(None)");
+    assert!(
+        diff_err.contains("git diff --cached failed"),
+        "expected git diff --cached failure detail, got: {diff_err}"
+    );
+}
+
+#[tokio::test]
+async fn test_call_llm_uses_measured_messages_tokens_without_16_pad_and_agrees_with_packer() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. `measure_evolution_prompt_tokens` matches `estimate_messages_tokens` on the exact
+    // `[system, user]` message pair with zero `+ 16` pad.
+    let system_prompt = build_system_prompt(1);
+    let telemetry_prose = "Latency steady across benchmark runs; memory pressure nominal.";
+    let empty_user = build_action_user_prompt(telemetry_prose, "", "", "");
+    let expected_empty_tokens = crate::token_count::estimate_messages_tokens(&[
+        crate::api::types::Message::system(&system_prompt),
+        crate::api::types::Message::user(&empty_user),
+    ]);
+    let raw_content_sum = crate::token_count::estimate_content_tokens(&system_prompt)
+        + crate::token_count::estimate_content_tokens(&empty_user);
+    assert_eq!(
+        measure_evolution_prompt_tokens(&system_prompt, &empty_user),
+        expected_empty_tokens
+    );
+    assert!(
+        expected_empty_tokens < raw_content_sum + 16,
+        "measured 2-message framing ({expected_empty_tokens}) must not carry an unmeasured +16 pad over content ({raw_content_sum})"
+    );
+
+    // 2. Pack a real code-shaped mutation target and verify `call_llm` accepts the exact
+    // boundary `context_length = measured_assembled_tokens + max_tokens` (0 spare tokens)
+    // and sends unclamped `max_tokens` on the wire.
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(temp.path().join("src")).unwrap();
+    let target_code = (0..18)
+        .map(|i| format!("pub fn boundary_fn_{i:02}(v: usize) -> usize {{ v + {i} }}\n"))
+        .collect::<String>();
+    let target_rel = PathBuf::from("src/boundary.rs");
+    std::fs::write(temp.path().join(&target_rel), &target_code).unwrap();
+    let targets = crate::evolution::MutationTargets {
+        prompt_logic: vec![target_rel.clone()],
+        tool_code: vec![],
+        cognitive: vec![],
+        config_keys: vec![],
+    };
+
+    let full_probe = read_mutation_targets_detailed(&targets, temp.path(), 10_000);
+    assert!(full_probe.incomplete_targets().is_empty());
+    let assembled_full_user =
+        build_action_user_prompt(telemetry_prose, "", &full_probe.context, "");
+    let exact_input_tokens = measure_evolution_prompt_tokens(&system_prompt, &assembled_full_user);
+    let max_tokens = 256usize;
+    let exact_context_length = exact_input_tokens + max_tokens;
+    assert!(
+        max_tokens <= exact_context_length / 2,
+        "max_tokens ({max_tokens}) must be <= context_length / 2 ({})",
+        exact_context_length / 2
+    );
+
+    // Confirm packer (`read_mutation_targets_fitting_prompt`) keeps the full target with 0 omissions
+    // at `exact_context_length`.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_body = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let captured_clone = std::sync::Arc::clone(&captured_body);
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        loop {
+            let mut chunk = [0u8; 4096];
+            let n = socket.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading call_llm HTTP request");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..split]);
+                let content_len: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                if buf.len() >= split + 4 + content_len {
+                    let json_val: serde_json::Value =
+                        serde_json::from_slice(&buf[split + 4..split + 4 + content_len]).unwrap();
+                    captured_clone.lock().unwrap().push(json_val);
+                    break;
+                }
+            }
+        }
+        let resp_body = r#"{"choices":[{"message":{"content":"[]"}}]}"#;
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+        socket.write_all(wire.as_bytes()).await.unwrap();
+    });
+
+    let exact_llm = LlmConfig {
+        endpoint: format!("http://{addr}/v1"),
+        model: "claude-3-5-sonnet".to_string(),
+        max_tokens,
+        temperature: 0.2,
+        api_key: None,
+        context_length: exact_context_length,
+    };
+
+    let packed_at_boundary = read_mutation_targets_fitting_prompt(
+        &targets,
+        temp.path(),
+        &exact_llm,
+        &system_prompt,
+        |ctx| build_action_user_prompt(telemetry_prose, "", ctx, ""),
+    );
+    assert!(
+        packed_at_boundary.incomplete_targets().is_empty(),
+        "target must fit without truncation or omission at exact measured boundary: {packed_at_boundary:?}"
+    );
+    let user_at_boundary =
+        build_action_user_prompt(telemetry_prose, "", &packed_at_boundary.context, "");
+    let llm_reply = call_llm(&exact_llm, &system_prompt, &user_at_boundary)
+        .await
+        .expect("call_llm must accept prompt at exact measured boundary without +16 refusal");
+    assert_eq!(llm_reply, "[]");
+    server_task.await.unwrap();
+
+    let sent_requests = captured_body.lock().unwrap().clone();
+    assert_eq!(sent_requests.len(), 1);
+    assert_eq!(
+        sent_requests[0]["max_tokens"].as_u64(),
+        Some(max_tokens as u64),
+        "call_llm must not shrink max_tokens by an unmeasured +16 pad at the exact boundary"
+    );
+
+    // 3. 1 token below the measured boundary: `call_llm` refuses before making a network call,
+    // and `read_mutation_targets_fitting_prompt` + `select_micro_targets_fitting_prompt` trim/omit
+    // so any non-empty packed prompt still satisfies `resolve_evolution_max_tokens`.
+    let one_short_llm = LlmConfig {
+        context_length: exact_context_length - 1,
+        ..exact_llm.clone()
+    };
+    let one_short_err = call_llm(&one_short_llm, &system_prompt, &assembled_full_user)
+        .await
+        .expect_err("1 token past measured context_length must be refused by call_llm");
+    assert!(
+        one_short_err.contains("exceeds configured context_length"),
+        "unexpected error: {one_short_err}"
+    );
+
+    let trimmed_pack = read_mutation_targets_fitting_prompt(
+        &targets,
+        temp.path(),
+        &one_short_llm,
+        &system_prompt,
+        |ctx| build_action_user_prompt(telemetry_prose, "", ctx, ""),
+    );
+    assert!(
+        !trimmed_pack.incomplete_targets().is_empty(),
+        "1 token below full-target ceiling must mark target incomplete rather than silently overflowing call_llm"
+    );
+    if !trimmed_pack.context.is_empty() {
+        let trimmed_user = build_action_user_prompt(telemetry_prose, "", &trimmed_pack.context, "");
+        let trimmed_input = measure_evolution_prompt_tokens(&system_prompt, &trimmed_user);
+        assert!(
+            resolve_evolution_max_tokens(&one_short_llm, trimmed_input).is_ok(),
+            "trimmed pack ({trimmed_input} tokens) must fit resolve_evolution_max_tokens"
+        );
+    }
+
+    // 4. `read_mutation_targets` and micro-mode `select_micro_targets_fitting_prompt` both agree
+    // with `measure_evolution_prompt_tokens` at their exact measured boundaries.
+    let plain_assembled_user = build_user_prompt("", "", &full_probe.context);
+    let plain_exact_input = measure_evolution_prompt_tokens(&system_prompt, &plain_assembled_user);
+    let plain_llm = LlmConfig {
+        context_length: plain_exact_input + max_tokens,
+        ..exact_llm.clone()
+    };
+    assert_eq!(
+        read_mutation_targets(&targets, temp.path(), &plain_llm),
+        full_probe.context
+    );
+
+    let micro_sys = crate::evolution::micro_mode::build_micro_system_prompt(1);
+    let all_paths = vec![target_rel.clone()];
+    let micro_probe = crate::evolution::micro_mode::select_micro_targets_detailed(
+        &all_paths,
+        temp.path(),
+        10_000,
+    );
+    let micro_ctx = crate::evolution::micro_mode::build_micro_context(&micro_probe.targets);
+    let micro_user = build_action_user_prompt(telemetry_prose, "", &micro_ctx, "");
+    let micro_exact_input = measure_evolution_prompt_tokens(&micro_sys, &micro_user);
+    let micro_llm = LlmConfig {
+        model: "qwen2.5-coder-1.5b".to_string(),
+        max_tokens: 128,
+        context_length: micro_exact_input + 128,
+        ..exact_llm
+    };
+    let (micro_fit, _) =
+        select_micro_targets_fitting_prompt(&all_paths, temp.path(), &micro_llm, &micro_sys, |c| {
+            build_action_user_prompt(telemetry_prose, "", c, "")
+        });
+    assert_eq!(micro_fit.targets.len(), 1);
+    assert!(micro_fit.omitted_targets.is_empty());
+    assert_eq!(
+        resolve_evolution_max_tokens(&micro_llm, micro_exact_input).unwrap(),
+        128
+    );
+
+    let micro_short_llm = LlmConfig {
+        context_length: micro_exact_input + 128 - 1,
+        ..micro_llm
+    };
+    let (micro_omitted, _) = select_micro_targets_fitting_prompt(
+        &all_paths,
+        temp.path(),
+        &micro_short_llm,
+        &micro_sys,
+        |c| build_action_user_prompt(telemetry_prose, "", c, ""),
+    );
+    assert!(micro_omitted.targets.is_empty());
+    assert_eq!(micro_omitted.omitted_targets, vec![target_rel]);
+}

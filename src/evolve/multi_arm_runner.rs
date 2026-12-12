@@ -686,9 +686,10 @@ fn describe_failure(step: &str, out: &QuarantinedOutput) -> String {
 }
 
 /// Validate a quarantined `cargo test` output before accepting its `(passed, failed)`
-/// counts. Any stream truncation or missing `test result:` summary line fails closed
-/// so neither a truncated baseline (`0 passed / 0 failed`) nor a truncated arm can
-/// look regression-free or pass `passes_consensus_gate`.
+/// counts. Any stream truncation or missing/malformed numeric `test result:` summary
+/// line fails closed so neither a truncated baseline (`0 passed / 0 failed`) nor a
+/// malformed summary (`test result: truncated`) can look regression-free or pass
+/// `passes_consensus_gate`.
 pub(crate) fn interpret_test_run_output(out: &QuarantinedOutput) -> Result<(usize, usize), String> {
     if out.timed_out {
         return Err("cargo test timed out".into());
@@ -700,18 +701,31 @@ pub(crate) fn interpret_test_run_output(out: &QuarantinedOutput) -> Result<(usiz
         ));
     }
     let stdout_str = String::from_utf8_lossy(&out.stdout);
-    if !stdout_str.lines().any(|line| line.contains("test result:")) {
+    let summary_line_count = stdout_str
+        .lines()
+        .filter(|line| line.trim_start().starts_with("test result:"))
+        .count();
+    let Some(totals) = crate::tools::cargo::libtest_totals(&stdout_str) else {
         if !out.success {
             return Err(describe_failure("cargo test", out));
         }
-        return Err("cargo test output contained no `test result:` summary line".into());
+        return Err(
+            "cargo test output contained no valid numeric `test result:` summary line".into(),
+        );
+    };
+    if totals.binaries < summary_line_count {
+        if !out.success {
+            return Err(describe_failure("cargo test", out));
+        }
+        return Err(
+            "cargo test output contained a malformed non-numeric `test result:` summary line"
+                .into(),
+        );
     }
-    let (passed, total) = crate::evolution::daemon::parse_test_summary(&stdout_str);
-    let failed = total.saturating_sub(passed);
-    if !out.success && failed == 0 {
+    if !out.success && totals.failed == 0 {
         return Err(describe_failure("cargo test", out));
     }
-    Ok((passed, failed))
+    Ok((totals.passed, totals.failed))
 }
 
 /// Build, test and benchmark in `q`; with `arm`, write its source first and

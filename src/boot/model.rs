@@ -29,6 +29,14 @@ pub const FUNCTIONGEMMA_270M_MODEL_SIZE_BYTES: u64 = MODEL_SIZE_BYTES;
 pub const FUNCTIONGEMMA_270M_MODEL_FILE_NAME: &str = MODEL_FILE_NAME;
 pub const FUNCTIONGEMMA_CTX_32K: usize = 32_768;
 
+/// Minimum post-download free disk cushion (4 GiB = 4,096 MiB) required before
+/// downloading a cohort `.gguf` model upgrade.
+pub const GUIDE_MIN_FREE_DISK_RESERVE_MB: u64 = 4_096;
+
+/// Serializes scoped `SELFWARE_ENGINE_DEVICE` overrides during engine loading
+/// so concurrent callers cannot observe an intermediate value.
+pub(crate) static ENGINE_DEVICE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// LiquidAI LFM3-1.7B GSQ 1GB (`kaitchup/LFM3-1.7B-GSQ-GGUF` `IQ4_XS_RCO`) —
 /// 1.00 GB mixed-precision GGUF CPU helper model.
 pub const LFM3_1GB_MODEL_URL: &str =
@@ -444,6 +452,168 @@ pub fn find_bundled_model() -> Option<PathBuf> {
         .find(|candidate| verify_model_file(candidate).unwrap_or(false))
 }
 
+/// Subdirectory containing locally staged fine-tuned FunctionGemma 270M GGUFs.
+pub const FINETUNED_BOOT_MODEL_SUBDIR: &str = "models/boot-assistant-ft";
+
+/// Ordered preference of locally fine-tuned FunctionGemma 270M GGUF filenames
+/// (preferring RLVR `Q8_0` first for single-head MQA logit fidelity, then
+/// RLVR `Q6_K`, then SFT `Q8_0`/`Q6_K`).
+pub const FINETUNED_BOOT_MODEL_FILENAMES: &[&str] = &[
+    "functiongemma-270m-boot-rlvr-q8_0.gguf",
+    "functiongemma-270m-boot-rlvr-q6_k.gguf",
+    "functiongemma-270m-boot-sft-q8_0.gguf",
+    "functiongemma-270m-boot-sft-q6_k.gguf",
+];
+
+/// Validate a custom or locally staged FunctionGemma GGUF override:
+/// rejects symlinks and non-regular files, inspects the GGUF header, and
+/// requires a Gemma3/FunctionGemma architecture with at least one tensor.
+pub fn validate_custom_boot_gemma3_gguf(path: &Path) -> Result<PathBuf> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("boot model override not found at `{}`", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        bail!(
+            "refusing non-regular or symlinked boot model file at `{}`",
+            path.display()
+        );
+    }
+    let preflight = crate::engine::inspect_gguf_file(path)
+        .with_context(|| format!("inspecting custom boot GGUF `{}`", path.display()))?;
+    let arch = preflight.architecture.trim().to_ascii_lowercase();
+    if !matches!(arch.as_str(), "gemma3" | "gemma" | "functiongemma") {
+        bail!(
+            "custom boot GGUF `{}` has unsupported architecture `{}` (expected gemma3/gemma/functiongemma)",
+            path.display(),
+            preflight.architecture
+        );
+    }
+    if preflight.tensor_count == 0 {
+        bail!(
+            "custom boot GGUF `{}` contains zero tensors",
+            path.display()
+        );
+    }
+    Ok(path.to_path_buf())
+}
+
+pub(crate) fn is_default_boot_dir_without_env_override(dir: &Path) -> bool {
+    let boot_dir_overridden = std::env::var_os("SELFWARE_BOOT_DIR").is_some_and(|v| !v.is_empty());
+    !boot_dir_overridden && dir == boot_dir()
+}
+
+pub(crate) fn is_explicit_custom_boot_gguf_override(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let is_exact_boot_filename = BOOT_MODELS
+        .iter()
+        .any(|m| m.file_name.eq_ignore_ascii_case(trimmed));
+    if is_exact_boot_filename {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".gguf") || trimmed.contains('/') || trimmed.contains('\\') {
+        return true;
+    }
+    find_boot_model_spec(trimmed).is_none()
+}
+
+pub(crate) fn resolve_manifest_staged_finetuned_boot_model() -> Result<Option<PathBuf>> {
+    let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") else {
+        return Ok(None);
+    };
+    let dir = Path::new(manifest_dir).join(FINETUNED_BOOT_MODEL_SUBDIR);
+    for fname in FINETUNED_BOOT_MODEL_FILENAMES {
+        let cand = dir.join(fname);
+        match std::fs::symlink_metadata(&cand) {
+            Ok(_) => return validate_custom_boot_gemma3_gguf(&cand).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("inspecting staged boot model `{}`", cand.display()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Probe `boot_dir` (and, when `allow_repo_staged_fallback` is true,
+/// `<exe_dir>/models/boot-assistant-ft`, `<exe_dir>/models`,
+/// `<cwd>/models/boot-assistant-ft`, and up to 4 ancestors of `exe_dir` and
+/// canonicalized `exe_dir`) for a staged fine-tuned FunctionGemma GGUF.
+pub fn resolve_staged_finetuned_boot_model(
+    boot_dir: &Path,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    allow_repo_staged_fallback: bool,
+) -> Result<Option<PathBuf>> {
+    let mut candidate_dirs: Vec<PathBuf> = vec![boot_dir.to_path_buf()];
+    if allow_repo_staged_fallback {
+        let mut push_unique = |dir: PathBuf| {
+            if !candidate_dirs.contains(&dir) {
+                candidate_dirs.push(dir);
+            }
+        };
+        if let Some(dir) = exe_dir {
+            push_unique(dir.join(FINETUNED_BOOT_MODEL_SUBDIR));
+            push_unique(dir.join("models"));
+        }
+        if let Some(dir) = cwd {
+            push_unique(dir.join(FINETUNED_BOOT_MODEL_SUBDIR));
+        }
+        if let Some(dir) = exe_dir {
+            for ancestor in dir.ancestors().skip(1).take(4) {
+                push_unique(ancestor.join(FINETUNED_BOOT_MODEL_SUBDIR));
+            }
+            if let Ok(canon) = std::fs::canonicalize(dir) {
+                if canon != dir {
+                    push_unique(canon.join(FINETUNED_BOOT_MODEL_SUBDIR));
+                    push_unique(canon.join("models"));
+                    for ancestor in canon.ancestors().skip(1).take(4) {
+                        push_unique(ancestor.join(FINETUNED_BOOT_MODEL_SUBDIR));
+                    }
+                }
+            }
+        }
+    }
+    for dir in candidate_dirs {
+        for fname in FINETUNED_BOOT_MODEL_FILENAMES {
+            let cand = dir.join(fname);
+            match std::fs::symlink_metadata(&cand) {
+                Ok(_) => return validate_custom_boot_gemma3_gguf(&cand).map(Some),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("inspecting staged boot model `{}`", cand.display())
+                    });
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Resolve an explicit `SELFWARE_BOOT_MODEL` GGUF path override (failing closed
+/// when invalid/missing/symlink and not a cohort model ID) or a locally staged
+/// fine-tuned FunctionGemma GGUF. Returns `Ok(None)` so baseline fallback
+/// (`MODEL_SHA256` / `MODEL_SIZE_BYTES`) proceeds unchanged.
+pub fn resolve_boot_assistant_override_or_staged(
+    boot_dir: &Path,
+    env_override: Option<&str>,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    allow_repo_staged_fallback: bool,
+) -> Result<Option<PathBuf>> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim();
+        if is_explicit_custom_boot_gguf_override(trimmed) {
+            return validate_custom_boot_gemma3_gguf(Path::new(trimmed)).map(Some);
+        }
+    }
+    resolve_staged_finetuned_boot_model(boot_dir, exe_dir, cwd, allow_repo_staged_fallback)
+}
+
 /// Pure `PATH` lookup for `llama-server` / `llama-server.exe` that works on
 /// both Windows and Unix without shelling out to `which`.
 pub fn find_llama_server_in_path(path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
@@ -817,6 +987,29 @@ pub const LLAMA_INSTALL_HINT: &str = "llama-server not found. Use the bundled re
 /// Ensure a specific [`BootModelSpec`] exists (either pre-bundled next to the
 /// executable or under `dir`) and passes integrity verification.
 pub async fn ensure_model_spec(dir: &Path, spec: &BootModelSpec) -> Result<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let env_override = std::env::var("SELFWARE_BOOT_MODEL").ok();
+    if spec.id == SHIPPED_BOOT_MODEL_ID {
+        let cwd = std::env::current_dir().ok();
+        let allow_repo_fallback = is_default_boot_dir_without_env_override(dir);
+        if let Some(resolved) = resolve_boot_assistant_override_or_staged(
+            dir,
+            env_override.as_deref(),
+            exe_dir.as_deref(),
+            cwd.as_deref(),
+            allow_repo_fallback,
+        )? {
+            return Ok(resolved);
+        }
+        if allow_repo_fallback {
+            if let Some(manifest_staged) = resolve_manifest_staged_finetuned_boot_model()? {
+                return Ok(manifest_staged);
+            }
+        }
+    }
+
     let path = dir.join(spec.file_name);
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
         if meta.file_type().is_file() && verify_model_file_spec(&path, spec)? {
@@ -830,10 +1023,6 @@ pub async fn ensure_model_spec(dir: &Path, spec: &BootModelSpec) -> Result<PathB
         }
         std::fs::remove_file(&path)?;
     }
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let env_override = std::env::var("SELFWARE_BOOT_MODEL").ok();
     if let Some(bundled) = bundled_model_candidates(exe_dir.as_deref(), env_override.as_deref())
         .into_iter()
         .find(|candidate| verify_model_file_spec(candidate, spec).unwrap_or(false))
@@ -872,6 +1061,27 @@ pub fn shipped_boot_model_spec() -> &'static BootModelSpec {
 /// has an instant `< 500 MiB` RAM support assistant to inspect hardware readiness
 /// and choose their next model (`LFM3-1.7B-GSQ` 64k/128k/256k or remote endpoints).
 pub async fn ensure_model(dir: &Path) -> Result<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+    let env_override = std::env::var("SELFWARE_BOOT_MODEL").ok();
+    let allow_repo_fallback = is_default_boot_dir_without_env_override(dir);
+    if let Some(resolved) = resolve_boot_assistant_override_or_staged(
+        dir,
+        env_override.as_deref(),
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+        allow_repo_fallback,
+    )? {
+        return Ok(resolved);
+    }
+    if allow_repo_fallback {
+        if let Some(manifest_staged) = resolve_manifest_staged_finetuned_boot_model()? {
+            return Ok(manifest_staged);
+        }
+    }
+
     let path = model_path_in(dir);
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
         if meta.file_type().is_file() && verify_model_file(&path)? {
@@ -1106,15 +1316,7 @@ async fn download_model_spec(dir: &Path, dest: &Path, spec: &BootModelSpec) -> R
             format_download_preflight_banner(spec, dest, &readiness)
         );
     }
-    if readiness.disk_measured && !readiness.disk_ok {
-        bail!(
-            "insufficient disk space in {} to download {} (need {} MiB including temporary buffer, available {} MiB) — free disk space or set SELFWARE_BOOT_MODEL to an existing GGUF path",
-            dir.display(),
-            spec.file_name,
-            readiness.required_disk_mb,
-            readiness.available_disk_mb
-        );
-    }
+    validate_download_disk_preflight(spec, dir, &readiness)?;
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(60))
@@ -1490,6 +1692,96 @@ pub fn evaluate_model_resource_readiness(
     )
 }
 
+/// Pure check enforcing [`GUIDE_MIN_FREE_DISK_RESERVE_MB`] (`4,096 MiB`)
+/// post-download free disk reserve for uncached GGUF downloads and `64 MiB`
+/// scratch disk for already-cached GGUF files (always failing closed when
+/// `disk_measured` is false).
+pub fn check_download_disk_reserve_with_measurement(
+    spec: &BootModelSpec,
+    cached_on_disk: bool,
+    avail_disk_mb: u64,
+    disk_measured: bool,
+) -> Result<()> {
+    let model_mb = spec.size_bytes.div_ceil(1024 * 1024);
+    if !disk_measured {
+        bail!(
+            "Disk space guard: cannot verify disk reserve for `{}` ({} MiB) because free disk space is unmeasured (requires {} MiB free reserve).",
+            spec.id,
+            model_mb,
+            if cached_on_disk {
+                64
+            } else {
+                GUIDE_MIN_FREE_DISK_RESERVE_MB
+            }
+        );
+    }
+    if cached_on_disk {
+        if avail_disk_mb < 64 {
+            bail!(
+                "Disk space guard: cached model `{}` requires at least 64 MiB free scratch disk space (available {} MiB).",
+                spec.id,
+                avail_disk_mb
+            );
+        }
+        return Ok(());
+    }
+    let required_free_mb = model_mb.saturating_add(GUIDE_MIN_FREE_DISK_RESERVE_MB);
+    if avail_disk_mb < required_free_mb {
+        bail!(
+            "Disk space guard: downloading `{}` ({} MiB) requires keeping at least {} MiB ({:.1} GiB) free reserve (need {} MiB total free, available {} MiB). Run `selfware guide --clean unused` first.",
+            spec.id,
+            model_mb,
+            GUIDE_MIN_FREE_DISK_RESERVE_MB,
+            GUIDE_MIN_FREE_DISK_RESERVE_MB as f64 / 1024.0,
+            required_free_mb,
+            avail_disk_mb
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_download_disk_preflight(
+    spec: &BootModelSpec,
+    dir: &Path,
+    readiness: &ModelResourceReadiness,
+) -> Result<()> {
+    if !readiness.disk_measured {
+        bail!(
+            "cannot download {} into {}: free disk space is unmeasured (need at least {} MiB verified free space) — verify mount accessibility or set SELFWARE_BOOT_MODEL to an existing GGUF path",
+            spec.file_name,
+            dir.display(),
+            readiness.required_disk_mb
+        );
+    }
+    if !readiness.disk_ok {
+        bail!(
+            "insufficient disk space in {} to download {} (need {} MiB including temporary buffer, available {} MiB) — free disk space or set SELFWARE_BOOT_MODEL to an existing GGUF path",
+            dir.display(),
+            spec.file_name,
+            readiness.required_disk_mb,
+            readiness.available_disk_mb
+        );
+    }
+    if spec.id != SHIPPED_BOOT_MODEL_ID {
+        check_download_disk_reserve_with_measurement(
+            spec,
+            false,
+            readiness.available_disk_mb,
+            readiness.disk_measured,
+        )?;
+    }
+    Ok(())
+}
+
+/// Enforce [`GUIDE_MIN_FREE_DISK_RESERVE_MB`] for `spec` in `dir` before
+/// triggering a download (no-op if the verified GGUF is already cached).
+pub fn ensure_download_disk_reserve(spec: &BootModelSpec, dir: &Path) -> Result<()> {
+    let dest = dir.join(spec.file_name);
+    let cached_on_disk = verify_model_file_spec(&dest, spec).unwrap_or(false);
+    let (avail_disk_mb, disk_measured) = detect_available_disk_measured(dir);
+    check_download_disk_reserve_with_measurement(spec, cached_on_disk, avail_disk_mb, disk_measured)
+}
+
 /// Pure evaluation of RAM + disk readiness with explicit `ram_measured` and
 /// `disk_measured` flags so callers can distinguish `0 MiB free on a full disk`
 /// from `mount point unmeasured`.
@@ -1827,8 +2119,7 @@ pub fn build_server_args_with_context(
     port: u16,
     ctx_size: usize,
 ) -> Vec<String> {
-    let effective_ctx = ctx_size.max(2048);
-    let kv_type = if effective_ctx > LFM3_CTX_128K {
+    let kv_type = if ctx_size > LFM3_CTX_128K {
         "q4_0"
     } else {
         "q8_0"
@@ -1848,7 +2139,7 @@ pub fn build_server_args_with_context(
         "-fa".into(),
         "on".into(),
         "-c".into(),
-        effective_ctx.to_string(),
+        ctx_size.to_string(),
         "-ctk".into(),
         kv_type.into(),
         "-ctv".into(),
@@ -1964,32 +2255,21 @@ pub(crate) fn is_native_engine_health(v: &serde_json::Value) -> bool {
 }
 
 /// Return `true` when a single `/v1/models` `data` entry carries genuine
-/// `llama-server` or `selfware-rust-native` engine metadata rather than a
-/// bare flag-less placeholder catalog item (`{"id":"..."}`).
+/// Return `true` when a single `/v1/models` `data` entry carries genuine
+/// `llama-server` or `selfware-rust-native` engine ownership (`owned_by`)
+/// rather than a bare or meta-only placeholder catalog item.
 pub(crate) fn has_llama_model_entry_proof(item: &serde_json::Value) -> bool {
     if is_stub_json_value(item) {
         return false;
     }
-    let has_engine_owner = item
-        .get("owned_by")
+    item.get("owned_by")
         .and_then(|s| s.as_str())
         .map(str::trim)
         .is_some_and(|owner| {
             owner.eq_ignore_ascii_case("llamacpp")
                 || owner.eq_ignore_ascii_case("llama.cpp")
                 || owner.eq_ignore_ascii_case(crate::engine::native_server::NATIVE_ENGINE_LABEL)
-        });
-    let has_llama_meta = item
-        .get("meta")
-        .and_then(|m| m.as_object())
-        .is_some_and(|meta| {
-            meta.contains_key("n_ctx_train")
-                || meta.contains_key("n_ctx")
-                || meta.contains_key("vocab_type")
-                || meta.contains_key("n_vocab")
-                || meta.contains_key("n_params")
-        });
-    has_engine_owner || has_llama_meta
+        })
 }
 
 fn model_id_matches_boot_expectation(
@@ -2082,17 +2362,21 @@ async fn verify_boot_server_ready(
         return false;
     }
 
-    // Both `/health` and `/v1/models` must succeed: require genuine llama/native
-    // engine telemetry (from `/health` or the matching `/v1/models` entry) AND a
-    // non-stub model ID matching the expected boot model (and agreeing with
-    // `health.model` when present).
+    // Both `/health` and `/v1/models` must succeed: when `health.model` is
+    // present, it must agree with the accepted row and either `/health` or the
+    // row must carry llama/native engine proof; when `health.model` is absent,
+    // slot telemetry alone is insufficient and the accepted `/v1/models` row
+    // must itself carry `has_llama_model_entry_proof`.
     entries.iter().any(|&(id, entry_proof)| {
-        (health_engine_proof || entry_proof)
-            && model_id_matches_boot_expectation(id, expected_model, is_native_engine)
-            && health_model.is_none_or(|hm| {
-                hm.eq_ignore_ascii_case(id)
-                    || model_id_matches_boot_expectation(hm, Some(id), is_native_engine)
-            })
+        model_id_matches_boot_expectation(id, expected_model, is_native_engine)
+            && match health_model {
+                Some(hm) => {
+                    (health_engine_proof || entry_proof)
+                        && (hm.eq_ignore_ascii_case(id)
+                            || model_id_matches_boot_expectation(hm, Some(id), is_native_engine))
+                }
+                None => entry_proof,
+            }
     })
 }
 
@@ -3058,7 +3342,7 @@ pub fn recommended_compressed_kv_for_model(
         || lower.contains("boot-assistant")
         || lower.contains("functiongemma")
     {
-        KvPrecision::RotatedQ4K2V
+        KvPrecision::GsqQ4_0
     } else if lower.starts_with("lfm3") && lower.contains("slq") {
         if ctx_size >= LFM3_CTX_256K {
             KvPrecision::RotatedQ4K2V
@@ -3108,7 +3392,7 @@ pub fn adaptive_compressed_context_for_spec(
     }
 
     match spec.id {
-        "boot-assistant" => (FUNCTIONGEMMA_CTX_32K, KvPrecision::RotatedQ4K2V),
+        "boot-assistant" => (FUNCTIONGEMMA_CTX_32K, KvPrecision::GsqQ4_0),
         "lfm3-1.7b-gsq-1gb" => {
             if usable_ram_mb >= 2_040 {
                 (LFM3_CTX_256K, KvPrecision::RotatedQ2_0)
@@ -3217,6 +3501,35 @@ pub(crate) fn should_use_in_process_rust_boot(
     true
 }
 
+/// Return `true` when `alias` names the single-head MQA FunctionGemma 270M
+/// router (`boot-assistant` / `functiongemma*`), where `None` KV override lets
+/// `resolve_auto_kv_plan_with_provenance` choose `Q8_0` when RAM fits (avoiding
+/// 2-bit V logit drift) and `RotatedQ4_0` on tight RAM.
+pub(crate) fn is_functiongemma_router_alias(alias: &str) -> bool {
+    let lower = alias.trim().to_ascii_lowercase();
+    lower == "boot-assistant" || lower.contains("boot-assistant") || lower.contains("functiongemma")
+}
+
+/// Resolve the KV cache precision override for `spawn_native_boot_server_with_options`.
+pub(crate) fn resolve_boot_kv_override(
+    alias: &str,
+    effective_ctx: usize,
+    explicit_kv: Option<crate::engine::KvPrecision>,
+    env_kv: Option<&str>,
+) -> Option<crate::engine::KvPrecision> {
+    if let Some(kv) = explicit_kv {
+        return Some(kv);
+    }
+    if let Some(raw) = env_kv.map(str::trim).filter(|s| !s.is_empty()) {
+        return resolve_kv_precision_override_from(|_| Some(raw.to_string()));
+    }
+    if is_functiongemma_router_alias(alias) {
+        None
+    } else {
+        Some(recommended_compressed_kv_for_model(alias, effective_ctx))
+    }
+}
+
 /// Load a natively supported GGUF model in-process (on a blocking thread so the
 /// Tokio reactor stays responsive) and launch Selfware's pure-Rust OpenAI HTTP
 /// server on `127.0.0.1:<target_port>`, recording `EngineKind::InProcessRust`.
@@ -3238,18 +3551,61 @@ pub(crate) async fn spawn_native_boot_server_with_provenance(
     effective_ctx: usize,
     context_explicit: bool,
 ) -> Result<String> {
+    spawn_native_boot_server_with_options(
+        model_path,
+        alias,
+        target_port,
+        effective_ctx,
+        context_explicit,
+        None,
+        None,
+    )
+    .await
+}
+
+struct ScopedEngineDeviceGuard {
+    previous: Option<std::ffi::OsString>,
+}
+
+impl ScopedEngineDeviceGuard {
+    fn set(pref: crate::engine::ComputeDevicePreference) -> Self {
+        let previous = std::env::var_os("SELFWARE_ENGINE_DEVICE");
+        std::env::set_var("SELFWARE_ENGINE_DEVICE", pref.to_string());
+        Self { previous }
+    }
+}
+
+impl Drop for ScopedEngineDeviceGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(val) => std::env::set_var("SELFWARE_ENGINE_DEVICE", val),
+            None => std::env::remove_var("SELFWARE_ENGINE_DEVICE"),
+        }
+    }
+}
+
+pub(crate) async fn spawn_native_boot_server_with_options(
+    model_path: &Path,
+    alias: &str,
+    target_port: u16,
+    effective_ctx: usize,
+    context_explicit: bool,
+    explicit_kv: Option<crate::engine::KvPrecision>,
+    explicit_device: Option<crate::engine::ComputeDevicePreference>,
+) -> Result<String> {
     shutdown_native_boot_server_async().await;
     let path_owned = model_path.to_path_buf();
-    let kv_override = match std::env::var("SELFWARE_KV_PRECISION")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => resolve_kv_precision_override_from(|_| Some(raw.clone())),
-        None => Some(recommended_compressed_kv_for_model(alias, effective_ctx)),
-    };
+    let env_kv = std::env::var("SELFWARE_KV_PRECISION").ok();
+    let kv_override =
+        resolve_boot_kv_override(alias, effective_ctx, explicit_kv, env_kv.as_deref());
     let server_config = resolve_native_boot_server_config_from(|k| std::env::var(k).ok());
     let engine = tokio::task::spawn_blocking(move || -> Result<Box<dyn crate::engine::NativeCausalModel>> {
+        let _dev_lock = explicit_device.map(|_| {
+            ENGINE_DEVICE_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
+        let _dev_guard = explicit_device.map(ScopedEngineDeviceGuard::set);
         let pf = crate::engine::inspect_gguf_file(&path_owned)?;
         match pf.architecture.trim().to_ascii_lowercase().as_str() {
             "gemma3" => Ok(Box::new(crate::engine::NativeGemma3Engine::load_with_kv_opts(
@@ -3367,6 +3723,9 @@ pub async fn ensure_background_boot_server_for_model_with_context_provenance(
     ctx_size: Option<usize>,
     context_explicit: bool,
 ) -> Result<String> {
+    if ctx_size == Some(0) {
+        bail!("requested boot server context_length must be > 0 (got 0)");
+    }
     let target_ctx = resolve_boot_model_context(model_id, ctx_size);
     let requested_alias = model_id.map(str::trim).filter(|s| !s.is_empty());
     let force_native = env_flag_enabled("SELFWARE_NATIVE_ENGINE");
@@ -3432,18 +3791,52 @@ pub async fn ensure_background_boot_server_for_model_with_context_provenance(
     }
 
     let native_result: Result<(String, crate::engine::EngineKind)> = async {
-        let (model_path, spec_id) = if let Some(spec) = model_id.and_then(find_boot_model_spec) {
+        let env_boot_model = std::env::var("SELFWARE_BOOT_MODEL").ok();
+        let env_is_explicit_gguf = env_boot_model
+            .as_deref()
+            .is_some_and(is_explicit_custom_boot_gguf_override);
+        let effective_spec = model_id.and_then(find_boot_model_spec).or_else(|| {
+            if env_is_explicit_gguf {
+                None
+            } else {
+                env_boot_model.as_deref().and_then(find_boot_model_spec)
+            }
+        });
+        let (model_path, spec_id) = if let Some(spec) = effective_spec {
             (ensure_model_spec(&boot_dir(), spec).await?, spec.id)
-        } else if let Some(bundled) = find_bundled_model() {
-            let id = verify_any_boot_model_file(&bundled)
-                .ok()
-                .flatten()
-                .map(|s| s.id)
-                .unwrap_or(SERVER_ALIAS);
-            (bundled, id)
         } else {
-            let spec = shipped_boot_model_spec();
-            (ensure_model_spec(&boot_dir(), spec).await?, spec.id)
+            let boot_cache_dir = boot_dir();
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf));
+            let cwd = std::env::current_dir().ok();
+            let allow_repo_fallback = is_default_boot_dir_without_env_override(&boot_cache_dir);
+            let staged_or_override = match resolve_boot_assistant_override_or_staged(
+                &boot_cache_dir,
+                env_boot_model.as_deref(),
+                exe_dir.as_deref(),
+                cwd.as_deref(),
+                allow_repo_fallback,
+            )? {
+                Some(path) => Some(path),
+                None if allow_repo_fallback && !env_is_explicit_gguf => {
+                    resolve_manifest_staged_finetuned_boot_model()?
+                }
+                None => None,
+            };
+            if let Some(resolved) = staged_or_override {
+                (resolved, SHIPPED_BOOT_MODEL_ID)
+            } else if let Some(bundled) = find_bundled_model() {
+                let id = verify_any_boot_model_file(&bundled)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.id)
+                    .unwrap_or(SERVER_ALIAS);
+                (bundled, id)
+            } else {
+                let spec = shipped_boot_model_spec();
+                (ensure_model_spec(&boot_cache_dir, spec).await?, spec.id)
+            }
         };
         let alias = requested_alias.unwrap_or(spec_id);
         let effective_ctx = resolve_boot_model_context(Some(alias), ctx_size);
@@ -3487,8 +3880,8 @@ pub async fn ensure_background_boot_server_for_model_with_context_provenance(
         // and preserves GPU env vars safely).
         let is_tier3_or_tier4 =
             spec_id == BONSAI_27B_MODEL_ID || spec_id == INKLING_2_MINI_MODEL_ID;
+        let hw = crate::engine::probe_hardware();
         let (server_bin, server_args, extra_env, engine_kind) = if is_tier3_or_tier4 {
-            let hw = crate::engine::probe_hardware();
             let preflight = Some(crate::engine::inspect_gguf_file(&model_path)?);
             let plan = crate::engine::plan_cohort_execution(
                 alias,
@@ -3499,6 +3892,24 @@ pub async fn ensure_background_boot_server_for_model_with_context_provenance(
                 preflight.as_ref(),
                 false,
             )?;
+            let plan_arg_ctx =
+                extract_launched_context_from_args(Path::new("llama-server"), &plan.server_args)?;
+            let fit_ctx = plan_arg_ctx
+                .unwrap_or(plan.context_length)
+                .max(plan.context_length)
+                .max(effective_ctx);
+            validate_external_llama_server_ram_fit_for_hardware(
+                &hw,
+                alias,
+                preflight.as_ref(),
+                fit_ctx,
+                plan.gpu_layers > 0,
+            )?;
+            if fit_ctx > effective_ctx {
+                bail!(
+                    "planned context window ({fit_ctx}) for `{alias}` exceeds requested context_length ({effective_ctx})"
+                );
+            }
             let bin_res = if let Some(pack) = plan.runtime_pack.as_ref() {
                 crate::engine::ensure_runtime_pack(&boot_dir(), pack).await
             } else {
@@ -3532,6 +3943,23 @@ pub async fn ensure_background_boot_server_for_model_with_context_provenance(
             };
             (bin, plan.server_args, plan.extra_env, kind)
         } else {
+            let preflight = crate::engine::inspect_gguf_file(&model_path).ok();
+            let args =
+                build_server_args_with_context(&model_path, alias, target_port, effective_ctx);
+            let arg_ctx = extract_launched_context_from_args(Path::new("llama-server"), &args)?;
+            let fit_ctx = arg_ctx.unwrap_or(effective_ctx).max(effective_ctx);
+            validate_external_llama_server_ram_fit_for_hardware(
+                &hw,
+                alias,
+                preflight.as_ref(),
+                fit_ctx,
+                false,
+            )?;
+            if fit_ctx > effective_ctx {
+                bail!(
+                    "server argv context window ({fit_ctx}) for `{alias}` exceeds requested context_length ({effective_ctx})"
+                );
+            }
             let bin = match ensure_llama_server(&boot_dir()).await {
                 Ok(bin) => bin,
                 Err(_) if arch_supported => {
@@ -3547,8 +3975,6 @@ pub async fn ensure_background_boot_server_for_model_with_context_provenance(
                 }
                 Err(err) => return Err(err),
             };
-            let args =
-                build_server_args_with_context(&model_path, alias, target_port, effective_ctx);
             (
                 bin,
                 args,
@@ -3669,6 +4095,11 @@ pub async fn spawn_server_with_context(
     port: u16,
     ctx_size: usize,
 ) -> Result<LlamaServerGuard> {
+    if ctx_size == 0 {
+        bail!(
+            "cannot launch llama-server for `{alias}` with zero context window (`ctx_size == 0`)"
+        );
+    }
     let actual_port = if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
         port
     } else {
@@ -3738,6 +4169,239 @@ pub(crate) fn format_llama_server_early_exit_error(
     )
 }
 
+pub(crate) fn required_external_llama_ram_mb(
+    alias: &str,
+    ctx_size: usize,
+    preflight: Option<&crate::engine::GgufPreflight>,
+) -> u64 {
+    let lower = alias.trim().to_ascii_lowercase();
+    let is_bonsai = lower.contains("bonsai")
+        || lower.contains("ptq1")
+        || preflight.is_some_and(crate::engine::GgufPreflight::requires_prism_runtime);
+    let is_inkling = lower.contains("inkling")
+        || preflight.is_some_and(crate::engine::GgufPreflight::is_inkling2_loop);
+
+    let spec = find_boot_model_spec(alias);
+    let base_req_mb = spec
+        .map(|s| required_ram_mb_for_spec(s, ctx_size))
+        .unwrap_or_else(|| {
+            if is_inkling {
+                10_900
+            } else if is_bonsai {
+                7_600
+            } else {
+                520
+            }
+        });
+
+    let (calibrated_ctx_cap, extra_bytes_per_tok): (usize, u64) = match spec.map(|s| s.id) {
+        Some("boot-assistant") => (FUNCTIONGEMMA_CTX_32K, 9 * 1024),
+        Some("lfm3-1.7b-gsq-1gb" | "lfm3-1.7b-gsq-slq") => (LFM3_CTX_256K, 8 * 1024),
+        Some(id) if id == BONSAI_27B_MODEL_ID => (LFM3_CTX_64K, 32 * 1024),
+        Some(id) if id == INKLING_2_MINI_MODEL_ID => (INKLING_CTX_64K, 32 * 1024),
+        _ => (FUNCTIONGEMMA_CTX_32K, 16 * 1024),
+    };
+    let extra_ctx = ctx_size.saturating_sub(calibrated_ctx_cap) as u64;
+    let scaled_spec_mb = base_req_mb.saturating_add(
+        extra_ctx
+            .saturating_mul(extra_bytes_per_tok)
+            .div_ceil(1024 * 1024),
+    );
+
+    let kv_dtype = if is_bonsai {
+        if ctx_size > BONSAI_CTX_32K {
+            crate::engine::KvCacheDtype::Q4_0
+        } else if ctx_size > BONSAI_CTX_16K {
+            crate::engine::KvCacheDtype::Q8_0
+        } else {
+            crate::engine::KvCacheDtype::F16
+        }
+    } else if is_inkling {
+        if ctx_size > INKLING_CTX_64K {
+            crate::engine::KvCacheDtype::Q4_0
+        } else {
+            crate::engine::KvCacheDtype::Q8_0
+        }
+    } else if ctx_size > LFM3_CTX_128K {
+        crate::engine::KvCacheDtype::Q4_0
+    } else {
+        crate::engine::KvCacheDtype::Q8_0
+    };
+    let ubatch = if is_bonsai || is_inkling { 512 } else { 128 };
+    let swa_full = !is_inkling;
+    let pf_mb = preflight
+        .map(|pf| {
+            pf.estimate_memory_budget(ctx_size, kv_dtype, 1, swa_full, ubatch)
+                .total_mib()
+        })
+        .unwrap_or(0);
+
+    scaled_spec_mb.max(pf_mb)
+}
+
+pub(crate) fn validate_external_llama_server_ram_fit_for_hardware(
+    hw: &crate::engine::HardwareProfile,
+    alias: &str,
+    preflight: Option<&crate::engine::GgufPreflight>,
+    ctx_size: usize,
+    gpu_offload_planned: bool,
+) -> Result<()> {
+    if ctx_size == 0 {
+        bail!(
+            "cannot launch llama-server for `{alias}` with zero context window (`ctx_size == 0`)"
+        );
+    }
+    if !hw.ram_available_measured {
+        bail!(
+            "cannot launch llama-server for `{alias}` (ctx={ctx_size}): host available RAM could not be measured"
+        );
+    }
+    if hw.ram_available_mb == 0 {
+        bail!(
+            "insufficient RAM to launch llama-server for `{alias}` (ctx={ctx_size}): measured available host RAM is 0 MiB"
+        );
+    }
+
+    let required_mb = required_external_llama_ram_mb(alias, ctx_size, preflight);
+    let has_unified_gpu = hw.primary_gpu().is_some_and(|g| g.unified_memory);
+    if gpu_offload_planned && !has_unified_gpu && hw.can_offload_gpu_memory(required_mb) {
+        let lower = alias.trim().to_ascii_lowercase();
+        let host_ram_floor_mb = if lower.contains("inkling") {
+            2_048
+        } else if lower.contains("bonsai") || lower.contains("ptq1") {
+            1_536
+        } else {
+            520
+        };
+        if hw.ram_available_mb < host_ram_floor_mb {
+            bail!(
+                "insufficient host RAM headroom to launch GPU-offloaded llama-server for `{alias}` (ctx={ctx_size}): need at least {host_ram_floor_mb} MiB available host RAM, measured {} MiB",
+                hw.ram_available_mb
+            );
+        }
+        return Ok(());
+    }
+
+    if hw.ram_available_mb < required_mb {
+        bail!(
+            "insufficient measured available RAM to launch llama-server for `{alias}` at ctx={ctx_size}: requires {required_mb} MiB, measured {} MiB available",
+            hw.ram_available_mb
+        );
+    }
+    Ok(())
+}
+
+fn extract_llama_args_model_and_gpu_offload(args: &[String]) -> (Option<PathBuf>, bool) {
+    let mut model_path = None;
+    let mut gpu_offload = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if let Some(val) = tok
+            .strip_prefix("-m=")
+            .or_else(|| tok.strip_prefix("--model="))
+        {
+            model_path = Some(PathBuf::from(val));
+            i += 1;
+            continue;
+        }
+        if let Some(val) = tok
+            .strip_prefix("-ngl=")
+            .or_else(|| tok.strip_prefix("--n-gpu-layers="))
+        {
+            gpu_offload = val.trim().parse::<u32>().is_ok_and(|n| n > 0);
+            i += 1;
+            continue;
+        }
+        match tok {
+            "-m" | "--model" | "--native" => {
+                if let Some(val) = args.get(i + 1) {
+                    model_path = Some(PathBuf::from(val));
+                    i += 2;
+                    continue;
+                }
+            }
+            "-ngl" | "--n-gpu-layers" => {
+                if let Some(val) = args.get(i + 1) {
+                    gpu_offload = val.trim().parse::<u32>().is_ok_and(|n| n > 0);
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (model_path, gpu_offload)
+}
+
+fn is_posix_shell_binary(binary: &Path) -> bool {
+    binary
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| {
+            matches!(
+                stem.to_ascii_lowercase().as_str(),
+                "sh" | "bash" | "zsh" | "dash" | "ksh"
+            )
+        })
+}
+
+pub(crate) fn extract_launched_context_from_args(
+    binary: &Path,
+    args: &[String],
+) -> Result<Option<usize>> {
+    let mut max_arg_ctx: Option<usize> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let token = args[i].as_str();
+        let (flag, inline_val) = if let Some(val) = token.strip_prefix("-c=") {
+            ("-c", Some(val))
+        } else if let Some(val) = token.strip_prefix("--ctx-size=") {
+            ("--ctx-size", Some(val))
+        } else if let Some(val) = token.strip_prefix("--max-context=") {
+            ("--max-context", Some(val))
+        } else if matches!(token, "-c" | "--ctx-size" | "--max-context") {
+            (token, None)
+        } else {
+            i += 1;
+            continue;
+        };
+
+        let val = if let Some(v) = inline_val {
+            i += 1;
+            v
+        } else {
+            let Some(next_val) = args.get(i + 1).map(String::as_str) else {
+                bail!("server launch argument `{flag}` is missing a context window value");
+            };
+            if i == 0
+                && flag == "-c"
+                && is_posix_shell_binary(binary)
+                && next_val.contains(char::is_whitespace)
+            {
+                i += 2;
+                continue;
+            }
+            i += 2;
+            next_val
+        };
+
+        let parsed = val.trim().parse::<usize>().map_err(|_| {
+            anyhow::anyhow!(
+                "invalid context window `{val}` for `{flag}` in server launch arguments"
+            )
+        })?;
+        if parsed == 0 {
+            bail!(
+                "cannot launch llama-server with zero context window (`{flag} 0`, `ctx_size == 0`)"
+            );
+        }
+        max_arg_ctx = Some(max_arg_ctx.map_or(parsed, |prev| prev.max(parsed)));
+    }
+    Ok(max_arg_ctx)
+}
+
 pub(crate) async fn spawn_server_with_args_and_provenance(
     binary: &Path,
     alias: &str,
@@ -3747,7 +4411,58 @@ pub(crate) async fn spawn_server_with_args_and_provenance(
     args: &[String],
     extra_env: &[(String, String)],
 ) -> Result<LlamaServerGuard> {
+    let hw = crate::engine::probe_hardware();
+    spawn_server_with_args_and_provenance_with_hardware(
+        binary,
+        alias,
+        actual_port,
+        ctx_size,
+        context_explicit,
+        args,
+        extra_env,
+        &hw,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn spawn_server_with_args_and_provenance_with_hardware(
+    binary: &Path,
+    alias: &str,
+    actual_port: u16,
+    ctx_size: usize,
+    context_explicit: bool,
+    args: &[String],
+    extra_env: &[(String, String)],
+    hw: &crate::engine::HardwareProfile,
+) -> Result<LlamaServerGuard> {
     use crate::safety::process_env::SanitizedEnvExt;
+
+    let (arg_model_path, gpu_offload_planned) = extract_llama_args_model_and_gpu_offload(args);
+    let arg_ctx = extract_launched_context_from_args(binary, args)?;
+    if ctx_size == 0 {
+        bail!(
+            "cannot launch llama-server for `{alias}` with zero context window (`ctx_size == 0`)"
+        );
+    }
+    let launched_ctx = arg_ctx.unwrap_or(ctx_size).max(ctx_size);
+    let preflight = arg_model_path
+        .as_deref()
+        .and_then(|p| crate::engine::inspect_gguf_file(p).ok());
+    validate_external_llama_server_ram_fit_for_hardware(
+        hw,
+        alias,
+        preflight.as_ref(),
+        launched_ctx,
+        gpu_offload_planned,
+    )?;
+    if let Some(ac) = arg_ctx {
+        if ac > ctx_size {
+            bail!(
+                "cannot launch llama-server for `{alias}`: argv context window ({ac}) exceeds fit-checked `ctx_size` ({ctx_size})"
+            );
+        }
+    }
 
     let log_dir = boot_dir();
     let _ = std::fs::create_dir_all(&log_dir);
@@ -3801,6 +4516,19 @@ pub(crate) async fn spawn_server_with_args_and_provenance(
                     actual_port
                 );
             };
+            if live_ctx > launched_ctx {
+                if let Err(err) = validate_external_llama_server_ram_fit_for_hardware(
+                    hw,
+                    alias,
+                    preflight.as_ref(),
+                    live_ctx,
+                    gpu_offload_planned,
+                ) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err);
+                }
+            }
             if live_ctx < ctx_size {
                 if context_explicit {
                     let _ = child.kill();
@@ -3849,3 +4577,235 @@ pub(crate) async fn spawn_server_with_args_and_provenance(
 #[cfg(test)]
 #[path = "../../tests/unit/boot/model_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod finetuned_boot_model_tests {
+    use super::*;
+
+    fn write_test_gguf(path: &Path, arch: &str, tensor_count: u64) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&tensor_count.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes()); // kv_count = 1
+        let key = b"general.architecture";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING = 8
+        buf.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+        buf.extend_from_slice(arch.as_bytes());
+        for i in 0..tensor_count {
+            let tname = format!("t.{i}");
+            buf.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+            buf.extend_from_slice(tname.as_bytes());
+            buf.extend_from_slice(&1u32.to_le_bytes()); // n_dims = 1
+            buf.extend_from_slice(&1u64.to_le_bytes()); // dim[0] = 1
+            buf.extend_from_slice(&0u32.to_le_bytes()); // GGML_TYPE_F32 = 0
+            buf.extend_from_slice(&(i * 4).to_le_bytes()); // offset
+        }
+        if tensor_count > 0 {
+            let rem = buf.len() % 32;
+            if rem != 0 {
+                buf.resize(buf.len() + (32 - rem), 0);
+            }
+            buf.resize(buf.len() + (tensor_count as usize) * 4, 0);
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn custom_boot_gemma3_gguf_validation_accepts_valid_and_rejects_bad_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let valid_fg = tmp.path().join("custom-rlvr-q8_0.gguf");
+        write_test_gguf(&valid_fg, "gemma3", 1);
+        assert_eq!(
+            validate_custom_boot_gemma3_gguf(&valid_fg).unwrap(),
+            valid_fg
+        );
+
+        let zero_tensors = tmp.path().join("zero-tensors.gguf");
+        write_test_gguf(&zero_tensors, "gemma3", 0);
+        assert!(validate_custom_boot_gemma3_gguf(&zero_tensors).is_err());
+
+        let wrong_arch = tmp.path().join("wrong-llama.gguf");
+        write_test_gguf(&wrong_arch, "llama", 1);
+        assert!(validate_custom_boot_gemma3_gguf(&wrong_arch).is_err());
+
+        let missing = tmp.path().join("does-not-exist.gguf");
+        assert!(validate_custom_boot_gemma3_gguf(&missing).is_err());
+
+        #[cfg(unix)]
+        {
+            let link_path = tmp.path().join("symlinked-fg.gguf");
+            std::os::unix::fs::symlink(&valid_fg, &link_path).unwrap();
+            assert!(
+                validate_custom_boot_gemma3_gguf(&link_path).is_err(),
+                "symlinks must be rejected fail-closed"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_override_and_staged_finetuned_discovery_vs_baseline_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let boot_dir = tmp.path().join("boot");
+        let exe_dir = tmp.path().join("bin");
+        let cwd_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&cwd_dir).unwrap();
+
+        // Empty boot_dir without repo fallback returns Ok(None) -> baseline fallback
+        assert_eq!(
+            resolve_boot_assistant_override_or_staged(
+                &boot_dir,
+                None,
+                Some(&exe_dir),
+                Some(&cwd_dir),
+                false,
+            )
+            .unwrap(),
+            None
+        );
+
+        // Cohort model ID in env override does not trigger path error or override
+        assert_eq!(
+            resolve_boot_assistant_override_or_staged(
+                &boot_dir,
+                Some("lfm3-1.7b-gsq-1gb"),
+                Some(&exe_dir),
+                Some(&cwd_dir),
+                false,
+            )
+            .unwrap(),
+            None
+        );
+
+        // Invalid custom GGUF path in env override fails closed (Err)
+        let missing_override = tmp.path().join("missing-override.gguf");
+        assert!(resolve_boot_assistant_override_or_staged(
+            &boot_dir,
+            Some(&missing_override.to_string_lossy()),
+            Some(&exe_dir),
+            Some(&cwd_dir),
+            false,
+        )
+        .is_err());
+
+        // Valid custom GGUF path in env override resolves directly
+        let custom_gguf = tmp.path().join("explicit-custom.gguf");
+        write_test_gguf(&custom_gguf, "functiongemma", 1);
+        assert_eq!(
+            resolve_boot_assistant_override_or_staged(
+                &boot_dir,
+                Some(&custom_gguf.to_string_lossy()),
+                Some(&exe_dir),
+                Some(&cwd_dir),
+                false,
+            )
+            .unwrap(),
+            Some(custom_gguf)
+        );
+
+        // Repo staged fallback discovers models/boot-assistant-ft/ only when allowed
+        let repo_ft = cwd_dir
+            .join(FINETUNED_BOOT_MODEL_SUBDIR)
+            .join(FINETUNED_BOOT_MODEL_FILENAMES[0]);
+        write_test_gguf(&repo_ft, "gemma3", 1);
+        assert_eq!(
+            resolve_staged_finetuned_boot_model(&boot_dir, Some(&exe_dir), Some(&cwd_dir), false)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_staged_finetuned_boot_model(&boot_dir, Some(&exe_dir), Some(&cwd_dir), true)
+                .unwrap(),
+            Some(repo_ft)
+        );
+
+        // Boot dir staged FT takes precedence over repo staged, and rlvr-q8_0 beats sft-q8_0
+        let boot_sft = boot_dir.join(FINETUNED_BOOT_MODEL_FILENAMES[2]);
+        write_test_gguf(&boot_sft, "gemma3", 1);
+        assert_eq!(
+            resolve_staged_finetuned_boot_model(&boot_dir, Some(&exe_dir), Some(&cwd_dir), true)
+                .unwrap(),
+            Some(boot_sft)
+        );
+
+        let boot_rlvr = boot_dir.join(FINETUNED_BOOT_MODEL_FILENAMES[0]);
+        write_test_gguf(&boot_rlvr, "gemma3", 1);
+        assert_eq!(
+            resolve_staged_finetuned_boot_model(&boot_dir, Some(&exe_dir), Some(&cwd_dir), true)
+                .unwrap(),
+            Some(boot_rlvr)
+        );
+    }
+
+    #[test]
+    fn exe_dir_ancestor_discovery_respects_allow_flag_and_gguf_filename_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let boot_dir = tmp.path().join("empty_boot");
+        let repo_root = tmp.path().join("repo");
+        let nested_exe_dir = repo_root.join("target").join("debug");
+        let outside_cwd = tmp.path().join("outside_tmp");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        std::fs::create_dir_all(&nested_exe_dir).unwrap();
+        std::fs::create_dir_all(&outside_cwd).unwrap();
+
+        let staged_rlvr = repo_root
+            .join(FINETUNED_BOOT_MODEL_SUBDIR)
+            .join(FINETUNED_BOOT_MODEL_FILENAMES[0]);
+        write_test_gguf(&staged_rlvr, "gemma3", 1);
+
+        // 1. When allow_repo_staged_fallback == true, target/debug -> repo_root discovers staged GGUF
+        //    even when cwd is completely outside the repository.
+        assert_eq!(
+            resolve_staged_finetuned_boot_model(
+                &boot_dir,
+                Some(&nested_exe_dir),
+                Some(&outside_cwd),
+                true,
+            )
+            .unwrap(),
+            Some(staged_rlvr)
+        );
+
+        // 2. When allow_repo_staged_fallback == false (SELFWARE_BOOT_DIR overridden), ancestor
+        //    discovery MUST NOT leak repo-staged models.
+        assert_eq!(
+            resolve_staged_finetuned_boot_model(
+                &boot_dir,
+                Some(&nested_exe_dir),
+                Some(&outside_cwd),
+                false,
+            )
+            .unwrap(),
+            None
+        );
+
+        // 3. Explicit .gguf filename starting with `functiongemma` (not an exact BOOT_MODELS file_name)
+        //    must NOT be swallowed by find_boot_model_spec's `starts_with("functiongemma")` rule.
+        let sft_filename = "functiongemma-270m-boot-sft-q8_0.gguf";
+        assert!(is_explicit_custom_boot_gguf_override(sft_filename));
+        assert!(!is_explicit_custom_boot_gguf_override("boot-assistant"));
+        assert!(!is_explicit_custom_boot_gguf_override("lfm3-1.7b-gsq-1gb"));
+        assert!(!is_explicit_custom_boot_gguf_override(
+            shipped_boot_model_spec().file_name
+        ));
+
+        let missing_rel = resolve_boot_assistant_override_or_staged(
+            &boot_dir,
+            Some(sft_filename),
+            Some(&nested_exe_dir),
+            Some(&outside_cwd),
+            true,
+        );
+        assert!(
+            missing_rel.is_err(),
+            "missing relative custom .gguf override must fail closed instead of falling back"
+        );
+    }
+}

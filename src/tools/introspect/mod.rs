@@ -82,6 +82,10 @@ pub struct CoverageStats {
     /// Files found but not readable as text (never included).
     #[serde(default)]
     pub files_unreadable: usize,
+    /// Walk entries or source files skipped due to symlinks, hard links,
+    /// discovery-gate refusals, private/unreadable roots, or entry errors.
+    #[serde(default)]
+    pub files_skipped: usize,
     /// `files_included / files_total` as a percentage.
     pub coverage_pct: f64,
     /// Symbols the chosen depth would render across ALL found files.
@@ -114,6 +118,7 @@ impl CoverageStats {
     pub fn is_partial(&self) -> bool {
         self.files_included < self.files_total
             || self.symbols_included < self.symbols_total
+            || self.files_skipped > 0
             || self.dirs_not_walked > 0
             || self.gitignore_error.is_some()
     }
@@ -194,6 +199,7 @@ fn coverage_of(
         files_included: files.len(),
         files_truncated: files.iter().filter(|f| f.symbols_omitted > 0).count(),
         files_unreadable,
+        files_skipped: 0,
         coverage_pct: (files.len() as f64 / files_total.max(1) as f64) * 100.0,
         symbols_total,
         symbols_included,
@@ -515,6 +521,8 @@ impl CodeIntrospect {
         let walked = self.collect_files(&target_path, &safety).await?;
         let files = walked.files;
         let dirs_not_walked = walked.dirs_not_walked;
+        let files_skipped = walked.files_skipped;
+        let walk_truncated = walked.truncated;
         let files_total = files.len();
 
         // 2. Rank by the query. `rank_files` recomputes a BM25 score per file
@@ -598,8 +606,9 @@ impl CodeIntrospect {
         let any_partial_parse = candidates.iter().any(|c| c.parsed.partial);
         let mut packed = packed;
         packed.coverage.dirs_not_walked = dirs_not_walked;
+        packed.coverage.files_skipped = files_skipped;
         packed.coverage.gitignore_applied = walked.gitignore_applied;
-        let truncated = packed.coverage.is_partial() || any_partial_parse;
+        let truncated = packed.coverage.is_partial() || walk_truncated || any_partial_parse;
         let mut suggestions =
             self.generate_suggestions(&packed.coverage, &depth, args.query.is_some());
         if any_partial_parse {
@@ -674,6 +683,12 @@ impl CodeIntrospect {
                 left_out.push(format!(
                     "{} files could not be read",
                     coverage.files_unreadable
+                ));
+            }
+            if coverage.files_skipped > 0 {
+                left_out.push(format!(
+                    "{} entries/files skipped during walk (symlinks, hard links, private roots, or entry errors)",
+                    coverage.files_skipped
                 ));
             }
             let omitted = coverage.symbols_total - coverage.symbols_included;
@@ -960,7 +975,10 @@ impl Tool for CodeQuery {
         let returned_files = results.results.len().min(args.max_results);
         let tokens_used = estimate_content_tokens(&serde_json::to_string(&output)?);
         let files_unreadable = results.files_unreadable.saturating_add(body_read_failures);
-        let incomplete_corpus = walked.dirs_not_walked > 0
+        let files_skipped = walked.files_skipped;
+        let incomplete_corpus = walked.truncated
+            || walked.dirs_not_walked > 0
+            || files_skipped > 0
             || files_unreadable > 0
             || walked.gitignore_error.is_some()
             || partial_parse_files > 0;
@@ -981,6 +999,7 @@ impl Tool for CodeQuery {
             "incomplete_corpus": incomplete_corpus,
             "budget_dropped_files": results.budget_dropped_files,
             "files_unreadable": files_unreadable,
+            "files_skipped": files_skipped,
             "dirs_not_walked": walked.dirs_not_walked,
         });
         if let Some(err) = walked.gitignore_error {

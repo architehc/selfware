@@ -103,6 +103,10 @@ for target in "${SELECTED_TARGETS[@]}"; do
     esac
 done
 
+if [[ -x "$REPO_ROOT/scripts/disk_guard.sh" ]]; then
+    bash "$REPO_ROOT/scripts/disk_guard.sh" check "$REPO_ROOT/target"
+fi
+
 CLEANUP_RECEIPTS=0
 if [[ -z "$RECEIPT_DIR" ]]; then
     RECEIPT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/selfware-os-matrix.XXXXXX")"

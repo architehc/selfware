@@ -1,6 +1,47 @@
+<p align="center">
+  <img src="../assets/logo/selfware-seal.png" alt="Selfware Wax Seal Logo" width="128" />
+</p>
+
 # Getting Started with Selfware
 
 ## Installation
+
+### Prebuilt binary (recommended for Day-0)
+
+The Day-0 installers download the release archive for your OS/architecture,
+verify its SHA-256 checksum before extracting, and keep the bundled
+`bin/llama-server` runtime and `models/` GGUF weights co-located with
+`selfware` so offline `selfware boot` and `selfware guide` work immediately.
+
+**Linux & macOS:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.sh | bash
+```
+
+Pinned, SHA-256-verified, or custom-directory options:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.sh | bash -s -- \
+  --version v0.9.18 \
+  --sha256 <64-hex-sha256> \
+  --install-dir "$HOME/.local/share/selfware" \
+  --dry-run
+```
+
+**Windows (PowerShell, x86_64):**
+
+```powershell
+irm https://raw.githubusercontent.com/architehc/selfware/main/scripts/install.ps1 | iex
+```
+
+Or run locally with explicit parameters:
+
+```powershell
+.\scripts\install.ps1 -Version v0.9.18 -Sha256 <64-hex-sha256> -InstallDir "$env:LOCALAPPDATA\selfware" -DryRun
+```
+
+### Compile from source
 
 Both methods below compile from source, which requires a few native packages.
 On Debian/Ubuntu:
@@ -42,6 +83,14 @@ selfware doctor
 This checks core tools (rustc, cargo, git), optional language runtimes, browser automation, and computer control. Run `selfware llm-doctor` separately if you want backend/model diagnostics.
 
 ## First Run
+
+Bootstrap the local Day-0 assistant and hardware-ranked small-model guide (offline-capable with the bundled runtime):
+
+```bash
+selfware boot --auto --guide
+```
+
+You can also run `selfware boot` directly for the interactive setup wizard or `selfware guide --models` to inspect hardware-ranked local models.
 
 Start an interactive chat session:
 
@@ -205,6 +254,8 @@ This checks:
 | `selfware analyze <path>` | `selfware a <path>` | Analyze a codebase |
 | `selfware doctor` | | System diagnostics |
 | `selfware llm-doctor` | | LLM backend diagnostics |
+| `selfware boot` | | Day-0 hardware probe, bundled FunctionGemma setup, and config wizard (`--auto`, `--guide`, `--check`) |
+| `selfware guide` | | Hardware-ranked small-model picker (`--models`, `--use <slug>`) and interactive tour |
 | `selfware init` | | First-time setup wizard |
 | `selfware journal` | `selfware j` | Browse task history |
 | `selfware status` | | Show agent statistics |

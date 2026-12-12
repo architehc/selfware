@@ -560,6 +560,50 @@ fn render_ui_node_ascii(node: &UiNode, prefix: &str, is_last: bool, rendered_sta
         } => {
             println!("{prefix}{branch} SearchBar [{id}] \"{placeholder}\" -> {target_collection}");
         }
+        UiNode::SuggestionChips {
+            id,
+            source_key,
+            max_chips,
+            action_id,
+            ..
+        } => {
+            println!(
+                "{prefix}{branch} SuggestionChips [{id}] (key={source_key}, max={max_chips}, action={})",
+                action_id.as_deref().unwrap_or("none")
+            );
+        }
+        UiNode::KanbanBoard {
+            id,
+            title,
+            collection,
+            columns,
+            ..
+        } => {
+            let count = rendered_state["record_counts"][collection]
+                .as_u64()
+                .unwrap_or(0);
+            println!(
+                "{prefix}{branch} KanbanBoard [{id}] \"{}\" ({collection}: {count} item(s), cols=[{}])",
+                title.as_deref().unwrap_or("Kanban"),
+                columns.join(" | ")
+            );
+        }
+        UiNode::FlashcardDeck {
+            id,
+            title,
+            collection,
+            front_field,
+            back_field,
+            ..
+        } => {
+            let count = rendered_state["record_counts"][collection]
+                .as_u64()
+                .unwrap_or(0);
+            println!(
+                "{prefix}{branch} FlashcardDeck [{id}] \"{}\" ({collection}: {count} card(s), {front_field}/{back_field})",
+                title.as_deref().unwrap_or("Flashcards")
+            );
+        }
         UiNode::TabGroup { id, tabs, .. } => {
             println!("{prefix}{branch} TabGroup [{id}] ({} tabs)", tabs.len());
             for (idx, tab) in tabs.iter().enumerate() {

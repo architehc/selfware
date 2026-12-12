@@ -211,8 +211,6 @@ async fn test_tfidf_similar_texts() {
 }
 
 #[test]
-#[ignore = "HNSW approximate search can return either close neighbour for \
-                a 3-point dataset; run with --ignored to investigate index quality"]
 fn test_vector_index_add_search() {
     let mut index = VectorIndex::new(4);
 
@@ -236,9 +234,6 @@ fn test_vector_index_add_search() {
 }
 
 #[test]
-#[ignore = "HNSW search after remove on a tiny dataset can return zero \
-                results (the remaining vector may be filtered as a tombstone). \
-                Run with --ignored to investigate index quality."]
 fn test_vector_index_remove() {
     let mut index = VectorIndex::new(4);
 
@@ -711,13 +706,11 @@ async fn test_vector_store_load_rejects_id_mismatch_without_partial_state() {
 
     let index_path = current_generation_path(&storage_path).join(VECTOR_STORE_INDICES_FILE);
     let bytes = std::fs::read(&index_path).unwrap();
-    let (mut persisted, consumed): (PersistedIndices, usize) =
-        bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
-    assert_eq!(consumed, bytes.len());
+    let mut persisted = decode_persisted_indices_bytes(&bytes).unwrap();
     persisted.indices.get_mut("project").unwrap().chunk_ids[0] = "wrong-id".to_string();
     std::fs::write(
         &index_path,
-        bincode::serde::encode_to_vec(&persisted, bincode::config::standard()).unwrap(),
+        encode_persisted_indices_bytes(&persisted).unwrap(),
     )
     .unwrap();
 
@@ -930,8 +923,7 @@ fn test_vector_store_loads_complete_legacy_collection_index_pair() {
     let chunk_ids = vec![chunk_id.clone()];
     std::fs::write(
         storage_path.join("legacy.idx"),
-        bincode::serde::encode_to_vec((&embeddings, &chunk_ids), bincode::config::standard())
-            .unwrap(),
+        encode_legacy_index_bytes(&embeddings, &chunk_ids).unwrap(),
     )
     .unwrap();
 
@@ -1952,4 +1944,206 @@ impl std::fmt::Display for Marker {
         (chunks[2].metadata.start_line, chunks[2].metadata.end_line),
         (13, 17)
     );
+}
+
+#[test]
+fn test_binary_codec_persisted_indices_roundtrip_and_guards() {
+    let idx_a = PersistedVectorIndex {
+        dimension: 3,
+        embeddings: vec![vec![1.0, 0.0, 0.0], vec![0.0, 1.0, 0.0]],
+        chunk_ids: vec!["chunk-a1".to_string(), "chunk-a2".to_string()],
+    };
+    let idx_b = PersistedVectorIndex {
+        dimension: 3,
+        embeddings: vec![vec![0.0, 0.0, 1.0]],
+        chunk_ids: vec!["chunk-b1".to_string()],
+    };
+
+    let mut map_first = HashMap::new();
+    map_first.insert("alpha".to_string(), idx_a.clone());
+    map_first.insert("beta".to_string(), idx_b.clone());
+    let first = PersistedIndices {
+        version: VECTOR_STORE_FORMAT_VERSION,
+        indices: map_first,
+    };
+
+    let mut map_second = HashMap::new();
+    map_second.insert("beta".to_string(), idx_b);
+    map_second.insert("alpha".to_string(), idx_a);
+    let second = PersistedIndices {
+        version: VECTOR_STORE_FORMAT_VERSION,
+        indices: map_second,
+    };
+
+    let encoded_first = encode_persisted_indices_bytes(&first).unwrap();
+    let encoded_second = encode_persisted_indices_bytes(&second).unwrap();
+    assert_eq!(
+        encoded_first, encoded_second,
+        "sorted-key serialization must be deterministic"
+    );
+    assert!(encoded_first.starts_with(b"SWVI"));
+
+    let decoded = decode_persisted_indices_bytes(&encoded_first).unwrap();
+    assert_eq!(decoded, first);
+
+    // Trailing data must be rejected.
+    let mut with_trailing = encoded_first.clone();
+    with_trailing.push(0xFF);
+    let trailing_err = decode_persisted_indices_bytes(&with_trailing).unwrap_err();
+    assert!(
+        trailing_err.to_string().contains("trailing data"),
+        "unexpected error: {trailing_err:#}"
+    );
+
+    // Wrong magic header must be rejected.
+    let mut bad_magic = encoded_first.clone();
+    bad_magic[0..4].copy_from_slice(b"BAD!");
+    assert!(decode_persisted_indices_bytes(&bad_magic).is_err());
+
+    // Corrupt oversized map count must fail cleanly without OOM.
+    let mut huge_count = Vec::new();
+    huge_count.extend_from_slice(b"SWVI");
+    huge_count.extend_from_slice(&1u32.to_le_bytes());
+    huge_count.extend_from_slice(&u64::MAX.to_le_bytes());
+    assert!(decode_persisted_indices_bytes(&huge_count).is_err());
+
+    // Invalid UTF-8 collection name must be rejected.
+    let mut bad_utf8 = Vec::new();
+    bad_utf8.extend_from_slice(b"SWVI");
+    bad_utf8.extend_from_slice(&1u32.to_le_bytes());
+    bad_utf8.extend_from_slice(&1u64.to_le_bytes()); // 1 entry
+    bad_utf8.extend_from_slice(&2u64.to_le_bytes()); // 2-byte key
+    bad_utf8.extend_from_slice(&[0xFF, 0xFE]); // invalid UTF-8
+    bad_utf8.extend_from_slice(&3u64.to_le_bytes()); // dim
+    bad_utf8.extend_from_slice(&0u64.to_le_bytes()); // embeddings
+    bad_utf8.extend_from_slice(&0u64.to_le_bytes()); // chunk_ids
+    let utf8_err = decode_persisted_indices_bytes(&bad_utf8).unwrap_err();
+    assert!(format!("{utf8_err:#}").contains("UTF-8"), "{utf8_err:#}");
+}
+
+#[test]
+fn test_binary_codec_legacy_index_roundtrip_and_guards() {
+    let embeddings = vec![vec![0.5f32, -0.5, 0.0], vec![0.0, 0.0, 1.0]];
+    let chunk_ids = vec!["legacy-1".to_string(), "legacy-2".to_string()];
+
+    let encoded = encode_legacy_index_bytes(&embeddings, &chunk_ids).unwrap();
+    assert!(encoded.starts_with(b"SWVL"));
+
+    let (dec_embs, dec_ids) = decode_legacy_index_bytes(&encoded).unwrap();
+    assert_eq!(dec_embs, embeddings);
+    assert_eq!(dec_ids, chunk_ids);
+
+    let mut with_trailing = encoded.clone();
+    with_trailing.extend_from_slice(b"extra");
+    let trailing_err = decode_legacy_index_bytes(&with_trailing).unwrap_err();
+    assert!(
+        trailing_err.to_string().contains("trailing data"),
+        "unexpected error: {trailing_err:#}"
+    );
+
+    let mut bad_count = Vec::new();
+    bad_count.extend_from_slice(b"SWVL");
+    bad_count.extend_from_slice(&u64::MAX.to_le_bytes());
+    assert!(decode_legacy_index_bytes(&bad_count).is_err());
+}
+
+#[tokio::test]
+async fn test_vector_store_load_rejects_version_nan_inf_and_dimension_mismatch() {
+    let provider = Arc::new(EmbeddingBackend::Mock(MockEmbeddingProvider::default()));
+    let dir = tempdir().unwrap();
+    let storage_path = dir.path().join("vector_store");
+    let file_path = dir.path().join("persist_test.rs");
+    std::fs::write(&file_path, "pub fn persisted_fn() { let x = 42; }").unwrap();
+
+    let mut source = VectorStore::new(provider.clone()).with_storage(&storage_path);
+    source.collection("project", CollectionScope::Project);
+    source.index_file("project", &file_path).await.unwrap();
+    source.save().unwrap();
+
+    let index_path = current_generation_path(&storage_path).join(VECTOR_STORE_INDICES_FILE);
+    let baseline = decode_persisted_indices_bytes(&std::fs::read(&index_path).unwrap()).unwrap();
+
+    // 1. Version mismatch rejection
+    let mut wrong_version = baseline.clone();
+    wrong_version.version = 99;
+    std::fs::write(
+        &index_path,
+        encode_persisted_indices_bytes(&wrong_version).unwrap(),
+    )
+    .unwrap();
+    let mut target = VectorStore::new(provider.clone()).with_storage(&storage_path);
+    target.collection("sentinel", CollectionScope::Session);
+    let err = target.load().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Unsupported vector-store index version 99"),
+        "{err:#}"
+    );
+    assert!(target.get_collection("sentinel").is_some());
+    assert!(target.get_collection("project").is_none());
+
+    // 2. NaN vector rejection
+    let mut nan_persisted = baseline.clone();
+    nan_persisted.indices.get_mut("project").unwrap().embeddings[0][0] = f32::NAN;
+    std::fs::write(
+        &index_path,
+        encode_persisted_indices_bytes(&nan_persisted).unwrap(),
+    )
+    .unwrap();
+    let err = target.load().unwrap_err();
+    assert!(err.to_string().contains("non-finite"), "{err:#}");
+    assert!(target.get_collection("sentinel").is_some());
+    assert!(target.get_collection("project").is_none());
+
+    // 3. Inf vector rejection
+    let mut inf_persisted = baseline.clone();
+    inf_persisted.indices.get_mut("project").unwrap().embeddings[0][0] = f32::INFINITY;
+    std::fs::write(
+        &index_path,
+        encode_persisted_indices_bytes(&inf_persisted).unwrap(),
+    )
+    .unwrap();
+    let err = target.load().unwrap_err();
+    assert!(err.to_string().contains("non-finite"), "{err:#}");
+    assert!(target.get_collection("sentinel").is_some());
+
+    // 4. Dimension mismatch rejection
+    let mut dim_persisted = baseline;
+    dim_persisted.indices.get_mut("project").unwrap().dimension = 12;
+    std::fs::write(
+        &index_path,
+        encode_persisted_indices_bytes(&dim_persisted).unwrap(),
+    )
+    .unwrap();
+    let err = target.load().unwrap_err();
+    assert!(err.to_string().contains("declares dimension"), "{err:#}");
+    assert!(target.get_collection("sentinel").is_some());
+}
+
+#[test]
+fn test_vector_index_exact_search_handles_non_finite_and_soft_deletes() {
+    let mut index = VectorIndex::new(3);
+    index.add("v1".to_string(), vec![1.0, 0.0, 0.0]).unwrap();
+    index.add("v2".to_string(), vec![0.8, 0.6, 0.0]).unwrap();
+    index.add("v3".to_string(), vec![0.0, 1.0, 0.0]).unwrap();
+    index
+        .add("bad".to_string(), vec![f32::NAN, 1.0, 0.0])
+        .unwrap();
+
+    // Soft-delete 1 of 4 entries (25% <= 30%, so no compaction yet).
+    index.remove("v1");
+    assert_eq!(index.total_slots(), 4);
+    assert_eq!(index.len(), 3);
+
+    let hits = index.search(&[1.0, 0.0, 0.0], 5);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].0, "v2");
+    assert_eq!(hits[1].0, "v3");
+    assert!((hits[0].1 - 0.8).abs() < 1e-5);
+    assert!(hits[1].1.abs() < 1e-5);
+
+    assert!(index.search(&[1.0, 0.0, 0.0], 0).is_empty());
+    assert!(index.search(&[1.0, 0.0], 2).is_empty());
+    assert!(index.search(&[f32::NAN, 0.0, 0.0], 2).is_empty());
+    assert!(index.search(&[f32::INFINITY, 0.0, 0.0], 2).is_empty());
 }

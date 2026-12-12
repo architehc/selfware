@@ -474,36 +474,36 @@ fn reference_verdict(lines: &[(usize, String)], cited: usize, quote: &[String]) 
     }
     let norm: Vec<(usize, String)> = lines.iter().map(|(n, t)| (*n, normalize(t))).collect();
     let n = norm.len();
-    let match_span_at = |idx: usize| -> Option<(usize, usize)> {
+    let match_lines_at = |idx: usize| -> Option<(usize, Vec<usize>)> {
         let mut pos = idx;
-        let mut last = idx;
+        let mut matched = Vec::with_capacity(q.len());
         for (k, ql) in q.iter().enumerate() {
             let end = if k == 0 { pos + 1 } else { pos + 4 };
             let j = (pos..end.min(n)).find(|&j| norm[j].1.contains(ql.as_str()))?;
-            last = j;
+            matched.push(norm[j].0);
             pos = j + 1;
         }
-        Some((norm[idx].0, norm[last].0))
+        Some((norm[idx].0, matched))
     };
-    let cands: Vec<(usize, usize)> = (0..n).filter_map(match_span_at).collect();
-    let delivered = lines.iter().any(|(l, _)| *l == cited);
-    let cand_dist = |&(s, e): &(usize, usize)| -> usize {
-        if s == cited || (s <= cited && cited <= e && delivered) {
+    let cands: Vec<(usize, Vec<usize>)> = (0..n).filter_map(match_lines_at).collect();
+    let cand_dist = |(s, matched): &(usize, Vec<usize>)| -> usize {
+        if matched.contains(&cited) {
             0
         } else {
             s.abs_diff(cited)
         }
     };
-    let mut nearest: Option<(usize, usize)> = None;
-    for &c in &cands {
-        if nearest.is_none_or(|b| cand_dist(&c) < cand_dist(&b)) {
+    let mut nearest: Option<&(usize, Vec<usize>)> = None;
+    for c in &cands {
+        if nearest.is_none_or(|b| cand_dist(c) < cand_dist(b)) {
             nearest = Some(c);
         }
     }
-    let Some((at, end_at)) = nearest else {
+    let Some((at, matched)) = nearest else {
         return QuoteVerdict::Unverified(std::borrow::Cow::Borrowed(""));
     };
-    if at == cited || (at <= cited && cited <= end_at && delivered) {
+    let at = *at;
+    if matched.contains(&cited) {
         QuoteVerdict::Verified
     } else if at.abs_diff(cited) <= 30 {
         QuoteVerdict::Relocated(at)
@@ -573,18 +573,27 @@ proptest! {
         let got = verify_quote(&lines, cited, &quote.join("\n"));
         let want = reference_verdict(&lines, cited, &quote);
         prop_assert!(same_verdict(&got, &want), "got {:?}, model {:?}", got, want);
-        let delivered = |l: usize| lines.iter().any(|(n, _)| *n == l);
+        let q_kept = quote_lines(&quote.join("\n"));
+        let has_fragment_at = |l: usize| {
+            lines
+                .iter()
+                .filter(|(n, _)| *n == l)
+                .any(|(_, t)| {
+                    let norm_t = normalize(t);
+                    q_kept.iter().any(|ql| norm_t.contains(ql.as_str()))
+                })
+        };
         match got {
-            QuoteVerdict::Verified => prop_assert!(delivered(cited)),
-            QuoteVerdict::Relocated(at) => prop_assert!(delivered(at)),
+            QuoteVerdict::Verified => prop_assert!(has_fragment_at(cited)),
+            QuoteVerdict::Relocated(at) => prop_assert!(has_fragment_at(at)),
             QuoteVerdict::Unverified(_) => {}
         }
     }
 }
 
-/// S2-7 (R2-3): a multi-line quote spanning blank lines or short `{`/`}` lines
-/// verifies a citation on the later matched file line instead of relocating it
-/// onto the first matched line.
+/// S2-3 (R2-2): a multi-line quote spanning blank lines or short `{`/`}` lines
+/// verifies a citation on the matched fragment lines (1 and 4), and relocates
+/// unmatched gap lines (2 and 3) onto line 1 instead of verifying them.
 #[test]
 fn gapped_multiline_quote_verifies_cited_line_on_matched_span() {
     let lines = vec![
@@ -598,6 +607,8 @@ fn gapped_multiline_quote_verifies_cited_line_on_matched_span() {
     let quote = "fn compute(x: i32) -> i32 {\n    {\n\n        return x / 0;\n    }";
     assert_eq!(verify_quote(&lines, 4, quote), QuoteVerdict::Verified);
     assert_eq!(verify_quote(&lines, 1, quote), QuoteVerdict::Verified);
+    assert_eq!(verify_quote(&lines, 2, quote), QuoteVerdict::Relocated(1));
+    assert_eq!(verify_quote(&lines, 3, quote), QuoteVerdict::Relocated(1));
 }
 
 /// The regression behind `old_rule_cited_an_unread_line`: two slices of one

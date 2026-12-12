@@ -3622,7 +3622,7 @@ impl Agent {
                 .leak_check_scanned_mutation_sequence
                 .load(std::sync::atomic::Ordering::Relaxed)
                 != self.mutation_sequence
-            && !self.input_census_suspicious.is_empty()
+            && (!self.input_census_suspicious.is_empty() || self.input_census_truncated)
         {
             // Capture the sequence BEFORE the scan and store it after: a
             // mutation landing mid-scan leaves the stored sequence stale, so
@@ -3638,6 +3638,57 @@ impl Agent {
                 &self.input_census_suspicious,
                 &outputs,
             );
+            if outputs.truncated {
+                // Never latch `leak_check_scanned_mutation_sequence` or treat
+                // empty `hits` as a clean scan when output discovery stopped
+                // early or skipped deeper/unreadable subdirectories (`G2-5`).
+                if !hits.is_empty() {
+                    return Some(format!(
+                        "LEAK CHECK — completion blocked (gate-output scan was incomplete/truncated, \
+                         so unscanned output artifacts remain). Scanned output artifacts already \
+                         contain input-side sensitive identifiers:\n{}\n\
+                         Remove each leak and prune/flatten excess or unreadable output directories \
+                         so the full leak scan can complete.",
+                        hits.iter()
+                            .map(|h| format!("- {h}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ));
+                }
+                return Some(
+                    "LEAK CHECK — completion blocked: gate-output leak scan was incomplete/truncated \
+                     (output directory walk hit the file cap, depth limit, or an unreadable directory), \
+                     so unscanned output artifacts remain and completion cannot be verified clean. \
+                     Prune unneeded output directories or fix unreadable paths so all output \
+                     artifacts can be scanned."
+                        .to_string(),
+                );
+            }
+            if self.input_census_truncated {
+                // Never latch `leak_check_scanned_mutation_sequence` or treat
+                // empty `hits` as a clean scan when the input census itself
+                // was partial or capped `SUSPICIOUS_MAX_IDENTIFIERS` (`C2-3`).
+                if !hits.is_empty() {
+                    return Some(format!(
+                        "LEAK CHECK — completion blocked (input-side sensitive-identifier census \
+                         was incomplete/truncated, so additional unlisted identifiers may exist). \
+                         Output artifacts already contain input-side sensitive identifiers:\n{}\n\
+                         Remove each leak and resolve truncated/unreadable input data so the full \
+                         leak scan can verify outputs clean.",
+                        hits.iter()
+                            .map(|h| format!("- {h}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ));
+                }
+                return Some(
+                    "LEAK CHECK — completion blocked: input-side sensitive-identifier census was \
+                     incomplete/truncated (hit the suspicious-identifier cap, census entry/file/depth \
+                     cap, or an unreadable/malformed input file), so completion cannot verify all \
+                     sensitive identifiers absent from outputs."
+                        .to_string(),
+                );
+            }
             self.leak_check_scanned_mutation_sequence
                 .store(scanned_sequence, std::sync::atomic::Ordering::Relaxed);
             if !hits.is_empty() {
@@ -6185,3 +6236,148 @@ pub(crate) fn parse_git_log_z_output(stdout: &str, run_start: i64) -> Vec<String
 #[cfg(test)]
 #[path = "../../tests/unit/agent/verification/verification_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod g2_5_truncated_leak_scan_tests {
+    use crate::session::{TaskCheckpoint, ToolCallLog};
+
+    #[tokio::test]
+    async fn truncated_gate_output_walk_blocks_completion_and_does_not_latch_mutation_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        // Git-less workspace with a depth-4 output artifact (`dist/a/b/c/deep.js`)
+        // that `max_depth(3)` cannot reach, while shallow `dist/clean.js` has 0 hits.
+        std::fs::create_dir_all(dir.path().join("dist/a/b/c")).unwrap();
+        std::fs::write(dir.path().join("dist/clean.js"), "console.log('ok');\n").unwrap();
+        std::fs::write(
+            dir.path().join("dist/a/b/c/deep.js"),
+            "console.log('private-deep-hidden-ident');\n",
+        )
+        .unwrap();
+
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path().to_path_buf());
+        crate::tools::workspace_root::scope(root, async {
+            let mut config = crate::config::Config::default();
+            config.agent.min_completion_steps = 0;
+            config.agent.require_verification_before_completion = true;
+            let mut agent = crate::agent::Agent::new(config).await.unwrap();
+            agent.task_verification_root =
+                Some(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+            let mut cp = TaskCheckpoint::new("g2_5".to_string(), "test task".to_string());
+            cp.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({"command": "cargo test"}).to_string(),
+                result: Some("ok".to_string()),
+                success: true,
+                duration_ms: Some(10),
+            });
+            agent.current_checkpoint = Some(cp);
+            agent.has_written_any_file = true;
+            agent.input_census_suspicious = vec!["private-deep-hidden-ident".to_string()];
+
+            let blocked = agent
+                .check_completion_gate()
+                .await
+                .expect("truncated gate-output walk with empty shallow hits must block completion");
+            assert!(
+                blocked.contains("LEAK CHECK") && blocked.contains("truncated"),
+                "expected honest truncated leak-check block, got: {blocked}"
+            );
+            assert_eq!(
+                agent
+                    .leak_check_scanned_mutation_sequence
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                usize::MAX,
+                "truncated walk must NOT latch leak_check_scanned_mutation_sequence"
+            );
+
+            // Second attempt while still truncated must STILL block (not latched!).
+            let blocked_again = agent.check_completion_gate().await.expect(
+                "unlatched truncated walk must keep blocking until output tree is complete",
+            );
+            assert!(blocked_again.contains("truncated"), "got: {blocked_again}");
+
+            // Once the unwalked deep subtree is removed so the walk is complete and clean,
+            // completion succeeds and latches the current mutation sequence.
+            std::fs::remove_dir_all(dir.path().join("dist/a")).unwrap();
+            assert!(
+                agent.check_completion_gate().await.is_none(),
+                "complete clean output walk must pass completion gate"
+            );
+            assert_eq!(
+                agent
+                    .leak_check_scanned_mutation_sequence
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                agent.mutation_sequence
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn truncated_input_census_blocks_completion_when_51st_identifier_could_leak() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifty_vals = (0..50)
+            .map(|i| format!("\"secret-ident-{i:02}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        std::fs::write(
+            dir.path().join("data/secrets.json"),
+            format!(r#"{{"secretKeys": [{fifty_vals}]}}"#),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("dist")).unwrap();
+        // The 51st identifier (`secret-ident-49`, since `"secretKeys"` took slot 0)
+        // was dropped from `suspicious_identifiers` and copied into the output!
+        std::fs::write(
+            dir.path().join("dist/bundle.js"),
+            "export const leaked = 'secret-ident-49';\n",
+        )
+        .unwrap();
+
+        let census = crate::agent::input_census::census_task_inputs(dir.path());
+        assert_eq!(census.suspicious_identifiers.len(), 50);
+        assert!(census.truncated && census.suspicious_truncated);
+
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path().to_path_buf());
+        crate::tools::workspace_root::scope(root, async {
+            let mut config = crate::config::Config::default();
+            config.agent.min_completion_steps = 0;
+            config.agent.require_verification_before_completion = true;
+            let mut agent = crate::agent::Agent::new(config).await.unwrap();
+            agent.task_verification_root =
+                Some(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+            let mut cp = TaskCheckpoint::new("c2_3".to_string(), "test task".to_string());
+            cp.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({"command": "cargo test"}).to_string(),
+                result: Some("ok".to_string()),
+                success: true,
+                duration_ms: Some(10),
+            });
+            agent.current_checkpoint = Some(cp);
+            agent.has_written_any_file = true;
+            agent.input_census_suspicious = census.suspicious_identifiers.clone();
+            agent.input_census_truncated = census.truncated || census.suspicious_truncated;
+
+            let blocked = agent
+                .check_completion_gate()
+                .await
+                .expect("truncated suspicious-identifier census must block completion");
+            assert!(
+                blocked.contains("LEAK CHECK") && blocked.contains("truncated"),
+                "expected truncated census leak-check block, got: {blocked}"
+            );
+            assert_eq!(
+                agent
+                    .leak_check_scanned_mutation_sequence
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                usize::MAX,
+                "truncated input census must NOT latch leak_check_scanned_mutation_sequence"
+            );
+        })
+        .await;
+    }
+}

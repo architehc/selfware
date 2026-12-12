@@ -3,9 +3,9 @@
 //! Keeping the entries in lock-step with `scripts/swebench_pro/run.py` so a user
 //! invoking either path picks the same GGUF / alias / mmproj for a given label.
 
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum BackendProfile {
@@ -48,7 +48,7 @@ pub struct QuantSpec {
     pub backend: BackendProfile,
 }
 
-static CATALOG: Lazy<BTreeMap<String, QuantSpec>> = Lazy::new(|| {
+static CATALOG: LazyLock<BTreeMap<String, QuantSpec>> = LazyLock::new(|| {
     vec![
         QuantSpec {
             label: "Qwen3.6-27B-HauhauCS-IQ2_M".into(),

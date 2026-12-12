@@ -708,6 +708,67 @@ async fn non_llama_html_server_is_rejected_by_is_boot_server_healthy() {
             "Real llama-server with engine proof and configured boot model must pass"
         );
     }
+
+    // 8. Slot telemetry without `health.model` (`{"status":"ok","slots_idle":1}`) paired with a
+    // bare `/v1/models` row lacking `owned_by` (`{"id":"boot-assistant"}`) MUST be rejected
+    // across `is_boot_server_healthy`, `probe_openai_endpoint`, and `diagnose_endpoint_live` (G9-1).
+    let slots_bare_id_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slots_bare_id_port = slots_bare_id_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = slots_bare_id_listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 512];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.starts_with("GET /v1/models") {
+                r#"{"object":"list","data":[{"id":"boot-assistant"}]}"#
+            } else {
+                r#"{"status":"ok","slots_idle":1}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    assert!(
+        !super::is_boot_server_healthy(slots_bare_id_port).await,
+        "slots_idle without health.model must not accept bare id-only /v1/models row"
+    );
+    let slots_bare_ep = format!("http://127.0.0.1:{slots_bare_id_port}/v1");
+    assert!(
+        crate::boot::endpoint_scout::probe_openai_endpoint(
+            &slots_bare_ep,
+            "Slots Only",
+            None,
+            Some("boot-assistant"),
+            None,
+            None,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .is_none(),
+        "probe_openai_endpoint must reject slots_idle without health.model when /v1/models lacks owned_by"
+    );
+    for expected in [Some("boot-assistant"), None] {
+        let diag = crate::boot::env_doctor::diagnose_endpoint_live(
+            &slots_bare_ep,
+            expected,
+            None,
+            false,
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(
+            diag.failure_class,
+            crate::boot::env_doctor::EndpointFailureClass::Unknown,
+            "diagnose_endpoint_live must reject slots_idle + bare id-only row (expected={expected:?}): {diag:?}"
+        );
+    }
 }
 
 /// Static source-level guard (AGENTS.md Rule 5): every file in `src/` that
@@ -1893,4 +1954,559 @@ async fn spawn_server_records_live_props_n_ctx_and_rejects_explicit_undercut() {
         "unexpected error: {missing_props_err}"
     );
     srv3.abort();
+}
+
+#[test]
+fn boot_assistant_kv_precision_reconciled_and_bench_override_accepts_custom_gguf() {
+    use crate::engine::KvPrecision;
+
+    // 1. FunctionGemma / boot-assistant uses GsqQ4_0 (3.05x, 4-bit V) instead of 2-bit-V RotatedQ4K2V
+    //    for compressed guide recommendations, and `None` (auto Q8_0 / RotatedQ4_0) in server spawn.
+    assert_eq!(
+        super::recommended_compressed_kv_for_model("boot-assistant", super::FUNCTIONGEMMA_CTX_32K),
+        KvPrecision::GsqQ4_0
+    );
+    assert_eq!(
+        super::adaptive_compressed_context_for_spec(super::shipped_boot_model_spec(), 16_384, true),
+        (super::FUNCTIONGEMMA_CTX_32K, KvPrecision::GsqQ4_0)
+    );
+    assert_eq!(
+        super::resolve_boot_kv_override("boot-assistant", 32_768, None, None),
+        None
+    );
+    assert_eq!(
+        super::resolve_boot_kv_override("boot-assistant", 32_768, None, Some("gsq")),
+        Some(KvPrecision::GsqQ4_0)
+    );
+    assert_eq!(
+        super::resolve_boot_kv_override("lfm3-1.7b-gsq-1gb", 65_536, None, None),
+        Some(KvPrecision::RotatedQ4K2V)
+    );
+
+    // 2. Benchmark override accepts custom gemma3 GGUF whose size != MODEL_SIZE_BYTES,
+    //    while rejecting unsupported architectures and preserving pinned-size check when None.
+    fn write_minimal_header_gguf(path: &std::path::Path, arch: &str) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count = 0
+        buf.extend_from_slice(&1u64.to_le_bytes()); // kv_count = 1
+        let key = b"general.architecture";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING = 8
+        buf.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+        buf.extend_from_slice(arch.as_bytes());
+        std::fs::write(path, buf).unwrap();
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let custom_gemma3 = tmp.path().join("finetuned-fg-q8_0.gguf");
+    write_minimal_header_gguf(&custom_gemma3, "gemma3");
+    let custom_llama = tmp.path().join("wrong-arch.gguf");
+    write_minimal_header_gguf(&custom_llama, "llama");
+
+    let resolved = crate::boot::bench::inspect_cached_functiongemma_with_override(
+        tmp.path(),
+        Some(&custom_gemma3),
+    )
+    .expect("custom gemma3 GGUF override should succeed regardless of byte size");
+    assert_eq!(resolved, custom_gemma3);
+
+    assert!(
+        crate::boot::bench::inspect_cached_functiongemma_with_override(
+            tmp.path(),
+            Some(&custom_llama),
+        )
+        .is_err(),
+        "non-gemma3 custom GGUF must be rejected"
+    );
+    assert!(
+        crate::boot::bench::inspect_cached_functiongemma_with_override(tmp.path(), None).is_err(),
+        "default path without override must still fail when stock GGUF is absent"
+    );
+}
+
+#[test]
+fn download_preflight_fails_closed_for_shipped_boot_model_when_disk_unmeasured_and_meta_only_is_not_entry_proof(
+) {
+    let shipped = super::shipped_boot_model_spec();
+    let unmeasured = super::evaluate_model_resource_readiness_with_measurement(
+        shipped,
+        super::FUNCTIONGEMMA_CTX_32K,
+        false,
+        8_192,
+        true,
+        0,
+        false,
+    );
+    let err = super::validate_download_disk_preflight(
+        shipped,
+        std::path::Path::new("/tmp/unmeasured-boot"),
+        &unmeasured,
+    )
+    .expect_err("shipped boot-assistant download must fail closed when disk is unmeasured");
+    assert!(
+        err.to_string().contains("unmeasured"),
+        "expected unmeasured disk error: {err}"
+    );
+
+    // Meta-only `/v1/models` row without `owned_by` must NOT count as llama/native entry proof.
+    assert!(!super::has_llama_model_entry_proof(&serde_json::json!({
+        "id": "boot-assistant",
+        "meta": {"n_ctx": 32768, "n_ctx_train": 32768, "n_vocab": 262144}
+    })));
+    assert!(super::has_llama_model_entry_proof(&serde_json::json!({
+        "id": "boot-assistant",
+        "owned_by": "llamacpp"
+    })));
+    assert!(super::has_llama_model_entry_proof(&serde_json::json!({
+        "id": "boot-assistant",
+        "owned_by": "selfware-rust-native"
+    })));
+}
+
+#[test]
+fn download_preflight_allows_512mb_tight_disk_for_shipped_boot_model_while_enforcing_buffer_and_upgrade_reserve(
+) {
+    let shipped = super::shipped_boot_model_spec();
+    // 512 MiB measured (`tight-disk-512mb-mac`) >= 337 MiB (273 + 64 MiB atomic buffer): allowed for shipped boot-assistant!
+    let tight_512 = super::evaluate_model_resource_readiness_with_measurement(
+        shipped,
+        super::FUNCTIONGEMMA_CTX_32K,
+        false,
+        8_192,
+        true,
+        512,
+        true,
+    );
+    assert!(tight_512.disk_measured && tight_512.disk_ok);
+    super::validate_download_disk_preflight(
+        shipped,
+        std::path::Path::new("/tmp/tight-disk-512mb"),
+        &tight_512,
+    )
+    .expect("512 MiB measured tight-disk host must allow boot-assistant download");
+
+    // 300 MiB measured (< 337 MiB atomic buffer): must still fail closed for boot-assistant.
+    let too_small_300 = super::evaluate_model_resource_readiness_with_measurement(
+        shipped,
+        super::FUNCTIONGEMMA_CTX_32K,
+        false,
+        8_192,
+        true,
+        300,
+        true,
+    );
+    let err_300 = super::validate_download_disk_preflight(
+        shipped,
+        std::path::Path::new("/tmp/tight-disk-300mb"),
+        &too_small_300,
+    )
+    .expect_err("300 MiB free disk must fail atomic download buffer preflight");
+    assert!(
+        err_300.to_string().contains("insufficient disk space"),
+        "{err_300}"
+    );
+
+    // 512 MiB UNMEASURED: must still fail closed for boot-assistant.
+    let unmeasured_512 = super::evaluate_model_resource_readiness_with_measurement(
+        shipped,
+        super::FUNCTIONGEMMA_CTX_32K,
+        false,
+        8_192,
+        true,
+        512,
+        false,
+    );
+    let err_unmeas = super::validate_download_disk_preflight(
+        shipped,
+        std::path::Path::new("/tmp/unmeasured-512mb"),
+        &unmeasured_512,
+    )
+    .expect_err("unmeasured disk must still fail closed for boot-assistant");
+    assert!(
+        err_unmeas.to_string().contains("unmeasured"),
+        "{err_unmeas}"
+    );
+
+    // Non-shipped upgrade model (e.g. LFM3 1GB) still requires the 4 GiB post-download reserve!
+    let lfm3 = super::find_boot_model_spec("lfm3-1.7b-gsq-1gb").expect("lfm3 spec");
+    let lfm3_2gb = super::evaluate_model_resource_readiness_with_measurement(
+        lfm3,
+        super::LFM3_CTX_64K,
+        false,
+        8_192,
+        true,
+        2_048,
+        true,
+    );
+    assert!(lfm3_2gb.disk_ok);
+    let err_reserve = super::validate_download_disk_preflight(
+        lfm3,
+        std::path::Path::new("/tmp/lfm3-no-4gb-reserve"),
+        &lfm3_2gb,
+    )
+    .expect_err("upgrade model without 4 GiB post-download reserve must fail");
+    assert!(
+        err_reserve.to_string().contains("Disk space guard"),
+        "{err_reserve}"
+    );
+}
+
+#[tokio::test]
+async fn external_llama_server_rejects_zero_context_unmeasured_ram_and_oversized_kv_before_spawn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("must_not_spawn.marker");
+    let touch_args = vec![
+        "-c".to_string(),
+        format!("touch '{}' && sleep 10", marker.display()),
+    ];
+
+    // 1. `ensure_background_boot_server_for_model_with_context_provenance` rejects `Some(0)` immediately.
+    let zero_bg_err = super::ensure_background_boot_server_for_model_with_context_provenance(
+        Some("boot-assistant"),
+        Some(0),
+        true,
+    )
+    .await
+    .expect_err("Some(0) context window must fail closed");
+    assert!(
+        zero_bg_err.to_string().contains("> 0"),
+        "unexpected error: {zero_bg_err}"
+    );
+
+    let measured_ok_hw = crate::engine::HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD EPYC","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":4096,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    let unmeasured_hw = crate::engine::HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD EPYC","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":16384,"ram_available_measured":false,"gpus":[]}"#,
+    )
+    .unwrap();
+    let zero_ram_hw = crate::engine::HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD EPYC","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":0,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    let low_ram_hw = crate::engine::HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD EPYC","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":1024,"ram_available_mb":300,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+
+    // 2. `ctx_size == 0` refused before spawning `llama-server`.
+    let err_zero_ctx = match super::spawn_server_with_args_and_provenance_with_hardware(
+        std::path::Path::new("/bin/sh"),
+        "boot-assistant",
+        8799,
+        0,
+        true,
+        &touch_args,
+        &[],
+        &measured_ok_hw,
+    )
+    .await
+    {
+        Ok(_) => panic!("ctx_size == 0 must fail closed"),
+        Err(err) => err,
+    };
+    assert!(err_zero_ctx.to_string().contains("ctx_size == 0"));
+    assert!(!marker.exists(), "child process must not be spawned");
+
+    // 3. Unmeasured available RAM refused before spawning `llama-server`.
+    let err_unmeasured = match super::spawn_server_with_args_and_provenance_with_hardware(
+        std::path::Path::new("/bin/sh"),
+        "boot-assistant",
+        8799,
+        32_768,
+        false,
+        &touch_args,
+        &[],
+        &unmeasured_hw,
+    )
+    .await
+    {
+        Ok(_) => panic!("unmeasured RAM must fail closed"),
+        Err(err) => err,
+    };
+    assert!(err_unmeasured.to_string().contains("could not be measured"));
+    assert!(!marker.exists(), "child process must not be spawned");
+
+    // 4. Measured 0 MiB available RAM refused before spawning `llama-server`.
+    let err_zero_ram = match super::spawn_server_with_args_and_provenance_with_hardware(
+        std::path::Path::new("/bin/sh"),
+        "boot-assistant",
+        8799,
+        32_768,
+        false,
+        &touch_args,
+        &[],
+        &zero_ram_hw,
+    )
+    .await
+    {
+        Ok(_) => panic!("0 MiB measured RAM must fail closed"),
+        Err(err) => err,
+    };
+    assert!(err_zero_ram.to_string().contains("0 MiB"));
+    assert!(!marker.exists(), "child process must not be spawned");
+
+    // 5. Insufficient measured RAM (300 MiB < 520 MiB) or oversized KV context refused before spawn.
+    let err_low_ram = match super::spawn_server_with_args_and_provenance_with_hardware(
+        std::path::Path::new("/bin/sh"),
+        "boot-assistant",
+        8799,
+        32_768,
+        false,
+        &touch_args,
+        &[],
+        &low_ram_hw,
+    )
+    .await
+    {
+        Ok(_) => panic!("insufficient RAM must fail closed"),
+        Err(err) => err,
+    };
+    assert!(err_low_ram.to_string().contains("requires 520 MiB"));
+    assert!(!marker.exists(), "child process must not be spawned");
+
+    let err_huge_ctx = match super::spawn_server_with_args_and_provenance_with_hardware(
+        std::path::Path::new("/bin/sh"),
+        "boot-assistant",
+        8799,
+        2_097_152,
+        true,
+        &touch_args,
+        &[],
+        &measured_ok_hw,
+    )
+    .await
+    {
+        Ok(_) => panic!("oversized context window exceeding 4096 MiB RAM must fail closed"),
+        Err(err) => err,
+    };
+    assert!(err_huge_ctx.to_string().contains("insufficient"));
+    assert!(!marker.exists(), "child process must not be spawned");
+}
+
+#[tokio::test]
+async fn explicit_sub_2048_context_preserves_exact_window_and_spawn_checks_argv_ctx() {
+    use crate::engine::{
+        encode_synthetic_gguf_v3, inspect_gguf_file, plan_cohort_execution, GgmlType, KvCacheDtype,
+        RuntimeFamily, SyntheticGgufSpec,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let gguf_path = tmp.path().join("custom-sub2048.gguf");
+
+    // 1. `build_server_args_with_context(..., 512)` emits `"-c", "512"` (never bumped to `"2048"`).
+    let args_512 = super::build_server_args_with_context(&gguf_path, "custom-sub2048", 8799, 512);
+    assert!(
+        args_512.windows(2).any(|w| w == ["-c", "512"]),
+        "expected `-c 512`, got {args_512:?}"
+    );
+    assert!(
+        !args_512.windows(2).any(|w| w == ["-c", "2048"]),
+        "must not substitute `-c 2048`: {args_512:?}"
+    );
+
+    // 2. `plan_cohort_execution` with explicit `512` keeps `context_length == 512`, emits `-c 512`
+    //    / `--max-context 512`, and sizes `estimate_memory_budget` for `512` (not `2048`).
+    let gguf_spec = SyntheticGgufSpec {
+        architecture: "llama".into(),
+        name: "custom-sub2048".into(),
+        u32_kvs: vec![
+            ("llama.block_count".into(), 64),
+            ("llama.embedding_length".into(), 4096),
+            ("llama.feed_forward_length".into(), 14336),
+            ("llama.attention.head_count".into(), 32),
+            ("llama.attention.head_count_kv".into(), 16),
+            ("llama.attention.key_length".into(), 128),
+            ("llama.attention.value_length".into(), 128),
+            ("llama.context_length".into(), 32768),
+        ],
+        bool_kvs: vec![],
+        u32_array_kvs: vec![],
+        string_array_kvs: vec![],
+        // 4096 * 409600 * 2B = 3_200 MiB weights (> 3_072 MiB discrete GPU offload floor).
+        tensors: vec![(
+            "blk.0.attn_q.weight".into(),
+            vec![4096, 409_600],
+            GgmlType::F16,
+        )],
+    };
+    std::fs::write(&gguf_path, encode_synthetic_gguf_v3(&gguf_spec)).unwrap();
+    let pf = inspect_gguf_file(&gguf_path).unwrap();
+
+    let vram_512 = pf
+        .estimate_memory_budget(512, KvCacheDtype::Q8_0, 1, true, 128)
+        .gpu_vram_mib();
+    let vram_2048 = pf
+        .estimate_memory_budget(2048, KvCacheDtype::Q8_0, 1, true, 128)
+        .gpu_vram_mib();
+    assert!(
+        vram_512 + 32 < vram_2048,
+        "expected vram_512 ({vram_512}) << vram_2048 ({vram_2048})"
+    );
+    let tight_gpu_free = vram_512 + 16;
+
+    let hw_tight_cuda = crate::engine::HardwareProfile::from_json_str(&format!(
+        r#"{{"os":"linux","arch":"x86_64","cpu_brand":"AMD EPYC","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":24576,"ram_available_measured":true,"cuda_driver_version":[12,8],"gpus":[{{"vendor":"Nvidia","name":"RTX","vram_total_mb":8192,"vram_free_mb":{tight_gpu_free},"vram_free_measured":true,"unified_memory":false}}]}}"#
+    ))
+    .unwrap();
+
+    let plan_512 = plan_cohort_execution(
+        "custom-sub2048",
+        &gguf_path,
+        8799,
+        512,
+        &hw_tight_cuda,
+        Some(&pf),
+        false,
+    )
+    .unwrap();
+    assert_eq!(plan_512.context_length, 512);
+    assert_eq!(
+        plan_512.gpu_layers, 99,
+        "memory budget sized for 512 ({vram_512} MiB <= {tight_gpu_free} MiB) must fit GPU offload"
+    );
+    assert!(plan_512.server_args.windows(2).any(|w| w == ["-c", "512"]));
+
+    let plan_2048 = plan_cohort_execution(
+        "custom-sub2048",
+        &gguf_path,
+        8799,
+        2048,
+        &hw_tight_cuda,
+        Some(&pf),
+        false,
+    )
+    .unwrap();
+    assert_eq!(plan_2048.context_length, 2048);
+    assert_eq!(
+        plan_2048.gpu_layers, 0,
+        "2048 budget ({vram_2048} MiB > {tight_gpu_free} MiB) must route to CPU"
+    );
+
+    let hw_metal_strata = crate::engine::HardwareProfile::from_json_str(
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M3 Max","cpu_cores":16,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"gpus":[{"vendor":"Apple","name":"Apple M3 Max","vram_total_mb":65536,"vram_free_mb":48000,"vram_free_measured":true,"unified_memory":true}]}"#,
+    )
+    .unwrap();
+    let strata_512 = plan_cohort_execution(
+        super::INKLING_2_MINI_MODEL_ID,
+        &gguf_path,
+        8799,
+        512,
+        &hw_metal_strata,
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(strata_512.family, RuntimeFamily::StrataInkling);
+    assert_eq!(strata_512.context_length, 512);
+    assert!(strata_512
+        .server_args
+        .windows(2)
+        .any(|w| w == ["--max-context", "512"]));
+
+    // 3. `spawn_server_with_args_and_provenance_with_hardware` inspects `-c` / `--ctx-size` /
+    //    `--max-context` in `args` and refuses to spawn when `args` carries `-c 4096` exceeding
+    //    measured RAM even though `ctx_size` parameter was `512` (and also refuses `arg_ctx > ctx_size`
+    //    or `-c 0` / malformed `-c`).
+    let req_512 = super::required_external_llama_ram_mb("custom-sub2048", 512, Some(&pf));
+    let req_4096 = super::required_external_llama_ram_mb("custom-sub2048", 4096, Some(&pf));
+    assert!(req_512 + 32 < req_4096);
+    let ram_fits_512_only = req_512 + 16;
+
+    let hw_fits_512_only = crate::engine::HardwareProfile::from_json_str(&format!(
+        r#"{{"os":"linux","arch":"x86_64","cpu_brand":"AMD EPYC","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":{ram_fits_512_only},"ram_available_measured":true,"gpus":[]}}"#
+    ))
+    .unwrap();
+    super::validate_external_llama_server_ram_fit_for_hardware(
+        &hw_fits_512_only,
+        "custom-sub2048",
+        Some(&pf),
+        512,
+        false,
+    )
+    .expect("512 context fits measured RAM");
+
+    let marker = tmp.path().join("must_not_spawn_sub2048.marker");
+    let sneaky_4096_args = vec![
+        "-c".to_string(),
+        format!("touch '{}'", marker.display()),
+        "-m".to_string(),
+        gguf_path.to_string_lossy().into_owned(),
+        "-c".to_string(),
+        "4096".to_string(),
+    ];
+    let err_sneaky_ram = match super::spawn_server_with_args_and_provenance_with_hardware(
+        std::path::Path::new("/bin/sh"),
+        "custom-sub2048",
+        8799,
+        512,
+        true,
+        &sneaky_4096_args,
+        &[],
+        &hw_fits_512_only,
+    )
+    .await
+    {
+        Ok(_) => panic!("argv `-c 4096` exceeding measured RAM must fail closed before spawn"),
+        Err(err) => err,
+    };
+    assert!(
+        err_sneaky_ram.to_string().contains("insufficient")
+            && err_sneaky_ram.to_string().contains("ctx=4096"),
+        "unexpected error: {err_sneaky_ram}"
+    );
+    assert!(!marker.exists(), "child process must not be spawned");
+
+    let hw_ample_ram = crate::engine::HardwareProfile::from_json_str(
+        r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD EPYC","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    let err_mismatch = match super::spawn_server_with_args_and_provenance_with_hardware(
+        std::path::Path::new("/bin/sh"),
+        "custom-sub2048",
+        8799,
+        512,
+        true,
+        &sneaky_4096_args,
+        &[],
+        &hw_ample_ram,
+    )
+    .await
+    {
+        Ok(_) => panic!("argv `-c 4096` > fit-checked `ctx_size=512` must fail closed"),
+        Err(err) => err,
+    };
+    assert!(
+        err_mismatch.to_string().contains("4096") && err_mismatch.to_string().contains("512"),
+        "unexpected error: {err_mismatch}"
+    );
+    assert!(!marker.exists(), "child process must not be spawned");
+
+    for bad_args in [
+        vec!["--ctx-size=0".to_string()],
+        vec!["-c".to_string(), "0".to_string()],
+        vec!["--max-context".to_string(), "not-a-number".to_string()],
+    ] {
+        let err_bad = match super::spawn_server_with_args_and_provenance_with_hardware(
+            std::path::Path::new("/bin/sh"),
+            "custom-sub2048",
+            8799,
+            512,
+            true,
+            &bad_args,
+            &[],
+            &hw_ample_ram,
+        )
+        .await
+        {
+            Ok(_) => panic!("bad context args {bad_args:?} must fail closed"),
+            Err(err) => err,
+        };
+        let _ = err_bad;
+        assert!(!marker.exists(), "child process must not be spawned");
+    }
 }

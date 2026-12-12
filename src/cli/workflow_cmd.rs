@@ -157,10 +157,59 @@ pub(crate) fn workflow_llm_output_from_response(
         anyhow::bail!("model returned empty content");
     };
 
-    Ok(LlmCallOutput::text(content)
+    let mut out = LlmCallOutput::text(content)
         .with_model(model)
-        .with_usage(usage)
-        .with_reported_cost(reported_cost_usd))
+        .with_reported_cost(reported_cost_usd);
+    if usage.is_complete_for_budget() {
+        out = out.with_usage(usage);
+    }
+    Ok(out)
+}
+
+pub(crate) fn workflow_llm_output_from_response_with_meta(
+    response: crate::api::ChatResponse,
+    meta: &crate::api::types::ChatMetadata,
+) -> Result<LlmCallOutput> {
+    let provider_complete = meta.has_complete_provider_token_usage(&response.usage);
+    let out = workflow_llm_output_from_response(response)?;
+    Ok(out.with_unmetered_rounds(!provider_complete))
+}
+
+pub(crate) fn workflow_completion_line(result: &crate::workflows::WorkflowResult) -> String {
+    if result.telemetry.unmetered_llm_calls > 0 {
+        format!(
+            "Workflow completed in {}ms (steps finished; token accounting unverified on {} LLM call(s))",
+            result.duration_ms, result.telemetry.unmetered_llm_calls
+        )
+    } else {
+        format!(
+            "Workflow completed successfully in {}ms",
+            result.duration_ms
+        )
+    }
+}
+
+pub(crate) fn workflow_tokens_line(telemetry: &crate::workflows::WorkflowTelemetry) -> String {
+    let total = telemetry.measured_tokens();
+    if telemetry.unmetered_llm_calls == 0 {
+        format!(
+            "Tokens: {} in / {} out / {} total",
+            telemetry.prompt_tokens, telemetry.completion_tokens, total
+        )
+    } else if total == 0 {
+        format!(
+            "Tokens: not tracked ({} LLM call(s) reported no token usage)",
+            telemetry.unmetered_llm_calls
+        )
+    } else {
+        format!(
+            "Tokens: {} in / {} out / {} known total (incomplete; {} LLM call(s) reported no token usage)",
+            telemetry.prompt_tokens,
+            telemetry.completion_tokens,
+            total,
+            telemetry.unmetered_llm_calls
+        )
+    }
 }
 
 pub(crate) fn print_workflow_telemetry(result: &crate::workflows::WorkflowResult) {
@@ -173,12 +222,7 @@ pub(crate) fn print_workflow_telemetry(result: &crate::workflows::WorkflowResult
         "      LLM calls: {}",
         result.telemetry.llm_calls.to_string().garden_healthy()
     );
-    println!(
-        "      Tokens: {} in / {} out / {} total",
-        result.telemetry.prompt_tokens,
-        result.telemetry.completion_tokens,
-        result.telemetry.total_tokens
-    );
+    println!("      {}", workflow_tokens_line(&result.telemetry));
     println!("      {}", workflow_cost_line(&result.telemetry));
     println!("      LLM latency: {}ms", result.telemetry.llm_latency_ms);
 }
@@ -483,6 +527,7 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
             messages.push(Message::user(request));
 
             let mut total_usage = LlmTokenUsage::default();
+            let mut has_unmetered_rounds = false;
             let mut total_cost: Option<f64> = None;
             let mut executed_tool_calls: usize = 0;
             let max_rounds = if tool_defs.is_empty() {
@@ -509,7 +554,7 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
 
                 let started = std::time::Instant::now();
                 let response = step_client
-                    .chat(
+                    .chat_with_meta(
                         messages.clone(),
                         send_tools,
                         crate::api::ThinkingMode::Enabled,
@@ -517,20 +562,32 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
                     .await;
                 let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-                let response = match response {
-                    Ok(response) => {
-                        let prompt_tokens = response.usage.prompt_tokens as u64;
-                        let completion_tokens = response.usage.completion_tokens as u64;
-                        let total_tokens = response.usage.total_tokens as u64;
+                let (response, meta) = match response {
+                    Ok((response, meta)) => {
+                        let round_usage = LlmTokenUsage {
+                            prompt_tokens: response.usage.prompt_tokens as u64,
+                            completion_tokens: response.usage.completion_tokens as u64,
+                            total_tokens: response.usage.total_tokens as u64,
+                        };
+                        let prompt_tokens = round_usage.prompt_tokens;
+                        let completion_tokens = round_usage.completion_tokens;
+                        let total_tokens = round_usage.total_tokens;
                         let reported_cost_usd = response.usage.cost;
+                        let round_provider_complete =
+                            meta.has_complete_provider_token_usage(&response.usage);
 
-                        total_usage.prompt_tokens =
-                            total_usage.prompt_tokens.saturating_add(prompt_tokens);
-                        total_usage.completion_tokens = total_usage
-                            .completion_tokens
-                            .saturating_add(completion_tokens);
-                        total_usage.total_tokens =
-                            total_usage.total_tokens.saturating_add(total_tokens);
+                        if round_usage.is_complete_for_budget() {
+                            total_usage.prompt_tokens =
+                                total_usage.prompt_tokens.saturating_add(prompt_tokens);
+                            total_usage.completion_tokens = total_usage
+                                .completion_tokens
+                                .saturating_add(completion_tokens);
+                            total_usage.total_tokens =
+                                total_usage.total_tokens.saturating_add(total_tokens);
+                        }
+                        if !round_provider_complete {
+                            has_unmetered_rounds = true;
+                        }
                         if let Some(cost) = reported_cost_usd {
                             *total_cost.get_or_insert(0.0) += cost;
                         }
@@ -543,10 +600,11 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
                             prompt_tokens,
                             completion_tokens,
                             total_tokens,
+                            round_provider_complete,
                             ?reported_cost_usd,
                             "workflow llm request completed"
                         );
-                        response
+                        (response, meta)
                     }
                     Err(err) => {
                         crate::observability::telemetry::increment_api_errors();
@@ -621,8 +679,9 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
                             }
                         }
                     }
-                    let mut out = workflow_llm_output_from_response(response)?;
-                    out.usage = Some(total_usage);
+                    let mut out = workflow_llm_output_from_response_with_meta(response, &meta)?;
+                    out.usage = total_usage.is_complete_for_budget().then_some(total_usage);
+                    out = out.with_unmetered_rounds(has_unmetered_rounds);
                     out.cost_usd = total_cost;
                     return Ok(out);
                 }
@@ -833,10 +892,17 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
                                         )
                                         .content;
 
-                                    let max_tool_tokens =
-                                        crate::agent::tool_dispatch::max_tool_result_tokens(
+                                    let next_round_has_tools =
+                                        !tool_defs.is_empty() && (round + 2 < max_rounds);
+                                    let remaining_room =
+                                        crate::agent::tool_dispatch::swl_tool_result_token_budget(
+                                            &messages,
+                                            next_round_has_tools.then_some(tool_defs.as_slice()),
+                                            &call.id,
                                             step_client.config().context_length,
+                                            step_client.config().max_tokens,
                                         );
+                                    let spill_budget = remaining_room.max(256);
                                     if tool_name == "file_read"
                                         && crate::agent::tool_dispatch::is_tool_results_spill_path(
                                             &call.function.arguments,
@@ -845,15 +911,19 @@ pub(crate) fn build_workflow_llm_handler_with_guardrails(
                                         crate::agent::tool_dispatch::format_spill_read_for_context(
                                             &call.function.arguments,
                                             &sanitized,
-                                            max_tool_tokens,
+                                            spill_budget,
                                         )
                                         .unwrap_or(sanitized)
                                     } else {
                                         let est =
                                             crate::token_count::estimate_content_tokens(&sanitized);
-                                        if est > max_tool_tokens {
-                                            crate::agent::tool_dispatch::summarize_and_spill(
-                                                &tool_name, &call.id, &sanitized, est,
+                                        if est > remaining_room {
+                                            crate::agent::tool_dispatch::summarize_and_spill_with_budget(
+                                                &tool_name,
+                                                &call.id,
+                                                &sanitized,
+                                                est,
+                                                spill_budget,
                                             )
                                             .await
                                         } else {
@@ -1480,9 +1550,9 @@ pub(crate) async fn handle_workflow_command(
                         match result.status {
                             crate::workflows::WorkflowStatus::Completed => {
                                 println!(
-                                    "\n   {} Workflow completed successfully in {}ms",
+                                    "\n   {} {}",
                                     Glyphs::flower(),
-                                    result.duration_ms
+                                    workflow_completion_line(&result)
                                 );
                             }
                             crate::workflows::WorkflowStatus::Failed => {
@@ -1639,9 +1709,9 @@ pub(crate) async fn handle_workflow_command(
                     match result.status {
                         crate::workflows::WorkflowStatus::Completed => {
                             println!(
-                                "\n   {} Workflow completed successfully in {}ms",
+                                "\n   {} {}",
                                 Glyphs::flower(),
-                                result.duration_ms
+                                workflow_completion_line(&result)
                             );
                         }
                         crate::workflows::WorkflowStatus::Failed => {
@@ -1870,5 +1940,239 @@ steps:
             WorkflowStatus::Failed,
             "headless Normal mode must fail closed on StepType::Pause"
         );
+    }
+
+    #[test]
+    fn workflow_llm_output_from_response_treats_all_zero_usage_as_unmetered() {
+        let zero_resp = crate::api::ChatResponse {
+            model: "mock-model".to_string(),
+            choices: vec![crate::api::types::Choice {
+                index: 0,
+                message: crate::api::types::Message::assistant("hello"),
+                reasoning_content: None,
+                finish_reason: Some("stop".to_string()),
+                logprobs: None,
+            }],
+            usage: crate::api::types::Usage::default(),
+            ..Default::default()
+        };
+        let zero_out = workflow_llm_output_from_response(zero_resp).expect("zero usage output");
+        assert!(
+            zero_out.usage.is_none(),
+            "all-zero provider usage must stay None so WorkflowExecutor counts it as unmetered"
+        );
+
+        let mut metered_resp = crate::api::ChatResponse {
+            model: "mock-model".to_string(),
+            choices: vec![crate::api::types::Choice {
+                index: 0,
+                message: crate::api::types::Message::assistant("hello"),
+                reasoning_content: None,
+                finish_reason: Some("stop".to_string()),
+                logprobs: None,
+            }],
+            ..Default::default()
+        };
+        metered_resp.usage.prompt_tokens = 12;
+        metered_resp.usage.completion_tokens = 8;
+        metered_resp.usage.total_tokens = 20;
+        let metered_out =
+            workflow_llm_output_from_response(metered_resp).expect("metered usage output");
+        assert_eq!(
+            metered_out.usage,
+            Some(LlmTokenUsage {
+                prompt_tokens: 12,
+                completion_tokens: 8,
+                total_tokens: 20,
+            })
+        );
+    }
+
+    #[test]
+    fn workflow_tokens_line_names_unmetered_and_partial_token_telemetry() {
+        let unmetered = crate::workflows::WorkflowTelemetry {
+            llm_calls: 2,
+            unmetered_llm_calls: 2,
+            ..Default::default()
+        };
+        let line = workflow_tokens_line(&unmetered);
+        assert!(
+            line.contains("not tracked") && line.contains("2 LLM call(s)"),
+            "{line}"
+        );
+
+        let partial = crate::workflows::WorkflowTelemetry {
+            llm_calls: 2,
+            prompt_tokens: 30,
+            completion_tokens: 20,
+            total_tokens: 0,
+            unmetered_llm_calls: 1,
+            ..Default::default()
+        };
+        let partial_line = workflow_tokens_line(&partial);
+        assert!(
+            partial_line.contains("50 known total") && partial_line.contains("incomplete"),
+            "{partial_line}"
+        );
+
+        let complete = crate::workflows::WorkflowTelemetry {
+            llm_calls: 1,
+            prompt_tokens: 30,
+            completion_tokens: 20,
+            total_tokens: 50,
+            unmetered_llm_calls: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            workflow_tokens_line(&complete),
+            "Tokens: 30 in / 20 out / 50 total"
+        );
+    }
+
+    #[test]
+    fn workflow_completion_line_qualifies_unverified_token_accounting() {
+        let mut res = crate::workflows::WorkflowResult {
+            workflow_name: "wf".to_string(),
+            run_id: None,
+            status: WorkflowStatus::Completed,
+            step_results: HashMap::new(),
+            outputs: HashMap::new(),
+            duration_ms: 420,
+            logs: std::collections::VecDeque::new(),
+            telemetry: crate::workflows::WorkflowTelemetry {
+                llm_calls: 2,
+                unmetered_llm_calls: 0,
+                ..Default::default()
+            },
+            stop_reason: None,
+        };
+        assert_eq!(
+            workflow_completion_line(&res),
+            "Workflow completed successfully in 420ms"
+        );
+
+        res.telemetry.unmetered_llm_calls = 1;
+        let qualified = workflow_completion_line(&res);
+        assert!(
+            qualified.contains("Workflow completed in 420ms")
+                && qualified.contains("token accounting unverified on 1 LLM call(s)"),
+            "expected qualified completion line, got: {qualified}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn workflow_llm_handler_latches_omitted_fields_and_keeps_fitting_tool_results_whole() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Live omitted `total_tokens` (`{"prompt_tokens":20,"completion_tokens":10}`)
+        // retains 20/10/30 in telemetry AND latches `unmetered_llm_calls` so step 2 stops under `max_tokens`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = r#"{"id":"x","object":"chat.completion","created":0,"model":"mock-model","choices":[{"index":0,"message":{"role":"assistant","content":"first step done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":10}}"#;
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(wire.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = Config {
+            endpoint,
+            model: "mock-model".to_string(),
+            ..Default::default()
+        };
+        cfg.retry.max_retries = 0;
+        let client = std::sync::Arc::new(crate::api::ApiClient::new(&cfg).unwrap());
+        let mut exec = WorkflowExecutor::new_with_config(&cfg.safety).with_async_llm_handler(
+            build_workflow_llm_handler_with_safety(client, cfg.model.clone(), &cfg.safety),
+        );
+        exec.load_yaml(
+            r#"
+name: cap_omitted_total
+max_tokens: 500
+steps:
+  - { id: s1, name: S1, type: llm, prompt: hello }
+  - { id: s2, name: S2, type: llm, prompt: should_not_run }
+"#,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let res = exec
+            .execute(
+                "cap_omitted_total",
+                HashMap::new(),
+                dir.path().to_path_buf(),
+            )
+            .await
+            .unwrap();
+        server_task.await.unwrap();
+
+        assert_eq!(res.status, WorkflowStatus::Failed);
+        assert_eq!(res.telemetry.prompt_tokens, 20);
+        assert_eq!(res.telemetry.completion_tokens, 10);
+        assert_eq!(res.telemetry.total_tokens, 30);
+        assert_eq!(res.telemetry.unmetered_llm_calls, 1);
+        assert!(!res.step_results.contains_key("s2"));
+
+        // 2. SWL tool result > half context window (~19k tokens on a 32,768 window, max_tokens=4,096)
+        // stays whole when the filled request still fits inside `context_length`.
+        let _g = crate::test_support::ExecGuard::hold();
+        let tool_dir = tempfile::tempdir().unwrap();
+        let over_half_file = tool_dir.path().join("over_half.txt");
+        let over_half_content = (1..=2_600)
+            .map(|i| format!("KEEP_WHOLE_LINE_{i} alpha beta"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&over_half_file, &over_half_content).unwrap();
+
+        let mock_server = crate::testing::mock_api::MockLlmServer::builder()
+            .with_tool_calls(vec![crate::testing::mock_api::MockToolCall {
+                id: "call_fit".to_string(),
+                name: "file_read".to_string(),
+                arguments: serde_json::json!({ "path": over_half_file }).to_string(),
+            }])
+            .with_response("INSPECTED_WHOLE")
+            .build()
+            .await;
+        let mut fit_cfg = Config {
+            endpoint: format!("{}/v1", mock_server.url()),
+            model: "mock-model".to_string(),
+            context_length: 32_768,
+            max_tokens: 4_096,
+            ..Default::default()
+        };
+        fit_cfg.retry.max_retries = 0;
+        fit_cfg.safety.allowed_paths = vec!["/**".to_string()];
+
+        let fit_client = std::sync::Arc::new(crate::api::ApiClient::new(&fit_cfg).unwrap());
+        let handler = build_workflow_llm_handler_with_safety(
+            fit_client,
+            fit_cfg.model.clone(),
+            &fit_cfg.safety,
+        );
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(tool_dir.path());
+        let fit_out = crate::tools::workspace_root::scope(
+            root,
+            handler(
+                "SWL agent: reader\n\nRequested tools: file_read\n\nRead file.",
+                &[],
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fit_out.content, "INSPECTED_WHOLE");
+        let captured = mock_server.captured_request_bodies().await;
+        assert_eq!(captured.len(), 2);
+        assert!(
+            !captured[1].contains("[SUMMARY —") && captured[1].contains("KEEP_WHOLE_LINE_2600"),
+            "tool result fitting in 32k window must not spill at half-window (16k)"
+        );
+        mock_server.stop().await;
     }
 }

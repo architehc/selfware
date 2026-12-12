@@ -1304,6 +1304,10 @@ pub struct Agent {
     /// Suspicious identifiers from the census, reused by the completion-time
     /// leak check against files changed this run.
     input_census_suspicious: Vec<String>,
+    /// True when the active task's suspicious-identifier census was truncated
+    /// (hit `SUSPICIOUS_MAX_IDENTIFIERS` or ran over an incomplete census walk),
+    /// requiring the completion leak check to fail closed.
+    pub(crate) input_census_truncated: bool,
     /// Completion-time leak-check latch (census suspicious identifiers vs
     /// changed files): the mutation sequence the most recent scan covered.
     /// `usize::MAX` = never scanned. Re-completing at the SAME sequence skips
@@ -2521,6 +2525,7 @@ impl Agent {
             credential_origin_endpoint,
             input_census_note: None,
             input_census_suspicious: Vec::new(),
+            input_census_truncated: false,
             leak_check_scanned_mutation_sequence: std::sync::atomic::AtomicUsize::new(usize::MAX),
             failed_install_streak: 0,
             resource_teardown: None,
@@ -3564,6 +3569,10 @@ impl Agent {
                     crate::safety::tool_metadata::classify_tool_metadata(&def.function.name)
                         .is_some_and(|m| m.read_only)
                 });
+            }
+            if !self.current_task_context.trim().is_empty() {
+                let task_type = crate::tools::classify_task(self.task_context_for_classification());
+                defs = crate::tools::reorder_tools(defs, task_type);
             }
             Some(defs)
         } else {
@@ -5123,6 +5132,11 @@ impl Agent {
         scouted: &crate::boot::endpoint_scout::ScoutedEndpoint,
     ) -> Result<()> {
         let defaults = crate::config::Config::default();
+        let user_explicit_ctx =
+            crate::config::unpack::provenance_is_user_set(&self.config, "context_length");
+        let user_explicit_max_tok =
+            crate::config::unpack::provenance_is_user_set(&self.config, "max_tokens");
+        let live_ctx = scouted.context_length.filter(|&c| c > 0);
         let matched = crate::config::match_profile(&scouted.model);
         let profile = if let Some(existing) = scouted
             .profile_name
@@ -5133,8 +5147,13 @@ impl Agent {
             let mut p = existing;
             p.endpoint = scouted.endpoint.clone();
             p.model = scouted.model.clone();
-            if let Some(ctx) = scouted.context_length.filter(|&c| c > 0) {
+            if let Some(ctx) = live_ctx {
                 p.context_length = ctx;
+            } else if !user_explicit_ctx {
+                p.context_length = crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH;
+            }
+            if !user_explicit_max_tok && p.max_tokens > p.context_length / 2 {
+                p.max_tokens = (p.context_length / 2).max(1024);
             }
             let has_nonempty_key = p
                 .api_key
@@ -5148,15 +5167,7 @@ impl Agent {
             }
             p
         } else {
-            let context_length = scouted
-                .context_length
-                .filter(|&c| c > 0)
-                .or_else(|| matched.as_ref().and_then(|p| p.context_length))
-                .unwrap_or(if self.config.context_length > 0 {
-                    self.config.context_length
-                } else {
-                    crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH
-                });
+            let context_length = live_ctx.unwrap_or(crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH);
             let max_tokens = matched
                 .as_ref()
                 .and_then(|p| p.max_tokens)
@@ -5186,10 +5197,6 @@ impl Agent {
             }
         };
 
-        let user_explicit_ctx =
-            crate::config::unpack::provenance_is_user_set(&self.config, "context_length");
-        let user_explicit_max_tok =
-            crate::config::unpack::provenance_is_user_set(&self.config, "max_tokens");
         let mut profile = profile;
         if user_explicit_ctx {
             profile.context_length = self.config.context_length;
@@ -5205,6 +5212,19 @@ impl Agent {
         config.max_tokens = profile.max_tokens;
         config.temperature = profile.temperature;
         config.context_length = profile.context_length;
+        if !user_explicit_ctx {
+            if live_ctx.is_some() {
+                config.sources.set(
+                    "context_length",
+                    crate::config::provenance::ConfigSource::AutoConfig,
+                );
+            } else {
+                config.sources.set(
+                    "context_length",
+                    crate::config::provenance::ConfigSource::Default,
+                );
+            }
+        }
         config.extra_body = profile.extra_body.clone();
         config.agent.native_function_calling =
             profile.effective_native_function_calling(config.agent.native_function_calling);
@@ -5862,6 +5882,83 @@ mod scout_failover_tests {
     }
 
     #[tokio::test]
+    async fn apply_scouted_endpoint_withholds_unverified_profile_and_old_config_context_when_live_ctx_is_none(
+    ) {
+        let mut cfg = mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.context_length = 1_000_000;
+        cfg.max_tokens = 65_536;
+        cfg.models.insert(
+            "local256k".to_string(),
+            ModelProfile {
+                endpoint: "http://127.0.0.1:8787/v1".to_string(),
+                model: "lfm3-1.7b-256k-gsq".to_string(),
+                api_key: None,
+                max_tokens: 65_536,
+                temperature: 0.2,
+                context_length: 262_144,
+                ..Default::default()
+            },
+        );
+        let mut agent = Agent::new(cfg).await.expect("construct mock agent");
+
+        // 1. Unnamed scout for a 256k-profiled model with `context_length: None`:
+        //    must NOT copy 262_144 from `match_profile` or 1_000_000 from old `config.context_length`.
+        let unknown_live_ctx = ScoutedEndpoint {
+            provider: "Local Llama".to_string(),
+            endpoint: "http://127.0.0.1:8787/v1".to_string(),
+            model: "lfm3-1.7b-256k-gsq".to_string(),
+            context_length: None,
+            latency_ms: 4,
+            profile_name: None,
+        };
+        agent
+            .apply_scouted_endpoint(&unknown_live_ctx)
+            .expect("apply scouted endpoint with unknown live context");
+        assert_eq!(
+            agent.config().context_length,
+            crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH
+        );
+        assert_eq!(
+            agent.config().source_of("context_length"),
+            crate::config::provenance::ConfigSource::Default
+        );
+
+        // 2. Named profile with `context_length: 262_144` and `scout.context_length: None`
+        //    must also fall back to conservative `UNKNOWN_MODEL_CONTEXT_LENGTH` rather than
+        //    treating the static profile hint as a live-verified served window.
+        let named_unknown_ctx = ScoutedEndpoint {
+            provider: "Profile [local256k]".to_string(),
+            endpoint: "http://127.0.0.1:8787/v1".to_string(),
+            model: "lfm3-1.7b-256k-gsq".to_string(),
+            context_length: None,
+            latency_ms: 4,
+            profile_name: Some("local256k".to_string()),
+        };
+        agent
+            .apply_scouted_endpoint(&named_unknown_ctx)
+            .expect("apply named profile with unknown live context");
+        assert_eq!(
+            agent.config().context_length,
+            crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH
+        );
+        assert!(agent.config().max_tokens <= crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH / 2);
+
+        // 3. Explicit user-set `context_length` provenance is still preserved.
+        let mut explicit_cfg = mock_agent_config("http://127.0.0.1:9/v1");
+        explicit_cfg.context_length = 49_152;
+        explicit_cfg.max_tokens = 4_096;
+        explicit_cfg.sources.set(
+            "context_length",
+            crate::config::provenance::ConfigSource::ConfigFile("selfware.toml".into()),
+        );
+        let mut explicit_agent = Agent::new(explicit_cfg).await.expect("explicit agent");
+        explicit_agent
+            .apply_scouted_endpoint(&unknown_live_ctx)
+            .expect("apply scouted endpoint preserving user-set context_length");
+        assert_eq!(explicit_agent.config().context_length, 49_152);
+    }
+
+    #[tokio::test]
     async fn autonomous_yolo_daemon_and_supervised_modes_disable_blocking_ask_user() {
         let mut cfg = mock_agent_config("http://127.0.0.1:9/v1");
         cfg.ui.allow_clarification = true;
@@ -6003,5 +6100,82 @@ mod scout_failover_tests {
             .await
             .expect("yolo unattended must skip without blocking TTY");
         assert!(!approved_unattended);
+    }
+
+    #[tokio::test]
+    async fn api_tools_reorders_active_declarations_for_classified_task_type() {
+        let _env = EnvGuard::capture(&["SELFWARE_COMPACT_TOOLS"]);
+        std::env::remove_var("SELFWARE_COMPACT_TOOLS");
+
+        let mut cfg = mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.model = "mock-large-model".to_string();
+        cfg.context_length = 65_536;
+        cfg.agent.native_function_calling = true;
+
+        let mut agent = Agent::new(cfg).await.expect("construct agent");
+        agent.tools.activate("git_commit");
+
+        // Baseline (no active task context): registration order preserved.
+        let baseline_names: Vec<String> = agent
+            .api_tools()
+            .expect("native FC returns baseline api_tools")
+            .into_iter()
+            .map(|d| d.function.name)
+            .collect();
+
+        // 1. Ship task: primary git/ship tools move ahead of non-primary tools deterministically.
+        agent.current_task_context = "commit and push the current branch".to_string();
+        assert_eq!(
+            crate::tools::classify_task(agent.task_context_for_classification()),
+            crate::tools::TaskType::Ship
+        );
+        let ship_names: Vec<String> = agent
+            .api_tools()
+            .expect("native FC returns ship-ordered api_tools")
+            .into_iter()
+            .map(|d| d.function.name)
+            .collect();
+        assert_eq!(ship_names.len(), baseline_names.len());
+        assert_eq!(ship_names[0], "git_status");
+        assert_eq!(ship_names[1], "git_diff");
+        assert_eq!(ship_names[2], "git_commit");
+        let file_write_idx = ship_names
+            .iter()
+            .position(|n| n == "file_write")
+            .expect("file_write remains present");
+        let file_read_idx = ship_names
+            .iter()
+            .position(|n| n == "file_read")
+            .expect("file_read remains present");
+        assert!(
+            file_read_idx < file_write_idx,
+            "secondary tool file_read ({file_read_idx}) must precede rest tool file_write ({file_write_idx})"
+        );
+
+        // Repeated calls with unchanged task context keep identical deterministic order.
+        let ship_names_repeat: Vec<String> = agent
+            .api_tools()
+            .expect("native FC returns deterministic ship-ordered api_tools")
+            .into_iter()
+            .map(|d| d.function.name)
+            .collect();
+        assert_eq!(ship_names, ship_names_repeat);
+
+        // 2. Test task: primary `cargo_test`, `file_read`, `file_edit`, `cargo_check` lead.
+        agent.current_task_context = "run unit tests and verify test coverage".to_string();
+        assert_eq!(
+            crate::tools::classify_task(agent.task_context_for_classification()),
+            crate::tools::TaskType::Test
+        );
+        let test_names: Vec<String> = agent
+            .api_tools()
+            .expect("native FC returns test-ordered api_tools")
+            .into_iter()
+            .map(|d| d.function.name)
+            .collect();
+        assert_eq!(
+            &test_names[..4],
+            &["cargo_test", "file_read", "file_edit", "cargo_check"]
+        );
     }
 }

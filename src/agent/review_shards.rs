@@ -177,9 +177,7 @@ pub(crate) fn effective_shard_tokens(
 ) -> usize {
     let room = context_length
         .saturating_sub(shard_max_tokens)
-        .saturating_sub(SHARD_PROMPT_RESERVE)
-        .saturating_mul(9)
-        / 10;
+        .saturating_sub(SHARD_PROMPT_RESERVE);
     configured.min(room)
 }
 
@@ -739,45 +737,46 @@ pub(crate) fn verify_quote(lines: &[(usize, String)], line: usize, quote: &str) 
         return QuoteVerdict::Unverified(std::borrow::Cow::Borrowed("no usable evidence quote"));
     }
     let norm: Vec<(usize, String)> = lines.iter().map(|(n, t)| (*n, normalize(t))).collect();
-    let match_span_at = |idx: usize| -> Option<(usize, usize)> {
+    let match_lines_at = |idx: usize| -> Option<(usize, Vec<usize>)> {
         // Every quote line, in order, within the lines from idx onward
-        // (a small gap tolerated for blank/short elided lines).
+        // (a small gap tolerated for blank/short elided lines). Record ONLY
+        // the delivered file line numbers where a kept quote fragment actually
+        // matched (never unmatched gap lines).
         let mut pos = idx;
-        let mut last_matched = idx;
+        let mut matched = Vec::with_capacity(q.len());
         for (k, ql) in q.iter().enumerate() {
             let window_end = if k == 0 { pos + 1 } else { pos + 4 };
             let found =
                 (pos..window_end.min(norm.len())).find(|&j| norm[j].1.contains(ql.as_str()));
             let j = found?;
-            last_matched = j;
+            matched.push(norm[j].0);
             pos = j + 1;
         }
-        Some((norm[idx].0, norm[last_matched].0))
+        Some((norm[idx].0, matched))
     };
-    let candidates: Vec<(usize, usize)> = (0..norm.len()).filter_map(match_span_at).collect();
+    let candidates: Vec<(usize, Vec<usize>)> = (0..norm.len()).filter_map(match_lines_at).collect();
     if candidates.is_empty() {
         return QuoteVerdict::Unverified(std::borrow::Cow::Borrowed(
             "evidence quote not found in the lines read",
         ));
     }
-    let delivered_cited = norm.iter().any(|&(n, _)| n == line);
-    let cand_dist = |&(s, e): &(usize, usize)| -> usize {
-        if s == line || (s <= line && line <= e && delivered_cited) {
+    let cand_dist = |(s, matched): &(usize, Vec<usize>)| -> usize {
+        if matched.contains(&line) {
             0
         } else {
             s.abs_diff(line)
         }
     };
-    let &(at, end_at) = candidates
+    let (at, matched) = candidates
         .iter()
         .min_by_key(|p| cand_dist(p))
         .expect("non-empty");
+    let at = *at;
     let distance = at.abs_diff(line);
-    // A multi-line quote may start above `line` and span across blank/short
-    // lines up to `end_at` — `line` itself must be a line the shard read
-    // (formal/ReviewBounds.lean, RV6 `recorded_is_grounded`).
-    let spans_cited = at <= line && line <= end_at && delivered_cited;
-    if distance == 0 || spans_cited {
+    // `Verified` holds strictly when `line` itself is one of the delivered
+    // lines where a kept quote fragment matched — never an unmatched gap line
+    // between fragments (formal/ReviewBounds.lean, RV6 `recorded_is_grounded`).
+    if matched.contains(&line) {
         QuoteVerdict::Verified
     } else if distance <= RELOCATE_MAX_DISTANCE {
         QuoteVerdict::Relocated(at)
@@ -1067,7 +1066,11 @@ fn render_shard_prompt(
     slices: &[&Slice],
 ) -> String {
     let mut out = String::new();
-    out.push_str(&format!("Review task: {task}\n\n{inventory}\n\n"));
+    if inventory.is_empty() {
+        out.push_str(&format!("Review task: {task}\n\n"));
+    } else {
+        out.push_str(&format!("Review task: {task}\n\n{inventory}\n\n"));
+    }
     out.push_str(&format!(
         "You are reading shard {} of {} of this review: {} file slice(s). Review only what is \
          shown here; other readers cover the rest of the repository.\n\n",
@@ -1108,6 +1111,82 @@ fn render_shard_prompt(
          file: a finding whose quote is not on the cited line is discarded.",
     );
     out
+}
+
+fn measure_shard_request_tokens(messages: &[Message]) -> usize {
+    // A shard side call may run with `Workload(Synthesis)` on attempt 0 and
+    // `ThinkingMode::Disabled` (`thinking_off()`) on retry or under tight wall
+    // clocks. Measuring with `Disabled` includes the disabled-thinking system
+    // instruction overhead that `side_chat` adds when needed and bounds both
+    // request modes as well as `estimate_messages_tokens`.
+    crate::api::estimate_request_message_tokens(messages, crate::api::ThinkingMode::Disabled)
+        .max(crate::token_count::estimate_messages_tokens(messages))
+}
+
+fn assemble_shard_messages<F>(
+    task: &str,
+    index: usize,
+    total: usize,
+    slices: &[&Slice],
+    context_length: usize,
+    shard_output_reserve: usize,
+    mut render_inventory: F,
+) -> Vec<Message>
+where
+    F: FnMut(usize) -> String,
+{
+    let max_input_tokens = context_length.saturating_sub(shard_output_reserve);
+    let build_msgs = |task_text: &str, inv_text: &str| {
+        vec![
+            Message::system(SHARD_SYSTEM_PROMPT),
+            Message::user(render_shard_prompt(
+                task_text, inv_text, index, total, slices,
+            )),
+        ]
+    };
+
+    let skeleton_msgs = build_msgs(task, "");
+    let skeleton_tokens = measure_shard_request_tokens(&skeleton_msgs);
+    if skeleton_tokens >= max_input_tokens {
+        if skeleton_tokens > max_input_tokens && !task.is_empty() {
+            let empty_task_msgs = build_msgs("", "");
+            let empty_task_tokens = measure_shard_request_tokens(&empty_task_msgs);
+            if empty_task_tokens <= max_input_tokens {
+                let mut task_cap = max_input_tokens.saturating_sub(empty_task_tokens);
+                loop {
+                    let shrunk_task =
+                        super::context::shrink_text_head_tail_to_tokens(task, task_cap);
+                    let candidate = build_msgs(&shrunk_task, "");
+                    let measured = measure_shard_request_tokens(&candidate);
+                    if measured <= max_input_tokens {
+                        return candidate;
+                    }
+                    if task_cap == 0 {
+                        return empty_task_msgs;
+                    }
+                    let excess = measured.saturating_sub(max_input_tokens).max(1);
+                    task_cap = task_cap.saturating_sub(excess);
+                }
+            }
+        }
+        return skeleton_msgs;
+    }
+
+    let mut inv_room = max_input_tokens.saturating_sub(skeleton_tokens);
+    while inv_room > 0 {
+        let shard_inventory = render_inventory(inv_room);
+        if shard_inventory.is_empty() {
+            return skeleton_msgs;
+        }
+        let candidate = build_msgs(task, &shard_inventory);
+        let measured = measure_shard_request_tokens(&candidate);
+        if measured <= max_input_tokens {
+            return candidate;
+        }
+        let excess = measured.saturating_sub(max_input_tokens).max(1);
+        inv_room = inv_room.saturating_sub(excess);
+    }
+    skeleton_msgs
 }
 
 impl Agent {
@@ -1320,29 +1399,20 @@ impl Agent {
         let shards = pack_shards(&metas, pack_budget);
         let task = self.task_context_for_classification().to_string();
         let shard_output_reserve = cfg.shard_max_tokens.max(1024);
-        let sys_tokens = estimate_content_tokens(SHARD_SYSTEM_PROMPT);
         let prompts: Vec<Vec<Message>> = shards
             .iter()
             .enumerate()
             .map(|(i, idx)| {
                 let refs: Vec<&Slice> = idx.iter().map(|&j| &slices[j]).collect();
-                let skeleton_prompt = render_shard_prompt(&task, "", i, shards.len(), &refs);
-                let used_shard_tokens = sys_tokens
-                    .saturating_add(estimate_content_tokens(&skeleton_prompt))
-                    .saturating_add(shard_output_reserve)
-                    .saturating_add(32);
-                let shard_inv_room = self.config.context_length.saturating_sub(used_shard_tokens);
-                let shard_inventory = self.render_review_shard_inventory(shard_inv_room);
-                vec![
-                    Message::system(SHARD_SYSTEM_PROMPT),
-                    Message::user(render_shard_prompt(
-                        &task,
-                        &shard_inventory,
-                        i,
-                        shards.len(),
-                        &refs,
-                    )),
-                ]
+                assemble_shard_messages(
+                    &task,
+                    i,
+                    shards.len(),
+                    &refs,
+                    self.config.context_length,
+                    shard_output_reserve,
+                    |room| self.render_review_shard_inventory(room),
+                )
             })
             .collect();
         let files_targeted = targets.len();
@@ -1751,6 +1821,121 @@ mod cancel_classification_tests {
             breaker.failure_counts(),
             (0, 0, 0, 0),
             "cancelled shards must not be counted as transport/format/timeout failures"
+        );
+    }
+
+    #[test]
+    fn assembled_shard_messages_fit_context_window_when_inventory_room_is_zero_or_sub_header() {
+        use crate::analysis::repo_inventory::{RepoInventory, ReviewScope};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"shard-fit\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub mod a;\npub mod b;\npub fn entry() { a::fa(); b::fb(); }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "pub fn fa() {}\n").unwrap();
+        std::fs::write(dir.path().join("src/b.rs"), "pub fn fb() {}\n").unwrap();
+
+        let inv = RepoInventory::scan(dir.path()).unwrap();
+        let plan = inv.review_plan(ReviewScope::whole_repository());
+        let full_inv_tokens = estimate_content_tokens(&inv.render_compact(&plan, 10_000));
+        assert!(full_inv_tokens > 80);
+
+        let numbered: String = (1..=40)
+            .map(|n| format!("{n}\tpub fn helper_{n}(v: usize) -> usize {{ v + {n} }}\n"))
+            .collect();
+        let slice = Slice {
+            path: "src/lib.rs".to_string(),
+            start: 1,
+            end: 40,
+            total_lines: 40,
+            tokens: estimate_content_tokens(&numbered),
+            content: numbered,
+            notes: Vec::new(),
+            args: serde_json::json!({"path": "src/lib.rs", "line_range": [1, 40]}),
+            payload: String::new(),
+        };
+        let refs = [&slice];
+        let long_task = format!(
+            "Review this repository thoroughly for memory/logic defects. Context: {}",
+            "focus on edge cases and bounds checks; ".repeat(60)
+        );
+        let shard_output_reserve = 1_024;
+        let skeleton_only = vec![
+            Message::system(SHARD_SYSTEM_PROMPT),
+            Message::user(render_shard_prompt(&long_task, "", 0, 1, &refs)),
+        ];
+        let skeleton_tokens = measure_shard_request_tokens(&skeleton_only);
+
+        // 1. Exact zero inventory room: inventory must drop cleanly and fit.
+        let zero_room_ctx = skeleton_tokens + shard_output_reserve;
+        let zero_msgs = assemble_shard_messages(
+            &long_task,
+            0,
+            1,
+            &refs,
+            zero_room_ctx,
+            shard_output_reserve,
+            |room| inv.render_compact(&plan, room),
+        );
+        assert!(
+            measure_shard_request_tokens(&zero_msgs) + shard_output_reserve <= zero_room_ctx,
+            "zero-room shard prompt exceeded context window"
+        );
+
+        // 2. Sub-header inventory room (strictly smaller than full header):
+        // assembled request + output reserve must never exceed `context_length`.
+        for extra_room in [1, 5, 20, 45] {
+            let tight_ctx = skeleton_tokens + shard_output_reserve + extra_room;
+            let msgs = assemble_shard_messages(
+                &long_task,
+                0,
+                1,
+                &refs,
+                tight_ctx,
+                shard_output_reserve,
+                |room| inv.render_compact(&plan, room),
+            );
+            let measured_disabled = crate::api::estimate_request_message_tokens(
+                &msgs,
+                crate::api::ThinkingMode::Disabled,
+            );
+            let measured_workload = crate::api::estimate_request_message_tokens(
+                &msgs,
+                crate::api::ThinkingMode::Workload(crate::config::TurnWorkload::Synthesis),
+            );
+            assert!(
+                measured_disabled + shard_output_reserve <= tight_ctx,
+                "extra_room={extra_room}: disabled-thinking tokens {measured_disabled} + {shard_output_reserve} > {tight_ctx}"
+            );
+            assert!(
+                measured_workload + shard_output_reserve <= tight_ctx,
+                "extra_room={extra_room}: workload tokens {measured_workload} + {shard_output_reserve} > {tight_ctx}"
+            );
+        }
+
+        // 3. Uncapped task text pushing skeleton past `context_length - reserve`:
+        // task text is shrunk so the assembled request still fits.
+        let sub_skeleton_ctx = skeleton_tokens + shard_output_reserve - 200;
+        let shrunk_msgs = assemble_shard_messages(
+            &long_task,
+            0,
+            1,
+            &refs,
+            sub_skeleton_ctx,
+            shard_output_reserve,
+            |room| inv.render_compact(&plan, room),
+        );
+        assert!(
+            measure_shard_request_tokens(&shrunk_msgs) + shard_output_reserve <= sub_skeleton_ctx,
+            "oversized-task shard prompt must shrink task to fit window"
         );
     }
 }

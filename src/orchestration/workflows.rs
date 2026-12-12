@@ -479,6 +479,16 @@ fn default_string_type() -> String {
     "string".to_string()
 }
 
+/// Strip a single trailing `@<digits>` loop-iteration suffix from a
+/// `step_results` key (`"step_id@0"` -> `"step_id"`), leaving keys without a
+/// numeric iteration suffix (`"req@step"`, `"plain"`, `"foo@"`) intact.
+fn strip_loop_iteration_suffix(key: &str) -> &str {
+    match key.rsplit_once('@') {
+        Some((base, iter)) if !iter.is_empty() && iter.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => key,
+    }
+}
+
 /// Workflow output
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowOutput {
@@ -516,6 +526,23 @@ pub struct LlmTokenUsage {
     pub total_tokens: u64,
 }
 
+impl LlmTokenUsage {
+    /// Measured tokens reported for this call: `total_tokens`, or
+    /// `prompt_tokens + completion_tokens` when `total_tokens` was left at 0.
+    pub fn measured_tokens(&self) -> u64 {
+        self.total_tokens
+            .max(self.prompt_tokens.saturating_add(self.completion_tokens))
+    }
+
+    /// True when the provider reported non-zero token counts (`!0/0/0`) that
+    /// can be enforced against a token budget. Field-presence completeness
+    /// (`prompt_tokens`, `completion_tokens`, and `total_tokens` all supplied
+    /// by the provider) is tracked on `LlmCallOutput`.
+    pub fn is_complete_for_budget(&self) -> bool {
+        self.measured_tokens() > 0
+    }
+}
+
 /// Rich LLM step output used by the workflow executor.
 #[derive(Debug, Clone, Default)]
 pub struct LlmCallOutput {
@@ -526,6 +553,11 @@ pub struct LlmCallOutput {
     /// `usage.cost`). `None` when the provider reported none — never an
     /// estimate from token counts (AGENTS.md rules 3 and 4).
     pub cost_usd: Option<f64>,
+    /// True when at least one LLM round omitted a required provider usage
+    /// field (`prompt_tokens`, `completion_tokens`, or `total_tokens`) or
+    /// returned all-zero `0/0/0` usage. Reported/derived numbers remain in
+    /// `usage` for telemetry while latching `unmetered_llm_calls` for caps.
+    pub(crate) has_unmetered_rounds: bool,
 }
 
 impl LlmCallOutput {
@@ -535,6 +567,7 @@ impl LlmCallOutput {
             usage: None,
             model: None,
             cost_usd: None,
+            has_unmetered_rounds: false,
         }
     }
 
@@ -551,6 +584,11 @@ impl LlmCallOutput {
     /// Attach the provider-reported cost; `None` leaves the call uncosted.
     pub fn with_reported_cost(mut self, cost_usd: Option<f64>) -> Self {
         self.cost_usd = cost_usd;
+        self
+    }
+
+    pub(crate) fn with_unmetered_rounds(mut self, has_unmetered_rounds: bool) -> Self {
+        self.has_unmetered_rounds = has_unmetered_rounds;
         self
     }
 }
@@ -586,9 +624,11 @@ pub struct WorkflowTelemetry {
     pub completed_steps: u64,
     pub failed_steps: u64,
     pub skipped_steps: u64,
-    /// LLM calls whose handler reported no token usage. Their tokens are
-    /// NOT in the totals above, so a `max_tokens` budget cannot see them;
-    /// this count keeps that gap visible instead of silently under-billing.
+    /// LLM calls with missing or incomplete provider token accounting (including
+    /// calls that omitted a provider token field or reported no/zero usage).
+    /// Any partial reported token fields are already included in the totals
+    /// above, while this count keeps incomplete accounting visible and halts
+    /// `max_tokens` budgets without guessing missing values.
     #[serde(default)]
     pub unmetered_llm_calls: u64,
 }
@@ -645,8 +685,9 @@ impl WorkflowTelemetry {
 /// Declared at the top level of a workflow YAML (`max_wall_secs:`,
 /// `max_tokens:`) or an SWL workflow definition. Tokens are the MEASURED
 /// usage the LLM handler reported (`WorkflowTelemetry::measured_tokens`,
-/// AGENTS.md §4) — calls that reported no usage are counted in
-/// `unmetered_llm_calls` and named in the stop reason, never guessed.
+/// AGENTS.md §4) — calls with missing or incomplete provider token accounting
+/// are counted in `unmetered_llm_calls` (with any partial token fields included
+/// in measured totals) and named in the stop reason, never guessed.
 /// The check runs between steps, so the step that crosses the limit can
 /// overshoot it; the next step then does not start. Because loop, `until`
 /// and condition bodies are checked per body step, the overrun is at most
@@ -711,16 +752,19 @@ pub enum WorkflowStopReason {
         /// Elapsed run time when the check fired.
         elapsed_ms: u64,
     },
-    /// `max_tokens` was reached.
+    /// `max_tokens` was reached or halted on incomplete provider token accounting.
     #[error(
-        "token budget exhausted: {used_tokens} measured tokens used, max_tokens={max_tokens} ({unmetered_llm_calls} LLM call(s) reported no usage and are not counted)"
+        "token budget exhausted: {used_tokens} measured tokens used, max_tokens={max_tokens} ({unmetered_llm_calls} LLM call(s) had missing or incomplete provider token accounting; any partial token fields were included in measured totals and halted the budget)"
     )]
     TokenBudget {
         /// The configured limit.
         max_tokens: u64,
-        /// Measured tokens used when the check fired.
+        /// Measured tokens used when the check fired (including any partial
+        /// reported token fields from calls counted in `unmetered_llm_calls`).
         used_tokens: u64,
-        /// LLM calls whose usage was unknown (not in `used_tokens`).
+        /// LLM calls with missing or incomplete provider token accounting
+        /// (any partial token fields reported by those calls are included in
+        /// `used_tokens`).
         unmetered_llm_calls: u64,
     },
 }
@@ -1434,10 +1478,13 @@ impl WorkflowContext {
                 self.telemetry.prompt_tokens += usage.prompt_tokens;
                 self.telemetry.completion_tokens += usage.completion_tokens;
                 self.telemetry.total_tokens += usage.total_tokens;
-                self.telemetry.unmetered_llm_calls =
-                    self.telemetry.unmetered_llm_calls.saturating_sub(1);
-                if usage.total_tokens > 0 {
-                    add_tokens_processed(usage.total_tokens);
+                if usage.is_complete_for_budget() && !output.has_unmetered_rounds {
+                    self.telemetry.unmetered_llm_calls =
+                        self.telemetry.unmetered_llm_calls.saturating_sub(1);
+                }
+                let measured = usage.measured_tokens();
+                if measured > 0 {
+                    add_tokens_processed(measured);
                 }
             }
             if let Some(c) = output.cost_usd {
@@ -1477,12 +1524,18 @@ impl WorkflowContext {
         self.telemetry.total_tokens += usage.total_tokens;
         self.telemetry.add_reported_cost(output.cost_usd);
 
-        if output.usage.is_none() {
+        if !output
+            .usage
+            .as_ref()
+            .is_some_and(LlmTokenUsage::is_complete_for_budget)
+            || output.has_unmetered_rounds
+        {
             self.telemetry.unmetered_llm_calls += 1;
         }
 
-        if usage.total_tokens > 0 {
-            add_tokens_processed(usage.total_tokens);
+        let measured = usage.measured_tokens();
+        if measured > 0 {
+            add_tokens_processed(measured);
         }
 
         record_workflow_llm_call(
@@ -1877,6 +1930,12 @@ impl WorkflowExecutor {
 
         let mut seen_ids = HashSet::new();
         for step in &workflow.steps {
+            if step.id.contains('@') {
+                issues.push(format!(
+                    "Workflow '{}' step id '{}' cannot contain '@' (reserved for loop iteration suffixes)",
+                    name, step.id
+                ));
+            }
             if !seen_ids.insert(step.id.as_str()) {
                 issues.push(format!(
                     "Workflow '{}' has duplicate step id '{}'",
@@ -2782,10 +2841,12 @@ impl WorkflowExecutor {
             // must fail the workflow: never report success when a required
             // step failed.
             let required_step_failed = context.step_results.iter().any(|(key, result)| {
+                let base_id = strip_loop_iteration_suffix(key);
                 result.status == StepStatus::Failed
-                    && workflow.steps.iter().any(|s| {
-                        s.required && s.id == key.split('@').next().unwrap_or(key.as_str())
-                    })
+                    && workflow
+                        .steps
+                        .iter()
+                        .any(|s| s.required && (s.id == key.as_str() || s.id == base_id))
             });
             context.status = if required_step_failed || context.stop_reason.is_some() {
                 WorkflowStatus::Failed
@@ -3077,6 +3138,229 @@ impl WorkflowExecutor {
         Ok(())
     }
 
+    fn reject_private_discovery_in_token_fragments(
+        cand: &str,
+        kind: &str,
+        raw_display: &str,
+    ) -> Result<()> {
+        Self::reject_private_discovery_components(std::path::Path::new(cand), kind, raw_display)?;
+        for frag in cand.split([
+            '"', '\'', '(', ')', '{', '}', '[', ']', ';', ',', ':', ' ', '\t', '\n', '\r', '<',
+            '>', '=',
+        ]) {
+            if frag.is_empty() {
+                continue;
+            }
+            Self::reject_private_discovery_components(
+                std::path::Path::new(frag),
+                kind,
+                raw_display,
+            )?;
+            let stripped = frag.trim_start_matches(['-', '+', '?']);
+            if !stripped.is_empty() && stripped != frag {
+                Self::reject_private_discovery_components(
+                    std::path::Path::new(stripped),
+                    kind,
+                    raw_display,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn expand_workflow_tilde(cand: &str) -> String {
+        let home = || {
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .ok()
+                .filter(|h| !h.is_empty())
+        };
+        if cand == "~" {
+            return home().unwrap_or_else(|| cand.to_string());
+        }
+        if let Some(rest) = cand.strip_prefix("~/").or_else(|| cand.strip_prefix("~\\")) {
+            if let Some(h) = home() {
+                return std::path::Path::new(&h)
+                    .join(rest)
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        }
+        cand.to_string()
+    }
+
+    fn is_missing_path_io_error(err: &std::io::Error) -> bool {
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+        ) {
+            return true;
+        }
+        #[cfg(unix)]
+        if matches!(
+            err.raw_os_error(),
+            Some(code) if code == libc::ENOTDIR || code == libc::ENAMETOOLONG
+        ) {
+            return true;
+        }
+        false
+    }
+
+    fn inspect_path_for_private_discovery(
+        cand_path: &std::path::Path,
+        base_dir: &std::path::Path,
+        kind: &str,
+        raw_display: &str,
+        depth: usize,
+    ) -> Result<bool> {
+        if depth > 32 {
+            anyhow::bail!(
+                "Workflow shell {} '{}' exceeded symlink resolution depth (refused for private discovery safety)",
+                kind,
+                raw_display
+            );
+        }
+        Self::reject_private_discovery_components(cand_path, kind, raw_display)?;
+
+        let is_abs = cand_path.is_absolute();
+        let full_probe = if is_abs {
+            cand_path.to_path_buf()
+        } else {
+            base_dir.join(cand_path)
+        };
+        Self::reject_private_discovery_components(&full_probe, kind, raw_display)?;
+
+        let mut cur = if is_abs {
+            std::path::PathBuf::new()
+        } else {
+            base_dir.to_path_buf()
+        };
+        let mut any_relative_exists = false;
+
+        for comp in cand_path.components() {
+            match comp {
+                std::path::Component::Prefix(p) => {
+                    cur.push(p.as_os_str());
+                    continue;
+                }
+                std::path::Component::RootDir => {
+                    cur.push(std::path::MAIN_SEPARATOR_STR);
+                    continue;
+                }
+                std::path::Component::CurDir => {
+                    if !is_abs {
+                        any_relative_exists = true;
+                    }
+                    continue;
+                }
+                std::path::Component::ParentDir => cur.push(".."),
+                std::path::Component::Normal(part) => cur.push(part),
+            }
+
+            Self::reject_private_discovery_components(&cur, kind, raw_display)?;
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if !is_abs {
+                        any_relative_exists = true;
+                    }
+                    if meta.file_type().is_symlink() {
+                        let link_target = std::fs::read_link(&cur).map_err(|e| {
+                            anyhow!(
+                                "Workflow shell {} '{}' symlink '{}' cannot be read (refused for private discovery safety): {}",
+                                kind,
+                                raw_display,
+                                cur.display(),
+                                e
+                            )
+                        })?;
+                        Self::reject_private_discovery_components(&link_target, kind, raw_display)?;
+                        let link_base = cur.parent().unwrap_or(base_dir);
+                        Self::inspect_path_for_private_discovery(
+                            &link_target,
+                            link_base,
+                            kind,
+                            raw_display,
+                            depth + 1,
+                        )?;
+                    }
+                    let canon_cur = cur.canonicalize().map_err(|e| {
+                        anyhow!(
+                            "Workflow shell {} '{}' cannot canonicalize existing or symlinked path '{}' (refused for private discovery safety): {}",
+                            kind,
+                            raw_display,
+                            cur.display(),
+                            e
+                        )
+                    })?;
+                    Self::reject_private_discovery_components(&canon_cur, kind, raw_display)?;
+                }
+                Err(err) if Self::is_missing_path_io_error(&err) => break,
+                Err(err) => {
+                    anyhow::bail!(
+                        "Workflow shell {} '{}' cannot inspect path '{}' (refused for private discovery safety): {}",
+                        kind,
+                        raw_display,
+                        cur.display(),
+                        err
+                    );
+                }
+            }
+        }
+
+        if is_abs {
+            Ok(std::fs::symlink_metadata(&full_probe).is_ok())
+        } else {
+            Ok(any_relative_exists)
+        }
+    }
+
+    fn vet_short_flag_private_discovery(
+        flag_tok: &str,
+        base_dir: &std::path::Path,
+        raw_display: &str,
+    ) -> Result<()> {
+        Self::reject_private_discovery_in_token_fragments(flag_tok, "operand", raw_display)?;
+        if !flag_tok.starts_with('-') || flag_tok.starts_with("--") || flag_tok.contains('=') {
+            return Ok(());
+        }
+        let bytes = flag_tok.as_bytes();
+        let mut k = 1;
+        while k < bytes.len() && bytes[k].is_ascii_alphanumeric() {
+            k += 1;
+            if k >= bytes.len() || !flag_tok.is_char_boundary(k) {
+                continue;
+            }
+            let suffix = &flag_tok[k..];
+            Self::reject_private_discovery_in_token_fragments(suffix, "operand", raw_display)?;
+            let looks_path_like = suffix.contains('/')
+                || suffix.contains('\\')
+                || suffix.starts_with('.')
+                || suffix.starts_with('~');
+            if looks_path_like {
+                let expanded = Self::expand_workflow_tilde(suffix);
+                Self::inspect_path_for_private_discovery(
+                    std::path::Path::new(&expanded),
+                    base_dir,
+                    "operand",
+                    raw_display,
+                    0,
+                )?;
+            } else if k == 2 {
+                let direct = base_dir.join(suffix);
+                if std::fs::symlink_metadata(&direct).is_ok_and(|m| m.file_type().is_symlink()) {
+                    Self::inspect_path_for_private_discovery(
+                        std::path::Path::new(suffix),
+                        base_dir,
+                        "operand",
+                        raw_display,
+                        0,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn vet_direct_argv_tokens(
         argv: &[String],
         canonical_dir: &std::path::Path,
@@ -3085,36 +3369,1272 @@ impl WorkflowExecutor {
         for (idx, token) in argv.iter().enumerate() {
             let kind = if idx == 0 { "executable" } else { "operand" };
             let eq_value = (idx > 0)
-                .then(|| token.split_once('=').map(|(_, val)| val))
+                .then(|| {
+                    token
+                        .split_once('=')
+                        .map(|(_, val)| val.trim_matches(['\'', '"']))
+                })
                 .flatten();
             for cand in [Some(token.as_str()), eq_value].into_iter().flatten() {
                 if cand.is_empty() {
                     continue;
                 }
-                Self::reject_private_discovery_components(std::path::Path::new(cand), kind, token)?;
+                Self::reject_private_discovery_in_token_fragments(cand, kind, token)?;
                 let is_flag = cand == token.as_str() && cand.starts_with('-');
                 if is_flag {
+                    Self::vet_short_flag_private_discovery(cand, canonical_dir, token)?;
                     continue;
                 }
-                let cand_path = std::path::Path::new(cand);
+                if !cand.starts_with('-') && !cand.contains("://") {
+                    if let Some((_, after_colon)) = cand.rsplit_once(':') {
+                        if !after_colon.is_empty() {
+                            let expanded_after = Self::expand_workflow_tilde(after_colon);
+                            Self::inspect_path_for_private_discovery(
+                                std::path::Path::new(&expanded_after),
+                                canonical_dir,
+                                kind,
+                                token,
+                                0,
+                            )?;
+                        }
+                    }
+                }
+                let expanded = Self::expand_workflow_tilde(cand);
+                let cand_path = std::path::Path::new(&expanded);
                 let probe = if cand_path.is_absolute() {
                     cand_path.to_path_buf()
                 } else {
                     canonical_dir.join(cand_path)
                 };
-                Self::reject_private_discovery_components(&probe, kind, token)?;
-                if let Ok(canon_probe) = probe.canonicalize() {
-                    Self::reject_private_discovery_components(&canon_probe, kind, token)?;
-                }
+                let exists_on_disk = Self::inspect_path_for_private_discovery(
+                    cand_path,
+                    canonical_dir,
+                    kind,
+                    token,
+                    0,
+                )?;
                 let is_explicit_exec_path = idx == 0
                     && (cand.contains('/') || cand.contains('\\') || cand.starts_with('.'));
-                let is_existing_or_slashed_operand =
-                    idx > 0 && (cand.contains('/') || cand.contains('\\') || probe.exists());
+                let is_existing_or_slashed_operand = idx > 0
+                    && (cand.contains('/')
+                        || cand.contains('\\')
+                        || exists_on_disk
+                        || probe.exists());
                 if is_explicit_exec_path || is_existing_or_slashed_operand {
                     checker.check_path(&probe.to_string_lossy())?;
                 }
             }
         }
+        Ok(())
+    }
+
+    fn decode_ansi_c_shell_quote(input: &str) -> Result<(String, usize)> {
+        // `input` begins immediately after `$'`. Returns `(decoded, bytes_consumed_including_closing_quote)`.
+        let bytes = input.as_bytes();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\'' => return Ok((out, i + 1)),
+                b'\\' => {
+                    i += 1;
+                    if i >= bytes.len() {
+                        anyhow::bail!("Unclosed ANSI-C $'...' quote in workflow shell command");
+                    }
+                    match bytes[i] {
+                        b'a' => {
+                            out.push('\x07');
+                            i += 1;
+                        }
+                        b'b' => {
+                            out.push('\x08');
+                            i += 1;
+                        }
+                        b'e' | b'E' => {
+                            out.push('\x1b');
+                            i += 1;
+                        }
+                        b'f' => {
+                            out.push('\x0c');
+                            i += 1;
+                        }
+                        b'n' => {
+                            out.push('\n');
+                            i += 1;
+                        }
+                        b'r' => {
+                            out.push('\r');
+                            i += 1;
+                        }
+                        b't' => {
+                            out.push('\t');
+                            i += 1;
+                        }
+                        b'v' => {
+                            out.push('\x0b');
+                            i += 1;
+                        }
+                        b'\\' | b'\'' | b'"' | b'?' => {
+                            out.push(bytes[i] as char);
+                            i += 1;
+                        }
+                        b'x' => {
+                            i += 1;
+                            let start = i;
+                            while i < bytes.len() && (i - start) < 2 && bytes[i].is_ascii_hexdigit()
+                            {
+                                i += 1;
+                            }
+                            if i > start {
+                                let val = u8::from_str_radix(&input[start..i], 16).unwrap_or(0);
+                                out.push(val as char);
+                            } else {
+                                out.push_str("\\x");
+                            }
+                        }
+                        b'u' | b'U' => {
+                            let max_digits = if bytes[i] == b'u' { 4 } else { 8 };
+                            i += 1;
+                            let start = i;
+                            while i < bytes.len()
+                                && (i - start) < max_digits
+                                && bytes[i].is_ascii_hexdigit()
+                            {
+                                i += 1;
+                            }
+                            if i > start {
+                                if let Some(ch) = u32::from_str_radix(&input[start..i], 16)
+                                    .ok()
+                                    .and_then(char::from_u32)
+                                {
+                                    out.push(ch);
+                                }
+                            }
+                        }
+                        b'0'..=b'7' => {
+                            let start = i;
+                            while i < bytes.len()
+                                && (i - start) < 3
+                                && matches!(bytes[i], b'0'..=b'7')
+                            {
+                                i += 1;
+                            }
+                            let val = u8::from_str_radix(&input[start..i], 8).unwrap_or(0);
+                            out.push(val as char);
+                        }
+                        b'c' => {
+                            i += 1;
+                            if i < bytes.len() {
+                                out.push((bytes[i] & 0x1f) as char);
+                                i += 1;
+                            }
+                        }
+                        _ => {
+                            let ch = input[i..].chars().next().unwrap_or_default();
+                            out.push('\\');
+                            out.push(ch);
+                            i += ch.len_utf8();
+                        }
+                    }
+                }
+                _ => {
+                    let ch = input[i..].chars().next().unwrap_or_default();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        anyhow::bail!("Unclosed ANSI-C $'...' quote in workflow shell command")
+    }
+
+    fn extract_balanced_parens_shell(input: &str) -> Result<(String, usize)> {
+        // `input` begins immediately after `(`. Matches closing `)` while honoring shell quotes/escapes.
+        let bytes = input.as_bytes();
+        let mut depth: usize = 1;
+        let mut i = 0;
+        let mut in_single = false;
+        let mut in_double = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_single {
+                if b == b'\'' {
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                i += 1;
+                if i < bytes.len() {
+                    let ch = input[i..].chars().next().unwrap_or_default();
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            if !in_double && b == b'#' {
+                let at_word_boundary = i == 0
+                    || matches!(
+                        bytes[i - 1],
+                        b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'('
+                    );
+                if at_word_boundary {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            if !in_double && b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                let (_, used) = Self::decode_ansi_c_shell_quote(&input[i + 2..])?;
+                i += 2 + used;
+                continue;
+            }
+            if b == b'\'' && !in_double {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_double = !in_double;
+                i += 1;
+                continue;
+            }
+            if b == b'`' {
+                let (_, used) = Self::extract_backtick_shell(&input[i + 1..])?;
+                i += 1 + used;
+                continue;
+            }
+            if !in_double {
+                if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok((input[..i].to_string(), i + 1));
+                    }
+                }
+            } else if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                let (_, used) = Self::extract_balanced_parens_shell(&input[i + 2..])?;
+                i += 2 + used;
+                continue;
+            }
+            let ch = input[i..].chars().next().unwrap_or_default();
+            i += ch.len_utf8();
+        }
+        anyhow::bail!("Unclosed '$(' or process substitution in workflow shell command")
+    }
+
+    fn extract_backtick_shell(input: &str) -> Result<(String, usize)> {
+        // `input` begins immediately after opening `` ` ``.
+        let bytes = input.as_bytes();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'`' => return Ok((out, i + 1)),
+                b'\\' if i + 1 < bytes.len() => {
+                    let next = bytes[i + 1];
+                    if matches!(next, b'`' | b'$' | b'\\') {
+                        out.push(next as char);
+                        i += 2;
+                    } else if next == b'\n' {
+                        i += 2;
+                    } else {
+                        out.push('\\');
+                        let ch = input[i + 1..].chars().next().unwrap_or_default();
+                        out.push(ch);
+                        i += 1 + ch.len_utf8();
+                    }
+                }
+                _ => {
+                    let ch = input[i..].chars().next().unwrap_or_default();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        anyhow::bail!("Unclosed backtick command substitution in workflow shell command")
+    }
+
+    fn extract_braced_param_shell(
+        input: &str,
+        nested_cmds: &mut Vec<String>,
+    ) -> Result<(String, usize)> {
+        // `input` begins immediately after `${`. Collects nested `$(...)` / `` `...` `` inside `${...}`.
+        let bytes = input.as_bytes();
+        let mut depth: usize = 1;
+        let mut i = 0;
+        let mut in_single = false;
+        let mut in_double = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_single {
+                if b == b'\'' {
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                i += 1;
+                if i < bytes.len() {
+                    let ch = input[i..].chars().next().unwrap_or_default();
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            if b == b'\'' && !in_double {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_double = !in_double;
+                i += 1;
+                continue;
+            }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                if i + 2 < bytes.len() && bytes[i + 2] == b'(' {
+                    let (arith, used) = Self::extract_balanced_parens_shell(&input[i + 2..])?;
+                    Self::collect_cmdsubs_from_text(&arith, nested_cmds)?;
+                    i += 2 + used;
+                } else {
+                    let (inner, used) = Self::extract_balanced_parens_shell(&input[i + 2..])?;
+                    nested_cmds.push(inner);
+                    i += 2 + used;
+                }
+                continue;
+            }
+            if b == b'`' {
+                let (inner, used) = Self::extract_backtick_shell(&input[i + 1..])?;
+                nested_cmds.push(inner);
+                i += 1 + used;
+                continue;
+            }
+            if !in_double {
+                if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok((input[..i].to_string(), i + 1));
+                    }
+                }
+            }
+            let ch = input[i..].chars().next().unwrap_or_default();
+            i += ch.len_utf8();
+        }
+        anyhow::bail!("Unclosed '${{' parameter expansion in workflow shell command")
+    }
+
+    fn collect_cmdsubs_from_text(text: &str, nested_cmds: &mut Vec<String>) -> Result<()> {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        let mut in_single = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_single {
+                if b == b'\'' {
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                i += 1;
+                if i < bytes.len() {
+                    let ch = text[i..].chars().next().unwrap_or_default();
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            if b == b'\'' {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                if i + 2 < bytes.len() && bytes[i + 2] == b'(' {
+                    let (arith, used) = Self::extract_balanced_parens_shell(&text[i + 2..])?;
+                    Self::collect_cmdsubs_from_text(&arith, nested_cmds)?;
+                    i += 2 + used;
+                } else {
+                    let (inner, used) = Self::extract_balanced_parens_shell(&text[i + 2..])?;
+                    nested_cmds.push(inner);
+                    i += 2 + used;
+                }
+                continue;
+            }
+            if b == b'`' {
+                let (inner, used) = Self::extract_backtick_shell(&text[i + 1..])?;
+                nested_cmds.push(inner);
+                i += 1 + used;
+                continue;
+            }
+            let ch = text[i..].chars().next().unwrap_or_default();
+            i += ch.len_utf8();
+        }
+        Ok(())
+    }
+
+    fn vet_literal_shell_command(
+        cmd: &str,
+        canonical_dir: &std::path::Path,
+        checker: &crate::safety::SafetyChecker,
+    ) -> Result<()> {
+        Self::vet_literal_shell_command_inner(cmd, canonical_dir, checker, 0)
+    }
+
+    fn vet_literal_shell_command_inner(
+        cmd: &str,
+        canonical_dir: &std::path::Path,
+        checker: &crate::safety::SafetyChecker,
+        recursion_depth: usize,
+    ) -> Result<()> {
+        if recursion_depth > 16 {
+            anyhow::bail!("Workflow shell command exceeded nested command depth limit");
+        }
+
+        #[derive(Clone, Debug, Default)]
+        struct ShellWord {
+            text: String,
+            was_quoted: bool,
+            has_cmd_sub: bool,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum RedirKind {
+            Input,
+            Output,
+            Dup,
+            HereDoc { strip_tabs: bool },
+            HereString,
+        }
+
+        #[derive(Clone, Debug)]
+        struct ShellRedirect {
+            kind: RedirKind,
+            target: ShellWord,
+        }
+
+        #[derive(Clone, Debug, Default)]
+        struct ShellSegment {
+            words: Vec<ShellWord>,
+            redirects: Vec<ShellRedirect>,
+            heredoc_bodies: Vec<String>,
+            in_pipeline_or_subshell: bool,
+        }
+
+        fn read_one_shell_word(
+            input: &str,
+            i: &mut usize,
+            nested_cmds: &mut Vec<String>,
+        ) -> Result<Option<ShellWord>> {
+            let bytes = input.as_bytes();
+            while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t') {
+                *i += 1;
+            }
+            if *i >= bytes.len() {
+                return Ok(None);
+            }
+
+            let mut word = ShellWord::default();
+            let mut active = false;
+
+            while *i < bytes.len() {
+                let b = bytes[*i];
+                if matches!(
+                    b,
+                    b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>'
+                ) {
+                    break;
+                }
+                if b == b'#' && !active {
+                    while *i < bytes.len() && bytes[*i] != b'\n' {
+                        *i += 1;
+                    }
+                    break;
+                }
+                if b == b'\\' {
+                    *i += 1;
+                    if *i < bytes.len() {
+                        if bytes[*i] == b'\n' {
+                            *i += 1;
+                            continue;
+                        }
+                        active = true;
+                        word.was_quoted = true;
+                        let ch = input[*i..].chars().next().unwrap_or_default();
+                        word.text.push(ch);
+                        *i += ch.len_utf8();
+                    }
+                    continue;
+                }
+                if b == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'\'' {
+                    active = true;
+                    word.was_quoted = true;
+                    let (decoded, used) =
+                        WorkflowExecutor::decode_ansi_c_shell_quote(&input[*i + 2..])?;
+                    word.text.push_str(&decoded);
+                    *i += 2 + used;
+                    continue;
+                }
+                if b == b'\'' {
+                    active = true;
+                    word.was_quoted = true;
+                    *i += 1;
+                    let start = *i;
+                    while *i < bytes.len() && bytes[*i] != b'\'' {
+                        *i += 1;
+                    }
+                    if *i >= bytes.len() {
+                        anyhow::bail!("Unclosed single quote in workflow shell command");
+                    }
+                    word.text.push_str(&input[start..*i]);
+                    *i += 1;
+                    continue;
+                }
+                if b == b'"' || (b == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'"') {
+                    active = true;
+                    word.was_quoted = true;
+                    if b == b'$' {
+                        *i += 2;
+                    } else {
+                        *i += 1;
+                    }
+                    let mut closed = false;
+                    while *i < bytes.len() {
+                        let db = bytes[*i];
+                        if db == b'"' {
+                            *i += 1;
+                            closed = true;
+                            break;
+                        }
+                        if db == b'\\' {
+                            *i += 1;
+                            if *i >= bytes.len() {
+                                anyhow::bail!("Unclosed double quote in workflow shell command");
+                            }
+                            if bytes[*i] == b'\n' {
+                                *i += 1;
+                                continue;
+                            }
+                            let ch = input[*i..].chars().next().unwrap_or_default();
+                            if !matches!(ch, '"' | '\\' | '$' | '`') {
+                                word.text.push('\\');
+                            }
+                            word.text.push(ch);
+                            *i += ch.len_utf8();
+                            continue;
+                        }
+                        if db == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'(' {
+                            if *i + 2 < bytes.len() && bytes[*i + 2] == b'(' {
+                                let (arith, used) =
+                                    WorkflowExecutor::extract_balanced_parens_shell(
+                                        &input[*i + 2..],
+                                    )?;
+                                WorkflowExecutor::collect_cmdsubs_from_text(&arith, nested_cmds)?;
+                                word.text.push_str(&arith);
+                                word.has_cmd_sub = true;
+                                *i += 2 + used;
+                            } else {
+                                let (inner, used) =
+                                    WorkflowExecutor::extract_balanced_parens_shell(
+                                        &input[*i + 2..],
+                                    )?;
+                                nested_cmds.push(inner);
+                                word.text.push_str("__selfware_cmdsub__");
+                                word.has_cmd_sub = true;
+                                *i += 2 + used;
+                            }
+                            continue;
+                        }
+                        if db == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'{' {
+                            let (param, used) = WorkflowExecutor::extract_braced_param_shell(
+                                &input[*i + 2..],
+                                nested_cmds,
+                            )?;
+                            word.text.push_str("${");
+                            word.text.push_str(&param);
+                            word.text.push('}');
+                            *i += 2 + used;
+                            continue;
+                        }
+                        if db == b'`' {
+                            let (inner, used) =
+                                WorkflowExecutor::extract_backtick_shell(&input[*i + 1..])?;
+                            nested_cmds.push(inner);
+                            word.text.push_str("__selfware_cmdsub__");
+                            word.has_cmd_sub = true;
+                            *i += 1 + used;
+                            continue;
+                        }
+                        let ch = input[*i..].chars().next().unwrap_or_default();
+                        word.text.push(ch);
+                        *i += ch.len_utf8();
+                    }
+                    if !closed {
+                        anyhow::bail!("Unclosed double quote in workflow shell command");
+                    }
+                    continue;
+                }
+                if b == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'(' {
+                    active = true;
+                    if *i + 2 < bytes.len() && bytes[*i + 2] == b'(' {
+                        let (arith, used) =
+                            WorkflowExecutor::extract_balanced_parens_shell(&input[*i + 2..])?;
+                        WorkflowExecutor::collect_cmdsubs_from_text(&arith, nested_cmds)?;
+                        word.text.push_str(&arith);
+                        word.has_cmd_sub = true;
+                        *i += 2 + used;
+                    } else {
+                        let (inner, used) =
+                            WorkflowExecutor::extract_balanced_parens_shell(&input[*i + 2..])?;
+                        nested_cmds.push(inner);
+                        word.text.push_str("__selfware_cmdsub__");
+                        word.has_cmd_sub = true;
+                        *i += 2 + used;
+                    }
+                    continue;
+                }
+                if b == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'{' {
+                    active = true;
+                    let (param, used) = WorkflowExecutor::extract_braced_param_shell(
+                        &input[*i + 2..],
+                        nested_cmds,
+                    )?;
+                    word.text.push_str("${");
+                    word.text.push_str(&param);
+                    word.text.push('}');
+                    *i += 2 + used;
+                    continue;
+                }
+                if b == b'`' {
+                    active = true;
+                    let (inner, used) = WorkflowExecutor::extract_backtick_shell(&input[*i + 1..])?;
+                    nested_cmds.push(inner);
+                    word.text.push_str("__selfware_cmdsub__");
+                    word.has_cmd_sub = true;
+                    *i += 1 + used;
+                    continue;
+                }
+
+                active = true;
+                let ch = input[*i..].chars().next().unwrap_or_default();
+                word.text.push(ch);
+                *i += ch.len_utf8();
+            }
+
+            if active {
+                Ok(Some(word))
+            } else {
+                Ok(None)
+            }
+        }
+
+        let bytes = cmd.as_bytes();
+        let mut i = 0;
+        let mut segments: Vec<ShellSegment> = Vec::new();
+        let mut cur_seg = ShellSegment::default();
+        let mut nested_cmds: Vec<String> = Vec::new();
+        let mut pending_heredocs: Vec<(String, bool, bool)> = Vec::new(); // (delim, strip_tabs, was_quoted)
+        let mut subshell_depth: usize = 0;
+
+        let flush_segment = |segments: &mut Vec<ShellSegment>, cur_seg: &mut ShellSegment| {
+            if !cur_seg.words.is_empty()
+                || !cur_seg.redirects.is_empty()
+                || !cur_seg.heredoc_bodies.is_empty()
+            {
+                segments.push(std::mem::take(cur_seg));
+            } else {
+                cur_seg.in_pipeline_or_subshell = false;
+            }
+        };
+
+        while i < bytes.len() {
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let b = bytes[i];
+            if b == b'#' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'\n' || b == b'\r' {
+                i += 1;
+                if b == b'\r' && i < bytes.len() && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                if !pending_heredocs.is_empty() {
+                    for (delim, strip_tabs, was_quoted) in std::mem::take(&mut pending_heredocs) {
+                        let body_start = i;
+                        let mut body_end = bytes.len();
+                        while i < bytes.len() {
+                            let line_start = i;
+                            while i < bytes.len() && bytes[i] != b'\n' {
+                                i += 1;
+                            }
+                            let mut line = &cmd[line_start..i];
+                            if let Some(stripped_cr) = line.strip_suffix('\r') {
+                                line = stripped_cr;
+                            }
+                            if i < bytes.len() && bytes[i] == b'\n' {
+                                i += 1;
+                            }
+                            let cmp_line = if strip_tabs {
+                                line.trim_start_matches('\t')
+                            } else {
+                                line
+                            };
+                            if cmp_line == delim {
+                                body_end = line_start;
+                                break;
+                            }
+                        }
+                        let body = cmd[body_start..body_end].to_string();
+                        if !was_quoted {
+                            Self::collect_cmdsubs_from_text(&body, &mut nested_cmds)?;
+                        }
+                        cur_seg.heredoc_bodies.push(body);
+                    }
+                }
+                if subshell_depth > 0 {
+                    cur_seg.in_pipeline_or_subshell = true;
+                }
+                flush_segment(&mut segments, &mut cur_seg);
+                continue;
+            }
+            if b == b';' {
+                i += 1;
+                if subshell_depth > 0 {
+                    cur_seg.in_pipeline_or_subshell = true;
+                }
+                flush_segment(&mut segments, &mut cur_seg);
+                continue;
+            }
+            if b == b'(' {
+                i += 1;
+                if subshell_depth > 0 {
+                    cur_seg.in_pipeline_or_subshell = true;
+                }
+                flush_segment(&mut segments, &mut cur_seg);
+                subshell_depth += 1;
+                cur_seg.in_pipeline_or_subshell = true;
+                continue;
+            }
+            if b == b')' {
+                i += 1;
+                cur_seg.in_pipeline_or_subshell = true;
+                flush_segment(&mut segments, &mut cur_seg);
+                subshell_depth = subshell_depth.saturating_sub(1);
+                if subshell_depth > 0 {
+                    cur_seg.in_pipeline_or_subshell = true;
+                }
+                continue;
+            }
+            if b == b'|' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    i += 2;
+                    if subshell_depth > 0 {
+                        cur_seg.in_pipeline_or_subshell = true;
+                    }
+                    flush_segment(&mut segments, &mut cur_seg);
+                } else {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'&' {
+                        i += 1;
+                    }
+                    cur_seg.in_pipeline_or_subshell = true;
+                    flush_segment(&mut segments, &mut cur_seg);
+                    cur_seg.in_pipeline_or_subshell = true;
+                }
+                continue;
+            }
+            if b == b'&' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                    i += 2;
+                    if i < bytes.len() && bytes[i] == b'>' {
+                        i += 1;
+                    }
+                    if let Some(target) = read_one_shell_word(cmd, &mut i, &mut nested_cmds)? {
+                        cur_seg.redirects.push(ShellRedirect {
+                            kind: RedirKind::Output,
+                            target,
+                        });
+                    }
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i + 1] == b'&' {
+                    i += 2;
+                    if subshell_depth > 0 {
+                        cur_seg.in_pipeline_or_subshell = true;
+                    }
+                    flush_segment(&mut segments, &mut cur_seg);
+                } else {
+                    i += 1;
+                    cur_seg.in_pipeline_or_subshell = true;
+                    flush_segment(&mut segments, &mut cur_seg);
+                }
+                continue;
+            }
+            if b == b'<' || b == b'>' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                    let (inner, used) = Self::extract_balanced_parens_shell(&cmd[i + 2..])?;
+                    nested_cmds.push(inner);
+                    i += 2 + used;
+                    continue;
+                }
+                let redir_kind = if b == b'<' {
+                    if cmd[i..].starts_with("<<<") {
+                        i += 3;
+                        RedirKind::HereString
+                    } else if cmd[i..].starts_with("<<-") {
+                        i += 3;
+                        RedirKind::HereDoc { strip_tabs: true }
+                    } else if cmd[i..].starts_with("<<") {
+                        i += 2;
+                        RedirKind::HereDoc { strip_tabs: false }
+                    } else if cmd[i..].starts_with("<&") {
+                        i += 2;
+                        RedirKind::Dup
+                    } else if cmd[i..].starts_with("<>") {
+                        i += 2;
+                        RedirKind::Input
+                    } else {
+                        i += 1;
+                        RedirKind::Input
+                    }
+                } else if cmd[i..].starts_with(">>") || cmd[i..].starts_with(">|") {
+                    i += 2;
+                    RedirKind::Output
+                } else if cmd[i..].starts_with(">&") {
+                    i += 2;
+                    RedirKind::Dup
+                } else {
+                    i += 1;
+                    RedirKind::Output
+                };
+
+                if let Some(target) = read_one_shell_word(cmd, &mut i, &mut nested_cmds)? {
+                    if let RedirKind::HereDoc { strip_tabs } = redir_kind {
+                        pending_heredocs.push((target.text.clone(), strip_tabs, target.was_quoted));
+                    } else {
+                        cur_seg.redirects.push(ShellRedirect {
+                            kind: redir_kind,
+                            target,
+                        });
+                    }
+                }
+                continue;
+            }
+
+            // Check for an unquoted numeric fd prefix immediately preceding `<` or `>`, e.g. `2>&1` or `2>.git/x`.
+            let digit_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i > digit_start && i < bytes.len() && matches!(bytes[i], b'<' | b'>') {
+                // Loop back to handle `<` or `>` with the fd prefix consumed.
+                continue;
+            }
+            i = digit_start;
+
+            if let Some(word) = read_one_shell_word(cmd, &mut i, &mut nested_cmds)? {
+                cur_seg.words.push(word);
+            }
+        }
+        if subshell_depth > 0 {
+            cur_seg.in_pipeline_or_subshell = true;
+        }
+        flush_segment(&mut segments, &mut cur_seg);
+
+        // Recursively vet all extracted command/process substitutions first.
+        for nested in &nested_cmds {
+            Self::vet_literal_shell_command_inner(
+                nested,
+                canonical_dir,
+                checker,
+                recursion_depth + 1,
+            )?;
+        }
+
+        fn is_env_assignment(s: &str) -> Option<&str> {
+            let (name, val) = s.split_once('=')?;
+            let mut chars = name.chars();
+            let first = chars.next()?;
+            if (first.is_ascii_alphabetic() || first == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                Some(val)
+            } else {
+                None
+            }
+        }
+
+        let is_transparent_wrapper = |name: &str| -> bool {
+            matches!(
+                name,
+                "env" | "command" | "time" | "nice" | "nohup" | "stdbuf" | "builtin" | "exec"
+            )
+        };
+
+        let is_shell_binary = |name: &str| -> bool {
+            matches!(
+                name,
+                "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "csh" | "tcsh"
+            )
+        };
+
+        let mut seg_cwd = canonical_dir.to_path_buf();
+
+        let vet_candidate = |cand: &str,
+                             has_cmd_sub: bool,
+                             kind: &str,
+                             raw_display: &str,
+                             cwd: &std::path::Path,
+                             check_policy_on_path: bool|
+         -> Result<()> {
+            if cand.is_empty() {
+                return Ok(());
+            }
+            Self::reject_private_discovery_in_token_fragments(cand, kind, raw_display)?;
+            if has_cmd_sub {
+                return Ok(());
+            }
+            if !cand.starts_with('-') && !cand.contains("://") {
+                if let Some((_, after_colon)) = cand.rsplit_once(':') {
+                    if !after_colon.is_empty() {
+                        let expanded_after = Self::expand_workflow_tilde(after_colon);
+                        Self::inspect_path_for_private_discovery(
+                            std::path::Path::new(&expanded_after),
+                            cwd,
+                            kind,
+                            raw_display,
+                            0,
+                        )?;
+                        if cwd != canonical_dir {
+                            Self::inspect_path_for_private_discovery(
+                                std::path::Path::new(&expanded_after),
+                                canonical_dir,
+                                kind,
+                                raw_display,
+                                0,
+                            )?;
+                        }
+                    }
+                }
+            }
+
+            let expanded = Self::expand_workflow_tilde(cand);
+            let cand_path = std::path::Path::new(&expanded);
+            let mut exists_on_disk =
+                Self::inspect_path_for_private_discovery(cand_path, cwd, kind, raw_display, 0)?;
+            if cwd != canonical_dir && !cand_path.is_absolute() {
+                let exists_in_root = Self::inspect_path_for_private_discovery(
+                    cand_path,
+                    canonical_dir,
+                    kind,
+                    raw_display,
+                    0,
+                )?;
+                exists_on_disk = exists_on_disk || exists_in_root;
+            }
+
+            if check_policy_on_path {
+                let probe = if cand_path.is_absolute() {
+                    cand_path.to_path_buf()
+                } else {
+                    cwd.join(cand_path)
+                };
+                let looks_like_clean_slashed_path = (cand.contains('/') || cand.contains('\\'))
+                    && !cand.contains("://")
+                    && !cand.chars().any(|c| {
+                        c.is_whitespace()
+                            || matches!(
+                                c,
+                                '$' | '`'
+                                    | '('
+                                    | ')'
+                                    | '{'
+                                    | '}'
+                                    | '['
+                                    | ']'
+                                    | '|'
+                                    | ';'
+                                    | '*'
+                                    | '?'
+                            )
+                    });
+                if exists_on_disk || probe.exists() || looks_like_clean_slashed_path {
+                    checker.check_path(&probe.to_string_lossy())?;
+                }
+            }
+            Ok(())
+        };
+
+        for seg in &segments {
+            // Find command word index after leading VAR=val assignments (and wrappers).
+            let mut idx = 0;
+            while idx < seg.words.len() {
+                if let Some(val) = is_env_assignment(&seg.words[idx].text) {
+                    let trimmed_val = val.trim_matches(['\'', '"']);
+                    vet_candidate(
+                        trimmed_val,
+                        seg.words[idx].has_cmd_sub,
+                        "operand",
+                        &seg.words[idx].text,
+                        &seg_cwd,
+                        true,
+                    )?;
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let mut cmd_idx = idx;
+            while cmd_idx < seg.words.len() {
+                let base_name = std::path::Path::new(&seg.words[cmd_idx].text)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&seg.words[cmd_idx].text);
+                if is_transparent_wrapper(base_name) {
+                    vet_candidate(
+                        &seg.words[cmd_idx].text,
+                        seg.words[cmd_idx].has_cmd_sub,
+                        "executable",
+                        &seg.words[cmd_idx].text,
+                        &seg_cwd,
+                        false,
+                    )?;
+                    cmd_idx += 1;
+                    while cmd_idx < seg.words.len() {
+                        let w = &seg.words[cmd_idx];
+                        if w.text == "--" {
+                            cmd_idx += 1;
+                            break;
+                        }
+                        if w.text.starts_with('-') {
+                            Self::vet_short_flag_private_discovery(&w.text, &seg_cwd, &w.text)?;
+                            cmd_idx += 1;
+                            continue;
+                        }
+                        if let Some(val) = is_env_assignment(&w.text) {
+                            let trimmed_val = val.trim_matches(['\'', '"']);
+                            vet_candidate(
+                                trimmed_val,
+                                w.has_cmd_sub,
+                                "operand",
+                                &w.text,
+                                &seg_cwd,
+                                true,
+                            )?;
+                            cmd_idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            let verb_basename = seg
+                .words
+                .get(cmd_idx)
+                .map(|w| {
+                    std::path::Path::new(&w.text)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&w.text)
+                        .to_ascii_lowercase()
+                })
+                .unwrap_or_default();
+
+            for (w_idx, word) in seg.words.iter().enumerate().skip(cmd_idx) {
+                let is_exec = w_idx == cmd_idx;
+                let kind = if is_exec { "executable" } else { "operand" };
+                let eq_value = (!is_exec)
+                    .then(|| {
+                        word.text
+                            .split_once('=')
+                            .map(|(_, val)| val.trim_matches(['\'', '"']))
+                    })
+                    .flatten();
+
+                if !is_exec && word.text.starts_with('-') {
+                    Self::vet_short_flag_private_discovery(&word.text, &seg_cwd, &word.text)?;
+                    if canonical_dir != seg_cwd {
+                        Self::vet_short_flag_private_discovery(
+                            &word.text,
+                            canonical_dir,
+                            &word.text,
+                        )?;
+                    }
+                    if let Some(val) = eq_value {
+                        vet_candidate(val, word.has_cmd_sub, kind, &word.text, &seg_cwd, true)?;
+                    }
+                    continue;
+                }
+
+                vet_candidate(
+                    &word.text,
+                    word.has_cmd_sub,
+                    kind,
+                    &word.text,
+                    &seg_cwd,
+                    !is_exec,
+                )?;
+                if let Some(val) = eq_value {
+                    vet_candidate(val, word.has_cmd_sub, kind, &word.text, &seg_cwd, true)?;
+                }
+            }
+
+            // Inspect nested `sh -c '...'` or `eval ...` payloads recursively.
+            if is_shell_binary(&verb_basename) {
+                let mut k = cmd_idx + 1;
+                while k < seg.words.len() {
+                    let tok = &seg.words[k].text;
+                    let is_c_flag = tok == "-c"
+                        || (tok.starts_with('-')
+                            && !tok.starts_with("--")
+                            && tok[1..].chars().all(|ch| ch.is_ascii_alphabetic())
+                            && tok[1..].contains('c'));
+                    if is_c_flag {
+                        if let Some(script_word) = seg.words.get(k + 1) {
+                            Self::vet_literal_shell_command_inner(
+                                &script_word.text,
+                                &seg_cwd,
+                                checker,
+                                recursion_depth + 1,
+                            )?;
+                        }
+                        break;
+                    }
+                    k += 1;
+                }
+            } else if verb_basename == "eval" && cmd_idx + 1 < seg.words.len() {
+                let joined = seg.words[cmd_idx + 1..]
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Self::vet_literal_shell_command_inner(
+                    &joined,
+                    &seg_cwd,
+                    checker,
+                    recursion_depth + 1,
+                )?;
+            }
+
+            // Vet redirection operands.
+            for redir in &seg.redirects {
+                match redir.kind {
+                    RedirKind::Dup => {
+                        if !redir.target.was_quoted
+                            && (redir.target.text == "-"
+                                || redir.target.text.chars().all(|c| c.is_ascii_digit()))
+                        {
+                            continue;
+                        }
+                        vet_candidate(
+                            &redir.target.text,
+                            redir.target.has_cmd_sub,
+                            "redirection",
+                            &redir.target.text,
+                            &seg_cwd,
+                            false,
+                        )?;
+                    }
+                    RedirKind::Input => {
+                        vet_candidate(
+                            &redir.target.text,
+                            redir.target.has_cmd_sub,
+                            "redirection",
+                            &redir.target.text,
+                            &seg_cwd,
+                            true,
+                        )?;
+                    }
+                    RedirKind::Output => {
+                        vet_candidate(
+                            &redir.target.text,
+                            redir.target.has_cmd_sub,
+                            "redirection",
+                            &redir.target.text,
+                            &seg_cwd,
+                            false,
+                        )?;
+                    }
+                    RedirKind::HereString => {
+                        Self::reject_private_discovery_in_token_fragments(
+                            &redir.target.text,
+                            "redirection",
+                            &redir.target.text,
+                        )?;
+                    }
+                    RedirKind::HereDoc { .. } => {}
+                }
+            }
+
+            // Vet heredoc bodies (recursively as shell if piped to a shell binary, and always for private-discovery fragments).
+            for body in &seg.heredoc_bodies {
+                if is_shell_binary(&verb_basename) {
+                    Self::vet_literal_shell_command_inner(
+                        body,
+                        &seg_cwd,
+                        checker,
+                        recursion_depth + 1,
+                    )?;
+                } else {
+                    Self::reject_private_discovery_in_token_fragments(
+                        body,
+                        "heredoc",
+                        "<heredoc>",
+                    )?;
+                }
+            }
+
+            // Track `cd` / `pushd` across sequential list segments (`&&`, `||`, `;`, `\n`).
+            if !seg.in_pipeline_or_subshell && matches!(verb_basename.as_str(), "cd" | "pushd") {
+                let mut flags_done = false;
+                for arg in seg.words.iter().skip(cmd_idx + 1) {
+                    if !flags_done && arg.text == "--" {
+                        flags_done = true;
+                        continue;
+                    }
+                    if !flags_done && arg.text.starts_with('-') && arg.text.len() > 1 {
+                        continue;
+                    }
+                    if !arg.has_cmd_sub && !arg.text.is_empty() {
+                        let expanded = Self::expand_workflow_tilde(&arg.text);
+                        let p = std::path::Path::new(&expanded);
+                        let next_dir = if p.is_absolute() {
+                            p.to_path_buf()
+                        } else {
+                            seg_cwd.join(p)
+                        };
+                        if let Ok(canon_next) = next_dir.canonicalize() {
+                            Self::reject_private_discovery_components(
+                                &canon_next,
+                                "working_dir",
+                                &arg.text,
+                            )?;
+                            if canon_next.is_dir() {
+                                seg_cwd = canon_next;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -3541,6 +5061,11 @@ impl WorkflowExecutor {
                     // Safety check before execution against the exact directory `current_dir` uses
                     step_safety_checker
                         .check_shell_command_in(&resolved_cmd, Some(canonical_dir_str.as_ref()))?;
+                    Self::vet_literal_shell_command(
+                        &resolved_cmd,
+                        &canonical_dir,
+                        &step_safety_checker,
+                    )?;
 
                     // Execute shell command for real
                     context.log(

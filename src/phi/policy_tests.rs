@@ -4755,6 +4755,7 @@ steps:
                         ]);
                         let pre_err = action_label(&reg_pre_err.fire_in_root(&pre_ctx, &root).await);
 
+                        let post_after_err = dir.path().join("post_ran_after_err");
                         let reg_post_err = HookRegistry::from_config(&[
                             HookConfig {
                                 event: HookEvent::PostToolUse,
@@ -4764,7 +4765,7 @@ steps:
                             },
                             HookConfig {
                                 event: HookEvent::PostToolUse,
-                                command: "true".to_string(),
+                                command: format!("touch '{}'", post_after_err.display()),
                                 match_tools: vec![],
                                 timeout_secs: 5,
                             },
@@ -4777,7 +4778,12 @@ steps:
                         );
                         let post_err =
                             action_label(&reg_post_err.fire_in_root(&post_ctx, &root).await);
+                        assert!(
+                            !post_after_err.exists(),
+                            "PostToolUse error must short-circuit before later hooks"
+                        );
 
+                        let stop_after_err = dir.path().join("stop_ran_after_err");
                         let reg_stop_err = HookRegistry::from_config(&[
                             HookConfig {
                                 event: HookEvent::Stop,
@@ -4787,7 +4793,7 @@ steps:
                             },
                             HookConfig {
                                 event: HookEvent::Stop,
-                                command: "true".to_string(),
+                                command: format!("touch '{}'", stop_after_err.display()),
                                 match_tools: vec![],
                                 timeout_secs: 5,
                             },
@@ -4796,6 +4802,10 @@ steps:
                             &reg_stop_err
                                 .fire_in_root(&HookContext::stop(), &root)
                                 .await,
+                        );
+                        assert!(
+                            !stop_after_err.exists(),
+                            "Stop error must short-circuit before later hooks"
                         );
                         format!(
                             "pre_pol={pre_pol}:pre_err={pre_err}:post_err={post_err}:stop_err={stop_err}"
@@ -12216,15 +12226,17 @@ cc = "1.0"
                                 .unwrap()
                                 .to_string();
                             let restores = sm.summary().restores_performed;
+                            sm.record_restore_applied();
+                            let applied_restores = sm.summary().restores_performed;
 
                             format!(
-                            "below_thresh_pat={below_thresh_pat}:at_thresh_pat={at_thresh_pat}:rec_1att={rec_1att}:rec_low={rec_low}:rec_ok=true/{}:active_cp={active_cp}:evicted_first={evicted_first}:latest_msg={latest_msg}:restores={restores}",
-                            rec.name
-                        )
+                                "below_thresh_pat={below_thresh_pat}:at_thresh_pat={at_thresh_pat}:rec_1att={rec_1att}:rec_low={rec_low}:rec_ok=true/{}:active_cp={active_cp}:evicted_first={evicted_first}:latest_msg={latest_msg}:restores={restores}:applied_restores={applied_restores}",
+                                rec.name
+                            )
                         }
                         #[cfg(not(feature = "resilience"))]
                         {
-                            "below_thresh_pat=false:at_thresh_pat=true:rec_1att=false:rec_low=false:rec_ok=true/escalate_restart:active_cp=2:evicted_first=true:latest_msg=m3:restores=1".to_string()
+                            "below_thresh_pat=false:at_thresh_pat=true:rec_1att=false:rec_low=false:rec_ok=true/escalate_restart:active_cp=2:evicted_first=true:latest_msg=m3:restores=0:applied_restores=1".to_string()
                         }
                     }
                     "executor_action_guards_and_health_predictor" => {
@@ -15555,7 +15567,10 @@ cc = "1.0"
                             .unwrap();
                         }
                         let store = LongTermStore::new(store_dir.clone());
-                        let _ = store.load_all().unwrap();
+                        assert!(
+                            store.load_all().is_err(),
+                            "corrupt/truncated store must fail closed in load_all"
+                        );
                         let remaining_files = std::fs::read_dir(&store_dir)
                             .unwrap()
                             .filter_map(|e| e.ok())
@@ -17539,7 +17554,7 @@ cc = "1.0"
 
         let kw = KeywordEvaluator::new(vec!["rust".into(), "cargo".into()])
             .evaluate("Using Rust toolchain");
-        assert!(kw.passed && (kw.score - 0.5).abs() < 1e-9);
+        assert!(!kw.passed && (kw.score - 0.5).abs() < 1e-9);
 
         let js = JsonEvaluator::new(vec!["status".into(), "count".into()])
             .evaluate("```json\n{\"status\": \"ok\"}\n```");

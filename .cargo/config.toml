@@ -7,8 +7,12 @@
 incremental = false
 
 [profile.dev]
-# Retains full file:line stack traces while shrinking debug/test binaries by ~75%.
+# Retains full file:line stack traces while shrinking debug/test binaries by ~75%,
+# and disables macOS unpacked `.rcgu.o` emission (prevents tens of thousands of
+# orphaned `.rcgu.o` object files from accumulating in `target/debug/deps/`).
 debug = "line-tables-only"
+split-debuginfo = "off"
 
 [profile.test]
 debug = "line-tables-only"
+split-debuginfo = "off"

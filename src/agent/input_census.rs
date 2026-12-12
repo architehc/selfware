@@ -91,8 +91,10 @@ pub(crate) struct InputCensus {
     /// Identifiers with private/secret/internal naming discovered in data-file
     /// keys or file basenames — candidates that must not leak into outputs.
     pub suspicious_identifiers: Vec<String>,
-    /// True when a cap cut the census short.
+    /// True when a cap, unvisited subtree, or read/parse error cut the census short.
     pub truncated: bool,
+    /// True when `SUSPICIOUS_MAX_IDENTIFIERS` dropped one or more candidate identifiers.
+    pub suspicious_truncated: bool,
 }
 
 pub(crate) fn census_task_inputs(root: &Path) -> InputCensus {
@@ -100,6 +102,7 @@ pub(crate) fn census_task_inputs(root: &Path) -> InputCensus {
         key_paths: Vec::new(),
         suspicious_identifiers: Vec::new(),
         truncated: false,
+        suspicious_truncated: false,
     };
     if crate::safety::source_context::discovery_root_is_private(root) {
         census.truncated = true;
@@ -125,6 +128,18 @@ pub(crate) fn census_task_inputs(root: &Path) -> InputCensus {
                 continue;
             }
         };
+        if entry.file_type().is_dir() {
+            if entry.depth() >= CENSUS_MAX_DEPTH {
+                let has_skipped_children = match std::fs::read_dir(entry.path()) {
+                    Ok(mut rd) => rd.next().is_some(),
+                    Err(_) => true,
+                };
+                if has_skipped_children {
+                    census.truncated = true;
+                }
+            }
+            continue;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -155,7 +170,12 @@ pub(crate) fn census_task_inputs(root: &Path) -> InputCensus {
         if let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_string()) {
             let lower = stem.to_lowercase();
             if SUSPICIOUS_WORDS.iter().any(|w| lower.contains(w)) {
-                push_unique(&mut census.suspicious_identifiers, stem);
+                push_suspicious_identifier(
+                    &mut census.suspicious_identifiers,
+                    stem,
+                    &mut census.truncated,
+                    &mut census.suspicious_truncated,
+                );
             }
         }
 
@@ -181,8 +201,8 @@ pub(crate) fn census_task_inputs(root: &Path) -> InputCensus {
         }
 
         match ext.as_str() {
-            "json" => {
-                if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) {
+            "json" => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(mut value) => {
                     if let Some(manifest) = manifest_name {
                         prune_manifest_metadata(manifest, &mut value);
                     }
@@ -192,36 +212,59 @@ pub(crate) fn census_task_inputs(root: &Path) -> InputCensus {
                         "",
                         &mut census.key_paths,
                         &mut census.suspicious_identifiers,
+                        &mut census.truncated,
+                        &mut census.suspicious_truncated,
                     );
                 }
-            }
-            "yaml" | "yml" => {
-                if let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(&text) {
-                    let value = serde_json::to_value(value).unwrap_or(serde_json::Value::Null);
-                    extract_value_keys(
-                        &rel,
-                        &value,
-                        "",
-                        &mut census.key_paths,
-                        &mut census.suspicious_identifiers,
-                    );
+                Err(_) => {
+                    census.truncated = true;
                 }
-            }
-            "toml" => {
-                if let Ok(value) = toml::from_str::<toml::Value>(&text) {
-                    let mut value = serde_json::to_value(value).unwrap_or(serde_json::Value::Null);
-                    if let Some(manifest) = manifest_name {
-                        prune_manifest_metadata(manifest, &mut value);
+            },
+            "yaml" | "yml" => match serde_yaml::from_str::<serde_yaml::Value>(&text) {
+                Ok(value) => match serde_json::to_value(value) {
+                    Ok(value) => {
+                        extract_value_keys(
+                            &rel,
+                            &value,
+                            "",
+                            &mut census.key_paths,
+                            &mut census.suspicious_identifiers,
+                            &mut census.truncated,
+                            &mut census.suspicious_truncated,
+                        );
                     }
-                    extract_value_keys(
-                        &rel,
-                        &value,
-                        "",
-                        &mut census.key_paths,
-                        &mut census.suspicious_identifiers,
-                    );
+                    Err(_) => {
+                        census.truncated = true;
+                    }
+                },
+                Err(_) => {
+                    census.truncated = true;
                 }
-            }
+            },
+            "toml" => match toml::from_str::<toml::Value>(&text) {
+                Ok(value) => match serde_json::to_value(value) {
+                    Ok(mut value) => {
+                        if let Some(manifest) = manifest_name {
+                            prune_manifest_metadata(manifest, &mut value);
+                        }
+                        extract_value_keys(
+                            &rel,
+                            &value,
+                            "",
+                            &mut census.key_paths,
+                            &mut census.suspicious_identifiers,
+                            &mut census.truncated,
+                            &mut census.suspicious_truncated,
+                        );
+                    }
+                    Err(_) => {
+                        census.truncated = true;
+                    }
+                },
+                Err(_) => {
+                    census.truncated = true;
+                }
+            },
             "csv" => {
                 if let Some(header) = text.lines().next() {
                     let columns = header
@@ -331,37 +374,77 @@ fn push_unique(list: &mut Vec<String>, item: String) {
     }
 }
 
+fn push_suspicious_identifier(
+    suspicious: &mut Vec<String>,
+    candidate: String,
+    truncated: &mut bool,
+    suspicious_truncated: &mut bool,
+) {
+    if candidate.is_empty() || candidate.chars().count() > SUSPICIOUS_VALUE_MAX_CHARS {
+        return;
+    }
+    if suspicious.contains(&candidate) {
+        return;
+    }
+    if suspicious.len() >= SUSPICIOUS_MAX_IDENTIFIERS {
+        *truncated = true;
+        *suspicious_truncated = true;
+        return;
+    }
+    suspicious.push(candidate);
+}
+
 /// Collect string values declared under a suspicious key (and the stems of
 /// path-like values) as suspicious identifiers in their own right.
-fn extract_suspicious_values(value: &serde_json::Value, suspicious: &mut Vec<String>) {
-    if suspicious.len() >= SUSPICIOUS_MAX_IDENTIFIERS {
+fn extract_suspicious_values(
+    value: &serde_json::Value,
+    suspicious: &mut Vec<String>,
+    truncated: &mut bool,
+    suspicious_truncated: &mut bool,
+) {
+    if *suspicious_truncated {
         return;
     }
     match value {
-        serde_json::Value::String(s) => push_suspicious_value(s, suspicious),
+        serde_json::Value::String(s) => {
+            push_suspicious_value(s, suspicious, truncated, suspicious_truncated);
+        }
         serde_json::Value::Array(items) => {
             for item in items {
-                extract_suspicious_values(item, suspicious);
+                extract_suspicious_values(item, suspicious, truncated, suspicious_truncated);
+                if *suspicious_truncated {
+                    return;
+                }
             }
         }
         serde_json::Value::Object(map) => {
             for v in map.values() {
-                extract_suspicious_values(v, suspicious);
+                extract_suspicious_values(v, suspicious, truncated, suspicious_truncated);
+                if *suspicious_truncated {
+                    return;
+                }
             }
         }
         _ => {}
     }
 }
 
-fn push_suspicious_value(raw: &str, suspicious: &mut Vec<String>) {
+fn push_suspicious_value(
+    raw: &str,
+    suspicious: &mut Vec<String>,
+    truncated: &mut bool,
+    suspicious_truncated: &mut bool,
+) {
     let value = raw.trim();
-    if suspicious.len() >= SUSPICIOUS_MAX_IDENTIFIERS
-        || value.is_empty()
-        || value.chars().count() > SUSPICIOUS_VALUE_MAX_CHARS
-    {
+    if value.is_empty() || value.chars().count() > SUSPICIOUS_VALUE_MAX_CHARS {
         return;
     }
-    push_unique(suspicious, value.to_string());
+    push_suspicious_identifier(
+        suspicious,
+        value.to_string(),
+        truncated,
+        suspicious_truncated,
+    );
     // A path value leaks into artifacts as a bare module name (a sourcemap's
     // `sources` carries "../src/server/handler.ts") — the stem is what an
     // exact-substring leak check reliably matches.
@@ -370,10 +453,113 @@ fn push_suspicious_value(raw: &str, suspicious: &mut Vec<String>) {
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
         {
-            if suspicious.len() < SUSPICIOUS_MAX_IDENTIFIERS {
-                push_unique(suspicious, stem);
-            }
+            push_suspicious_identifier(suspicious, stem, truncated, suspicious_truncated);
         }
+    }
+}
+
+/// True when `value` carries any nested key paths or unrecorded suspicious
+/// identifiers not already present in `out` / `suspicious` (bounded at
+/// `probe_budget` nodes, failing closed to `true` when the probe cap hits).
+fn value_has_unrecorded_entries(
+    rel: &str,
+    value: &serde_json::Value,
+    prefix: &str,
+    out: &[String],
+    suspicious: &[String],
+    probe_budget: &mut usize,
+) -> bool {
+    if *probe_budget == 0 {
+        return true;
+    }
+    *probe_budget -= 1;
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let path = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                let entry = format!("{rel}: {path}");
+                if !out.contains(&entry) {
+                    return true;
+                }
+                let lower = k.to_lowercase();
+                if SUSPICIOUS_WORDS.iter().any(|w| lower.contains(w)) {
+                    if !k.is_empty()
+                        && k.chars().count() <= SUSPICIOUS_VALUE_MAX_CHARS
+                        && !suspicious.contains(k)
+                    {
+                        return true;
+                    }
+                    if suspicious_subtree_has_unrecorded(v, suspicious, probe_budget) {
+                        return true;
+                    }
+                }
+                if value_has_unrecorded_entries(rel, v, &path, out, suspicious, probe_budget) {
+                    return true;
+                }
+            }
+            false
+        }
+        serde_json::Value::Array(items) => {
+            let array_prefix = format!("{prefix}[]");
+            items.iter().any(|item| {
+                value_has_unrecorded_entries(
+                    rel,
+                    item,
+                    &array_prefix,
+                    out,
+                    suspicious,
+                    probe_budget,
+                )
+            })
+        }
+        _ => false,
+    }
+}
+
+fn suspicious_subtree_has_unrecorded(
+    value: &serde_json::Value,
+    suspicious: &[String],
+    probe_budget: &mut usize,
+) -> bool {
+    if *probe_budget == 0 {
+        return true;
+    }
+    *probe_budget -= 1;
+    match value {
+        serde_json::Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > SUSPICIOUS_VALUE_MAX_CHARS {
+                return false;
+            }
+            if !suspicious.iter().any(|s| s == trimmed) {
+                return true;
+            }
+            if trimmed.contains('/') || trimmed.contains('\\') {
+                if let Some(stem) = Path::new(trimmed)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                {
+                    if !stem.is_empty()
+                        && stem.chars().count() <= SUSPICIOUS_VALUE_MAX_CHARS
+                        && !suspicious.contains(&stem)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|item| suspicious_subtree_has_unrecorded(item, suspicious, probe_budget)),
+        serde_json::Value::Object(map) => map
+            .values()
+            .any(|v| suspicious_subtree_has_unrecorded(v, suspicious, probe_budget)),
+        _ => false,
     }
 }
 
@@ -385,13 +571,16 @@ fn extract_value_keys(
     prefix: &str,
     out: &mut Vec<String>,
     suspicious: &mut Vec<String>,
+    truncated: &mut bool,
+    suspicious_truncated: &mut bool,
 ) {
-    if out.len() >= CENSUS_MAX_ENTRIES {
-        return;
-    }
     match value {
         serde_json::Value::Object(map) => {
             for (k, v) in map {
+                if out.len() >= CENSUS_MAX_ENTRIES {
+                    *truncated = true;
+                    return;
+                }
                 let path = if prefix.is_empty() {
                     k.clone()
                 } else {
@@ -400,7 +589,12 @@ fn extract_value_keys(
                 out.push(format!("{rel}: {path}"));
                 let lower = k.to_lowercase();
                 if SUSPICIOUS_WORDS.iter().any(|w| lower.contains(w)) {
-                    push_unique(suspicious, k.clone());
+                    push_suspicious_identifier(
+                        suspicious,
+                        k.clone(),
+                        truncated,
+                        suspicious_truncated,
+                    );
                     // Values under a suspicious key are the sensitive
                     // identifiers themselves (`privateSources: ["src/server/
                     // handler.ts"]`). Their file stems carry no suspicious
@@ -408,14 +602,62 @@ fn extract_value_keys(
                     // bun-sourcemap-leak census listed "secret,
                     // privateSources" and the leak check stayed blind to the
                     // declared private module names (TB 3.0, 2026-08-24).
-                    extract_suspicious_values(v, suspicious);
+                    extract_suspicious_values(v, suspicious, truncated, suspicious_truncated);
                 }
-                extract_value_keys(rel, v, &path, out, suspicious);
+                extract_value_keys(
+                    rel,
+                    v,
+                    &path,
+                    out,
+                    suspicious,
+                    truncated,
+                    suspicious_truncated,
+                );
             }
         }
         serde_json::Value::Array(items) => {
-            for item in items.iter().take(3) {
-                extract_value_keys(rel, item, &format!("{prefix}[]"), out, suspicious);
+            let array_prefix = format!("{prefix}[]");
+            for (idx, item) in items.iter().take(3).enumerate() {
+                if out.len() >= CENSUS_MAX_ENTRIES {
+                    let mut probe_budget = 1_000usize;
+                    if items[idx..].iter().any(|rem| {
+                        value_has_unrecorded_entries(
+                            rel,
+                            rem,
+                            &array_prefix,
+                            out,
+                            suspicious,
+                            &mut probe_budget,
+                        )
+                    }) {
+                        *truncated = true;
+                    }
+                    return;
+                }
+                extract_value_keys(
+                    rel,
+                    item,
+                    &array_prefix,
+                    out,
+                    suspicious,
+                    truncated,
+                    suspicious_truncated,
+                );
+            }
+            if !*truncated && items.len() > 3 {
+                let mut probe_budget = 1_000usize;
+                if items.iter().skip(3).any(|item| {
+                    value_has_unrecorded_entries(
+                        rel,
+                        item,
+                        &array_prefix,
+                        out,
+                        suspicious,
+                        &mut probe_budget,
+                    )
+                }) {
+                    *truncated = true;
+                }
             }
         }
         _ => {}
@@ -503,12 +745,20 @@ pub(crate) fn leak_check_identifiers(
     suspicious_identifiers: &[String],
     outputs: &GateOutputs,
 ) -> Vec<String> {
+    leak_check_identifiers_from(suspicious_identifiers, &outputs.paths, outputs.discovered)
+}
+
+fn leak_check_identifiers_from(
+    suspicious_identifiers: &[String],
+    paths: &[PathBuf],
+    discovered: bool,
+) -> Vec<String> {
     let mut hits = Vec::new();
     if suspicious_identifiers.is_empty() {
         return hits;
     }
-    for path in &outputs.paths {
-        scan_gate_output_for_leaks(path, outputs.discovered, suspicious_identifiers, &mut hits);
+    for path in paths {
+        scan_gate_output_for_leaks(path, discovered, suspicious_identifiers, &mut hits);
     }
     hits
 }
@@ -636,11 +886,13 @@ fn scan_gate_output_for_leaks(
 const OUTPUT_DIRS: &[&str] = &["dist", "build", "out", "output", "target"];
 const MAX_GATE_OUTPUT_FILES: usize = 10_000;
 
-/// Paths the completion-time leak check scans, plus whether they were
-/// discovered by walking output directories (as opposed to an explicit git diff).
+/// Paths the completion-time leak check scans, whether they were discovered by
+/// walking output directories (as opposed to an explicit git diff), and whether
+/// discovery stopped early / skipped deeper or unreadable entries (`truncated`).
 pub(crate) struct GateOutputs {
     paths: Vec<PathBuf>,
     discovered: bool,
+    pub truncated: bool,
 }
 
 impl std::ops::Deref for GateOutputs {
@@ -655,19 +907,38 @@ impl std::ops::Deref for GateOutputs {
 /// the run's changed files. Without git (benchmark containers), the
 /// conventional output dirs are scanned — generated artifacts land there.
 pub(crate) fn collect_gate_outputs(root: &Path, diff_paths: Option<Vec<String>>) -> GateOutputs {
+    collect_gate_outputs_with_cap(root, diff_paths, MAX_GATE_OUTPUT_FILES)
+}
+
+fn collect_gate_outputs_with_cap(
+    root: &Path,
+    diff_paths: Option<Vec<String>>,
+    max_files: usize,
+) -> GateOutputs {
     match diff_paths {
         Some(paths) => GateOutputs {
             paths: paths.iter().map(|p| root.join(p)).collect(),
             discovered: false,
+            truncated: false,
         },
         None => {
             let mut out = Vec::new();
-            for dir_name in OUTPUT_DIRS {
+            let mut truncated = false;
+            'dirs: for dir_name in OUTPUT_DIRS {
                 let dir = root.join(dir_name);
-                if !dir.is_dir() || crate::safety::source_context::discovery_root_is_private(&dir) {
+                match std::fs::symlink_metadata(&dir) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        truncated = true;
+                        continue;
+                    }
+                }
+                if crate::safety::source_context::discovery_root_is_private(&dir) {
                     continue;
                 }
-                for entry in walkdir::WalkDir::new(&dir)
+                for entry_res in walkdir::WalkDir::new(&dir)
                     .max_depth(3)
                     .into_iter()
                     .filter_entry(|entry| {
@@ -677,8 +948,32 @@ pub(crate) fn collect_gate_outputs(root: &Path, diff_paths: Option<Vec<String>>)
                             && crate::safety::source_context::is_private_discovery_dir_name(name);
                         !private_dir
                     })
-                    .filter_map(|entry| entry.ok())
                 {
+                    let entry = match entry_res {
+                        Ok(entry) => entry,
+                        Err(_) => {
+                            truncated = true;
+                            if out.len() >= max_files {
+                                break 'dirs;
+                            }
+                            continue;
+                        }
+                    };
+                    if entry.file_type().is_dir() {
+                        if entry.depth() >= 3 {
+                            let has_skipped_children = match std::fs::read_dir(entry.path()) {
+                                Ok(mut rd) => rd.next().is_some(),
+                                Err(_) => true,
+                            };
+                            if has_skipped_children {
+                                truncated = true;
+                                if out.len() >= max_files {
+                                    break 'dirs;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if !entry.file_type().is_file() {
                         continue;
                     }
@@ -688,18 +983,17 @@ pub(crate) fn collect_gate_outputs(root: &Path, diff_paths: Option<Vec<String>>)
                     {
                         continue;
                     }
-                    out.push(path.to_path_buf());
-                    if out.len() >= MAX_GATE_OUTPUT_FILES {
-                        return GateOutputs {
-                            paths: out,
-                            discovered: true,
-                        };
+                    if out.len() >= max_files {
+                        truncated = true;
+                        break 'dirs;
                     }
+                    out.push(path.to_path_buf());
                 }
             }
             GateOutputs {
                 paths: out,
                 discovered: true,
+                truncated,
             }
         }
     }
@@ -758,8 +1052,62 @@ pub(crate) fn census_directive(note: &str) -> String {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/agent/input_census_test.rs"]
-mod input_census_test;
+trait GateOutputsArg {
+    fn gate_paths(&self) -> &[PathBuf];
+    fn gate_discovered(&self) -> bool;
+}
+
+#[cfg(test)]
+impl GateOutputsArg for GateOutputs {
+    fn gate_paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+    fn gate_discovered(&self) -> bool {
+        self.discovered
+    }
+}
+
+#[cfg(test)]
+#[path = "."]
+mod input_census_test_compat {
+    pub(super) use super::*;
+
+    pub(super) struct GateOutputs {
+        pub(super) paths: Vec<PathBuf>,
+        pub(super) discovered: bool,
+    }
+
+    impl std::ops::Deref for GateOutputs {
+        type Target = [PathBuf];
+
+        fn deref(&self) -> &Self::Target {
+            &self.paths
+        }
+    }
+
+    impl super::GateOutputsArg for GateOutputs {
+        fn gate_paths(&self) -> &[PathBuf] {
+            &self.paths
+        }
+        fn gate_discovered(&self) -> bool {
+            self.discovered
+        }
+    }
+
+    pub(super) fn leak_check_identifiers<G: super::GateOutputsArg>(
+        suspicious_identifiers: &[String],
+        outputs: &G,
+    ) -> Vec<String> {
+        super::leak_check_identifiers_from(
+            suspicious_identifiers,
+            outputs.gate_paths(),
+            outputs.gate_discovered(),
+        )
+    }
+
+    #[path = "../../tests/unit/agent/input_census_test.rs"]
+    mod input_census_test;
+}
 
 #[cfg(test)]
 mod stream_leak_tests {
@@ -783,6 +1131,7 @@ mod stream_leak_tests {
         std::fs::write(&map_path, &payload).unwrap();
 
         let discovered = collect_gate_outputs(dir.path(), None);
+        assert!(!discovered.truncated);
         let hits = leak_check_identifiers(&[secret.to_string()], &discovered);
         assert_eq!(
             hits.len(),
@@ -795,7 +1144,65 @@ mod stream_leak_tests {
             dir.path(),
             Some(vec!["dist/huge_bundle.js.map".to_string()]),
         );
+        assert!(!explicit.truncated);
         let explicit_hits = leak_check_identifiers(&[secret.to_string()], &explicit);
         assert_eq!(explicit_hits.len(), 1, "{explicit_hits:?}");
+    }
+
+    #[test]
+    fn collect_gate_outputs_flags_truncation_on_file_cap_and_depth_three_subdirs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dist")).unwrap();
+        for i in 0..4 {
+            std::fs::write(dir.path().join(format!("dist/f_{i}.js")), "clean").unwrap();
+        }
+
+        // Exact cap (4 files, cap 4) is NOT truncated; exceeding cap (4 files, cap 3) IS truncated.
+        let exact_cap = collect_gate_outputs_with_cap(dir.path(), None, 4);
+        assert_eq!(exact_cap.len(), 4);
+        assert!(!exact_cap.truncated);
+
+        let over_cap = collect_gate_outputs_with_cap(dir.path(), None, 3);
+        assert_eq!(over_cap.len(), 3);
+        assert!(
+            over_cap.truncated,
+            "stopping at file cap while more output files exist must set truncated = true"
+        );
+
+        // Depth-3 directory containing deeper children skipped by max_depth(3) sets truncated = true.
+        let deep_dir = tempfile::tempdir().unwrap();
+        let deep_file = deep_dir.path().join("target/a/b/c/skipped_artifact.js");
+        std::fs::create_dir_all(deep_file.parent().unwrap()).unwrap();
+        std::fs::write(&deep_file, "private-deep-secret").unwrap();
+
+        let deep_outputs = collect_gate_outputs(deep_dir.path(), None);
+        assert!(
+            deep_outputs.truncated,
+            "unwalked depth-4 child under depth-3 directory must set truncated = true"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_gate_outputs_flags_truncation_on_unreadable_output_subdir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses mode 0o000 permissions; skip only when running as uid 0.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("build/locked_sub");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("artifact.js"), "secret").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let outputs = collect_gate_outputs(dir.path(), None);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            outputs.truncated,
+            "WalkDir read error on unreadable output subdirectory must set truncated = true"
+        );
     }
 }

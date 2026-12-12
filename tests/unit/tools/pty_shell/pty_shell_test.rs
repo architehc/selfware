@@ -3,7 +3,8 @@ use tokio::sync::Mutex as TokioMutex;
 
 /// Serialize async tests that share the global SESSIONS map to prevent
 /// hitting the MAX_SESSIONS limit when tests run in parallel.
-static TEST_LOCK: Lazy<TokioMutex<()>> = Lazy::new(|| TokioMutex::new(()));
+static TEST_LOCK: std::sync::LazyLock<TokioMutex<()>> =
+    std::sync::LazyLock::new(|| TokioMutex::new(()));
 
 /// Close all sessions in the global store (used between tests).
 async fn clear_all_sessions() {

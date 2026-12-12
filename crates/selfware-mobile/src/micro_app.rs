@@ -146,6 +146,22 @@ const fn default_max_bars() -> usize {
     14
 }
 
+const fn default_max_chips() -> usize {
+    2
+}
+
+fn default_stability_field() -> String {
+    "stability_days".to_string()
+}
+
+fn default_difficulty_field() -> String {
+    "difficulty".to_string()
+}
+
+fn default_due_field() -> String {
+    "due_day".to_string()
+}
+
 /// Strict closed enum of 120 Hz native SwiftUI / Jetpack Compose declarative widgets.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -489,6 +505,70 @@ pub enum UiNode {
         /// Record fields matched case-insensitively by the search query.
         filter_fields: Vec<String>,
     },
+    /// Proactive 120 Hz chip bar surfacing `<100 us` JEPA / `<50 ms` FunctionGemma suggestions.
+    SuggestionChips {
+        /// Unique node identifier within the bundle.
+        id: String,
+        /// Optional section header above the chip bar.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// Reactive state or context key supplying chip payloads.
+        source_key: String,
+        /// Maximum number of chips rendered simultaneously (`1..=6`, default `2`).
+        #[serde(default = "default_max_chips")]
+        max_chips: usize,
+        /// Optional declared [`SwlAction`] ID invoked when a chip is tapped.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_id: Option<String>,
+    },
+    /// Native multi-column Kanban workflow board bound to a local collection.
+    KanbanBoard {
+        /// Unique node identifier within the bundle.
+        id: String,
+        /// Optional board header title.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// Local collection storing board cards.
+        collection: String,
+        /// Record field rendered as the card title.
+        title_field: String,
+        /// Record field storing the column/status lane value.
+        status_field: String,
+        /// Ordered lane names displayed as board columns (`1..=8`).
+        columns: Vec<String>,
+        /// Optional declared [`SwlAction`] ID invoked when moving a card between columns.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        move_action_id: Option<String>,
+        /// Optional declared [`SwlAction`] ID invoked to add a new card.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        add_action_id: Option<String>,
+    },
+    /// Interactive FSRS-5 spaced-repetition flashcard deck bound to a local collection.
+    FlashcardDeck {
+        /// Unique node identifier within the bundle.
+        id: String,
+        /// Optional deck header title.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// Local collection storing flashcard records.
+        collection: String,
+        /// Record field displayed on the front prompt side of the card.
+        front_field: String,
+        /// Record field revealed on the back answer side of the card.
+        back_field: String,
+        /// Record field storing FSRS-5 stability in days (default `"stability_days"`).
+        #[serde(default = "default_stability_field")]
+        stability_field: String,
+        /// Record field storing FSRS-5 difficulty `[1.0, 10.0]` (default `"difficulty"`).
+        #[serde(default = "default_difficulty_field")]
+        difficulty_field: String,
+        /// Record field storing next due day/timestamp (default `"due_day"`).
+        #[serde(default = "default_due_field")]
+        due_field: String,
+        /// Optional declared [`SwlAction`] ID invoked when grading a card (`1..=4`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_action_id: Option<String>,
+    },
 }
 
 impl UiNode {
@@ -518,7 +598,10 @@ impl UiNode {
             | Self::NumberInput { id, .. }
             | Self::SegmentedControl { id, .. }
             | Self::DatePicker { id, .. }
-            | Self::SearchBar { id, .. } => id,
+            | Self::SearchBar { id, .. }
+            | Self::SuggestionChips { id, .. }
+            | Self::KanbanBoard { id, .. }
+            | Self::FlashcardDeck { id, .. } => id,
         }
     }
 }
@@ -764,6 +847,15 @@ pub enum GuardrailCheck {
         collection: String,
         /// Maximum permitted record count.
         max_records: usize,
+    },
+    /// Reject overlapping half-open `[start, end)` time intervals within a collection.
+    NoTimeOverlap {
+        /// Target collection name.
+        collection: String,
+        /// Record field containing the interval start timestamp or time-of-day.
+        start_field: String,
+        /// Record field containing the interval end timestamp or time-of-day.
+        end_field: String,
     },
 }
 
@@ -1034,6 +1126,22 @@ pub fn validate_micro_app_bundle(
                     });
                 }
             }
+            GuardrailCheck::NoTimeOverlap {
+                collection,
+                start_field,
+                end_field,
+            } => {
+                check_identifier_field(&format!("{prefix}.check.collection"), collection)?;
+                check_identifier_field(&format!("{prefix}.check.start_field"), start_field)?;
+                check_identifier_field(&format!("{prefix}.check.end_field"), end_field)?;
+                if start_field == end_field {
+                    return Err(MicroAppError::InvalidField {
+                        field: format!("{prefix}.check.end_field"),
+                        reason: "NoTimeOverlap requires distinct start_field and end_field"
+                            .to_string(),
+                    });
+                }
+            }
             GuardrailCheck::ForbidNetworkEgress | GuardrailCheck::RequireLocalStorageOnly => {}
         }
     }
@@ -1042,11 +1150,59 @@ pub fn validate_micro_app_bundle(
 }
 
 /// Evaluate deterministic [`SwlMobileWorkflow`] guardrails against a candidate record write.
+///
+/// Backwards-compatible wrapper around [`evaluate_guardrails_with_records`] when existing
+/// collection records are unavailable.
 pub fn evaluate_guardrails(
     workflow: &SwlMobileWorkflow,
     collection: &str,
     record: &serde_json::Map<String, serde_json::Value>,
     existing_collection_len: usize,
+) -> Result<(), MicroAppError> {
+    evaluate_guardrails_inner(
+        workflow,
+        collection,
+        record,
+        existing_collection_len,
+        &[],
+        None,
+    )
+}
+
+/// Evaluate deterministic [`SwlMobileWorkflow`] guardrails against a candidate record write
+/// with full visibility into existing collection records (supporting [`GuardrailCheck::NoTimeOverlap`]).
+///
+/// Pass `skip_index = Some(idx)` when updating an existing record in place so the record does
+/// not conflict with its own previous time slot.
+pub fn evaluate_guardrails_with_records(
+    workflow: &SwlMobileWorkflow,
+    collection: &str,
+    record: &serde_json::Map<String, serde_json::Value>,
+    existing_records: &[serde_json::Value],
+    skip_index: Option<usize>,
+) -> Result<(), MicroAppError> {
+    let existing_len = if skip_index.is_some() {
+        existing_records.len().saturating_sub(1)
+    } else {
+        existing_records.len()
+    };
+    evaluate_guardrails_inner(
+        workflow,
+        collection,
+        record,
+        existing_len,
+        existing_records,
+        skip_index,
+    )
+}
+
+fn evaluate_guardrails_inner(
+    workflow: &SwlMobileWorkflow,
+    collection: &str,
+    record: &serde_json::Map<String, serde_json::Value>,
+    existing_collection_len: usize,
+    existing_records: &[serde_json::Value],
+    skip_index: Option<usize>,
 ) -> Result<(), MicroAppError> {
     for rule in &workflow.guardrails {
         match &rule.check {
@@ -1106,10 +1262,201 @@ pub fn evaluate_guardrails(
                     });
                 }
             }
+            GuardrailCheck::NoTimeOverlap {
+                collection: target,
+                start_field,
+                end_field,
+            } => {
+                if target == collection {
+                    let raw_start = record.get(start_field).filter(|v| !v.is_null());
+                    let raw_end = record.get(end_field).filter(|v| !v.is_null());
+                    match (raw_start, raw_end) {
+                        (None, None) => {}
+                        (Some(_), None) | (None, Some(_)) => {
+                            return Err(MicroAppError::GuardrailRejected {
+                                rule_id: rule.id.clone(),
+                                reason: format!(
+                                    "interval in '{collection}' must specify both '{start_field}' and '{end_field}'"
+                                ),
+                            });
+                        }
+                        (Some(s_val), Some(e_val)) => {
+                            let Some(cand_start) = parse_guardrail_timestamp(s_val) else {
+                                return Err(MicroAppError::GuardrailRejected {
+                                    rule_id: rule.id.clone(),
+                                    reason: format!(
+                                        "invalid timestamp in '{start_field}' for NoTimeOverlap"
+                                    ),
+                                });
+                            };
+                            let Some(cand_end) = parse_guardrail_timestamp(e_val) else {
+                                return Err(MicroAppError::GuardrailRejected {
+                                    rule_id: rule.id.clone(),
+                                    reason: format!(
+                                        "invalid timestamp in '{end_field}' for NoTimeOverlap"
+                                    ),
+                                });
+                            };
+                            if cand_end <= cand_start {
+                                return Err(MicroAppError::GuardrailRejected {
+                                    rule_id: rule.id.clone(),
+                                    reason: format!(
+                                        "interval end '{end_field}' must be strictly after '{start_field}'"
+                                    ),
+                                });
+                            }
+                            for (idx, ex) in existing_records.iter().enumerate() {
+                                if skip_index == Some(idx) {
+                                    continue;
+                                }
+                                let Some(obj) = ex.as_object() else {
+                                    continue;
+                                };
+                                let Some(ex_start) =
+                                    obj.get(start_field).and_then(parse_guardrail_timestamp)
+                                else {
+                                    continue;
+                                };
+                                let Some(ex_end) =
+                                    obj.get(end_field).and_then(parse_guardrail_timestamp)
+                                else {
+                                    continue;
+                                };
+                                if cand_start < ex_end && ex_start < cand_end {
+                                    return Err(MicroAppError::GuardrailRejected {
+                                        rule_id: rule.id.clone(),
+                                        reason: format!(
+                                            "time interval in '{collection}' overlaps existing record #{idx}"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             GuardrailCheck::ForbidNetworkEgress | GuardrailCheck::RequireLocalStorageOnly => {}
         }
     }
     Ok(())
+}
+
+fn parse_guardrail_timestamp(val: &serde_json::Value) -> Option<f64> {
+    match val {
+        serde_json::Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        serde_json::Value::String(s) => parse_timestamp_str(s.trim()),
+        _ => None,
+    }
+}
+
+fn parse_timestamp_str(s: &str) -> Option<f64> {
+    if s.is_empty() {
+        return None;
+    }
+    // 1. Try ISO-8601 date-time: YYYY-MM-DD[T ]HH:MM[:SS][Z|[+-]HH:MM]
+    if s.len() >= 16 && (s.as_bytes()[10] == b'T' || s.as_bytes()[10] == b' ') {
+        return parse_iso8601_utc_secs(s).map(|sec| sec as f64);
+    }
+    // 2. Try time-of-day: HH:MM[:SS]
+    if s.contains(':') && !s.contains('-') {
+        return parse_hhmmss_secs(s).map(|sec| sec as f64);
+    }
+    // 3. Try pure numeric string (e.g. Unix epoch seconds).
+    s.parse::<f64>().ok().filter(|x| x.is_finite())
+}
+
+fn parse_hhmmss_secs(s: &str) -> Option<i64> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return None;
+    }
+    let h: i64 = parts[0].parse().ok()?;
+    let m: i64 = parts[1].parse().ok()?;
+    let sec: i64 = if parts.len() == 3 {
+        parts[2].parse().ok()?
+    } else {
+        0
+    };
+    if !(0..=23).contains(&h) || !(0..=59).contains(&m) || !(0..=59).contains(&sec) {
+        return None;
+    }
+    Some(h * 3_600 + m * 60 + sec)
+}
+
+fn parse_iso8601_utc_secs(s: &str) -> Option<i64> {
+    let date_part = s.get(..10)?;
+    let sep = *s.as_bytes().get(10)?;
+    if sep != b'T' && sep != b' ' {
+        return None;
+    }
+    let mut dp = date_part.split('-');
+    let year: i64 = dp.next()?.parse().ok()?;
+    let month: u32 = dp.next()?.parse().ok()?;
+    let day: u32 = dp.next()?.parse().ok()?;
+    if dp.next().is_some() || !(1..=12).contains(&month) {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
+    if day == 0 || day > max_day {
+        return None;
+    }
+
+    let rest = &s[11..];
+    let (time_part, tz_offset_secs) = if let Some(stripped) = rest.strip_suffix('Z') {
+        (stripped, 0i64)
+    } else if let Some(pos) = rest.rfind(['+', '-']) {
+        // Ensure '+'/'-' is after HH:MM (index >= 5).
+        if pos >= 5 {
+            let sign = if rest.as_bytes()[pos] == b'-' { -1 } else { 1 };
+            let off_str = &rest[pos + 1..];
+            let mut op = off_str.split(':');
+            let oh: i64 = op.next()?.parse().ok()?;
+            let om: i64 = op.next()?.parse().ok()?;
+            if op.next().is_some() || !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+                return None;
+            }
+            (&rest[..pos], sign * (oh * 3_600 + om * 60))
+        } else {
+            return None;
+        }
+    } else {
+        (rest, 0i64)
+    };
+
+    // Strip optional fractional seconds (e.g. ".000") before parsing HH:MM[:SS].
+    let clean_time = time_part.split('.').next().unwrap_or(time_part);
+    let tod_secs = parse_hhmmss_secs(clean_time)?;
+    let epoch_days = days_from_civil(year, month as i64, day as i64);
+    Some(epoch_days * 86_400 + tod_secs - tz_offset_secs)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    // Howard Hinnant's civil-to-days algorithm (pure integer math, Unix epoch 1970-01-01 = 0).
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// Alias for [`serialize_swl_manifest`] rendering a deterministic `manifest.swl`.
@@ -1880,6 +2227,83 @@ fn validate_ui_node(
                 check_identifier_field(&format!("{path}.filter_fields[{idx}]"), f)?;
             }
         }
+        UiNode::SuggestionChips {
+            title,
+            source_key,
+            max_chips,
+            action_id,
+            ..
+        } => {
+            if let Some(t) = title {
+                check_safe_text(&format!("{path}.title"), t, privacy_mode)?;
+            }
+            check_identifier_field(&format!("{path}.source_key"), source_key)?;
+            if *max_chips == 0 || *max_chips > 6 {
+                return Err(MicroAppError::InvalidField {
+                    field: format!("{path}.max_chips"),
+                    reason: "SuggestionChips max_chips must be between 1 and 6".to_string(),
+                });
+            }
+            if let Some(aid) = action_id {
+                require_action(action_ids, aid, &format!("{path}.action_id"))?;
+            }
+        }
+        UiNode::KanbanBoard {
+            title,
+            collection,
+            title_field,
+            status_field,
+            columns,
+            move_action_id,
+            add_action_id,
+            ..
+        } => {
+            if let Some(t) = title {
+                check_safe_text(&format!("{path}.title"), t, privacy_mode)?;
+            }
+            check_identifier_field(&format!("{path}.collection"), collection)?;
+            check_identifier_field(&format!("{path}.title_field"), title_field)?;
+            check_identifier_field(&format!("{path}.status_field"), status_field)?;
+            if columns.is_empty() || columns.len() > 8 {
+                return Err(MicroAppError::InvalidField {
+                    field: format!("{path}.columns"),
+                    reason: "KanbanBoard must declare between 1 and 8 columns".to_string(),
+                });
+            }
+            for (idx, col) in columns.iter().enumerate() {
+                check_non_empty_and_safe(&format!("{path}.columns[{idx}]"), col, privacy_mode)?;
+            }
+            if let Some(aid) = move_action_id {
+                require_action(action_ids, aid, &format!("{path}.move_action_id"))?;
+            }
+            if let Some(aid) = add_action_id {
+                require_action(action_ids, aid, &format!("{path}.add_action_id"))?;
+            }
+        }
+        UiNode::FlashcardDeck {
+            title,
+            collection,
+            front_field,
+            back_field,
+            stability_field,
+            difficulty_field,
+            due_field,
+            review_action_id,
+            ..
+        } => {
+            if let Some(t) = title {
+                check_safe_text(&format!("{path}.title"), t, privacy_mode)?;
+            }
+            check_identifier_field(&format!("{path}.collection"), collection)?;
+            check_identifier_field(&format!("{path}.front_field"), front_field)?;
+            check_identifier_field(&format!("{path}.back_field"), back_field)?;
+            check_identifier_field(&format!("{path}.stability_field"), stability_field)?;
+            check_identifier_field(&format!("{path}.difficulty_field"), difficulty_field)?;
+            check_identifier_field(&format!("{path}.due_field"), due_field)?;
+            if let Some(aid) = review_action_id {
+                require_action(action_ids, aid, &format!("{path}.review_action_id"))?;
+            }
+        }
     }
 
     Ok(())
@@ -2083,4 +2507,203 @@ pub struct MicroAppSummary {
     pub snapshot_versions: Vec<u64>,
     /// Extra UI statistics (`nodes`, `depth`).
     pub ui_stats: BTreeMap<String, usize>,
+}
+
+// ============================================================================
+// Deterministic Pure-Rust FSRS-5 Spaced-Repetition Scheduler
+// ============================================================================
+
+/// Standard FSRS-5 default 19-parameter weight vector.
+pub const FSRS5_DEFAULT_WEIGHTS: [f64; 19] = [
+    0.40255, 1.18385, 3.173, 15.69105, 7.1949, 0.5345, 1.4604, 0.0046, 1.54575, 0.1192, 1.01925,
+    1.9395, 0.11, 0.29605, 2.2698, 0.2315, 2.9898, 0.51655, 0.6621,
+];
+
+/// FSRS-5 power-law forgetting curve decay exponent.
+pub const FSRS5_DECAY: f64 = -0.5;
+
+/// FSRS-5 forgetting curve scaling factor (`19 / 81`, giving `I(S, 0.9) == S`).
+pub const FSRS5_FACTOR: f64 = 19.0 / 81.0;
+
+/// Recall grade (`1..=4`) passed to the deterministic FSRS-5 scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum FsrsGrade {
+    /// Complete lapse / forgotten (`1`).
+    Again = 1,
+    /// Recalled with significant effort (`2`).
+    Hard = 2,
+    /// Recalled accurately after normal effort (`3`).
+    Good = 3,
+    /// Recalled effortlessly (`4`).
+    Easy = 4,
+}
+
+impl TryFrom<u8> for FsrsGrade {
+    type Error = MicroAppError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Again),
+            2 => Ok(Self::Hard),
+            3 => Ok(Self::Good),
+            4 => Ok(Self::Easy),
+            other => Err(MicroAppError::InvalidField {
+                field: "fsrs_grade".to_string(),
+                reason: format!("invalid FSRS-5 grade {other}: expected 1..=4"),
+            }),
+        }
+    }
+}
+
+/// Persisted FSRS-5 memory state for a single flashcard in [`UiNode::FlashcardDeck`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Fsrs5CardState {
+    /// Estimated memory stability in days (`>= 0.1`, where `R = 0.9` at `t = stability_days`).
+    pub stability_days: f64,
+    /// Item difficulty bounded within `[1.0, 10.0]`.
+    pub difficulty: f64,
+    /// Total number of completed reviews.
+    pub reps: u32,
+    /// Total number of `Again` lapses after initial learning.
+    pub lapses: u32,
+}
+
+/// Deterministic output returned by [`fsrs5_review`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Fsrs5ReviewOutcome {
+    /// Updated FSRS-5 state to persist onto the flashcard record.
+    pub next_state: Fsrs5CardState,
+    /// Computed recall probability `R ∈ [0.0, 1.0]` at the moment of review.
+    pub retrievability: f64,
+    /// Exact continuous next review interval in days.
+    pub interval_days: f64,
+    /// Rounded whole-day schedule (`1..=36_500`).
+    pub scheduled_days: u32,
+}
+
+/// Compute FSRS-5 recall probability `R(t, S) = (1 + FACTOR * t / S)^DECAY`.
+pub fn fsrs5_retrievability(elapsed_days: f64, stability_days: f64) -> f64 {
+    if !elapsed_days.is_finite() || elapsed_days <= 0.0 {
+        return 1.0;
+    }
+    let s = if stability_days.is_finite() {
+        stability_days.max(0.1)
+    } else {
+        0.1
+    };
+    (1.0 + FSRS5_FACTOR * (elapsed_days / s))
+        .powf(FSRS5_DECAY)
+        .clamp(0.0, 1.0)
+}
+
+/// Compute FSRS-5 continuous review interval `I(S, r) = (S / FACTOR) * (r^(1/DECAY) - 1)`.
+///
+/// At `desired_retention == 0.9`, `interval_days == stability_days` (for `stability_days >= 0.1`).
+pub fn fsrs5_next_interval_days(stability_days: f64, desired_retention: f64) -> f64 {
+    let s = if stability_days.is_finite() {
+        stability_days.max(0.1)
+    } else {
+        0.1
+    };
+    let r = if desired_retention.is_finite() {
+        desired_retention.clamp(0.5, 0.99)
+    } else {
+        0.9
+    };
+    ((s / FSRS5_FACTOR) * (r.powf(1.0 / FSRS5_DECAY) - 1.0)).max(0.1)
+}
+
+/// Deterministically advance an FSRS-5 flashcard state for a given `grade` (`1..=4`).
+///
+/// Uses zero randomness and zero external dependencies. When `prev` is `None` (or has
+/// `reps == 0` / non-positive stability), initializes `S0(G)` and `D0(G)` from
+/// [`FSRS5_DEFAULT_WEIGHTS`].
+pub fn fsrs5_review(
+    prev: Option<Fsrs5CardState>,
+    elapsed_days: f64,
+    grade: FsrsGrade,
+    desired_retention: f64,
+) -> Fsrs5ReviewOutcome {
+    let w = &FSRS5_DEFAULT_WEIGHTS;
+    let g = grade as u8 as f64;
+    let is_initial = prev.is_none_or(|st| {
+        st.reps == 0 || !st.stability_days.is_finite() || st.stability_days <= 0.0
+    });
+
+    let (next_state, retrievability) = if is_initial {
+        let s0 = w[(grade as usize) - 1].max(0.1);
+        let d0 = (w[4] - (w[5] * (g - 1.0)).exp() + 1.0).clamp(1.0, 10.0);
+        let lapses = if grade == FsrsGrade::Again { 1 } else { 0 };
+        (
+            Fsrs5CardState {
+                stability_days: s0,
+                difficulty: d0,
+                reps: 1,
+                lapses,
+            },
+            1.0,
+        )
+    } else {
+        let st = prev.expect("checked non-initial state");
+        let s = st.stability_days.max(0.1);
+        let d = if st.difficulty.is_finite() {
+            st.difficulty.clamp(1.0, 10.0)
+        } else {
+            5.0
+        };
+        let clean_elapsed = if elapsed_days.is_finite() {
+            elapsed_days.max(0.0)
+        } else {
+            0.0
+        };
+        let r = fsrs5_retrievability(clean_elapsed, s);
+
+        let d0_easy = w[4] - (w[5] * 3.0).exp() + 1.0;
+        let delta_d = -w[6] * (g - 3.0);
+        let d_linear = d + delta_d * ((10.0 - d) / 9.0);
+        let d_next = (w[7] * d0_easy + (1.0 - w[7]) * d_linear).clamp(1.0, 10.0);
+
+        let (s_next, lapses) = if grade == FsrsGrade::Again {
+            let s_lapse =
+                w[11] * d.powf(-w[12]) * ((s + 1.0).powf(w[13]) - 1.0) * (w[14] * (1.0 - r)).exp();
+            (s_lapse.clamp(0.1, s), st.lapses.saturating_add(1))
+        } else {
+            let hard_penalty = if grade == FsrsGrade::Hard { w[15] } else { 1.0 };
+            let easy_bonus = if grade == FsrsGrade::Easy { w[16] } else { 1.0 };
+            let s_inc = w[8].exp()
+                * (11.0 - d)
+                * s.powf(-w[9])
+                * ((w[10] * (1.0 - r)).exp() - 1.0)
+                * hard_penalty
+                * easy_bonus
+                + 1.0;
+            ((s * s_inc.max(1.0)).max(0.1), st.lapses)
+        };
+
+        (
+            Fsrs5CardState {
+                stability_days: s_next,
+                difficulty: d_next,
+                reps: st.reps.saturating_add(1),
+                lapses,
+            },
+            r,
+        )
+    };
+
+    let raw_interval = fsrs5_next_interval_days(next_state.stability_days, desired_retention);
+    let interval_days = if grade == FsrsGrade::Again {
+        raw_interval.min(1.0)
+    } else {
+        raw_interval
+    };
+    let scheduled_days = interval_days.round().clamp(1.0, 36_500.0) as u32;
+
+    Fsrs5ReviewOutcome {
+        next_state,
+        retrievability,
+        interval_days,
+        scheduled_days,
+    }
 }

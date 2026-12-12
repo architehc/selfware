@@ -103,6 +103,26 @@ impl AgentSnapshot {
         }
     }
 
+    /// Read-only precheck that refuses mutations targeting already-tracked
+    /// files that drifted externally, without enrolling untracked paths yet.
+    pub(crate) fn verify_existing_observations(&self, paths: &[PathBuf]) -> std::io::Result<()> {
+        let identities = paths
+            .iter()
+            .map(|path| Self::identity(path))
+            .collect::<std::io::Result<BTreeSet<_>>>()?;
+        for path in &identities {
+            if let Some(entry) = self.entries.get(path) {
+                if entry.observed.as_ref() != Some(&Self::state(path)?) {
+                    return Err(std::io::Error::other(format!(
+                        "refusing to overwrite externally changed snapshot target: {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn before_mutation(&mut self, paths: &[PathBuf]) -> std::io::Result<()> {
         let identities = paths
             .iter()

@@ -78,11 +78,11 @@ impl Language {
 
     /// Detect language from file extension.
     pub fn from_path(path: &str) -> Option<Self> {
-        let ext = Path::new(path).extension()?.to_str()?;
-        match ext {
+        let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
             "rs" => Some(Language::Rust),
-            "py" | "pyi" => Some(Language::Python),
-            "ts" | "tsx" => Some(Language::TypeScript),
+            "py" | "pyi" | "pyw" => Some(Language::Python),
+            "ts" | "tsx" | "mts" | "cts" => Some(Language::TypeScript),
             "js" | "jsx" | "mjs" | "cjs" => Some(Language::JavaScript),
             "go" => Some(Language::Go),
             _ => None,
@@ -323,6 +323,11 @@ struct IndexingState {
     quiescent_reported: bool,
     /// Server processes `didOpen` synchronously in-band (e.g. `selfware` LSP).
     synchronous_open_ack: bool,
+    /// Per-URI monotonic counter incremented on every `textDocument/didOpen`.
+    open_generations: HashMap<String, u64>,
+    /// Per-URI `open_generations` value observed when the latest post-open
+    /// `textDocument/publishDiagnostics` arrived for that URI.
+    acked_open_generations: HashMap<String, u64>,
 }
 
 type WorkspaceSymbolsParsed = (Vec<(SymbolInfo, Option<Location>)>, bool, Option<usize>);
@@ -332,11 +337,37 @@ impl IndexingState {
         !self.active_tokens.is_empty() || self.server_busy
     }
 
-    fn has_settled_signal(&self) -> bool {
-        !self.is_indexing()
-            && (self.synchronous_open_ack
-                || self.quiescent_reported
-                || self.completed_progress_streams > 0)
+    fn record_uri_opened(&mut self, uri: &str) {
+        let next = self
+            .open_generations
+            .get(uri)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.open_generations.insert(uri.to_string(), next);
+    }
+
+    fn record_uri_diagnostics(&mut self, uri: &str) {
+        let gen = self.open_generations.get(uri).copied().unwrap_or(0);
+        self.acked_open_generations.insert(uri.to_string(), gen);
+    }
+
+    /// True only when indexing is idle AND this specific `uri` has been
+    /// acknowledged since its latest `didOpen` (either via `publishDiagnostics`
+    /// for `uri`, or in-band synchronous `didOpen` handling). Workspace-wide
+    /// `$/progress` completion or a prior `quiescent: true` must never settle
+    /// an unacknowledged `uri`.
+    fn has_settled_open(&self, uri: &str) -> bool {
+        if self.is_indexing() {
+            return false;
+        }
+        if self.synchronous_open_ack {
+            return self.open_generations.get(uri).copied().unwrap_or(0) > 0;
+        }
+        let required_gen = self.open_generations.get(uri).copied().unwrap_or(0);
+        self.acked_open_generations
+            .get(uri)
+            .is_some_and(|&acked_gen| acked_gen >= required_gen)
     }
 
     /// Apply a `$/progress` notification's params.
@@ -361,6 +392,50 @@ impl IndexingState {
             _ => {}
         }
     }
+}
+
+/// Structured JSON-RPC error returned by an LSP server, preserving optional
+/// `error.data` metadata so incomplete-index signals can be mapped to
+/// `LspQueryOutcome { truncated: true, .. }` without masking hard errors.
+#[derive(Debug, Clone)]
+pub(crate) struct LspRpcResponseError {
+    pub method: String,
+    pub code: i64,
+    pub message: String,
+    pub data: Option<Value>,
+}
+
+impl std::fmt::Display for LspRpcResponseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "LSP error for '{}': [{}] {}",
+            self.method, self.code, self.message
+        )
+    }
+}
+
+impl std::error::Error for LspRpcResponseError {}
+
+impl LspRpcResponseError {
+    pub(crate) fn is_incomplete_signal(&self) -> bool {
+        self.data
+            .as_ref()
+            .is_some_and(value_signals_incomplete_or_truncated)
+    }
+}
+
+fn value_signals_incomplete_or_truncated(value: &Value) -> bool {
+    value.as_object().is_some_and(|obj| {
+        obj.get("truncated").and_then(Value::as_bool) == Some(true)
+            || obj.get("incomplete").and_then(Value::as_bool) == Some(true)
+            || obj.get("partial").and_then(Value::as_bool) == Some(true)
+    })
+}
+
+fn is_incomplete_rpc_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<LspRpcResponseError>()
+        .is_some_and(LspRpcResponseError::is_incomplete_signal)
 }
 
 /// Result of an LSP query plus indexing, open-verification, and truncation metadata.
@@ -715,7 +790,12 @@ impl LspServerConnection {
         if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
             if method == "textDocument/publishDiagnostics" {
                 if let Some(params) = msg.get("params") {
-                    Self::handle_diagnostics(params, diagnostics).await;
+                    if let Some(uri) = Self::handle_diagnostics(params, diagnostics).await {
+                        indexing
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .record_uri_diagnostics(&uri);
+                    }
                 }
             } else if method == "$/progress" {
                 if let Some(params) = msg.get("params") {
@@ -747,21 +827,13 @@ impl LspServerConnection {
             .is_indexing()
     }
 
-    /// Check whether the server has acknowledged opening/analyzing `uri` or
-    /// settled workspace indexing after opening.
+    /// Check whether the server has acknowledged opening/analyzing `uri` since
+    /// its most recent `didOpen` while workspace indexing is idle.
     async fn has_settled_open(&self, uri: &str) -> bool {
-        if self.is_indexing() {
-            return false;
-        }
-        let settled_signal = self
-            .indexing
+        self.indexing
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .has_settled_signal();
-        if settled_signal {
-            return true;
-        }
-        self.diagnostics.lock().await.contains_key(uri)
+            .has_settled_open(uri)
     }
 
     /// The recorded fatal cause, if the connection is dead.
@@ -769,14 +841,15 @@ impl LspServerConnection {
         dead_cause(&self.dead)
     }
 
-    /// Parse and store diagnostics from `textDocument/publishDiagnostics`.
+    /// Parse and store diagnostics from `textDocument/publishDiagnostics`,
+    /// returning the normalized URI when present.
     async fn handle_diagnostics(
         params: &Value,
         store: &Arc<Mutex<HashMap<String, Vec<Diagnostic>>>>,
-    ) {
+    ) -> Option<String> {
         let uri = match params.get("uri").and_then(|v| v.as_str()) {
             Some(u) => LspClient::file_uri(u),
-            None => return,
+            None => return None,
         };
 
         let diags: Vec<Diagnostic> = params
@@ -810,7 +883,8 @@ impl LspServerConnection {
             .unwrap_or_default();
 
         let mut store = store.lock().await;
-        store.insert(uri, diags);
+        store.insert(uri.clone(), diags);
+        Some(uri)
     }
 
     /// Send a JSON-RPC request and wait for the response (with timeout).
@@ -886,8 +960,15 @@ impl LspServerConnection {
             let message = error
                 .get("message")
                 .and_then(|m| m.as_str())
-                .unwrap_or("Unknown error");
-            bail!("LSP error for '{}': [{}] {}", method, code, message);
+                .unwrap_or("Unknown error")
+                .to_string();
+            let data = error.get("data").cloned();
+            return Err(anyhow::Error::new(LspRpcResponseError {
+                method: method.to_string(),
+                code,
+                message,
+                data,
+            }));
         }
 
         Ok(response.get("result").cloned().unwrap_or(Value::Null))
@@ -1517,6 +1598,10 @@ impl LspClient {
         }
 
         let conn = self.connection_for(lang).await?;
+        conn.indexing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .record_uri_opened(&uri);
         conn.notify(
             "textDocument/didOpen",
             serde_json::json!({
@@ -1707,7 +1792,7 @@ impl LspClient {
 
     /// Issue a position-based location request (`definition`, `references`,
     /// `implementation`) with indexing settling, open-document verification,
-    /// and workspace trust filtering.
+    /// incomplete-index signal handling, and workspace trust filtering.
     async fn verified_location_query(
         &self,
         conn: &Arc<LspServerConnection>,
@@ -1715,32 +1800,54 @@ impl LspClient {
         method: &'static str,
         params: Value,
     ) -> Result<LspQueryOutcome<Vec<Location>>> {
+        let is_loc_empty = |(locs, server_truncated): &(Vec<Location>, bool)| {
+            locs.is_empty() && !*server_truncated
+        };
         let initial = self
-            .settled(conn, Vec::is_empty, || {
+            .settled(conn, is_loc_empty, || {
                 let conn = Arc::clone(conn);
                 let params = params.clone();
                 async move {
-                    let result = conn.request(method, params).await?;
-                    Self::parse_locations(&result)
+                    match conn.request(method, params).await {
+                        Ok(result) => {
+                            let server_truncated = value_signals_incomplete_or_truncated(&result);
+                            let items_val = result.get("items").unwrap_or(&result);
+                            let locs = Self::parse_locations(items_val)?;
+                            Ok((locs, server_truncated))
+                        }
+                        Err(err) if is_incomplete_rpc_error(&err) => Ok((Vec::new(), true)),
+                        Err(err) => Err(err),
+                    }
                 }
             })
             .await?;
-        let mut verified = self
-            .verify_open_outcome(conn, uri, initial, Vec::is_empty, || {
+        let verified = self
+            .verify_open_outcome(conn, uri, initial, is_loc_empty, || {
                 let conn = Arc::clone(conn);
                 let params = params.clone();
                 async move {
-                    let result = conn.request(method, params).await?;
-                    Self::parse_locations(&result)
+                    match conn.request(method, params).await {
+                        Ok(result) => {
+                            let server_truncated = value_signals_incomplete_or_truncated(&result);
+                            let items_val = result.get("items").unwrap_or(&result);
+                            let locs = Self::parse_locations(items_val)?;
+                            Ok((locs, server_truncated))
+                        }
+                        Err(err) if is_incomplete_rpc_error(&err) => Ok((Vec::new(), true)),
+                        Err(err) => Err(err),
+                    }
                 }
             })
             .await?;
-        let (trusted, filtered_out) = self.filter_trusted_locations_counted(verified.value);
-        verified.value = trusted;
-        if filtered_out > 0 {
-            verified.truncated = true;
-        }
-        Ok(verified)
+        let (raw_locs, server_truncated) = verified.value;
+        let (trusted, filtered_out) = self.filter_trusted_locations_counted(raw_locs);
+        Ok(LspQueryOutcome {
+            value: trusted,
+            still_indexing: verified.still_indexing,
+            truncated: verified.truncated || server_truncated || filtered_out > 0,
+            total_matches: verified.total_matches,
+            unverified_open: verified.unverified_open,
+        })
     }
 
     /// Go to the definition of the symbol at the given position.
@@ -1874,9 +1981,14 @@ impl LspClient {
                 let conn = Arc::clone(&conn);
                 let params = params.clone();
                 async move {
-                    let result = conn.request("textDocument/documentSymbol", params).await?;
-                    let (items, truncated, _) = Self::parse_workspace_symbols(&result)?;
-                    Ok((items, truncated))
+                    match conn.request("textDocument/documentSymbol", params).await {
+                        Ok(result) => {
+                            let (items, truncated, _) = Self::parse_workspace_symbols(&result)?;
+                            Ok((items, truncated))
+                        }
+                        Err(err) if is_incomplete_rpc_error(&err) => Ok((Vec::new(), true)),
+                        Err(err) => Err(err),
+                    }
                 }
             })
             .await?;
@@ -1885,9 +1997,14 @@ impl LspClient {
                 let conn = Arc::clone(&conn);
                 let params = params.clone();
                 async move {
-                    let result = conn.request("textDocument/documentSymbol", params).await?;
-                    let (items, truncated, _) = Self::parse_workspace_symbols(&result)?;
-                    Ok((items, truncated))
+                    match conn.request("textDocument/documentSymbol", params).await {
+                        Ok(result) => {
+                            let (items, truncated, _) = Self::parse_workspace_symbols(&result)?;
+                            Ok((items, truncated))
+                        }
+                        Err(err) if is_incomplete_rpc_error(&err) => Ok((Vec::new(), true)),
+                        Err(err) => Err(err),
+                    }
                 }
             })
             .await?;
@@ -1919,25 +2036,49 @@ impl LspClient {
             "position": { "line": line, "character": col }
         });
 
+        let is_hover_empty = |(text, server_truncated): &(Option<String>, bool)| {
+            text.is_none() && !*server_truncated
+        };
         let initial = self
-            .settled(&conn, Option::is_none, || {
+            .settled(&conn, is_hover_empty, || {
                 let conn = Arc::clone(&conn);
                 let params = params.clone();
                 async move {
-                    let result = conn.request("textDocument/hover", params).await?;
-                    Ok(Self::parse_hover(&result))
+                    match conn.request("textDocument/hover", params).await {
+                        Ok(result) => {
+                            let server_truncated = value_signals_incomplete_or_truncated(&result);
+                            Ok((Self::parse_hover(&result), server_truncated))
+                        }
+                        Err(err) if is_incomplete_rpc_error(&err) => Ok((None, true)),
+                        Err(err) => Err(err),
+                    }
                 }
             })
             .await?;
-        self.verify_open_outcome(&conn, &uri, initial, Option::is_none, || {
-            let conn = Arc::clone(&conn);
-            let params = params.clone();
-            async move {
-                let result = conn.request("textDocument/hover", params).await?;
-                Ok(Self::parse_hover(&result))
-            }
+        let verified = self
+            .verify_open_outcome(&conn, &uri, initial, is_hover_empty, || {
+                let conn = Arc::clone(&conn);
+                let params = params.clone();
+                async move {
+                    match conn.request("textDocument/hover", params).await {
+                        Ok(result) => {
+                            let server_truncated = value_signals_incomplete_or_truncated(&result);
+                            Ok((Self::parse_hover(&result), server_truncated))
+                        }
+                        Err(err) if is_incomplete_rpc_error(&err) => Ok((None, true)),
+                        Err(err) => Err(err),
+                    }
+                }
+            })
+            .await?;
+        let (hover_text, server_truncated) = verified.value;
+        Ok(LspQueryOutcome {
+            value: hover_text,
+            still_indexing: verified.still_indexing,
+            truncated: verified.truncated || server_truncated,
+            total_matches: verified.total_matches,
+            unverified_open: verified.unverified_open,
         })
-        .await
     }
 
     /// Extract hover text: `contents` can be a string, MarkupContent, or array.
@@ -2068,23 +2209,26 @@ impl LspClient {
         })
     }
 
-    /// Find workspace symbols matching a query string across all active language
-    /// server connections (in deterministic `Language` order).
+    /// Find workspace symbols matching a query string across every configured
+    /// language present in the workspace (plus any already-started connections),
+    /// queried in deterministic `Language` order.
     pub async fn workspace_symbol(&self, query: &str) -> Result<LspQueryOutcome<Vec<SymbolInfo>>> {
+        let discovery = discover_workspace_languages(&self.project_root).await;
         let mut langs: Vec<Language> = {
             let conns = self.connections.lock().await;
-            conns.keys().copied().collect()
+            let mut set: HashSet<Language> = conns.keys().copied().collect();
+            set.extend(discovery.languages);
+            set.into_iter().collect()
         };
         langs.sort();
 
         let mut merged: Vec<SymbolInfo> = Vec::new();
         let mut seen: HashSet<(String, String, String, u32, u32)> = HashSet::new();
         let mut any_indexing = false;
-        let mut any_truncated = false;
+        let mut any_truncated = discovery.unconfigured_code_languages || discovery.walk_incomplete;
         let mut total_matches_sum = 0usize;
         let mut saw_total_matches = false;
         let mut missing_total_on_truncated = false;
-        let mut queried: HashSet<Language> = HashSet::new();
         let mut succeeded_count = 0usize;
         let mut had_error = false;
         let mut first_error: Option<anyhow::Error> = None;
@@ -2134,28 +2278,25 @@ impl LspClient {
 
         for lang in langs {
             match self.connection_for(lang).await {
-                Ok(conn) => {
-                    queried.insert(lang);
-                    match self.workspace_symbol_with_locations_on(&conn, query).await {
-                        Ok(outcome) => record_outcome(
-                            outcome,
-                            &mut succeeded_count,
-                            &mut any_indexing,
-                            &mut any_truncated,
-                            &mut saw_total_matches,
-                            &mut total_matches_sum,
-                            &mut missing_total_on_truncated,
-                            &mut seen,
-                            &mut merged,
-                        ),
-                        Err(err) => {
-                            had_error = true;
-                            if first_error.is_none() {
-                                first_error = Some(err);
-                            }
+                Ok(conn) => match self.workspace_symbol_with_locations_on(&conn, query).await {
+                    Ok(outcome) => record_outcome(
+                        outcome,
+                        &mut succeeded_count,
+                        &mut any_indexing,
+                        &mut any_truncated,
+                        &mut saw_total_matches,
+                        &mut total_matches_sum,
+                        &mut missing_total_on_truncated,
+                        &mut seen,
+                        &mut merged,
+                    ),
+                    Err(err) => {
+                        had_error = true;
+                        if first_error.is_none() {
+                            first_error = Some(err);
                         }
                     }
-                }
+                },
                 Err(err) => {
                     had_error = true;
                     if first_error.is_none() {
@@ -2173,36 +2314,12 @@ impl LspClient {
             any_truncated = true;
         }
 
-        // If nothing matched yet, also probe the workspace's dominant language if not yet queried.
-        if merged.is_empty() && !any_truncated {
-            if let Some(lang) = detect_dominant_language(&self.project_root).await {
-                if !queried.contains(&lang) {
-                    match self.connection_for(lang).await {
-                        Ok(conn) => {
-                            match self.workspace_symbol_with_locations_on(&conn, query).await {
-                                Ok(outcome) => record_outcome(
-                                    outcome,
-                                    &mut succeeded_count,
-                                    &mut any_indexing,
-                                    &mut any_truncated,
-                                    &mut saw_total_matches,
-                                    &mut total_matches_sum,
-                                    &mut missing_total_on_truncated,
-                                    &mut seen,
-                                    &mut merged,
-                                ),
-                                Err(err) if succeeded_count == 0 => return Err(err),
-                                Err(_) => any_truncated = true,
-                            }
-                        }
-                        Err(err) if succeeded_count == 0 => return Err(err),
-                        Err(_) => any_truncated = true,
-                    }
-                }
-            }
-        }
-
-        let total_matches = if saw_total_matches && !missing_total_on_truncated && !had_error {
+        let total_matches = if saw_total_matches
+            && !missing_total_on_truncated
+            && !had_error
+            && !discovery.unconfigured_code_languages
+            && !discovery.walk_incomplete
+        {
             Some(total_matches_sum.max(merged.len()))
         } else {
             None
@@ -2449,8 +2566,88 @@ impl LspClient {
     }
 }
 
-/// Map LSP SymbolKind numeric value to a human-readable string.
+#[derive(Debug, Default)]
+struct WorkspaceLanguageDiscovery {
+    languages: Vec<Language>,
+    unconfigured_code_languages: bool,
+    walk_incomplete: bool,
+}
+
+async fn discover_workspace_languages(root: &Path) -> WorkspaceLanguageDiscovery {
+    let root = root.to_path_buf();
+    crate::tools::workspace_root::spawn_blocking(move || {
+        let mut out = WorkspaceLanguageDiscovery::default();
+        if crate::safety::source_context::discovery_root_is_private(&root) {
+            out.walk_incomplete = true;
+            return out;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&root) else {
+            out.walk_incomplete = true;
+            return out;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            out.walk_incomplete = true;
+            return out;
+        }
+
+        let mut langs = HashSet::new();
+        for entry_res in walkdir::WalkDir::new(&root)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                crate::evolve::graph::retain_repository_entry(e)
+                    && !crate::safety::source_context::is_private_discovery_dir_name(e.file_name())
+            })
+        {
+            let Ok(entry) = entry_res else {
+                out.walk_incomplete = true;
+                continue;
+            };
+            if entry.path_is_symlink() {
+                if entry.depth() > 0 {
+                    out.walk_incomplete = true;
+                }
+                continue;
+            }
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if crate::safety::source_context::path_contains_private_discovery_state(path) {
+                continue;
+            }
+            let path_str = path.to_string_lossy();
+            let lsp_lang = Language::from_path(path_str.as_ref());
+            let is_code = crate::tools::introspect::CodeIntrospect::is_source_file(path);
+            if lsp_lang.is_none() && !is_code {
+                continue;
+            }
+            if !crate::safety::source_context::broad_discovery_file_is_safe(path) {
+                out.walk_incomplete = true;
+                continue;
+            }
+            if let Some(lang) = lsp_lang {
+                langs.insert(lang);
+            } else {
+                out.unconfigured_code_languages = true;
+            }
+        }
+
+        let mut sorted: Vec<Language> = langs.into_iter().collect();
+        sorted.sort();
+        out.languages = sorted;
+        out
+    })
+    .await
+    .unwrap_or(WorkspaceLanguageDiscovery {
+        languages: Vec::new(),
+        unconfigured_code_languages: false,
+        walk_incomplete: true,
+    })
+}
+
 /// Detect the dominant language in a project by counting source files.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn detect_dominant_language(root: &Path) -> Option<Language> {
     let mut counts: HashMap<Language, usize> = HashMap::new();
 

@@ -9,6 +9,12 @@ use crate::safety::git_exec::{GitScope, SanitizedGitExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub(crate) fn redact_git_stderr(stderr: &[u8], trim: bool) -> String {
+    let raw = String::from_utf8_lossy(stderr);
+    let slice = if trim { raw.trim() } else { raw.as_ref() };
+    crate::safety::redact::redact_secrets(slice).into_owned()
+}
+
 /// Create an isolated git worktree for mutation testing
 pub fn create_shadow_worktree(repo_root: &Path) -> Result<PathBuf, WorktreeError> {
     let worktree_name = format!("evolution-{}", uuid_short());
@@ -48,9 +54,10 @@ pub fn create_shadow_worktree_named_at(
         .map_err(|e| WorktreeError::GitFailed(e.to_string()))?;
 
     if !output.status.success() {
-        return Err(WorktreeError::GitFailed(
-            String::from_utf8_lossy(&output.stderr).to_string(),
-        ));
+        return Err(WorktreeError::GitFailed(redact_git_stderr(
+            &output.stderr,
+            false,
+        )));
     }
     crate::resources::record_worktree(&worktree_path, "evolution shadow worktree");
 
@@ -296,7 +303,7 @@ pub fn restore_worktree_parent_state(
             if !out.status.success() {
                 return Err(WorktreeError::GitFailed(format!(
                     "Failed to checkout base commit {bc}: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    redact_git_stderr(&out.stderr, true)
                 )));
             }
         }
@@ -366,10 +373,17 @@ pub fn restore_worktree_parent_state(
     // Apply from oldest ancestor down to the parent
     ancestor_chain.reverse();
     let mut restored_ids = Vec::new();
+    let mut expected_parent_paths: Vec<PathBuf> = Vec::new();
 
     for ancestor in &ancestor_chain {
         if let Some(ref patch) = ancestor.patch {
             if !patch.trim().is_empty() {
+                for p in crate::evolution::daemon::patch_edited_paths(patch) {
+                    let norm = crate::evolution::daemon::normalize_rel_worktree_path(&p);
+                    if !norm.as_os_str().is_empty() && !expected_parent_paths.contains(&norm) {
+                        expected_parent_paths.push(norm);
+                    }
+                }
                 let ok = apply_strict_patch(worktree, patch);
                 if !ok && !is_patch_already_applied(worktree, patch) {
                     return Err(WorktreeError::PatchApplicationFailed(format!(
@@ -383,36 +397,62 @@ pub fn restore_worktree_parent_state(
     }
 
     // Verify cryptographic diff fidelity against parent's expected diff if in a git repository.
-    // Must match daemon::capture_tested_diff canonical representation: `git add -A` followed by
-    // `git diff --cached --binary HEAD`, which correctly includes newly added untracked files and binary changes.
+    // Fails closed if any unexpected out-of-target dirty or untracked file exists, and stages
+    // ONLY the parent lineage's target paths (`git add -A -- <targets>`) rather than `git add -A`.
     if worktree.join(".git").exists()
         && parent_node.status == crate::evolution::tree_log::AttemptStatus::Evaluated
         && parent_node.diff_sha256.len() == 64
     {
-        let add_out = Command::new("git")
+        crate::evolution::daemon::verify_worktree_dirty_within_targets(
+            worktree,
+            &expected_parent_paths,
+            None,
+        )
+        .map_err(WorktreeError::PatchApplicationFailed)?;
+
+        if !expected_parent_paths.is_empty() {
+            let add_out = Command::new("git")
+                .sanitized_git(worktree, GitScope::Internal)
+                .env_remove("GIT_INDEX_FILE")
+                .args(["add", "-A", "--"])
+                .args(&expected_parent_paths)
+                .current_dir(worktree)
+                .output()
+                .map_err(|e| WorktreeError::GitFailed(e.to_string()))?;
+            if !add_out.status.success() {
+                return Err(WorktreeError::GitFailed(
+                    "Failed to stage target changes for diff fidelity check".into(),
+                ));
+            }
+        }
+
+        let head_ok = Command::new("git")
             .sanitized_git(worktree, GitScope::Internal)
             .env_remove("GIT_INDEX_FILE")
-            .args(["add", "-A"])
+            .args(["rev-parse", "--verify", "HEAD"])
             .current_dir(worktree)
-            .output()
-            .map_err(|e| WorktreeError::GitFailed(e.to_string()))?;
-        if !add_out.status.success() {
-            return Err(WorktreeError::GitFailed(
-                "Failed to stage changes for diff fidelity check".into(),
-            ));
-        }
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let diff_base = if head_ok {
+            "HEAD"
+        } else {
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        };
 
         let diff_out = Command::new("git")
             .sanitized_git(worktree, GitScope::Internal)
             .env_remove("GIT_INDEX_FILE")
-            .args(["diff", "--cached", "--binary", "HEAD"])
+            .args(["diff", "--cached", "--binary", diff_base])
             .current_dir(worktree)
             .output()
             .map_err(|e| WorktreeError::GitFailed(e.to_string()))?;
         if !diff_out.status.success() {
             return Err(WorktreeError::GitFailed(format!(
                 "Failed to compute staged diff for fidelity check: {}",
-                String::from_utf8_lossy(&diff_out.stderr).trim()
+                redact_git_stderr(&diff_out.stderr, true)
             )));
         }
         let actual_diff = String::from_utf8_lossy(&diff_out.stdout);

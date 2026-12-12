@@ -34,3 +34,23 @@ fn test_audit_event_types() {
         assert!(!json.is_empty());
     }
 }
+
+#[test]
+fn prune_audit_logs_dir_enforces_file_and_byte_caps_and_protects_today() {
+    let tmp = tempfile::tempdir().unwrap();
+    for day in 1..=5 {
+        let fname = format!("2026-01-0{day}.jsonl");
+        let p = tmp.path().join(&fname);
+        std::fs::write(&p, vec![b'a'; 1024]).unwrap();
+    }
+    let keep_note = tmp.path().join("notes.txt");
+    std::fs::write(&keep_note, b"do not delete").unwrap();
+
+    // Cap at 2 files / 2048 bytes while protecting 2026-01-01.jsonl
+    let (removed, reclaimed) = prune_audit_logs_dir(tmp.path(), 2, 2048, Some("2026-01-01.jsonl"));
+    assert_eq!(removed, 3);
+    assert_eq!(reclaimed, 3072);
+    assert!(tmp.path().join("2026-01-01.jsonl").exists());
+    assert!(tmp.path().join("2026-01-05.jsonl").exists());
+    assert!(keep_note.exists());
+}

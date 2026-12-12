@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use futures::StreamExt;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Semaphore};
 use tracing::warn;
@@ -12,15 +12,47 @@ use super::types::{self, ChatResponse, Choice, Message, ToolCall, Usage};
 use crate::errors::ApiError;
 
 /// Semaphore to limit concurrent streaming API tasks to prevent resource exhaustion.
-static STREAM_SEMAPHORE: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(100));
+static STREAM_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(100));
 
 fn observe_attempt(attempt: &Option<super::usage::AttemptGuard>, chunk: &StreamChunk) {
     if let Some(attempt) = attempt {
         match chunk {
-            StreamChunk::Usage(usage, coverage) => attempt.record_with_coverage(usage, *coverage),
+            StreamChunk::Usage(usage, coverage) => {
+                let effective = if usage.is_complete_for_budget() {
+                    *coverage
+                } else {
+                    super::usage::UsageCoverage::default()
+                };
+                attempt.record_with_coverage(usage, effective);
+            }
             StreamChunk::Done => attempt.complete(),
             StreamChunk::Error(_) => attempt.fail(),
             _ => {}
+        }
+    }
+}
+
+fn accumulate_stream_output_text(output: &mut String, chunk: &StreamChunk) {
+    match chunk {
+        StreamChunk::Content(text) | StreamChunk::Reasoning(text) => output.push_str(text),
+        StreamChunk::ToolCall(tc) => {
+            output.push_str(&tc.function.name);
+            output.push_str(&tc.function.arguments);
+        }
+        _ => {}
+    }
+}
+
+fn record_stream_fallback_if_incomplete(
+    attempt: &Option<super::usage::AttemptGuard>,
+    estimated_prompt_tokens: Option<usize>,
+    accumulated_output: &str,
+) {
+    if let Some(attempt) = attempt {
+        if !attempt.reported_fields().is_complete() {
+            let prompt_est = estimated_prompt_tokens.unwrap_or(0);
+            let completion_est = crate::token_count::estimate_content_tokens(accumulated_output);
+            attempt.record_fallback(prompt_est, completion_est);
         }
     }
 }
@@ -124,6 +156,10 @@ pub struct StreamingResponse {
     /// Armed prompt-token floor (`>= 2,048` raw BPE tokens -> `estimate / 2`)
     /// enforced by [`Self::collect`] unless explicitly opted into degraded mode.
     expected_prompt_floor: Option<usize>,
+    /// Measured prompt tokens of the outgoing request body, used to record a
+    /// measured fallback in the usage ledger when the stream finishes without
+    /// complete provider usage (`None` or explicit `0/0/0`).
+    estimated_prompt_tokens: Option<usize>,
     /// When `true`, [`Self::collect`] retains `Ok(ChatResponse)` on prompt-floor
     /// collapse so callers inspecting the ledger (`artifact-harness`) can
     /// downgrade their run status instead of aborting.
@@ -165,6 +201,7 @@ impl StreamingResponse {
             adaptive_token_budget: None,
             speed_tracker: None,
             expected_prompt_floor: None,
+            estimated_prompt_tokens: None,
             degrade_on_prompt_floor_violation: false,
             effective_max_tokens: None,
             max_tokens_clamped: false,
@@ -229,6 +266,11 @@ impl StreamingResponse {
 
     pub(crate) fn with_expected_prompt_floor(mut self, floor: Option<usize>) -> Self {
         self.expected_prompt_floor = floor;
+        self
+    }
+
+    pub(crate) fn with_estimated_prompt_tokens(mut self, tokens: usize) -> Self {
+        self.estimated_prompt_tokens = Some(tokens);
         self
     }
 
@@ -305,6 +347,8 @@ impl StreamingResponse {
             let mut first_token_at: Option<Instant> = None;
             let mut streamed_tokens_est = 0usize;
             let mut last_speed_sample = Instant::now();
+            let estimated_prompt_tokens = self.estimated_prompt_tokens;
+            let mut accumulated_output = String::new();
 
             loop {
                 // Bound each chunk wait by BOTH the per-chunk timeout and the
@@ -455,8 +499,19 @@ impl StreamingResponse {
                                 ) {
                                     saw_terminal_event = true;
                                 }
+                                accumulate_stream_output_text(&mut accumulated_output, &chunk);
+                                if matches!(&chunk, StreamChunk::Done) {
+                                    record_stream_fallback_if_incomplete(
+                                        &attempt,
+                                        estimated_prompt_tokens,
+                                        &accumulated_output,
+                                    );
+                                }
                                 observe_attempt(&attempt, &chunk);
-                                if let StreamChunk::Usage(usage, _) = &mut chunk {
+                                if let StreamChunk::Usage(usage, coverage) = &mut chunk {
+                                    if !usage.is_complete_for_budget() {
+                                        *coverage = super::usage::UsageCoverage::default();
+                                    }
                                     super::usage::add_response_usage(usage, &prior_usage);
                                 }
                                 if tx.send(Ok(chunk)).await.is_err() {
@@ -582,8 +637,19 @@ impl StreamingResponse {
                     if matches!(&chunk, StreamChunk::Done | StreamChunk::FinishReason(_)) {
                         saw_terminal_event = true;
                     }
+                    accumulate_stream_output_text(&mut accumulated_output, &chunk);
+                    if matches!(&chunk, StreamChunk::Done) {
+                        record_stream_fallback_if_incomplete(
+                            &attempt,
+                            estimated_prompt_tokens,
+                            &accumulated_output,
+                        );
+                    }
                     observe_attempt(&attempt, &chunk);
-                    if let StreamChunk::Usage(usage, _) = &mut chunk {
+                    if let StreamChunk::Usage(usage, coverage) = &mut chunk {
+                        if !usage.is_complete_for_budget() {
+                            *coverage = super::usage::UsageCoverage::default();
+                        }
                         super::usage::add_response_usage(usage, &prior_usage);
                     }
                     if tx.send(Ok(chunk)).await.is_err() {
@@ -595,7 +661,9 @@ impl StreamingResponse {
 
             // Flush any remaining accumulated tool calls
             for call in accumulator.flush() {
-                if tx.send(Ok(StreamChunk::ToolCall(call))).await.is_err() {
+                let tc_chunk = StreamChunk::ToolCall(call);
+                accumulate_stream_output_text(&mut accumulated_output, &tc_chunk);
+                if tx.send(Ok(tc_chunk)).await.is_err() {
                     warn!("Streaming receiver dropped while flushing final tool calls");
                     return;
                 }
@@ -604,6 +672,11 @@ impl StreamingResponse {
             // indication ([DONE] or finish_reason) arrived before EOF,
             // matching collect()'s truncated-stream rejection.
             if saw_terminal_event {
+                record_stream_fallback_if_incomplete(
+                    &attempt,
+                    estimated_prompt_tokens,
+                    &accumulated_output,
+                );
                 if let Some(attempt) = &attempt {
                     attempt.complete();
                 }
@@ -613,28 +686,50 @@ impl StreamingResponse {
         rx
     }
 
+    pub(crate) async fn collect_with_expected_prompt_floor_and_coverage(
+        mut self,
+        expected_prompt_floor: Option<usize>,
+    ) -> Result<(ChatResponse, super::usage::UsageCoverage, Option<bool>)> {
+        self.expected_prompt_floor = match (self.expected_prompt_floor, expected_prompt_floor) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        self.collect_with_coverage().await
+    }
+
     /// Collect all chunks into a complete response, enforcing an explicit
     /// prompt-token floor when armed.
     pub async fn collect_with_expected_prompt_floor(
-        mut self,
+        self,
         expected_prompt_floor: Option<usize>,
     ) -> Result<ChatResponse> {
-        self.expected_prompt_floor = expected_prompt_floor;
-        self.collect().await
+        Ok(self
+            .collect_with_expected_prompt_floor_and_coverage(expected_prompt_floor)
+            .await?
+            .0)
     }
 
     /// Collect all chunks into a complete response
     pub async fn collect(self) -> Result<ChatResponse> {
+        Ok(self.collect_with_coverage().await?.0)
+    }
+
+    pub(crate) async fn collect_with_coverage(
+        mut self,
+    ) -> Result<(ChatResponse, super::usage::UsageCoverage, Option<bool>)> {
         let expected_prompt_floor = self.expected_prompt_floor;
         let degrade_on_prompt_floor_violation = self.degrade_on_prompt_floor_violation;
         let effective_max_tokens = self.effective_max_tokens;
         let max_tokens_clamped = self.max_tokens_clamped;
+        let prior_attempts = std::mem::take(&mut self.prior_attempts);
         let mut rx = self.into_channel().await;
         let mut content = String::new();
         let mut reasoning = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut usage = Usage::default();
         let mut cumulative_coverage = super::usage::UsageCoverage::default();
+        let mut latest_raw_usage: Option<(Usage, super::usage::UsageCoverage)> = None;
+        let mut latest_raw_prompt_snapshot: Option<(Usage, bool)> = None;
         let mut raw_reported_total: usize = 0;
         let mut finish_reason: Option<String> = None;
         let mut logprobs: Option<serde_json::Value> = None;
@@ -660,8 +755,19 @@ impl StreamingResponse {
                 StreamChunk::ToolCallProgress { .. } => {
                     saw_events = true;
                 }
-                StreamChunk::Usage(u, coverage) => {
+                StreamChunk::Usage(u, raw_coverage) => {
                     saw_events = true;
+                    let has_prompt_or_zero_claim =
+                        raw_coverage.prompt || !u.is_complete_for_budget();
+                    let coverage = if u.is_complete_for_budget() {
+                        raw_coverage
+                    } else {
+                        super::usage::UsageCoverage::default()
+                    };
+                    latest_raw_usage = Some((u.clone(), coverage));
+                    if has_prompt_or_zero_claim {
+                        latest_raw_prompt_snapshot = Some((u.clone(), coverage.prompt));
+                    }
                     if coverage.prompt && coverage.completion && coverage.total {
                         if let Err(e) = u.validate() {
                             tracing::warn!(
@@ -782,77 +888,104 @@ impl StreamingResponse {
             }
         }
 
-        let final_usage = {
+        let estimated_reasoning_tokens = (!reasoning.is_empty())
+            .then(|| crate::token_count::estimate_content_tokens(&reasoning))
+            .filter(|&est| est > 0);
+        let winning_usage = {
             let mut u = usage;
-            let has_authoritative_reasoning = u.reported_reasoning_tokens().is_some();
-            if !has_authoritative_reasoning && !reasoning.is_empty() {
-                let est_tokens = crate::token_count::estimate_content_tokens(&reasoning);
-                if est_tokens > 0 {
-                    u.estimated_reasoning_tokens = Some(est_tokens);
-                }
+            if u.reported_reasoning_tokens().is_none() {
+                u.estimated_reasoning_tokens = estimated_reasoning_tokens;
             }
             u
         };
 
-        if cumulative_coverage.prompt {
-            let effective_p = final_usage.effective_prompt_tokens_for_floor();
-            if effective_p > 0 {
-                if let Some(floor) = expected_prompt_floor {
-                    if !final_usage.verifies_prompt_floor(floor) {
-                        warn!(
-                            reported_prompt_tokens = final_usage.prompt_tokens,
-                            effective_prompt_tokens = effective_p,
-                            expected_prompt_floor = floor,
-                            "Collected stream response failed prompt-floor verification"
-                        );
-                        if !degrade_on_prompt_floor_violation {
-                            return Err(ApiError::PromptFloorViolation {
-                                effective_prompt_tokens: effective_p,
-                                expected_floor: floor,
-                            }
-                            .into());
+        let mut winning_prompt_floor_verified = None;
+        if let Some((mut raw_prompt_usage, raw_prompt_covered)) = latest_raw_prompt_snapshot
+            .or_else(|| {
+                latest_raw_usage
+                    .filter(|(u, cov)| cov.prompt || !u.is_complete_for_budget())
+                    .map(|(u, cov)| (u, cov.prompt))
+            })
+        {
+            if raw_prompt_usage.reported_reasoning_tokens().is_none() {
+                raw_prompt_usage.estimated_reasoning_tokens = estimated_reasoning_tokens;
+            }
+            if let Some(floor) = expected_prompt_floor {
+                let effective_p = if raw_prompt_covered {
+                    raw_prompt_usage.effective_prompt_tokens_for_floor()
+                } else {
+                    0
+                };
+                let ok = raw_prompt_covered && raw_prompt_usage.verifies_prompt_floor(floor);
+                winning_prompt_floor_verified = Some(ok);
+                if !ok {
+                    warn!(
+                        reported_prompt_tokens = raw_prompt_usage.prompt_tokens,
+                        provider_reported_prompt = raw_prompt_covered,
+                        effective_prompt_tokens = effective_p,
+                        expected_prompt_floor = floor,
+                        "Collected stream response failed prompt-floor verification"
+                    );
+                    if !degrade_on_prompt_floor_violation {
+                        return Err(ApiError::PromptFloorViolation {
+                            effective_prompt_tokens: effective_p,
+                            expected_floor: floor,
                         }
+                        .into());
                     }
                 }
             }
         }
 
-        Ok(ChatResponse {
-            id: "streamed".to_string(),
-            object: "chat.completion".to_string(),
-            created: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-            model: "unknown".to_string(),
-            choices: vec![Choice {
-                index: 0,
-                message: Message {
-                    role: "assistant".to_string(),
-                    content: content.into(),
-                    reasoning_content: if reasoning.is_empty() {
-                        None
-                    } else {
-                        Some(reasoning.clone())
+        let mut final_usage = winning_usage;
+        let mut final_coverage = cumulative_coverage;
+        if !prior_attempts.is_empty() {
+            let prior_usage = super::usage::aggregate_receipts(&prior_attempts);
+            super::usage::add_response_usage(&mut final_usage, &prior_usage);
+            final_coverage =
+                final_coverage.intersect(super::usage::receipt_coverage(&prior_attempts));
+        }
+
+        Ok((
+            ChatResponse {
+                id: "streamed".to_string(),
+                object: "chat.completion".to_string(),
+                created: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+                model: "unknown".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: Message {
+                        role: "assistant".to_string(),
+                        content: content.into(),
+                        reasoning_content: if reasoning.is_empty() {
+                            None
+                        } else {
+                            Some(reasoning.clone())
+                        },
+                        tool_calls: if tool_calls.is_empty() {
+                            None
+                        } else {
+                            Some(tool_calls)
+                        },
+                        tool_call_id: None,
+                        name: None,
                     },
-                    tool_calls: if tool_calls.is_empty() {
-                        None
-                    } else {
-                        Some(tool_calls)
-                    },
-                    tool_call_id: None,
-                    name: None,
-                },
-                reasoning_content: None,
-                // Keep `None` when the stream never reported a finish reason;
-                // callers map `None` to "unknown" where a label is required.
-                finish_reason,
-                logprobs,
-            }],
-            usage: final_usage,
-            effective_max_tokens,
-            max_tokens_clamped,
-        })
+                    reasoning_content: None,
+                    // Keep `None` when the stream never reported a finish reason;
+                    // callers map `None` to "unknown" where a label is required.
+                    finish_reason,
+                    logprobs,
+                }],
+                usage: final_usage,
+                effective_max_tokens,
+                max_tokens_clamped,
+            },
+            final_coverage,
+            winning_prompt_floor_verified,
+        ))
     }
 }
 

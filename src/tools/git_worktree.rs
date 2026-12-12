@@ -44,6 +44,41 @@ use tracing::{info, warn};
 /// as a public corpus at `depth == 0` while pruning `.worktrees` from parent walks.
 pub(crate) const DEFAULT_WORKTREE_BASE: &str = ".worktrees";
 
+/// Minimum free disk reserve (`512 MiB`) required before checking out a new git
+/// worktree, overridable via `SELFWARE_MIN_WORKTREE_FREE_DISK_MB`.
+pub const DEFAULT_MIN_WORKTREE_FREE_DISK_MB: u64 = 512;
+
+pub(crate) fn resolve_min_worktree_free_disk_mb() -> u64 {
+    std::env::var("SELFWARE_MIN_WORKTREE_FREE_DISK_MB")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MIN_WORKTREE_FREE_DISK_MB)
+}
+
+pub(crate) fn check_worktree_free_disk_budget(
+    free_mb: u64,
+    measured: bool,
+    min_free_mb: u64,
+    target_dir: &Path,
+) -> Result<()> {
+    if !measured {
+        anyhow::bail!(
+            "Refusing to create git worktree under {}: free disk space could not be measured (requires >= {} MiB safety reserve).",
+            target_dir.display(),
+            min_free_mb
+        );
+    }
+    if free_mb < min_free_mb {
+        anyhow::bail!(
+            "Refusing to create git worktree under {}: only {} MiB free disk space measured (< {} MiB safety reserve). Run `selfware guide --clean unused` or `scripts/disk_guard.sh sweep` first.",
+            target_dir.display(),
+            free_mb,
+            min_free_mb
+        );
+    }
+    Ok(())
+}
+
 /// Legacy worktree base directory retained so stale records from older sessions
 /// are still recognized as selfware-created during `prune_stale_selfware_worktrees`.
 const LEGACY_WORKTREE_BASE: &str = ".selfware/worktrees";
@@ -252,7 +287,11 @@ pub async fn prune_stale_selfware_worktrees(repo_dir: &Path) -> Result<PruneOutc
                 }
             }
         }
-        Err(_) => Vec::new(),
+        Err(err) => {
+            return Err(err.context(
+                "Refusing to prune stale worktrees because git common dir could not be resolved",
+            ));
+        }
     };
     let mut ours = Vec::new();
     let mut foreign = 0usize;
@@ -296,20 +335,71 @@ pub async fn prune_stale_selfware_worktrees(repo_dir: &Path) -> Result<PruneOutc
     Ok(PruneOutcome::Pruned(ours))
 }
 
-/// Best-effort prune for the enter/exit paths: failures are logged, never
-/// fatal. Returns the pruned paths for the tool's JSON output.
-async fn prune_best_effort(repo_dir: &Path) -> Vec<String> {
-    match prune_stale_selfware_worktrees(repo_dir).await {
-        Ok(PruneOutcome::Pruned(paths)) => paths
-            .iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect(),
-        Ok(_) => Vec::new(),
-        Err(e) => {
-            warn!("Stale worktree prune skipped: {}", e);
-            Vec::new()
+/// Structured outcome of a best-effort stale-worktree prune attempt for tool JSON output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PruneSummary {
+    pub status: &'static str,
+    pub pruned: Vec<String>,
+    pub warning: Option<String>,
+    pub error: Option<String>,
+}
+
+impl PruneSummary {
+    pub(crate) fn from_result(res: Result<PruneOutcome>) -> Self {
+        match res {
+            Ok(PruneOutcome::Pruned(paths)) => Self {
+                status: "ok",
+                pruned: paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect(),
+                warning: None,
+                error: None,
+            },
+            Ok(PruneOutcome::NothingStale) => Self {
+                status: "nothing_stale",
+                pruned: Vec::new(),
+                warning: None,
+                error: None,
+            },
+            Ok(PruneOutcome::SkippedForeign { selfware, foreign }) => Self {
+                status: "skipped_foreign",
+                pruned: Vec::new(),
+                warning: Some(format!(
+                    "Skipped pruning {selfware} stale selfware worktree record(s) because {foreign} foreign stale worktree record(s) exist"
+                )),
+                error: None,
+            },
+            Err(e) => {
+                let msg = format!("{e:#}");
+                warn!("Stale worktree prune failed: {}", msg);
+                Self {
+                    status: "failed",
+                    pruned: Vec::new(),
+                    warning: Some(msg.clone()),
+                    error: Some(msg),
+                }
+            }
         }
     }
+
+    pub(crate) fn write_into(&self, response: &mut Value) {
+        response["pruned_stale_worktrees"] = serde_json::json!(self.pruned);
+        response["prune_status"] = serde_json::json!(self.status);
+        if let Some(ref warning) = self.warning {
+            response["prune_warning"] = serde_json::json!(warning);
+        }
+        if let Some(ref err) = self.error {
+            response["prune_error"] = serde_json::json!(err);
+        }
+    }
+}
+
+/// Best-effort prune for the enter/exit paths: failures are logged and
+/// surfaced via [`PruneSummary`] in the tool's JSON output rather than
+/// disguised as "nothing was stale".
+async fn prune_best_effort(repo_dir: &Path) -> PruneSummary {
+    PruneSummary::from_result(prune_stale_selfware_worktrees(repo_dir).await)
 }
 
 /// Repositories already pruned at tool startup in this process.
@@ -489,7 +579,15 @@ impl Tool for EnterWorktreeTool {
 
         // Drop stale records of selfware worktrees whose directories vanished
         // (e.g. after an unexpected termination) before adding a new one.
-        let pruned = prune_best_effort(&git_root).await;
+        let prune_summary = prune_best_effort(&git_root).await;
+
+        let (free_disk_mb, disk_measured) = crate::boot::detect_available_disk_measured(&git_root);
+        check_worktree_free_disk_budget(
+            free_disk_mb,
+            disk_measured,
+            resolve_min_worktree_free_disk_mb(),
+            &git_root,
+        )?;
 
         // Resolve worktree path. A relative path is resolved against the
         // workspace root — the same directory it was validated against —
@@ -564,14 +662,15 @@ impl Tool for EnterWorktreeTool {
             branch_used
         );
 
-        Ok(serde_json::json!({
+        let mut response = serde_json::json!({
             "success": true,
             "worktree_path": worktree_path_str,
             "branch": branch_used,
             "previous_path": original_dir.to_string_lossy().to_string(),
             "git_root": git_root.to_string_lossy().to_string(),
-            "pruned_stale_worktrees": pruned
-        }))
+        });
+        prune_summary.write_into(&mut response);
+        Ok(response)
     }
 
     fn metadata(&self) -> crate::safety::ToolMetadata {
@@ -705,15 +804,16 @@ impl Tool for ExitWorktreeTool {
 
         info!("Exited worktree, returned to: {}", restored_path.display());
 
-        let pruned = prune_best_effort(&restored_path).await;
+        let prune_summary = prune_best_effort(&restored_path).await;
 
-        Ok(serde_json::json!({
+        let mut response = serde_json::json!({
             "success": true,
             "previous_path": left_path.to_string_lossy().to_string(),
             "current_path": restored_path.to_string_lossy().to_string(),
             "removed": removed,
-            "pruned_stale_worktrees": pruned
-        }))
+        });
+        prune_summary.write_into(&mut response);
+        Ok(response)
     }
 
     fn metadata(&self) -> crate::safety::ToolMetadata {

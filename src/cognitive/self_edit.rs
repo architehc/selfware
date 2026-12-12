@@ -171,6 +171,85 @@ pub struct AppliedMutation {
 /// clock. See `SelfEditOrchestrator::recently_failed_categories`.
 pub const FAILURE_COOLDOWN_SECS: u64 = 1800;
 
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    cfg!(target_os = "macos") && matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+}
+
+fn check_history_parent_dir(path: &Path, create_missing: bool) -> Result<bool> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(true);
+    };
+    let mut parent_exists = false;
+    for (idx, anc) in parent.ancestors().enumerate() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if is_macos_system_root_symlink(anc) {
+            if idx == 0 {
+                parent_exists = true;
+            }
+            continue;
+        }
+        match std::fs::symlink_metadata(anc) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    anyhow::bail!(
+                        "Refusing improvement history ancestor that is a symlink or non-directory: {}",
+                        anc.display()
+                    );
+                }
+                if idx == 0 {
+                    parent_exists = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if parent_exists {
+        return Ok(true);
+    }
+    if !create_missing {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(parent)?;
+    for anc in parent.ancestors() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if is_macos_system_root_symlink(anc) {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(anc)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            anyhow::bail!(
+                "Refusing improvement history ancestor that is a symlink or non-directory: {}",
+                anc.display()
+            );
+        }
+    }
+    Ok(true)
+}
+
+fn default_fallback_metrics_path(project_root: &Path) -> PathBuf {
+    #[cfg(test)]
+    {
+        project_root
+            .join(".selfware")
+            .join("metrics")
+            .join("snapshots.jsonl")
+    }
+    #[cfg(not(test))]
+    {
+        let _ = project_root;
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("selfware")
+            .join("metrics")
+            .join("snapshots.jsonl")
+    }
+}
+
 /// Orchestrates the self-improvement loop
 pub struct SelfEditOrchestrator {
     /// History of improvement attempts
@@ -179,6 +258,12 @@ pub struct SelfEditOrchestrator {
     history_path: PathBuf,
     /// Project root
     project_root: PathBuf,
+    /// Fallback global metrics path when project `.selfware/metrics.jsonl` has no snapshots
+    fallback_metrics_path: PathBuf,
+    /// Latched true when `history_path` failed to load for any reason other than genuine `NotFound`
+    history_load_failed: bool,
+    /// Diagnostic message when `history_load_failed` is true
+    history_load_error: Option<String>,
 }
 
 impl SelfEditOrchestrator {
@@ -189,36 +274,90 @@ impl SelfEditOrchestrator {
             .join("improvements")
             .join("history.json");
 
-        let history = Self::load_history(&history_path).unwrap_or_default();
-
-        Self {
-            history,
-            history_path,
-            project_root,
-        }
+        Self::with_history_path(project_root, history_path)
     }
 
-    /// Create with a custom history path (for testing)
-    #[cfg(test)]
+    /// Create with a custom history path.
+    ///
+    /// Only genuine `ErrorKind::NotFound` (with clean non-symlink ancestors)
+    /// starts empty (`history_load_failed() == false`). Any symlink,
+    /// non-regular file, stat/read error, or corrupt JSON latches
+    /// `history_load_failed() == true` so subsequent updates refuse to
+    /// overwrite the unreadable/corrupt file on disk.
     pub fn with_history_path(project_root: PathBuf, history_path: PathBuf) -> Self {
-        let history = Self::load_history(&history_path).unwrap_or_default();
+        let fallback_metrics_path = default_fallback_metrics_path(&project_root);
+        let (history, history_load_failed, history_load_error) = match Self::load_history(
+            &history_path,
+        ) {
+            Ok(history) => (history, false, None),
+            Err(err) => {
+                let msg = err.to_string();
+                tracing::warn!(
+                        "Failed to load improvement history from {}: {}; latching load failure and refusing overwrites",
+                        history_path.display(),
+                        msg
+                    );
+                (Vec::new(), true, Some(msg))
+            }
+        };
         Self {
             history,
             history_path,
             project_root,
+            fallback_metrics_path,
+            history_load_failed,
+            history_load_error,
         }
     }
 
-    /// Introspect past performance to identify systemic weaknesses
-    pub fn introspect_performance(&self) -> Vec<ImprovementTarget> {
-        let project_metrics = self.project_root.join(".selfware").join("metrics.jsonl");
-        let mut snapshots = MetricsStore::with_path(project_metrics)
-            .trend(12)
-            .unwrap_or_default();
-        if snapshots.is_empty() {
-            snapshots = MetricsStore::new().trend(12).unwrap_or_default();
+    /// Override the fallback global metrics store path.
+    pub fn with_fallback_metrics_path(mut self, fallback_metrics_path: PathBuf) -> Self {
+        self.fallback_metrics_path = fallback_metrics_path;
+        self
+    }
+
+    /// Whether the most recent load of `history_path` failed for a reason other
+    /// than genuine `NotFound`.
+    pub fn history_load_failed(&self) -> bool {
+        self.history_load_failed
+    }
+
+    /// Diagnostic error message when `history_load_failed()` is true.
+    pub fn history_load_error(&self) -> Option<&str> {
+        self.history_load_error.as_deref()
+    }
+
+    /// Re-attempt loading persisted improvement history from `history_path`.
+    /// Clears `history_load_failed` only when a valid load succeeds or the file
+    /// is genuinely `NotFound`.
+    pub fn reload_history(&mut self) -> Result<()> {
+        match Self::load_history(&self.history_path) {
+            Ok(loaded) => {
+                self.history = loaded;
+                self.history_load_failed = false;
+                self.history_load_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.history_load_failed = true;
+                self.history_load_error = Some(err.to_string());
+                Err(err)
+            }
         }
-        self.introspect_performance_from_snapshots(&snapshots)
+    }
+
+    /// Introspect past performance to identify systemic weaknesses.
+    ///
+    /// Propagates any non-`NotFound` error (corrupt/legacy JSONL, symlink,
+    /// non-regular file, or permission/read error) from the project metrics
+    /// store or the fallback global metrics store instead of falling through.
+    pub fn introspect_performance(&self) -> Result<Vec<ImprovementTarget>> {
+        let project_metrics = self.project_root.join(".selfware").join("metrics.jsonl");
+        let mut snapshots = MetricsStore::with_path(project_metrics).trend(12)?;
+        if snapshots.is_empty() {
+            snapshots = MetricsStore::with_path(self.fallback_metrics_path.clone()).trend(12)?;
+        }
+        Ok(self.introspect_performance_from_snapshots(&snapshots))
     }
 
     fn introspect_performance_from_snapshots(
@@ -349,21 +488,33 @@ impl SelfEditOrchestrator {
         targets
     }
 
-    pub fn analyze_self(&self) -> Vec<ImprovementTarget> {
+    /// Checked self-analysis that fails closed (`Err`) whenever `history_path`
+    /// latched a load failure or performance metrics introspection failed.
+    pub fn try_analyze_self(&self) -> Result<Vec<ImprovementTarget>> {
         if crate::safety::killswitch::is_killswitch_active() {
             tracing::warn!("Killswitch active; skipping self analysis");
-            return Vec::new();
+            return Ok(Vec::new());
+        }
+
+        if self.history_load_failed {
+            anyhow::bail!(
+                "Refusing self-analysis because improvement history {} failed to load: {}",
+                self.history_path.display(),
+                self.history_load_error
+                    .as_deref()
+                    .unwrap_or("history load failed")
+            );
         }
 
         let mut targets = Vec::new();
 
         // Check for recurring error patterns in improvement history
-        let failed_categories = self.recently_failed_categories(FAILURE_COOLDOWN_SECS);
+        let failed_categories = self.try_recently_failed_categories(FAILURE_COOLDOWN_SECS)?;
 
         // Scan for common code quality improvements
         targets.extend(self.scan_code_quality());
         if self.project_root.join("src").exists() {
-            targets.extend(self.introspect_performance());
+            targets.extend(self.introspect_performance()?);
         }
 
         // Filter out targets whose file does not exist in this project root
@@ -389,7 +540,17 @@ impl SelfEditOrchestrator {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        targets
+        Ok(targets)
+    }
+
+    pub fn analyze_self(&self) -> Vec<ImprovementTarget> {
+        match self.try_analyze_self() {
+            Ok(targets) => targets,
+            Err(err) => {
+                tracing::warn!("Self-analysis aborted (fail-closed): {}", err);
+                Vec::new()
+            }
+        }
     }
 
     /// Creates a compilation sandbox for the agent to safely apply changes
@@ -700,12 +861,27 @@ impl SelfEditOrchestrator {
     /// survived restarts. Wall-clock age expires regardless of activity.
     ///
     /// The returned order is unspecified (callers use `contains`).
-    fn recently_failed_categories(&self, window_secs: u64) -> Vec<ImprovementCategory> {
+    /// Checked variant of `recently_failed_categories` returning `Err` when
+    /// `history_load_failed` is latched.
+    pub fn try_recently_failed_categories(
+        &self,
+        window_secs: u64,
+    ) -> Result<Vec<ImprovementCategory>> {
+        if self.history_load_failed {
+            anyhow::bail!(
+                "Refusing to evaluate category cooldowns because improvement history {} failed to load: {}",
+                self.history_path.display(),
+                self.history_load_error
+                    .as_deref()
+                    .unwrap_or("history load failed")
+            );
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        self.history
+        Ok(self
+            .history
             .iter()
             .filter(|r| {
                 if r.status == ProposalStatus::SkippedTrivial {
@@ -722,7 +898,27 @@ impl SelfEditOrchestrator {
             .map(|r| r.category.clone())
             .collect::<std::collections::HashSet<_>>()
             .into_iter()
-            .collect()
+            .collect())
+    }
+
+    #[cfg(test)]
+    fn recently_failed_categories(&self, window_secs: u64) -> Vec<ImprovementCategory> {
+        match self.try_recently_failed_categories(window_secs) {
+            Ok(categories) => categories,
+            Err(_) => {
+                // Fail closed when history failed to load: treat every category
+                // as blocked rather than skipping persisted cooldowns.
+                vec![
+                    ImprovementCategory::PromptTemplate,
+                    ImprovementCategory::ToolPipeline,
+                    ImprovementCategory::ErrorHandling,
+                    ImprovementCategory::VerificationLogic,
+                    ImprovementCategory::ContextManagement,
+                    ImprovementCategory::CodeQuality,
+                    ImprovementCategory::NewCapability,
+                ]
+            }
+        }
     }
 
     /// Basic code quality scan (pattern-based, no AST)
@@ -786,11 +982,29 @@ impl SelfEditOrchestrator {
         targets
     }
 
+    /// Record the result of an improvement attempt, refusing to mutate or
+    /// overwrite `history_path` when a previous load failed.
+    pub fn try_record_result(&mut self, record: ImprovementRecord) -> Result<()> {
+        if self.history_load_failed {
+            anyhow::bail!(
+                "Refusing to record result and overwrite improvement history {} after failed load: {}",
+                self.history_path.display(),
+                self.history_load_error
+                    .as_deref()
+                    .unwrap_or("history load failed")
+            );
+        }
+        self.history.push(record);
+        if let Err(err) = self.save_history() {
+            self.history.pop();
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Record the result of an improvement attempt
     pub fn record_result(&mut self, record: ImprovementRecord) -> Result<()> {
-        self.history.push(record);
-        self.save_history()?;
-        Ok(())
+        self.try_record_result(record)
     }
 
     /// Evaluate effectiveness of an improvement from before/after metrics
@@ -804,8 +1018,26 @@ impl SelfEditOrchestrator {
     }
 
     fn save_history(&self) -> Result<()> {
-        if let Some(parent) = self.history_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        if self.history_load_failed {
+            anyhow::bail!(
+                "Refusing to overwrite improvement history {} after failed load: {}",
+                self.history_path.display(),
+                self.history_load_error
+                    .as_deref()
+                    .unwrap_or("history load failed")
+            );
+        }
+        check_history_parent_dir(&self.history_path, true)?;
+        match std::fs::symlink_metadata(&self.history_path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                anyhow::bail!(
+                    "Refusing to overwrite symlink or non-regular improvement history {}",
+                    self.history_path.display()
+                );
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         let content = serde_json::to_string_pretty(&self.history)?;
         crate::session::checkpoint::write_bytes_atomically(
@@ -817,8 +1049,22 @@ impl SelfEditOrchestrator {
     }
 
     fn load_history(path: &Path) -> Result<Vec<ImprovementRecord>> {
-        if !path.exists() {
+        if !check_history_parent_dir(path, false)? {
             return Ok(Vec::new());
+        }
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(e.into()),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    anyhow::bail!(
+                        "Refusing to load symlink or non-regular improvement history {}",
+                        path.display()
+                    );
+                }
+            }
         }
         let content = crate::tools::file::read_to_string_capped(
             path,

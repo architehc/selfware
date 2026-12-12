@@ -10,12 +10,11 @@ use crate::config::SafetyConfig;
 use crate::tools::file::{resolve_safety_config, validate_tool_path};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 #[cfg(unix)]
 use tokio::io::AsyncBufReadExt;
@@ -50,15 +49,15 @@ const MIN_COMMAND_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_COMMAND_LENGTH: usize = 10_000;
 
 /// Regex for stripping ANSI escape codes from output.
-static ANSI_RE: Lazy<Regex> = Lazy::new(|| {
+static ANSI_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]|\x1b\].*?\x07|\x1b\[.*?[@-~]")
         .expect("ANSI regex pattern is valid")
 });
 
 /// Global session store.
 type SharedPtySession = Arc<Mutex<PtySession>>;
-static SESSIONS: Lazy<Arc<RwLock<HashMap<String, SharedPtySession>>>> =
-    Lazy::new(|| Arc::new(RwLock::new(HashMap::new())));
+static SESSIONS: LazyLock<Arc<RwLock<HashMap<String, SharedPtySession>>>> =
+    LazyLock::new(|| Arc::new(RwLock::new(HashMap::new())));
 
 /// A persistent interactive shell session backed by a child process with
 /// piped stdin, stdout, and stderr.

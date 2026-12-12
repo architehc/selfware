@@ -54,7 +54,7 @@ struct TurnArtifactCtx {
 /// while it is open no tokens burn and no tool runs, so an idle prompt costs
 /// nothing. A silent timeout would have to default to approve (unsafe) or to
 /// deny (fabricating a decision the user never made) — both worse than
-/// waiting. Ctrl+C remains available: the REPL's ctrlc handler still sets the
+/// waiting. Ctrl+C remains available: the REPL's Ctrl+C signal handler still sets the
 /// cancel token while this prompt is open. The only deadline here is
 /// [`ESC_PAUSE_DEADLINE_MS`], which bounds the listener-handshake wait, never
 /// the human's thinking time.
@@ -878,7 +878,7 @@ impl Agent {
     /// event always fires after the step body returns — even on early returns
     /// from guards or error paths.  The inner function's many `return Ok(...)`
     /// branches still work; we just emit one trailing event when it unwinds.
-    async fn execute_step_internal(&mut self, use_last_message: bool) -> Result<bool> {
+    pub(crate) async fn execute_step_internal(&mut self, use_last_message: bool) -> Result<bool> {
         let step_at_entry = self.loop_control.current_step().saturating_add(1);
         let result = self.execute_step_internal_inner(use_last_message).await;
         self.emit_progress(super::progress::ProgressEvent::StepCompleted {
@@ -1083,6 +1083,45 @@ impl Agent {
                 .to_string(),
         ));
         Ok(())
+    }
+
+    /// Fire configured `Stop` hooks before accepting turn or task completion.
+    ///
+    /// Returns `None` when all `Stop` hooks allow completion. When a `Stop`
+    /// hook fails or skips completion, invalidates green verification credit,
+    /// optionally appends the `<selfware_system_directive>` refusal message to
+    /// `self.messages`, and returns `Some(error_message)`.
+    pub(super) async fn check_stop_hooks_before_completion(
+        &mut self,
+        push_directive: bool,
+    ) -> Option<String> {
+        let stop_ctx = HookContext::stop();
+        match self.fire_hooks_attributed(&stop_ctx).await {
+            crate::hooks::HookAction::Continue => None,
+            crate::hooks::HookAction::Error { message }
+            | crate::hooks::HookAction::Skip {
+                reason: message, ..
+            } => {
+                warn!("Stop hook blocked turn completion: {}", message);
+                self.last_green_verification = None;
+                if self.last_successful_verification_mutation_sequence >= self.mutation_sequence {
+                    self.mutation_sequence += 1;
+                }
+                if push_directive {
+                    let refusal = format!(
+                        "<selfware_system_directive>\n\
+                         Turn completion blocked because a configured Stop hook failed:\n\
+                         {message}\n\n\
+                         Fix the reported failure, re-run verification to confirm it passes, \
+                         and only then provide your final answer.\n\
+                         </selfware_system_directive>"
+                    );
+                    self.messages
+                        .push(crate::api::types::Message::user(refusal));
+                }
+                Some(message)
+            }
+        }
     }
 
     async fn execute_step_internal_inner(&mut self, use_last_message: bool) -> Result<bool> {
@@ -1390,6 +1429,23 @@ impl Agent {
                     return Err(AgentError::for_current_shutdown().into());
                 }
                 if gate.is_none() {
+                    if let Some(message) = self.check_stop_hooks_before_completion(true).await {
+                        if self.is_cancelled() {
+                            return Err(AgentError::for_current_shutdown().into());
+                        }
+                        self.refine_turn_artifact(
+                            &artifact_ctx,
+                            super::turn_artifacts::AgentDecision::Refused {
+                                reason: format!("Stop hook failed: {message}"),
+                            },
+                        )
+                        .await;
+                        self.last_assistant_response = clean;
+                        return Ok(false);
+                    }
+                    if self.is_cancelled() {
+                        return Err(AgentError::for_current_shutdown().into());
+                    }
                     info!("Completion gate satisfied — accepting substantial final answer");
                     output::final_answer(&clean);
                     self.record_final_answer(&artifact_ctx, &clean).await;
@@ -1421,6 +1477,23 @@ impl Agent {
                     return Err(AgentError::for_current_shutdown().into());
                 }
                 if gate.is_none() {
+                    if let Some(message) = self.check_stop_hooks_before_completion(true).await {
+                        if self.is_cancelled() {
+                            return Err(AgentError::for_current_shutdown().into());
+                        }
+                        self.refine_turn_artifact(
+                            &artifact_ctx,
+                            super::turn_artifacts::AgentDecision::Refused {
+                                reason: format!("Stop hook failed: {message}"),
+                            },
+                        )
+                        .await;
+                        self.last_assistant_response = clean;
+                        return Ok(false);
+                    }
+                    if self.is_cancelled() {
+                        return Err(AgentError::for_current_shutdown().into());
+                    }
                     info!("Read-only task: accepting substantial final answer");
                     output::final_answer(&clean);
                     self.record_final_answer(&artifact_ctx, &clean).await;
@@ -1457,6 +1530,34 @@ impl Agent {
                     return Err(AgentError::for_current_shutdown().into());
                 }
                 if rejection.is_none() {
+                    let push_directive = self.readonly_no_tool_streak < 12;
+                    if let Some(hook_err) = self
+                        .check_stop_hooks_before_completion(push_directive)
+                        .await
+                    {
+                        if self.is_cancelled() {
+                            return Err(AgentError::for_current_shutdown().into());
+                        }
+                        if self.readonly_no_tool_streak >= 12 {
+                            return Err(AgentError::TaskFailed {
+                                message: format!(
+                                    "READ_ONLY_INCOMPLETE: completion requirements remain unsatisfied after 12 no-tool responses: Stop hook failed: {hook_err}"
+                                ),
+                            }
+                            .into());
+                        }
+                        self.refine_turn_artifact(
+                            &artifact_ctx,
+                            super::turn_artifacts::AgentDecision::Refused {
+                                reason: format!("Stop hook failed: {hook_err}"),
+                            },
+                        )
+                        .await;
+                        return Ok(false);
+                    }
+                    if self.is_cancelled() {
+                        return Err(AgentError::for_current_shutdown().into());
+                    }
                     info!(
                         "Read-only task: finalizing after {} no-tool turns (gate passed)",
                         self.readonly_no_tool_streak
@@ -1581,6 +1682,23 @@ impl Agent {
                         return Err(AgentError::for_current_shutdown().into());
                     }
                     if gate.is_none() {
+                        if let Some(message) = self.check_stop_hooks_before_completion(true).await {
+                            if self.is_cancelled() {
+                                return Err(AgentError::for_current_shutdown().into());
+                            }
+                            self.consecutive_no_action_prompts = 5;
+                            self.refine_turn_artifact(
+                                &artifact_ctx,
+                                super::turn_artifacts::AgentDecision::Refused {
+                                    reason: format!("Stop hook failed: {message}"),
+                                },
+                            )
+                            .await;
+                            return Ok(false);
+                        }
+                        if self.is_cancelled() {
+                            return Err(AgentError::for_current_shutdown().into());
+                        }
                         info!(
                             "Accepting repeated completion after {} identical responses (gate passed)",
                             self.consecutive_no_action_prompts
@@ -1930,9 +2048,24 @@ impl Agent {
                 }
             }
 
-            // Fire Stop hooks before completing
-            let stop_ctx = HookContext::stop();
-            self.fire_hooks_attributed(&stop_ctx).await;
+            // Fire Stop hooks before completing; a failing Stop hook (e.g.
+            // `test_on_stop_rust` running `cargo test`) blocks completion.
+            if let Some(message) = self.check_stop_hooks_before_completion(true).await {
+                if self.is_cancelled() {
+                    return Err(AgentError::for_current_shutdown().into());
+                }
+                self.refine_turn_artifact(
+                    &artifact_ctx,
+                    super::turn_artifacts::AgentDecision::Refused {
+                        reason: format!("Stop hook failed: {message}"),
+                    },
+                )
+                .await;
+                return Ok(false);
+            }
+            if self.is_cancelled() {
+                return Err(AgentError::for_current_shutdown().into());
+            }
 
             // Strip think blocks from the final answer — the content accumulator
             // includes raw <think>...</think> tags from models like Qwen3.5 that
@@ -2192,7 +2325,7 @@ impl Agent {
                         code.lines().count(),
                         path
                     );
-                    match self.execute_auto_write_batch(&path, &code).await? {
+                    match self.execute_fence_auto_write_batch(&path, &code).await? {
                         Ok(()) => {
                             self.write_post_execution_evidence().await;
                             self.consecutive_read_only_steps = 0;
@@ -2215,8 +2348,10 @@ impl Agent {
                                 self.messages.push(crate::api::types::Message::user(format!(
                                     "<selfware_system_directive>\n\
                                      Auto-writing the code from your response FAILED: {reason}. \
-                                     Nothing was written to disk. Write the code yourself with \
-                                     file_write or file_edit, then verify with cargo check or cargo test.\n\
+                                     Nothing was written to disk. Apply the change yourself with \
+                                     file_edit (or file_read any missing line range first; use \
+                                     file_write only for new files or files already read in full), \
+                                     then verify with cargo check or cargo test.\n\
                                      </selfware_system_directive>"
                                 )));
                             }
@@ -2332,28 +2467,24 @@ impl Agent {
                 // Check if src/lib.rs already has substantial content (template project).
                 // If so, do NOT overwrite with scaffold — nudge targeted edits instead.
                 // Relative to the agent's workspace root, not the process cwd.
-                let existing_content = crate::tools::file::read_to_string_capped_async(
-                    &crate::tools::workspace_root::current_path().join("src/lib.rs"),
-                    crate::tools::file::MAX_SOURCE_READ_SIZE,
-                )
-                .await
-                .unwrap_or_default();
-                let meaningful_lines = existing_content
-                    .lines()
-                    .filter(|l| {
-                        let t = l.trim();
-                        !t.is_empty() && !t.starts_with("//") && !t.starts_with("/*")
-                    })
-                    .count();
+                let anchored_lib = self.tools.workspace_root().anchor_str("src/lib.rs");
+                let lib_path = std::path::PathBuf::from(&anchored_lib);
+                let (lib_exists, lib_read_ok, meaningful_lines, _is_empty_placeholder) =
+                    inspect_greenfield_lib_rs(&lib_path).await;
 
-                if meaningful_lines > 5 {
-                    // Template project — src/lib.rs has real code. Don't overwrite.
+                if (lib_exists && !lib_read_ok)
+                    || meaningful_lines > 0
+                    || (lib_exists
+                        && !self.is_existing_file_overwrite_allowed("src/lib.rs", &anchored_lib))
+                {
+                    // Existing src/lib.rs (substantial code, unreadable, or not whole in
+                    // model context): never forge `created_files` or overwrite (`E3-1`).
                     info!(
-                        "ESCALATED progress guard: {} read-only steps, but src/lib.rs has {} meaningful lines — nudging targeted edit instead of scaffold",
-                        self.consecutive_read_only_steps, meaningful_lines
+                        "ESCALATED progress guard: {} read-only steps, but src/lib.rs already exists (meaningful_lines={}, read_ok={}) and is not overwrite-authorized — nudging read/targeted edit instead of scaffold",
+                        self.consecutive_read_only_steps, meaningful_lines, lib_read_ok
                     );
                     self.consecutive_read_only_steps = 0;
-                    self.messages.push(crate::api::types::Message::user(
+                    let directive = if meaningful_lines > 0 {
                         "<selfware_system_directive>\n\
                          src/lib.rs already has substantial code. Do NOT rewrite it from scratch.\n\
                          Make TARGETED edits to fix the specific bugs:\n\
@@ -2364,8 +2495,17 @@ impl Agent {
                          `FILES: src/lib.rs` line in the SAME response as your first edit — \
                          a bare write to an unread existing file is discarded.\n\
                          </selfware_system_directive>"
-                            .to_string(),
-                    ));
+                    } else {
+                        "<selfware_system_directive>\n\
+                         src/lib.rs already exists on disk and its full contents are not in your context. \
+                         Refusing automatic scaffold overwrite.\n\
+                         1. Read src/lib.rs in full with file_read first\n\
+                         2. Edit or replace src/lib.rs with your implementation\n\
+                         3. Run cargo test to verify\n\
+                         </selfware_system_directive>"
+                    };
+                    self.messages
+                        .push(crate::api::types::Message::user(directive.to_string()));
                     return Ok(false);
                 }
 
@@ -2460,7 +2600,8 @@ impl Agent {
                      // Then run cargo test to verify\n",
                     task.lines().next().unwrap_or("implement")
                 );
-                match self.execute_auto_write_batch("src/lib.rs", &scaffold).await {
+                let scaffold_res = self.execute_auto_write_batch("src/lib.rs", &scaffold).await;
+                match scaffold_res {
                     Ok(Ok(())) => {
                         self.consecutive_read_only_steps = 0;
                         self.seen_read_targets.clear();
@@ -2866,6 +3007,40 @@ pub(super) fn rescue_command_could_not_run(tool_result: &str) -> bool {
     text.contains("command not found")
         || (text.contains("no such file or directory") && text.contains("os error 2"))
         || (text.contains("permission denied") && text.contains("os error 13"))
+}
+
+/// Probe `lib_path` for greenfield Rust scaffold injection.
+/// Returns `(lib_exists, lib_read_ok, meaningful_lines, is_empty_placeholder)`:
+/// - `symlink_metadata` counts symlinks and broken symlinks as `lib_exists = true`;
+/// - if `lib_exists` is `true` and `read_to_string_capped_async` fails (symlink,
+///   `nlink != 1`, >10 MiB, `EACCES`, etc.), fails closed with
+///   `lib_read_ok = false` and `is_empty_placeholder = false` so the caller never
+///   forges `note_session_created_file("src/lib.rs")` or overwrites `src/lib.rs`.
+pub(crate) async fn inspect_greenfield_lib_rs(
+    lib_path: &std::path::Path,
+) -> (bool, bool, usize, bool) {
+    let lib_exists = tokio::fs::symlink_metadata(lib_path).await.is_ok();
+    if !lib_exists {
+        return (false, true, 0, true);
+    }
+    let Ok(existing_content) = crate::tools::file::read_to_string_capped_async(
+        lib_path,
+        crate::tools::file::MAX_SOURCE_READ_SIZE,
+    )
+    .await
+    else {
+        return (true, false, 0, false);
+    };
+    let meaningful_lines = existing_content
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with("//") && !t.starts_with("/*")
+        })
+        .count();
+    let is_empty_placeholder =
+        meaningful_lines == 0 && existing_content.trim().lines().count() <= 1;
+    (true, true, meaningful_lines, is_empty_placeholder)
 }
 
 /// The first exit status embedded in tool-result text that is not bare JSON

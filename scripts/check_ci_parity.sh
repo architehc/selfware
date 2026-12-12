@@ -48,6 +48,9 @@ cleanup() {
         (cd "${REPO_ROOT}" && git worktree remove --force "${WORKTREE_DIR}" 2>/dev/null || true)
     fi
     rm -rf "${SCRATCH_DIR}" 2>/dev/null || true
+    if [[ -n "${SW_PARITY_TARGET_DIR:-}" && -d "${SW_PARITY_TARGET_DIR}" && -x "${THIS_DIR}/disk_guard.sh" ]]; then
+        bash "${THIS_DIR}/disk_guard.sh" sweep "${SW_PARITY_TARGET_DIR}" --drop-test-bins || true
+    fi
     exit "${exit_code}"
 }
 trap cleanup EXIT INT TERM
@@ -56,6 +59,9 @@ echo "Creating isolated worktree at ${WORKTREE_DIR}..."
 (cd "${REPO_ROOT}" && git worktree add --detach "${WORKTREE_DIR}" "${SHA}" -q)
 
 export CARGO_TARGET_DIR="${SW_PARITY_TARGET_DIR:-${SCRATCH_DIR}/target}"
+if [[ -x "${THIS_DIR}/disk_guard.sh" ]]; then
+    bash "${THIS_DIR}/disk_guard.sh" check "${CARGO_TARGET_DIR}"
+fi
 export CARGO_TERM_COLOR=never
 # Mirror .github/workflows/ci.yml env defaults so compiling ~25 test targets
 # never bloats SW_PARITY_TARGET_DIR or SCRATCH_DIR with full DWARF + incremental caches.
@@ -71,6 +77,7 @@ echo "1. python scripts/tests suite (bare venv, no optional deps)..."
 python3 -m venv "${VENV_DIR}"
 (cd "${WORKTREE_DIR}" \
     && "${VENV_DIR}/bin/python" -m unittest discover -s scripts/tests \
+    && bash -n scripts/disk_guard.sh \
     && bash -n scripts/redteam_wave_pipeline.sh \
     && bash -n benchmarks/harbor/harness-search.sh)
 echo "   python suite OK"

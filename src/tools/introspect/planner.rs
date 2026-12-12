@@ -218,7 +218,8 @@ impl EvolutionPlanner {
 
         // Define success criteria
         let success_criteria = self.define_success_criteria(&keywords);
-        let incomplete_corpus = walk_stats.dirs_not_walked > 0
+        let incomplete_corpus = walk_stats.walk_truncated
+            || walk_stats.dirs_not_walked > 0
             || walk_stats.files_unreadable > 0
             || walk_stats.gitignore_error.is_some();
         let ranking_truncated = walk_stats.ranking_truncated || phase_files_truncated;
@@ -286,7 +287,7 @@ impl EvolutionPlanner {
         })
         .await??;
 
-        let mut files_unreadable = 0usize;
+        let mut files_unreadable = walked.files_skipped;
         for path in &walked.files {
             if super::read_introspect_source(path, false).await.is_none() {
                 files_unreadable = files_unreadable.saturating_add(1);
@@ -295,6 +296,7 @@ impl EvolutionPlanner {
         let mut stats = PlanWalkStats {
             dirs_not_walked: walked.dirs_not_walked,
             files_unreadable,
+            walk_truncated: walked.truncated,
             gitignore_error: walked.gitignore_error,
             ranking_truncated: false,
         };
@@ -692,6 +694,7 @@ pub const HEURISTIC_IMPACT_NOTE: &str =
 struct PlanWalkStats {
     dirs_not_walked: usize,
     files_unreadable: usize,
+    walk_truncated: bool,
     gitignore_error: Option<String>,
     ranking_truncated: bool,
 }
@@ -1018,11 +1021,12 @@ pub(super) async fn analyze_impact_with_safety(
     .await??;
     let dirs_not_walked = walked.dirs_not_walked;
     let gitignore_error = walked.gitignore_error;
+    let walk_truncated = walked.truncated;
+    let mut files_unreadable = walked.files_skipped;
     let files = walked.files;
 
     let mut non_caller_files: Vec<(PathBuf, String, String, super::parser::Language)> = Vec::new();
     let mut caller_stems: Vec<String> = Vec::new();
-    let mut files_unreadable = 0usize;
 
     for path in files {
         if path == target_file {
@@ -1127,8 +1131,11 @@ pub(super) async fn analyze_impact_with_safety(
         ],
     };
 
-    let incomplete_corpus =
-        dirs_not_walked > 0 || files_unreadable > 0 || gitignore_error.is_some();
+    let incomplete_corpus = walk_truncated
+        || dirs_not_walked > 0
+        || files_unreadable > 0
+        || gitignore_error.is_some()
+        || (symbol.is_none() && parsed_target.partial);
 
     Ok(ImpactAnalysis {
         target_file: target_file.to_string_lossy().to_string(),

@@ -214,14 +214,15 @@ fn file_token_base(root: &Path, target: &Path) -> (usize, &'static str) {
             .unwrap_or(false);
         if fresh {
             if let Ok(rel) = target.strip_prefix(root) {
-                let rel = rel.to_string_lossy();
-                if let Some(node) = index
-                    .graph
-                    .nodes
-                    .iter()
-                    .find(|node| node.path.as_deref() == Some(rel.as_ref()))
-                {
-                    return (node.tokens, "graph");
+                if let Some(rel) = rel.to_str() {
+                    if let Some(node) = index
+                        .graph
+                        .nodes
+                        .iter()
+                        .find(|node| node.path.as_deref() == Some(rel))
+                    {
+                        return (node.tokens, "graph");
+                    }
                 }
             }
         }
@@ -418,13 +419,22 @@ fn resolve_focus_subpath(src_root: &Path, focus: &str) -> Option<PathBuf> {
     saw_normal.then_some(current)
 }
 
+fn path_exists_or_inaccessible(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 #[derive(Default)]
 struct CodeMapBuildResult {
     nodes: HashMap<String, CodeMapNode>,
     focus_found: bool,
+    focus_omitted: bool,
     truncated: bool,
     outside_src_omitted: bool,
     unreadable_files: usize,
+    non_utf8_paths: usize,
     walk_errors: usize,
 }
 
@@ -483,7 +493,15 @@ fn build_code_map_with_status(root: &Path, focus: Option<&str>, depth: u8) -> Co
                 None
             } else {
                 let Some(candidate) = normalize_focus_candidate(root, focus_path) else {
-                    return CodeMapBuildResult::default();
+                    let raw = root.join("src").join(stripped.replace("::", "/"));
+                    let omitted = path_exists_or_inaccessible(&raw)
+                        || path_exists_or_inaccessible(&raw.with_extension("rs"));
+                    return CodeMapBuildResult {
+                        focus_omitted: omitted,
+                        truncated: omitted,
+                        unreadable_files: usize::from(omitted),
+                        ..CodeMapBuildResult::default()
+                    };
                 };
                 Some(candidate)
             }
@@ -504,14 +522,23 @@ fn build_code_map_for_resolved_focus(
         return CodeMapBuildResult {
             nodes,
             focus_found: false,
-            truncated: resolved_focus.is_none(),
+            focus_omitted: true,
+            truncated: true,
+            walk_errors: 1,
             ..CodeMapBuildResult::default()
         };
     }
 
     let scan_dir = if let Some(candidate) = resolved_focus {
         if crate::safety::source_context::discovery_root_is_private(candidate) {
-            return CodeMapBuildResult::default();
+            return CodeMapBuildResult {
+                nodes,
+                focus_found: false,
+                focus_omitted: true,
+                truncated: true,
+                unreadable_files: 1,
+                ..CodeMapBuildResult::default()
+            };
         }
         if is_directory_without_symlink(candidate) {
             candidate.to_path_buf()
@@ -522,13 +549,23 @@ fn build_code_map_for_resolved_focus(
                 && crate::safety::source_context::broad_discovery_file_is_safe(&rs_file)
             {
                 // Single file focus — add it and return
-                let index = crate::evolve::graph_cache::shared_graph_index(root).ok();
-                let overlay = index.as_ref().map(|index| GraphOverlay::load(index, root));
-                let rel = rs_file
+                let Some(rel) = rs_file
                     .strip_prefix(root)
                     .unwrap_or(&rs_file)
-                    .to_string_lossy()
-                    .to_string();
+                    .to_str()
+                    .map(str::to_string)
+                else {
+                    return CodeMapBuildResult {
+                        nodes,
+                        focus_found: false,
+                        focus_omitted: true,
+                        truncated: true,
+                        non_utf8_paths: 1,
+                        ..CodeMapBuildResult::default()
+                    };
+                };
+                let index = crate::evolve::graph_cache::shared_graph_index(root).ok();
+                let overlay = index.as_ref().map(|index| GraphOverlay::load(index, root));
                 let (tokens, dependencies, live, unreadable) = match &overlay {
                     Some(overlay) => overlay.tokens_and_deps(&rs_file, &rel),
                     None => {
@@ -559,15 +596,28 @@ fn build_code_map_for_resolved_focus(
                 return CodeMapBuildResult {
                     nodes,
                     focus_found: true,
+                    focus_omitted: false,
                     truncated: unreadable,
                     outside_src_omitted: false,
                     unreadable_files: usize::from(unreadable),
+                    non_utf8_paths: 0,
                     walk_errors: 0,
                 };
             }
-            // Requested focus does not exist or is unsafe (symlink/hard-link/private):
-            // return an empty map rather than silently substituting the whole `src/` tree.
-            return CodeMapBuildResult::default();
+            // Distinguish a focus that exists on disk (hard-linked, symlinked,
+            // unreadable, or non-directory/non-regular inode) from a genuinely
+            // missing focus (`NotFound`), never reporting `not found` with
+            // `truncated: false` when bytes were refused.
+            let exists_on_disk =
+                path_exists_or_inaccessible(candidate) || path_exists_or_inaccessible(&rs_file);
+            return CodeMapBuildResult {
+                nodes,
+                focus_found: false,
+                focus_omitted: exists_on_disk,
+                truncated: exists_on_disk,
+                unreadable_files: usize::from(exists_on_disk),
+                ..CodeMapBuildResult::default()
+            };
         }
     } else {
         root.join("src")
@@ -576,10 +626,30 @@ fn build_code_map_for_resolved_focus(
     if crate::safety::source_context::discovery_root_is_private(&scan_dir)
         || !is_directory_without_symlink(&scan_dir)
     {
+        let omitted = crate::safety::source_context::discovery_root_is_private(&scan_dir)
+            || path_exists_or_inaccessible(&scan_dir);
         return CodeMapBuildResult {
             nodes,
             focus_found: false,
-            truncated: resolved_focus.is_none(),
+            focus_omitted: omitted,
+            truncated: omitted || resolved_focus.is_none(),
+            unreadable_files: usize::from(omitted),
+            ..CodeMapBuildResult::default()
+        };
+    }
+
+    if scan_dir
+        .strip_prefix(root)
+        .unwrap_or(&scan_dir)
+        .to_str()
+        .is_none()
+    {
+        return CodeMapBuildResult {
+            nodes,
+            focus_found: false,
+            focus_omitted: true,
+            truncated: true,
+            non_utf8_paths: 1,
             ..CodeMapBuildResult::default()
         };
     }
@@ -589,6 +659,7 @@ fn build_code_map_for_resolved_focus(
     let overlay = overlay.as_ref();
     let mut truncated = false;
     let mut unreadable_files = 0usize;
+    let mut non_utf8_paths = 0usize;
     let mut walk_errors = 0usize;
     collect_rs_files(
         &scan_dir,
@@ -599,6 +670,7 @@ fn build_code_map_for_resolved_focus(
         &mut nodes,
         &mut truncated,
         &mut unreadable_files,
+        &mut non_utf8_paths,
         &mut walk_errors,
     );
     let outside_src_omitted = if resolved_focus.is_none() {
@@ -606,15 +678,17 @@ fn build_code_map_for_resolved_focus(
     } else {
         false
     };
-    if outside_src_omitted || unreadable_files > 0 || walk_errors > 0 {
+    if outside_src_omitted || unreadable_files > 0 || non_utf8_paths > 0 || walk_errors > 0 {
         truncated = true;
     }
     CodeMapBuildResult {
         nodes,
         focus_found: true,
+        focus_omitted: false,
         truncated,
         outside_src_omitted,
         unreadable_files,
+        non_utf8_paths,
         walk_errors,
     }
 }
@@ -645,6 +719,9 @@ fn repo_has_rs_files_outside_src(root: &Path, walk_errors: &mut usize) -> bool {
                 return true;
             };
             if ft.is_symlink() {
+                if entry.path().extension().is_some_and(|e| e == "rs") {
+                    return true;
+                }
                 continue;
             }
             let name = entry.file_name();
@@ -663,10 +740,7 @@ fn repo_has_rs_files_outside_src(root: &Path, walk_errors: &mut usize) -> bool {
                     continue;
                 }
                 stack.push(path);
-            } else if ft.is_file()
-                && path.extension().is_some_and(|e| e == "rs")
-                && crate::safety::source_context::broad_discovery_file_is_safe(&path)
-            {
+            } else if ft.is_file() && path.extension().is_some_and(|e| e == "rs") {
                 return true;
             }
         }
@@ -681,10 +755,10 @@ fn dir_has_codemap_children(dir: &Path) -> std::io::Result<bool> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let Ok(ft) = entry.file_type() else {
-            continue;
+            return Ok(true);
         };
         if ft.is_symlink() {
-            continue;
+            return Ok(true);
         }
         let path = entry.path();
         if ft.is_dir() {
@@ -693,10 +767,7 @@ fn dir_has_codemap_children(dir: &Path) -> std::io::Result<bool> {
             {
                 return Ok(true);
             }
-        } else if ft.is_file()
-            && path.extension().is_some_and(|e| e == "rs")
-            && crate::safety::source_context::broad_discovery_file_is_safe(&path)
-        {
+        } else if ft.is_file() && path.extension().is_some_and(|e| e == "rs") {
             return Ok(true);
         }
     }
@@ -715,6 +786,7 @@ fn collect_rs_files(
     nodes: &mut HashMap<String, CodeMapNode>,
     truncated: &mut bool,
     unreadable_files: &mut usize,
+    non_utf8_paths: &mut usize,
     walk_errors: &mut usize,
 ) {
     if current_depth > max_depth {
@@ -755,21 +827,36 @@ fn collect_rs_files(
         };
         // Directory symlinks must not alias a private state tree into the
         // code map, and file symlinks must not make the live fallback read a
-        // target outside the selected source tree.
+        // target outside the selected source tree; skipping any symlink inside
+        // the scanned tree marks the map truncated.
         if file_type.is_symlink() {
+            *unreadable_files = unreadable_files.saturating_add(1);
+            *truncated = true;
             continue;
         }
         if file_type.is_dir() {
+            if crate::safety::source_context::is_private_discovery_dir_name(&entry.file_name())
+                || crate::safety::source_context::path_contains_private_discovery_state(&path)
+            {
+                *unreadable_files = unreadable_files.saturating_add(1);
+                *truncated = true;
+                continue;
+            }
             if crate::evolve::graph::is_excluded_repository_directory(&entry.file_name())
                 || path.join("pyvenv.cfg").is_file()
             {
                 continue;
             }
-            let rel = path
+            let Some(rel) = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
-                .to_string_lossy()
-                .to_string();
+                .to_str()
+                .map(str::to_string)
+            else {
+                *non_utf8_paths = non_utf8_paths.saturating_add(1);
+                *truncated = true;
+                continue;
+            };
             nodes.insert(
                 rel.clone(),
                 CodeMapNode {
@@ -790,12 +877,25 @@ fn collect_rs_files(
                 nodes,
                 truncated,
                 unreadable_files,
+                non_utf8_paths,
                 walk_errors,
             );
-        } else if file_type.is_file()
-            && path.extension().is_some_and(|e| e == "rs")
-            && !crate::safety::source_context::path_contains_private_discovery_state(&path)
-        {
+        } else if file_type.is_file() && path.extension().is_some_and(|e| e == "rs") {
+            if crate::safety::source_context::path_contains_private_discovery_state(&path) {
+                *unreadable_files = unreadable_files.saturating_add(1);
+                *truncated = true;
+                continue;
+            }
+            let Some(rel) = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_str()
+                .map(str::to_string)
+            else {
+                *non_utf8_paths = non_utf8_paths.saturating_add(1);
+                *truncated = true;
+                continue;
+            };
             let is_safe_readable =
                 crate::safety::source_context::broad_discovery_file_is_safe(&path);
             #[cfg(unix)]
@@ -810,13 +910,10 @@ fn collect_rs_files(
             let is_unreadable_single_link = false;
 
             if !is_safe_readable && !is_unreadable_single_link {
+                *unreadable_files = unreadable_files.saturating_add(1);
+                *truncated = true;
                 continue;
             }
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .to_string();
             let (tokens, dependencies, live, unreadable) = if is_unreadable_single_link {
                 (0, Vec::new(), true, true)
             } else {
@@ -846,9 +943,9 @@ fn collect_rs_files(
             if let Some(parent_rel) = path
                 .parent()
                 .and_then(|p| p.strip_prefix(root).ok())
-                .map(|p| p.to_string_lossy().to_string())
+                .and_then(|p| p.to_str())
             {
-                if let Some(parent_node) = nodes.get_mut(&parent_rel) {
+                if let Some(parent_node) = nodes.get_mut(parent_rel) {
                     parent_node.children.push(rel.clone());
                     parent_node.token_estimate += tokens;
                 }
@@ -1020,16 +1117,26 @@ impl CodeMapTool {
                 "scope": "src/",
                 "focus": focus,
                 "focus_found": map_result.focus_found,
+                "focus_omitted": map_result.focus_omitted,
                 "truncated": map_result.truncated,
                 "outside_src_omitted": map_result.outside_src_omitted,
                 "unreadable_files": map_result.unreadable_files,
+                "non_utf8_paths": map_result.non_utf8_paths,
                 "walk_errors": map_result.walk_errors,
                 "depth": depth,
             });
             if !map_result.focus_found {
-                out["message"] = json!(match focus.as_deref() {
-                    Some(f) => format!("Focus '{}' was not found under src/", f),
-                    None => "Default scope 'src/' was not found".to_string(),
+                out["message"] = json!(match (focus.as_deref(), map_result.focus_omitted) {
+                    (Some(f), true) => format!(
+                        "Focus '{}' under src/ was omitted (refused: hard link, symlink, private path, or unreadable)",
+                        f
+                    ),
+                    (Some(f), false) => format!("Focus '{}' was not found under src/", f),
+                    (None, true) => {
+                        "Default scope 'src/' was omitted (refused: private, symlink, or unreadable)"
+                            .to_string()
+                    }
+                    (None, false) => "Default scope 'src/' was not found".to_string(),
                 });
             }
             Ok(out)
@@ -1044,19 +1151,26 @@ impl CodeMapTool {
             if let Some(f) = focus {
                 if map_result.focus_found {
                     lines.push(format!("Focus: {}", f));
+                } else if map_result.focus_omitted {
+                    lines.push(format!(
+                        "Focus: {} (omitted under src/: hard link, symlink, private path, or unreadable)",
+                        f
+                    ));
                 } else {
                     lines.push(format!("Focus: {} (not found under src/)", f));
                 }
             } else if map_result.focus_found {
                 lines.push("Scope: src/".to_string());
+            } else if map_result.focus_omitted {
+                lines.push("Scope: src/ (omitted: private, symlink, or unreadable)".to_string());
             } else {
                 lines.push("Scope: src/ (not found)".to_string());
             }
             lines.push(format!("Depth: {}", depth));
             if map_result.truncated {
                 lines.push(format!(
-                    "Truncated: true (subdirectories deeper than depth {} or files outside src/ omitted; outside_src_omitted={}, unreadable_files={}, walk_errors={})",
-                    depth, map_result.outside_src_omitted, map_result.unreadable_files, map_result.walk_errors
+                    "Truncated: true (subdirectories deeper than depth {} or unsafe/outside/non-UTF-8 files omitted; outside_src_omitted={}, unreadable_files={}, non_utf8_paths={}, walk_errors={})",
+                    depth, map_result.outside_src_omitted, map_result.unreadable_files, map_result.non_utf8_paths, map_result.walk_errors
                 ));
             }
             lines.push(String::new());
@@ -1089,9 +1203,11 @@ impl CodeMapTool {
                 "summary": lines.join("\n"),
                 "scope": "src/",
                 "focus_found": map_result.focus_found,
+                "focus_omitted": map_result.focus_omitted,
                 "truncated": map_result.truncated,
                 "outside_src_omitted": map_result.outside_src_omitted,
                 "unreadable_files": map_result.unreadable_files,
+                "non_utf8_paths": map_result.non_utf8_paths,
                 "walk_errors": map_result.walk_errors,
                 "node_count": nodes.len(),
                 "total_token_estimate": total_tokens,
@@ -1336,15 +1452,30 @@ mod private_state_walk_tests {
         let linked = root.path().join("src/linked.rs");
         std::fs::hard_link(&secret, &linked).expect("hard link");
 
-        let broad = build_code_map(root.path(), None, 4);
+        let broad_status = build_code_map_with_status(root.path(), None, 4);
+        let broad = broad_status.nodes;
         assert!(broad.contains_key("src/visible.rs"), "{broad:?}");
         assert!(!broad.contains_key("src/linked.rs"), "{broad:?}");
+        assert!(
+            broad_status.truncated,
+            "skipping discovered hard-linked .rs file must set truncated=true"
+        );
+        assert_eq!(broad_status.unreadable_files, 1);
 
         // Single-file focus enforces the same broad-discovery hard-link gate
-        // (`nlink == 1`) so an out-of-root hard link cannot be read via focus.
-        let exact = build_code_map(root.path(), Some("linked"), 4);
-        assert!(!exact.contains_key("src/linked.rs"), "{exact:?}");
-        assert!(exact.is_empty(), "{exact:?}");
+        // (`nlink == 1`) so an out-of-root hard link cannot be read via focus,
+        // and reports `truncated = true` / `focus_omitted = true` rather than
+        // claiming `truncated = false`.
+        let exact_status = build_code_map_with_status(root.path(), Some("linked"), 4);
+        assert!(
+            !exact_status.nodes.contains_key("src/linked.rs"),
+            "{:?}",
+            exact_status.nodes
+        );
+        assert!(exact_status.nodes.is_empty(), "{:?}", exact_status.nodes);
+        assert!(exact_status.focus_omitted);
+        assert!(exact_status.truncated);
+        assert_eq!(exact_status.unreadable_files, 1);
     }
 }
 

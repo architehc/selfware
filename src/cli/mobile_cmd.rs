@@ -82,11 +82,10 @@ pub(crate) const FUNCTIONGEMMA_ROUTER_TOOLS: &[&str] = &[
     "pair_lan_node",
 ];
 
-/// 25 declarative native 120 Hz `UiNode` widgets.
+/// 27 declarative native 120 Hz `UiNode` widgets (synced 1:1 with `crates/selfware-mobile/src/grammar.rs::ALLOWED_UI_NODE_TYPES`).
 pub(crate) const DECLARATIVE_UI_WIDGETS: &[&str] = &[
     "VStack",
     "HStack",
-    "Grid",
     "Card",
     "Text",
     "Markdown",
@@ -109,6 +108,9 @@ pub(crate) const DECLARATIVE_UI_WIDGETS: &[&str] = &[
     "SegmentedControl",
     "DatePicker",
     "SearchBar",
+    "SuggestionChips",
+    "KanbanBoard",
+    "FlashcardDeck",
 ];
 
 /// 9 declarative local-only `SwlAction` primitives.
@@ -125,6 +127,7 @@ pub(crate) const DECLARATIVE_SWL_ACTIONS: &[&str] = &[
 ];
 
 /// Cross-platform `PeripheralCommand` specification (`#[serde(tag = "cmd")]`).
+#[allow(dead_code)]
 pub(crate) struct PeripheralCommandSpec {
     pub cmd: &'static str,
     pub interface: &'static str,
@@ -897,7 +900,7 @@ pub(crate) trait AdbRunner: Send + Sync {
     async fn run_adb(&self, args: &[&str], timeout: Duration) -> Result<AdbExecResult>;
 }
 
-struct SystemAdbRunner;
+pub(crate) struct SystemAdbRunner;
 
 fn adb_program() -> PathBuf {
     let exe = if cfg!(windows) { "adb.exe" } else { "adb" };
@@ -1874,48 +1877,40 @@ pub(crate) fn render_mobile_agent_prompt(
     };
 
     let mut lines: Vec<String> = vec![
-        "# Selfware Sovereign Mobile Substrate — Phone Tools, Phi HAL & Cross-Device Capability Map".into(),
+        "# Selfware Sovereign Mobile Substrate".into(),
         String::new(),
-        "You are building or extending an app inside the Selfware Mobile Substrate (SwiftUI on iOS, Jetpack Compose on Android & Solana Seeker, pure-Rust `selfware-mobile` C-ABI core).".into(),
-        "Honor capability provenance strictly: never assume a hardware sensor, USB host bus, or Solana Seed Vault exists unless the target device row marks it `available`, and always wire a graceful fallback for phones where it is `hardware_absent` or `permission_required`.".into(),
+        "Build declarative apps for SwiftUI (iOS) & Jetpack Compose (Android/Seeker) on pure-Rust `selfware-mobile` C-ABI. Honor capability provenance strictly: never assume a sensor, USB host, or Seed Vault unless `available`; wire fallbacks when `hardware_absent` or `permission_required`.".into(),
         String::new(),
         "## 1. On-Device Voice Router Tools (FunctionGemma 270M, `tool_choice=\"required\"`)".into(),
-        format!("- **Canonical Router Tool Set ({})**: `{}`.", FUNCTIONGEMMA_ROUTER_TOOLS.len(), FUNCTIONGEMMA_ROUTER_TOOLS.join("`, `")),
-        "- `create_micro_app(prompt, suggested_id?)`: Synthesize a new declarative `MicroAppBundle`.".into(),
-        "- `edit_micro_app(app_id, instruction)`: Snapshot `snapshots/v<N>.enc` and morph an existing bundle.".into(),
-        "- `run_micro_app_action(app_id, action_id, payload?)`: Dispatch a local `SwlAction` against AES-256-GCM `data.enc`.".into(),
-        "- `rollback_micro_app(app_id, target_version?)`: Atomically restore a prior bundle revision while keeping user records.".into(),
-        "- `check_privacy_ledger()`: Inspect `cloud_bytes_sent` (`0 B` under `SovereignDeviceOnly`) and SHA-256 model badges.".into(),
-        "- `switch_model_tier(tier)`: Choose `tier1_router_only` (4 GB phones), `tier2_builder_1gb` (6–8 GB), `tier2_builder_slq` (12–16 GB), or `paired_lan_offload`.".into(),
-        "- `pair_lan_node(endpoint_url)`: Pair over USB `adb reverse` (`http://127.0.0.1:8787/v1`) or private LAN to desktop `selfware engine serve --prefix-cache`.".into(),
+        format!("- **Canonical Router Tools ({})**: `{}`.", FUNCTIONGEMMA_ROUTER_TOOLS.len(), FUNCTIONGEMMA_ROUTER_TOOLS.join("`, `")),
+        "- `create_micro_app(prompt, suggested_id?)` / `edit_micro_app(app_id, instruction)` (snapshots `v<N>.enc`) / `rollback_micro_app(app_id, target_version?)`".into(),
+        "- `run_micro_app_action(app_id, action_id, payload?)` (local `SwlAction` on AES-256-GCM `data.enc`) / `check_privacy_ledger()` (`0 B` egress)".into(),
+        "- `switch_model_tier(tier)` (`tier1_router_only` | `tier2_builder_1gb` | `tier2_builder_slq` | `paired_lan_offload`) / `pair_lan_node(endpoint_url)`".into(),
         String::new(),
         "## 2. Declarative UI & Local SWL Building Blocks (App Store 2.5.2 & Play Compliant)".into(),
-        format!("- **25 Native 120 Hz Widgets (`UiNode`)**: {}.", DECLARATIVE_UI_WIDGETS.join(", ")),
+        format!("- **27 Native 120 Hz Widgets (`UiNode`)**: {}.", DECLARATIVE_UI_WIDGETS.join(", ")),
         format!("- **9 Local-Only Actions (`SwlAction`)**: {}.", DECLARATIVE_SWL_ACTIONS.join(", ")),
-        "- **Responsive Layout Rules**: Use `HStack(wrap_on_compact: true)` and `Grid(columns: {compact: 1, flagship: 2, foldable: 3, tablet: 3})` so `compact` `<390pt` screens (iPhone SE, Galaxy S24, Z Fold cover) never clip horizontally and `foldable` inner displays expand cleanly.".into(),
-        "- **Phi Mascot Clearance**: Keep primary interactive controls clear of the floating Phi Orb / caption safe area (`overlap == 0`).".into(),
+        "- **Responsive Layout & Phi Clearance**: Use `HStack(wrap_on_compact: true)` and adaptive `VStack`/`Card`/`KanbanBoard`/`SuggestionChips` for `<390pt` `compact` and `foldable` screens; keep controls clear of Phi Orb (`overlap == 0`).".into(),
         String::new(),
-        "## 3. 12-Interface Phone Peripheral HAL (`PeripheralInterface` + `PeripheralCommand`)".into(),
-        "All hardware access is **deny-by-default** (`PeripheralPolicyEngine`):".into(),
-        format!("- **Sensitive (`user_confirmed: true` required)**: {}.", SENSITIVE_INTERFACES.join(", ")),
-        format!("- **Foreground-Only (anti-covert background block)**: {}.", FOREGROUND_ONLY_INTERFACES.join(", ")),
+        "## 3. 12-Interface Phone Peripheral HAL (Deny-by-Default)".into(),
+        format!("- **Sensitive (`user_confirmed: true`)**: {}.", SENSITIVE_INTERFACES.join(", ")),
+        format!("- **Foreground-Only**: {}.", FOREGROUND_ONLY_INTERFACES.join(", ")),
         "- **Commands (`#[serde(tag = \"cmd\", rename_all = \"snake_case\")]`)**:".into(),
     ];
 
     for spec in PERIPHERAL_COMMANDS_SPEC {
         lines.push(format!(
-            "  - `{}` (`{}`) args `{}` — {}",
-            spec.cmd, spec.interface, spec.args_shape, spec.summary
+            "  - `{}` (`{}`) `{}`",
+            spec.cmd, spec.interface, spec.args_shape
         ));
     }
 
     lines.extend([
         String::new(),
-        "## 4. Solana Seeker (Chapter 2) Exclusive Building Blocks & Mandatory Fallbacks".into(),
-        "- **Seed Vault Hardware TEE (`com.solanamobile.seedvaultimpl` v1.1+, `.contentprovider.WalletContentProvider`)**: Available on `solana_seeker`. Private keys never leave hardware TEE; invoke `com.solanamobile.seedvault.wallet.v1.ACTION_AUTHORIZE_SEED_ACCESS`, `ACTION_GET_PUBLIC_KEY`, `ACTION_SIGN_TRANSACTION`, and `ACTION_SIGN_MESSAGE` (never raw seed export).".into(),
-        "- **Mobile Wallet Adapter 2.0 (`com.solanamobile.wallet`, `solana-wallet://` & `solana:` schemes)**: Native on `solana_seeker`; optional wallet-app intent on stock Android (`samsung_galaxy_s24*`, `google_pixel_*`); `deep_link_only` on iOS. Always provide a Secure Enclave / StrongBox `biometric_challenge` + Passkey (`webauthn_passkeys`) or QR (`camera_local_capture: qr_barcode`) fallback when MWA / Seed Vault is `hardware_absent`.".into(),
-        "- **Seeker Genesis Token (SGT) & Rewards (`com.solanamobile.rewards`, `com.solanamobile.dappstore`)**: Soulbound attestation available only on `solana_seeker`; gate Seeker perks softly without blocking stock Android or iPhone users.".into(),
-        "- **Wired USB Host (`usb_host`) & NFC eSE/HCE (`nfc_ndef`)**: `usb_host` is `available` on `solana_seeker` and Android (`usb_enumerate` / `usb_transfer` with `allowed_usb_vids`) and **`hardware_absent` on all iPhones** — always offer `ble_gatt` or `nfc_ndef` as the iOS transport fallback.".into(),
+        "## 4. Solana Seeker (Chapter 2) Exclusive Blocks & Fallbacks".into(),
+        "- **Seed Vault TEE (`com.solanamobile.seedvaultimpl` v1.1+)**: Available on `solana_seeker`; use `ACTION_AUTHORIZE_SEED_ACCESS`/`GET_PUBLIC_KEY`/`SIGN_TRANSACTION`/`SIGN_MESSAGE` (never raw seed export).".into(),
+        "- **MWA 2.0 (`com.solanamobile.wallet`)**: Native on `solana_seeker`; optional on stock Android; `deep_link_only` on iOS (fallback: `biometric_challenge` / `webauthn_passkeys` / `qr_barcode`).".into(),
+        "- **SGT (`com.solanamobile.rewards`, `dappstore`) & `usb_host`**: Soft-gate SGT perks; `usb_host` is `available` on Android/Seeker (`usb_enumerate`/`usb_transfer`) and `hardware_absent` on iOS (fallback: `ble_gatt` / `nfc_ndef`).".into(),
         String::new(),
         "## 5. Target Phone Capability Matrix (Provenance-Labeled)".into(),
         "| Device | OS | Viewport | RAM / Tier | GPU | USB Host | Biometric HSM | Solana Seed Vault / MWA | Provenance |".into(),
@@ -2783,5 +2778,66 @@ mod tests {
         assert!(!over.fits);
         assert!(over.prompt.is_none());
         assert!(over.shortfall_tokens > 0);
+    }
+
+    #[test]
+    fn declarative_ui_widgets_27_synced_with_grammar_and_prompt_excludes_grid() {
+        assert_eq!(DECLARATIVE_UI_WIDGETS.len(), 27);
+        assert!(!DECLARATIVE_UI_WIDGETS.contains(&"Grid"));
+        assert!(DECLARATIVE_UI_WIDGETS.contains(&"SuggestionChips"));
+        assert!(DECLARATIVE_UI_WIDGETS.contains(&"KanbanBoard"));
+        assert!(DECLARATIVE_UI_WIDGETS.contains(&"FlashcardDeck"));
+
+        // Mechanical parity check against crates/selfware-mobile/src/grammar.rs::ALLOWED_UI_NODE_TYPES.
+        let grammar_src = include_str!("../../crates/selfware-mobile/src/grammar.rs");
+        let start = grammar_src
+            .find("pub const ALLOWED_UI_NODE_TYPES")
+            .expect("ALLOWED_UI_NODE_TYPES declaration in grammar.rs");
+        let after_eq = &grammar_src[start..];
+        let bracket_open = after_eq.find("= &[").expect("slice opening") + 4;
+        let bracket_close = after_eq[bracket_open..].find("];").expect("slice closing");
+        let block = &after_eq[bracket_open..bracket_open + bracket_close];
+        let grammar_widgets: Vec<&str> = block
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.trim().trim_end_matches(',');
+                if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+                    Some(&trimmed[1..trimmed.len() - 1])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            grammar_widgets.as_slice(),
+            DECLARATIVE_UI_WIDGETS,
+            "DECLARATIVE_UI_WIDGETS must match grammar.rs::ALLOWED_UI_NODE_TYPES 1:1"
+        );
+
+        let fleet = default_mobile_fleet();
+        let single_rendered =
+            render_mobile_agent_prompt(&fleet, &["solana_seeker".to_string()], Some(2048)).unwrap();
+        assert!(
+            single_rendered.fits && single_rendered.measured_tokens < 2048,
+            "/mobile prompt solana_seeker must fit <2048 tokens, got {}",
+            single_rendered.measured_tokens
+        );
+
+        let rendered = render_mobile_agent_prompt(&fleet, &[], None).unwrap();
+        assert!(rendered.fits);
+        let text = rendered.prompt.as_deref().unwrap();
+        assert!(text.contains("27 Native 120 Hz Widgets"));
+        assert!(!text.contains("25 Native"));
+        let widget_line = text
+            .lines()
+            .find(|ln| ln.contains("Native 120 Hz Widgets"))
+            .expect("widget line present");
+        assert!(!widget_line.contains("Grid"));
+        for &w in DECLARATIVE_UI_WIDGETS {
+            assert!(
+                widget_line.contains(w),
+                "widget '{w}' missing from mobile prompt widget line"
+            );
+        }
     }
 }

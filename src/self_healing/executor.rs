@@ -1,8 +1,7 @@
-use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
@@ -59,6 +58,8 @@ struct RetryState {
     /// Timestamp of first attempt
     first_attempt_at: u64,
 }
+
+const MAX_TRACKED_RETRY_PATTERNS: usize = 1024;
 
 /// Structured outcome of a single executor recovery action.
 #[derive(Debug, Clone)]
@@ -128,7 +129,10 @@ impl RecoveryExecutor {
     where
         F: Fn(&str) -> Result<(), String> + Send + Sync + 'static,
     {
-        *self.fallback_handler.write() = Some(Arc::new(handler));
+        *self
+            .fallback_handler
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(handler));
     }
 
     /// Builder: attach a handler that performs [`RecoveryAction::ClearCache`] eviction.
@@ -145,7 +149,10 @@ impl RecoveryExecutor {
     where
         F: Fn(&str) -> Result<usize, String> + Send + Sync + 'static,
     {
-        *self.cache_clear_handler.write() = Some(Arc::new(handler));
+        *self
+            .cache_clear_handler
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(handler));
     }
 
     /// Record final caller confirmation for a [`RecoveryExecution`] whose effect was deferred.
@@ -315,7 +322,7 @@ impl RecoveryExecutor {
         };
 
         {
-            let mut history = self.history.write();
+            let mut history = self.history.write().unwrap_or_else(|e| e.into_inner());
             history.push_back(execution.clone());
             while history.len() > 100 {
                 history.pop_front();
@@ -376,9 +383,14 @@ impl RecoveryExecutor {
                     return Err("fallback target cannot be empty".to_string());
                 }
 
-                let handler = self.fallback_handler.read().clone().ok_or_else(|| {
-                    format!("no fallback handler registered to switch to '{}'", target)
-                })?;
+                let handler = self
+                    .fallback_handler
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .ok_or_else(|| {
+                        format!("no fallback handler registered to switch to '{}'", target)
+                    })?;
 
                 info!("Recovery: activating fallback '{}'", target);
                 handler(target)?;
@@ -410,12 +422,17 @@ impl RecoveryExecutor {
 
                 // Never delete recovery checkpoints from StateManager during ClearCache:
                 // require a real cache-eviction handler instead of wiping checkpoints.
-                let handler = self.cache_clear_handler.read().clone().ok_or_else(|| {
-                    format!(
-                        "no cache-clear handler registered to clear cache scope '{}'",
-                        scope
-                    )
-                })?;
+                let handler = self
+                    .cache_clear_handler
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .ok_or_else(|| {
+                        format!(
+                            "no cache-clear handler registered to clear cache scope '{}'",
+                            scope
+                        )
+                    })?;
 
                 info!("Recovery: clearing cache (scope: {})", scope);
                 let evicted = handler(scope)?;
@@ -423,7 +440,10 @@ impl RecoveryExecutor {
 
                 // Also clear retry states so the next recovery starts fresh
                 {
-                    self.retry_states.write().clear();
+                    self.retry_states
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
                     debug!("Retry states cleared");
                 }
 
@@ -439,7 +459,10 @@ impl RecoveryExecutor {
                 manager.clear();
 
                 // Reset retry tracking
-                self.retry_states.write().clear();
+                self.retry_states
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
 
                 Ok(ActionOutcome::Applied)
             }
@@ -497,7 +520,16 @@ impl RecoveryExecutor {
 
         // Get or create retry state for this pattern
         let (attempt, actual_delay_ms) = {
-            let mut states = self.retry_states.write();
+            let mut states = self.retry_states.write().unwrap_or_else(|e| e.into_inner());
+            if !states.contains_key(&key) && states.len() >= MAX_TRACKED_RETRY_PATTERNS {
+                if let Some(oldest_key) = states
+                    .iter()
+                    .min_by_key(|(_, s)| s.first_attempt_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    states.remove(&oldest_key);
+                }
+            }
 
             let state = states.entry(key.clone()).or_insert_with(|| RetryState {
                 attempt_count: 0,
@@ -507,8 +539,9 @@ impl RecoveryExecutor {
 
             if state.attempt_count >= max_attempts {
                 let elapsed = now.saturating_sub(state.first_attempt_at);
-                // Clean up exhausted entry to prevent unbounded map growth
-                states.remove(&key);
+                // Keep `attempt_count` armed at `max_attempts` until an applied or
+                // caller-confirmed recovery resets retry state; removing on exhaustion
+                // would allow a rejected deferred escalation to loop back to attempt 1.
                 return Err(format!(
                     "Max retry attempts ({}) exhausted for pattern '{}' over {}s",
                     max_attempts, key, elapsed
@@ -567,13 +600,44 @@ impl RecoveryExecutor {
 
     /// Reset retry state for a specific pattern (e.g. after a successful operation).
     pub fn reset_retry_state(&self, pattern_key: &str) {
-        self.retry_states.write().remove(pattern_key);
+        self.retry_states
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(pattern_key);
+    }
+
+    /// Ensure `pattern_key` keeps a non-zero attempt count armed while a deferred
+    /// recovery is awaiting caller confirmation via `confirm_recovery_outcome`.
+    pub fn arm_deferred_attempt(&self, pattern_key: &str) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut states = self.retry_states.write().unwrap_or_else(|e| e.into_inner());
+        if !states.contains_key(pattern_key) && states.len() >= MAX_TRACKED_RETRY_PATTERNS {
+            if let Some(oldest_key) = states
+                .iter()
+                .min_by_key(|(_, s)| s.first_attempt_at)
+                .map(|(k, _)| k.clone())
+            {
+                states.remove(&oldest_key);
+            }
+        }
+        let state = states
+            .entry(pattern_key.to_string())
+            .or_insert_with(|| RetryState {
+                attempt_count: 0,
+                last_delay_ms: 0,
+                first_attempt_at: now,
+            });
+        state.attempt_count = state.attempt_count.max(1);
     }
 
     /// Get the current retry attempt count for a pattern.
     pub fn retry_attempt_count(&self, pattern_key: &str) -> u32 {
         self.retry_states
             .read()
+            .unwrap_or_else(|e| e.into_inner())
             .get(pattern_key)
             .map(|s| s.attempt_count)
             .unwrap_or(0)
@@ -592,7 +656,12 @@ impl RecoveryExecutor {
 
     /// Get history
     pub fn history(&self) -> Vec<RecoveryExecution> {
-        self.history.read().iter().cloned().collect()
+        self.history
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Get summary

@@ -195,15 +195,73 @@ test('private discovery dirs, directories, and multi-link hardlinks are blocked 
       assert.deepEqual(route.calls, [['abort', 'blockedbyclient']], dirName);
     }
 
-    // 3. Multi-link hardlink inside workspace is rejected on POSIX.
-    if (process.platform !== 'win32') {
-      const hardlink = path.join(workspace, 'hardlinked-secret.txt');
-      fs.linkSync(outside, hardlink);
-      const hardlinkUrl = pathToFileURL(hardlink).href;
-      assert.equal(isWorkspaceFileUrl(hardlinkUrl), false);
-      const route = fakeNavigationRoute(hardlinkUrl);
-      await enforceRequestPolicy(route);
-      assert.deepEqual(route.calls, [['abort', 'blockedbyclient']]);
+    // 3. Multi-link hardlinks inside workspace (aliasing outside files or private
+    //    discovery files) are rejected identically on POSIX and win32, abort routes,
+    //    and force assertAllowedPageState / handlers through resetPageToBlank.
+    const hardlinkOutside = path.join(workspace, 'hardlinked-outside.txt');
+    fs.linkSync(outside, hardlinkOutside);
+    const hardlinkClaude = path.join(workspace, 'hardlinked-claude.txt');
+    fs.linkSync(path.join(workspace, '.claude', 'secret.txt'), hardlinkClaude);
+    const okUrl = pathToFileURL(path.join(workspace, 'index.html')).href;
+
+    const origPlatformDesc = Object.getOwnPropertyDescriptor(process, 'platform');
+    try {
+      for (const simulatedPlatform of [process.platform, 'linux', 'win32']) {
+        Object.defineProperty(process, 'platform', {
+          ...origPlatformDesc,
+          value: simulatedPlatform,
+        });
+
+        // Sanity-check: single-link workspace file still passes under simulatedPlatform.
+        assert.equal(isWorkspaceFileUrl(okUrl), true, `okUrl under ${simulatedPlatform}`);
+
+        for (const hardlinkPath of [hardlinkOutside, hardlinkClaude]) {
+          const hardlinkUrl = pathToFileURL(hardlinkPath).href;
+          assert.equal(
+            isWorkspaceFileUrl(hardlinkUrl),
+            false,
+            `${hardlinkPath} must be refused under ${simulatedPlatform}`,
+          );
+          assert.throws(
+            () => validateUrl(hardlinkUrl),
+            /only inside the current workspace/,
+            `${hardlinkPath} validateUrl under ${simulatedPlatform}`,
+          );
+
+          const route = fakeNavigationRoute(hardlinkUrl);
+          await enforceRequestPolicy(route);
+          assert.deepEqual(
+            route.calls,
+            [['abort', 'blockedbyclient']],
+            `${hardlinkPath} route abort under ${simulatedPlatform}`,
+          );
+
+          // If a document or frame lands on a hard-linked file URL, guarded actions
+          // must fail closed and reset the page to about:blank.
+          let currentPageUrl = hardlinkUrl;
+          const gotoCalls = [];
+          const hardlinkPage = {
+            url: () => currentPageUrl,
+            frames: () => [{ url: () => currentPageUrl }],
+            async goto(target) {
+              gotoCalls.push(target);
+              currentPageUrl = target;
+              return { status: () => 200, ok: () => true };
+            },
+            async textContent() { return 'leaked'; },
+          };
+          _setTestPages([hardlinkPage], 0);
+          await assert.rejects(
+            () => handlers.text({ selector: 'body' }),
+            /Blocked page action on disallowed URL/,
+            `handlers.text must reject hardlink under ${simulatedPlatform}`,
+          );
+          assert.deepEqual(gotoCalls, ['about:blank']);
+          assert.equal(hardlinkPage.url(), 'about:blank');
+        }
+      }
+    } finally {
+      Object.defineProperty(process, 'platform', origPlatformDesc);
     }
   });
 });
@@ -313,5 +371,42 @@ test('assertAllowedPageState and content/JS/capture handlers enforce main + chil
     applyCommandWorkspaceRoot({ selfware_workspace_root: subWs });
     assert.equal(isWorkspaceFileUrl(okUrl), false, 'parent workspace file must be outside synced subws');
     assert.equal(isWorkspaceFileUrl(pathToFileURL(subFile).href), true);
+  });
+});
+
+test('handlers.screenshot and handlers.pdf reject empty 0-byte capture buffers', {
+  concurrency: false,
+}, async () => {
+  await withWorkspaceFixture(async ({ workspace }) => {
+    const okUrl = pathToFileURL(path.join(workspace, 'index.html')).href;
+    const emptyPage = {
+      url: () => okUrl,
+      frames: () => [{ url: () => okUrl }],
+      async screenshot() { return Buffer.alloc(0); },
+      async pdf() { return Buffer.alloc(0); },
+      locator() {
+        return {
+          screenshot: async () => Buffer.alloc(0),
+        };
+      },
+    };
+    _setTestPages([emptyPage], 0);
+
+    await assert.rejects(
+      () => handlers.screenshot({}),
+      /Screenshot capture produced empty 0-byte buffer/,
+    );
+    await assert.rejects(
+      () => handlers.screenshot({ selector: '#hero' }),
+      /Screenshot capture produced empty 0-byte buffer/,
+    );
+    await assert.rejects(
+      () => handlers.screenshot({ path: path.join(workspace, 'empty.png') }),
+      /Screenshot capture produced empty 0-byte buffer/,
+    );
+    await assert.rejects(
+      () => handlers.pdf({}),
+      /PDF capture produced empty 0-byte buffer/,
+    );
   });
 });

@@ -5,9 +5,98 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Once;
+use std::time::SystemTime;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+
+/// Default maximum daily `.jsonl` audit files retained in `audit/`.
+pub const DEFAULT_MAX_AUDIT_FILES: usize = 60;
+
+/// Default maximum cumulative byte budget (`64 MiB`) across `audit/*.jsonl`.
+pub const DEFAULT_MAX_AUDIT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+static AUDIT_PRUNED_ONCE: Once = Once::new();
+
+/// Prune oldest `.jsonl` files in `audit_dir` so file count stays `<= max_files`
+/// and cumulative bytes stay `<= max_total_bytes`, never deleting symlinks,
+/// non-`.jsonl` files, or `protect_file_name` (e.g. today's active `YYYY-MM-DD.jsonl`).
+///
+/// Returns `(removed_files, reclaimed_bytes)`.
+pub fn prune_audit_logs_dir(
+    audit_dir: &Path,
+    max_files: usize,
+    max_total_bytes: u64,
+    protect_file_name: Option<&str>,
+) -> (usize, u64) {
+    let Ok(read_dir) = std::fs::read_dir(audit_dir) else {
+        return (0, 0);
+    };
+
+    struct Candidate {
+        path: PathBuf,
+        name: String,
+        size: u64,
+        mtime: SystemTime,
+        protected: bool,
+    }
+
+    let mut items = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".jsonl") {
+            continue;
+        }
+        let size = meta.len();
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let protected = protect_file_name.is_some_and(|p| p == name);
+        let name = name.to_string();
+        total_bytes = total_bytes.saturating_add(size);
+        items.push(Candidate {
+            path,
+            name,
+            size,
+            mtime,
+            protected,
+        });
+    }
+
+    // Oldest first; tie-break lexicographically by filename (`YYYY-MM-DD.jsonl`).
+    items.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.name.cmp(&b.name)));
+
+    let mut remaining_files = items.len();
+    let mut removed_count = 0usize;
+    let mut reclaimed_bytes = 0u64;
+
+    for item in items {
+        if remaining_files <= max_files && total_bytes <= max_total_bytes {
+            break;
+        }
+        if item.protected {
+            continue;
+        }
+        if std::fs::remove_file(&item.path).is_ok() {
+            remaining_files = remaining_files.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(item.size);
+            removed_count += 1;
+            reclaimed_bytes = reclaimed_bytes.saturating_add(item.size);
+        }
+    }
+
+    (removed_count, reclaimed_bytes)
+}
 
 /// A single audit event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +159,17 @@ impl AuditLogger {
     pub fn new(session_id: &str) -> Option<Self> {
         let audit_dir = Self::audit_dir()?;
 
+        let prune_dir = audit_dir.clone();
+        AUDIT_PRUNED_ONCE.call_once(|| {
+            let today_file = format!("{}.jsonl", Utc::now().format("%Y-%m-%d"));
+            let _ = prune_audit_logs_dir(
+                &prune_dir,
+                DEFAULT_MAX_AUDIT_FILES,
+                DEFAULT_MAX_AUDIT_TOTAL_BYTES,
+                Some(&today_file),
+            );
+        });
+
         let (tx, rx) = mpsc::unbounded_channel();
 
         // Spawn background writer task
@@ -86,12 +186,19 @@ impl AuditLogger {
         })
     }
 
-    /// Get the audit directory path.
+    /// Get the default production audit directory path (`data_local_dir/selfware/audit`).
+    pub fn production_audit_dir() -> Option<PathBuf> {
+        dirs::data_local_dir().map(|d| d.join("selfware").join("audit"))
+    }
+
+    /// Get the audit directory path (isolated per-process temp dir under `#[cfg(test)]`
+    /// so test suites never pollute or bloat the user's real audit directory).
     fn audit_dir() -> Option<PathBuf> {
-        let dir = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("selfware")
-            .join("audit");
+        #[cfg(test)]
+        let dir = std::env::temp_dir().join(format!("selfware-test-audit-{}", std::process::id()));
+        #[cfg(not(test))]
+        let dir = Self::production_audit_dir()
+            .unwrap_or_else(|| PathBuf::from(".").join("selfware").join("audit"));
 
         if let Err(e) = std::fs::create_dir_all(&dir) {
             warn!("Failed to create audit directory {:?}: {}", dir, e);

@@ -823,3 +823,35 @@ fn tasks_pane_scroll_tracks_bottom_edge_so_up_moves_highlight_without_jumping() 
     assert_eq!(pane.nav.current.selected, bottom_sel - 1);
     assert_eq!(pane.nav.current.scroll, bottom_scroll);
 }
+
+#[test]
+fn tasks_pane_renders_log_read_error_instead_of_nothing_recorded_yet() {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let empty_inputs = TasksInputs {
+        now: now(),
+        ..Default::default()
+    };
+    let nav = Nav::default();
+    let mut view = build_view(&empty_inputs, &nav);
+    view.log_warning = Some("/tmp/events.jsonl: Is a directory".to_string());
+
+    let mut term = Terminal::new(TestBackend::new(90, 14)).unwrap();
+    term.draw(|f| render(f, f.area(), &view, None, None))
+        .unwrap();
+    let rendered: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        rendered.contains("error reading lifecycle log"),
+        "expected log error message, got: {rendered}"
+    );
+    assert!(
+        !rendered.contains("nothing recorded yet"),
+        "must not claim nothing recorded yet when log read failed: {rendered}"
+    );
+}

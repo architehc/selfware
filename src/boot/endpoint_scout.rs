@@ -215,8 +215,9 @@ pub struct ScoutedEndpoint {
     pub endpoint: String,
     /// Verified model ID served by this endpoint.
     pub model: String,
-    /// Context window reported by `/v1/models` (or `/props` `n_ctx`), an explicit
-    /// `context_hint`, or a matched model profile; `None` when unknown.
+    /// Live context window reported by `/v1/models` (`max_model_len`,
+    /// `context_length`, or `meta.n_ctx`) or `/props` `n_ctx`; `None` when the
+    /// endpoint did not report a live window.
     pub context_length: Option<usize>,
     /// Round-trip latency of the `/v1/models` probe in milliseconds.
     pub latency_ms: u64,
@@ -529,6 +530,26 @@ fn boot_endpoint_port(endpoint: &str) -> Option<u16> {
     url::Url::parse(endpoint.trim()).ok().and_then(|u| u.port())
 }
 
+/// Return `true` when two model identifiers match case-insensitively or resolve
+/// to the same canonical boot model spec (`verify_boot_server_ready` bar).
+pub(crate) fn boot_model_ids_agree(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    matches!(
+        (
+            crate::boot::model::find_boot_model_spec(a),
+            crate::boot::model::find_boot_model_spec(b),
+        ),
+        (Some(sa), Some(sb)) if sa.id == sb.id
+    )
+}
+
 /// Probe a single OpenAI-compatible `/v1/models` endpoint with a short timeout.
 /// Strictly rejects any endpoint advertising `"is_stub": true` / `"neural_inference": false`
 /// (`EngineKind::StubHarness`) so live tasks never failover onto the non-neural stub.
@@ -614,11 +635,20 @@ pub async fn probe_openai_endpoint(
     } else {
         preferred_model
             .and_then(|pref| {
-                models.iter().find(|m| {
-                    m.get("id")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|id| id.eq_ignore_ascii_case(pref))
-                })
+                models
+                    .iter()
+                    .find(|m| {
+                        m.get("id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|id| id.eq_ignore_ascii_case(pref))
+                    })
+                    .or_else(|| {
+                        models.iter().find(|m| {
+                            m.get("id")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|id| boot_model_ids_agree(id, pref))
+                        })
+                    })
             })
             .or_else(|| models.first())?
     };
@@ -640,58 +670,61 @@ pub async fn probe_openai_endpoint(
     let is_loopback = classify_endpoint_privacy_tier(endpoint) == PrivacyTier::SovereignLoopback;
     if is_loopback {
         let entry_has_llama_proof = crate::boot::model::has_llama_model_entry_proof(chosen_entry);
-        let entry_has_owner = chosen_entry
-            .get("owned_by")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty());
         let port = expected_url.port_or_known_default().unwrap_or(80);
-        let is_boot_port = is_boot_server_endpoint(endpoint);
 
         let mut health_verified = false;
         let mut health_has_llama_slots = false;
-        if is_boot_port || (!entry_has_llama_proof && !entry_has_owner && reported_ctx.is_none()) {
-            let mut health_url = expected_url.clone();
-            health_url.set_query(None);
-            health_url.set_fragment(None);
-            health_url.set_path("/health");
-            if let Ok(h_resp) = client
-                .get(health_url.as_str())
-                .timeout(timeout.min(Duration::from_millis(250)))
-                .send()
-                .await
-            {
-                if h_resp.status().is_success() {
-                    if let Ok(h_body) = h_resp.text().await {
-                        if crate::boot::model::is_stub_health_json(&h_body) {
+        let mut health_has_model = false;
+        let mut health_url = expected_url.clone();
+        health_url.set_query(None);
+        health_url.set_fragment(None);
+        health_url.set_path("/health");
+        if let Ok(h_resp) = client
+            .get(health_url.as_str())
+            .timeout(timeout.min(Duration::from_millis(250)))
+            .send()
+            .await
+        {
+            if h_resp.status().is_success() {
+                if let Ok(h_body) = h_resp.text().await {
+                    if crate::boot::model::is_stub_health_json(&h_body) {
+                        return None;
+                    }
+                    if let Ok(h_json) = serde_json::from_str::<serde_json::Value>(&h_body) {
+                        if crate::boot::model::is_stub_json_value(&h_json) {
                             return None;
                         }
-                        if crate::boot::model::is_llama_health_json(&h_body) {
-                            if let Ok(h_json) = serde_json::from_str::<serde_json::Value>(&h_body) {
-                                if crate::boot::model::has_llama_health_proof(&h_json) {
-                                    health_verified = true;
-                                    health_has_llama_slots =
-                                        h_json.get("slots_idle").and_then(|n| n.as_u64()).is_some()
-                                            || h_json
-                                                .get("slots_processing")
-                                                .and_then(|n| n.as_u64())
-                                                .is_some();
-                                }
-                            }
+                        let health_model = h_json
+                            .get("model")
+                            .and_then(|s| s.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if health_model.is_some_and(|hm| !boot_model_ids_agree(hm, &model_id)) {
+                            return None;
+                        }
+                        health_has_model = health_model.is_some();
+                        if crate::boot::model::is_llama_health_json(&h_body)
+                            && crate::boot::model::has_llama_health_proof(&h_json)
+                        {
+                            health_verified = true;
+                            health_has_llama_slots =
+                                h_json.get("slots_idle").and_then(|n| n.as_u64()).is_some()
+                                    || h_json
+                                        .get("slots_processing")
+                                        .and_then(|n| n.as_u64())
+                                        .is_some();
                         }
                     }
                 }
             }
         }
 
-        if is_boot_port {
-            if !entry_has_llama_proof && !health_verified {
-                return None;
-            }
-        } else if !entry_has_llama_proof
-            && !entry_has_owner
-            && reported_ctx.is_none()
-            && !health_verified
-        {
+        let ownership_verified = if health_has_model {
+            entry_has_llama_proof || health_verified
+        } else {
+            entry_has_llama_proof
+        };
+        if !ownership_verified {
             return None;
         }
 
@@ -700,9 +733,8 @@ pub async fn probe_openai_endpoint(
         }
     }
 
-    let context_length = reported_ctx
-        .or(context_hint)
-        .or_else(|| crate::config::match_profile(&model_id).and_then(|p| p.context_length));
+    let _ = context_hint;
+    let context_length = reported_ctx;
 
     Some(ScoutedEndpoint {
         provider: provider.to_string(),
@@ -711,6 +743,32 @@ pub async fn probe_openai_endpoint(
         context_length,
         latency_ms,
         profile_name,
+    })
+}
+
+/// Canonical OpenAI/FunctionGemma tool declaration for `select_endpoint`, shared
+/// between endpoint scouting and [`crate::boot::chat::functiongemma_desktop_tools_json`].
+pub fn select_endpoint_tool_declaration_json() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "select_endpoint",
+            "description": "Select the best verified live LLM endpoint from the candidate list by its zero-based index.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "candidate_index": {
+                        "type": "integer",
+                        "description": "Zero-based index of the chosen verified endpoint candidate."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Brief one-sentence reason for selecting this endpoint."
+                    }
+                },
+                "required": ["candidate_index"]
+            }
+        }
     })
 }
 
@@ -763,29 +821,7 @@ pub fn build_functiongemma_scout_prompt(
         candidates.len().saturating_sub(1)
     );
 
-    let tools = serde_json::json!([
-        {
-            "type": "function",
-            "function": {
-                "name": "select_endpoint",
-                "description": "Select the best verified live LLM endpoint from the candidate list by its zero-based index.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "candidate_index": {
-                            "type": "integer",
-                            "description": "Zero-based index of the chosen verified endpoint candidate."
-                        },
-                        "reason": {
-                            "type": "string",
-                            "description": "Brief one-sentence reason for selecting this endpoint."
-                        }
-                    },
-                    "required": ["candidate_index"]
-                }
-            }
-        }
-    ]);
+    let tools = serde_json::json!([select_endpoint_tool_declaration_json()]);
 
     let mut body = serde_json::json!({
         "model": SERVER_ALIAS,
@@ -1659,7 +1695,7 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 2048];
                     let _ = stream.read(&mut buf).await;
-                    let body = r#"{"data":[{"id":"qwen3.8-27b","max_model_len":524288}]}"#;
+                    let body = r#"{"data":[{"id":"qwen3.8-27b","owned_by":"llamacpp","max_model_len":524288}]}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -2113,7 +2149,7 @@ mod tests {
                         let mut buf = [0u8; 2048];
                         let _ = stream.read(&mut buf).await;
                         let body = format!(
-                            r#"{{"data":[{{"id":"{model_id}","max_model_len":{max_len}}}]}}"#
+                            r#"{{"data":[{{"id":"{model_id}","owned_by":"llamacpp","max_model_len":{max_len}}}]}}"#
                         );
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2535,5 +2571,166 @@ mod tests {
         assert!(user_text.contains("context_length=unknown"), "{user_text}");
         assert!(!user_text.contains("262144"), "{user_text}");
         assert!(!user_text.contains("32768"), "{user_text}");
+
+        // 3. Meta-only, max_model_len-only, or arbitrary `owned_by` local rows without
+        //    llama/native ownership or `/health` proof must also be rejected.
+        for bad_models_body in [
+            r#"{"data":[{"id":"boot-assistant","meta":{"n_ctx":32768,"n_ctx_train":32768}}]}"#,
+            r#"{"data":[{"id":"qwen3-8b","max_model_len":65536}]}"#,
+            r#"{"data":[{"id":"qwen3-8b","owned_by":"custom-gateway","max_model_len":65536}]}"#,
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body_owned = bad_models_body.to_string();
+            tokio::spawn(async move {
+                for _ in 0..4 {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.starts_with("GET /v1/models") {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body_owned.len(),
+                            body_owned
+                        )
+                    } else {
+                        let h = r#"{"status":"ok"}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            h.len(),
+                            h
+                        )
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            assert!(
+                probe_openai_endpoint(
+                    &format!("http://{addr}/v1"),
+                    "Local Unproven",
+                    None,
+                    None,
+                    Some(32_768),
+                    None,
+                    Duration::from_secs(1),
+                )
+                .await
+                .is_none(),
+                "unproven loopback row must be rejected: {bad_models_body}"
+            );
+        }
+
+        // 4. Profiled ids (`boot-assistant`, `functiongemma-270m-it`) with explicit `context_hint`
+        //    and missing `/props` MUST keep `context_length == None` instead of falling back to 32768.
+        for profiled_id in ["boot-assistant", "functiongemma-270m-it"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let id_owned = profiled_id.to_string();
+            tokio::spawn(async move {
+                for _ in 0..4 {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.starts_with("GET /v1/models") {
+                        let body = format!(
+                            r#"{{"data":[{{"id":"{id_owned}","owned_by":"llamacpp","meta":{{"n_ctx_train":32768}}}}]}}"#
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            let scouted_profiled = probe_openai_endpoint(
+                &format!("http://{addr}/v1"),
+                "Bundled FunctionGemma",
+                None,
+                Some(profiled_id),
+                Some(FUNCTIONGEMMA_CTX_32K),
+                None,
+                Duration::from_secs(1),
+            )
+            .await
+            .expect("owned row should pass reachability");
+            assert_eq!(
+                scouted_profiled.context_length, None,
+                "profiled `{profiled_id}` without live window must not store hint/profile 32768"
+            );
+        }
+
+        // 5. Disagreeing non-empty `health.model` on loopback MUST reject the probe even
+        //    when the `/v1/models` row carries `owned_by: "llamacpp"` or `"selfware-rust-native"`.
+        for (models_body, health_body) in [
+            (
+                r#"{"data":[{"id":"boot-assistant","owned_by":"llamacpp"}]}"#,
+                r#"{"status":"ok","slots_idle":1,"model":"other"}"#,
+            ),
+            (
+                r#"{"data":[{"id":"boot-assistant","owned_by":"selfware-rust-native"}]}"#,
+                r#"{"status":"ok","engine":"selfware-rust-native","neural_inference":true,"model":"other"}"#,
+            ),
+            (
+                r#"{"data":[{"id":"boot-assistant","owned_by":"llamacpp"}]}"#,
+                r#"{"status":"ok","model":"other"}"#,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let m_owned = models_body.to_string();
+            let h_owned = health_body.to_string();
+            tokio::spawn(async move {
+                for _ in 0..4 {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.starts_with("GET /v1/models") {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            m_owned.len(),
+                            m_owned
+                        )
+                    } else if req.starts_with("GET /health") {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            h_owned.len(),
+                            h_owned
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            assert!(
+                probe_openai_endpoint(
+                    &format!("http://{addr}/v1"),
+                    "Loopback Disagreement",
+                    None,
+                    Some("boot-assistant"),
+                    None,
+                    None,
+                    Duration::from_secs(1),
+                )
+                .await
+                .is_none(),
+                "loopback probe must reject disagreeing health.model ({health_body}) even with owned_by ({models_body})"
+            );
+        }
     }
 }

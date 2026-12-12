@@ -1359,6 +1359,24 @@ fn extract_served_models(json: &serde_json::Value) -> Vec<String> {
     Vec::new()
 }
 
+fn local_health_model_agrees(health_model: &str, served: &str) -> bool {
+    let hm = health_model.trim();
+    let srv = served.trim();
+    if hm.is_empty() || srv.is_empty() {
+        return false;
+    }
+    if hm.eq_ignore_ascii_case(srv) {
+        return true;
+    }
+    matches!(
+        (
+            model::find_boot_model_spec(hm),
+            model::find_boot_model_spec(srv),
+        ),
+        (Some(a), Some(b)) if a.id == b.id
+    )
+}
+
 enum LocalHealthHint {
     Stub,
     UnverifiedNative(String),
@@ -1372,7 +1390,7 @@ async fn probe_local_health_hint(
     client: &reqwest::Client,
     parsed_endpoint: &url::Url,
     timeout: Duration,
-) -> LocalHealthHint {
+) -> (LocalHealthHint, Option<String>) {
     let mut health_url = parsed_endpoint.clone();
     health_url.set_query(None);
     health_url.set_fragment(None);
@@ -1385,19 +1403,25 @@ async fn probe_local_health_hint(
         .send()
         .await
     else {
-        return LocalHealthHint::None;
+        return (LocalHealthHint::None, None);
     };
     if !resp.status().is_success() {
-        return LocalHealthHint::None;
+        return (LocalHealthHint::None, None);
     }
     let Ok(body) = resp.text().await else {
-        return LocalHealthHint::None;
+        return (LocalHealthHint::None, None);
     };
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) else {
-        return LocalHealthHint::None;
+        return (LocalHealthHint::None, None);
     };
+    let health_model = json
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     if model::is_stub_json_value(&json) {
-        return LocalHealthHint::Stub;
+        return (LocalHealthHint::Stub, health_model);
     }
     if json
         .get("engine")
@@ -1405,28 +1429,30 @@ async fn probe_local_health_hint(
         .is_some_and(|e| e.eq_ignore_ascii_case(crate::engine::native_server::NATIVE_ENGINE_LABEL))
     {
         if model::is_llama_health_json(&body) && model::is_native_engine_health(&json) {
-            let model_label = json
-                .get("model")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .trim();
-            return LocalHealthHint::NativeRust(format!(
-                "{} ({model_label})",
-                crate::engine::native_server::NATIVE_ENGINE_LABEL
-            ));
+            let model_label = health_model.as_deref().unwrap_or("unknown");
+            return (
+                LocalHealthHint::NativeRust(format!(
+                    "{} ({model_label})",
+                    crate::engine::native_server::NATIVE_ENGINE_LABEL
+                )),
+                health_model,
+            );
         }
-        return LocalHealthHint::UnverifiedNative(
-            "Local `/health` advertised `selfware-rust-native` without `status: \"ok\"`, `neural_inference: true`, and a non-empty `model`."
-                .to_string(),
+        return (
+            LocalHealthHint::UnverifiedNative(
+                "Local `/health` advertised `selfware-rust-native` without `status: \"ok\"`, `neural_inference: true`, and a non-empty `model`."
+                    .to_string(),
+            ),
+            health_model,
         );
     }
     if model::is_llama_health_json(&body) && model::has_llama_health_proof(&json) {
-        return LocalHealthHint::LlamaCpp;
+        return (LocalHealthHint::LlamaCpp, health_model);
     }
     if model::is_llama_health_json(&body) {
-        return LocalHealthHint::BareStatusOk;
+        return (LocalHealthHint::BareStatusOk, health_model);
     }
-    LocalHealthHint::None
+    (LocalHealthHint::None, health_model)
 }
 
 /// Probe an OpenAI-compatible endpoint (`GET <endpoint>/models`, plus `/health`
@@ -1459,6 +1485,22 @@ pub async fn diagnose_endpoint_live(
                 .to_string(),
             remediation: Some(
                 "Remove embedded credentials from `endpoint` and set `SELFWARE_API_KEY` or run `selfware config set-key`."
+                    .to_string(),
+            ),
+        };
+    }
+
+    if crate::safety::functiongemma_guardrail::check_ssrf_metadata_url(trimmed).is_some() {
+        return EndpointDiagnostic {
+            endpoint: safe_endpoint,
+            reachable: false,
+            failure_class: EndpointFailureClass::Unknown,
+            http_status: None,
+            served_models: Vec::new(),
+            latency_ms: None,
+            detail: "Refused to probe link-local, metadata, or zone-ID SSRF endpoint.".to_string(),
+            remediation: Some(
+                "Target only legitimate local loopback, private LAN inference, or HTTPS endpoints."
                     .to_string(),
             ),
         };
@@ -1813,6 +1855,8 @@ pub async fn diagnose_endpoint_live(
 
             let served_models = extract_served_models(&json);
             let mut engine_suffix = String::new();
+            let mut local_health_verified = false;
+            let mut local_health_model: Option<String> = None;
             if is_local {
                 let is_boot_port = parsed
                     .port_or_known_default()
@@ -1821,7 +1865,9 @@ pub async fn diagnose_endpoint_live(
                     .get("data")
                     .and_then(|d| d.as_array())
                     .is_some_and(|arr| arr.iter().any(model::has_llama_model_entry_proof));
-                match probe_local_health_hint(&client, &parsed, timeout).await {
+                let (hint, hm) = probe_local_health_hint(&client, &parsed, timeout).await;
+                local_health_model = hm;
+                match hint {
                     LocalHealthHint::Stub => {
                         return EndpointDiagnostic {
                             endpoint: safe_endpoint,
@@ -1854,9 +1900,14 @@ pub async fn diagnose_endpoint_live(
                         };
                     }
                     LocalHealthHint::NativeRust(label) => {
+                        local_health_verified = local_health_model.is_some();
                         engine_suffix = format!(" [engine: {label}]");
                     }
                     LocalHealthHint::LlamaCpp => {
+                        // Slot telemetry without `health.model` does not prove neural ownership
+                        // for an unowned `/v1/models` row; require `has_llama_model_entry_proof`
+                        // downstream whenever `health.model` is absent.
+                        local_health_verified = local_health_model.is_some();
                         engine_suffix = " [engine: llama-server]".to_string();
                     }
                     LocalHealthHint::BareStatusOk | LocalHealthHint::None => {
@@ -1868,7 +1919,7 @@ pub async fn diagnose_endpoint_live(
                                 http_status: Some(status),
                                 served_models,
                                 latency_ms,
-                                detail: "Loopback boot port lacked verified `/health` slot/native telemetry and `/v1/models` engine metadata."
+                                detail: "Loopback boot port lacked verified `/health` slot/native telemetry and `/v1/models` engine ownership."
                                     .to_string(),
                                 remediation: Some(
                                     "Ensure a real `selfware-rust-native` or `llama-server` engine owns this boot port (`selfware boot --check`)."
@@ -1906,6 +1957,186 @@ pub async fn diagnose_endpoint_live(
                             "Set `model` in selfware.toml to one of the served models ({available_str}) or run `selfware boot`."
                         )),
                     };
+                }
+                if is_local {
+                    if let Some(ref hm) = local_health_model {
+                        let health_agrees = json
+                            .get("data")
+                            .and_then(|d| d.as_array())
+                            .is_some_and(|arr| {
+                                arr.iter().any(|item| {
+                                    !model::is_stub_json_value(item)
+                                        && item
+                                            .get("id")
+                                            .and_then(|s| s.as_str())
+                                            .map(str::trim)
+                                            .is_some_and(|id| {
+                                                model_id_matches(expected, id)
+                                                    && local_health_model_agrees(hm, id)
+                                            })
+                                })
+                            });
+                        if !health_agrees {
+                            let available_str = served_models
+                                .iter()
+                                .take(8)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            return EndpointDiagnostic {
+                                endpoint: safe_endpoint,
+                                reachable: true,
+                                failure_class: EndpointFailureClass::ModelMismatch,
+                                http_status: Some(status),
+                                served_models,
+                                latency_ms,
+                                detail: format!(
+                                    "Loopback `/health` reported model `{hm}`{engine_suffix}, which disagrees with expected model `{expected}` / `/v1/models` ({available_str})."
+                                ),
+                                remediation: Some(format!(
+                                    "Restart the local engine for `{expected}` (`selfware boot --auto`) or align `model` in selfware.toml."
+                                )),
+                            };
+                        }
+                    }
+                    if !local_health_verified {
+                        let matching_entry_has_proof = json
+                            .get("data")
+                            .and_then(|d| d.as_array())
+                            .is_some_and(|arr| {
+                                arr.iter().any(|item| {
+                                    item.get("id")
+                                        .and_then(|s| s.as_str())
+                                        .map(str::trim)
+                                        .is_some_and(|id| {
+                                            model_id_matches(expected, id)
+                                                && local_health_model
+                                                    .as_deref()
+                                                    .is_none_or(|hm| local_health_model_agrees(hm, id))
+                                        })
+                                        && model::has_llama_model_entry_proof(item)
+                                })
+                            });
+                        if !matching_entry_has_proof {
+                            return EndpointDiagnostic {
+                                endpoint: safe_endpoint,
+                                reachable: true,
+                                failure_class: EndpointFailureClass::Unknown,
+                                http_status: Some(status),
+                                served_models,
+                                latency_ms,
+                                detail: format!(
+                                    "Loopback endpoint served `{expected}` without verified `/health` slot/native telemetry or `/v1/models` engine ownership."
+                                ),
+                                remediation: Some(
+                                    "Ensure a real `selfware-rust-native` or `llama-server` engine owns this loopback port (`selfware boot --check`)."
+                                        .to_string(),
+                                ),
+                            };
+                        }
+                    }
+                }
+            } else {
+                if served_models.is_empty() {
+                    let has_data_array = json.get("data").and_then(|d| d.as_array()).is_some();
+                    let detail = if has_data_array {
+                        format!(
+                            "Endpoint is reachable{engine_suffix}, but `/v1/models` returned an empty model catalog (`data: []`)."
+                        )
+                    } else {
+                        format!(
+                            "Endpoint is reachable{engine_suffix}, but `/v1/models` did not return an OpenAI `data` model catalog."
+                        )
+                    };
+                    return EndpointDiagnostic {
+                        endpoint: safe_endpoint,
+                        reachable: true,
+                        failure_class: EndpointFailureClass::ModelMismatch,
+                        http_status: Some(status),
+                        served_models,
+                        latency_ms,
+                        detail,
+                        remediation: Some(
+                            "Verify the endpoint serves a non-empty OpenAI `/v1/models` catalog or run `selfware boot --auto`."
+                                .to_string(),
+                        ),
+                    };
+                }
+                if is_local {
+                    if let Some(ref hm) = local_health_model {
+                        let health_agrees = json
+                            .get("data")
+                            .and_then(|d| d.as_array())
+                            .is_some_and(|arr| {
+                                arr.iter().any(|item| {
+                                    !model::is_stub_json_value(item)
+                                        && item
+                                            .get("id")
+                                            .and_then(|s| s.as_str())
+                                            .map(str::trim)
+                                            .is_some_and(|id| local_health_model_agrees(hm, id))
+                                })
+                            });
+                        if !health_agrees {
+                            let available_str = served_models
+                                .iter()
+                                .take(8)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            return EndpointDiagnostic {
+                                endpoint: safe_endpoint,
+                                reachable: true,
+                                failure_class: EndpointFailureClass::ModelMismatch,
+                                http_status: Some(status),
+                                served_models,
+                                latency_ms,
+                                detail: format!(
+                                    "Loopback `/health` reported model `{hm}`{engine_suffix}, which disagrees with `/v1/models` ({available_str})."
+                                ),
+                                remediation: Some(
+                                    "Ensure `/health` and `/v1/models` belong to the same local neural server (`selfware boot --check`)."
+                                        .to_string(),
+                                ),
+                            };
+                        }
+                    }
+                    if !local_health_verified {
+                        let models_have_llama_proof = json
+                            .get("data")
+                            .and_then(|d| d.as_array())
+                            .is_some_and(|arr| {
+                                arr.iter().any(|item| {
+                                    model::has_llama_model_entry_proof(item)
+                                        && item
+                                            .get("id")
+                                            .and_then(|s| s.as_str())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .is_some_and(|id| {
+                                                local_health_model
+                                                    .as_deref()
+                                                    .is_none_or(|hm| local_health_model_agrees(hm, id))
+                                            })
+                                })
+                            });
+                        if !models_have_llama_proof {
+                            return EndpointDiagnostic {
+                                endpoint: safe_endpoint,
+                                reachable: true,
+                                failure_class: EndpointFailureClass::Unknown,
+                                http_status: Some(status),
+                                served_models,
+                                latency_ms,
+                                detail: "Loopback endpoint lacked verified `/health` slot/native telemetry and `/v1/models` engine ownership."
+                                    .to_string(),
+                                remediation: Some(
+                                    "Ensure a real `selfware-rust-native` or `llama-server` engine owns this loopback port (`selfware boot --check`)."
+                                        .to_string(),
+                                ),
+                            };
+                        }
+                    }
                 }
             }
 

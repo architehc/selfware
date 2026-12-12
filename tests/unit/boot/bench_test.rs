@@ -97,6 +97,8 @@ async fn bootstrap_benchmark_skips_live_axes_honestly_when_gguf_missing() {
         include_live_functiongemma: true,
         include_perf_matrix: true,
         boot_dir: empty_boot.path().to_path_buf(),
+        model_path: None,
+        kv_precision: None,
     };
 
     let report = run_bootstrap_benchmark(config).await;
@@ -146,4 +148,82 @@ async fn bootstrap_benchmark_skips_live_axes_honestly_when_gguf_missing() {
     assert!(rendered.contains("[Axis 3: SKIPPED]"));
     assert!(rendered.contains("[Axis 4: SKIPPED]"));
     assert!(rendered.contains("Evidence-Backed Recommendations:"));
+
+    // Skipped optional axes pass the CLI gate, whereas Fail or Partial on Axis 3 or Axis 4 fails closed.
+    ensure_bootstrap_bench_passed(&report).expect("Skipped Axis 3/4 should still pass CLI gate");
+
+    for (axis3, axis4) in [
+        (AxisStatus::Fail, AxisStatus::Skipped),
+        (AxisStatus::Partial, AxisStatus::Pass),
+        (AxisStatus::Pass, AxisStatus::Fail),
+        (AxisStatus::Pass, AxisStatus::Partial),
+    ] {
+        let mut degraded = report.clone();
+        degraded.axis3_functiongemma_status = axis3;
+        degraded.axis4_perf_status = axis4;
+        degraded.all_run_axes_passed = false;
+        let err = ensure_bootstrap_bench_passed(&degraded)
+            .expect_err("Axis 3 or Axis 4 Fail/Partial must exit non-zero");
+        assert!(err.to_string().contains("boot --bench"), "{err}");
+    }
+}
+
+#[test]
+fn axis3_status_and_cli_gate_require_full_required_tool_routing_and_scout_pass() {
+    // 7/8 auto + 8/8 required + 8/8 zero-fabrication + 3/3 scout -> Pass!
+    assert_eq!(compute_axis3_status(7, 8, 8, 8, 8, 3, 3), AxisStatus::Pass);
+
+    // Any required_tool_routing miss or scout miss must downgrade Axis 3 to Partial
+    // and cause `ensure_bootstrap_bench_passed` to return `Err` (G9-3).
+    for (auto_ok, req_ok, req_total, zf_ok, scout_ok, scout_total) in [
+        (7, 7, 8, 8, 3, 3),
+        (8, 0, 8, 8, 3, 3),
+        (7, 8, 8, 8, 2, 3),
+        (8, 8, 8, 8, 0, 3),
+    ] {
+        let axis3_status =
+            compute_axis3_status(auto_ok, 8, req_ok, req_total, zf_ok, scout_ok, scout_total);
+        assert_eq!(
+            axis3_status,
+            AxisStatus::Partial,
+            "Axis 3 must not Pass when required={req_ok}/{req_total} or scout={scout_ok}/{scout_total}"
+        );
+
+        let report = BootstrapBenchReport {
+            host_summary: "test-host".to_string(),
+            host_backend: "cpu-simd".to_string(),
+            axis1_hardware_status: AxisStatus::Pass,
+            axis1_passed: 12,
+            axis1_total: 12,
+            hardware_matrix: Vec::new(),
+            axis2_chaos_status: AxisStatus::Pass,
+            axis2_passed: 16,
+            axis2_total: 16,
+            env_chaos: Vec::new(),
+            axis3_functiongemma_status: axis3_status,
+            axis3_note: "axis3 gate test".to_string(),
+            tool_routing_passed: auto_ok,
+            tool_routing_total: 8,
+            required_tool_routing_passed: req_ok,
+            required_tool_routing_total: req_total,
+            zero_fabrication_passed: zf_ok,
+            scout_passed: scout_ok,
+            scout_total,
+            functiongemma_prompts: Vec::new(),
+            required_functiongemma_prompts: Vec::new(),
+            scout_cases: Vec::new(),
+            axis4_perf_status: AxisStatus::Skipped,
+            axis4_note: "skipped".to_string(),
+            perf_matrix: Vec::new(),
+            metal_q4_kv_savings_ratio: None,
+            cpu_q4_kv_savings_ratio: None,
+            recommendations: Vec::new(),
+            total_elapsed_ms: 5,
+            all_run_axes_passed: axis3_status == AxisStatus::Pass,
+        };
+        assert!(
+            ensure_bootstrap_bench_passed(&report).is_err(),
+            "ensure_bootstrap_bench_passed must fail when required={req_ok}/{req_total}, scout={scout_ok}/{scout_total}"
+        );
+    }
 }

@@ -776,72 +776,159 @@ def recompute_profile_achievements(
     return profile
 
 
+_POISONED_PROFILE_ROOTS: Dict[Path, str] = {}
+_CANONICAL_PROFILE_KEYS = (
+    "schema_version",
+    "xp",
+    "level",
+    "best_streak",
+    "bosses_slain",
+    "drills_completed",
+    "citations_inspected",
+    "achievements",
+)
+
+
+def _poisoned_default_profile(canon: Optional[Path], reason: str) -> Dict[str, Any]:
+    prof = default_arena_profile()
+    prof["load_error"] = reason
+    if canon is not None:
+        _POISONED_PROFILE_ROOTS[canon] = reason
+    return prof
+
+
+def _clean_default_profile(canon: Optional[Path]) -> Dict[str, Any]:
+    prof = default_arena_profile()
+    prof["load_error"] = None
+    if canon is not None:
+        _POISONED_PROFILE_ROOTS.pop(canon, None)
+    return prof
+
+
 def load_arena_profile(workspace_root: Path) -> Dict[str, Any]:
-    """Load `.selfware/phi/arena_profile.json` with symlink, hardlink, and size guards."""
+    """Load `.selfware/phi/arena_profile.json` distinguishing genuine NotFound from symlink/read/JSON errors."""
+    if not os.path.lexists(workspace_root):
+        return _poisoned_default_profile(None, "workspace_root_not_found")
     try:
         canon = workspace_root.resolve(strict=True)
-    except Exception:
-        return default_arena_profile()
+    except Exception as exc:
+        return _poisoned_default_profile(None, f"workspace_root_invalid:{type(exc).__name__}")
 
     curr = canon
     for part in (".selfware", "phi"):
         curr = curr / part
+        if not os.path.lexists(curr):
+            return _clean_default_profile(canon)
         try:
             st = os.lstat(curr)
-        except OSError:
-            return default_arena_profile()
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            return default_arena_profile()
+        except FileNotFoundError:
+            if os.path.lexists(curr):
+                return _poisoned_default_profile(canon, f"symlink_{part}")
+            return _clean_default_profile(canon)
+        except OSError as exc:
+            return _poisoned_default_profile(canon, f"stat_error_{part}:{exc.errno or 'io'}")
+        if stat.S_ISLNK(st.st_mode):
+            return _poisoned_default_profile(canon, f"symlink_{part}")
+        if not stat.S_ISDIR(st.st_mode):
+            return _poisoned_default_profile(canon, f"not_directory_{part}")
 
     target = curr / "arena_profile.json"
+    if not os.path.lexists(target):
+        return _clean_default_profile(canon)
+    try:
+        target_lstat = os.lstat(target)
+    except FileNotFoundError:
+        if os.path.lexists(target):
+            return _poisoned_default_profile(canon, "symlink_arena_profile")
+        return _clean_default_profile(canon)
+    except OSError as exc:
+        return _poisoned_default_profile(canon, f"stat_error_arena_profile:{exc.errno or 'io'}")
+
+    if stat.S_ISLNK(target_lstat.st_mode):
+        return _poisoned_default_profile(canon, "symlink_arena_profile")
+    if not stat.S_ISREG(target_lstat.st_mode):
+        return _poisoned_default_profile(canon, "non_regular_arena_profile")
+    if target_lstat.st_nlink != 1:
+        return _poisoned_default_profile(canon, "hardlink_arena_profile")
+    if target_lstat.st_size > MAX_PROFILE_BYTES:
+        return _poisoned_default_profile(canon, "oversized_arena_profile")
+
     open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(target, open_flags)
-    except OSError:
-        return default_arena_profile()
+    except FileNotFoundError:
+        if os.path.lexists(target):
+            return _poisoned_default_profile(canon, "symlink_arena_profile")
+        return _clean_default_profile(canon)
+    except OSError as exc:
+        return _poisoned_default_profile(canon, f"open_error_arena_profile:{exc.errno or 'io'}")
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_PROFILE_BYTES:
-            return default_arena_profile()
+            return _poisoned_default_profile(canon, "invalid_descriptor_arena_profile")
         raw = os.read(fd, MAX_PROFILE_BYTES + 1)
         if len(raw) > MAX_PROFILE_BYTES:
-            return default_arena_profile()
+            return _poisoned_default_profile(canon, "oversized_arena_profile")
         parsed = json.loads(raw.decode("utf-8"))
         if not isinstance(parsed, dict) or parsed.get("schema_version") != 1:
-            return default_arena_profile()
+            return _poisoned_default_profile(canon, "invalid_schema_arena_profile")
         base = default_arena_profile()
         for int_key in ("xp", "level", "bosses_slain", "drills_completed", "citations_inspected"):
             coerced = _coerce_nonneg_int(parsed.get(int_key, _MISSING), default=base[int_key])
             if coerced is None:
-                return default_arena_profile()
+                return _poisoned_default_profile(canon, f"invalid_field:{int_key}")
             base[int_key] = coerced
         streak_val = _coerce_positive_streak(parsed.get("best_streak", _MISSING), default=1.0)
         if streak_val is None:
-            return default_arena_profile()
+            return _poisoned_default_profile(canon, "invalid_field:best_streak")
         base["best_streak"] = round(streak_val, 2)
         if "achievements" in parsed:
             ach = parsed.get("achievements")
             if not isinstance(ach, list) or any(not isinstance(item, str) for item in ach):
-                return default_arena_profile()
+                return _poisoned_default_profile(canon, "invalid_field:achievements")
             base["achievements"] = list(ach)
         base["level"] = max(1, 1 + base["xp"] // 100)
+        base["load_error"] = None
+        _POISONED_PROFILE_ROOTS.pop(canon, None)
         return base
-    except Exception:
-        return default_arena_profile()
+    except Exception as exc:
+        return _poisoned_default_profile(canon, f"corrupt_arena_profile:{type(exc).__name__}")
     finally:
         os.close(fd)
 
 
 def save_arena_profile(workspace_root: Path, profile: Dict[str, Any]) -> bool:
-    """Atomically write `.selfware/phi/arena_profile.json` rejecting symlinks."""
+    """Atomically write `.selfware/phi/arena_profile.json` rejecting symlinks and poisoned loads."""
+    if profile.get("load_error"):
+        return False
     try:
         canon = workspace_root.resolve(strict=True)
     except Exception:
         return False
 
+    phi_dir = canon / ".selfware" / "phi"
+    target = phi_dir / "arena_profile.json"
+    if canon in _POISONED_PROFILE_ROOTS:
+        dirs_clean = True
+        for rel in (Path(".selfware"), Path(".selfware/phi")):
+            dp = canon / rel
+            if os.path.lexists(dp):
+                try:
+                    st = os.lstat(dp)
+                except OSError:
+                    dirs_clean = False
+                    break
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                    dirs_clean = False
+                    break
+        if not os.path.lexists(target) and dirs_clean:
+            _POISONED_PROFILE_ROOTS.pop(canon, None)
+        else:
+            return False
+
     for rel in (Path(".selfware"), Path(".selfware/phi")):
         dir_path = canon / rel
-        if dir_path.exists() or dir_path.is_symlink():
+        if os.path.lexists(dir_path):
             try:
                 st = os.lstat(dir_path)
             except OSError:
@@ -854,22 +941,25 @@ def save_arena_profile(workspace_root: Path, profile: Dict[str, Any]) -> bool:
             except OSError:
                 return False
 
-    phi_dir = canon / ".selfware" / "phi"
-    target = phi_dir / "arena_profile.json"
-    if target.exists() or target.is_symlink():
+    if os.path.lexists(target):
         try:
             st = os.lstat(target)
-            if stat.S_ISLNK(st.st_mode):
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                 return False
         except OSError:
             return False
+
+    serializable = default_arena_profile()
+    for key in _CANONICAL_PROFILE_KEYS:
+        if key in profile:
+            serializable[key] = profile[key]
 
     tmp_path = phi_dir / f".tmp-arena-profile-{os.getpid()}.json"
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(tmp_path, flags, 0o600)
         try:
-            payload = json.dumps(profile, indent=2).encode("utf-8")
+            payload = json.dumps(serializable, indent=2).encode("utf-8")
             os.write(fd, payload)
             os.fsync(fd)
         finally:

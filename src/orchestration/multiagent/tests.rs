@@ -1670,3 +1670,209 @@ async fn test_run_task_gateway_timeout_retry_refused_under_token_and_cost_budget
 
     server.abort();
 }
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+)]
+async fn test_zero_provider_usage_and_armed_guard_drop_latch_unmetered_budget() {
+    // 1. Dropping a still-armed ReservationGuard releases reserved_tokens AND
+    // latches unmetered_tokens + unmetered_cost so subsequent reservations fail closed.
+    let guard = super::chat::BudgetGuard::new(
+        super::chat::BudgetLimits {
+            max_budget_tokens: Some(10_000),
+            max_cost_usd: Some(5.0),
+        },
+        1024,
+    );
+    let reserved = guard.try_reserve(100).unwrap();
+    {
+        let _armed = super::chat::ReservationGuard::new(guard.clone(), reserved);
+    }
+    {
+        let trk = guard.tracker.lock().unwrap();
+        assert_eq!(trk.reserved_tokens, 0);
+        assert!(
+            trk.unmetered_tokens,
+            "armed ReservationGuard drop must latch unmetered_tokens"
+        );
+        assert!(
+            trk.unmetered_cost,
+            "armed ReservationGuard drop must latch unmetered_cost"
+        );
+    }
+    assert!(
+        guard.try_reserve(50).is_err(),
+        "subsequent reservation must fail closed after armed guard drop"
+    );
+
+    // 2. Live 0/0/0 provider usage settles measured fallback tokens AND latches
+    // unmetered_tokens so later waves stop under --max-budget-tokens.
+    let server = MockLlmServer::builder()
+        .with_usage(0, 0, 0)
+        .with_response("zero usage reply")
+        .build()
+        .await;
+    let mut config = mock_fanout_config(format!("{}/v1", server.url()));
+    config.agent.max_budget_tokens = Some(100_000);
+    let agent_config = MultiAgentConfig::default().with_concurrency(1);
+    let chat = MultiAgentChat::new(&config, agent_config).unwrap();
+
+    let results = chat.run_task("say hi").await.unwrap();
+    assert_eq!(results.len(), 4);
+    let successes: Vec<_> = results.iter().filter(|r| r.success).collect();
+    let skipped: Vec<_> = results.iter().filter(|r| !r.success).collect();
+    assert_eq!(
+        successes.len(),
+        1,
+        "only first call may run when provider reports 0/0/0 usage under --max-budget-tokens"
+    );
+    assert!(
+        successes[0].usage.is_none(),
+        "0/0/0 provider usage must be stored as None on successful AgentResult"
+    );
+    assert_eq!(skipped.len(), 3, "later waves must be halted by latch");
+    for s in skipped {
+        let err = s.error.as_deref().unwrap_or("");
+        assert!(
+            err.contains("--max-budget-tokens=100000"),
+            "unexpected skip error: {err}"
+        );
+    }
+    assert_eq!(server.captured_request_bodies().await.len(), 1);
+    server.stop().await;
+}
+
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
+)]
+async fn test_omitted_usage_fields_latch_budget_render_not_measured_and_keep_zero_completion() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_canned_usage_server(
+        usage_json: &'static str,
+        max_reqs: usize,
+    ) -> (String, tokio::task::JoinHandle<usize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let mut served = 0usize;
+            for _ in 0..max_reqs {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req = Vec::new();
+                loop {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if let Some(split) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&req[..split]);
+                        let len = hdr
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if req.len() >= split + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                served += 1;
+                let body = format!(
+                    r#"{{"id":"x","object":"chat.completion","created":0,"model":"mock-model","choices":[{{"index":0,"message":{{"role":"assistant","content":"reply"}},"finish_reason":"stop"}}],"usage":{usage_json}}}"#
+                );
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(wire.as_bytes()).await;
+            }
+            served
+        });
+        (url, handle)
+    }
+
+    // 1. Omitted `total_tokens` (derived 42 = 30 + 12) and prompt-only (`{"prompt_tokens":25}`)
+    // must latch `unmetered_tokens`, store `usage: None`, and render `NOT_MEASURED` (`—`).
+    for (usage_json, expected_known_tokens) in [
+        (r#"{"prompt_tokens":30,"completion_tokens":12}"#, 42usize),
+        (r#"{"prompt_tokens":25}"#, 25usize),
+    ] {
+        let (endpoint, server_task) = spawn_canned_usage_server(usage_json, 1).await;
+        let mut config = mock_fanout_config(endpoint);
+        config.agent.max_budget_tokens = Some(100_000);
+        let chat =
+            MultiAgentChat::new(&config, MultiAgentConfig::default().with_concurrency(1)).unwrap();
+
+        let results = chat.run_task("say hi").await.unwrap();
+        assert_eq!(results.len(), 4);
+        let ok_res: Vec<_> = results.iter().filter(|r| r.success).collect();
+        let skip_res: Vec<_> = results.iter().filter(|r| !r.success).collect();
+        assert_eq!(ok_res.len(), 1);
+        assert_eq!(skip_res.len(), 3);
+        assert!(ok_res[0].usage.is_none());
+
+        let rows = super::view::summary_table_rows(&results);
+        let ok_row = rows.iter().find(|r| r[2] == "ok").expect("ok row");
+        assert_eq!(ok_row[4], super::view::NOT_MEASURED);
+        assert_eq!(MultiAgentChat::total_usage(&results).total_tokens, 0);
+
+        let mut view = super::view::MultiChatView::from_roles(&[ok_res[0].role]);
+        let lines = view.apply(
+            &MultiAgentEvent::AgentCompleted {
+                agent_id: ok_res[0].agent_id,
+                result: ok_res[0].clone(),
+            },
+            std::time::Instant::now(),
+        );
+        assert!(
+            lines.iter().any(|l| l
+                .text
+                .contains(&format!("{} tokens", super::view::NOT_MEASURED))),
+            "done line must use NOT_MEASURED placeholder: {lines:?}"
+        );
+
+        let served = server_task.await.unwrap();
+        assert_eq!(served, 1);
+        let tracker_arc = chat
+            .last_budget_tracker
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("budget tracker");
+        let trk = tracker_arc.lock().unwrap();
+        assert_eq!(trk.actual_tokens, expected_known_tokens);
+        assert!(trk.unmetered_tokens);
+    }
+
+    // 2. Explicit 0 completion with all three fields reported (`prompt > 0`) stays cap-complete.
+    let (endpoint, server_task) = spawn_canned_usage_server(
+        r#"{"prompt_tokens":25,"completion_tokens":0,"total_tokens":25}"#,
+        4,
+    )
+    .await;
+    let mut config = mock_fanout_config(endpoint);
+    config.agent.max_budget_tokens = Some(100_000);
+    let chat =
+        MultiAgentChat::new(&config, MultiAgentConfig::default().with_concurrency(1)).unwrap();
+    let results = chat.run_task("say hi").await.unwrap();
+    assert_eq!(results.len(), 4);
+    assert!(results.iter().all(|r| r.success && r.usage.is_some()));
+    assert_eq!(MultiAgentChat::total_usage(&results).total_tokens, 100);
+    let rows = super::view::summary_table_rows(&results);
+    assert_eq!(rows[0][4], "25 (25+0)");
+    assert_eq!(server_task.await.unwrap(), 4);
+}

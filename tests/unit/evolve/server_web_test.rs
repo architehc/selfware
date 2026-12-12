@@ -89,6 +89,7 @@ async fn phi_assets_are_complete_in_embedded_release_mode() {
                 Some("js") => "text/javascript; charset=utf-8",
                 Some("css") => "text/css; charset=utf-8",
                 Some("jpg") => "image/jpeg",
+                Some("png") => "image/png",
                 Some("json") => "application/json",
                 _ => "text/plain; charset=utf-8",
             };
@@ -358,5 +359,496 @@ fn app_js_tree_renders_with_text_content_and_checks_pinned_budget_overflow() {
         app_js.contains("state.context?.fits_context_window === false")
             && app_js.contains("used > total"),
         "renderContextBudget must flag over-budget in pinned modes when used > total or fits_context_window === false"
+    );
+}
+
+#[test]
+fn app_js_render_context_budget_surfaces_over_budget_before_zero_budget_hide() {
+    let app_js = include_str!("../../../src/evolve/web/app.js");
+    let start = app_js
+        .find("function renderContextBudget()")
+        .expect("renderContextBudget definition");
+    let rest = &app_js[start..];
+    let end = rest
+        .find("\nfunction renderContextInspector()")
+        .expect("renderContextInspector boundary");
+    let fn_body = &rest[..end];
+
+    let over_pos = fn_body
+        .find("const over =")
+        .expect("renderContextBudget must compute `over`");
+    let hide_pos = fn_body
+        .find("bar.setAttribute('aria-hidden', 'true')")
+        .expect("renderContextBudget hide branch");
+    assert!(
+        over_pos < hide_pos,
+        "renderContextBudget must evaluate over-budget conditions BEFORE hiding when total <= 0:\n{fn_body}"
+    );
+    assert!(
+        fn_body.contains("autoFit?.fits === false")
+            && fn_body.contains("state.context?.fits_context_window === false")
+            && fn_body.contains("Number(state.context?.overflow_tokens) > 0")
+            && fn_body.contains("Number.isFinite(used) && Number.isFinite(total) && used > total"),
+        "renderContextBudget must check all four non-fit / overflow conditions before hiding:\n{fn_body}"
+    );
+    assert!(
+        fn_body.contains("if (!over && !hasPositiveScale)")
+            && fn_body.contains("bar.removeAttribute('aria-hidden')")
+            && fn_body.contains("fill.classList.toggle('over', over)")
+            && fn_body.contains("bar.classList.toggle('over', over)"),
+        "renderContextBudget must stay visible, remove aria-hidden, and set .over even when usable/total budget is 0:\n{fn_body}"
+    );
+}
+
+#[tokio::test]
+async fn auto_context_uses_usable_budget_ceiling_and_tight_evidence_budget_has_no_floor() {
+    // 1. G6-1: Auto mode `fits_context_window` and `overflow_tokens` must compare against
+    // the usable fit ceiling (4300 on 8192 window, 2048 reserve, 0.70 ratio), not raw 8192.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    let big_doc = (0..180)
+        .map(|i| format!("/// Detailed module doc line {i} for map token sizing.\npub fn api_symbol_{i:03}(arg: usize) -> usize {{ arg + {i} }}\n"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(dir.path().join("src/big.rs"), &big_doc).unwrap();
+    let mut node = crate::evolve::Node::code("crate::big", "src/big.rs");
+    node.tokens = crate::token_count::estimate_content_tokens(&big_doc);
+    let graph = crate::evolve::Graph {
+        nodes: vec![node],
+        edges: vec![],
+    };
+
+    let mut composer = crate::evolve::ContextComposer::with_root(graph.clone(), dir.path());
+    composer.set_mode(crate::evolve::ContextMode::Map);
+    let summary = composer.summary();
+    let synthetic_fit = crate::evolve::FitOutcome {
+        mode: crate::evolve::ContextMode::Map,
+        measured_tokens: 5_000,
+        used_fallback: false,
+        budget_tokens: 4_300,
+        fits: false,
+    };
+    let auto_json = context_json(
+        &summary,
+        8_192,
+        4_300,
+        &RequestedMode::Auto,
+        Some(&synthetic_fit),
+        None,
+    )
+    .unwrap();
+    assert_eq!(auto_json["auto_fit"]["fits"], serde_json::json!(false));
+    assert_eq!(
+        auto_json["fits_context_window"],
+        serde_json::json!(false),
+        "Auto mode must not report fits_context_window=true when measured 5000 > usable 4300: {auto_json}"
+    );
+    assert_eq!(auto_json["overflow_tokens"], serde_json::json!(700));
+
+    // Also verify `/api/context` Map overwrite when Auto selects Map over a tight usable budget.
+    let tight_auto_cfg = Config {
+        context_length: 400,
+        max_tokens: 100,
+        context_fit_ratio: 0.5,
+        context_mode: "auto".to_string(),
+        ..Default::default()
+    };
+    let tight_auto_server =
+        EvolveServer::with_config(graph.clone(), dir.path(), &tight_auto_cfg).unwrap();
+    let (status, _, ctx_body) = get(tight_auto_server.router(), "/api/context").await;
+    assert_eq!(status, StatusCode::OK, "{ctx_body}");
+    let ctx_val: serde_json::Value = serde_json::from_str(&ctx_body).unwrap();
+    if ctx_val["auto_fit"]["fits"] == serde_json::json!(false) {
+        assert_eq!(
+            ctx_val["fits_context_window"],
+            serde_json::json!(false),
+            "/api/context Map overwrite must report fits_context_window=false when auto_fit.fits is false: {ctx_val}"
+        );
+    }
+
+    // 2. G6-4: On a 300-token window, `evidence_token_budget` must be 0 (no `.max(256)` floor),
+    // and selecting evidence from a 200-token document must report `complete == false`.
+    let tiny_cfg = Config {
+        context_length: 300,
+        max_tokens: 256,
+        ..Default::default()
+    };
+    let tiny_server = EvolveServer::with_config(graph, dir.path(), &tiny_cfg).unwrap();
+    assert_eq!(
+        tiny_server.evidence_token_budget, 0,
+        "300-token window must not inflate evidence_token_budget to 256"
+    );
+    let doc_snap = tiny_server.ide.read_document("src/big.rs").unwrap();
+    let tiny_ctx = tiny_server.context_summary().unwrap();
+    let selection = select_review_evidence(
+        &tiny_server,
+        &tiny_ctx,
+        doc_snap,
+        ReviewScope::SelectedDocument,
+    )
+    .unwrap();
+    assert!(
+        !selection.complete,
+        "200+ token document on 300-token window must never claim evidence complete"
+    );
+
+    // 3. G6-S2: `app.js` only claims "smallest tier" when `resolvedMode === 'map'`.
+    let app_js = include_str!("../../../src/evolve/web/app.js");
+    assert!(
+        app_js.contains("if (resolvedMode === 'map')")
+            && app_js.contains("unverified fallback, using ${tierLabel} tier"),
+        "renderContextBudget must derive overSuffix from resolvedMode"
+    );
+}
+
+#[tokio::test]
+async fn measured_review_framing_overhead_eliminates_512_pad_and_single_subtracts_budget() {
+    let expected_framing = crate::api::estimate_request_message_tokens(
+        &super::super::assistant::build_review_messages("", &[], None).unwrap(),
+        crate::api::ThinkingMode::Disabled,
+    );
+    let actual_framing = compute_review_framing_overhead_tokens();
+    assert_eq!(
+        actual_framing, expected_framing,
+        "compute_review_framing_overhead_tokens must match exact request framing with no +512 pad"
+    );
+    let raw_system =
+        crate::token_count::estimate_content_tokens(super::super::assistant::REVIEW_SYSTEM_PROMPT);
+    assert!(
+        actual_framing < raw_system + 512,
+        "measured review framing ({actual_framing}) must be smaller than the old +512 pad ({})",
+        raw_system + 512
+    );
+
+    // Construct a project whose Full tier fits beside the real framing + completion reserve,
+    // but would have been falsely rejected by the old +512 constant.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    let src = (0..45)
+        .map(|i| format!("pub fn item_{i:02}(x: usize) -> usize {{ x + {i} }}\n"))
+        .collect::<String>();
+    std::fs::write(dir.path().join("src/lib.rs"), &src).unwrap();
+    let full_tokens = crate::token_count::estimate_content_tokens(&src);
+    assert!(
+        full_tokens > 300,
+        "fixture must exceed 300 tokens: {full_tokens}"
+    );
+    let mut node = crate::evolve::Node::code("crate::lib", "src/lib.rs");
+    node.tokens = full_tokens;
+    node.lines = src.lines().count();
+    node.files = 1;
+    let graph = crate::evolve::Graph {
+        nodes: vec![node],
+        edges: vec![],
+    };
+
+    // Reserve max_tokens = 1000, usable = full_tokens + 100 (within real budget, 412 below old +512 budget).
+    let max_tokens = 1_000usize;
+    let context_length = max_tokens + actual_framing + full_tokens + 100;
+    assert!(max_tokens <= context_length / 2);
+    let mut cfg = Config {
+        context_length,
+        max_tokens,
+        context_mode: "auto".to_string(),
+        ..Default::default()
+    };
+    cfg.sources
+        .set("context_fit_ratio", crate::config::ConfigSource::Default);
+
+    let server = EvolveServer::with_config(graph, dir.path(), &cfg).unwrap();
+    assert_eq!(
+        server.fit_budget.usable(),
+        context_length - max_tokens - actual_framing
+    );
+    assert_eq!(
+        server.evidence_token_budget,
+        context_length
+            .saturating_sub(server.assistant.effective_max_tokens())
+            .saturating_sub(actual_framing)
+    );
+
+    let (status, _, body) = get(server.router(), "/api/context").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        payload["auto_fit"]["fits"],
+        serde_json::json!(true),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["fits_context_window"],
+        serde_json::json!(true),
+        "pack fitting real framing + completion reserve must fit without +512 drop: {payload}"
+    );
+}
+
+#[tokio::test]
+async fn pair_suggest_sizes_against_freeform_window_without_review_overhead_or_128_pad() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src/alpha")).unwrap();
+    std::fs::create_dir_all(dir.path().join("src/beta")).unwrap();
+    let alpha_src = (0..18)
+        .map(|i| format!("pub fn alpha_api_{i:02}(v: usize) -> usize {{ v + {i} }}\n"))
+        .collect::<String>();
+    let beta_src = (0..18)
+        .map(|i| format!("pub fn beta_api_{i:02}(v: usize) -> usize {{ v * {i} }}\n"))
+        .collect::<String>();
+    std::fs::write(dir.path().join("src/alpha/mod.rs"), &alpha_src).unwrap();
+    std::fs::write(dir.path().join("src/beta/mod.rs"), &beta_src).unwrap();
+
+    let mut node_a = crate::evolve::Node::code("alpha::mod", "src/alpha/mod.rs");
+    node_a.tokens = crate::token_count::estimate_content_tokens(&alpha_src);
+    let mut node_b = crate::evolve::Node::code("beta::mod", "src/beta/mod.rs");
+    node_b.tokens = crate::token_count::estimate_content_tokens(&beta_src);
+    let graph = crate::evolve::Graph {
+        nodes: vec![node_a, node_b],
+        edges: vec![crate::evolve::Edge {
+            from: "alpha::mod".to_string(),
+            to: "beta::mod".to_string(),
+            edge_type: crate::evolve::EdgeType::DependsOn,
+        }],
+    };
+    let pairs = crate::evolve::connected_pairs(&graph);
+    assert_eq!(pairs.len(), 1);
+    let canonical_root = dir.path().canonicalize().unwrap();
+    let full_pair_ctx = super::super::assistant::redact_secrets(&crate::evolve::pair_context(
+        &graph,
+        &canonical_root,
+        &pairs[0],
+    ));
+    let exact_freeform_tokens = GroundedAssistant::estimate_freeform_prompt_tokens(
+        crate::evolve::SUGGEST_SYSTEM,
+        &crate::evolve::suggest_prompt(&full_pair_ctx),
+    );
+    assert!(
+        (256..=8_192).contains(&exact_freeform_tokens),
+        "unexpected freeform prompt size: {exact_freeform_tokens}"
+    );
+
+    // Choose `context_length = 2 * exact_freeform_tokens` so `effective_max_tokens == exact_freeform_tokens`
+    // and `context_length - effective_max_tokens == exact_freeform_tokens` (exact freeform fit, 0 spare tokens).
+    let exact_cfg = Config {
+        context_length: 2 * exact_freeform_tokens,
+        max_tokens: 256,
+        ..Default::default()
+    };
+    let exact_server = EvolveServer::with_config(graph.clone(), dir.path(), &exact_cfg).unwrap();
+    assert_eq!(
+        exact_server.context_length - exact_server.assistant.effective_max_tokens(),
+        exact_freeform_tokens
+    );
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/evolve/pairs/suggest")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({
+                "a": pairs[0].a,
+                "b": pairs[0].b,
+                "dry_run": true
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let resp = exact_server.router().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let exact_val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(
+        exact_val["truncated"],
+        serde_json::json!(false),
+        "pair context that exact-fits freeform window must not report truncated=true: {exact_val}"
+    );
+    assert_eq!(exact_val["context"].as_str().unwrap(), full_pair_ctx);
+    assert_eq!(
+        exact_val["context_token_budget"],
+        serde_json::json!(
+            exact_freeform_tokens.saturating_sub(compute_pair_framing_overhead_tokens())
+        )
+    );
+
+    // Shrink prompt window by 40 tokens so full_pair_ctx genuinely overflows and must be sliced.
+    let tight_prompt_window = exact_freeform_tokens - 40;
+    let tight_cfg = Config {
+        context_length: 2 * tight_prompt_window,
+        max_tokens: 256,
+        ..Default::default()
+    };
+    let tight_server = EvolveServer::with_config(graph, dir.path(), &tight_cfg).unwrap();
+    let tight_req = Request::builder()
+        .method("POST")
+        .uri("/api/evolve/pairs/suggest")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({
+                "a": pairs[0].a,
+                "b": pairs[0].b,
+                "dry_run": true
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let tight_resp = tight_server.router().oneshot(tight_req).await.unwrap();
+    assert_eq!(tight_resp.status(), StatusCode::OK);
+    let tight_bytes = axum::body::to_bytes(tight_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let tight_val: serde_json::Value = serde_json::from_slice(&tight_bytes).unwrap();
+    assert_eq!(
+        tight_val["truncated"],
+        serde_json::json!(true),
+        "{tight_val}"
+    );
+    let sliced_ctx = tight_val["context"].as_str().unwrap();
+    assert!(!sliced_ctx.is_empty() && sliced_ctx.len() < full_pair_ctx.len());
+    assert!(
+        tight_server.assistant.freeform_fits_window(
+            crate::evolve::SUGGEST_SYSTEM,
+            &crate::evolve::suggest_prompt(sliced_ctx),
+        ),
+        "sliced pair context must pass GroundedAssistant::freeform window check"
+    );
+}
+
+#[tokio::test]
+async fn chunk_token_cost_and_review_selection_match_pretty_json_and_verify_window_with_question() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    let content = (1..=120)
+        .map(|i| format!("pub fn checked_step_{i:03}(input: usize) -> usize {{ input + {i} }}\n"))
+        .collect::<String>();
+    std::fs::write(dir.path().join("src/target.rs"), &content).unwrap();
+    let hash = format!("{:x}", sha2::Sha256::digest(content.as_bytes()));
+    let (raw_chunks, raw_complete) = evidence_from_document("src/target.rs", &content, &hash, 800);
+    assert!(raw_complete);
+    assert_eq!(raw_chunks.len(), 3);
+
+    // 1. chunk_token_cost measures full pretty-printed JSON GroundingEvidence, not `excerpt + path + 24`.
+    let old_undercount = crate::token_count::estimate_content_tokens(&raw_chunks[0].excerpt)
+        + crate::token_count::estimate_content_tokens(&raw_chunks[0].path)
+        + 24;
+    let pretty_chunk = serde_json::to_string_pretty(&raw_chunks[0]).unwrap();
+    let measured_cost = chunk_token_cost(&raw_chunks[0]);
+    assert_eq!(
+        measured_cost,
+        crate::token_count::estimate_content_tokens(&pretty_chunk)
+    );
+    assert!(
+        measured_cost > old_undercount + 30,
+        "pretty JSON GroundingEvidence ({measured_cost}) must account for id, lines, 64-hex hash, source, and JSON escaping above old heuristic ({old_undercount})"
+    );
+
+    let sub_budget = measured_cost - 40;
+    let sliced_chunk =
+        slice_chunk_to_token_budget(raw_chunks[0].clone(), sub_budget).expect("sliced chunk");
+    assert!(chunk_token_cost(&sliced_chunk) <= sub_budget);
+    assert!(sliced_chunk.end_line < raw_chunks[0].end_line);
+
+    // 2. Exact window boundary with question accounted for in both select_review_evidence_with_question
+    // and /api/assistant/evidence/preview.
+    let short_q = "Check arithmetic overflow handling.";
+    let exact_prompt = crate::api::estimate_request_message_tokens(
+        &super::super::assistant::build_review_messages(short_q, &raw_chunks, None).unwrap(),
+        crate::api::ThinkingMode::Disabled,
+    );
+    assert!(
+        (256..=8_192).contains(&exact_prompt),
+        "unexpected review prompt size: {exact_prompt}"
+    );
+
+    let mut node = crate::evolve::Node::code("crate::target", "src/target.rs");
+    node.tokens = crate::token_count::estimate_content_tokens(&content);
+    let graph = crate::evolve::Graph {
+        nodes: vec![node],
+        edges: vec![],
+    };
+    let fit_cfg = Config {
+        context_length: 2 * exact_prompt,
+        max_tokens: 256,
+        context_mode: "full_extended".to_string(),
+        ..Default::default()
+    };
+    let fit_server = EvolveServer::with_config(graph.clone(), dir.path(), &fit_cfg).unwrap();
+    let doc_snap = fit_server.ide.read_document("src/target.rs").unwrap();
+    let ctx_summary = fit_server.context_summary().unwrap();
+
+    // Exact fit with short_q -> complete == true and verify_prompt_fits_window passes!
+    let sel_ok = select_review_evidence_with_question(
+        &fit_server,
+        &ctx_summary,
+        doc_snap.clone(),
+        ReviewScope::SelectedDocument,
+        short_q,
+    )
+    .unwrap();
+    assert!(sel_ok.complete, "all 3 chunks + short_q fit exact window");
+    assert_eq!(sel_ok.evidence.len(), 3);
+    assert!(fit_server
+        .assistant
+        .verify_prompt_fits_window(
+            &super::super::assistant::build_review_messages(short_q, &sel_ok.evidence, None)
+                .unwrap()
+        )
+        .is_ok());
+
+    // Long question on the SAME window pushes assembled messages over `context_length - effective_max_tokens`,
+    // so both selection and `/api/assistant/evidence/preview` must trim and report `evidence_complete == false`.
+    let long_q = format!(
+        "{short_q} {}",
+        "Explain every boundary condition, invariant, caller contract, and error propagation path in detail."
+            .repeat(12)
+    );
+    let preview_req = Request::builder()
+        .method("POST")
+        .uri("/api/assistant/evidence/preview")
+        .header("content-type", "application/json")
+        .header(SESSION_HEADER, fit_server.session_token())
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({
+                "path": "src/target.rs",
+                "expected_hash": doc_snap.hash,
+                "question": long_q,
+                "mode": "full_extended",
+                "scope": "selected_document"
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let preview_resp = fit_server.router().oneshot(preview_req).await.unwrap();
+    assert_eq!(preview_resp.status(), StatusCode::OK);
+    let preview_bytes = axum::body::to_bytes(preview_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let preview_val: serde_json::Value = serde_json::from_slice(&preview_bytes).unwrap();
+    assert_eq!(
+        preview_val["evidence_complete"],
+        serde_json::json!(false),
+        "preview must account for question + pretty JSON and withhold evidence_complete when window overflows: {preview_val}"
+    );
+    assert_eq!(preview_val["truncated"], serde_json::json!(true));
+    assert!(preview_val["evidence_chunks"].as_u64().unwrap() < 3);
+
+    let sel_long = select_review_evidence_with_question(
+        &fit_server,
+        &ctx_summary,
+        doc_snap,
+        ReviewScope::SelectedDocument,
+        &long_q,
+    )
+    .unwrap();
+    assert!(!sel_long.complete);
+    assert!(!sel_long.evidence.is_empty());
+    assert!(
+        fit_server
+            .assistant
+            .verify_prompt_fits_window(
+                &super::super::assistant::build_review_messages(&long_q, &sel_long.evidence, None)
+                    .unwrap()
+            )
+            .is_ok(),
+        "trimmed evidence selection must pass verify_prompt_fits_window"
     );
 }

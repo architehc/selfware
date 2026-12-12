@@ -81,8 +81,10 @@ fn shards_respect_the_budget_and_group_by_directory() {
 fn shard_budget_is_clamped_to_the_context_window() {
     // qwen38: 163,840 window, 12,288 output → the configured 32k holds.
     assert_eq!(effective_shard_tokens(32_000, 163_840, 12_288), 32_000);
-    // A 32k window cannot hold a 32k shard plus its answer.
+    // A 32k window cannot hold a 32k shard plus its answer; it keeps the exact
+    // measured room after reserves (`32_768 - 12_288 - 4_096 = 16_384`) without a 9/10 haircut.
     let small = effective_shard_tokens(32_000, 32_768, 12_288);
+    assert_eq!(small, 16_384);
     assert!(
         small < 32_000 && small + 12_288 + 4_096 <= 32_768,
         "{small}"

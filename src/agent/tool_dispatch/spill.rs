@@ -145,6 +145,37 @@ pub(crate) fn max_tool_result_tokens(max_context_tokens: usize) -> usize {
     (max_context_tokens / 2).max(MIN_TOOL_RESULT_TOKENS)
 }
 
+/// Measured remaining context-window budget for an SWL tool result:
+/// `context_length - output_reserve - estimate_messages_tokens(messages) - tool_defs_tokens - framing_tokens`,
+/// where `output_reserve` is the step's configured completion reserve bounded to
+/// `configured_max_tokens.min(context_length / 4).max(512.min(context_length / 2))`.
+pub(crate) fn swl_tool_result_token_budget(
+    messages: &[crate::api::types::Message],
+    tool_defs: Option<&[crate::api::types::ToolDefinition]>,
+    call_id: &str,
+    context_length: usize,
+    configured_max_tokens: usize,
+) -> usize {
+    let min_output = 512usize.min(context_length / 2);
+    let output_reserve = configured_max_tokens
+        .min(context_length / 4)
+        .max(min_output);
+    let current_messages_tokens = crate::token_count::estimate_messages_tokens(messages);
+    let tool_defs_tokens = tool_defs
+        .map(crate::token_count::estimate_tool_definitions_tokens)
+        .unwrap_or(0);
+    let framing_tokens =
+        crate::token_count::estimate_messages_tokens(&[crate::api::types::Message::tool(
+            String::new(),
+            call_id,
+        )]);
+    context_length
+        .saturating_sub(output_reserve)
+        .saturating_sub(current_messages_tokens)
+        .saturating_sub(tool_defs_tokens)
+        .saturating_sub(framing_tokens)
+}
+
 /// Return `true` when `file_read` arguments point inside `.selfware/tool_results/`.
 pub(crate) fn is_tool_results_spill_path(args_str: &str) -> bool {
     let Ok(args) = serde_json::from_str::<Value>(args_str) else {
@@ -389,6 +420,33 @@ pub(crate) const TOOL_RESULTS_DIR: &str = ".selfware/tool_results";
 /// [`TOOL_RESULTS_DIR`] relative to the project-local `.selfware/`.
 const TOOL_RESULTS_SUBDIR: &str = "tool_results";
 
+/// Measured disk-spill failure fallback: fits `raw` to `token_budget` using
+/// `shrink_text_head_tail_to_tokens` (Rule 4) while naming the original token count.
+pub(crate) fn format_failed_spill_fallback(
+    raw: &str,
+    estimated_tokens: usize,
+    err: &impl std::fmt::Display,
+    token_budget: usize,
+) -> String {
+    let footer = format!(
+        "\n\n[TRUNCATED — original was ~{} tokens, disk spill failed: {}]",
+        estimated_tokens, err
+    );
+    let effective_budget = token_budget.max(64);
+    let footer_tokens = crate::token_count::estimate_content_tokens(&footer).saturating_add(8);
+    let mut body_budget = effective_budget.saturating_sub(footer_tokens).max(16);
+    loop {
+        let truncated = crate::agent::context::shrink_text_head_tail_to_tokens(raw, body_budget);
+        let candidate = format!("{truncated}{footer}");
+        if crate::token_count::estimate_content_tokens(&candidate) <= effective_budget
+            || body_budget <= 16
+        {
+            return candidate;
+        }
+        body_budget = body_budget.saturating_sub(24).max(16);
+    }
+}
+
 /// Summarize an oversized tool result and save raw data to disk.
 ///
 /// Returns a structured summary string that includes:
@@ -400,6 +458,25 @@ pub(crate) async fn summarize_and_spill(
     call_id: &str,
     raw: &str,
     estimated_tokens: usize,
+) -> String {
+    summarize_and_spill_with_budget(
+        tool_name,
+        call_id,
+        raw,
+        estimated_tokens,
+        MIN_TOOL_RESULT_TOKENS,
+    )
+    .await
+}
+
+/// Like [`summarize_and_spill`], sizing both the structured summary and the
+/// disk-write failure fallback to `summary_token_budget` measured tokens.
+pub(crate) async fn summarize_and_spill_with_budget(
+    tool_name: &str,
+    call_id: &str,
+    raw: &str,
+    estimated_tokens: usize,
+    summary_token_budget: usize,
 ) -> String {
     // Redact secrets BEFORE the result is written to disk or summarized into
     // context. An oversized tool result — shell output, a file_read of a .env,
@@ -435,12 +512,7 @@ pub(crate) async fn summarize_and_spill(
     });
     if let Err(e) = written {
         warn!("Failed to spill tool result to {}: {}", spill_path, e);
-        // Fall back to aggressive truncation if disk write fails
-        let truncated: String = raw.chars().take(20_000).collect();
-        return format!(
-            "{}\n\n[TRUNCATED — original was ~{} tokens, disk spill failed: {}]",
-            truncated, estimated_tokens, e
-        );
+        return format_failed_spill_fallback(raw, estimated_tokens, &e, summary_token_budget);
     }
 
     // Build a tool-specific structured summary
@@ -453,10 +525,29 @@ pub(crate) async fn summarize_and_spill(
         _ => summarize_generic(raw),
     };
 
-    format!(
-        "{}\n\n[SUMMARY — original result was ~{} tokens. Raw data saved to: {} — use file_read to inspect details]",
-        summary, estimated_tokens, spill_path
-    )
+    let footer = format!(
+        "\n\n[SUMMARY — original result was ~{} tokens. Raw data saved to: {} — use file_read to inspect details]",
+        estimated_tokens, spill_path
+    );
+    let assembled = format!("{summary}{footer}");
+    let effective_budget = summary_token_budget.max(64);
+    if crate::token_count::estimate_content_tokens(&assembled) <= effective_budget {
+        assembled
+    } else {
+        let footer_tokens = crate::token_count::estimate_content_tokens(&footer).saturating_add(8);
+        let mut body_budget = effective_budget.saturating_sub(footer_tokens).max(16);
+        loop {
+            let fitted =
+                crate::agent::context::shrink_text_head_tail_to_tokens(&summary, body_budget);
+            let candidate = format!("{fitted}{footer}");
+            if crate::token_count::estimate_content_tokens(&candidate) <= effective_budget
+                || body_budget <= 16
+            {
+                return candidate;
+            }
+            body_budget = body_budget.saturating_sub(24).max(16);
+        }
+    }
 }
 
 /// The spill file name for one tool result: `<tool>_<id12>_<hash8>.json`.
@@ -838,4 +929,71 @@ pub(crate) fn summarize_generic(raw: &str) -> String {
          see raw file for full output ...]\n\n{}",
         head, omitted, char_count, line_count, tail
     )
+}
+
+#[cfg(test)]
+mod spill_measured_budget_tests {
+    use super::*;
+    use crate::api::types::Message;
+
+    #[test]
+    fn swl_tool_result_token_budget_allows_over_half_window_when_request_fits() {
+        let messages = vec![
+            Message::system("You are an SWL inspector."),
+            Message::user("Inspect the generated artifact."),
+        ];
+        // On a 32,768 window with max_tokens=4,096, half-window was 16,384,
+        // whereas measured remaining room is >28,000 tokens.
+        let budget = swl_tool_result_token_budget(&messages, None, "call_1", 32_768, 4_096);
+        assert!(
+            budget > 25_000,
+            "32k window with short prompt and 4k reserve must leave >25k room, got {budget}"
+        );
+        assert_eq!(max_tool_result_tokens(65_536), 32_768);
+    }
+
+    #[tokio::test]
+    async fn summarize_and_spill_with_budget_bounds_summary_and_failed_disk_write_to_tokens() {
+        let raw = (1..=4_000)
+            .map(|i| format!("HEAD_TAIL_MARKER_{i}: payload segment with structured tokens"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let est = crate::token_count::estimate_content_tokens(&raw);
+        assert!(est > 20_000);
+
+        // 1. Disk-write failure path: place a regular file at `.selfware` so ScratchDir::open fails,
+        // verifying measured token fitting (not fixed 20,000 chars) and head+tail + token count notice.
+        let broken_dir = tempfile::tempdir().unwrap();
+        std::fs::write(broken_dir.path().join(".selfware"), b"not-a-directory").unwrap();
+        let broken_root =
+            crate::tools::workspace_root::WorkspaceRoot::fixed(broken_dir.path().to_path_buf());
+        let failed_out = crate::tools::workspace_root::scope(broken_root, async {
+            summarize_and_spill_with_budget("custom_tool", "call_fail", &raw, est, 600).await
+        })
+        .await;
+        let failed_tokens = crate::token_count::estimate_content_tokens(&failed_out);
+        assert!(
+            failed_tokens <= 620,
+            "failed-spill fallback must fit measured token budget (~600), got {failed_tokens}"
+        );
+        assert!(failed_out.contains(&format!("original was ~{est} tokens")));
+        assert!(failed_out.contains("HEAD_TAIL_MARKER_1:"));
+        assert!(failed_out.contains("HEAD_TAIL_MARKER_4000:"));
+
+        // 2. Successful spill under a tight remaining window budget keeps footer + spill path intact.
+        let ok_dir = tempfile::tempdir().unwrap();
+        let ok_root =
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ok_dir.path().to_path_buf());
+        let spilled_out = crate::tools::workspace_root::scope(ok_root, async {
+            summarize_and_spill_with_budget("custom_tool", "call_ok", &raw, est, 500).await
+        })
+        .await;
+        let spilled_tokens = crate::token_count::estimate_content_tokens(&spilled_out);
+        assert!(
+            spilled_tokens <= 520,
+            "spilled summary must fit measured remaining room (~500), got {spilled_tokens}"
+        );
+        assert!(spilled_out.contains(&format!("original result was ~{est} tokens")));
+        assert!(spilled_out.contains(".selfware/tool_results/"));
+    }
 }

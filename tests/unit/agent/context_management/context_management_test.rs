@@ -647,6 +647,57 @@ async fn test_expand_file_references_multiple_refs() {
 }
 
 #[tokio::test]
+async fn test_expand_file_references_charges_full_wrapped_block_to_budget() {
+    let server = MockLlmServer::builder().with_response("ok").build().await;
+    let mut agent = make_test_agent(&server).await;
+
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    agent
+        .config
+        .safety
+        .allowed_paths
+        .push(format!("{}/**", dir.path().display()));
+    let f1 = dir.path().join("first.rs");
+    let f2 = dir.path().join("second.rs");
+    let body = (0..120)
+        .map(|i| format!("pub fn helper_{i}(value: usize) -> usize {{ value + {i} }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&f1, &body).unwrap();
+    std::fs::write(&f2, &body).unwrap();
+
+    let input = format!("inspect @{} and @{}", f1.display(), f2.display());
+    let base_used = agent
+        .estimate_messages_tokens()
+        .saturating_add(crate::token_count::estimate_content_tokens(&input))
+        .saturating_add(256);
+    let attachment_budget = 180usize;
+    agent.max_context_tokens = base_used + attachment_budget;
+
+    let (expanded, files) = agent.expand_file_references(&input).await;
+    assert!(!files.is_empty(), "at least first file should fit budget");
+
+    // Extract everything outside the preserved surrounding prompt text; the
+    // inserted `<attached-file>` block(s) (including `File:` headers, tags, and
+    // truncation footers) must stay within `attachment_budget`.
+    let prefix = "inspect ";
+    let inserted = expanded.strip_prefix(prefix).unwrap_or(&expanded);
+    let measured = crate::token_count::estimate_content_tokens(inserted);
+    // Allow at most the unexpanded `@second` literal if second was skipped.
+    let unexpanded_tail = if files.len() < 2 {
+        crate::token_count::estimate_content_tokens(&format!(" and @{}", f2.display()))
+    } else {
+        crate::token_count::estimate_content_tokens(" and ")
+    };
+    assert!(
+        measured <= attachment_budget + unexpanded_tail,
+        "wrapped @file expansion ({measured} tok) must fit attachment budget ({attachment_budget} + {unexpanded_tail}):\n{expanded}"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn workspace_root_relative_file_and_directory_references_use_entered_worktree() {
     let server = MockLlmServer::builder().with_response("ok").build().await;
     let mut agent = make_test_agent(&server).await;
@@ -773,13 +824,29 @@ async fn ctx_walk_omits_hard_links_and_private_state_but_an_exact_file_is_read()
     );
     assert!(!loaded_text.contains("private_state_leak"), "{loaded_text}");
 
-    let input = "show @linked.rs";
-    let (expanded, included) =
-        crate::tools::workspace_root::scope(root, agent.expand_file_references(input)).await;
-    assert_eq!(included, vec!["linked.rs".to_string()]);
+    // Approved R2-6 / S4-1: exact `@file` expansion also refuses `nlink > 1` hard links
+    // via `read_to_string_capped_async`, while reading singly-linked workspace neighbors.
+    let (expanded_hard, included_hard) = crate::tools::workspace_root::scope(
+        root.clone(),
+        agent.expand_file_references("show @linked.rs"),
+    )
+    .await;
     assert!(
-        expanded.contains("hard_link_secret_symbol"),
-        "an exact @file must still be read: {expanded}"
+        included_hard.is_empty(),
+        "hard-linked @file must be refused: {included_hard:?}"
+    );
+    assert!(
+        !expanded_hard.contains("hard_link_secret_symbol"),
+        "hard-linked @file content must never leak: {expanded_hard}"
+    );
+
+    let (expanded_vis, included_vis) =
+        crate::tools::workspace_root::scope(root, agent.expand_file_references("show @visible.rs"))
+            .await;
+    assert_eq!(included_vis, vec!["visible.rs".to_string()]);
+    assert!(
+        expanded_vis.contains("visible_neighbor"),
+        "singly-linked exact @file must still be read: {expanded_vis}"
     );
 
     server.stop().await;
@@ -3281,7 +3348,8 @@ fn hard_compress_with_task_keeps_full_long_task_when_room_allows_and_marks_trunc
     assert!(!mid_joined.contains("TAIL_BEYOND_32K_SENTINEL"));
     assert!(mid_joined.contains("-token room"));
 
-    // 3. Zero-room window (`task_room == 0`): must NEVER force-include the task prefix.
+    // 3. Zero-room window (`task_room == 0`): must NEVER force-include the task prefix
+    //    or emit an unmeasured "pinned to fit" notice (`R2-1`).
     let zero_room = crate::agent::context::ContextCompressor::new(1);
     let zero_cut = zero_room.hard_compress_with_task(&msgs, Some(&long_task));
     let zero_joined: String = zero_cut
@@ -3292,7 +3360,14 @@ fn hard_compress_with_task_keeps_full_long_task_when_room_allows_and_marks_trunc
         !zero_joined.contains("HEAD_TASK_SENTINEL"),
         "task_room == 0 must not force-include task content: {zero_joined}"
     );
-    assert!(zero_joined.contains("first 0 of"));
+    assert!(
+        !zero_joined.contains("pinned to fit"),
+        "task_room == 0 must not emit an unmeasured 'pinned to fit' boundary: {zero_joined}"
+    );
+    assert!(
+        zero_joined.contains("[Earlier context was compressed due to length limits]"),
+        "task_room == 0 must fall back to the compression boundary note: {zero_joined}"
+    );
 
     // 4. Tiny window: task must be truncated to fit, recognized by `find_task_anchor_index`,
     //    and MUST NOT claim preservation.
@@ -4467,5 +4542,147 @@ async fn stage2_summarizer_obeys_small_window_budget_marks_truncation_and_keeps_
     assert!(
         joined.contains("summarizer transcript truncated to fit budget"),
         "compress_with_task must disclose truncated summarizer transcript: {joined}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_reference_and_ctx_load_surface_walk_errors_and_failed_listings() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let server = MockLlmServer::builder().with_response("ok").build().await;
+    let mut agent = make_test_agent(&server).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    agent
+        .config
+        .safety
+        .allowed_paths
+        .push(format!("{}/**", dir.path().display()));
+    std::fs::write(dir.path().join("visible.rs"), "pub fn visible() {}\n").unwrap();
+    let locked = dir.path().join("locked_sub");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("hidden.rs"), "pub fn hidden() {}\n").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    // 1. `@directory/` expansion never emits a clean `{path}/ (1 files)` label
+    // when an unreadable subdirectory failed `WalkDir`.
+    let input = format!("list @{}/", dir.path().display());
+    let (expanded, included) = agent.expand_file_references(&input).await;
+
+    // 2. `/ctx load` summary explicitly reports walk errors.
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+    agent.file_tracker.root = root.path();
+    let (loaded, ctx_summary) =
+        crate::tools::workspace_root::scope(root, agent.load_files_to_context_with_summary("rs"))
+            .await
+            .unwrap();
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    server.stop().await;
+
+    assert_eq!(included.len(), 1);
+    assert!(
+        included[0].contains("walk error(s)"),
+        "@directory label must disclose walk errors, got: {:?}",
+        included
+    );
+    assert!(
+        !included[0].ends_with("(1 files)"),
+        "@directory label must never present partial walk as clean total: {:?}",
+        included
+    );
+    assert!(
+        expanded.contains("[truncated:") && expanded.contains("walk error(s)"),
+        "expanded directory tree must include walk-error truncation footer: {expanded}"
+    );
+
+    assert_eq!(loaded, 1);
+    assert!(
+        ctx_summary.contains("1 walk error(s)"),
+        "/ctx load summary must report walk errors: {ctx_summary}"
+    );
+
+    // 3. Direct check for `spawn_failed` formatting on both `@directory` label
+    // and `/ctx load` summary.
+    let failed_label = crate::agent::context_files::format_directory_reference_label(
+        "src", 0, 0, 0, 0, false, false, 0, true,
+    );
+    assert!(
+        failed_label.contains("listing failed"),
+        "failed listing task must never appear as `(0 files)`: {failed_label}"
+    );
+    let (failed_block, _, _, _) =
+        crate::agent::context_files::fit_directory_listing_with_errors_to_tokens(
+            "Directory tree for src:\n",
+            0,
+            0,
+            false,
+            0,
+            true,
+            256,
+        )
+        .expect("listing failed block should fit 256 tokens");
+    assert!(
+        failed_block.contains("[truncated: listing failed]"),
+        "{failed_block}"
+    );
+    let failed_ctx =
+        crate::agent::context_files::format_ctx_load_summary(0, 0, 0, 32_768, 0, 0, 0, true);
+    assert!(failed_ctx.contains("listing failed"), "{failed_ctx}");
+}
+
+#[tokio::test]
+async fn auto_load_skeletons_for_review_distinguishes_budget_unreadable_and_empty_outline_skips() {
+    let server = MockLlmServer::builder().with_response("ok").build().await;
+    let mut agent = make_test_agent(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    // 1. Valid Rust file with an extractable signature.
+    std::fs::write(
+        dir.path().join("src/good.rs"),
+        "pub fn good_api() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    // 2. Comment-only Rust file whose extracted skeleton has 0 items (`empty outline`).
+    std::fs::write(
+        dir.path().join("src/comments_only.rs"),
+        "// Module docs only, no item declarations yet.\n",
+    )
+    .unwrap();
+    // 3. `src/missing_unreadable.rs` is registered in the tree map without existing on disk (`unreadable`).
+
+    agent.context_map = crate::tools::workspace_root::sync_scope(root.clone(), || {
+        crate::agent::ContextMap::new(64_000, 0.75, 0.20, 0.05)
+    });
+    agent
+        .context_map
+        .register_tree_entry("src/good.rs".into(), 33);
+    agent
+        .context_map
+        .register_tree_entry("src/comments_only.rs".into(), 48);
+    agent
+        .context_map
+        .register_tree_entry("src/missing_unreadable.rs".into(), 64);
+
+    crate::tools::workspace_root::scope(root, agent.auto_load_skeletons_for_review()).await;
+    server.stop().await;
+
+    let overview = agent.messages.last().unwrap().content.text();
+    assert!(
+        !overview.contains("Loaded signatures for all"),
+        "must not claim `all` Rust files when unreadable or empty-outline files were skipped: {overview}"
+    );
+    assert!(
+        overview.contains(
+            "Loaded signatures for 1 of 3 Rust files (0 non-Rust files in workspace; 0 Rust files omitted for budget, 1 unreadable, 1 empty outline"
+        ),
+        "must report exact breakdown of budget, unreadable, and empty-outline skips: {overview}"
     );
 }

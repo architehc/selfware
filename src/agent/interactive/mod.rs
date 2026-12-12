@@ -52,8 +52,10 @@ impl Agent {
         use crate::input::{InputConfig, ReadlineResult, SelfwareEditor};
 
         let cancel = self.cancel_token();
-        let _ = ctrlc::set_handler(move || {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        tokio::spawn(async move {
+            while tokio::signal::ctrl_c().await.is_ok() {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         });
 
         // Get tool names for autocomplete
@@ -956,6 +958,23 @@ impl Agent {
                             crate::cli::guide_cmd::guide_slash_text(sub, Some(&active)).await
                         );
                     }
+                    continue;
+                }
+
+                if input == "/upgrade" || input.starts_with("/upgrade ") {
+                    let arg = input.strip_prefix("/upgrade").map(str::trim).unwrap_or("");
+                    let sub = if arg.is_empty() {
+                        "upgrade".to_string()
+                    } else {
+                        format!("upgrade {arg}")
+                    };
+                    self.handle_endpoint_command(&sub).await;
+                    continue;
+                }
+
+                if input == "/endpoint" || input.starts_with("/endpoint ") {
+                    let sub = input.strip_prefix("/endpoint").map(str::trim).unwrap_or("");
+                    self.handle_endpoint_command(sub).await;
                     continue;
                 }
 
@@ -2969,6 +2988,7 @@ impl Agent {
                     println!("Commands:");
                     println!("  /help           - Show this help");
                     println!("  /status         - Show agent status");
+                    println!("  /endpoint [cmd] - Endpoint status, recover, or guide");
                     println!("  /memory         - Show memory statistics");
                     println!("  /clear          - Clear conversation history");
                     println!("  /tools          - List available tools");
@@ -3547,6 +3567,23 @@ impl Agent {
                     continue;
                 }
 
+                if input == "/upgrade" || input.starts_with("/upgrade ") {
+                    let arg = input.strip_prefix("/upgrade").map(str::trim).unwrap_or("");
+                    let sub = if arg.is_empty() {
+                        "upgrade".to_string()
+                    } else {
+                        format!("upgrade {arg}")
+                    };
+                    self.handle_endpoint_command(&sub).await;
+                    continue;
+                }
+
+                if input == "/endpoint" || input.starts_with("/endpoint ") {
+                    let sub = input.strip_prefix("/endpoint").map(str::trim).unwrap_or("");
+                    self.handle_endpoint_command(sub).await;
+                    continue;
+                }
+
                 if input == "/mobile" || input.starts_with("/mobile ") {
                     let sub = input.strip_prefix("/mobile").map(str::trim).unwrap_or("");
                     println!("{}", crate::cli::mobile_cmd::mobile_slash_text(sub).await);
@@ -4102,8 +4139,390 @@ impl Agent {
         resumed.force_non_streaming = self.force_non_streaming;
         *self = resumed;
     }
+
+    /// Handle `/endpoint` (`/endpoint`, `/endpoint status`, `/endpoint recover`,
+    /// `/endpoint guide`, `/endpoint upgrade [model]`, `/endpoint <http(s)://url>`)
+    /// inside interactive `selfware chat`.
+    pub(crate) async fn handle_endpoint_command(&mut self, sub: &str) -> Vec<String> {
+        self.handle_endpoint_command_with_options(sub, true).await
+    }
+
+    pub(crate) async fn handle_endpoint_command_with_options(
+        &mut self,
+        sub: &str,
+        allow_boot_spawn: bool,
+    ) -> Vec<String> {
+        let tui_active = crate::output::is_tui_active();
+        let mut lines: Vec<String> = Vec::new();
+        let mut emit = |styled: String| {
+            let plain = crate::ui::components::tui_safe_text(&styled);
+            if !tui_active {
+                println!("{styled}");
+            }
+            lines.push(plain);
+        };
+
+        let trimmed = sub.trim();
+        let sub_lower = trimmed.to_ascii_lowercase();
+
+        match sub_lower.as_str() {
+            "" | "status" => {
+                let diag = crate::boot::env_doctor::diagnose_endpoint_live(
+                    &self.config.endpoint,
+                    Some(&self.config.model),
+                    self.config.api_key.as_ref().map(|k| k.expose()),
+                    false,
+                    std::time::Duration::from_millis(1200),
+                )
+                .await;
+                let gemma_online =
+                    crate::boot::model::is_boot_server_healthy(crate::boot::model::SERVER_PORT)
+                        .await;
+                let srv_kind = crate::boot::model::active_boot_server_kind();
+                let kind_note = match srv_kind {
+                    Some(crate::engine::EngineKind::StubHarness) => "non-neural offline stub",
+                    Some(_) if gemma_online => "online (neural)",
+                    _ if gemma_online => "online",
+                    _ => "standby",
+                };
+                emit(format!(
+                    "/endpoint: {} · model: {} · ctx: {} · probe: {} ({}) · local boot (:8787): {}",
+                    crate::config::redact_endpoint(&self.config.endpoint),
+                    self.config.model,
+                    self.config.context_length,
+                    diag.failure_class.as_str(),
+                    diag.detail,
+                    kind_note
+                ));
+                if diag.failure_class != crate::boot::env_doctor::EndpointFailureClass::Healthy {
+                    if let Some(rem) = diag.remediation.as_deref() {
+                        emit(format!("  Remediation: {rem}"));
+                    }
+                    emit(
+                        "  Recovery: type `/endpoint recover`, `/endpoint guide`, or `/guide use lfm3` (or run `selfware guide --use lfm3 --yes` / `selfware boot --auto`)."
+                            .to_string(),
+                    );
+                }
+            }
+            "recover" | "scout" | "gemma" | "find" | "auto" => {
+                let diag = crate::boot::env_doctor::diagnose_endpoint_live(
+                    &self.config.endpoint,
+                    Some(&self.config.model),
+                    self.config.api_key.as_ref().map(|k| k.expose()),
+                    false,
+                    std::time::Duration::from_millis(1200),
+                )
+                .await;
+                emit(format!(
+                    "🦊 Diagnosing configured endpoint `{}` (model `{}`): {} — {}",
+                    crate::config::redact_endpoint(&self.config.endpoint),
+                    self.config.model,
+                    diag.failure_class.as_str(),
+                    diag.detail
+                ));
+                if let Some(rem) = diag.remediation.as_deref() {
+                    emit(format!("  Doctor advice: {rem}"));
+                }
+                emit(
+                    "🦊 Scouting live endpoints with local FunctionGemma 270M recovery…"
+                        .to_string(),
+                );
+                match self
+                    .recover_unreachable_endpoint_with_functiongemma(allow_boot_spawn)
+                    .await
+                {
+                    Ok(Some(report)) => {
+                        emit(format!("✅ {}", report.summary_line()));
+                    }
+                    Ok(None) => {
+                        emit("⚠️ Endpoint recovery found no live fallback endpoint.".to_string());
+                        emit(
+                            "  Provision local pure-Rust inference now with `/guide use lfm3` (or `/guide use gemma`), `/endpoint guide`, or exit and run `selfware guide --use lfm3 --yes` / `selfware boot --auto`."
+                                .to_string(),
+                        );
+                    }
+                    Err(e) => {
+                        emit(format!("⚠️ Endpoint recovery failed: {e}"));
+                        emit(
+                            "  Provision local pure-Rust inference with `/guide use lfm3` (or `/guide use gemma`), `/endpoint guide`, or `selfware guide --use lfm3 --yes` / `selfware boot --auto`."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            "guide" => {
+                let active = self.config.model.clone();
+                let catalog_text =
+                    crate::cli::guide_cmd::guide_slash_text("models", Some(&active)).await;
+                for line in catalog_text.lines() {
+                    emit(line.to_string());
+                }
+                emit(
+                    "Recovery actions: `/guide use lfm3` · `/guide use gemma` · `/endpoint recover` · CLI `selfware guide --use lfm3 --yes` / `selfware boot --auto`"
+                        .to_string(),
+                );
+            }
+            _ if sub_lower.starts_with("guide ") => {
+                let guide_sub = trimmed.get("guide ".len()..).map(str::trim).unwrap_or("");
+                if let Some(slug_arg) = crate::cli::guide_cmd::parse_guide_use_subcommand(guide_sub)
+                {
+                    emit(format!("🦊 Activating `{slug_arg}` via pure-Rust engine…"));
+                    match crate::cli::guide_cmd::guide_use_model_for_agent(self, &slug_arg).await {
+                        Ok((_, summary)) => emit(summary),
+                        Err(e) => emit(format!("⚠️ {e}")),
+                    }
+                } else {
+                    let active = self.config.model.clone();
+                    let text =
+                        crate::cli::guide_cmd::guide_slash_text(guide_sub, Some(&active)).await;
+                    for line in text.lines() {
+                        emit(line.to_string());
+                    }
+                }
+            }
+            "upgrade" => {
+                let hw = crate::engine::probe_hardware();
+                let rec = hw.recommended_cohort_model_id();
+                emit(format!(
+                    "Usage: `/endpoint upgrade <gemma|lfm3|lfm3-256k|slq|bonsai|inkling>` — recommended for this host ({:.1} GiB RAM, {}): `{rec}`",
+                    hw.ram_total_mb as f64 / 1024.0,
+                    hw.preferred_backend().as_str()
+                ));
+            }
+            _ if sub_lower.starts_with("upgrade ") => {
+                let raw_arg = trimmed.get("upgrade ".len()..).map(str::trim).unwrap_or("");
+                let Some((target_model, default_upgrade_ctx)) =
+                    crate::cli::resolve_endpoint_upgrade_target(raw_arg)
+                else {
+                    emit(format!(
+                        "⚠️ Unknown local upgrade model `{raw_arg}`. Valid options: `gemma` (`270m`), `lfm3` (`q4`, `rco`), `lfm3-256k` (`256k`), `slq`, `bonsai` (`27b`, `ptq1`), `inkling` (`inkling2`)."
+                    ));
+                    return lines;
+                };
+                let user_explicit_ctx =
+                    crate::config::unpack::provenance_is_user_set(&self.config, "context_length");
+                let requested_ctx = if user_explicit_ctx {
+                    self.config.context_length
+                } else {
+                    default_upgrade_ctx
+                };
+                if let Some(spec) = crate::boot::model::find_boot_model_spec(target_model) {
+                    if let Err(err) = crate::boot::model::ensure_download_disk_reserve(
+                        spec,
+                        &crate::boot::model::boot_dir(),
+                    ) {
+                        emit(format!("⚠️ {err:#}"));
+                        return lines;
+                    }
+                }
+                emit(format!(
+                    "🦊 Upgrading local neural engine to `{target_model}` (ctx {requested_ctx})…"
+                ));
+                match crate::boot::model::ensure_background_boot_server_for_model_with_context_provenance(
+                    Some(target_model),
+                    Some(requested_ctx),
+                    user_explicit_ctx,
+                )
+                .await
+                {
+                    Ok(url) => {
+                        if crate::boot::model::active_boot_server_kind()
+                            == Some(crate::engine::EngineKind::StubHarness)
+                        {
+                            emit(format!(
+                                "⚠️ Model upgrade to `{target_model}` failed: active server is non-neural StubHarness."
+                            ));
+                            return lines;
+                        }
+                        let probed = crate::boot::endpoint_scout::probe_openai_endpoint(
+                            &url,
+                            "Local Harness Upgrade",
+                            None,
+                            Some(target_model),
+                            Some(requested_ctx),
+                            None,
+                            std::time::Duration::from_millis(3000),
+                        )
+                        .await;
+                        let Some(chosen) = probed else {
+                            emit(format!(
+                                "⚠️ Model upgrade to `{target_model}` started `{url}`, but `/v1/models` verification failed."
+                            ));
+                            return lines;
+                        };
+                        if !crate::boot::endpoint_scout::boot_model_ids_agree(
+                            &chosen.model,
+                            target_model,
+                        ) {
+                            emit(format!(
+                                "⚠️ Model upgrade to `{target_model}` failed: `{url}` `/v1/models` served `{}` instead of `{target_model}`.",
+                                chosen.model
+                            ));
+                            return lines;
+                        }
+                        let served_model = chosen.model.clone();
+                        let ctx_display = chosen
+                            .context_length
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "unknown".to_string());
+                        let latency_ms = chosen.latency_ms;
+                        match self.apply_scouted_endpoint(&chosen) {
+                            Ok(()) => emit(format!(
+                                "✅ Upgraded local neural engine to `{served_model}` on `{url}` (ctx {ctx_display} · verified `/v1/models` in {latency_ms}ms)"
+                            )),
+                            Err(e) => emit(format!(
+                                "⚠️ Model upgrade apply failed for `{target_model}`: {e}"
+                            )),
+                        }
+                    }
+                    Err(e) => emit(format!("⚠️ Model upgrade failed: {e:#}")),
+                }
+            }
+            _ if trimmed.starts_with("http://") || trimmed.starts_with("https://") => {
+                if crate::boot::chat::url_has_embedded_credentials(trimmed) {
+                    emit(
+                        "⚠️ Refused endpoint URL with embedded credentials; set `SELFWARE_API_KEY` instead."
+                            .to_string(),
+                    );
+                    return lines;
+                }
+                if crate::safety::functiongemma_guardrail::check_ssrf_metadata_url(trimmed)
+                    .is_some()
+                {
+                    emit(
+                        "⚠️ Refused link-local, metadata, or zone-ID SSRF endpoint URL."
+                            .to_string(),
+                    );
+                    return lines;
+                }
+                let probed = crate::boot::endpoint_scout::probe_openai_endpoint(
+                    trimmed,
+                    "User Endpoint",
+                    None,
+                    Some(&self.config.model),
+                    Some(self.config.context_length),
+                    None,
+                    std::time::Duration::from_millis(3000),
+                )
+                .await;
+                let Some(chosen) = probed else {
+                    emit(format!(
+                        "⚠️ Refused `/endpoint` switch to `{}`: `/models` probe did not verify a live OpenAI-compatible endpoint (active endpoint `{}` unchanged).",
+                        crate::config::redact_endpoint(trimmed),
+                        crate::config::redact_endpoint(&self.config.endpoint),
+                    ));
+                    return lines;
+                };
+                let ctx_display = chosen
+                    .context_length
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                match self.apply_scouted_endpoint(&chosen) {
+                    Ok(()) => emit(format!(
+                        "/endpoint: switched to {} (model `{}`, ctx {ctx_display}, probe_verified=true)",
+                        crate::config::redact_endpoint(&self.config.endpoint),
+                        self.config.model
+                    )),
+                    Err(e) => emit(format!("⚠️ Failed to switch endpoint: {e}")),
+                }
+            }
+            _ => {
+                emit(
+                    "Usage: /endpoint [status | recover | guide | upgrade <model> | <http(s)://url>]"
+                        .to_string(),
+                );
+            }
+        }
+
+        lines
+    }
 }
 
 #[cfg(test)]
 #[path = "../../../tests/unit/agent/interactive/interactive_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod endpoint_slash_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn interactive_endpoint_slash_command_is_listed_in_help_and_handles_status_recover_and_guide(
+    ) {
+        let help_rows = helpers::repl_help_rows().join("\n");
+        assert!(
+            help_rows.contains("/endpoint"),
+            "REPL /help must list /endpoint: {help_rows}"
+        );
+
+        let cfg = crate::config::Config {
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            model: "boot-assistant".to_string(),
+            ..Default::default()
+        };
+        let mut agent = Agent::new(cfg).await.expect("construct test agent");
+
+        let status_lines = agent
+            .handle_endpoint_command_with_options("status", false)
+            .await
+            .join("\n");
+        assert!(status_lines.contains("/endpoint:"), "{status_lines}");
+        assert!(status_lines.contains("/endpoint recover"), "{status_lines}");
+
+        let recover_lines = agent
+            .handle_endpoint_command_with_options("recover", false)
+            .await
+            .join("\n");
+        assert!(
+            recover_lines.contains("Diagnosing configured endpoint"),
+            "{recover_lines}"
+        );
+        assert!(
+            recover_lines.contains("FunctionGemma")
+                || recover_lines.contains("selfware guide")
+                || recover_lines.contains("Recovered")
+                || recover_lines.contains("✅"),
+            "{recover_lines}"
+        );
+
+        let guide_lines = agent
+            .handle_endpoint_command_with_options("guide", false)
+            .await
+            .join("\n");
+        assert!(guide_lines.contains("Recovery actions:"), "{guide_lines}");
+        assert!(guide_lines.contains("/guide use lfm3"), "{guide_lines}");
+    }
+
+    #[tokio::test]
+    async fn interactive_endpoint_url_refuses_unverified_switch_when_probe_returns_none() {
+        let mut cfg = crate::config::Config {
+            endpoint: "https://llm.selfware.design/v1".to_string(),
+            model: "deepseek-v4.1-flash".to_string(),
+            context_length: 131_072,
+            ..Default::default()
+        };
+        cfg.max_tokens = 8_192;
+        let mut agent = Agent::new(cfg).await.expect("construct test agent");
+
+        let out = agent
+            .handle_endpoint_command_with_options("http://127.0.0.1:9/v1", false)
+            .await
+            .join("\n");
+        assert!(
+            out.contains("Refused `/endpoint` switch") && out.contains("unchanged"),
+            "failed `/models` probe must refuse endpoint switch instead of fabricating ScoutedEndpoint: {out}"
+        );
+        assert_eq!(agent.config().endpoint, "https://llm.selfware.design/v1");
+        assert_eq!(agent.config().model, "deepseek-v4.1-flash");
+        assert_eq!(agent.config().context_length, 131_072);
+
+        assert!(crate::boot::endpoint_scout::boot_model_ids_agree(
+            "boot-assistant",
+            "functiongemma-270m-it"
+        ));
+        assert!(!crate::boot::endpoint_scout::boot_model_ids_agree(
+            "other-fallback-model",
+            "lfm3-1.7b-gsq-1gb"
+        ));
+    }
+}

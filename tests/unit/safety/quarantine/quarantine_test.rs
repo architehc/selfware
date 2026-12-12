@@ -687,3 +687,44 @@ fn arm_git_wrapper_execs_its_target_with_all_arguments() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "-C|a b|status|");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn arm_quarantine_run_redacts_secrets_in_stdout_and_stderr() {
+    let fx = fixture();
+    let repo = candidate_repo(&fx, None, LIB_OK);
+    let arm = prepare(&fx, &repo, "arm-redact", false);
+    let out = arm
+        .run(
+            "sh",
+            &[
+                "-c",
+                "echo 'out=sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789'; \
+                 echo 'fatal: https://user:ghp_1234567890abcdefghijklmnop@github.com/org/repo.git' >&2; \
+                 exit 1",
+            ],
+            Duration::from_secs(5),
+            8192,
+        )
+        .await
+        .unwrap();
+    assert!(!out.success);
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stdout_str.contains("sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"),
+        "ArmQuarantine::run stdout must redact secrets: {stdout_str}"
+    );
+    assert!(
+        stdout_str.contains("[REDACTED"),
+        "expected redaction marker in stdout: {stdout_str}"
+    );
+    assert!(
+        !stderr_str.contains("ghp_1234567890abcdefghijklmnop"),
+        "ArmQuarantine::run stderr must redact credential URLs/tokens: {stderr_str}"
+    );
+    assert!(
+        stderr_str.contains("[REDACTED"),
+        "expected redaction marker in stderr: {stderr_str}"
+    );
+}

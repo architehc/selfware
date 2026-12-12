@@ -277,19 +277,44 @@ impl HarnessReport {
 
     /// Write report files to the output directory.
     pub fn write_to_dir(&self, dir: &std::path::Path) -> anyhow::Result<()> {
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dir)?;
         std::fs::create_dir_all(dir)?;
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dir)?;
+        let canonical_dir = std::fs::canonicalize(dir)?;
+
+        let json_path = dir.join("bench_report.json");
+        let md_path = dir.join("bench_report.md");
+
         let json = self.to_json()?;
-        crate::session::checkpoint::write_bytes_atomically(
-            &dir.join("bench_report.json"),
-            json.as_bytes(),
-            0o644,
-        )?;
+        crate::session::checkpoint::write_bytes_atomically(&json_path, json.as_bytes(), 0o644)?;
         let md = self.to_markdown();
-        crate::session::checkpoint::write_bytes_atomically(
-            &dir.join("bench_report.md"),
-            md.as_bytes(),
-            0o644,
-        )?;
+        crate::session::checkpoint::write_bytes_atomically(&md_path, md.as_bytes(), 0o644)?;
+
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(dir)?;
+        let post_canonical_dir = std::fs::canonicalize(dir)?;
+        if post_canonical_dir != canonical_dir {
+            anyhow::bail!(
+                "output directory {} canonical path shifted during write",
+                dir.display()
+            );
+        }
+        for report_path in [&json_path, &md_path] {
+            let meta = std::fs::symlink_metadata(report_path)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                anyhow::bail!(
+                    "report output {} is not a regular file",
+                    report_path.display()
+                );
+            }
+            let canonical_report = std::fs::canonicalize(report_path)?;
+            if canonical_report.parent() != Some(post_canonical_dir.as_path()) {
+                anyhow::bail!(
+                    "report output {} escaped canonical output directory {}",
+                    report_path.display(),
+                    post_canonical_dir.display()
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -319,3 +344,52 @@ fn format_tokens(n: u64) -> String {
 #[cfg(test)]
 #[path = "../../tests/unit/bench_harness/report/report_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod symlink_safety_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn write_to_dir_rejects_symlink_dirs_ancestors_and_output_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside_dir = tmp.path().join("outside_dir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let existing_sub = outside_dir.join("existing_sub");
+        std::fs::create_dir(&existing_sub).unwrap();
+        let outside_file = tmp.path().join("outside_sentinel.txt");
+        std::fs::write(&outside_file, b"OUTSIDE_SENTINEL").unwrap();
+
+        let report = HarnessReport::from_results(&HarnessConfig::default(), Vec::new(), 1.0);
+
+        let sym_out = tmp.path().join("sym_out");
+        symlink(&outside_dir, &sym_out).unwrap();
+
+        // Direct symlinked output directory -> rejected.
+        assert!(report.write_to_dir(&sym_out).is_err());
+        assert!(!outside_dir.join("bench_report.json").exists());
+
+        // Missing child under symlinked ancestor -> rejected before create_dir_all.
+        let nested_under_sym = sym_out.join("nested").join("reports");
+        assert!(report.write_to_dir(&nested_under_sym).is_err());
+        assert!(!outside_dir.join("nested").exists());
+
+        // Existing real subdirectory reached via symlinked ancestor -> rejected.
+        let existing_via_sym = sym_out.join("existing_sub");
+        assert!(report.write_to_dir(&existing_via_sym).is_err());
+        assert!(!existing_sub.join("bench_report.json").exists());
+
+        // Planted file symlink inside real directory -> rejected.
+        let real_with_sym_file = tmp.path().join("real_with_sym_file");
+        std::fs::create_dir(&real_with_sym_file).unwrap();
+        symlink(&outside_file, real_with_sym_file.join("bench_report.json")).unwrap();
+        assert!(report.write_to_dir(&real_with_sym_file).is_err());
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"OUTSIDE_SENTINEL");
+
+        // Real directory -> succeeds.
+        let real_out = tmp.path().join("real_out").join("run1");
+        report.write_to_dir(&real_out).unwrap();
+        assert!(real_out.join("bench_report.json").is_file());
+        assert!(real_out.join("bench_report.md").is_file());
+    }
+}

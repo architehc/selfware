@@ -495,6 +495,88 @@ pub(crate) fn interview_with_readiness(
     }))
 }
 
+/// Merge an existing config's `[safety]` table (preserving `allowed_paths`,
+/// `denied_paths`, `protected_branches`, etc.) into a newly rendered TOML body
+/// so model/endpoint updates never silently drop user-configured folder grants.
+pub fn merge_preserved_safety_section(existing_toml: &str, rendered_toml: &str) -> Result<String> {
+    let Ok(existing_val) = toml::from_str::<toml::Value>(existing_toml) else {
+        return Ok(rendered_toml.to_string());
+    };
+    let Some(existing_safety) = existing_val.get("safety").and_then(|v| v.as_table()) else {
+        return Ok(rendered_toml.to_string());
+    };
+    let mut rendered_val: toml::Value = toml::from_str(rendered_toml)
+        .context("parsing rendered config TOML while merging [safety]")?;
+    let Some(rendered_table) = rendered_val.as_table_mut() else {
+        return Ok(rendered_toml.to_string());
+    };
+    let safety_entry = rendered_table
+        .entry("safety".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    if let Some(safety_table) = safety_entry.as_table_mut() {
+        for (k, v) in existing_safety {
+            safety_table.insert(k.clone(), v.clone());
+        }
+    }
+    toml::to_string_pretty(&rendered_val).context("serializing merged config TOML")
+}
+
+/// Validate, optionally preserve existing `[safety]` settings (`allowed_paths`),
+/// refuse symlinks, write atomically (`0o600`), and register trust only when
+/// `trust_confirmed` is `true`.
+pub fn write_validated_config_atomically_with_trust(
+    config_path: &Path,
+    body: &str,
+    preserve_existing_safety: bool,
+    trust_confirmed: bool,
+) -> Result<PathBuf> {
+    if let Ok(meta) = std::fs::symlink_metadata(config_path) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing to write config through symlink at {}",
+                config_path.display()
+            );
+        }
+    }
+    let final_body = if preserve_existing_safety {
+        if let Ok(meta) = std::fs::symlink_metadata(config_path) {
+            if meta.file_type().is_file() && meta.len() <= 1024 * 1024 {
+                if let Ok(existing) = std::fs::read_to_string(config_path) {
+                    merge_preserved_safety_section(&existing, body)?
+                } else {
+                    body.to_string()
+                }
+            } else {
+                body.to_string()
+            }
+        } else {
+            body.to_string()
+        }
+    } else {
+        body.to_string()
+    };
+
+    crate::config::Config::validate_generated_toml(&final_body)?;
+    if let Some(parent) = config_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+    }
+    crate::session::checkpoint::write_bytes_atomically(config_path, final_body.as_bytes(), 0o600)
+        .with_context(|| format!("writing {}", config_path.display()))?;
+    if trust_confirmed {
+        let _ = crate::config::trust::add_trusted_config(config_path);
+    }
+    Ok(config_path.to_path_buf())
+}
+
+/// Validate, refuse symlinks, write atomically (`0o600`), and register trust
+/// for a generated `selfware.toml` configuration body.
+pub fn write_validated_config_atomically(config_path: &Path, body: &str) -> Result<PathBuf> {
+    write_validated_config_atomically_with_trust(config_path, body, false, true)
+}
+
 /// Render, validate, and write the plan's config. The body is validated the
 /// way the loader would (`Config::validate_generated_toml`) BEFORE it touches
 /// disk, so boot can never persist a config selfware rejects. Parent
@@ -503,23 +585,10 @@ pub fn emit_config(plan: &WizardPlan) -> Result<PathBuf> {
     let body = plan
         .card
         .render_config(plan.model_override.as_deref(), plan.context_override)?;
-    crate::config::Config::validate_generated_toml(&body)?;
-    if let Some(parent) = plan.config_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(&plan.config_path) {
-        if meta.file_type().is_symlink() {
-            bail!(
-                "refusing to write config through symlink at {}",
-                plan.config_path.display()
-            );
-        }
-    }
-    crate::session::checkpoint::write_bytes_atomically(&plan.config_path, body.as_bytes(), 0o600)
-        .with_context(|| format!("writing {}", plan.config_path.display()))?;
-    let _ = crate::config::trust::add_trusted_config(&plan.config_path);
-    Ok(plan.config_path.clone())
+    let existed_before = std::fs::symlink_metadata(&plan.config_path).is_ok();
+    let trust_confirmed =
+        !existed_before || crate::config::trust::is_config_trusted(&plan.config_path);
+    write_validated_config_atomically_with_trust(&plan.config_path, &body, true, trust_confirmed)
 }
 
 /// Structured outcome of one doctor round against the emitted config.
@@ -894,6 +963,7 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
     }
 
     let plan = build_auto_wizard_plan(&env, config_path);
+    let existed_before = std::fs::symlink_metadata(&plan.config_path).is_ok();
     let written = emit_config(&plan)?;
     println!();
     println!(
@@ -901,6 +971,12 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
         plan.card.name, plan.card.endpoint, plan.card.model, plan.card.context_length
     );
     println!("  Validated & wrote config to {}", written.display());
+    if existed_before && !crate::config::trust::is_config_trusted(&written) {
+        println!(
+            "  Note: preserved existing `[safety]` settings without auto-trusting; run `selfware trust` after reviewing `{}` if this is a checkout-local config.",
+            written.display()
+        );
+    }
     println!(
         "  Pure-Rust engine: backend `{}` | recommended KV `{}` (4-bit `RotatedQ4_0` supported)",
         env.capabilities.selected_compute_backend.as_str(),
@@ -943,6 +1019,10 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
             plan.card.name
         );
     }
+
+    println!(
+        "  Next step: run `selfware guide --models` or `selfware guide --use <slug>` to inspect/upgrade local tiers (`gemma`, `lfm3`, `slq`, `bonsai`, `inkling`), or `selfware guide --tour` for the interactive walkthrough."
+    );
 
     if started_fg_server {
         crate::boot::model::shutdown_native_boot_server_async().await;
@@ -1048,11 +1128,18 @@ pub async fn run_boot_wizard_for_path(config_path: Option<PathBuf>) -> Result<()
         }
     }
 
+    let existed_before = std::fs::symlink_metadata(&plan.config_path).is_ok();
     emit_config(&plan)?;
     io.say(&format!(
         "  Config written to {}",
         plan.config_path.display()
     ));
+    if existed_before && !crate::config::trust::is_config_trusted(&plan.config_path) {
+        io.say(&format!(
+            "  Note: preserved existing `[safety]` settings without auto-trusting; run `selfware trust` after reviewing `{}` if this is a checkout-local config.",
+            plan.config_path.display()
+        ));
+    }
 
     // Store the key in the OS keyring, never the config — same handling as
     // the init wizard.
@@ -1077,6 +1164,9 @@ pub async fn run_boot_wizard_for_path(config_path: Option<PathBuf>) -> Result<()
     if !ok {
         bail!("boot: config did not pass llm-doctor — see hints above");
     }
+    io.say(
+        "  Next step: run `selfware guide --models`, `selfware guide --use <slug>`, or `selfware guide --tour` to explore/upgrade local models.",
+    );
     Ok(())
 }
 

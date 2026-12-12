@@ -38,23 +38,60 @@ pub(crate) fn write_cli_file_no_symlink(
     path: &std::path::Path,
     contents: impl AsRef<[u8]>,
 ) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(meta) = std::fs::symlink_metadata(parent) {
-            if meta.file_type().is_symlink() {
-                anyhow::bail!(
-                    "Refusing to write into symlinked directory '{}'",
-                    parent.display()
-                );
-            }
-        }
-    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent).with_context(
+        || {
+            format!(
+                "Refusing to write into symlinked directory or ancestor '{}'",
+                parent.display()
+            )
+        },
+    )?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             anyhow::bail!("Refusing to overwrite symlinked file '{}'", path.display());
         }
     }
     crate::session::checkpoint::write_bytes_atomically(path, contents.as_ref(), 0o600)
-        .with_context(|| format!("Failed to write '{}'", path.display()))
+        .with_context(|| format!("Failed to write '{}'", path.display()))?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent).with_context(
+        || {
+            format!(
+                "Output directory changed during write '{}'",
+                parent.display()
+            )
+        },
+    )?;
+    Ok(())
+}
+
+pub(crate) fn prepare_batch_output_dir(output_path: &std::path::Path) -> Result<()> {
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(output_path).with_context(
+        || {
+            format!(
+                "Refusing to write into symlinked output directory or ancestor '{}'",
+                output_path.display()
+            )
+        },
+    )?;
+    std::fs::create_dir_all(output_path).with_context(|| {
+        format!(
+            "Failed to create output directory '{}'",
+            output_path.display()
+        )
+    })?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(output_path).with_context(
+        || {
+            format!(
+                "Output directory '{}' changed to a symlink or non-directory",
+                output_path.display()
+            )
+        },
+    )?;
+    Ok(())
 }
 
 /// Parse task-file contents into a list of tasks.
@@ -133,6 +170,17 @@ pub(crate) async fn handle_batch_command(
     }
 
     let mut results: Vec<TaskResult> = Vec::with_capacity(tasks.len());
+
+    // Validate output directory ancestors before spending tokens running tasks.
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(std::path::Path::new(
+        &output,
+    ))
+    .with_context(|| {
+        format!(
+            "Refusing to write into symlinked output directory or ancestor '{}'",
+            output
+        )
+    })?;
 
     // Once for the whole batch, not per task: a dead backend should stop the
     // run before the first task, not fail every one of them.
@@ -218,16 +266,7 @@ pub(crate) async fn handle_batch_command(
 
     // ── Write results to output directory ──
     let output_path = std::path::Path::new(&output);
-    if let Ok(meta) = std::fs::symlink_metadata(output_path) {
-        if meta.file_type().is_symlink() {
-            anyhow::bail!(
-                "Refusing to write into symlinked output directory '{}'",
-                output
-            );
-        }
-    }
-    std::fs::create_dir_all(output_path)
-        .with_context(|| format!("Failed to create output directory '{}'", output))?;
+    prepare_batch_output_dir(output_path)?;
     let summary_path = output_path.join("batch_summary.txt");
     let mut summary = format!(
         "Batch Summary: {} total, {} passed, {} failed\n\n",
@@ -459,4 +498,54 @@ pub(crate) fn run_demo_scenario(scenario: DemoScenarioKind, fast: bool, quiet: b
     }
 
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod symlink_safety_tests {
+    use super::{prepare_batch_output_dir, write_cli_file_no_symlink};
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn batch_output_and_cli_writer_reject_symlink_ancestors_and_leaf_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside_dir = tmp.path().join("outside_dir");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let existing_real_sub = outside_dir.join("real_sub");
+        std::fs::create_dir(&existing_real_sub).unwrap();
+        let outside_file = tmp.path().join("outside_sentinel.txt");
+        std::fs::write(&outside_file, b"OUTSIDE_SENTINEL").unwrap();
+
+        let sym_parent = tmp.path().join("sym_parent");
+        symlink(&outside_dir, &sym_parent).unwrap();
+
+        // /tmp/.../sym_parent/out must fail closed before creating `out` inside outside_dir.
+        let sym_out = sym_parent.join("out");
+        assert!(prepare_batch_output_dir(&sym_out).is_err());
+        assert!(!outside_dir.join("out").exists());
+
+        // Existing real subdirectory reached via symlinked ancestor must fail closed.
+        assert!(write_cli_file_no_symlink(
+            &sym_parent.join("real_sub").join("summary.txt"),
+            b"leak"
+        )
+        .is_err());
+        assert!(!existing_real_sub.join("summary.txt").exists());
+
+        // Leaf file symlink inside real directory must still fail closed.
+        let real_dir = tmp.path().join("real_dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        let planted = real_dir.join("summary.txt");
+        symlink(&outside_file, &planted).unwrap();
+        assert!(write_cli_file_no_symlink(&planted, b"overwrite").is_err());
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"OUTSIDE_SENTINEL");
+
+        // Clean real directory succeeds.
+        let clean_out = tmp.path().join("clean_out");
+        prepare_batch_output_dir(&clean_out).unwrap();
+        write_cli_file_no_symlink(&clean_out.join("batch_summary.txt"), b"ok\n").unwrap();
+        assert_eq!(
+            std::fs::read(clean_out.join("batch_summary.txt")).unwrap(),
+            b"ok\n"
+        );
+    }
 }

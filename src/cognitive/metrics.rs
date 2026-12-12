@@ -10,8 +10,9 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Schema of the snapshots this build writes. Lines without a
-/// `schema_version` were written before the terminal-outcome fix and are not
-/// loaded (see [`MetricsStore`]).
+/// `schema_version` were written before the terminal-outcome fix and cause
+/// [`MetricsStore::load_all`] to fail closed rather than mixing legacy
+/// survivorship samples or mistaking a legacy-only file for an empty store.
 pub const PERFORMANCE_SNAPSHOT_SCHEMA: u32 = 1;
 
 /// How a task run ended. One snapshot is recorded per terminal outcome, so a
@@ -275,9 +276,38 @@ impl MetricsStore {
 
     /// Record a new performance snapshot (append to JSONL)
     pub fn record(&self, snapshot: &PerformanceSnapshot) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Self::check_parent_dir(parent)?;
             std::fs::create_dir_all(parent)?;
+            let pm = std::fs::symlink_metadata(parent)?;
+            if pm.file_type().is_symlink() || !pm.is_dir() {
+                anyhow::bail!(
+                    "Refusing to write metrics under symlink or non-directory parent {}",
+                    parent.display()
+                );
+            }
         }
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                anyhow::bail!(
+                    "Refusing to append metrics to symlink or non-regular file {}",
+                    self.path.display()
+                );
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&self.path)?
+        };
+        #[cfg(not(unix))]
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -305,30 +335,83 @@ impl MetricsStore {
         Ok(PerformanceSnapshot::average(&self.trend(n)?))
     }
 
-    fn load_all(&self) -> Result<Vec<PerformanceSnapshot>> {
-        if !self.path.exists() {
-            return Ok(Vec::new());
+    fn check_parent_dir(parent: &std::path::Path) -> Result<bool> {
+        match std::fs::symlink_metadata(parent) {
+            Ok(pm) => {
+                if pm.file_type().is_symlink() || !pm.is_dir() {
+                    anyhow::bail!(
+                        "Refusing metrics parent that is a symlink or non-directory: {}",
+                        parent.display()
+                    );
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                for anc in parent.ancestors().skip(1) {
+                    if anc.as_os_str().is_empty() {
+                        break;
+                    }
+                    match std::fs::symlink_metadata(anc) {
+                        Ok(am) => {
+                            if am.file_type().is_symlink() || !am.is_dir() {
+                                anyhow::bail!(
+                                    "Refusing metrics ancestor that is a symlink or non-directory: {}",
+                                    anc.display()
+                                );
+                            }
+                            break;
+                        }
+                        Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(ae) => return Err(ae.into()),
+                    }
+                }
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Load all performance snapshots from disk, failing closed on symlinks,
+    /// non-regular files, stat/read errors, or any legacy/corrupt JSONL line.
+    pub fn load_all(&self) -> Result<Vec<PerformanceSnapshot>> {
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if !Self::check_parent_dir(parent)? {
+                return Ok(Vec::new());
+            }
+        }
+        match std::fs::symlink_metadata(&self.path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    anyhow::bail!(
+                        "Refusing to read non-regular or symlinked metrics store {}",
+                        self.path.display()
+                    );
+                }
+            }
         }
         let content = crate::tools::file::read_to_string_capped(
             &self.path,
             crate::tools::file::MAX_SOURCE_READ_SIZE,
         )?;
         let mut snapshots = Vec::new();
-        let mut skipped = 0usize;
-        for line in content.lines() {
+        let mut bad_lines = Vec::new();
+        for (idx, line) in content.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
             match serde_json::from_str::<PerformanceSnapshot>(line) {
                 Ok(snapshot) => snapshots.push(snapshot),
-                Err(_) => skipped += 1,
+                Err(err) => bad_lines.push(format!("line {}: {}", idx + 1, err)),
             }
         }
-        if skipped > 0 {
-            tracing::debug!(
-                "Skipped {} legacy or unreadable performance snapshot line(s) in {}",
-                skipped,
-                self.path.display()
+        if !bad_lines.is_empty() {
+            anyhow::bail!(
+                "Refusing to load metrics store {} with {} legacy or corrupt snapshot line(s) ({})",
+                self.path.display(),
+                bad_lines.len(),
+                bad_lines[0]
             );
         }
         Ok(snapshots)

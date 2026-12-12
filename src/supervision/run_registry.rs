@@ -238,30 +238,73 @@ impl RunRegistry {
         Ok(())
     }
 
-    /// All records, newest first (by `started_unix`). Malformed files skipped.
+    /// All records, newest first (by `started_unix`).
+    ///
+    /// Symlink, non-regular, stat, read, or JSON parse failures on `*.json`
+    /// entries fail closed so `selfware runs` never prints an empty registry
+    /// when unreadable, symlinked, or corrupt run records exist on disk.
     pub fn list(&self) -> Result<Vec<RunRecord>> {
+        let dir_meta = std::fs::symlink_metadata(&self.dir)
+            .with_context(|| format!("stat run registry dir {}", self.dir.display()))?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            anyhow::bail!(
+                "Refusing to list non-directory or symlinked run registry dir {}",
+                self.dir.display()
+            );
+        }
         let mut out = Vec::new();
+        let mut errors = Vec::new();
         for entry in std::fs::read_dir(&self.dir)
             .with_context(|| format!("read dir {}", self.dir.display()))?
         {
             let entry = entry?;
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() || !ft.is_file() {
-                continue;
-            }
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            let is_json = path.extension().and_then(|e| e.to_str()) == Some("json");
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(e) => {
+                    if is_json {
+                        errors.push(format!("stat {}: {e}", path.display()));
+                    }
+                    continue;
+                }
+            };
+            if ft.is_symlink() {
+                if is_json {
+                    errors.push(format!(
+                        "{}: expected regular run record file, found symlink",
+                        path.display()
+                    ));
+                }
                 continue;
             }
-            if let Ok(data) =
-                crate::session::checkpoint::read_regular_checkpoint_file(&path, "run record")
-            {
-                if let Ok(rec) = serde_json::from_str::<RunRecord>(&data) {
-                    out.push(rec);
+            if !ft.is_file() {
+                if is_json {
+                    errors.push(format!(
+                        "{}: expected regular run record file, found non-regular entry",
+                        path.display()
+                    ));
                 }
+                continue;
             }
+            if !is_json {
+                continue;
+            }
+            match crate::session::checkpoint::read_regular_checkpoint_file(&path, "run record") {
+                Ok(data) => match serde_json::from_str::<RunRecord>(&data) {
+                    Ok(rec) => out.push(rec),
+                    Err(e) => errors.push(format!("parse {}: {e}", path.display())),
+                },
+                Err(e) => errors.push(format!("read {}: {e:#}", path.display())),
+            }
+        }
+        if !errors.is_empty() {
+            anyhow::bail!(
+                "Failed to load {} run record(s) from {}:\n  - {}",
+                errors.len(),
+                self.dir.display(),
+                errors.join("\n  - ")
+            );
         }
         out.sort_by_key(|b| std::cmp::Reverse(b.started_unix));
         Ok(out)

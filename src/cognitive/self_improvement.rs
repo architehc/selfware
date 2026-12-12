@@ -13,9 +13,9 @@ use std::path::Path;
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-// Decision: keep std::sync::RwLock. All public methods are synchronous.
-// If async methods are added later, consider parking_lot::RwLock first (no poisoning)
-// and only move to tokio::sync::RwLock if guards must be held across await points.
+// Decision: keep std::sync::RwLock (recovering poisoned guards via into_inner).
+// All public methods are synchronous; only move to tokio::sync::RwLock if
+// async methods are added later and guards must be held across await points.
 
 /// Global limit for record vectors to prevent unbounded memory growth in long-running sessions.
 const MAX_ENTRIES: usize = 10_000;

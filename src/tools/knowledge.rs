@@ -7,10 +7,10 @@ use crate::config::SafetyConfig;
 use crate::tools::file::{resolve_safety_config, validate_tool_path};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 use tokio::sync::RwLock;
 
 use super::Tool;
@@ -264,8 +264,8 @@ pub struct GraphStats {
 }
 
 // Global knowledge graph instance
-static KNOWLEDGE_GRAPH: Lazy<RwLock<KnowledgeGraph>> =
-    Lazy::new(|| RwLock::new(KnowledgeGraph::new()));
+static KNOWLEDGE_GRAPH: LazyLock<RwLock<KnowledgeGraph>> =
+    LazyLock::new(|| RwLock::new(KnowledgeGraph::new()));
 
 // ============================================================================
 // Knowledge Add Tool

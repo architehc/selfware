@@ -19,7 +19,6 @@ use crate::boot::model::{
     ensure_model_spec, find_boot_model_spec, BootModelSpec,
 };
 use crate::boot::wizard::{default_config_path, BootIo, StdinIo};
-use crate::config::Config;
 use crate::engine::{
     probe_device_kernel_capabilities, ComputeDevicePreference, DeviceKernelCapabilities,
     KvPrecision,
@@ -28,7 +27,7 @@ use crate::engine::{
 /// Minimum post-download free disk cushion (4 GiB = 4,096 MiB) required before
 /// downloading a new `.gguf` model so model onboarding never eats the user's
 /// remaining SSD space.
-pub const GUIDE_MIN_FREE_DISK_RESERVE_MB: u64 = 4_096;
+pub const GUIDE_MIN_FREE_DISK_RESERVE_MB: u64 = model::GUIDE_MIN_FREE_DISK_RESERVE_MB;
 
 /// Curated entry in Selfware's built-in pure-Rust small-model catalog.
 #[derive(Debug, Clone, Copy)]
@@ -73,19 +72,21 @@ pub const SMALL_MODEL_GUIDE_CATALOG: &[SmallModelGuideEntry] = &[
             "1",
             "gemma",
             "functiongemma",
+            "functiongemma-270m-it",
             "boot-assistant",
             "local-bundled",
+            "local-functiongemma-270m",
             "270m",
         ],
         model_id: model::SHIPPED_BOOT_MODEL_ID,
         card_name: "local-bundled",
         default_context_length: model::FUNCTIONGEMMA_CTX_32K,
         max_compressed_context: model::FUNCTIONGEMMA_CTX_32K,
-        default_kv_precision: KvPrecision::RotatedQ4K2V,
+        default_kv_precision: KvPrecision::GsqQ4_0,
         head_dim: 256,
-        title: "FunctionGemma 270M IT (Featherweight Router · TurboQuant KV)",
-        arch_summary: "270M dense · UD-Q6_K_XL · 273 MiB GGUF",
-        speed_tier: "~180-280 tok/s (SIMD / Metal TurboQuant K4V2)",
+        title: "FunctionGemma 270M IT (Featherweight Router · GSQ-Q4 KV)",
+        arch_summary: "270M dense · RLVR Q8_0 / Q6_K · 273 MiB GGUF",
+        speed_tier: "~180-280 tok/s (SIMD / Metal GSQ-Q4 / Q8_0)",
         quality_rank: 1,
         best_for: "Instant offline Q&A, tool routing, config diagnostics, ultra-tight RAM (<1 GiB)",
         limitation: "Not intended for multi-file code generation or deep refactoring",
@@ -100,7 +101,10 @@ pub const SMALL_MODEL_GUIDE_CATALOG: &[SmallModelGuideEntry] = &[
             "lfm3-128k",
             "lfm3-256k",
             "lfm3-1.7b-gsq-1gb",
+            "local-lfm3-1gb",
             "local-lfm3-64k",
+            "local-lfm3-128k",
+            "local-lfm3-256k",
         ],
         model_id: "lfm3-1.7b-gsq-1gb",
         card_name: "local-lfm3-64k",
@@ -121,9 +125,12 @@ pub const SMALL_MODEL_GUIDE_CATALOG: &[SmallModelGuideEntry] = &[
             "3",
             "slq",
             "lfm3-slq",
+            "lfm3-slq-128k",
+            "lfm3-slq-256k",
             "lfm3-1.7b-gsq-slq",
             "local-lfm3-slq",
             "local-lfm3-slq-128k",
+            "local-lfm3-slq-256k",
         ],
         model_id: "lfm3-1.7b-gsq-slq",
         card_name: "local-lfm3-slq",
@@ -146,9 +153,11 @@ pub const SMALL_MODEL_GUIDE_CATALOG: &[SmallModelGuideEntry] = &[
             "bonsai",
             "bonsai-27b",
             "bonsai-64k",
+            "bonsai-128k",
             "ternary-bonsai-2.5-27b-ptq1",
             "local-bonsai-27b",
             "local-bonsai-64k",
+            "local-bonsai-128k",
         ],
         model_id: model::BONSAI_27B_MODEL_ID,
         card_name: "local-bonsai-27b",
@@ -285,9 +294,10 @@ pub fn assess_guide_catalog(env: &BootChatEnvironment) -> GuideCatalogReport {
             p.is_file() && model::verify_model_file_spec(&p, spec).unwrap_or(false)
         });
         let required_ram_mb = model::required_ram_mb_for_spec(spec, entry.default_context_length);
-        let hardware_fits = tier
-            .map(|t| t.hardware_fits && t.readiness.ram_ok)
-            .unwrap_or(ram_measured && usable_memory_mb >= required_ram_mb);
+        let hardware_fits = tier.map(|t| t.hardware_fits).unwrap_or_else(|| {
+            env.hw
+                .can_fit_cohort_model(spec.id, entry.default_context_length)
+        });
         let (active_ctx, active_kv) = if hardware_fits {
             model::adaptive_compressed_context_for_spec(spec, usable_memory_mb, ram_measured)
         } else {
@@ -302,11 +312,7 @@ pub fn assess_guide_catalog(env: &BootChatEnvironment) -> GuideCatalogReport {
         } else {
             additional_download_mb.saturating_add(GUIDE_MIN_FREE_DISK_RESERVE_MB)
         };
-        let disk_reserve_ok = if cached_on_disk {
-            !env.disk_measured || env.disk_available_mb >= 64
-        } else {
-            env.disk_measured && env.disk_available_mb >= required_free_disk_mb
-        };
+        let disk_reserve_ok = env.disk_measured && env.disk_available_mb >= required_free_disk_mb;
         let post_download_free_disk_mb = if env.disk_measured {
             Some(env.disk_available_mb.saturating_sub(additional_download_mb))
         } else {
@@ -358,28 +364,32 @@ pub fn assess_guide_catalog(env: &BootChatEnvironment) -> GuideCatalogReport {
     });
 
     for row in &mut rows {
-        row.fit_badge = match (
-            row.recommended,
-            row.eligible,
-            row.cached_on_disk,
-            row.hardware_fits,
-            row.disk_measured,
-            row.disk_reserve_ok,
-        ) {
-            (true, true, true, _, _, _) => "★ RECOMMENDED · READY ON DISK".to_string(),
-            (true, true, false, _, _, _) => "★ RECOMMENDED · FITS".to_string(),
-            (false, true, true, _, _, _) => "READY ON DISK".to_string(),
-            (false, true, false, _, _, _) => "FITS".to_string(),
-            (_, _, _, false, _, _) if !ram_measured => "UNMEASURED RAM".to_string(),
-            (_, _, _, false, _, _) => {
-                format!("NEEDS {} MiB RAM/VRAM", row.required_ram_mb)
+        row.fit_badge = if !ram_measured && !row.hardware_fits {
+            "UNMEASURED RAM".to_string()
+        } else if !row.hardware_fits {
+            format!("NEEDS {} MiB RAM/VRAM", row.required_ram_mb)
+        } else if !row.disk_measured {
+            if row.cached_on_disk {
+                "CACHED (UNMEASURED FREE DISK)".to_string()
+            } else {
+                "UNMEASURED FREE DISK".to_string()
             }
-            (_, _, _, true, false, _) => "UNMEASURED FREE DISK".to_string(),
-            (_, _, _, true, true, false) => format!(
-                "PROTECTED DISK (<{} MiB reserve)",
-                GUIDE_MIN_FREE_DISK_RESERVE_MB
-            ),
-            _ => "UNAVAILABLE".to_string(),
+        } else if !row.disk_reserve_ok {
+            if row.cached_on_disk {
+                "PROTECTED DISK (<64 MiB scratch)".to_string()
+            } else {
+                format!(
+                    "PROTECTED DISK (<{} MiB reserve)",
+                    GUIDE_MIN_FREE_DISK_RESERVE_MB
+                )
+            }
+        } else {
+            match (row.recommended, row.cached_on_disk) {
+                (true, true) => "★ RECOMMENDED · READY ON DISK".to_string(),
+                (true, false) => "★ RECOMMENDED · FITS".to_string(),
+                (false, true) => "READY ON DISK".to_string(),
+                (false, false) => "FITS".to_string(),
+            }
         };
     }
 
@@ -430,7 +440,42 @@ pub struct GuideDiskUsageReport {
     pub total_cached_bytes: u64,
     pub total_cached_mb: u64,
     pub reclaimable_unused_mb: u64,
+    pub session_logs_bytes: u64,
+    pub session_logs_mb: u64,
+    pub audit_logs_bytes: u64,
+    pub audit_logs_mb: u64,
     pub files: Vec<CachedModelFileEntry>,
+}
+
+fn measure_jsonl_dir_bytes(dir: &Path) -> u64 {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".jsonl"))
+        {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+fn companion_runtime_log_dirs(cache_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    if cache_dir.file_name().and_then(|n| n.to_str()) == Some("boot") {
+        let root = cache_dir.parent()?;
+        Some((root.join("session_logs"), root.join("audit")))
+    } else {
+        None
+    }
 }
 
 fn model_matches_active(
@@ -445,8 +490,13 @@ fn model_matches_active(
     if file_name.eq_ignore_ascii_case(active) {
         return true;
     }
+    let resolved_spec = model::find_boot_model_spec(active)
+        .or_else(|| find_card(active).and_then(|card| model::find_boot_model_spec(card.model)));
     if let Some(spec) = spec_opt {
         if spec.id.eq_ignore_ascii_case(active) || spec.file_name.eq_ignore_ascii_case(active) {
+            return true;
+        }
+        if resolved_spec.is_some_and(|resolved| resolved.id == spec.id) {
             return true;
         }
         // `local-lfm3-64k` / `128k` / `256k` all share `LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf`
@@ -456,9 +506,25 @@ fn model_matches_active(
         {
             return true;
         }
+    } else if resolved_spec
+        .is_some_and(|resolved| resolved.file_name.eq_ignore_ascii_case(file_name))
+    {
+        return true;
     }
     if let Some(g) = guide_opt {
-        if g.slug.eq_ignore_ascii_case(active) || g.card_name.eq_ignore_ascii_case(active) {
+        if g.slug.eq_ignore_ascii_case(active)
+            || g.card_name.eq_ignore_ascii_case(active)
+            || g.aliases.iter().any(|a| a.eq_ignore_ascii_case(active))
+        {
+            return true;
+        }
+    }
+    if let Some(active_guide) = find_guide_model(active) {
+        if guide_opt.is_some_and(|g| g.slug == active_guide.slug)
+            || spec_opt.is_some_and(|s| s.id == active_guide.model_id)
+            || find_boot_model_spec(active_guide.model_id)
+                .is_some_and(|s| s.file_name.eq_ignore_ascii_case(file_name))
+        {
             return true;
         }
     }
@@ -496,10 +562,10 @@ pub fn inspect_guide_disk_usage(
             let size_mb = size_bytes.div_ceil(1024 * 1024);
             let spec_opt = model::BOOT_MODELS
                 .iter()
-                .find(|s| s.file_name == name && s.size_bytes == size_bytes);
+                .find(|s| s.file_name.eq_ignore_ascii_case(name));
             // O(1) metadata + 4-byte GGUF magic check for instant listing (<1ms);
             // full SHA-256 verification runs during activation (`ensure_model_spec`).
-            let matches_known_spec_size = spec_opt.is_some()
+            let matches_known_spec_size = spec_opt.is_some_and(|s| s.size_bytes == size_bytes)
                 && std::fs::File::open(&path)
                     .and_then(|mut f| {
                         use std::io::Read;
@@ -528,6 +594,15 @@ pub fn inspect_guide_disk_usage(
         }
     }
 
+    let (session_logs_bytes, audit_logs_bytes) = companion_runtime_log_dirs(cache_dir)
+        .map(|(sdir, adir)| {
+            (
+                measure_jsonl_dir_bytes(&sdir),
+                measure_jsonl_dir_bytes(&adir),
+            )
+        })
+        .unwrap_or((0, 0));
+
     GuideDiskUsageReport {
         boot_cache_dir: cache_dir.display().to_string(),
         disk_available_mb,
@@ -536,6 +611,10 @@ pub fn inspect_guide_disk_usage(
         total_cached_bytes,
         total_cached_mb: total_cached_bytes.div_ceil(1024 * 1024),
         reclaimable_unused_mb: reclaimable_bytes.div_ceil(1024 * 1024),
+        session_logs_bytes,
+        session_logs_mb: session_logs_bytes.div_ceil(1024 * 1024),
+        audit_logs_bytes,
+        audit_logs_mb: audit_logs_bytes.div_ceil(1024 * 1024),
         files,
     }
 }
@@ -546,6 +625,25 @@ pub struct GuideDiskCleanOutcome {
     pub reclaimed_bytes: u64,
     pub reclaimed_mb: u64,
     pub skipped_active: Vec<String>,
+}
+
+/// Return `true` if `target` (e.g. `"gemma"`, `"boot-assistant"`, or `"all"`)
+/// would delete the currently `active_model`.
+pub(crate) fn clean_target_matches_active(target: &str, active_model: Option<&str>) -> bool {
+    let selector = target.trim().to_ascii_lowercase();
+    if selector.is_empty() || selector == "unused" || selector == "logs" {
+        return false;
+    }
+    if selector == "all" {
+        return active_model.is_some_and(|a| !a.trim().is_empty());
+    }
+    let Some(entry) = find_guide_model(&selector) else {
+        return false;
+    };
+    let Some(spec) = find_boot_model_spec(entry.model_id) else {
+        return false;
+    };
+    model_matches_active(active_model, spec.file_name, Some(spec), Some(entry))
 }
 
 /// Safely remove cached `.gguf` files in `cache_dir` matching `target`
@@ -559,8 +657,41 @@ pub fn clean_guide_models(
     let selector = target.trim().to_ascii_lowercase();
     if selector.is_empty() {
         bail!(
-            "Specify which cached model to clean: `unused` (keeps active model) or a model slug (`gemma`, `lfm3`, `slq`, `bonsai`, `inkling`)."
+            "Specify which cached target to clean: `unused` (keeps active model), `logs` (prunes old session/audit JSONL logs), or a model slug (`gemma`, `lfm3`, `slq`, `bonsai`, `inkling`)."
         );
+    }
+
+    if selector == "logs" {
+        let (sdir, adir) = companion_runtime_log_dirs(cache_dir).unwrap_or_else(|| {
+            let s = crate::agent::session_log::SessionLogger::production_session_logs_dir()
+                .unwrap_or_else(|| cache_dir.join("session_logs"));
+            let a = crate::safety::audit::AuditLogger::production_audit_dir()
+                .unwrap_or_else(|| cache_dir.join("audit"));
+            (s, a)
+        });
+        let today_audit = format!("{}.jsonl", chrono::Utc::now().format("%Y-%m-%d"));
+        let (s_cnt, s_bytes) =
+            crate::agent::session_log::prune_session_logs_dir(&sdir, 20, 16 * 1024 * 1024, None);
+        let (a_cnt, a_bytes) = crate::safety::audit::prune_audit_logs_dir(
+            &adir,
+            14,
+            16 * 1024 * 1024,
+            Some(&today_audit),
+        );
+        let reclaimed_bytes = s_bytes.saturating_add(a_bytes);
+        let mut removed_files = Vec::new();
+        if s_cnt > 0 {
+            removed_files.push(format!("session_logs ({s_cnt} rotated files)"));
+        }
+        if a_cnt > 0 {
+            removed_files.push(format!("audit ({a_cnt} rotated files)"));
+        }
+        return Ok(GuideDiskCleanOutcome {
+            removed_files,
+            reclaimed_bytes,
+            reclaimed_mb: reclaimed_bytes.div_ceil(1024 * 1024),
+            skipped_active: vec![today_audit],
+        });
     }
 
     let specific_entry = if selector == "unused" || selector == "all" {
@@ -568,12 +699,24 @@ pub fn clean_guide_models(
     } else {
         Some(find_guide_model(&selector).ok_or_else(|| {
             anyhow::anyhow!(
-                "Unknown model target `{target}`. Expected `unused`, `all`, or one of: gemma, lfm3, slq, bonsai, inkling."
+                "Unknown clean target `{target}`. Expected `unused`, `logs`, `all`, or one of: gemma, lfm3, slq, bonsai, inkling."
             )
         })?)
     };
 
     let specific_spec = specific_entry.and_then(|e| find_boot_model_spec(e.model_id));
+
+    if selector != "all" {
+        if let Some(spec) = specific_spec {
+            if model_matches_active(active_model, spec.file_name, Some(spec), specific_entry) {
+                bail!(
+                    "Refusing to delete `{}` while it is the active session model (`{}`). Switch models first with `/guide use <other>` or pass `all` offline.",
+                    spec.file_name,
+                    active_model.unwrap_or_default()
+                );
+            }
+        }
+    }
 
     let mut removed_files = Vec::new();
     let mut skipped_active = Vec::new();
@@ -605,12 +748,14 @@ pub fn clean_guide_models(
             continue;
         }
 
-        let spec_opt = model::BOOT_MODELS.iter().find(|s| s.file_name == name);
+        let spec_opt = model::BOOT_MODELS
+            .iter()
+            .find(|s| s.file_name.eq_ignore_ascii_case(name));
         let guide_opt = spec_opt.and_then(|s| find_guide_model(s.id));
         let is_active = model_matches_active(active_model, name, spec_opt, guide_opt);
 
         let matches_target = match specific_spec {
-            Some(spec) => name == spec.file_name,
+            Some(spec) => name.eq_ignore_ascii_case(spec.file_name),
             None if selector == "all" => true,
             None => {
                 // `unused`
@@ -778,6 +923,12 @@ pub fn format_guide_disk_text(report: &GuideDiskUsageReport) -> String {
         report.files.len(),
         report.reclaimable_unused_mb
     ));
+    if report.session_logs_bytes > 0 || report.audit_logs_bytes > 0 {
+        out.push_str(&format!(
+            "  Runtime log: {} MiB session_logs + {} MiB audit (`selfware guide --clean logs`)\n",
+            report.session_logs_mb, report.audit_logs_mb
+        ));
+    }
 
     if report.files.is_empty() {
         out.push_str("  (No `.gguf` models currently cached on disk.)\n");
@@ -1027,6 +1178,18 @@ pub async fn verify_live_completion_roundtrip(
     if model::is_stub_json_value(&payload) {
         bail!("endpoint returned non-neural stub response instead of live model inference");
     }
+    if let Some(resp_model) = payload
+        .get("model")
+        .and_then(|m| m.as_str())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        if !crate::boot::endpoint_scout::boot_model_ids_agree(resp_model, model_id) {
+            bail!(
+                "completion response served model `{resp_model}`, which does not agree with verified model `{model_id}`"
+            );
+        }
+    }
     let choices = payload
         .get("choices")
         .and_then(|c| c.as_array())
@@ -1052,6 +1215,17 @@ pub async fn enable_guide_small_model(
     entry: &'static SmallModelGuideEntry,
     cache_dir: &Path,
     persist_config_path: Option<&Path>,
+) -> Result<GuideEnableOutcome> {
+    enable_guide_small_model_with_trust(entry, cache_dir, persist_config_path, true).await
+}
+
+/// Variant of [`enable_guide_small_model`] allowing callers to control whether
+/// `add_trusted_config` is invoked when persisting `persist_config_path`.
+pub async fn enable_guide_small_model_with_trust(
+    entry: &'static SmallModelGuideEntry,
+    cache_dir: &Path,
+    persist_config_path: Option<&Path>,
+    trust_confirmed: bool,
 ) -> Result<GuideEnableOutcome> {
     let env = probe_boot_chat_environment(cache_dir);
     let report = assess_guide_catalog(&env);
@@ -1102,6 +1276,47 @@ pub async fn enable_guide_small_model(
         );
     }
 
+    verify_and_persist_guide_endpoint(
+        entry,
+        model_path,
+        server_url,
+        target_ctx,
+        persist_config_path,
+        trust_confirmed,
+    )
+    .await
+}
+
+pub(crate) fn render_guide_config_for_verified_endpoint(
+    card: &crate::boot::cards::RecipeCard,
+    verified_served_model: &str,
+    server_url: &str,
+    live_context_length: Option<usize>,
+) -> Result<String> {
+    let verified_ctx = live_context_length.filter(|&ctx| ctx > 0);
+    let mut rendered = card.render_config(Some(verified_served_model), verified_ctx)?;
+    if verified_ctx.is_none() {
+        rendered = rendered
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("context_length ="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        rendered.push('\n');
+    }
+    if server_url != card.endpoint {
+        rendered = rendered.replacen(card.endpoint, server_url, 1);
+    }
+    Ok(rendered)
+}
+
+pub(crate) async fn verify_and_persist_guide_endpoint(
+    entry: &'static SmallModelGuideEntry,
+    model_path: PathBuf,
+    server_url: String,
+    target_ctx: usize,
+    persist_config_path: Option<&Path>,
+    trust_confirmed: bool,
+) -> Result<GuideEnableOutcome> {
     let mut scouted = probe_openai_endpoint(
         &server_url,
         "Pure-Rust Local Guide Engine",
@@ -1117,32 +1332,41 @@ pub async fn enable_guide_small_model(
             "Pure-Rust server started at `{server_url}`, but `/v1/models` verification failed."
         )
     })?;
-    scouted.model = entry.model_id.to_string();
+    scouted.context_length = scouted.context_length.filter(|&ctx| ctx > 0);
 
-    let (rt_ms, preview) =
-        verify_live_completion_roundtrip(&server_url, entry.model_id, Duration::from_secs(30))
-            .await?;
+    if !crate::boot::endpoint_scout::boot_model_ids_agree(&scouted.model, entry.model_id) {
+        bail!(
+            "Refusing optimistic model switch: endpoint `{server_url}` advertised `/v1/models` id `{}`, which does not agree with requested guide model `{}`.",
+            scouted.model,
+            entry.model_id
+        );
+    }
+
+    let verified_served_model = scouted.model.clone();
+    let (rt_ms, preview) = verify_live_completion_roundtrip(
+        &server_url,
+        &verified_served_model,
+        Duration::from_secs(30),
+    )
+    .await?;
 
     let mut saved_path = None;
     if let Some(cfg_target) = persist_config_path {
         let card = find_card(entry.card_name)
             .ok_or_else(|| anyhow::anyhow!("missing recipe card {}", entry.card_name))?;
-        // Render with the live server's endpoint if port differed from 8787
-        let mut rendered = card.render_config(
-            Some(entry.model_id),
-            Some(scouted.context_length.unwrap_or(target_ctx)),
+        let rendered = render_guide_config_for_verified_endpoint(
+            card,
+            &verified_served_model,
+            &server_url,
+            scouted.context_length,
         )?;
-        if server_url != card.endpoint {
-            rendered = rendered.replacen(card.endpoint, &server_url, 1);
-        }
-        Config::validate_generated_toml(&rendered)?;
-        if let Some(parent) = cfg_target.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        std::fs::write(cfg_target, rendered)
-            .with_context(|| format!("failed to write config to {}", cfg_target.display()))?;
+        crate::boot::wizard::write_validated_config_atomically_with_trust(
+            cfg_target,
+            &rendered,
+            true,
+            trust_confirmed,
+        )
+        .with_context(|| format!("failed to write config to {}", cfg_target.display()))?;
         saved_path = Some(cfg_target.to_path_buf());
     }
 
@@ -1274,16 +1498,16 @@ pub async fn guide_use_model_for_agent(
     let cache_dir = boot_dir();
     let outcome = enable_guide_small_model(entry, &cache_dir, None).await?;
     agent.apply_scouted_endpoint(&outcome.scouted)?;
-    let ctx_len = outcome
-        .scouted
-        .context_length
-        .unwrap_or(entry.default_context_length);
+    let ctx_note = match outcome.scouted.context_length.filter(|&ctx| ctx > 0) {
+        Some(ctx_len) => format!("ctx {ctx_len}"),
+        None => "ctx unverified".to_string(),
+    };
     let summary = format!(
-        "✅ Activated `{}` ({}) on `{}` (ctx {} · live inference verified in {}ms, {})",
+        "✅ Activated `{}` ({}) on `{}` ({} · live inference verified in {}ms, {})",
         entry.slug,
-        entry.model_id,
+        outcome.scouted.model,
         outcome.endpoint_url,
-        ctx_len,
+        ctx_note,
         outcome.latency_ms,
         outcome.completion_detail
     );
@@ -1545,13 +1769,12 @@ pub async fn run_guide_cli(opts: GuideCliOptions, active_model: Option<&str>) ->
                     }
                 }
                 let rendered = card.render_config(None, None)?;
-                Config::validate_generated_toml(&rendered)?;
-                if let Some(parent) = target_cfg.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                }
-                std::fs::write(&target_cfg, rendered)?;
+                crate::boot::wizard::write_validated_config_atomically_with_trust(
+                    &target_cfg,
+                    &rendered,
+                    true,
+                    true,
+                )?;
                 io.say(&format!(
                     "  ✅ Wrote zero-disk `{card_name}` config to {}",
                     target_cfg.display()
@@ -1861,5 +2084,488 @@ mod tests {
         assert_eq!(lfm3_4c.context_length, model::LFM3_CTX_256K);
         assert!(!bonsai_4c.hardware_fits);
         assert_eq!(bonsai_4c.context_length, model::BONSAI_CTX_32K);
+    }
+
+    #[test]
+    fn guide_disk_reports_and_cleans_companion_runtime_logs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let boot_dir = tmp.path().join("boot");
+        let sess_dir = tmp.path().join("session_logs");
+        let audit_dir = tmp.path().join("audit");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        std::fs::create_dir_all(&audit_dir).unwrap();
+
+        for i in 0..25 {
+            std::fs::write(
+                sess_dir.join(format!("sess-{i:03}.jsonl")),
+                vec![b's'; 4096],
+            )
+            .unwrap();
+        }
+        for i in 1..=20 {
+            std::fs::write(
+                audit_dir.join(format!("2025-01-{i:02}.jsonl")),
+                vec![b'a'; 4096],
+            )
+            .unwrap();
+        }
+
+        let before = inspect_guide_disk_usage(&boot_dir, None);
+        assert_eq!(before.session_logs_bytes, 25 * 4096);
+        assert_eq!(before.audit_logs_bytes, 20 * 4096);
+
+        let cleaned = clean_guide_models(&boot_dir, "logs", None).unwrap();
+        assert_eq!(cleaned.reclaimed_bytes, (5 + 6) * 4096);
+
+        let after = inspect_guide_disk_usage(&boot_dir, None);
+        assert_eq!(after.session_logs_bytes, 20 * 4096);
+        assert_eq!(after.audit_logs_bytes, 14 * 4096);
+    }
+
+    #[test]
+    fn write_validated_config_atomically_refuses_symlinks_and_enforces_disk_reserve() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let card = find_card("local-bundled").expect("local-bundled card");
+        let body = card.render_config(None, None).expect("render card");
+
+        let normal_path = tmp.path().join("nested").join("selfware.toml");
+        crate::boot::wizard::write_validated_config_atomically(&normal_path, &body)
+            .expect("normal atomic write");
+        assert!(normal_path.is_file());
+
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("target.toml");
+            std::fs::write(&target, "placeholder").unwrap();
+            let link = tmp.path().join("link.toml");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = crate::boot::wizard::write_validated_config_atomically(&link, &body)
+                .expect_err("symlink config target must be refused");
+            assert!(err.to_string().contains("symlink"), "{err}");
+        }
+
+        // Rule 5 disk reserve helper: uncached cohort model with < 4 GiB post-download fails closed,
+        // unmeasured disk fails closed, cached model passes.
+        let bonsai = find_boot_model_spec(model::BONSAI_27B_MODEL_ID).unwrap();
+        assert!(
+            model::check_download_disk_reserve_with_measurement(bonsai, false, 6_000, true)
+                .is_err()
+        );
+        assert!(
+            model::check_download_disk_reserve_with_measurement(bonsai, false, 20_000, false)
+                .is_err()
+        );
+        assert!(
+            model::check_download_disk_reserve_with_measurement(bonsai, true, 500, true).is_ok()
+        );
+        assert!(
+            model::check_download_disk_reserve_with_measurement(bonsai, true, 500, false).is_err(),
+            "cached model with unmeasured free disk must fail closed"
+        );
+        assert!(
+            model::check_download_disk_reserve_with_measurement(bonsai, true, 32, true).is_err(),
+            "cached model with < 64 MiB free scratch disk must fail closed"
+        );
+        assert!(
+            model::check_download_disk_reserve_with_measurement(bonsai, false, 15_000, true)
+                .is_ok()
+        );
+
+        // Cached GGUF with unmeasured free disk must NEVER be eligible or badged READY ON DISK / FITS.
+        let unmeasured_boot = tempfile::tempdir().expect("tempdir");
+        let mut unmeasured_env = crate::boot::chat::build_boot_chat_environment_from_parts(
+            crate::engine::hardware_probe::HardwareProfile::from_json_str(
+                r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M3 Max","cpu_cores":14,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":65536,"ram_available_mb":56000,"ram_available_measured":true,"gpus":[]}"#,
+            )
+            .unwrap(),
+            crate::boot::model::BootMemorySnapshot {
+                selfware_rss_mb: 48,
+                llama_server_pid: None,
+                llama_server_rss_mb: None,
+                llama_server_ctx: None,
+                combined_rss_mb: 48,
+                system_available_mb: 56_000,
+                system_total_mb: 65_536,
+                measured: true,
+            },
+            0,
+            false,
+            unmeasured_boot.path(),
+            crate::boot::chat::InstalledLocalRuntimes::default(),
+        );
+        for tier in &mut unmeasured_env.tiers {
+            tier.cached_on_disk = true;
+        }
+        let unmeasured_report = assess_guide_catalog(&unmeasured_env);
+        assert!(
+            unmeasured_report.recommended_slug.is_none(),
+            "unmeasured free disk must not recommend any local download/cached tier"
+        );
+        for row in &unmeasured_report.models {
+            assert!(row.cached_on_disk);
+            assert!(!row.disk_measured);
+            assert!(!row.disk_reserve_ok);
+            assert!(!row.eligible);
+            assert!(
+                row.fit_badge.contains("UNMEASURED FREE DISK"),
+                "expected UNMEASURED FREE DISK badge, got {}",
+                row.fit_badge
+            );
+            assert!(!row.fit_badge.contains("READY ON DISK"));
+            assert!(!row.fit_badge.contains("FITS"));
+        }
+    }
+
+    #[test]
+    fn write_validated_config_preserves_existing_safety_allowed_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_path = tmp.path().join("selfware.toml");
+        let existing = r#"endpoint = "https://openrouter.ai/api/v1"
+model = "old-model"
+
+[safety]
+allowed_paths = ["./**", "/Users/ivo/projects/**"]
+strict_permissions = true
+"#;
+        std::fs::write(&cfg_path, existing).unwrap();
+
+        let card = find_card("local-lfm3-64k").expect("lfm3 card");
+        let new_body = card.render_config(None, None).expect("render lfm3");
+        crate::boot::wizard::write_validated_config_atomically_with_trust(
+            &cfg_path, &new_body, true, false,
+        )
+        .expect("preserve-safety atomic write");
+
+        let written = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            written.contains("/Users/ivo/projects/**"),
+            "existing allowed_paths must be preserved: {written}"
+        );
+        assert!(
+            written.contains("strict_permissions = true"),
+            "existing [safety] fields must be preserved: {written}"
+        );
+        assert!(
+            written.contains("lfm3-1.7b-gsq-64k"),
+            "updated model must be written: {written}"
+        );
+    }
+
+    #[test]
+    fn clean_guide_models_refuses_uncached_active_model_deletion() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // Empty cache dir (no .gguf present) and even non-existent cache dir must refuse
+        // deleting the active model by id or slug.
+        for target in ["boot-assistant", "gemma"] {
+            let err = clean_guide_models(tmp.path(), target, Some("boot-assistant"))
+                .expect_err("deleting uncached active model must fail");
+            assert!(
+                err.to_string().contains("active session model"),
+                "unexpected error for `{target}`: {err}"
+            );
+            let missing_dir = tmp.path().join("missing_boot");
+            let err_missing = clean_guide_models(&missing_dir, target, Some("boot-assistant"))
+                .expect_err("deleting active model in missing dir must fail");
+            assert!(
+                err_missing.to_string().contains("active session model"),
+                "unexpected error for `{target}` in missing dir: {err_missing}"
+            );
+        }
+        assert!(clean_target_matches_active(
+            "boot-assistant",
+            Some("boot-assistant")
+        ));
+        assert!(clean_target_matches_active("gemma", Some("boot-assistant")));
+        assert!(!clean_target_matches_active(
+            "bonsai",
+            Some("boot-assistant")
+        ));
+        assert!(!clean_target_matches_active(
+            "unused",
+            Some("boot-assistant")
+        ));
+    }
+
+    #[test]
+    fn clean_guide_models_and_disk_usage_protect_context_tagged_aliases() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let slq_file = tmp.path().join(model::LFM3_SLQ_MODEL_FILE_NAME);
+        let bonsai_file = tmp.path().join(model::BONSAI_27B_MODEL_FILE_NAME);
+        let inkling_file = tmp.path().join(model::INKLING_2_MINI_MODEL_FILE_NAME);
+        let gemma_file = tmp.path().join(model::MODEL_FILE_NAME);
+
+        // Partial/custom GGUF payloads sharing spec.file_name (size != spec.size_bytes).
+        let gguf_hdr = b"GGUF\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        std::fs::write(&slq_file, gguf_hdr).unwrap();
+        std::fs::write(&bonsai_file, gguf_hdr).unwrap();
+        std::fs::write(&inkling_file, gguf_hdr).unwrap();
+        std::fs::write(&gemma_file, gguf_hdr).unwrap();
+
+        for (active_alias, clean_slug, expected_file, expected_id) in [
+            (
+                "local-lfm3-slq-128k",
+                "slq",
+                model::LFM3_SLQ_MODEL_FILE_NAME,
+                "lfm3-1.7b-gsq-slq",
+            ),
+            (
+                "local-bonsai-64k",
+                "bonsai",
+                model::BONSAI_27B_MODEL_FILE_NAME,
+                model::BONSAI_27B_MODEL_ID,
+            ),
+            (
+                "local-inkling-128k",
+                "inkling",
+                model::INKLING_2_MINI_MODEL_FILE_NAME,
+                model::INKLING_2_MINI_MODEL_ID,
+            ),
+            (
+                "functiongemma-270m-it",
+                "gemma",
+                model::MODEL_FILE_NAME,
+                model::SHIPPED_BOOT_MODEL_ID,
+            ),
+        ] {
+            assert!(
+                clean_target_matches_active(clean_slug, Some(active_alias)),
+                "clean_target_matches_active({clean_slug}, {active_alias}) must be true"
+            );
+            let usage = inspect_guide_disk_usage(tmp.path(), Some(active_alias));
+            let entry = usage
+                .files
+                .iter()
+                .find(|f| f.file_name == expected_file)
+                .expect("cached entry present");
+            assert_eq!(entry.slug, Some(clean_slug));
+            assert_eq!(entry.model_id, Some(expected_id));
+            assert!(
+                entry.is_active,
+                "partial/custom GGUF for {active_alias} must report is_active=true"
+            );
+            assert!(
+                !entry.matches_known_spec_size,
+                "16-byte stub must report matches_known_spec_size=false"
+            );
+
+            let err = clean_guide_models(tmp.path(), clean_slug, Some(active_alias))
+                .expect_err("direct clean of active alias must fail");
+            assert!(
+                err.to_string().contains("active session model"),
+                "unexpected error for `{active_alias}`: {err}"
+            );
+        }
+
+        // Cleaning `unused` with `local-bonsai-64k` active keeps bonsai and deletes others.
+        let outcome = clean_guide_models(tmp.path(), "unused", Some("local-bonsai-64k")).unwrap();
+        assert_eq!(
+            outcome.skipped_active,
+            vec![model::BONSAI_27B_MODEL_FILE_NAME]
+        );
+        assert!(bonsai_file.exists());
+        assert!(!slq_file.exists());
+        assert!(!inkling_file.exists());
+        assert!(!gemma_file.exists());
+    }
+
+    #[test]
+    fn assess_guide_catalog_fits_bonsai_on_discrete_8gb_vram_with_4gb_host_ram() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hw = crate::engine::hardware_probe::HardwareProfile::from_json_str(
+            r#"{"os":"windows","arch":"x86_64","cpu_brand":"AMD Ryzen 7 7700X","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":4096,"ram_available_measured":true,"cuda_driver_version":[12,4],"vulkan_available":true,"gpus":[{"vendor":"Nvidia","name":"NVIDIA GeForce RTX 4060","vram_total_mb":8192,"vram_free_mb":8192,"vram_free_measured":true,"unified_memory":false,"arch_tag":"sm_89"}]}"#,
+        )
+        .expect("parse 8gb-rtx4060-windows hardware profile");
+        let mem = crate::boot::model::BootMemorySnapshot {
+            selfware_rss_mb: 64,
+            llama_server_pid: None,
+            llama_server_rss_mb: None,
+            llama_server_ctx: None,
+            combined_rss_mb: 64,
+            system_available_mb: 4_096,
+            system_total_mb: 16_384,
+            measured: true,
+        };
+        let env = crate::boot::chat::build_boot_chat_environment_from_parts(
+            hw,
+            mem,
+            51_200,
+            true,
+            tmp.path(),
+            crate::boot::chat::InstalledLocalRuntimes::default(),
+        );
+        let report = assess_guide_catalog(&env);
+        let bonsai = report.models.iter().find(|m| m.slug == "bonsai").unwrap();
+        let inkling = report.models.iter().find(|m| m.slug == "inkling").unwrap();
+        assert!(
+            bonsai.hardware_fits,
+            "8 GiB discrete VRAM + 4 GiB host RAM must fit bonsai: {bonsai:?}"
+        );
+        assert!(bonsai.eligible);
+        assert!(!inkling.hardware_fits);
+        assert_eq!(report.recommended_slug.as_deref(), Some("bonsai"));
+    }
+
+    #[tokio::test]
+    async fn verify_and_persist_guide_endpoint_enforces_model_agreement_and_honest_context() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_mock_guide_server(
+            models_id: &'static str,
+            models_ctx: Option<usize>,
+            props_ctx: Option<usize>,
+            completion_model: &'static str,
+        ) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                for _ in 0..8 {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /v1/models") {
+                        match models_ctx {
+                            Some(ctx) => format!(
+                                r#"{{"object":"list","data":[{{"id":"{models_id}","owned_by":"selfware-rust-native","context_length":{ctx}}}]}}"#
+                            ),
+                            None => format!(
+                                r#"{{"object":"list","data":[{{"id":"{models_id}","owned_by":"selfware-rust-native"}}]}}"#
+                            ),
+                        }
+                    } else if req.starts_with("GET /health") {
+                        format!(
+                            r#"{{"status":"ok","model":"{models_id}","engine":"selfware-rust-native","slots_idle":1}}"#
+                        )
+                    } else if req.starts_with("GET /props") {
+                        match props_ctx {
+                            Some(ctx) => {
+                                format!(r#"{{"default_generation_settings":{{"n_ctx":{ctx}}}}}"#)
+                            }
+                            None => r#"{}"#.to_string(),
+                        }
+                    } else {
+                        format!(
+                            r#"{{"id":"cmpl-1","object":"chat.completion","model":"{completion_model}","choices":[{{"index":0,"message":{{"role":"assistant","content":"OK"}}}}]}}"#
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            (format!("http://127.0.0.1:{port}/v1"), handle)
+        }
+
+        let entry = find_guide_model("gemma").expect("gemma entry");
+        let tmp = tempfile::tempdir().unwrap();
+        let dummy_model = tmp.path().join("dummy.gguf");
+
+        // 1. `/v1/models` row disagrees with requested `entry.model_id` (`models.first()` fallback) -> fails closed!
+        let (bad_url, bad_srv) =
+            spawn_mock_guide_server("qwen2.5-coder-7b", Some(32_768), None, "qwen2.5-coder-7b")
+                .await;
+        let bad_cfg = tmp.path().join("bad.toml");
+        let err = verify_and_persist_guide_endpoint(
+            entry,
+            dummy_model.clone(),
+            bad_url,
+            32_768,
+            Some(&bad_cfg),
+            false,
+        )
+        .await
+        .expect_err("disagreeing /v1/models id must refuse enable");
+        assert!(
+            err.to_string().contains("qwen2.5-coder-7b"),
+            "unexpected error: {err}"
+        );
+        assert!(!bad_cfg.exists(), "refused enable must not persist config");
+        bad_srv.abort();
+
+        // 2. Completion response returns a disagreeing `model` -> fails closed!
+        let (mismatch_url, mismatch_srv) = spawn_mock_guide_server(
+            "FunctionGemma 270M IT",
+            Some(32_768),
+            None,
+            "qwen2.5-coder-7b",
+        )
+        .await;
+        let err_cmpl = verify_and_persist_guide_endpoint(
+            entry,
+            dummy_model.clone(),
+            mismatch_url,
+            32_768,
+            None,
+            false,
+        )
+        .await
+        .expect_err("disagreeing completion model must fail closed");
+        assert!(
+            err_cmpl.to_string().contains("does not agree"),
+            "unexpected error: {err_cmpl}"
+        );
+        mismatch_srv.abort();
+
+        // 3. Agreed native stem/name with `context_length: None` (neither `/v1/models` nor `/props` reports `n_ctx`)
+        //    preserves `scouted.model` verbatim, keeps `scouted.context_length == None`, and omits `context_length` from persisted TOML!
+        let (no_ctx_url, no_ctx_srv) =
+            spawn_mock_guide_server("FunctionGemma 270M IT", None, None, "FunctionGemma 270M IT")
+                .await;
+        let no_ctx_cfg = tmp.path().join("no_ctx.toml");
+        let outcome_no_ctx = verify_and_persist_guide_endpoint(
+            entry,
+            dummy_model.clone(),
+            no_ctx_url,
+            32_768,
+            Some(&no_ctx_cfg),
+            false,
+        )
+        .await
+        .expect(
+            "agreed model without reported n_ctx must succeed without fabricating context_length",
+        );
+        assert_eq!(outcome_no_ctx.scouted.model, "FunctionGemma 270M IT");
+        assert_eq!(outcome_no_ctx.scouted.context_length, None);
+        assert!(outcome_no_ctx.completion_verified);
+        let written_no_ctx = std::fs::read_to_string(&no_ctx_cfg).unwrap();
+        assert!(
+            !written_no_ctx.contains("context_length ="),
+            "unprobed context_length must not be persisted: {written_no_ctx}"
+        );
+        no_ctx_srv.abort();
+
+        // 4. Positive `/props` `n_ctx` (`16_384`) IS persisted verbatim instead of `target_ctx` (`32_768`).
+        let (props_url, props_srv) = spawn_mock_guide_server(
+            "FunctionGemma 270M IT",
+            None,
+            Some(16_384),
+            "FunctionGemma 270M IT",
+        )
+        .await;
+        let props_cfg = tmp.path().join("props_ctx.toml");
+        let outcome_props = verify_and_persist_guide_endpoint(
+            entry,
+            dummy_model,
+            props_url,
+            32_768,
+            Some(&props_cfg),
+            false,
+        )
+        .await
+        .expect("positive /props n_ctx must succeed and persist live window");
+        assert_eq!(outcome_props.scouted.context_length, Some(16_384));
+        let written_props = std::fs::read_to_string(&props_cfg).unwrap();
+        assert!(
+            written_props.contains("context_length = 16384"),
+            "live /props n_ctx must be persisted: {written_props}"
+        );
+        props_srv.abort();
     }
 }

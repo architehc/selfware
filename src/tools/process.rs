@@ -10,15 +10,14 @@ use crate::process_manager::{
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use once_cell::sync::Lazy;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tokio::sync::RwLock;
 
 /// Global process manager instance
-static PROCESS_MANAGER: Lazy<Arc<RwLock<ProcessManager>>> =
-    Lazy::new(|| Arc::new(RwLock::new(ProcessManager::new())));
+static PROCESS_MANAGER: LazyLock<Arc<RwLock<ProcessManager>>> =
+    LazyLock::new(|| Arc::new(RwLock::new(ProcessManager::new())));
 
 /// Test builds only: pruning inactive entries from the global manager (every
 /// `Agent::new` does it) waits while a test that inspects an inactive entry

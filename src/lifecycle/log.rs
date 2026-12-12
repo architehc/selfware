@@ -195,12 +195,20 @@ impl EventLog {
         self.path.as_deref()
     }
 
+    /// Append one record, returning any I/O or symlink-policy failure directly.
+    pub fn try_append(&self, record: &TransitionRecord, durable: bool) -> std::io::Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        append_line(path, record, durable)
+    }
+
     /// Append one record. Best-effort: failures are logged (once per
     /// process at `warn`, then at `debug`) and never propagate. `durable`
     /// asks for an `fsync` of the data (used for terminal transitions).
     pub fn append(&self, record: &TransitionRecord, durable: bool) {
         let Some(path) = &self.path else { return };
-        if let Err(e) = append_line(path, record, durable) {
+        if let Err(e) = self.try_append(record, durable) {
             if !WRITE_WARNED.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
                     "lifecycle event log {} not written ({e}); the run continues without it",
@@ -222,6 +230,14 @@ impl EventLog {
         let mut records = Vec::new();
         let mut skipped = 0;
         let mut read_errors = Vec::new();
+        match validate_log_parent_dirs(path, false) {
+            Ok(true) => {}
+            Ok(false) => return (records, skipped, read_errors),
+            Err(err) => {
+                read_errors.push(format!("{}: {err}", path.display()));
+                return (records, skipped, read_errors);
+            }
+        }
         for p in [rotated_path(path), path.clone()] {
             match crate::tools::file::read_to_string_capped(&p, crate::tools::file::MAX_READ_SIZE) {
                 Ok(text) => {
@@ -246,20 +262,51 @@ impl EventLog {
     }
 
     /// Every readable record, oldest first (the rotated generation, then the
-    /// current file), and the number of lines that did not parse.
+    /// current file), and the number of lines or unreadable generations that
+    /// could not be loaded.
     pub fn read_all(&self) -> (Vec<TransitionRecord>, usize) {
-        let (records, skipped, _) = self.read_all_detailed();
-        (records, skipped)
+        let (records, skipped, read_errors) = self.read_all_detailed();
+        (records, skipped + read_errors.len())
     }
 
-    /// The last recorded state of `entity` `id`, if any.
-    pub fn last_state(&self, entity: Entity, id: &str) -> Option<String> {
-        self.read_all()
-            .0
+    /// Every record across rotated and current generations, failing closed
+    /// (`Err`) whenever any generation had a non-`NotFound` open/read error or
+    /// any non-empty JSONL line failed to parse.
+    pub fn read_all_strict(&self) -> Result<Vec<TransitionRecord>, String> {
+        let (records, skipped, read_errors) = self.read_all_detailed();
+        let mut reasons = Vec::new();
+        if !read_errors.is_empty() {
+            reasons.push(read_errors.join("; "));
+        }
+        if skipped > 0 {
+            reasons.push(format!(
+                "{skipped} unparseable JSONL line(s) in lifecycle log"
+            ));
+        }
+        if !reasons.is_empty() {
+            let loc = self
+                .path
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| format!("(disabled via {EVENT_LOG_ENV})"));
+            return Err(format!(
+                "Failed to read lifecycle event log {loc}: {}",
+                reasons.join("; ")
+            ));
+        }
+        Ok(records)
+    }
+
+    /// The last recorded state of `entity` `id`, if any, or `Err` when any
+    /// non-`NotFound` open/read error or unparseable JSONL line prevented
+    /// verifying the full history across rotated and current generations.
+    pub fn last_state(&self, entity: Entity, id: &str) -> Result<Option<String>, String> {
+        let records = self.read_all_strict()?;
+        Ok(records
             .into_iter()
             .rev()
             .find(|r| r.entity == entity && r.id == id)
-            .map(|r| r.to)
+            .map(|r| r.to))
     }
 }
 
@@ -269,14 +316,123 @@ fn rotated_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn append_line(path: &Path, record: &TransitionRecord, durable: bool) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+fn validate_log_parent_dirs(path: &Path, create_missing: bool) -> std::io::Result<bool> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(true);
+    };
+    for anc in parent.ancestors() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if anc.file_name().and_then(|n| n.to_str()) == Some(".selfware") {
+            match std::fs::symlink_metadata(anc) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing symlink or non-directory .selfware path {}",
+                            anc.display()
+                        ),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
-    if std::fs::metadata(path).is_ok_and(|m| m.len() >= MAX_LOG_BYTES) {
+    match std::fs::symlink_metadata(parent) {
+        Ok(pm) => {
+            if pm.file_type().is_symlink() || !pm.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing symlink or non-directory lifecycle log parent {}",
+                        parent.display()
+                    ),
+                ));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            for anc in parent.ancestors().skip(1) {
+                if anc.as_os_str().is_empty() {
+                    break;
+                }
+                match std::fs::symlink_metadata(anc) {
+                    Ok(am) => {
+                        if am.file_type().is_symlink() || !am.is_dir() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!(
+                                    "refusing symlink or non-directory lifecycle log ancestor {}",
+                                    anc.display()
+                                ),
+                            ));
+                        }
+                        break;
+                    }
+                    Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(ae) => return Err(ae),
+                }
+            }
+            if !create_missing {
+                return Ok(false);
+            }
+            std::fs::create_dir_all(parent)?;
+            let pm = std::fs::symlink_metadata(parent)?;
+            if pm.file_type().is_symlink() || !pm.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing symlink or non-directory lifecycle log parent {}",
+                        parent.display()
+                    ),
+                ));
+            }
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn append_line(path: &Path, record: &TransitionRecord, durable: bool) -> std::io::Result<()> {
+    validate_log_parent_dirs(path, true)?;
+    let rotated = rotated_path(path);
+    match std::fs::symlink_metadata(&rotated) {
+        Ok(rm) if rm.file_type().is_symlink() || !rm.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing lifecycle event log with symlink or non-regular rotated sibling {}",
+                    rotated.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let should_rotate = match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to append to symlink or non-regular lifecycle event log {}",
+                        path.display()
+                    ),
+                ));
+            }
+            meta.len() >= MAX_LOG_BYTES
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    if should_rotate {
         // Best-effort single-generation rotation; a concurrent writer at
         // worst appends a line to the rotated file.
-        let _ = std::fs::rename(path, rotated_path(path));
+        let _ = std::fs::rename(path, &rotated);
     }
     let mut line = serde_json::to_vec(record).map_err(std::io::Error::other)?;
     line.push(b'\n');
@@ -286,8 +442,40 @@ fn append_line(path: &Path, record: &TransitionRecord, durable: bool) -> std::io
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let mut file = opts.open(path)?;
+    let file_meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if file_meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to append to reparse-point lifecycle event log {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    if !file_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to append to non-regular lifecycle event log {}",
+                path.display()
+            ),
+        ));
+    }
     file.write_all(&line)?;
     if durable {
         file.sync_data()?;

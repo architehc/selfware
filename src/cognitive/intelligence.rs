@@ -10,54 +10,57 @@
 use crate::analysis::bm25::BM25Index;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 // Pre-compiled regexes for Rust symbol indexing (compiled once, reused across calls)
-static FN_REGEX: Lazy<Regex> = Lazy::new(|| {
+static FN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r##"^\s*(pub(\s*\([^)]*\))?\s+)?((?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#*"[^"]*"#*)?)\s+)*)fn\s+(?:r#)?(\w+)"##,
+        r##"^\s*(pub(\s*\([^)]*\))?\s+)?((?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#*"[^"]*"#*)?)\s+)*)fn\s+(r#)?([A-Za-z_][A-Za-z0-9_]*)"##,
     )
     .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
-static STRUCT_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?struct\s+(?:r#)?(\w+)")
+static STRUCT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?struct\s+(r#)?([A-Za-z_][A-Za-z0-9_]*)")
         .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
-static ENUM_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?enum\s+(?:r#)?(\w+)")
+static ENUM_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?enum\s+(r#)?([A-Za-z_][A-Za-z0-9_]*)")
         .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
-static TRAIT_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?(?:(?:unsafe|auto)\s+)*trait\s+(?:r#)?(\w+)")
+static TRAIT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*(pub(\s*\([^)]*\))?\s+)?(?:(?:unsafe|auto)\s+)*trait\s+(r#)?([A-Za-z_][A-Za-z0-9_]*)",
+    )
+    .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
+});
+static IMPL_HEADER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?:(?:default|unsafe)\s+)*impl(?:\b|<)")
         .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
-static IMPL_HEADER_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*(?:(?:default|unsafe)\s+)*impl(?:\s+|<)")
+static CONST_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?(?:default\s+)?const\s+(r#)?([A-Za-z_][A-Za-z0-9_]*)")
         .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
-static CONST_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?const\s+(?:r#)?(\w+)")
+static STATIC_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*(pub(\s*\([^)]*\))?\s+)?((?:(?:default|unsafe|safe)\s+)*)static(?:\s+mut\b)?\s+(r#)?([A-Za-z_][A-Za-z0-9_]*)",
+    )
+    .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
+});
+static TYPE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?(?:default\s+)?type\s+(r#)?([A-Za-z_][A-Za-z0-9_]*)")
         .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
-static STATIC_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?static(?:\s+mut)?\s+(?:r#)?(\w+)")
+static MACRO_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?macro_rules!\s+(r#)?([A-Za-z_][A-Za-z0-9_]*)")
         .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
-static TYPE_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?type\s+(?:r#)?(\w+)")
-        .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
-});
-static MACRO_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?macro_rules!\s+(?:r#)?(\w+)")
-        .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
-});
-static MOD_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)")
+static MOD_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(pub(\s*\([^)]*\))?\s+)?(?:unsafe\s+)?mod\s+(r#)?([A-Za-z_][A-Za-z0-9_]*)")
         .unwrap_or_else(|e| panic!("Invalid regex pattern: {e}"))
 });
 
@@ -72,6 +75,10 @@ pub struct IndexCompleteness {
     pub unindexed_rust_files: usize,
     /// Rust files where one or more item declarations failed symbol extraction.
     pub partial_symbol_files: usize,
+    /// Recognized non-Rust code files present in `FileIndex` whose symbols are
+    /// not extracted by the in-tree Rust analyzer.
+    #[serde(default)]
+    pub unsupported_symbol_files: usize,
 }
 
 impl IndexCompleteness {
@@ -81,6 +88,7 @@ impl IndexCompleteness {
             || self.skipped_files > 0
             || self.unindexed_rust_files > 0
             || self.partial_symbol_files > 0
+            || self.unsupported_symbol_files > 0
     }
 
     /// Total count of walk/file/symbol-parse omissions.
@@ -89,6 +97,7 @@ impl IndexCompleteness {
             .saturating_add(self.skipped_files)
             .saturating_add(self.unindexed_rust_files)
             .saturating_add(self.partial_symbol_files)
+            .saturating_add(self.unsupported_symbol_files)
     }
 }
 
@@ -869,6 +878,26 @@ pub fn detect_language(ext: &str) -> Option<String> {
     Some(lang.to_string())
 }
 
+/// True when `path` / `detected_language` denotes a source-code file in a
+/// language other than Rust (excluding docs, configs, markup, and stylesheets
+/// such as `Cargo.toml`, `README.md`, JSON, YAML, XML, HTML, and CSS).
+fn is_non_rust_code_file(path: &Path, detected_language: Option<&str>) -> bool {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+    {
+        return false;
+    }
+    let detected_is_code = detected_language.is_some_and(|lang| {
+        !matches!(
+            lang,
+            "Rust" | "Markdown" | "JSON" | "YAML" | "TOML" | "XML" | "HTML" | "CSS" | "SASS"
+        )
+    });
+    detected_is_code || crate::tools::introspect::CodeIntrospect::is_source_file(path)
+}
+
 /// File index for the project
 #[derive(Debug, Default)]
 pub struct FileIndex {
@@ -1333,58 +1362,88 @@ impl ProjectIntelligence {
                     continue;
                 }
             };
-            if entry.file_type().is_file() {
-                let path = entry.path().to_path_buf();
-                let Ok(file) = crate::safety::source_context::open_broad_discovery_regular(&path)
-                else {
+            if entry.depth() == 0 {
+                if entry.path_is_symlink()
+                    || entry.file_type().is_symlink()
+                    || !entry.file_type().is_dir()
+                {
                     completeness.skipped_files = completeness.skipped_files.saturating_add(1);
-                    continue;
-                };
-                let Ok(metadata) = file.metadata() else {
-                    completeness.skipped_files = completeness.skipped_files.saturating_add(1);
-                    continue;
-                };
-                let Ok(modified) = metadata.modified() else {
-                    completeness.skipped_files = completeness.skipped_files.saturating_add(1);
-                    continue;
-                };
-                let extension = path.extension().map(|e| e.to_string_lossy().to_string());
-                let language = extension.as_ref().and_then(|e| detect_language(e));
-                file_index.add(FileEntry {
-                    path: path.clone(),
-                    size: metadata.len(),
-                    modified: modified.into(),
-                    extension,
-                    language,
-                    lines: None,
-                });
-
-                // Index Rust files for symbols and patterns from the same
-                // descriptor whose link count was checked above.
-                if path.extension().map(|e| e == "rs").unwrap_or(false) {
-                    if let Ok(content) = crate::tools::file::read_handle_to_string_capped(
-                        file,
-                        crate::tools::file::MAX_SOURCE_READ_SIZE,
-                    ) {
-                        symbol_index.mark_file_indexed(path.clone());
-                        let canon_opt = path.canonicalize().ok();
-                        if let Some(canon) = &canon_opt {
-                            symbol_index.mark_file_indexed(canon.clone());
-                        }
-                        if self.index_rust_symbols_checked(&mut symbol_index, &path, &content) {
-                            completeness.partial_symbol_files =
-                                completeness.partial_symbol_files.saturating_add(1);
-                            symbol_index.mark_file_partial(path.clone());
-                            if let Some(canon) = canon_opt {
-                                symbol_index.mark_file_partial(canon);
-                            }
-                        }
-                        pattern_detector.analyze(&path, &content);
-                    } else {
-                        completeness.unindexed_rust_files =
-                            completeness.unindexed_rust_files.saturating_add(1);
-                    }
                 }
+                continue;
+            }
+            if entry.path_is_symlink() || entry.file_type().is_symlink() {
+                completeness.skipped_files = completeness.skipped_files.saturating_add(1);
+                continue;
+            }
+            if entry.file_type().is_dir() {
+                continue;
+            }
+            if !entry.file_type().is_file() {
+                completeness.skipped_files = completeness.skipped_files.saturating_add(1);
+                continue;
+            }
+            let path = entry.path().to_path_buf();
+            if path.to_str().is_none() {
+                completeness.skipped_files = completeness.skipped_files.saturating_add(1);
+                continue;
+            }
+            let Ok(file) = crate::safety::source_context::open_broad_discovery_regular(&path)
+            else {
+                completeness.skipped_files = completeness.skipped_files.saturating_add(1);
+                continue;
+            };
+            let Ok(metadata) = file.metadata() else {
+                completeness.skipped_files = completeness.skipped_files.saturating_add(1);
+                continue;
+            };
+            let Ok(modified) = metadata.modified() else {
+                completeness.skipped_files = completeness.skipped_files.saturating_add(1);
+                continue;
+            };
+            let extension = path.extension().and_then(|e| e.to_str()).map(String::from);
+            let language = extension.as_ref().and_then(|e| detect_language(e));
+            let is_rust_file = extension
+                .as_deref()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
+            let is_unsupported_code_file =
+                !is_rust_file && is_non_rust_code_file(&path, language.as_deref());
+            file_index.add(FileEntry {
+                path: path.clone(),
+                size: metadata.len(),
+                modified: modified.into(),
+                extension,
+                language,
+                lines: None,
+            });
+
+            // Index Rust files for symbols and patterns from the same
+            // descriptor whose link count was checked above.
+            if is_rust_file {
+                if let Ok(content) = crate::tools::file::read_handle_to_string_capped(
+                    file,
+                    crate::tools::file::MAX_SOURCE_READ_SIZE,
+                ) {
+                    symbol_index.mark_file_indexed(path.clone());
+                    let canon_opt = path.canonicalize().ok();
+                    if let Some(canon) = &canon_opt {
+                        symbol_index.mark_file_indexed(canon.clone());
+                    }
+                    if self.index_rust_symbols_checked(&mut symbol_index, &path, &content) {
+                        completeness.partial_symbol_files =
+                            completeness.partial_symbol_files.saturating_add(1);
+                        symbol_index.mark_file_partial(path.clone());
+                        if let Some(canon) = canon_opt {
+                            symbol_index.mark_file_partial(canon);
+                        }
+                    }
+                    pattern_detector.analyze(&path, &content);
+                } else {
+                    completeness.unindexed_rust_files =
+                        completeness.unindexed_rust_files.saturating_add(1);
+                }
+            } else if is_unsupported_code_file {
+                completeness.unsupported_symbol_files =
+                    completeness.unsupported_symbol_files.saturating_add(1);
             }
         }
 
@@ -1401,24 +1460,37 @@ impl ProjectIntelligence {
             content,
             crate::tools::introspect::parser::Language::Rust,
         );
+        let (attr_masked, has_unclosed_attr) =
+            crate::tools::introspect::parser::mask_rust_attributes_preserving_layout(&masked);
+        if has_unclosed_attr {
+            partial = true;
+        }
         let mut line_starts = vec![0usize];
-        for (idx, b) in masked.bytes().enumerate() {
+        for (idx, b) in attr_masked.bytes().enumerate() {
             if b == b'\n' {
                 line_starts.push(idx + 1);
             }
         }
 
-        for (line_idx, (raw_line, masked_line)) in content.lines().zip(masked.lines()).enumerate() {
+        for (line_idx, (raw_line, masked_line)) in
+            content.lines().zip(attr_masked.lines()).enumerate()
+        {
             let line_num = line_idx + 1;
             let line_offset = line_starts.get(line_idx).copied().unwrap_or(0);
 
             // Functions
             if let Some(caps) = FN_REGEX.captures(masked_line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                if let Some(name_match) = caps.get(4) {
+                let is_raw = caps.get(4).is_some();
+                let name = caps.get(5).map(|m| m.as_str()).unwrap_or("");
+                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
+                if is_valid_rust_symbol_name(is_raw, name, false)
+                    && advance_past_optional_generics(&attr_masked, end_idx)
+                        .is_some_and(|cur| attr_masked.as_bytes().get(cur) == Some(&b'('))
+                {
                     extracted.push(
                         Symbol::new(
-                            name_match.as_str().to_string(),
+                            name.to_string(),
                             SymbolKind::Function,
                             file.to_path_buf(),
                             line_num,
@@ -1426,15 +1498,25 @@ impl ProjectIntelligence {
                         .with_visibility(vis)
                         .with_signature(raw_line.trim().to_string()),
                     );
+                } else {
+                    partial = true;
                 }
             }
             // Structs
             else if let Some(caps) = STRUCT_REGEX.captures(masked_line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                if let Some(name_match) = caps.get(3) {
+                let is_raw = caps.get(3).is_some();
+                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
+                if is_valid_rust_symbol_name(is_raw, name, false)
+                    && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(|cur| {
+                        matches!(attr_masked.as_bytes().get(cur), Some(b'{' | b'(' | b';'))
+                            || starts_with_keyword_at(&attr_masked, cur, "where")
+                    })
+                {
                     extracted.push(
                         Symbol::new(
-                            name_match.as_str().to_string(),
+                            name.to_string(),
                             SymbolKind::Struct,
                             file.to_path_buf(),
                             line_num,
@@ -1442,15 +1524,25 @@ impl ProjectIntelligence {
                         .with_visibility(vis)
                         .with_signature(raw_line.trim().to_string()),
                     );
+                } else {
+                    partial = true;
                 }
             }
             // Enums
             else if let Some(caps) = ENUM_REGEX.captures(masked_line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                if let Some(name_match) = caps.get(3) {
+                let is_raw = caps.get(3).is_some();
+                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
+                if is_valid_rust_symbol_name(is_raw, name, false)
+                    && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(|cur| {
+                        attr_masked.as_bytes().get(cur) == Some(&b'{')
+                            || starts_with_keyword_at(&attr_masked, cur, "where")
+                    })
+                {
                     extracted.push(
                         Symbol::new(
-                            name_match.as_str().to_string(),
+                            name.to_string(),
                             SymbolKind::Enum,
                             file.to_path_buf(),
                             line_num,
@@ -1458,15 +1550,25 @@ impl ProjectIntelligence {
                         .with_visibility(vis)
                         .with_signature(raw_line.trim().to_string()),
                     );
+                } else {
+                    partial = true;
                 }
             }
             // Traits (`trait`, `unsafe trait`, `auto trait`)
             else if let Some(caps) = TRAIT_REGEX.captures(masked_line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                if let Some(name_match) = caps.get(3) {
+                let is_raw = caps.get(3).is_some();
+                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
+                if is_valid_rust_symbol_name(is_raw, name, false)
+                    && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(|cur| {
+                        matches!(attr_masked.as_bytes().get(cur), Some(b'{' | b':' | b'='))
+                            || starts_with_keyword_at(&attr_masked, cur, "where")
+                    })
+                {
                     extracted.push(
                         Symbol::new(
-                            name_match.as_str().to_string(),
+                            name.to_string(),
                             SymbolKind::Trait,
                             file.to_path_buf(),
                             line_num,
@@ -1474,13 +1576,21 @@ impl ProjectIntelligence {
                         .with_visibility(vis)
                         .with_signature(raw_line.trim().to_string()),
                     );
+                } else {
+                    partial = true;
                 }
             }
             // Impls (`impl<...>`, `unsafe impl<...>`, `default impl<...>` with balanced `<>`)
             else if IMPL_HEADER_REGEX.is_match(masked_line) {
-                if let Some((_, target_name)) =
-                    crate::tools::introspect::parser::parse_rust_impl_targets(&masked, line_offset)
-                {
+                let target = if impl_header_has_open_brace(&attr_masked, line_offset) {
+                    crate::tools::introspect::parser::parse_rust_impl_targets(
+                        &attr_masked,
+                        line_offset,
+                    )
+                } else {
+                    None
+                };
+                if let Some((_, target_name)) = target {
                     extracted.push(
                         Symbol::new(target_name, SymbolKind::Impl, file.to_path_buf(), line_num)
                             .with_signature(raw_line.trim().to_string()),
@@ -1489,13 +1599,21 @@ impl ProjectIntelligence {
                     partial = true;
                 }
             }
-            // Constants
+            // Constants (`const`, `default const`, including `const _: ...`)
             else if let Some(caps) = CONST_REGEX.captures(masked_line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                if let Some(name_match) = caps.get(3) {
+                let is_raw = caps.get(3).is_some();
+                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
+                if is_valid_rust_symbol_name(is_raw, name, true)
+                    && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(|cur| {
+                        attr_masked.as_bytes().get(cur) == Some(&b':')
+                            && has_balanced_semicolon_end(&attr_masked, cur + 1)
+                    })
+                {
                     extracted.push(
                         Symbol::new(
-                            name_match.as_str().to_string(),
+                            name.to_string(),
                             SymbolKind::Const,
                             file.to_path_buf(),
                             line_num,
@@ -1503,31 +1621,60 @@ impl ProjectIntelligence {
                         .with_visibility(vis)
                         .with_signature(raw_line.trim().to_string()),
                     );
+                } else {
+                    partial = true;
                 }
             }
-            // Statics
+            // Statics (`static`, `default static`, `unsafe static`, `safe static`, `static mut`)
             else if let Some(caps) = STATIC_REGEX.captures(masked_line) {
-                let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                if let Some(name_match) = caps.get(3) {
-                    extracted.push(
-                        Symbol::new(
-                            name_match.as_str().to_string(),
-                            SymbolKind::Static,
-                            file.to_path_buf(),
-                            line_num,
-                        )
-                        .with_visibility(vis)
-                        .with_signature(raw_line.trim().to_string()),
-                    );
+                let vis_raw = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let quals_raw = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                let is_raw = caps.get(4).is_some();
+                let name = caps.get(5).map(|m| m.as_str()).unwrap_or("");
+                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
+                let cur = skip_ascii_ws(&attr_masked, end_idx);
+                let is_static_move_closure = vis_raw.trim().is_empty()
+                    && quals_raw.trim().is_empty()
+                    && !is_raw
+                    && name == "move"
+                    && attr_masked.as_bytes().get(cur) == Some(&b'|');
+                if !is_static_move_closure {
+                    if is_valid_rust_symbol_name(is_raw, name, false)
+                        && attr_masked.as_bytes().get(cur) == Some(&b':')
+                        && has_balanced_semicolon_end(&attr_masked, cur + 1)
+                    {
+                        let vis = Visibility::parse(vis_raw);
+                        extracted.push(
+                            Symbol::new(
+                                name.to_string(),
+                                SymbolKind::Static,
+                                file.to_path_buf(),
+                                line_num,
+                            )
+                            .with_visibility(vis)
+                            .with_signature(raw_line.trim().to_string()),
+                        );
+                    } else {
+                        partial = true;
+                    }
                 }
             }
-            // Type aliases
+            // Type aliases and associated types (`type`, `default type`)
             else if let Some(caps) = TYPE_REGEX.captures(masked_line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                if let Some(name_match) = caps.get(3) {
+                let is_raw = caps.get(3).is_some();
+                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
+                if is_valid_rust_symbol_name(is_raw, name, false)
+                    && advance_past_optional_generics(&attr_masked, end_idx).is_some_and(|cur| {
+                        (matches!(attr_masked.as_bytes().get(cur), Some(b'=' | b':' | b';'))
+                            || starts_with_keyword_at(&attr_masked, cur, "where"))
+                            && has_balanced_semicolon_end(&attr_masked, cur)
+                    })
+                {
                     extracted.push(
                         Symbol::new(
-                            name_match.as_str().to_string(),
+                            name.to_string(),
                             SymbolKind::Type,
                             file.to_path_buf(),
                             line_num,
@@ -1535,15 +1682,23 @@ impl ProjectIntelligence {
                         .with_visibility(vis)
                         .with_signature(raw_line.trim().to_string()),
                     );
+                } else {
+                    partial = true;
                 }
             }
             // Macros
             else if let Some(caps) = MACRO_REGEX.captures(masked_line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                if let Some(name_match) = caps.get(3) {
+                let is_raw = caps.get(3).is_some();
+                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
+                let cur = skip_ascii_ws(&attr_masked, end_idx);
+                if is_valid_rust_symbol_name(is_raw, name, false)
+                    && matches!(attr_masked.as_bytes().get(cur), Some(b'{' | b'(' | b'['))
+                {
                     extracted.push(
                         Symbol::new(
-                            name_match.as_str().to_string(),
+                            name.to_string(),
                             SymbolKind::Macro,
                             file.to_path_buf(),
                             line_num,
@@ -1551,24 +1706,35 @@ impl ProjectIntelligence {
                         .with_visibility(vis)
                         .with_signature(raw_line.trim().to_string()),
                     );
+                } else {
+                    partial = true;
                 }
             }
-            // Modules
+            // Modules (`mod name;` and `mod name { ... }`)
             else if let Some(caps) = MOD_REGEX.captures(masked_line) {
                 let vis = Visibility::parse(caps.get(1).map(|m| m.as_str()).unwrap_or(""));
-                if let Some(name_match) = caps.get(3) {
-                    if !masked_line.contains(';') || masked_line.contains('{') {
-                        extracted.push(
-                            Symbol::new(
-                                name_match.as_str().to_string(),
-                                SymbolKind::Module,
-                                file.to_path_buf(),
-                                line_num,
-                            )
-                            .with_visibility(vis)
-                            .with_signature(raw_line.trim().to_string()),
-                        );
-                    }
+                let is_raw = caps.get(3).is_some();
+                let name = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let end_idx = line_offset + caps.get(0).map(|m| m.end()).unwrap_or(0);
+                let cur = skip_ascii_ws(&attr_masked, end_idx);
+                let valid_mod_body = match attr_masked.as_bytes().get(cur).copied() {
+                    Some(b';') => true,
+                    Some(b'{') => has_balanced_brace_block_end(&attr_masked, cur),
+                    _ => false,
+                };
+                if is_valid_rust_symbol_name(is_raw, name, false) && valid_mod_body {
+                    extracted.push(
+                        Symbol::new(
+                            name.to_string(),
+                            SymbolKind::Module,
+                            file.to_path_buf(),
+                            line_num,
+                        )
+                        .with_visibility(vis)
+                        .with_signature(raw_line.trim().to_string()),
+                    );
+                } else {
+                    partial = true;
                 }
             } else if crate::tools::introspect::parser::line_has_unparsed_rust_fn(masked_line)
                 || line_has_unparsed_non_fn_item(masked_line)
@@ -1611,31 +1777,37 @@ impl ProjectIntelligence {
     }
 
     /// Search workspace symbols with an explicit post-filter limit, returning
-    /// `(kept_symbols, total_matching_symbols, truncated)` so callers never
-    /// mistake a 100-item BM25 slice or an incomplete workspace index for the
-    /// complete match set.
+    /// `(kept_symbols, total_matches, raw_matches, filtered_out, truncated)` so
+    /// callers never mistake a 100-item BM25 slice, trust-filtered drops, or an
+    /// incomplete workspace index for the complete match set.
     pub fn search_symbols_with_limit(
         &self,
         query: &str,
         limit: usize,
         mut accept: impl FnMut(&Symbol) -> bool,
-    ) -> (Vec<Symbol>, usize, bool) {
+    ) -> (Vec<Symbol>, usize, usize, usize, bool) {
         let Ok(mut symbols) = self.symbols.write() else {
-            return (Vec::new(), 0, true);
+            return (Vec::new(), 0, 0, 0, true);
         };
         let (all_hits, _, _) = symbols.search_with_limit(query, usize::MAX);
-        let raw_hit_count = all_hits.len();
+        let raw_matches = all_hits.len();
         let mut accepted: Vec<Symbol> = all_hits
             .into_iter()
             .filter(|sym| accept(sym))
             .cloned()
             .collect();
-        let filtered_out = raw_hit_count.saturating_sub(accepted.len());
+        let filtered_out = raw_matches.saturating_sub(accepted.len());
         let total_matches = accepted.len();
         let truncated =
             total_matches > limit || filtered_out > 0 || self.completeness().is_incomplete();
         accepted.truncate(limit);
-        (accepted, total_matches, truncated)
+        (
+            accepted,
+            total_matches,
+            raw_matches,
+            filtered_out,
+            truncated,
+        )
     }
 
     /// Quick search across all indexes using BM25 ranking
@@ -1663,24 +1835,232 @@ impl ProjectIntelligence {
     }
 }
 
-fn line_has_unparsed_non_fn_item(masked_line: &str) -> bool {
-    let trimmed = masked_line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
+fn is_rust_strict_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+    )
+}
+
+fn is_valid_rust_symbol_name(is_raw: bool, name: &str, allow_underscore: bool) -> bool {
+    if name.is_empty() {
         return false;
     }
-    let Some((_, mut rest)) = crate::tools::introspect::parser::strip_rust_visibility(trimmed)
+    if name == "_" {
+        return allow_underscore && !is_raw;
+    }
+    is_raw || !is_rust_strict_keyword(name)
+}
+
+fn starts_with_keyword_at(s: &str, idx: usize, kw: &str) -> bool {
+    let bytes = s.as_bytes();
+    if idx + kw.len() > bytes.len() || s.get(idx..idx + kw.len()) != Some(kw) {
+        return false;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let prev_ok = idx == 0 || !is_ident(bytes[idx - 1]);
+    let next_ok = idx + kw.len() == bytes.len() || !is_ident(bytes[idx + kw.len()]);
+    prev_ok && next_ok
+}
+
+fn skip_ascii_ws(s: &str, mut idx: usize) -> usize {
+    let bytes = s.as_bytes();
+    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+fn advance_past_optional_generics(masked: &str, idx: usize) -> Option<usize> {
+    let mut cur = skip_ascii_ws(masked, idx);
+    if masked.as_bytes().get(cur) == Some(&b'<') {
+        cur = crate::tools::introspect::parser::scan_balanced_angle(masked, cur)?;
+        cur = skip_ascii_ws(masked, cur);
+    }
+    Some(cur)
+}
+
+fn impl_header_has_open_brace(masked: &str, start_offset: usize) -> bool {
+    let bytes = masked.as_bytes();
+    let mut i = start_offset.min(bytes.len());
+    let mut angle_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if angle_depth == 0 && paren_depth == 0 && bracket_depth == 0 && (b == b'{' || b == b';') {
+            return b == b'{';
+        }
+        if (b == b'-' || b == b'=') && bytes.get(i + 1) == Some(&b'>') {
+            i += 2;
+            continue;
+        }
+        match b {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'<' if paren_depth == 0 && bracket_depth == 0 => angle_depth += 1,
+            b'>' if paren_depth == 0 && bracket_depth == 0 && angle_depth > 0 => {
+                angle_depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_balanced_semicolon_end(masked: &str, start_idx: usize) -> bool {
+    let bytes = masked.as_bytes();
+    let mut i = start_idx.min(bytes.len());
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b';' if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => return true,
+            b'{' => brace_depth += 1,
+            b'}' => {
+                if brace_depth == 0 {
+                    return false;
+                }
+                brace_depth -= 1;
+            }
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    return false;
+                }
+                paren_depth -= 1;
+            }
+            b'[' => bracket_depth += 1,
+            b']' => {
+                if bracket_depth == 0 {
+                    return false;
+                }
+                bracket_depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_balanced_brace_block_end(masked: &str, open_brace_idx: usize) -> bool {
+    let bytes = masked.as_bytes();
+    if bytes.get(open_brace_idx) != Some(&b'{') {
+        return false;
+    }
+    let mut depth = 1usize;
+    let mut i = open_brace_idx + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn line_has_any_rust_item_keyword(s: &str) -> bool {
+    for kw in [
+        "fn",
+        "trait",
+        "struct",
+        "enum",
+        "union",
+        "impl",
+        "type",
+        "const",
+        "static",
+        "mod",
+        "macro_rules",
+    ] {
+        for (idx, _) in s.match_indices(kw) {
+            if starts_with_keyword_at(s, idx, kw) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn line_has_unparsed_non_fn_item(masked_line: &str) -> bool {
+    let trimmed = masked_line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(trimmed) = crate::tools::introspect::parser::strip_leading_rust_attributes(trimmed)
     else {
-        return ["trait", "struct", "enum", "type", "mod"]
-            .iter()
-            .any(|kw| trimmed.split_whitespace().any(|tok| tok == *kw));
+        return true;
     };
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('#') {
+        return line_has_any_rust_item_keyword(trimmed);
+    }
+    let Some((vis_str, mut rest)) =
+        crate::tools::introspect::parser::strip_rust_visibility(trimmed)
+    else {
+        return line_has_any_rust_item_keyword(trimmed);
+    };
+    let mut saw_qual = false;
     loop {
         let mut stripped = false;
-        for kw in ["unsafe", "auto", "default"] {
+        for kw in ["unsafe", "auto", "default", "safe", "async"] {
             if let Some(after) = rest.strip_prefix(kw) {
                 if after.is_empty() || after.starts_with(char::is_whitespace) {
                     rest = after.trim_start();
                     stripped = true;
+                    saw_qual = true;
                     break;
                 }
             }
@@ -1689,16 +2069,40 @@ fn line_has_unparsed_non_fn_item(masked_line: &str) -> bool {
             break;
         }
     }
-    for kw in ["trait", "struct", "enum", "type", "mod", "impl"] {
-        if rest == kw {
+    for kw in ["trait", "struct", "enum", "type", "mod"] {
+        if starts_with_keyword_at(rest, 0, kw) {
             return true;
         }
-        if let Some(after) = rest.strip_prefix(kw) {
-            if after.starts_with(char::is_whitespace)
-                && crate::tools::introspect::parser::take_rust_ident_str(after).is_none()
-            {
-                return true;
-            }
+    }
+    if starts_with_keyword_at(rest, 0, "union") {
+        let after = &rest["union".len()..];
+        if !vis_str.is_empty()
+            || saw_qual
+            || (after.starts_with(char::is_whitespace)
+                && crate::tools::introspect::parser::take_rust_ident_str(after).is_some())
+        {
+            return true;
+        }
+    }
+    if starts_with_keyword_at(rest, 0, "macro_rules")
+        && rest["macro_rules".len()..].trim_start().starts_with('!')
+    {
+        return true;
+    }
+    if starts_with_keyword_at(rest, 0, "impl") || rest.starts_with("impl<") {
+        return true;
+    }
+    if starts_with_keyword_at(rest, 0, "static") {
+        let after = rest["static".len()..].trim_start();
+        if !after.starts_with('|') && !starts_with_keyword_at(after, 0, "move") {
+            return true;
+        }
+    }
+    if starts_with_keyword_at(rest, 0, "const") {
+        let after = rest["const".len()..].trim_start();
+        // Bare `const { ... }` inside a function body is an inline const block expression.
+        if !(vis_str.is_empty() && !saw_qual && after.starts_with('{')) {
+            return true;
         }
     }
     false

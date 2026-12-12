@@ -468,8 +468,11 @@ impl SelfwareLspServer {
             let (parsed, partial) =
                 ProjectIntelligence::extract_rust_symbols_checked(&path, &open_doc.text);
             if parsed.is_empty() && partial {
-                return Err(internal_error(
+                return Err(incomplete_symbol_index_error(
                     "Document contains unparsed Rust item declarations; symbol outline is incomplete",
+                    false,
+                    true,
+                    true,
                 ));
             }
             let result = parsed
@@ -495,14 +498,18 @@ impl SelfwareLspServer {
         }
 
         let intelligence = self.load_intelligence()?;
+        let completeness = intelligence.completeness();
         let symbols = intelligence
             .symbols()
             .read()
             .map_err(|_| internal_error("Failed to acquire symbol index"))?;
 
         if !symbols.is_file_indexed(&path) {
-            return Err(internal_error(
+            return Err(incomplete_symbol_index_error(
                 "Document is not covered by the workspace symbol index",
+                completeness.is_incomplete(),
+                false,
+                false,
             ));
         }
         let partial = symbols.is_file_partial(&path);
@@ -526,8 +533,11 @@ impl SelfwareLspServer {
             })
             .unwrap_or_default();
         if result.is_empty() && partial {
-            return Err(internal_error(
+            return Err(incomplete_symbol_index_error(
                 "Document contains unparsed Rust item declarations; symbol outline is incomplete",
+                completeness.is_incomplete(),
+                true,
+                true,
             ));
         }
 
@@ -546,35 +556,63 @@ impl SelfwareLspServer {
 
         let intelligence = self.load_intelligence()?;
         let completeness = intelligence.completeness();
-        let (matched, total_matches, search_truncated) =
-            intelligence.search_symbols_with_limit(query, WORKSPACE_SYMBOL_LIMIT, |symbol| {
+        let (matched, total_matches, raw_matches, filtered_out, search_truncated) = intelligence
+            .search_symbols_with_limit(query, WORKSPACE_SYMBOL_LIMIT, |symbol| {
                 self.is_trusted_symbol_file(&symbol.file)
             });
-        let truncated = search_truncated || completeness.is_incomplete();
-        if matched.is_empty() && truncated {
+        let mut omitted_unrepresentable = 0usize;
+        let mut results = Vec::with_capacity(matched.len());
+        for symbol in &matched {
+            if let Some(val) = workspace_symbol_value(symbol) {
+                results.push(val);
+            } else {
+                omitted_unrepresentable = omitted_unrepresentable.saturating_add(1);
+            }
+        }
+        let incomplete_index = completeness.is_incomplete() || omitted_unrepresentable > 0;
+        let truncated = search_truncated || incomplete_index;
+        let effective_total = total_matches.saturating_sub(omitted_unrepresentable);
+        let effective_filtered_out = filtered_out.saturating_add(omitted_unrepresentable);
+        if results.is_empty() && truncated {
             return Ok(serde_json::json!({
                 "items": [],
+                "symbols": [],
                 "truncated": true,
-                "total_matches": total_matches,
-                "incomplete_index": completeness.is_incomplete(),
+                "total_matches": effective_total,
+                "raw_matches": raw_matches,
+                "pre_filter_matches": raw_matches,
+                "filtered_out": effective_filtered_out,
+                "incomplete_index": incomplete_index,
+                "unsupported_symbol_files": completeness.unsupported_symbol_files,
             }));
         }
-        let results = matched
-            .iter()
-            .map(|symbol| {
-                let mut val = workspace_symbol_value(symbol);
-                if truncated {
-                    val["data"] = serde_json::json!({
-                        "truncated": true,
-                        "total_matches": total_matches,
-                        "incomplete_index": completeness.is_incomplete(),
-                    });
-                }
-                val
-            })
-            .collect::<Vec<_>>();
+        if truncated {
+            for val in &mut results {
+                val["data"] = serde_json::json!({
+                    "truncated": true,
+                    "total_matches": effective_total,
+                    "raw_matches": raw_matches,
+                    "pre_filter_matches": raw_matches,
+                    "filtered_out": effective_filtered_out,
+                    "incomplete_index": incomplete_index,
+                    "unsupported_symbol_files": completeness.unsupported_symbol_files,
+                });
+            }
+        }
 
         Ok(Value::Array(results))
+    }
+
+    fn check_open_document_partial(&self, path: &Path) -> Option<bool> {
+        self.open_documents.get(path).map(|open_doc| {
+            let is_rust_doc = open_doc.language_id.as_deref() == Some("rust")
+                || path.extension().and_then(|e| e.to_str()) == Some("rs");
+            if is_rust_doc {
+                ProjectIntelligence::extract_rust_symbols_checked(path, &open_doc.text).1
+            } else {
+                true
+            }
+        })
     }
 
     fn definition(&self, params: Option<&Value>) -> std::result::Result<Value, JsonRpcError> {
@@ -600,19 +638,41 @@ impl SelfwareLspServer {
             return Ok(Value::Null);
         };
 
+        let open_partial = self.check_open_document_partial(&path);
         let intelligence = self.load_intelligence()?;
+        let completeness = intelligence.completeness();
         let symbols = intelligence
             .symbols()
             .read()
             .map_err(|_| internal_error("Failed to acquire symbol index"))?;
+        let file_indexed = symbols.is_file_indexed(&path);
+        let file_partial = symbols.is_file_partial(&path) || open_partial.unwrap_or(false);
 
-        let Some(matches) = symbols.get(&token) else {
-            return Ok(Value::Null);
-        };
+        let target = symbols.get(&token).and_then(|matches| {
+            resolve_symbol_for_file(matches, &path, |f| self.is_trusted_symbol_file(f))
+        });
+        if let Some(symbol) = target {
+            let Some(loc) = location_value(symbol) else {
+                return Err(incomplete_symbol_index_error(
+                    "Definition target cannot be represented as a valid UTF-8 file URI",
+                    true,
+                    file_indexed,
+                    file_partial,
+                ));
+            };
+            return Ok(loc);
+        }
 
-        let target = resolve_symbol_for_file(matches, &path, |f| self.is_trusted_symbol_file(f));
+        if completeness.is_incomplete() || !file_indexed || file_partial {
+            return Err(incomplete_symbol_index_error(
+                "Definition lookup missed on an incomplete workspace or document symbol index",
+                completeness.is_incomplete(),
+                file_indexed,
+                file_partial,
+            ));
+        }
 
-        Ok(target.map(location_value).unwrap_or(Value::Null))
+        Ok(Value::Null)
     }
 
     fn hover(&self, params: Option<&Value>) -> std::result::Result<Value, JsonRpcError> {
@@ -638,22 +698,46 @@ impl SelfwareLspServer {
             return Ok(Value::Null);
         };
 
+        let open_partial = self.check_open_document_partial(&path);
         let intelligence = self.load_intelligence()?;
+        let completeness = intelligence.completeness();
         let symbols = intelligence
             .symbols()
             .read()
             .map_err(|_| internal_error("Failed to acquire symbol index"))?;
+        let file_indexed = symbols.is_file_indexed(&path);
+        let file_partial = symbols.is_file_partial(&path) || open_partial.unwrap_or(false);
+
         let Some(symbol) = symbols.get(&token).and_then(|items| {
             resolve_symbol_for_file(items, &path, |f| self.is_trusted_symbol_file(f))
         }) else {
+            if completeness.is_incomplete() || !file_indexed || file_partial {
+                return Err(incomplete_symbol_index_error(
+                    "Hover lookup missed on an incomplete workspace or document symbol index",
+                    completeness.is_incomplete(),
+                    file_indexed,
+                    file_partial,
+                ));
+            }
             return Ok(Value::Null);
+        };
+
+        let Some(file_str) = symbol
+            .file
+            .to_str()
+            .filter(|_| path_to_uri(&symbol.file).is_some())
+        else {
+            return Err(incomplete_symbol_index_error(
+                "Hover target cannot be represented as a valid UTF-8 file URI",
+                true,
+                file_indexed,
+                file_partial,
+            ));
         };
 
         let body = format!(
             "```rust\n{}\n```\n{}:{}",
-            symbol.signature,
-            symbol.file.display(),
-            symbol.line
+            symbol.signature, file_str, symbol.line
         );
 
         Ok(serde_json::json!({
@@ -745,6 +829,7 @@ fn uri_to_path(uri: &str) -> Option<PathBuf> {
 }
 
 fn path_to_uri(path: &Path) -> Option<String> {
+    path.to_str()?;
     Url::from_file_path(path).ok().map(|url| url.to_string())
 }
 
@@ -827,20 +912,22 @@ fn document_symbol_value(symbol: &Symbol) -> Value {
     })
 }
 
-fn workspace_symbol_value(symbol: &Symbol) -> Value {
-    serde_json::json!({
+fn workspace_symbol_value(symbol: &Symbol) -> Option<Value> {
+    let location = location_value(symbol)?;
+    Some(serde_json::json!({
         "name": symbol.name,
         "kind": symbol_kind_number(&symbol.kind),
-        "location": location_value(symbol),
+        "location": location,
         "containerName": symbol.parent
-    })
+    }))
 }
 
-fn location_value(symbol: &Symbol) -> Value {
-    serde_json::json!({
-        "uri": path_to_uri(&symbol.file).unwrap_or_default(),
+fn location_value(symbol: &Symbol) -> Option<Value> {
+    let uri = path_to_uri(&symbol.file)?;
+    Some(serde_json::json!({
+        "uri": uri,
         "range": symbol_range(symbol)
-    })
+    }))
 }
 
 fn symbol_range(symbol: &Symbol) -> Value {
@@ -883,6 +970,26 @@ fn internal_error(message: &str) -> JsonRpcError {
         code: INTERNAL_ERROR,
         message: message.to_string(),
         data: None,
+    }
+}
+
+fn incomplete_symbol_index_error(
+    message: &str,
+    incomplete_index: bool,
+    file_indexed: bool,
+    file_partial: bool,
+) -> JsonRpcError {
+    JsonRpcError {
+        code: INTERNAL_ERROR,
+        message: message.to_string(),
+        data: Some(serde_json::json!({
+            "truncated": true,
+            "incomplete": true,
+            "partial": true,
+            "incomplete_index": incomplete_index,
+            "file_indexed": file_indexed,
+            "file_partial": file_partial,
+        })),
     }
 }
 
@@ -968,5 +1075,125 @@ mod slice5_server_tests {
         assert_eq!(arr.len(), 100);
         assert_eq!(arr[0]["data"]["truncated"], true);
         assert_eq!(arr[0]["data"]["total_matches"], 105);
+        assert_eq!(arr[0]["data"]["raw_matches"], 105);
+        assert_eq!(arr[0]["data"]["pre_filter_matches"], 105);
+        assert_eq!(arr[0]["data"]["filtered_out"], 0);
+    }
+
+    #[test]
+    fn workspace_symbols_surfaces_raw_matches_and_filtered_out_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/public.rs"),
+            "pub fn widget_public() {}\npub fn alpha_helper() {}\npub fn beta_helper() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/secret.rs"),
+            "pub fn widget_secret_a() {}\npub fn widget_secret_b() {}\n",
+        )
+        .unwrap();
+
+        let mut safety = crate::config::SafetyConfig::default();
+        safety.denied_paths.push("src/secret.rs".to_string());
+        let server = SelfwareLspServer::with_root_and_safety_config(root.to_path_buf(), safety);
+
+        let ws = server
+            .workspace_symbols(Some(&serde_json::json!({ "query": "widget" })))
+            .expect("workspace_symbols");
+        let arr = ws.as_array().expect("array with 1 kept hit");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["data"]["truncated"], true);
+        assert_eq!(arr[0]["data"]["total_matches"], 1);
+        assert_eq!(arr[0]["data"]["raw_matches"], 3);
+        assert_eq!(arr[0]["data"]["pre_filter_matches"], 3);
+        assert_eq!(arr[0]["data"]["filtered_out"], 2);
+
+        let all_filtered = server
+            .workspace_symbols(Some(&serde_json::json!({ "query": "secret" })))
+            .expect("workspace_symbols all filtered");
+        assert_eq!(all_filtered["truncated"], true);
+        assert_eq!(all_filtered["total_matches"], 0);
+        assert_eq!(all_filtered["raw_matches"], 2);
+        assert_eq!(all_filtered["pre_filter_matches"], 2);
+        assert_eq!(all_filtered["filtered_out"], 2);
+    }
+
+    #[test]
+    fn definition_and_hover_return_incomplete_error_on_partial_or_unindexed_miss_and_null_when_complete(
+    ) {
+        // 1. Complete index + indexed complete Rust file -> missing symbol returns Ok(Value::Null).
+        let complete_dir = tempfile::tempdir().unwrap();
+        let complete_root = complete_dir.path();
+        std::fs::create_dir_all(complete_root.join("src")).unwrap();
+        let clean_rs = complete_root.join("src/lib.rs");
+        std::fs::write(&clean_rs, "pub fn caller() {\n    absent_fn();\n}\n").unwrap();
+
+        let complete_server = SelfwareLspServer::with_root_and_safety_config(
+            complete_root.to_path_buf(),
+            crate::config::SafetyConfig::default(),
+        );
+        let clean_uri = Url::from_file_path(&clean_rs).unwrap().to_string();
+        let miss_params = serde_json::json!({
+            "textDocument": { "uri": clean_uri },
+            "position": { "line": 1, "character": 6 }
+        });
+        assert_eq!(
+            complete_server.definition(Some(&miss_params)).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            complete_server.hover(Some(&miss_params)).unwrap(),
+            Value::Null
+        );
+
+        // 2. Partial Rust file (`is_file_partial` + `completeness.is_incomplete()`) -> structured error.
+        let partial_dir = tempfile::tempdir().unwrap();
+        let partial_root = partial_dir.path();
+        std::fs::create_dir_all(partial_root.join("src")).unwrap();
+        let caller_rs = partial_root.join("src/caller.rs");
+        std::fs::write(&caller_rs, "pub fn caller() {\n    missing_target();\n}\n").unwrap();
+        std::fs::write(
+            partial_root.join("src/partial.rs"),
+            "pub fn\nmissing_target() {}\n",
+        )
+        .unwrap();
+
+        let partial_server = SelfwareLspServer::with_root_and_safety_config(
+            partial_root.to_path_buf(),
+            crate::config::SafetyConfig::default(),
+        );
+        let caller_uri = Url::from_file_path(&caller_rs).unwrap().to_string();
+        let partial_params = serde_json::json!({
+            "textDocument": { "uri": caller_uri },
+            "position": { "line": 1, "character": 6 }
+        });
+        let def_err = partial_server
+            .definition(Some(&partial_params))
+            .expect_err("definition miss on incomplete index must return structured error");
+        assert_eq!(def_err.data.as_ref().unwrap()["truncated"], true);
+        assert_eq!(def_err.data.as_ref().unwrap()["incomplete"], true);
+
+        let hov_err = partial_server
+            .hover(Some(&partial_params))
+            .expect_err("hover miss on incomplete index must return structured error");
+        assert_eq!(hov_err.data.as_ref().unwrap()["truncated"], true);
+        assert_eq!(hov_err.data.as_ref().unwrap()["incomplete"], true);
+
+        // 3. Unindexed non-Rust file (`!is_file_indexed`) -> structured incomplete error.
+        let py_file = complete_root.join("src/helper.py");
+        std::fs::write(&py_file, "def greet():\n    missing_py()\n").unwrap();
+        let py_uri = Url::from_file_path(&py_file).unwrap().to_string();
+        let py_params = serde_json::json!({
+            "textDocument": { "uri": py_uri },
+            "position": { "line": 1, "character": 6 }
+        });
+        let py_def_err = complete_server
+            .definition(Some(&py_params))
+            .expect_err("definition miss on unindexed file must return structured error");
+        assert_eq!(py_def_err.data.as_ref().unwrap()["file_indexed"], false);
+        assert_eq!(py_def_err.data.as_ref().unwrap()["truncated"], true);
     }
 }

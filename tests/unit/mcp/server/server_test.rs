@@ -2649,3 +2649,235 @@ async fn test_mcp_mobile_prompts_and_tools_roundtrip_and_budget_enforcement() {
     assert_eq!(audit_body["overall_ok"], true);
     assert_eq!(audit_body["device_count"], 10);
 }
+
+#[tokio::test]
+async fn test_mcp_private_root_and_hard_link_set_truncated_and_non_empty_structure_notice() {
+    // 1. Private root (`.claude/project`) must report `truncated: true`,
+    // `stop_reason: "private_root"`, and a non-empty refusal notice in
+    // `selfware://project/structure` (`S5-8`).
+    let parent = tempfile::tempdir().unwrap();
+    let private_root = parent.path().join(".claude/project");
+    std::fs::create_dir_all(&private_root).unwrap();
+    std::fs::write(private_root.join("secret.rs"), "pub fn secret() {}\n").unwrap();
+
+    let private_server = McpServer::with_project_root_and_safety_config(
+        private_root,
+        crate::config::SafetyConfig {
+            allowed_paths: vec!["/**".to_string()],
+            ..crate::config::SafetyConfig::default()
+        },
+    );
+    initialize_server(&private_server).await;
+
+    let files_resp = private_server
+        .handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(Value::from(301)),
+            method: "resources/read".to_string(),
+            params: Some(serde_json::json!({"uri": "selfware://project/files"})),
+        })
+        .await
+        .unwrap();
+    let files_payload: Value = serde_json::from_str(
+        files_resp.result.unwrap()["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(files_payload["files"], serde_json::json!([]));
+    assert_eq!(files_payload["truncated"], true, "{files_payload}");
+    assert_eq!(
+        files_payload["stop_reason"], "private_root",
+        "{files_payload}"
+    );
+
+    let struct_resp = private_server
+        .handle_request(&JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(Value::from(302)),
+            method: "resources/read".to_string(),
+            params: Some(serde_json::json!({"uri": "selfware://project/structure"})),
+        })
+        .await
+        .unwrap();
+    let struct_text = struct_resp.result.unwrap()["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !struct_text.trim().is_empty()
+            && struct_text.contains("truncated")
+            && struct_text.contains("private_root")
+            && !struct_text.contains("secret.rs"),
+        "private root structure must emit a non-empty truncation notice without leaking contents: {struct_text:?}"
+    );
+
+    // 2. Discovered hard link inside an ordinary root sets `truncated: true` / `unsafe_file`.
+    #[cfg(unix)]
+    {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("ok.rs"), "pub fn ok() {}\n").unwrap();
+        let outside_file = outside.path().join("outside.rs");
+        std::fs::write(&outside_file, "pub fn secret() {}\n").unwrap();
+        std::fs::hard_link(&outside_file, root.path().join("linked.rs")).unwrap();
+
+        let server = McpServer::with_project_root_and_safety_config(
+            root.path().to_path_buf(),
+            crate::config::SafetyConfig {
+                allowed_paths: vec!["/**".to_string()],
+                ..crate::config::SafetyConfig::default()
+            },
+        );
+        let listing = server.list_project_files_with_limits(8, 10_000);
+        assert_eq!(listing.files, vec!["ok.rs".to_string()]);
+        assert!(listing.truncated, "{listing:?}");
+        assert_eq!(listing.stop_reason.as_deref(), Some("unsafe_file"));
+
+        let tree = server.build_directory_tree(root.path(), 0, 4);
+        assert!(tree.contains("ok.rs") && !tree.contains("linked.rs"));
+        assert!(
+            tree.contains("unreadable_entries=1"),
+            "skipped hard link must mark structure truncated: {tree}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_mcp_safety_denied_workspace_root_sets_truncated_and_structure_refusal_notice() {
+    let parent = tempfile::tempdir().unwrap();
+    let denied_by_pattern = parent.path().join(".ssh");
+    std::fs::create_dir_all(&denied_by_pattern).unwrap();
+    std::fs::write(denied_by_pattern.join("id_ed25519"), "SECRET_KEY\n").unwrap();
+
+    let unallowed_root = parent.path().join("unallowed_project");
+    std::fs::create_dir_all(&unallowed_root).unwrap();
+    std::fs::write(unallowed_root.join("main.rs"), "fn main() {}\n").unwrap();
+
+    let other_allowed = parent.path().join("other_allowed");
+    std::fs::create_dir_all(&other_allowed).unwrap();
+
+    for (label, root_path, safety_cfg) in [
+        (
+            "denied_paths root (.ssh)",
+            denied_by_pattern,
+            crate::config::SafetyConfig {
+                allowed_paths: vec!["/**".to_string()],
+                ..crate::config::SafetyConfig::default()
+            },
+        ),
+        (
+            "outside allowed_paths root",
+            unallowed_root,
+            crate::config::SafetyConfig {
+                allowed_paths: vec![format!("{}/**", other_allowed.display())],
+                ..crate::config::SafetyConfig::default()
+            },
+        ),
+    ] {
+        let server = McpServer::with_project_root_and_safety_config(root_path, safety_cfg);
+        initialize_server(&server).await;
+
+        let files_resp = server
+            .handle_request(&JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(Value::from(401)),
+                method: "resources/read".to_string(),
+                params: Some(serde_json::json!({"uri": "selfware://project/files"})),
+            })
+            .await
+            .unwrap();
+        let files_payload: Value = serde_json::from_str(
+            files_resp.result.unwrap()["contents"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            files_payload["files"],
+            serde_json::json!([]),
+            "{label}: {files_payload}"
+        );
+        assert_eq!(
+            files_payload["truncated"], true,
+            "{label}: safety-denied root must set truncated=true: {files_payload}"
+        );
+        assert_eq!(
+            files_payload["stop_reason"], "denied_root",
+            "{label}: expected denied_root stop_reason: {files_payload}"
+        );
+
+        let struct_resp = server
+            .handle_request(&JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(Value::from(402)),
+                method: "resources/read".to_string(),
+                params: Some(serde_json::json!({"uri": "selfware://project/structure"})),
+            })
+            .await
+            .unwrap();
+        let struct_text = struct_resp.result.unwrap()["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            struct_text.contains("[truncated:")
+                && struct_text.contains("denied_root")
+                && !struct_text.contains("id_ed25519")
+                && !struct_text.contains("main.rs"),
+            "{label}: expected non-empty [truncated: denied_root ...] notice, got: {struct_text:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_mcp_non_utf8_paths_skip_lossy_replacement_and_mark_truncated() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("ok.rs"), "pub fn ok() {}\n").unwrap();
+    let server = McpServer::with_project_root_and_safety_config(
+        root.path().to_path_buf(),
+        crate::config::SafetyConfig {
+            allowed_paths: vec!["/**".to_string()],
+            ..crate::config::SafetyConfig::default()
+        },
+    );
+
+    // 1. Direct `build_directory_tree_bounded` / `build_directory_tree` on a non-UTF-8 directory path
+    // omits the lossy U+FFFD name and emits the truncation footer.
+    let non_utf8_dir = root
+        .path()
+        .join(OsStr::from_bytes(b"mcp_non_utf8_\xff_dir"));
+    let bad_tree = server.build_directory_tree(&non_utf8_dir, 0, 4);
+    assert!(
+        !bad_tree.contains('\u{fffd}'),
+        "must never emit lossy U+FFFD directory name: {bad_tree}"
+    );
+    assert!(
+        bad_tree.contains("... [truncated: omitted 1 entries, unreadable_entries=1"),
+        "expected omission footer on non-UTF-8 path, got: {bad_tree}"
+    );
+
+    // 2. When the host filesystem permits creating a non-UTF-8 file (e.g. Linux ext4/tmpfs),
+    // verify both `selfware://project/files` and `selfware://project/structure` end-to-end.
+    let bad_file = root.path().join(OsStr::from_bytes(b"bad_\xff.rs"));
+    if std::fs::write(&bad_file, "pub fn bad() {}\n").is_ok() {
+        let listing = server.list_project_files_with_limits(8, 10_000);
+        assert_eq!(listing.files, vec!["ok.rs".to_string()]);
+        assert_eq!(listing.omitted_non_utf8, 1);
+        assert!(listing.truncated);
+        assert_eq!(listing.stop_reason.as_deref(), Some("invalid_utf8_path"));
+        assert!(listing.files.iter().all(|f| !f.contains('\u{fffd}')));
+
+        let tree = server.build_directory_tree(root.path(), 0, 4);
+        assert!(tree.contains("ok.rs"));
+        assert!(!tree.contains('\u{fffd}'));
+        assert!(
+            tree.contains("... [truncated: omitted 1 entries, unreadable_entries=1"),
+            "expected omission footer in tree:\n{tree}"
+        );
+    }
+}

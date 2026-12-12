@@ -1102,10 +1102,46 @@ fn test_micro_compact_keeps_long_json_tool_payloads_valid_json() {
         "kept tool payload must stay intact when post-drop history fits max_context_tokens"
     );
 
-    // 2. When the post-drop history still exceeds `max_context_tokens`,
-    // `micro_compact_with_budget` trims by excess via `truncate_result`,
-    // keeping valid JSON and preserving the head + re-run note.
-    micro_compact_with_budget(&mut messages, Some(220));
+    // 2a. When the remaining budget leaves room below the old 96-token floor
+    // (`0 < old_tokens - excess < 96`), `micro_compact_with_budget` trims to
+    // the exact measured budget while preserving valid JSON and the `START_OK` head.
+    let pre_trim_total = crate::token_count::estimate_messages_tokens(&messages);
+    let pre_trim_tool_tokens = crate::token_count::estimate_content_tokens(
+        messages
+            .iter()
+            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call_id))
+            .unwrap()
+            .content
+            .text(),
+    );
+    let sub_96_budget = pre_trim_total.saturating_sub(pre_trim_tool_tokens.saturating_sub(84));
+    let mut sub_96_messages = messages.clone();
+    let sub_96_metrics = micro_compact_with_budget(&mut sub_96_messages, Some(sub_96_budget));
+    assert_eq!(sub_96_metrics.fits_budget, Some(true));
+    let sub_96_tool = sub_96_messages
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call_id))
+        .expect("tool message should remain in recent window");
+    let sub_96_parsed: serde_json::Value = serde_json::from_str(sub_96_tool.content.text())
+        .expect("sub-96 trim must keep JSON tool payload valid JSON");
+    assert!(
+        sub_96_parsed["head"].as_str().unwrap().contains("START_OK"),
+        "head missing on sub-96 trim: {sub_96_parsed}"
+    );
+    assert!(
+        sub_96_parsed["note"]
+            .as_str()
+            .unwrap()
+            .contains("cut to fit the context budget"),
+        "exact budget fit should report cut-to-fit note: {sub_96_parsed}"
+    );
+
+    // 2b. Because 24 kept messages' framing alone exceeds 220 tokens
+    // (`excess >= old_tokens`), `micro_compact_with_budget(..., Some(220))`
+    // trims `head` all the way down to `""` (`E2-3`, no 96-token floor) while
+    // keeping valid JSON and reporting a partial trim (`R2-5`).
+    let metrics = micro_compact_with_budget(&mut messages, Some(220));
+    assert_eq!(metrics.fits_budget, Some(false));
 
     let tool_msg = messages
         .iter()
@@ -1118,13 +1154,18 @@ fn test_micro_compact_keeps_long_json_tool_payloads_valid_json() {
         "truncated"
     );
     let head = parsed["head"].as_str().unwrap();
-    assert!(head.contains("START_OK"), "head missing: {head}");
     assert!(
-        parsed["note"]
-            .as_str()
-            .unwrap()
-            .contains("cut to fit the context budget"),
-        "note must name the budget cut: {parsed}"
+        head.is_empty(),
+        "when excess >= old_tokens, head must shrink to empty without a 96-token floor: {head}"
+    );
+    let note = parsed["note"].as_str().unwrap();
+    assert!(
+        !note.contains("cut to fit the context budget"),
+        "partial trim that still exceeds 220 tokens must not claim a full budget fit: {parsed}"
+    );
+    assert!(
+        note.contains("partially trimmed toward the context budget"),
+        "note must disclose partial budget trim: {parsed}"
     );
 }
 
@@ -1244,5 +1285,282 @@ async fn test_full_compact_trims_short_4_message_history_to_target_budget() {
     assert!(
         crate::token_count::estimate_messages_tokens(&messages) <= 600,
         "short full_compact history must fit target_budget"
+    );
+}
+
+#[tokio::test]
+async fn full_compact_reserves_omission_notice_when_skipped_recent_files_exhaust_file_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let big_body = (0..180)
+        .map(|i| format!("pub fn helper_fn_{i:03}(val: usize) -> usize {{ val + {i} }}\n"))
+        .collect::<String>();
+    std::fs::write(dir.path().join("first_recent.rs"), &big_body).unwrap();
+    std::fs::write(dir.path().join("second_recent.rs"), &big_body).unwrap();
+
+    let server = crate::testing::mock_api::MockLlmServer::builder()
+        .with_response("Summary of earlier work across turns.")
+        .build()
+        .await;
+    let config = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+    let client = ApiClient::new(&config).unwrap();
+
+    // First measure base compaction tokens with zero recent files so we can pick
+    // a tight file budget where 1 file fits (eating ~all remaining tokens) and the
+    // 2nd file is skipped.
+    let empty_tracker = FileAccessTracker::default();
+    let base_history = vec![
+        Message::system("System prompt"),
+        Message::user("Original task goal"),
+        Message::assistant("Earlier answer"),
+        Message::user("Another question"),
+        Message::assistant("Another answer"),
+        Message::user("Continue"),
+    ];
+    let mut probe_messages = base_history.clone();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+    crate::tools::workspace_root::scope(
+        root.clone(),
+        full_compact(&client, &mut probe_messages, &empty_tracker, 50_000),
+    )
+    .await
+    .unwrap();
+    let base_tokens = crate::token_count::estimate_messages_tokens(&probe_messages);
+
+    // Budget gives ~85 tokens above `base_tokens`: `per_file_token_cap` has a
+    // `.max(64)` floor so the first file previously filled almost the entire
+    // `remaining_file_budget`, skipped the second file, and left <10 tokens
+    // so neither `omitted_full` nor `omitted_short` fit.
+    let tight_budget = base_tokens + 85;
+    let mut tracker = FileAccessTracker::default();
+    tracker.record_access("second_recent.rs");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    tracker.record_access("first_recent.rs");
+
+    let mut messages = base_history;
+    crate::tools::workspace_root::scope(
+        root,
+        full_compact(&client, &mut messages, &tracker, tight_budget),
+    )
+    .await
+    .unwrap();
+    server.stop().await;
+
+    let total_tokens = crate::token_count::estimate_messages_tokens(&messages);
+    assert!(
+        total_tokens <= tight_budget,
+        "compacted context ({total_tokens} tokens) must fit tight_budget ({tight_budget})"
+    );
+    let combined = messages
+        .iter()
+        .map(|m| m.content.text_all())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        combined.contains("[Omitted "),
+        "skipped recent file(s) must always emit a measured omission notice: {combined}"
+    );
+}
+
+#[tokio::test]
+async fn full_compact_reports_omission_and_drops_dangling_promise_when_header_cannot_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("alpha.rs"), "pub fn alpha() {}\n").unwrap();
+    std::fs::write(dir.path().join("beta.rs"), "pub fn beta() {}\n").unwrap();
+
+    let server = crate::testing::mock_api::MockLlmServer::builder()
+        .with_response(
+            "Detailed summary of the session state, active blockers, and verified invariants.",
+        )
+        .build()
+        .await;
+    let config = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+    let client = ApiClient::new(&config).unwrap();
+
+    let empty_tracker = FileAccessTracker::default();
+    let base_history = vec![
+        Message::system("System prompt"),
+        Message::user("Original task goal"),
+        Message::assistant("Earlier answer"),
+        Message::user("Another question"),
+        Message::assistant("Another answer"),
+        Message::user("Continue"),
+    ];
+    let mut probe_messages = base_history.clone();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+    crate::tools::workspace_root::scope(
+        root.clone(),
+        full_compact(&client, &mut probe_messages, &empty_tracker, 50_000),
+    )
+    .await
+    .unwrap();
+    let base_tokens = crate::token_count::estimate_messages_tokens(&probe_messages);
+
+    // +2 tokens is strictly smaller than `Message::user("\n## Recently Accessed Files:\n")`,
+    // so `initial_msg_tokens < remaining_file_budget` is false.
+    let header_starved_budget = base_tokens + 2;
+    let mut tracker = FileAccessTracker::default();
+    tracker.record_access("alpha.rs");
+    tracker.record_access("beta.rs");
+
+    let mut messages = base_history;
+    crate::tools::workspace_root::scope(
+        root,
+        full_compact(&client, &mut messages, &tracker, header_starved_budget),
+    )
+    .await
+    .unwrap();
+    server.stop().await;
+
+    let total_tokens = crate::token_count::estimate_messages_tokens(&messages);
+    assert!(
+        total_tokens <= header_starved_budget,
+        "compacted context ({total_tokens} tokens) must fit header_starved_budget ({header_starved_budget})"
+    );
+    let combined = messages
+        .iter()
+        .map(|m| m.content.text_all())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !combined.contains("[Recent files and context follow]"),
+        "must not leave `[Recent files and context follow]` dangling when header could not fit: {combined}"
+    );
+    assert!(
+        combined.contains("[Omitted 2 recent file(s)"),
+        "must disclose that 2 recent files were omitted for budget: {combined}"
+    );
+}
+
+#[tokio::test]
+async fn full_compact_sub_shell_budget_never_installs_unmeasured_over_budget_summary_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("alpha.rs"), "pub fn alpha() {}\n").unwrap();
+    std::fs::write(dir.path().join("beta.rs"), "pub fn beta() {}\n").unwrap();
+
+    let server = crate::testing::mock_api::MockLlmServer::builder()
+        .with_default_response(crate::testing::mock_api::MockResponse::Text(
+            "Detailed summary of the session state, active blockers, and verified invariants."
+                .to_string(),
+        ))
+        .build()
+        .await;
+    let config = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+    let client = ApiClient::new(&config).unwrap();
+
+    let mut tracker = FileAccessTracker::default();
+    tracker.record_access("alpha.rs");
+    tracker.record_access("beta.rs");
+
+    let base_history = vec![
+        Message::system("System prompt"),
+        Message::user("Original task goal"),
+        Message::assistant("Earlier answer"),
+        Message::user("Another question"),
+        Message::assistant("Another answer"),
+        Message::user("Continue"),
+    ];
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+
+    let summary_header = "[FULL-COMPACT — Summary of conversation transcript]";
+    let short_trailer = "[Omitted 2 recent file(s) for budget]";
+    let near_shell = format!("{summary_header}:\n\n{short_trailer}");
+    let near_shell_tok = crate::token_count::estimate_content_tokens(&near_shell);
+    let short_trailer_tok = crate::token_count::estimate_content_tokens(short_trailer);
+    let minimal_marker_tok = crate::token_count::estimate_content_tokens("[Omitted 2 file(s)]");
+    let msg_overhead = crate::token_count::estimate_message_tokens(&Message::user(""));
+    let fixed_non_summary =
+        crate::token_count::estimate_message_tokens(&Message::system("System prompt"))
+            + crate::token_count::estimate_message_tokens(&Message::user("Continue"));
+
+    // 1. Strictly below `{summary_header}:\n\n{short_trailer}` (`near_shell`),
+    // but large enough for `short_trailer`: must drop header and preserve the
+    // omitted-files notice strictly within budget.
+    let sub_shell_budget = fixed_non_summary + msg_overhead + short_trailer_tok;
+    assert!(sub_shell_budget < fixed_non_summary + msg_overhead + near_shell_tok);
+    let mut msgs = base_history.clone();
+    let metrics = crate::tools::workspace_root::scope(
+        root.clone(),
+        full_compact(&client, &mut msgs, &tracker, sub_shell_budget),
+    )
+    .await
+    .unwrap();
+    let measured = crate::token_count::estimate_messages_tokens(&msgs);
+    assert!(
+        measured <= sub_shell_budget,
+        "sub-shell budget ({sub_shell_budget}) overflowed with {measured} tokens: {msgs:?}"
+    );
+    assert_eq!(metrics.fits_budget, Some(true));
+    let combined = msgs
+        .iter()
+        .map(|m| m.content.text_all())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        combined.contains(short_trailer),
+        "expected omitted-files trailer in sub-shell fit: {combined}"
+    );
+    assert!(
+        !combined.contains(summary_header),
+        "over-budget summary_header+trailer shell must not be installed unmeasured: {combined}"
+    );
+
+    // 2. Smaller sub-trailer budgets down to minimal marker, 2 content tokens,
+    // and exact `fixed_non_summary` (0 tokens left for any summary message).
+    for budget in [
+        fixed_non_summary + msg_overhead + minimal_marker_tok,
+        fixed_non_summary + msg_overhead + 2,
+        fixed_non_summary + 2,
+        fixed_non_summary,
+    ] {
+        let mut msgs = base_history.clone();
+        let metrics = crate::tools::workspace_root::scope(
+            root.clone(),
+            full_compact(&client, &mut msgs, &tracker, budget),
+        )
+        .await
+        .unwrap();
+        let measured = crate::token_count::estimate_messages_tokens(&msgs);
+        assert!(
+            measured <= budget,
+            "tight budget ({budget}) overflowed with {measured} tokens: {msgs:?}"
+        );
+        assert_eq!(
+            metrics.fits_budget,
+            Some(true),
+            "fits_budget must be Some(true) for budget={budget}, got {metrics:?}"
+        );
+        assert!(
+            msgs.iter().all(|m| !m.content.text().is_empty()),
+            "must not push an empty summary user message burning framing tokens: {msgs:?}"
+        );
+    }
+
+    // 3. Impossible tiny budget strictly smaller than preserved anchors alone:
+    // never installs the summary shell and honestly reports `fits_budget = Some(false)`.
+    let impossible_budget = 5;
+    assert!(impossible_budget < fixed_non_summary);
+    let mut tiny_msgs = base_history;
+    let tiny_metrics = crate::tools::workspace_root::scope(
+        root,
+        full_compact(&client, &mut tiny_msgs, &tracker, impossible_budget),
+    )
+    .await
+    .unwrap();
+    server.stop().await;
+
+    assert_eq!(tiny_metrics.fits_budget, Some(false));
+    assert_eq!(
+        tiny_msgs.len(),
+        2,
+        "only preserved system + user anchors should remain: {tiny_msgs:?}"
+    );
+    let tiny_combined = tiny_msgs
+        .iter()
+        .map(|m| m.content.text_all())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !tiny_combined.contains("[FULL-COMPACT"),
+        "must never install unmeasured summary shell on tiny budget: {tiny_combined}"
     );
 }

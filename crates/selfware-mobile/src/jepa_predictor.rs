@@ -24,9 +24,9 @@
 
 use std::collections::HashSet;
 use std::mem::size_of_val;
+use std::sync::LazyLock as Lazy;
 use std::time::Instant;
 
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 use crate::micro_app::{MicroAppBundle, SwlAction, SwlTrigger, UiNode};
@@ -1745,6 +1745,9 @@ fn widget_kind_to_row(kind: &str) -> Option<usize> {
         "segmentedcontrol" | "segmented_control" => Some(21),
         "datepicker" | "date_picker" => Some(22),
         "searchbar" | "search_bar" => Some(23),
+        // Rows 0..24 in w_ast_q8 are fixed for the 24-row JEPA target bank (AST_FEATURE_ROWS = 48).
+        "suggestionchips" | "suggestion_chips" | "kanbanboard" | "kanban_board"
+        | "flashcarddeck" | "flashcard_deck" => None,
         _ => None,
     }
 }
@@ -1818,6 +1821,9 @@ fn collect_ui_node_kinds(node: &UiNode, out: &mut Vec<&'static str>) {
         UiNode::SegmentedControl { .. } => out.push("SegmentedControl"),
         UiNode::DatePicker { .. } => out.push("DatePicker"),
         UiNode::SearchBar { .. } => out.push("SearchBar"),
+        UiNode::SuggestionChips { .. } => out.push("SuggestionChips"),
+        UiNode::KanbanBoard { .. } => out.push("KanbanBoard"),
+        UiNode::FlashcardDeck { .. } => out.push("FlashcardDeck"),
     }
 }
 

@@ -583,3 +583,195 @@ async fn test_call_vision_endpoint_trailing_slash_normalization() {
     assert!(result.is_err());
     // Error should mention the URL (not double slash)
 }
+
+#[cfg(unix)]
+#[test]
+fn hard_linked_and_private_discovery_images_are_refused() {
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52,
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let git_dir = dir.path().join(".git");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    let private_png = git_dir.join("secret.png");
+    std::fs::write(&private_png, &png_bytes).unwrap();
+
+    // 1. `encode_image_file` refuses private-discovery paths directly, case-insensitively,
+    // and through a parent-directory symlink whose canonical target is private.
+    assert!(
+        encode_image_file(private_png.to_str().unwrap()).is_err(),
+        "direct .git image path must be refused"
+    );
+    let upper_priv_dir = dir.path().join(".SuPeRpOwErS");
+    std::fs::create_dir_all(&upper_priv_dir).unwrap();
+    let upper_priv_png = upper_priv_dir.join("plan.png");
+    std::fs::write(&upper_priv_png, &png_bytes).unwrap();
+    assert!(
+        encode_image_file(upper_priv_png.to_str().unwrap()).is_err(),
+        "case-insensitive private discovery path must be refused"
+    );
+    let alias_dir = dir.path().join("public_alias");
+    std::os::unix::fs::symlink(&git_dir, &alias_dir).unwrap();
+    let aliased_private_png = alias_dir.join("secret.png");
+    assert!(
+        encode_image_file(aliased_private_png.to_str().unwrap()).is_err(),
+        "canonicalized private discovery path must be refused"
+    );
+
+    // 2. `encode_image_file` refuses a hard-linked image (`nlink == 2`), even when
+    // the link path itself has no private-discovery segment.
+    let public_hardlink = dir.path().join("linked.png");
+    std::fs::hard_link(&private_png, &public_hardlink).unwrap();
+    let enc_err = encode_image_file(public_hardlink.to_str().unwrap()).unwrap_err();
+    assert!(
+        enc_err.to_string().contains("hard links"),
+        "expected hard-link refusal from encode_image_file, got: {enc_err:#}"
+    );
+
+    // 3. A hard-linked PNG inside `screenshot_session_dir()` passes `is_session_screenshot_path`
+    // (regular non-symlink `.png` directly under the session dir) and MUST be refused
+    // by `read_image_bytes_checked` (`nlink != 1`).
+    let session_dir = crate::tools::screen_capture::screenshot_session_dir();
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let session_hardlink = session_dir.join(format!("e4-hardlink-{}.png", std::process::id()));
+    let _cleanup_hardlink = RemoveOnDrop(session_hardlink.clone());
+    let _ = std::fs::remove_file(&session_hardlink);
+    std::fs::hard_link(&private_png, &session_hardlink).unwrap();
+    let session_hardlink_str = session_hardlink.to_str().unwrap();
+    assert!(
+        crate::tools::screen_capture::is_session_screenshot_path(session_hardlink_str),
+        "precondition: hard-linked PNG in session dir enters session-screenshot branch"
+    );
+    let safety = crate::config::SafetyConfig::default();
+    let shot_err = read_image_bytes_checked(session_hardlink_str, &safety).unwrap_err();
+    assert!(
+        shot_err.to_string().contains("hard links"),
+        "expected hard-link refusal for session screenshot, got: {shot_err:#}"
+    );
+
+    // 4. A symlink inside `screenshot_session_dir()` is also refused (`O_NOFOLLOW`).
+    let clean_png = dir.path().join("clean.png");
+    std::fs::write(&clean_png, &png_bytes).unwrap();
+    let session_symlink = session_dir.join(format!("e4-symlink-{}.png", std::process::id()));
+    let _cleanup_symlink = RemoveOnDrop(session_symlink.clone());
+    let _ = std::fs::remove_file(&session_symlink);
+    std::os::unix::fs::symlink(&clean_png, &session_symlink).unwrap();
+    assert!(open_image_nofollow(session_symlink.to_str().unwrap()).is_err());
+    assert!(read_image_bytes_checked(session_symlink.to_str().unwrap(), &safety).is_err());
+
+    // 5. Once extra hard links are removed (`nlink == 1`), a genuine single-link
+    // session screenshot succeeds.
+    std::fs::remove_file(&public_hardlink).unwrap();
+    std::fs::remove_file(&private_png).unwrap();
+    let ok_bytes = read_image_bytes_checked(session_hardlink_str, &safety)
+        .expect("single-link session screenshot should succeed");
+    assert_eq!(ok_bytes, png_bytes);
+}
+
+#[test]
+fn image_descriptor_and_session_containment_checks_fail_closed() {
+    let err = verify_image_descriptor_not_private(
+        Err(std::io::Error::other("fd_real_path unavailable")),
+        "/tmp/shot.png",
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("Failed to resolve real path"),
+        "fd_real_path error must fail closed: {err:#}"
+    );
+
+    let priv_err = verify_image_descriptor_not_private(
+        Ok(std::path::PathBuf::from("/repo/.claude/secret.png")),
+        "/repo/alias.png",
+    )
+    .unwrap_err();
+    assert!(
+        priv_err.to_string().contains("private discovery directory"),
+        "private real_path must be refused: {priv_err:#}"
+    );
+
+    assert!(verify_image_descriptor_not_private(
+        Ok(std::path::PathBuf::from("/repo/assets/logo.png")),
+        "/repo/assets/logo.png",
+    )
+    .is_ok());
+
+    // Session-screenshot containment must fail closed on either resolution error.
+    assert!(verify_session_screenshot_containment(
+        Err(std::io::Error::other("fd_real_path failed")),
+        Ok(std::path::PathBuf::from("/tmp/selfware-shots")),
+        "/tmp/selfware-shots/a.png",
+    )
+    .is_err());
+
+    assert!(verify_session_screenshot_containment(
+        Ok(std::path::PathBuf::from("/tmp/selfware-shots/a.png")),
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "session dir missing"
+        )),
+        "/tmp/selfware-shots/a.png",
+    )
+    .is_err());
+
+    // Escaped or nested real_path must fail closed.
+    let escape_err = verify_session_screenshot_containment(
+        Ok(std::path::PathBuf::from("/tmp/other/a.png")),
+        Ok(std::path::PathBuf::from("/tmp/selfware-shots")),
+        "/tmp/selfware-shots/a.png",
+    )
+    .unwrap_err();
+    assert!(
+        escape_err.to_string().contains("escaped session directory"),
+        "{escape_err:#}"
+    );
+
+    assert!(verify_session_screenshot_containment(
+        Ok(std::path::PathBuf::from("/tmp/selfware-shots/nested/a.png")),
+        Ok(std::path::PathBuf::from("/tmp/selfware-shots")),
+        "/tmp/selfware-shots/a.png",
+    )
+    .is_err());
+
+    assert!(verify_session_screenshot_containment(
+        Ok(std::path::PathBuf::from("/tmp/selfware-shots/a.png")),
+        Ok(std::path::PathBuf::from("/tmp/selfware-shots")),
+        "/tmp/selfware-shots/a.png",
+    )
+    .is_ok());
+
+    // open_image_nofollow itself refuses nlink != 1 and symlinks before reading bytes.
+    let dir = tempfile::tempdir().unwrap();
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52,
+    ];
+    let orig = dir.path().join("orig.png");
+    std::fs::write(&orig, &png_bytes).unwrap();
+    let hard = dir.path().join("hard.png");
+    std::fs::hard_link(&orig, &hard).unwrap();
+    let open_err = open_image_nofollow(hard.to_str().unwrap()).unwrap_err();
+    assert!(
+        open_err.to_string().contains("hard links"),
+        "open_image_nofollow must refuse hard links directly: {open_err:#}"
+    );
+    #[cfg(windows)]
+    {
+        std::fs::remove_file(&hard).unwrap();
+        let sym = dir.path().join("sym.png");
+        if std::os::windows::fs::symlink_file(&orig, &sym).is_ok() {
+            assert!(
+                open_image_nofollow(sym.to_str().unwrap()).is_err(),
+                "Windows reparse point must be refused by open_image_nofollow"
+            );
+        }
+    }
+}

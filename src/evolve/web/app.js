@@ -820,36 +820,67 @@ function renderContextBudget() {
     const contextLimit = Number(state.workspace?.context_length);
     let used = null;
     let total = null;
-    let over = false;
 
     const isAuto = state.context.requestedMode === 'auto' && Boolean(autoFit);
     if (isAuto) {
         used = Number(autoFit.measured_tokens);
         total = Number(autoFit.budget_tokens);
-    } else if (state.context.tokens !== null && Number.isFinite(contextLimit) && contextLimit > 0) {
-        used = Number(state.context.tokens);
-        total = contextLimit;
+    } else {
+        if (state.context.tokens !== null && state.context.tokens !== undefined) {
+            used = Number(state.context.tokens);
+        }
+        if (Number.isFinite(contextLimit)) {
+            total = contextLimit;
+        }
     }
 
-    if (!Number.isFinite(used) || !Number.isFinite(total) || total <= 0) {
+    const over = autoFit?.fits === false
+        || state.context?.fits_context_window === false
+        || Number(state.context?.overflow_tokens) > 0
+        || (Number.isFinite(used) && Number.isFinite(total) && used > total);
+
+    const hasPositiveScale = Number.isFinite(used) && Number.isFinite(total) && total > 0;
+    if (!over && !hasPositiveScale) {
+        bar.classList.remove('over');
+        fill.classList.remove('over', 'warn');
         bar.setAttribute('aria-hidden', 'true');
         return;
     }
 
-    over = (autoFit ? autoFit.fits === false : false)
-        || used > total
-        || state.context?.fits_context_window === false
-        || Number(state.context?.overflow_tokens) > 0;
-
-    const ratio = used / total;
-    fill.style.backgroundSize = `${Math.min(ratio, 1) * 100}% 100%`;
-    fill.classList.toggle('warn', !over && ratio >= 0.9);
+    const ratio = hasPositiveScale ? used / total : (over ? 1 : 0);
+    fill.style.backgroundSize = `${Math.min(Math.max(ratio, 0), 1) * 100}% 100%`;
+    fill.classList.toggle('warn', !over && hasPositiveScale && ratio >= 0.9);
     fill.classList.toggle('over', over);
+    bar.classList.toggle('over', over);
+    const resolvedMode = state.context.mode;
+    const usedFallback = Boolean(autoFit?.used_fallback || state.context?.used_fallback);
+    const tierLabel = resolvedMode ? contextLabel(resolvedMode) : null;
+    const numericallyOver = Number.isFinite(used) && Number.isFinite(total) && used > total;
+    let autoOverDetail = 'over budget';
+    if (resolvedMode === 'map') {
+        autoOverDetail = usedFallback && !numericallyOver
+            ? 'unverified fallback, using smallest tier (Map)'
+            : 'over budget, using smallest tier';
+    } else if (usedFallback && !numericallyOver) {
+        autoOverDetail = tierLabel
+            ? `unverified fallback, using ${tierLabel} tier`
+            : 'unverified fallback';
+    } else {
+        autoOverDetail = tierLabel
+            ? `over budget, using ${tierLabel} tier`
+            : 'over budget';
+    }
     const overSuffix = over
-        ? (isAuto ? ' — over budget, using smallest tier' : ' — over budget')
+        ? (isAuto ? ` — ${autoOverDetail}` : ' — over budget')
         : '';
-    label.textContent = `${formatTokensShort(used)} / ${formatTokensShort(total)}${overSuffix}`;
-    bar.setAttribute('aria-hidden', 'false');
+    if (Number.isFinite(used) && Number.isFinite(total)) {
+        label.textContent = `${formatTokensShort(used)} / ${formatTokensShort(total)}${overSuffix}`;
+    } else if (Number.isFinite(used)) {
+        label.textContent = `${formatTokensShort(used)}${overSuffix}`;
+    } else {
+        label.textContent = isAuto ? autoOverDetail.replace(', ', ' — ') : 'over budget';
+    }
+    bar.removeAttribute('aria-hidden');
 }
 
 function renderContextInspector() {

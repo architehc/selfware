@@ -385,6 +385,18 @@ pub(crate) enum Commands {
         /// Emit machine-readable JSON output (with --bench)
         #[arg(long)]
         json: bool,
+        /// Export canonical desktop + mobile FunctionGemma tool schemas as JSON
+        #[arg(long)]
+        schemas_json: bool,
+        /// Evaluate stdin JSONL trajectories through deterministic BootEnvSimulator (stdout JSONL)
+        #[arg(long)]
+        eval_sim: bool,
+        /// Override FunctionGemma GGUF path for `boot --bench` (or `SELFWARE_BOOT_MODEL`)
+        #[arg(long, value_name = "PATH")]
+        model_path: Option<std::path::PathBuf>,
+        /// Chain into `selfware guide` (model catalog, downloads, and interactive tour) after `boot`
+        #[arg(long)]
+        guide: bool,
     },
 
     /// Trust this repository's selfware.toml (activates its privileged settings)
@@ -901,6 +913,10 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: MobileCommands,
     },
+
+    /// Introspect tool/CLI JSON schemas and verify tool calls in a hermetic sandbox
+    #[command(display_order = 35)]
+    Tools(ToolsArgs),
 }
 
 /// KV-cache precision mode for `selfware engine run --kv` and `selfware engine serve --kv`.
@@ -1701,4 +1717,116 @@ pub(crate) enum MobileCommands {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// Target platform for `selfware tools --verify-batch --platform`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TargetPlatform {
+    Linux,
+    Macos,
+    Windows,
+    Ios,
+    Android,
+}
+
+impl TargetPlatform {
+    /// Detect the host target platform as the default when `--platform` is omitted.
+    pub(crate) fn current() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::Macos
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(target_os = "ios")]
+        {
+            Self::Ios
+        }
+        #[cfg(target_os = "android")]
+        {
+            Self::Android
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "ios",
+            target_os = "android"
+        )))]
+        {
+            Self::Linux
+        }
+    }
+}
+
+/// Arguments for `selfware tools`.
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct ToolsArgs {
+    /// Export registered tool schemas, virtual context tools, FileFimEdit, and CLI command catalog as JSON
+    #[arg(long, conflicts_with = "verify_batch")]
+    pub schemas_json: bool,
+
+    /// Include `Cli::command()` subcommands/flags in `--schemas-json` output (default: true)
+    #[arg(
+        long,
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = clap::value_parser!(bool)
+    )]
+    pub include_cli: bool,
+
+    /// Exclude `Cli::command()` subcommands/flags from `--schemas-json` output
+    #[arg(long, conflicts_with = "include_cli")]
+    pub no_include_cli: bool,
+
+    /// Include the 7 virtual context tools (`context_*`) in `--schemas-json` output (default: true)
+    #[arg(
+        long,
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = clap::value_parser!(bool)
+    )]
+    pub include_context: bool,
+
+    /// Exclude the 7 virtual context tools (`context_*`) from `--schemas-json` output
+    #[arg(long, conflicts_with = "include_context")]
+    pub no_include_context: bool,
+
+    /// Include the 26 canonical boot/guide/mobile schemas (`boot_tools`) in `--schemas-json` output (default: true)
+    #[arg(
+        long,
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = clap::value_parser!(bool)
+    )]
+    pub include_boot: bool,
+
+    /// Exclude `boot_tools` from `--schemas-json` output
+    #[arg(long, conflicts_with = "include_boot")]
+    pub no_include_boot: bool,
+
+    /// Verify a JSONL batch of tool calls from `<PATH>` (or `-` for stdin)
+    #[arg(long, value_name = "PATH")]
+    pub verify_batch: Option<std::path::PathBuf>,
+
+    /// Execute safe verified tool calls inside a hermetic seeded TempDir (with `--verify-batch`)
+    #[arg(long, requires = "verify_batch")]
+    pub execute: bool,
+
+    /// Target platform policy checks for `--verify-batch` (`linux`, `macos`, `windows`, `ios`, `android`)
+    #[arg(long, value_enum, requires = "verify_batch")]
+    pub platform: Option<TargetPlatform>,
 }

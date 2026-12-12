@@ -109,7 +109,7 @@ impl DreamState {
     }
 
     /// Get the path to the dream state file
-    fn state_file_path(base_dir: &Path) -> PathBuf {
+    pub(crate) fn state_file_path(base_dir: &Path) -> PathBuf {
         base_dir.join("dream_state.json")
     }
 

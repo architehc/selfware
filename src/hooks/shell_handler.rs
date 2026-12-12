@@ -25,7 +25,7 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024; // 64 KB
 /// - timeout / failure to start on `PreToolUse` → [`HookAction::Skip`] with
 ///   [`SkipKind::HookFailure`]: the policy check never completed, so the tool
 ///   must not run (fail closed), but this is not a policy decision
-/// - any failure on `PostToolUse` / `Stop` → [`HookAction::Error`] (non-fatal)
+/// - any failure on `PostToolUse` / `Stop` → [`HookAction::Error`] (surfaced to caller)
 pub async fn execute_hook(hook: &HookConfig, ctx: &HookContext) -> HookAction {
     execute_hook_in_root(hook, ctx, &crate::tools::workspace_root::current()).await
 }
@@ -104,7 +104,8 @@ pub async fn execute_hook_in_root(
 
 /// Map a hook that could not complete (timeout, spawn/wait failure) to an
 /// action. PreToolUse fails closed with an infrastructure-failure kind;
-/// other events stay non-fatal.
+/// PostToolUse and Stop return [`HookAction::Error`] so callers do not continue
+/// as green.
 fn failure_action(is_pre_tool: bool, command: &str, detail: String) -> HookAction {
     if is_pre_tool {
         HookAction::Skip {

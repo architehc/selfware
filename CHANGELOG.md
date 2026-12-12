@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.18] - 2026-12-12
+
+### Added
+- **FunctionGemma 270M Cross-Device Boot, Grammar Mask, & Dual-Oracle RLVR Pipeline (`src/boot/`, `src/engine/`, `src/cli/tools_cmd.rs`, `scripts/`).**
+  Added machine-readable CLI tool schema introspection and sandboxed batch verification (`selfware tools --schemas-json` / `--verify-batch --execute`), the hermetic `selfware boot --eval-sim` reward simulator (`src/boot/sim.rs`), a stdlib-only live-CLI reverse-execution and contrastive dataset generator (`scripts/generate_fg_reverse_dataset.py`), dual-oracle MLX LoRA SFT + GRPO RLVR training (`scripts/train_functiongemma_boot.py` combining `boot --eval-sim`, `tools --verify-batch --execute`, contrastive twin margin shaping, `<=2`-token `fast_chip` prefix rollouts, multi-turn trajectory ordering, and compressed-KV GGUF promotion gating), `FunctionGemmaCallGrammarMask` + live `fast_chip` decoding in `src/engine/native_server.rs`, and `SelfwareBootBench` evaluation (`scripts/bench_functiongemma_boot.py`).
+- **Offline-Endpoint Guided Rescue & Day-0 Cross-Platform Installers (`src/cli/`, `src/agent/interactive/`, `scripts/install.{sh,ps1}`, `scripts/disk_guard.sh`).**
+  Added structured JSON and interactive REPL/TUI offline-endpoint diagnostics and guided local-model recovery (`/endpoint status|recover|guide|upgrade`), SHA-256-verified atomic backup/rollback Unix and PowerShell day-0 installers (`install.sh`, `install.ps1` with `-Hotpatch` weight preservation and reparse-point safety), and a symlink-confined build/temp artifact disk guard (`scripts/disk_guard.sh`).
+- **Mobile Substrate 27-Widget Sync, Solana Seeker Preflight, & Outbound Share Airlock (`crates/selfware-mobile/`, `src/cli/mobile_cmd.rs`, `src/tools/mobile_tools.rs`).**
+  Synchronized all 27 declarative mobile UI widgets across desktop audit tools and `selfware-mobile` (deterministically rejecting hallucinated `"Grid"` nodes), added bounds-checked Solana Seeker wire-transaction preflight (`seeker_preflight.rs`), added fail-closed lossless JPEG/PNG EXIF/GPS & tracker/PII/BIP-39 outbound share sanitization (`airlock_sanitize_outbound_share`), and rolled out the `selfware.design` golden-amber fox wax-seal emblem across desktop, web, VS Code, Android, and iOS assets.
+
+### Changed
+- **Radical Pure-Rust Dependency Diet (`Cargo.toml`, `crates/selfware-mobile/Cargo.toml`, `deny.toml`, `src/evolve/`, `src/output/`, `src/analysis/`, `src/token_count.rs`).**
+  Removed 11 direct crates (`tree-sitter`, `tree-sitter-rust`, `syntect`, `hnsw_rs`, `bincode`, `hf-hub`, `tower-http`, `wait-timeout`, `ctrlc`, `once_cell` across both workspace members, and `parking_lot`), eliminated 3 native C builds (`tree-sitter`, `tree-sitter-rust`, `onig_sys`) plus the duplicate `ureq` HTTP stack and 3 `RUSTSEC` advisory exceptions (`bincode 1.3.3`, `yaml-rust 0.4.5`, `number_prefix 0.4.0`), and replaced them with lock-free pure-Rust AST lexing + `syn`, stateful ANSI/TUI syntax highlighting, deterministic exact cosine vector indexing (`SWVI`/`SWVL` binary codec), and `std::sync` primitives.
+
+### Fixed
+- **Metering, Prompt-Floor, & Context/Citation Integrity (`src/orchestration/`, `src/api/`, `src/agent/`, `formal/`).**
+  Enforced fail-closed unmetered latches on absent (`None`) and `0/0/0` provider token reports and dropped reservations across workflows, multi-agent chat, and artifact primitives; verified `winning_usage` against `expected_prompt_floor` before folding discarded retry tokens; tightened quote/symbol citation verification (`ReviewBounds.lean`, `citation_check.rs`) to exact matched fragment lines; removed unmeasured fractional context/compaction haircuts and hardcoded `256`/`96`/`3000`-token floors; and enforced whole-in-context + stale-snapshot checks before existing-file overwrites.
+- **Zero-Trust Host, Container, SSRF, Hook, & Hardware Measurement Hardening (`src/safety/`, `src/tools/`, `src/hooks/`, `src/engine/`, `src/resources/`, `src/evolve/`).**
+  Unified non-canonical IPv4/IPv6, `curl`-glob, `${VAR:-default}`, and inline-interpreter SSRF blocking across `http_request`, `net_policy`, and `shell_exec`; blocked Windows NT-namespace, trailing-dot, `FileSystem::`, and `%APPDATA%`/`%LOCALAPPDATA%` targets in `functiongemma_guardrail.rs`; enforced `O_NOFOLLOW` and `nlink == 1` across capped text, patch, vision image, and Playwright `file://` readers; masked cross-file/`extends` Compose `driver_opts.device` mounts and staged filtered `build:` contexts; surfaced `PostToolUse` and `Stop` hook failures across all completion paths (`PhiArenaAndTrustBounds.lean`); piped shadow `rustfmt` strictly via `stdin`; and required measured RAM/VRAM/disk proofs across explicit `--kv`, `boot`, `guide`, `endpoint_scout`, `env_doctor`, and `ResourceManager`.
+
 ## [0.9.17] - 2026-12-08
 
 ### Added

@@ -53,10 +53,13 @@ async fn test_executor_fallback_requires_registered_handler() {
         .unwrap_or("")
         .contains("no fallback handler"));
 
-    let switched = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let switched = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let switched_clone = std::sync::Arc::clone(&switched);
     executor.set_fallback_handler(move |target| {
-        switched_clone.lock().push(target.to_string());
+        switched_clone
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(target.to_string());
         Ok(())
     });
 
@@ -64,7 +67,13 @@ async fn test_executor_fallback_requires_registered_handler() {
     assert!(result.success);
     assert_eq!(result.actions_executed, vec!["fallback"]);
     assert_eq!(result.fallback_target.as_deref(), Some("backup"));
-    assert_eq!(switched.lock().as_slice(), &["backup".to_string()]);
+    assert_eq!(
+        switched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_slice(),
+        &["backup".to_string()]
+    );
 }
 
 #[tokio::test]

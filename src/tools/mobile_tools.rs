@@ -64,6 +64,51 @@ pub const VALID_FALLBACKS: &[&str] = &[
     "torch_optional",
 ];
 
+/// Canonical mobile-side JSON schema for `seeker_tx_preflight` (implemented in `crates/selfware-mobile`).
+pub fn seeker_tx_preflight_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "seeker_tx_preflight",
+            "description": "Offline Solana MWA 2.0 transaction preflight inspector. Detects SetAuthority/Assign hijacks, unlimited Approve drainers, and lookalike address poisoning before Seed Vault signing, returning a structured risk verdict and warning_double haptic trigger.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "instructions": { "type": "array" },
+                    "raw_tx_base64": { "type": "string" },
+                    "raw_tx_hex": { "type": "string" },
+                    "expected_recipient": { "type": "string" },
+                    "trusted_addresses": { "type": "array", "items": { "type": "string" } },
+                    "max_safe_allowance": { "type": "integer", "minimum": 0 }
+                },
+                "required": []
+            }
+        }
+    })
+}
+
+/// Canonical mobile-side JSON schema for `airlock_sanitize_outbound_share` (implemented in `crates/selfware-mobile`).
+pub fn airlock_sanitize_outbound_share_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "airlock_sanitize_outbound_share",
+            "description": "Local outbound share-sheet privacy airlock. Strips GPS/camera-serial EXIF metadata (including Document-mode JPEG/PNG segments), removes ?igsh=/utm_*/fbclid/?s=/?t= URL trackers, scrubs PII, and hard-blocks API keys, PEM secrets, swpq1 keys, and BIP-39 seed phrases with a warning_double haptic trigger.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "strip_exif": { "type": "boolean", "default": true },
+                    "strip_url_trackers": { "type": "boolean", "default": true },
+                    "scrub_pii": { "type": "boolean", "default": true },
+                    "block_on_secrets": { "type": "boolean", "default": true }
+                },
+                "required": ["text"]
+            }
+        }
+    })
+}
+
 /// Valid model execution tiers matching `MobileModelTier`.
 pub const VALID_MODEL_TIERS: &[&str] = &[
     "tier1_router_only",
@@ -1209,8 +1254,9 @@ mod tests {
     }
 
     #[test]
-    fn all_15_peripheral_commands_7_router_tools_25_widgets_9_actions_validate_across_all_10_phones(
+    fn all_15_peripheral_commands_7_router_tools_27_widgets_9_actions_validate_across_all_10_phones(
     ) {
+        assert_eq!(DECLARATIVE_UI_WIDGETS.len(), 27);
         let fleet = default_mobile_fleet();
         let selected: Vec<&MobileDeviceProfile> = fleet.iter().collect();
 
@@ -1609,5 +1655,140 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("http://127.0.0.1:8787/v1"));
+    }
+
+    #[test]
+    fn audit_rejects_removed_grid_widget_and_validates_seeker_preflight_schema() {
+        let fleet = default_mobile_fleet();
+        let selected: Vec<&MobileDeviceProfile> = fleet.iter().collect();
+
+        let grid_spec = MobileAppAuditSpec {
+            app_id: "grid-skew-check".into(),
+            router_tools: vec!["create_micro_app".into()],
+            ui_nodes: vec![UiNodeAuditSpec {
+                kind: "Grid".into(),
+                children_count: 1,
+                wrap_on_compact: true,
+                respects_phi_safe_area: Some(true),
+            }],
+            swl_actions: vec!["AppendRecord".into()],
+            peripheral_commands: vec![],
+            grants: vec![],
+            solana_features: vec![],
+            fallbacks: vec![],
+            model_tier: None,
+            app_in_foreground: true,
+        };
+        let grid_report = audit_mobile_app_spec(&grid_spec, &selected);
+        assert!(!grid_report.overall_ok);
+        assert_eq!(grid_report.blocked_device_count, 10);
+        assert!(
+            grid_report.global_errors.iter().any(|e| e.contains("Grid")),
+            "expected Grid rejection, got {:?}",
+            grid_report.global_errors
+        );
+        let grid_json = serde_json::to_string(&grid_report).unwrap();
+        let grid_excerpt: String = grid_json.chars().take(240).collect();
+        assert!(grid_excerpt.contains("\"blocked_device_count\":10"));
+
+        let canonical_24 = [
+            "VStack",
+            "HStack",
+            "Card",
+            "Text",
+            "Markdown",
+            "Metric",
+            "LineChart",
+            "List",
+            "Table",
+            "Form",
+            "TextInput",
+            "Toggle",
+            "Button",
+            "Timer",
+            "VoicePromptButton",
+            "TabGroup",
+            "Slider",
+            "ProgressBar",
+            "BarChart",
+            "Checklist",
+            "NumberInput",
+            "SegmentedControl",
+            "DatePicker",
+            "SearchBar",
+        ];
+        let spec_24 = MobileAppAuditSpec {
+            app_id: "e2e-24-audit".into(),
+            router_tools: vec![],
+            ui_nodes: canonical_24
+                .into_iter()
+                .map(|kind| UiNodeAuditSpec {
+                    kind: kind.into(),
+                    children_count: 0,
+                    wrap_on_compact: false,
+                    respects_phi_safe_area: Some(true),
+                })
+                .collect(),
+            swl_actions: vec![],
+            peripheral_commands: vec![],
+            grants: vec![],
+            solana_features: vec![],
+            fallbacks: vec![],
+            model_tier: None,
+            app_in_foreground: true,
+        };
+        let report_24 = audit_mobile_app_spec(&spec_24, &selected);
+        assert!(report_24.overall_ok);
+        assert_eq!(report_24.blocked_device_count, 0);
+        assert_eq!(report_24.device_count, 10);
+        let ok_json = serde_json::to_string(&report_24).unwrap();
+        let ok_excerpt: String = ok_json.chars().take(240).collect();
+        assert!(ok_excerpt.contains("\"app_id\":\"e2e-24-audit\""));
+        assert!(ok_excerpt.contains("\"blocked_device_count\":0"));
+        assert!(ok_excerpt.contains("\"device_count\":10"));
+
+        let top3_spec = MobileAppAuditSpec {
+            app_id: "top100-three-new-widgets".into(),
+            router_tools: vec!["create_micro_app".into()],
+            ui_nodes: ["SuggestionChips", "KanbanBoard", "FlashcardDeck"]
+                .into_iter()
+                .map(|kind| UiNodeAuditSpec {
+                    kind: kind.into(),
+                    children_count: 1,
+                    wrap_on_compact: true,
+                    respects_phi_safe_area: Some(true),
+                })
+                .collect(),
+            swl_actions: vec!["AppendRecord".into()],
+            peripheral_commands: vec![],
+            grants: vec![],
+            solana_features: vec![],
+            fallbacks: vec![],
+            model_tier: None,
+            app_in_foreground: true,
+        };
+        let top3_report = audit_mobile_app_spec(&top3_spec, &selected);
+        assert!(
+            top3_report.overall_ok,
+            "expected new widgets to pass audit, got {:?}",
+            top3_report.global_errors
+        );
+
+        let schema = seeker_tx_preflight_schema();
+        assert_eq!(schema["function"]["name"], "seeker_tx_preflight");
+        assert!(schema["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("warning_double"));
+
+        let airlock_schema = airlock_sanitize_outbound_share_schema();
+        assert_eq!(
+            airlock_schema["function"]["name"],
+            "airlock_sanitize_outbound_share"
+        );
+        assert!(airlock_schema["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("warning_double"));
     }
 }

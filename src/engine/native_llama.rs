@@ -52,8 +52,9 @@ use super::k_quants::{
     uses_q8_0_activation, Q8_0Activation,
 };
 use super::kv_cache::{
-    measured_available_ram_mb_for_auto_kv, resolve_auto_kv_plan_with_provenance, KvCache,
-    KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint,
+    measured_available_ram_mb_for_auto_kv, resolve_auto_kv_plan_with_provenance,
+    resolve_explicit_kv_context_with_provenance, KvCache, KvCacheStats, KvLayerSpec, KvPrecision,
+    KvPrefixCheckpoint,
 };
 use super::native_gemma3::{NativeGenOptions, NativeGenResult};
 use super::native_server::{
@@ -235,10 +236,13 @@ impl LlamaConfig {
         let sliding_window =
             kv_usize(gguf, &format!("{arch}.attention.sliding_window")).filter(|&w| w > 0);
 
+        if requested_max_context == 0 {
+            anyhow::bail!("{arch} requested_max_context must be > 0 (got 0)");
+        }
         let context_length_train = kv_usize(gguf, &format!("{arch}.context_length"))
             .unwrap_or(4_096)
             .max(1);
-        let max_context = requested_max_context.max(1).min(context_length_train);
+        let max_context = requested_max_context.min(context_length_train);
 
         let embd_info = gguf
             .tensor_info("token_embd.weight")
@@ -1749,6 +1753,9 @@ impl NativeLlamaEngine {
         gpu_min_batch_ops: usize,
         context_explicit: bool,
     ) -> Result<Self> {
+        if max_context == 0 {
+            anyhow::bail!("llama requested max_context must be > 0 (got 0)");
+        }
         let mut config = LlamaConfig::from_gguf(&gguf, max_context)?;
         if max_context > config.context_length_train {
             if context_explicit {
@@ -1881,12 +1888,29 @@ impl NativeLlamaEngine {
             }
         }
 
+        let hw = probe_hardware();
+        let weight_bytes = gguf.file_len() as u64;
         let (chosen_precision, effective_context) = match kv_precision {
-            Some(explicit) => (explicit, config.max_context),
+            Some(explicit) => {
+                let (capped_ctx, warn_reason) = resolve_explicit_kv_context_with_provenance(
+                    &hw,
+                    explicit,
+                    weight_bytes,
+                    gguf.is_mmap(),
+                    &layer_specs,
+                    config.max_context,
+                    context_explicit,
+                )?;
+                if let Some(reason) = warn_reason {
+                    tracing::warn!(
+                        arch = %config.architecture,
+                        "NativeLlamaEngine explicit KV sizing: {reason}"
+                    );
+                }
+                (explicit, capped_ctx)
+            }
             None => {
-                let hw = probe_hardware();
                 let avail_mb = measured_available_ram_mb_for_auto_kv(&hw)?;
-                let weight_bytes = gguf.file_len() as u64;
                 let auto = resolve_auto_kv_plan_with_provenance(
                     avail_mb,
                     weight_bytes,
@@ -4866,5 +4890,22 @@ mod tests {
                 &mut scr
             )
         );
+    }
+
+    #[test]
+    fn llama_constructors_reject_zero_requested_max_context() {
+        let bytes = build_micro_gguf_bytes(&llama_spec());
+        let gguf = GgufModelFile::from_bytes(bytes.clone()).unwrap();
+        assert!(
+            LlamaConfig::from_gguf(&gguf, 0).is_err(),
+            "LlamaConfig::from_gguf must reject requested_max_context == 0"
+        );
+        for kv in [Some(KvPrecision::Q8_0), None] {
+            let g = GgufModelFile::from_bytes(bytes.clone()).unwrap();
+            assert!(
+                NativeLlamaEngine::from_gguf_with_kv(g, 0, kv).is_err(),
+                "NativeLlamaEngine::from_gguf_with_kv must reject max_context == 0 (kv={kv:?})"
+            );
+        }
     }
 }

@@ -342,6 +342,8 @@ pub struct TasksView {
     pub scroll: usize,
     /// Key hints.
     pub keys: String,
+    /// Optional event-log read/parse failure surfaced instead of `" (nothing recorded yet)"`.
+    pub log_warning: Option<String>,
 }
 
 const KEYS: &str = "[Enter] open  [e] edit  [p] pause/resume  [x] cancel  [r] reap  [Esc] back";
@@ -825,6 +827,7 @@ pub fn build_view(inputs: &TasksInputs, nav: &Nav) -> TasksView {
         selected,
         scroll,
         keys: KEYS.to_string(),
+        log_warning: None,
     }
 }
 
@@ -998,6 +1001,8 @@ pub struct TasksPane {
     pub editor: Option<TaskEditor>,
     /// One-line outcome of the last action.
     pub status: Option<String>,
+    /// Optional event-log read/parse error from the latest log refresh.
+    pub log_warning: Option<String>,
     /// Task id armed for cancel (a second `x` confirms).
     cancel_armed: Option<String>,
     /// Last rendered list viewport height in rows (`0` before first render).
@@ -1518,13 +1523,22 @@ pub fn render(
     }
 
     let items: Vec<ListItem> = if view.items.is_empty() {
-        vec![ListItem::new(Span::styled(
-            match view.fields.is_empty() {
-                true => " (nothing recorded yet)",
-                false => "",
-            },
-            TuiPalette::muted_style(),
-        ))]
+        if let Some(ref warn) = view.log_warning {
+            vec![ListItem::new(Span::styled(
+                crate::ui::components::tui_safe_text(&format!(
+                    " (error reading lifecycle log: {warn})"
+                )),
+                Style::default().fg(TuiPalette::RUST),
+            ))]
+        } else {
+            vec![ListItem::new(Span::styled(
+                match view.fields.is_empty() {
+                    true => " (nothing recorded yet)",
+                    false => "",
+                },
+                TuiPalette::muted_style(),
+            ))]
+        }
     } else {
         view.items
             .iter()
@@ -1547,9 +1561,14 @@ pub fn render(
     }
     frame.render_stateful_widget(list, chunks[3], &mut state);
 
+    let formatted_log_warn = view
+        .log_warning
+        .as_deref()
+        .map(|w| format!("error reading lifecycle log: {w}"));
+    let effective_status = status.or(formatted_log_warn.as_deref()).unwrap_or("");
     frame.render_widget(
         Paragraph::new(Span::styled(
-            crate::ui::components::tui_safe_text(status.unwrap_or("")),
+            crate::ui::components::tui_safe_text(effective_status),
             Style::default().fg(TuiPalette::COPPER),
         )),
         chunks[4],

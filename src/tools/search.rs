@@ -1,11 +1,11 @@
 use super::Tool;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
+use std::sync::LazyLock;
 use tracing::instrument;
 use walkdir::WalkDir;
 
@@ -553,7 +553,7 @@ struct SymbolRegexes {
     mod_pattern: Regex,
 }
 
-static SYMBOL_REGEXES: Lazy<SymbolRegexes> = Lazy::new(|| {
+static SYMBOL_REGEXES: LazyLock<SymbolRegexes> = LazyLock::new(|| {
     SymbolRegexes {
     fn_pattern: Regex::new(
         r##"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:default|const|async|unsafe|safe|extern(?:\s+r?#*"[^"]*"#*)?)\s+)*fn\s+(?:r#)?(\w+)"##,
@@ -576,7 +576,7 @@ static SYMBOL_REGEXES: Lazy<SymbolRegexes> = Lazy::new(|| {
 });
 
 /// Build regex patterns for different Rust symbol types.
-/// The underlying regexes are compiled once via `Lazy` statics.
+/// The underlying regexes are compiled once via `LazyLock` statics.
 fn build_symbol_patterns(
     symbol_type: &str,
     _name_pattern: &str,

@@ -203,17 +203,37 @@ fn run_registry_rejects_symlinks_in_dir_get_list_and_remove() {
         reg.get("evil-1").is_err(),
         "RunRegistry::get must reject symlinked record file"
     );
-    let listed: Vec<String> = reg.list().unwrap().into_iter().map(|r| r.id).collect();
-    assert_eq!(
-        listed,
-        vec!["good-1"],
-        "RunRegistry::list must skip symlinked record files"
+    let list_err = reg
+        .list()
+        .expect_err("RunRegistry::list must fail closed when a symlink *.json record is present");
+    assert!(
+        list_err.to_string().contains("evil-1.json"),
+        "expected symlinked filename in error: {list_err:#}"
     );
     assert!(
         reg.remove("evil-1").is_err(),
         "RunRegistry::remove must refuse to unlink a symlinked record file"
     );
     assert!(outside.exists(), "outside target file must remain intact");
+
+    // Also verify a registry whose ONLY entry is a symlink (including a dangling symlink)
+    // fails closed instead of returning `Ok([])`.
+    let only_symlink_dir = dir.path().join("only_symlink_runs");
+    let only_symlink_reg = RunRegistry::with_dir(only_symlink_dir.clone()).unwrap();
+    std::os::unix::fs::symlink(
+        dir.path().join("missing-target.json"),
+        only_symlink_dir.join("dangling-1.json"),
+    )
+    .unwrap();
+    assert!(
+        only_symlink_reg.list().is_err(),
+        "registry with only symlinked *.json must not return Ok([])"
+    );
+
+    // Removing the symlink restores normal listing of valid records.
+    std::fs::remove_file(&linked_rec).unwrap();
+    let listed: Vec<String> = reg.list().unwrap().into_iter().map(|r| r.id).collect();
+    assert_eq!(listed, vec!["good-1"]);
 }
 
 #[test]
@@ -298,4 +318,34 @@ fn rust_run_registry_matches_lean_formal_table() {
         checked_aborts, 18,
         "all 18 SV2 run_abort rows in formal/supervision_table.json must be verified"
     );
+}
+
+#[test]
+fn run_registry_list_fails_closed_on_corrupt_or_unreadable_json_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let reg = RunRegistry::with_dir(dir.path().to_path_buf()).unwrap();
+
+    // 1. Corrupt regular `.json` file with no valid siblings must return `Err`, never `Ok([])`.
+    let corrupt_path = dir.path().join("corrupt.json");
+    std::fs::write(&corrupt_path, "{broken-json").unwrap();
+    let err = reg
+        .list()
+        .expect_err("corrupt *.json run record must fail RunRegistry::list");
+    assert!(
+        err.to_string().contains("corrupt.json"),
+        "expected path in error: {err:#}"
+    );
+    std::fs::remove_file(&corrupt_path).unwrap();
+
+    // 2. Directory masquerading as `*.json` also fails closed.
+    let dir_json = dir.path().join("not_a_file.json");
+    std::fs::create_dir(&dir_json).unwrap();
+    let err2 = reg
+        .list()
+        .expect_err("non-regular *.json entry must fail RunRegistry::list");
+    assert!(err2.to_string().contains("not_a_file.json"), "{err2:#}");
+    std::fs::remove_dir(&dir_json).unwrap();
+
+    // 3. Once corrupt files are removed, empty directory legitimately returns `Ok([])`.
+    assert!(reg.list().unwrap().is_empty());
 }

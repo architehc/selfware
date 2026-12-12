@@ -1270,6 +1270,7 @@ fn stubbed_review_history(live: &mut WorkLedger) -> Vec<Message> {
             "r2",
             serde_json::json!({"path": "src/b.rs", "line_range": [1, 40]}),
         ),
+        ("r_pad", serde_json::json!({"path": "src/pad.rs"})),
         ("r3", serde_json::json!({"path": "src/c.rs"})),
     ] {
         messages.push(native_call(id, "file_read", args));
@@ -1312,9 +1313,16 @@ fn stubbed_review_history(live: &mut WorkLedger) -> Vec<Message> {
         stub_cap,
         None,
     );
+    let pad_trimmed = truncate_result(
+        "file_read",
+        r#"{"path":"src/pad.rs"}"#,
+        messages[7].content.text(),
+        600,
+    );
     let mut probe = messages.clone();
     probe[3] = Message::tool(s1, "r1");
     probe[5] = Message::tool(s2, "r2");
+    probe[7] = Message::tool(pad_trimmed, "r_pad");
     let budget = estimate_messages_tokens(&probe);
     compact_tool_results_to_budget_opts(
         &mut messages,
@@ -1531,6 +1539,10 @@ fn a_c24_stub_keeps_the_complete_outline_at_the_24k_stub_budget() {
     assert_eq!(budget, 200, "the c24 stub budget");
     let all = symbol_digest(&source, 1);
     assert_eq!(all.len(), 17, "the val091 context.rs item count");
+
+    // 1. At the 200-token caller budget (`R2-4`), `build_stub` must strictly
+    // honor `max_tokens` (`<= 200`) rather than inflating up to 1,024, keeping
+    // the measured prefix that fits and counting omitted items honestly.
     let stub = build_stub(
         "file_read",
         r#"{"path":"src/agent/context.rs"}"#,
@@ -1540,22 +1552,50 @@ fn a_c24_stub_keeps_the_complete_outline_at_the_24k_stub_budget() {
     );
     let v: serde_json::Value = serde_json::from_str(&stub).unwrap();
     let outline = outline_lines(&v);
-    assert_eq!(outline.len(), all.len(), "every item: {outline:?}");
-    assert!(v.get("symbols_omitted").is_none(), "{v}");
-    assert_outline_has_every_pub_fn(&outline, &source);
+    let omitted = v
+        .get("symbols_omitted")
+        .and_then(|o| o.as_u64())
+        .unwrap_or(0) as usize;
+    assert!(!outline.is_empty(), "fitted prefix kept: {v}");
+    assert_eq!(outline.len() + omitted, all.len(), "{v}");
     assert!(outline
         .iter()
         .any(|o| o.starts_with("4: const MESSAGE_OVERHEAD_TOKENS")));
-    assert!(outline.iter().any(|o| o.contains("impl ContextCompressor")));
-    // Measured: bounded by the ceiling, far below the content it replaces.
     let tokens = estimate_content_tokens(&stub);
-    assert!(tokens <= OUTLINE_STUB_MAX_TOKENS, "{tokens}");
+    assert!(
+        tokens <= budget,
+        "must fit caller budget {budget}, got {tokens}"
+    );
     assert!(tokens * 5 < estimate_content_tokens(&payload), "{tokens}");
     assert_eq!(v["content_in_context"], false);
-    eprintln!(
-        "c24 context.rs stub: {tokens} tokens for {} items (content {} tokens)",
-        outline.len(),
-        estimate_content_tokens(&payload)
+
+    // 2. When the caller supplies a budget large enough for the complete
+    // kind-and-name outline (`stub_token_budget(32_000) == 500`), every item is
+    // retained without omission and still bounded by that caller budget.
+    let roomy_budget = stub_token_budget(32_000);
+    let roomy_stub = build_stub(
+        "file_read",
+        r#"{"path":"src/agent/context.rs"}"#,
+        &payload,
+        roomy_budget,
+        Some("the compressor's budget helpers"),
+    );
+    let rv: serde_json::Value = serde_json::from_str(&roomy_stub).unwrap();
+    let roomy_outline = outline_lines(&rv);
+    assert_eq!(
+        roomy_outline.len(),
+        all.len(),
+        "every item: {roomy_outline:?}"
+    );
+    assert!(rv.get("symbols_omitted").is_none(), "{rv}");
+    assert_outline_has_every_pub_fn(&roomy_outline, &source);
+    assert!(roomy_outline
+        .iter()
+        .any(|o| o.contains("impl ContextCompressor")));
+    let roomy_tokens = estimate_content_tokens(&roomy_stub);
+    assert!(
+        roomy_tokens <= roomy_budget,
+        "{roomy_tokens} > {roomy_budget}"
     );
 }
 
@@ -1592,14 +1632,16 @@ fn a_stubbed_chunk_keeps_its_index_of_the_lines_it_did_not_show() {
         .iter()
         .all(|o| o.split(':').next().unwrap().parse::<usize>().unwrap() > keep));
     // Stubbed, the chunk keeps the items of the lines it showed AND of the
-    // rest (before: only the shown lines' items survived).
+    // rest within the caller's budget (before: only the shown lines' items survived).
+    let roomy_budget = stub_token_budget(32_000);
     let stub = build_stub(
         "file_read",
         r#"{"path":"src/agent/context.rs"}"#,
         &chunk,
-        stub_token_budget(11_008),
+        roomy_budget,
         None,
     );
+    assert!(estimate_content_tokens(&stub) <= roomy_budget);
     let v: serde_json::Value = serde_json::from_str(&stub).unwrap();
     let outline = outline_lines(&v);
     assert_outline_has_every_pub_fn(&outline, &source);
@@ -1662,9 +1704,10 @@ fn an_outline_reread_note_compacts_to_an_outline_stub_not_a_json_head() {
         "file_read",
         r#"{"path":"src/agent/context.rs"}"#,
         &note,
-        200,
+        400,
         None,
     );
+    assert!(estimate_content_tokens(&stub) <= 400);
     let v: serde_json::Value = serde_json::from_str(&stub).unwrap();
     assert_eq!(v[COMPACTED_RESULT_KEY], "stub");
     assert_eq!(v["outline_only"], true);
@@ -1716,13 +1759,25 @@ fn grep_payload(file: &str, n: usize) -> String {
 fn a_stubbed_one_file_grep_keeps_every_hit_with_its_line() {
     let payload = grep_payload("src/agent/compression.rs", 33);
     let args = r#"{"pattern":"^\\s*pub (async )?fn","path":"src/agent/compression.rs"}"#;
-    let stub = build_stub(
-        "grep_search",
-        args,
-        &payload,
-        stub_token_budget(11_008),
-        None,
+    let tight_budget = stub_token_budget(11_008);
+    let tight_stub = build_stub("grep_search", args, &payload, tight_budget, None);
+    let tight_tokens = estimate_content_tokens(&tight_stub);
+    assert!(
+        tight_tokens <= tight_budget,
+        "grep stub must honor 200-token caller budget (`R2-4`), got {tight_tokens}"
     );
+    let tv: serde_json::Value = serde_json::from_str(&tight_stub).unwrap();
+    let tight_hits = outline_lines(&tv);
+    let tight_omitted = tv
+        .get("symbols_omitted")
+        .and_then(|o| o.as_u64())
+        .unwrap_or(0) as usize;
+    assert!(!tight_hits.is_empty());
+    assert_eq!(tight_hits.len() + tight_omitted, 33, "{tv}");
+
+    // When the caller budget accommodates all 33 hits (`OUTLINE_STUB_MAX_TOKENS`),
+    // every hit is retained without omission and within the caller budget.
+    let stub = build_stub("grep_search", args, &payload, OUTLINE_STUB_MAX_TOKENS, None);
     let v: serde_json::Value = serde_json::from_str(&stub).unwrap();
     assert_eq!(v[COMPACTED_RESULT_KEY], "stub");
     assert_eq!(v["file"], "src/agent/compression.rs");
@@ -1730,10 +1785,78 @@ fn a_stubbed_one_file_grep_keeps_every_hit_with_its_line() {
     assert_eq!(hits.len(), 33, "{v}");
     assert!(v.get("symbols_omitted").is_none());
     for i in 0..33 {
-        assert!(hits.contains(&format!("{}: pub fn f{i}", 50 + i * 20)));
+        let prefix = format!("{}: pub fn f{i}", 50 + i * 20);
+        assert!(
+            hits.iter().any(|h| h.starts_with(&prefix)),
+            "missing hit `{prefix}` in {hits:?}"
+        );
     }
     assert!(estimate_content_tokens(&stub) < estimate_content_tokens(&payload));
     assert!(estimate_content_tokens(&stub) <= OUTLINE_STUB_MAX_TOKENS);
+}
+
+#[test]
+fn head_within_and_truncate_result_do_not_stop_at_five_quarters_on_cheap_head_dense_tail() {
+    // Cheap ASCII head (~1 token per 4 chars) followed by a dense emoji/CJK tail
+    // (~1-2 tokens per char) that skews the whole-string average token rate (`S2-S1`).
+    let cheap_head: String = (0..120)
+        .map(|i| format!("plain ascii line number {i} with simple words\n"))
+        .collect();
+    let dense_tail: String = "🦀🔥🧪⚙️漢字テスト".repeat(600);
+    let combined = format!("{cheap_head}{dense_tail}");
+
+    let head_budget = estimate_content_tokens(&cheap_head);
+    let kept = head_within(&combined, head_budget);
+    assert!(
+        estimate_content_tokens(&kept) <= head_budget,
+        "kept head must fit budget"
+    );
+    assert!(
+        kept.contains("plain ascii line number 110"),
+        "head_within must not stop early at guess * 5 / 4 when cheap ASCII head fits: len={}",
+        kept.len()
+    );
+}
+
+#[test]
+fn trim_kept_tool_results_goes_below_256_floor_and_trims_non_tool_messages() {
+    // 1. Sub-256 tool result trim brings total within a 220-token budget (`S2-7`).
+    let call_id = "c_sub256";
+    let big_json = serde_json::json!({
+        "stdout": format!("HEAD_SUB256\n{}", "line of output\n".repeat(120)),
+        "exit_code": 0
+    })
+    .to_string();
+    let mut msgs = vec![
+        Message::system("sys"),
+        Message::user("go"),
+        native_call(call_id, "shell_exec", serde_json::json!({"command": "ls"})),
+        Message::tool(big_json, call_id),
+    ];
+    trim_kept_tool_results_to_budget(&mut msgs, 220);
+    let after = estimate_messages_tokens(&msgs);
+    assert!(
+        after <= 220,
+        "sub-256 trim must bring 4-message history inside 220-token budget (got {after})"
+    );
+    let tool_json: serde_json::Value = serde_json::from_str(msgs[3].content.text()).unwrap();
+    assert!(tool_json["note"]
+        .as_str()
+        .unwrap()
+        .contains("cut to fit the context budget"));
+
+    // 2. Pure non-tool history over budget is shrunk rather than skipped (`S2-7`).
+    let mut non_tool = vec![
+        Message::system("sys"),
+        Message::user(format!("START_USER\n{}\nEND_USER", "word ".repeat(800))),
+    ];
+    assert!(estimate_messages_tokens(&non_tool) > 300);
+    trim_kept_tool_results_to_budget(&mut non_tool, 300);
+    let non_tool_after = estimate_messages_tokens(&non_tool);
+    assert!(
+        non_tool_after <= 300,
+        "non-tool messages must be shrunk when excess remains (got {non_tool_after})"
+    );
 }
 
 #[test]
@@ -1974,4 +2097,469 @@ fn manual_compact_on_roomy_window_does_not_blame_context_window_in_ledger_header
         !ledger.contains("Your context cannot hold every file at once"),
         "manual /compact on a roomy window must not falsely blame the context window: {ledger}"
     );
+}
+
+#[test]
+fn build_stub_remeasures_json_escaped_head_and_prefits_symbols_omitted() {
+    // 1. Heavily quoted/backslash/control-char payload whose JSON escaping doubles token cost.
+    let quoted_payload = r#"{"line":"\"alpha\"\\beta\n\"gamma\"\t\"delta\""}"#.repeat(120);
+    for max_tokens in [120usize, 160, 200, 300] {
+        let stub = build_stub(
+            "shell_exec",
+            r#"{"command":"cat noisy.json"}"#,
+            &quoted_payload,
+            max_tokens,
+            None,
+        );
+        let measured = estimate_content_tokens(&stub);
+        assert!(
+            measured <= max_tokens,
+            "JSON-escaped head stub exceeded max_tokens ({measured} > {max_tokens}): {stub}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&stub).unwrap();
+        assert_eq!(parsed[COMPACTED_RESULT_KEY], "stub");
+    }
+
+    // 2. Outline reread note carrying `symbols_omitted` must fit `symbols_omitted` inside `max_tokens`.
+    let source = c24_context_source();
+    let symbols = symbol_digest(&source, 1);
+    let lines: Vec<String> = symbols.iter().map(|(n, s)| format!("{n}: {s}")).collect();
+    // Pick the exact token count of the stub WITHOUT `symbols_omitted` so post-hoc insertion
+    // would have overflowed `max_tokens`.
+    let note_no_omit = serde_json::json!({
+        "path": "src/agent/context.rs",
+        OUTLINE_REREAD_KEY: 2,
+        "content_returned": false,
+        "total_lines": source.lines().count(),
+        "symbols": lines,
+    })
+    .to_string();
+    let probe_stub = build_stub(
+        "file_read",
+        r#"{"path":"src/agent/context.rs"}"#,
+        &note_no_omit,
+        500,
+        None,
+    );
+    let tight_exact_cap = estimate_content_tokens(&probe_stub);
+
+    let note_with_omit = serde_json::json!({
+        "path": "src/agent/context.rs",
+        OUTLINE_REREAD_KEY: 2,
+        "content_returned": false,
+        "total_lines": source.lines().count(),
+        "symbols": lines,
+        "symbols_omitted": 42,
+    })
+    .to_string();
+    let fitted = build_stub(
+        "file_read",
+        r#"{"path":"src/agent/context.rs"}"#,
+        &note_with_omit,
+        tight_exact_cap,
+        None,
+    );
+    let measured = estimate_content_tokens(&fitted);
+    assert!(
+        measured <= tight_exact_cap,
+        "outline stub with symbols_omitted exceeded max_tokens ({measured} > {tight_exact_cap}): {fitted}"
+    );
+    let fv: serde_json::Value = serde_json::from_str(&fitted).unwrap();
+    assert!(fv["symbols_omitted"].as_u64().unwrap_or(0) >= 42);
+}
+
+#[test]
+fn trim_kept_tool_results_relabels_provisional_floor_cut_when_final_budget_is_met() {
+    let long_args = serde_json::json!({
+        "command": format!("cargo test --package selfware --test {}", "very_long_filter_name_".repeat(8))
+    });
+    let big_out = |tag: &str| {
+        serde_json::json!({
+            "stdout": format!("{tag}\n{}", "output line with details\n".repeat(120)),
+            "exit_code": 0
+        })
+        .to_string()
+    };
+    let mut msgs = vec![
+        Message::system("sys"),
+        Message::user("run checks"),
+        native_call("c1", "shell_exec", long_args.clone()),
+        Message::tool(big_out("FIRST"), "c1"),
+        native_call("c2", "shell_exec", serde_json::json!({"command": "ls"})),
+        Message::tool(big_out("SECOND"), "c2"),
+        native_call("c3", "shell_exec", serde_json::json!({"command": "pwd"})),
+        Message::tool(big_out("THIRD"), "c3"),
+    ];
+    // Budget requires shrinking c1 to its 96-token floor (where long_args makes base > 96,
+    // provisionally producing `(budget still exceeded)`) and then shrinking c2 to meet budget.
+    let budget = 520;
+    assert!(estimate_messages_tokens(&msgs) > budget + 500);
+    trim_kept_tool_results_to_budget(&mut msgs, budget);
+
+    let after = estimate_messages_tokens(&msgs);
+    assert!(
+        after <= budget,
+        "final budget must be met ({after} <= {budget})"
+    );
+
+    let first_json: serde_json::Value = serde_json::from_str(msgs[3].content.text()).unwrap();
+    let first_note = first_json["note"].as_str().unwrap();
+    assert!(
+        first_note.contains("cut to fit the context budget")
+            && !first_note.contains("budget still exceeded"),
+        "provisional floor-cut note must be relabeled once overall budget is met: {first_note}"
+    );
+}
+
+#[test]
+fn context_presence_drops_whole_on_stale_partial_file_read_and_blocks_overwrite() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let target = root.join("growing.rs");
+    let v1 = "pub fn line_one() -> usize { 1 }\npub fn line_two() -> usize { 2 }\n";
+    std::fs::write(&target, v1).unwrap();
+    let target_str = target.to_string_lossy().into_owned();
+    crate::tools::file::record_file_snapshot(&target_str, v1);
+
+    let mut compressor = ContextCompressor::new(64_000);
+    compressor.set_key_root(root.clone());
+
+    let mut msgs = vec![
+        Message::system("sys"),
+        Message::user("inspect growing.rs"),
+        native_call("r1", "file_read", serde_json::json!({"path": "growing.rs"})),
+        Message::tool(read_payload(v1), "r1"),
+    ];
+    assert!(compressor.is_file_whole_in_context("growing.rs", &msgs));
+    assert!(compressor.can_overwrite_existing_file("growing.rs", &msgs));
+
+    // Simulate an intervening shell mutation on disk after the full read.
+    let v2 = format!("{v1}pub fn line_three() -> usize {{ 3 }}\n");
+    std::fs::write(&target, &v2).unwrap();
+    assert_eq!(crate::tools::file::is_file_stale(&target_str), Some(true));
+
+    // Even before another read, `can_overwrite_existing_file` refuses stale overwrite.
+    assert!(!compressor.can_overwrite_existing_file("growing.rs", &msgs));
+
+    // A subsequent partial read (`has_more: true` or ranged) must drop `whole` presence.
+    msgs.push(native_call(
+        "r2",
+        "file_read",
+        serde_json::json!({"path": "growing.rs", "line_range": [1, 1]}),
+    ));
+    msgs.push(Message::tool(
+        serde_json::json!({
+            "content": "pub fn line_one() -> usize { 1 }\n",
+            "lines_returned": 1,
+            "total_lines": 3,
+            "has_more": true,
+            "truncated": true
+        })
+        .to_string(),
+        "r2",
+    ));
+    assert!(
+        !compressor.is_file_whole_in_context("growing.rs", &msgs),
+        "partial file_read after disk change must invalidate earlier whole-file presence"
+    );
+
+    crate::tools::file::clear_file_snapshot(&target_str);
+}
+
+#[test]
+fn older_result_near_520_tokens_with_40_token_excess_head_trims_under_500_stub_budget() {
+    // E2-4 regression: an older ~520-token read with a 40-token excess under
+    // `stub_tokens == 500` previously failed `old_tokens > excess + stub_tokens.max(256)`
+    // (`520 > 540` false) AND failed `replace_payload`'s 64-token `MIN_SAVING_TOKENS`
+    // stub check, leaving history over `max_tokens`. It must head-trim cleanly.
+    let mut line_count = 20usize;
+    let older_payload = loop {
+        let src: String = (0..line_count)
+            .map(|i| format!("pub fn item_{i}(x: usize) -> usize {{ x + {i} }}\n"))
+            .collect();
+        let payload = read_payload(&src);
+        let tok = estimate_content_tokens(&payload);
+        if tok >= 515 {
+            assert!(
+                tok <= 535,
+                "expected ~520-token (< 540) older tool result, got {tok} at line_count={line_count}"
+            );
+            break payload;
+        }
+        line_count += 1;
+    };
+    let mut messages = native_history(&[
+        ("src/agent/older_520.rs", 100),
+        ("src/agent/recent_a.rs", 1_000),
+        ("src/agent/recent_b.rs", 1_000),
+    ]);
+    messages[3] = Message::tool(older_payload, "call_0");
+
+    let before = estimate_messages_tokens(&messages);
+    let excess = 40usize;
+    let budget = before - excess;
+    let stub_tokens = 500usize;
+
+    let report = compact_tool_results_to_budget(
+        &mut messages,
+        budget,
+        RECENT_RESULTS_KEPT_INTACT,
+        stub_tokens,
+        &|_| None,
+    )
+    .expect("40-token excess on ~520-token older read must head-trim");
+
+    let after = estimate_messages_tokens(&messages);
+    assert!(
+        after <= budget,
+        "head-trim must bring history inside budget ({after} <= {budget})"
+    );
+    assert!(
+        report.stubbed.is_empty(),
+        "older read must head-trim instead of stubbing: {report:?}"
+    );
+    assert_eq!(report.truncated, vec!["file_read src/agent/older_520.rs"]);
+}
+
+#[test]
+fn trim_kept_tool_results_shrinks_below_96_token_floor_without_overcutting_later_results() {
+    // E2-3 regression: without `.max(96)`, when the first tool result cannot pay
+    // the entire excess on its own (`old_tokens.saturating_sub(excess) < 96`),
+    // it shrinks to its smallest valid closed envelope (~55 tokens) instead of
+    // stopping at 96 tokens and forcing later results over budget.
+    let make_out = |tag: &str| {
+        serde_json::json!({
+            "stdout": format!("{tag}\n{}", "alpha beta gamma delta\n".repeat(40)),
+            "exit_code": 0
+        })
+        .to_string()
+    };
+    let mut msgs = vec![
+        Message::system("s"),
+        Message::user("u"),
+        native_call("c1", "shell_exec", serde_json::json!({"command": "ls"})),
+        Message::tool(make_out("FIRST"), "c1"),
+        native_call("c2", "shell_exec", serde_json::json!({"command": "pwd"})),
+        Message::tool(make_out("SECOND"), "c2"),
+    ];
+
+    let min_c1 = truncate_result(
+        "shell_exec",
+        r#"{"command":"ls"}"#,
+        msgs[3].content.text(),
+        0,
+    );
+    let min_c1_tokens = estimate_content_tokens(&min_c1);
+    assert!(
+        min_c1_tokens < 90,
+        "precondition: minimal shell_exec envelope ({min_c1_tokens} tok) is strictly below old 96 floor"
+    );
+
+    // Build a probe where c1 is at its minimal (<90 tok) envelope and c2 keeps ~85 tokens
+    // (still below 96*2, so the old 96-token floor on c1 + c2 could not fit or had to wipe c2's head).
+    let target_c2 = truncate_result(
+        "shell_exec",
+        r#"{"command":"pwd"}"#,
+        msgs[5].content.text(),
+        82,
+    );
+    let mut probe = msgs.clone();
+    probe[3] = Message::tool(min_c1, "c1");
+    probe[5] = Message::tool(target_c2, "c2");
+    let budget = estimate_messages_tokens(&probe);
+
+    trim_kept_tool_results_to_budget(&mut msgs, budget);
+
+    let after = estimate_messages_tokens(&msgs);
+    assert!(
+        after <= budget,
+        "sub-96 tool trim must meet tight budget ({after} <= {budget})"
+    );
+    let c1_after = estimate_content_tokens(msgs[3].content.text());
+    assert!(
+        c1_after < 96,
+        "first tool result must shrink below old 96-token floor, got {c1_after}"
+    );
+    let c2_json: serde_json::Value = serde_json::from_str(msgs[5].content.text()).unwrap();
+    assert!(
+        !c2_json["head"].as_str().unwrap_or_default().is_empty(),
+        "c2 should retain non-empty head once c1 shrinks below 96: {c2_json}"
+    );
+}
+
+#[test]
+fn truncate_result_non_file_read_never_exceeds_budget_when_base_fits_and_never_expands_note_after_fit(
+) {
+    // G2-3 regression: JSON-heavy payloads whose quotes/newlines expand on JSON
+    // escaping used to exceed `max_tokens` after the 6-step loop and then have
+    // the longer `"partially trimmed..."` note swapped in without shrinking `head`
+    // or remeasuring.
+    let escaped_heavy_payload = serde_json::json!({
+        "stdout": (0..120)
+            .map(|i| format!("line {i}: \"quoted_key_{i}\"=\"quoted_val_{i}\"\\path\\seg\n"))
+            .collect::<String>(),
+        "exit_code": 0
+    })
+    .to_string();
+    let args = r#"{"command":"rg --json pattern src/"}"#;
+
+    // Measure the empty-head short-note base budget.
+    let base_probe = serde_json::json!({
+        COMPACTED_RESULT_KEY: "truncated",
+        "tool": "shell_exec",
+        "args": args,
+        "note": "This result was cut to fit the context budget: only `head` is in your context. Re-run the tool with a narrower query if you need the rest.",
+        "head": "",
+    })
+    .to_string();
+    let base_tokens = estimate_content_tokens(&base_probe);
+
+    for budget in [
+        base_tokens,
+        base_tokens + 1,
+        base_tokens + 4,
+        base_tokens + 15,
+        base_tokens + 40,
+        base_tokens + 120,
+    ] {
+        let cut = truncate_result("shell_exec", args, &escaped_heavy_payload, budget);
+        let bisect = truncate_result_bisect("shell_exec", args, &escaped_heavy_payload, budget);
+        let measured = estimate_content_tokens(&cut);
+        assert!(
+            measured <= budget,
+            "truncate_result exceeded budget {budget} with {measured} tokens: {cut}"
+        );
+        assert!(
+            estimate_content_tokens(&bisect) <= budget,
+            "truncate_result_bisect exceeded budget {budget}"
+        );
+        assert_eq!(
+            cut, bisect,
+            "truncate_result and truncate_result_bisect must agree at budget {budget}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&cut).unwrap();
+        let note = parsed["note"].as_str().unwrap();
+        assert!(
+            note.contains("cut to fit the context budget")
+                && !note.contains("budget still exceeded"),
+            "fitted payload at budget {budget} must carry cut-to-fit note: {note}"
+        );
+    }
+
+    for sub_base_budget in [0usize, 10, base_tokens.saturating_sub(1)] {
+        if sub_base_budget >= base_tokens {
+            continue;
+        }
+        let cut = truncate_result("shell_exec", args, &escaped_heavy_payload, sub_base_budget);
+        let parsed: serde_json::Value = serde_json::from_str(&cut).unwrap();
+        assert_eq!(
+            parsed["head"].as_str(),
+            Some(""),
+            "sub-base budget {sub_base_budget} must shrink head to empty before reporting partial trim"
+        );
+        assert!(
+            parsed["note"]
+                .as_str()
+                .unwrap()
+                .contains("partially trimmed toward the context budget (budget still exceeded)"),
+            "sub-base budget {sub_base_budget} must carry honest partial-trim note: {parsed}"
+        );
+    }
+}
+
+#[test]
+fn relabel_partial_budget_cuts_across_file_read_and_shell_truncations_never_increases_tokens() {
+    // G2-4 regression: `relabel_partial_budget_cuts` must shrink each relabeled
+    // `file_read` (`content` / `symbols`) and non-`file_read` (`head`) message so
+    // no message's `estimate_message_tokens` increases and `estimate_messages_tokens`
+    // never grows when history remains over budget.
+    let src_a = rust_source("alpha", 1_200);
+    let src_b = rust_source("beta", 900);
+    let args_a = r#"{"path":"src/alpha.rs"}"#;
+    let args_b = r#"{"path":"src/beta.rs"}"#;
+    let cut_a = truncate_result("file_read", args_a, &read_payload(&src_a), 320);
+    let cut_b = truncate_result("file_read", args_b, &read_payload(&src_b), 240);
+
+    let shell_payload = serde_json::json!({
+        "stdout": "build line with warnings and paths\n".repeat(120),
+        "exit_code": 0
+    })
+    .to_string();
+    let shell_args_1 = r#"{"command":"cargo check --tests"}"#;
+    let shell_args_2 = r#"{"command":"cargo test --lib"}"#;
+    let cut_sh_1 = truncate_result("shell_exec", shell_args_1, &shell_payload, 160);
+    let cut_sh_2 = truncate_result("shell_exec", shell_args_2, &shell_payload, 140);
+
+    let mut msgs = vec![
+        Message::system("system prompt"),
+        Message::user("inspect files and build outputs"),
+        native_call(
+            "r_a",
+            "file_read",
+            serde_json::json!({"path": "src/alpha.rs"}),
+        ),
+        Message::tool(cut_a, "r_a"),
+        native_call(
+            "r_b",
+            "file_read",
+            serde_json::json!({"path": "src/beta.rs"}),
+        ),
+        Message::tool(cut_b, "r_b"),
+        native_call(
+            "s_1",
+            "shell_exec",
+            serde_json::json!({"command": "cargo check --tests"}),
+        ),
+        Message::tool(cut_sh_1, "s_1"),
+        native_call(
+            "s_2",
+            "shell_exec",
+            serde_json::json!({"command": "cargo test --lib"}),
+        ),
+        Message::tool(cut_sh_2, "s_2"),
+    ];
+
+    let before_total = estimate_messages_tokens(&msgs);
+    let before_each: Vec<usize> = msgs
+        .iter()
+        .map(crate::token_count::estimate_message_tokens)
+        .collect();
+
+    relabel_partial_budget_cuts(&mut msgs);
+
+    let after_total = estimate_messages_tokens(&msgs);
+    assert!(
+        after_total <= before_total,
+        "relabel_partial_budget_cuts grew total message tokens from {before_total} to {after_total}"
+    );
+    for (idx, (msg, &before_tok)) in msgs.iter().zip(before_each.iter()).enumerate() {
+        let after_tok = crate::token_count::estimate_message_tokens(msg);
+        assert!(
+            after_tok <= before_tok,
+            "message[{idx}] grew from {before_tok} to {after_tok} tokens on relabel: {}",
+            msg.content.text()
+        );
+    }
+
+    for idx in [3usize, 5, 7, 9] {
+        let parsed: serde_json::Value = serde_json::from_str(msgs[idx].content.text())
+            .expect("relabeled truncated payload must stay valid JSON");
+        let note = parsed["note"].as_str().unwrap();
+        assert!(
+            note.contains("partially trimmed toward the context budget (budget still exceeded)")
+                && !note.contains("cut to fit the context budget"),
+            "message[{idx}] must carry honest partial-trim note: {note}"
+        );
+        if idx == 3 || idx == 5 {
+            let content = parsed["content"].as_str().unwrap();
+            let range = parsed["shown_line_range"].as_array().unwrap();
+            if range.is_empty() {
+                assert!(content.is_empty());
+            } else {
+                let start = range[0].as_u64().unwrap() as usize;
+                let end = range[1].as_u64().unwrap() as usize;
+                assert_eq!(content.split('\n').count(), end - start + 1);
+            }
+        }
+    }
 }

@@ -12,13 +12,12 @@ use crate::tools::file::{
 use crate::tools::Tool;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use once_cell::sync::Lazy;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tracing::instrument;
 use walkdir::WalkDir;
@@ -35,7 +34,8 @@ pub(crate) const MAX_PATTERN_LENGTH: usize = 1_000;
 const MAX_REGEX_SIZE: usize = 1 << 20; // 1 MB
 
 /// Global cache of compiled regex patterns.
-static REGEX_CACHE: Lazy<Mutex<HashMap<String, Regex>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+static REGEX_CACHE: LazyLock<Mutex<HashMap<String, Regex>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Timeout for a single grep search operation.
 const GREP_TIMEOUT: Duration = Duration::from_secs(10);

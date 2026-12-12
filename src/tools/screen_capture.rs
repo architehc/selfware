@@ -534,11 +534,29 @@ pub(crate) fn capture_screen_cli_fallback() -> Result<image::RgbaImage> {
         }
     }
 
-    let bytes = std::fs::read(&tmp_path).context("Failed to read CLI screenshot output")?;
+    let bytes = read_captured_temp_png(&tmp_path)?;
+    decode_captured_png_bytes(&bytes)
+}
+
+/// Read a temporary screenshot capture file without following symlinks/reparse
+/// points and refusing multiply-linked files (`nlink != 1`) or empty outputs.
+pub(crate) fn read_captured_temp_png(path: &Path) -> Result<Vec<u8>> {
+    let bytes = crate::tools::file::read_regular_single_link_bytes_capped(
+        path,
+        crate::tools::file::MAX_READ_SIZE,
+    )
+    .with_context(|| format!("Failed to read CLI screenshot output: {}", path.display()))?;
     if bytes.is_empty() {
         anyhow::bail!("CLI screenshot output was empty");
     }
-    let decoded = image::load_from_memory(&bytes)
+    Ok(bytes)
+}
+
+fn decode_captured_png_bytes(bytes: &[u8]) -> Result<image::RgbaImage> {
+    if bytes.is_empty() {
+        anyhow::bail!("CLI screenshot output was empty");
+    }
+    let decoded = image::load_from_memory(bytes)
         .context("Failed to decode CLI screenshot PNG")?
         .to_rgba8();
     validate_captured_image_dimensions(decoded.width(), decoded.height())?;
@@ -639,5 +657,50 @@ mod s10_screen_capture_validation_tests {
         assert!(crop_region_from_image(&full, 100, 0, 10, 10).is_err());
         let ok = crop_region_from_image(&full, 90, 70, 20, 20).unwrap();
         assert_eq!((ok.width(), ok.height()), (10, 10));
+    }
+
+    #[test]
+    fn read_captured_temp_png_refuses_hardlinks_symlinks_and_empty_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+
+        let empty_path = dir.path().join("empty.png");
+        std::fs::write(&empty_path, b"").unwrap();
+        assert!(read_captured_temp_png(&empty_path).is_err());
+
+        let valid_path = dir.path().join("valid.png");
+        std::fs::write(&valid_path, &png_bytes).unwrap();
+        let read_ok = read_captured_temp_png(&valid_path).unwrap();
+        let decoded = decode_captured_png_bytes(&read_ok).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2, 2));
+
+        let hard_link = dir.path().join("hard.png");
+        std::fs::hard_link(&valid_path, &hard_link).unwrap();
+        assert!(
+            read_captured_temp_png(&hard_link).is_err(),
+            "hard-linked capture temp file (nlink != 1) must be refused"
+        );
+        assert!(
+            read_captured_temp_png(&valid_path).is_err(),
+            "original inode with nlink == 2 must also be refused"
+        );
+        std::fs::remove_file(&hard_link).unwrap();
+        assert!(read_captured_temp_png(&valid_path).is_ok());
+
+        #[cfg(unix)]
+        {
+            let sym = dir.path().join("sym.png");
+            std::os::unix::fs::symlink(&valid_path, &sym).unwrap();
+            assert!(
+                read_captured_temp_png(&sym).is_err(),
+                "symlinked capture temp file must be refused"
+            );
+        }
     }
 }

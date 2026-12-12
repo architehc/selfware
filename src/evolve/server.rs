@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
-use tower_http::services::ServeDir;
 
 use super::assistant::{
     evidence_from_document, evidence_from_document_excluding_ranges, GroundedAssistant,
@@ -139,6 +138,7 @@ impl EvolveServer {
                 config.context_fit_ratio
             );
         }
+        let assistant = Arc::new(GroundedAssistant::new(config)?);
         let review_overhead_tokens = compute_review_framing_overhead_tokens();
         let fit_budget = if !config.sources.is_empty()
             && !crate::config::unpack::provenance_is_user_set(config, "context_fit_ratio")
@@ -163,15 +163,11 @@ impl EvolveServer {
             .ok()
             .and_then(|url| url.host_str().map(str::to_string))
             .unwrap_or_else(|| "configured endpoint".to_string());
-        let review_max_tokens = config
-            .max_tokens
-            .max(super::assistant::REVIEW_MIN_COMPLETION_TOKENS)
-            .min((config.context_length / 2).max(256));
+        let review_max_tokens = assistant.effective_max_tokens();
         let evidence_token_budget = config
             .context_length
             .saturating_sub(review_max_tokens)
-            .saturating_sub(review_overhead_tokens)
-            .max(256);
+            .saturating_sub(review_overhead_tokens);
 
         let concept_index = super::ConceptIndex::build(project_root.join("src"))
             .unwrap_or_else(|_| super::ConceptIndex::empty());
@@ -186,7 +182,7 @@ impl EvolveServer {
             diagnostics: Arc::new(DiagnosticsEngine::new(&project_root)),
             git: Arc::new(GitEngine::new(&project_root)),
             readiness: Arc::new(ReadinessEngine::new(&project_root)),
-            assistant: Arc::new(GroundedAssistant::new(config)?),
+            assistant,
             concept_index: Arc::new(concept_index),
             #[cfg(feature = "self-improvement")]
             apply_runs: super::apply::new_registry(),
@@ -604,10 +600,22 @@ fn fit_mode(
                         outcome.budget_tokens
                     );
                 }
+            } else if matches!(outcome.mode, ContextMode::Map)
+                && outcome.measured_tokens > outcome.budget_tokens
+            {
+                tracing::warn!(
+                    "auto context tier: selected {} (measured_tokens={}, used_fallback={}, budget_tokens={}); \
+                     even map tier exceeds the {}-token budget, relying on the overflow backstop",
+                    outcome.mode.name(),
+                    outcome.measured_tokens,
+                    outcome.used_fallback,
+                    outcome.budget_tokens,
+                    outcome.budget_tokens
+                );
             } else {
                 tracing::warn!(
-                    "auto context tier: even map tier ({} tokens, used_fallback={}) exceeds the {}-token \
-                     budget; selecting map and relying on the overflow backstop",
+                    "auto context tier: selected {} without verified fit (measured_tokens={}, used_fallback={}, budget_tokens={})",
+                    outcome.mode.name(),
                     outcome.measured_tokens,
                     outcome.used_fallback,
                     outcome.budget_tokens
@@ -770,10 +778,11 @@ async fn context_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult<J
             .map_err(join_error)?;
         let env_complete =
             envelope.as_ref().is_none_or(ContextEnvelope::is_complete) && !map.had_unreadable_nodes;
-        let ceiling = match requested {
-            RequestedMode::Fixed(_) => usable_budget.min(server.context_length),
-            RequestedMode::Auto => server.context_length,
-        };
+        let auto_fallback = matches!(
+            (&requested, fit.as_ref()),
+            (RequestedMode::Auto, Some(f)) if f.used_fallback
+        );
+        let ceiling = usable_budget.min(server.context_length);
         if let Some(obj) = value.as_object_mut() {
             obj.insert("estimated_tokens".into(), json!(map.map_tokens));
             obj.insert("envelope_complete".into(), json!(env_complete));
@@ -788,7 +797,12 @@ async fn context_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult<J
             );
             obj.insert(
                 "fits_context_window".into(),
-                json!(!summary.used_fallback && env_complete && map.map_tokens <= ceiling),
+                json!(
+                    !summary.used_fallback
+                        && !auto_fallback
+                        && env_complete
+                        && map.map_tokens <= ceiling
+                ),
             );
             obj.insert(
                 "overflow_tokens".into(),
@@ -1669,7 +1683,11 @@ fn context_json(
             _ => Value::Null,
         };
         object.insert("auto_fit".to_string(), fit_value);
-        let (env_tokens, env_hash, env_complete, env_omitted, env_unreadable, effective_tokens) =
+        let (auto_measured, auto_fallback) = match (requested, auto_fit) {
+            (RequestedMode::Auto, Some(fit)) => (fit.measured_tokens, fit.used_fallback),
+            _ => (0, false),
+        };
+        let (env_tokens, env_hash, env_complete, env_omitted, env_unreadable, base_tokens) =
             match envelope {
                 Some(env) => (
                     json!(env.total_tokens),
@@ -1688,18 +1706,21 @@ fn context_json(
                     summary.estimated_tokens,
                 ),
             };
+        let effective_tokens = base_tokens.max(auto_measured);
         object.insert("envelope_tokens".to_string(), env_tokens);
         object.insert("envelope_hash".to_string(), env_hash);
         object.insert("envelope_complete".to_string(), json!(env_complete));
         object.insert("envelope_omitted_nodes".to_string(), env_omitted);
         object.insert("envelope_had_unreadable_nodes".to_string(), env_unreadable);
-        let budget_ceiling = match requested {
-            RequestedMode::Fixed(_) => usable_budget.min(context_length),
-            RequestedMode::Auto => context_length,
-        };
+        let budget_ceiling = usable_budget.min(context_length);
         object.insert(
             "fits_context_window".to_string(),
-            json!(!summary.used_fallback && env_complete && effective_tokens <= budget_ceiling),
+            json!(
+                !summary.used_fallback
+                    && !auto_fallback
+                    && env_complete
+                    && effective_tokens <= budget_ceiling
+            ),
         );
         object.insert(
             "overflow_tokens".to_string(),
@@ -2113,6 +2134,8 @@ struct EvidencePreviewRequest {
     path: String,
     expected_hash: String,
     #[serde(default)]
+    question: String,
+    #[serde(default)]
     mode: Option<String>,
     #[serde(default)]
     graph_revision: Option<String>,
@@ -2138,8 +2161,15 @@ async fn assistant_evidence_preview_handler(
     let evidence_server = server.clone();
     let evidence_context = context.clone();
     let scope = body.scope;
+    let preview_question = body.question.clone();
     let selection = tokio::task::spawn_blocking(move || {
-        select_review_evidence(&evidence_server, &evidence_context, selected, scope)
+        select_review_evidence_with_question(
+            &evidence_server,
+            &evidence_context,
+            selected,
+            scope,
+            &preview_question,
+        )
     })
     .await
     .map_err(internal_error)?
@@ -2151,11 +2181,7 @@ async fn assistant_evidence_preview_handler(
         .iter()
         .map(|item| item.excerpt.len())
         .sum::<usize>();
-    let evidence_tokens = selection
-        .evidence
-        .iter()
-        .map(chunk_token_cost)
-        .sum::<usize>();
+    let evidence_tokens = serialized_evidence_tokens(&selection.evidence);
     let manifest = selection
         .evidence
         .iter()
@@ -2260,8 +2286,15 @@ async fn assistant_review_handler(
     let evidence_server = server.clone();
     let evidence_context = context.clone();
     let scope = body.scope;
+    let review_question = body.question.clone();
     let selection = tokio::task::spawn_blocking(move || {
-        select_review_evidence(&evidence_server, &evidence_context, selected, scope)
+        select_review_evidence_with_question(
+            &evidence_server,
+            &evidence_context,
+            selected,
+            scope,
+            &review_question,
+        )
     })
     .await
     .map_err(internal_error)?
@@ -2450,11 +2483,24 @@ async fn assistant_task_handler(
     let compact = body.compact;
     let orient = body.orient;
     let include_map = body.include_map;
-    let question_tokens = crate::token_count::estimate_content_tokens(&body.question);
+    let assistant = server.assistant.clone();
+    let task_question = body.question.clone();
     let evidence_token_budget = server.evidence_token_budget;
 
     let (selected, mut evidence, complete, orientation, effective_include_map) =
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let prompt_window = assistant
+                .context_length()
+                .saturating_sub(assistant.effective_max_tokens());
+            let base_without_orient = super::assistant::build_review_messages(&task_question, &[], None)?;
+            let base_without_orient_tokens = crate::api::estimate_request_message_tokens(
+                &base_without_orient,
+                crate::api::ThinkingMode::Disabled,
+            );
+            let question_adjusted_budget = prompt_window
+                .saturating_sub(base_without_orient_tokens)
+                .min(evidence_token_budget);
+
             // Whole-tree navigation context (taxonomy + optional component map),
             // bounded against the measured window so a ~28K map never starves
             // or overflows a smaller model context window.
@@ -2462,7 +2508,7 @@ async fn assistant_task_handler(
             let mut orientation =
                 orient.then(|| super::workspace_orientation(&graph, &root, include_map));
             if let Some(ref text) = orientation {
-                if crate::token_count::estimate_content_tokens(text) > evidence_token_budget / 2
+                if crate::token_count::estimate_content_tokens(text) > question_adjusted_budget / 2
                     && include_map
                 {
                     used_include_map = false;
@@ -2470,18 +2516,21 @@ async fn assistant_task_handler(
                 }
             }
             if let Some(ref text) = orientation {
-                if crate::token_count::estimate_content_tokens(text) > evidence_token_budget / 2 {
+                if crate::token_count::estimate_content_tokens(text) > question_adjusted_budget / 2
+                {
                     orientation = None;
                 }
             }
-            let orient_tokens = orientation
-                .as_deref()
-                .map(crate::token_count::estimate_content_tokens)
-                .unwrap_or(0);
-            let remaining_budget = evidence_token_budget
-                .saturating_sub(orient_tokens)
-                .saturating_sub(question_tokens)
-                .max(128);
+            let base_with_orient = super::assistant::build_review_messages(
+                &task_question,
+                &[],
+                orientation.as_deref(),
+            )?;
+            let base_with_orient_tokens = crate::api::estimate_request_message_tokens(
+                &base_with_orient,
+                crate::api::ThinkingMode::Disabled,
+            );
+            let remaining_budget = prompt_window.saturating_sub(base_with_orient_tokens);
 
             let selection = super::select_context(kind, &target, &graph, &root)?;
             let mut files = selection.files;
@@ -2494,7 +2543,7 @@ async fn assistant_task_handler(
             });
             let mut evidence = Vec::new();
             let mut complete = files.len() <= max_files;
-            let mut used = Vec::new();
+            let mut candidate_used = Vec::new();
             let mut used_tokens = 0usize;
             for file in files.into_iter().take(max_files) {
                 let Ok(doc) = ide.read_document(&file.path) else {
@@ -2513,17 +2562,67 @@ async fn assistant_task_handler(
                 let (ev, is_complete) = evidence_from_document(&doc.path, &content, &doc.hash, 120);
                 complete &= is_complete;
                 let mut file_included = false;
-                for chunk in ev {
+                for mut chunk in ev {
                     let cost = chunk_token_cost(&chunk);
-                    if used_tokens.saturating_add(cost) <= remaining_budget {
+                    if prompt_window > base_with_orient_tokens
+                        && used_tokens.saturating_add(cost) <= remaining_budget
+                    {
                         used_tokens += cost;
                         evidence.push(chunk);
                         file_included = true;
+                    } else if prompt_window > base_with_orient_tokens
+                        && used_tokens.saturating_add(cost) <= remaining_budget.saturating_add(64)
+                    {
+                        chunk.id = format!("E{}", evidence.len() + 1);
+                        evidence.push(chunk);
+                        if review_messages_fit_window(
+                            &assistant,
+                            &task_question,
+                            &evidence,
+                            orientation.as_deref(),
+                        ) {
+                            used_tokens += cost;
+                            file_included = true;
+                        } else {
+                            let overflow_chunk = evidence.pop().expect("pushed chunk");
+                            if evidence.is_empty() {
+                                if let Some(sliced) = slice_chunk_to_token_budget(
+                                    overflow_chunk.clone(),
+                                    remaining_budget.saturating_sub(used_tokens),
+                                )
+                                .or_else(|| {
+                                    slice_single_chunk_to_review_window(
+                                        &assistant,
+                                        &task_question,
+                                        orientation.as_deref(),
+                                        overflow_chunk,
+                                    )
+                                }) {
+                                    used_tokens += chunk_token_cost(&sliced);
+                                    evidence.push(sliced);
+                                    file_included = true;
+                                }
+                            }
+                            complete = false;
+                            break;
+                        }
                     } else if evidence.is_empty() {
                         if let Some(sliced) = slice_chunk_to_token_budget(
-                            chunk,
+                            chunk.clone(),
                             remaining_budget.saturating_sub(used_tokens),
-                        ) {
+                        )
+                        .or_else(|| {
+                            if prompt_window > base_with_orient_tokens {
+                                slice_single_chunk_to_review_window(
+                                    &assistant,
+                                    &task_question,
+                                    orientation.as_deref(),
+                                    chunk,
+                                )
+                            } else {
+                                None
+                            }
+                        }) {
                             used_tokens += chunk_token_cost(&sliced);
                             evidence.push(sliced);
                             file_included = true;
@@ -2536,12 +2635,28 @@ async fn assistant_task_handler(
                     }
                 }
                 if file_included {
-                    used.push(file);
+                    candidate_used.push(file);
                 } else {
                     complete = false;
                 }
             }
-            Ok((used, evidence, complete, orientation, used_include_map))
+            let mut omitted_paths = Vec::new();
+            trim_evidence_to_review_window(
+                &assistant,
+                &task_question,
+                orientation.as_deref(),
+                &mut evidence,
+                &mut complete,
+                &mut omitted_paths,
+            );
+            let retained_paths: HashSet<&str> =
+                evidence.iter().map(|item| item.path.as_str()).collect();
+            let prev_used_len = candidate_used.len();
+            candidate_used.retain(|file| retained_paths.contains(file.path.as_str()));
+            if candidate_used.len() < prev_used_len {
+                complete = false;
+            }
+            Ok((candidate_used, evidence, complete, orientation, used_include_map))
         })
         .await
         .map_err(internal_error)?
@@ -2553,7 +2668,7 @@ async fn assistant_task_handler(
         ));
     }
     renumber_evidence(&mut evidence);
-    let evidence_tokens: usize = evidence.iter().map(chunk_token_cost).sum();
+    let evidence_tokens = serialized_evidence_tokens(&evidence);
     let orientation_tokens = orientation
         .as_deref()
         .map(crate::token_count::estimate_content_tokens)
@@ -2818,16 +2933,8 @@ async fn evolve_pair_suggest_handler(
             .map_err(join_error)?
     };
     let full_context = super::assistant::redact_secrets(&raw_context);
-    let suggest_overhead = crate::token_count::estimate_content_tokens(super::SUGGEST_SYSTEM)
-        .saturating_add(crate::token_count::estimate_content_tokens(
-            &super::suggest_prompt(""),
-        ))
-        .saturating_add(128);
-    let pair_token_budget = server
-        .evidence_token_budget
-        .saturating_sub(suggest_overhead)
-        .max(128);
-    let (context, truncated) = slice_text_to_token_budget(&full_context, pair_token_budget);
+    let (context, truncated, pair_token_budget) =
+        fit_pair_suggest_context(&server.assistant, &full_context);
     let context_tokens = crate::token_count::estimate_content_tokens(&context);
 
     if body.dry_run {
@@ -2940,69 +3047,260 @@ fn revalidate_document_hash(server: &EvolveServer, path: &str, expected: &str) -
 }
 
 fn compute_review_framing_overhead_tokens() -> usize {
-    const SYSTEM_SCHEMA_PROMPT: &str = "You are a code-review engine. Use only the supplied evidence for claims. A `Workspace orientation` section may precede the question: it is a non-citeable map of the codebase's architecture and public symbols, for navigation only — never cite it, and ground every claim in a supplied evidence ID. Return one JSON object and no markdown. Schema: {\"claims\":[{\"text\":string,\"evidence_ids\":[string]}],\"recommendations\":[{\"title\":string,\"rationale\":string,\"evidence_ids\":[string],\"hops\":[{\"order\":number,\"action\":string,\"target\":string,\"evidence_ids\":[string],\"verification\":string}]}]}. Every item and hop must cite at least one supplied evidence ID. Every recommendation must contain at least two valid action hops numbered contiguously from 1. If evidence is insufficient, omit the item.";
-    crate::token_count::estimate_content_tokens(SYSTEM_SCHEMA_PROMPT).saturating_add(512)
+    let messages = super::assistant::build_review_messages("", &[], None)
+        .expect("empty review framing messages must serialize");
+    crate::api::estimate_request_message_tokens(&messages, crate::api::ThinkingMode::Disabled)
 }
 
-fn chunk_token_cost(chunk: &super::assistant::GroundingEvidence) -> usize {
-    crate::token_count::estimate_content_tokens(&chunk.excerpt)
-        .saturating_add(crate::token_count::estimate_content_tokens(&chunk.path))
-        .saturating_add(24)
+fn compute_pair_framing_overhead_tokens() -> usize {
+    GroundedAssistant::estimate_freeform_prompt_tokens(
+        super::SUGGEST_SYSTEM,
+        &super::suggest_prompt(""),
+    )
 }
 
-fn slice_text_to_token_budget(text: &str, token_budget: usize) -> (String, bool) {
-    if crate::token_count::estimate_content_tokens(text) <= token_budget {
-        return (text.to_string(), false);
+fn fit_pair_suggest_context(
+    assistant: &GroundedAssistant,
+    full_context: &str,
+) -> (String, bool, usize) {
+    let prompt_window = assistant
+        .context_length()
+        .saturating_sub(assistant.effective_max_tokens());
+    let pair_framing = compute_pair_framing_overhead_tokens();
+    let pair_token_budget = prompt_window.saturating_sub(pair_framing);
+    if full_context.is_empty() {
+        return (String::new(), false, pair_token_budget);
     }
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.is_empty() || token_budget == 0 {
-        return (String::new(), !text.is_empty());
+    if assistant.freeform_fits_window(super::SUGGEST_SYSTEM, &super::suggest_prompt(full_context)) {
+        return (full_context.to_string(), false, pair_token_budget);
+    }
+    let lines: Vec<&str> = full_context.lines().collect();
+    if lines.is_empty() || prompt_window <= pair_framing {
+        return (String::new(), true, pair_token_budget);
     }
     let mut lo = 0usize;
     let mut hi = lines.len();
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         let candidate = lines[..mid].join("\n");
-        if crate::token_count::estimate_content_tokens(&candidate) <= token_budget {
+        let prompt = super::suggest_prompt(&candidate);
+        if assistant.freeform_fits_window(super::SUGGEST_SYSTEM, &prompt) {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    if lo == 0 {
-        (String::new(), true)
-    } else {
-        (lines[..lo].join("\n"), true)
+    while lo > 0 {
+        let candidate = lines[..lo].join("\n");
+        let prompt = super::suggest_prompt(&candidate);
+        if assistant.freeform_fits_window(super::SUGGEST_SYSTEM, &prompt) {
+            return (candidate, true, pair_token_budget);
+        }
+        lo -= 1;
+    }
+    (String::new(), true, pair_token_budget)
+}
+
+fn chunk_token_cost(chunk: &super::assistant::GroundingEvidence) -> usize {
+    let redacted = super::assistant::redact_chunk_for_model(chunk);
+    match serde_json::to_string_pretty(&redacted) {
+        Ok(json) => crate::token_count::estimate_content_tokens(&json),
+        Err(_) => crate::token_count::estimate_content_tokens(&redacted.excerpt)
+            .saturating_add(crate::token_count::estimate_content_tokens(&redacted.path)),
+    }
+}
+
+fn serialized_evidence_tokens(evidence: &[super::assistant::GroundingEvidence]) -> usize {
+    if evidence.is_empty() {
+        return 0;
+    }
+    match serde_json::to_string_pretty(&super::assistant::redacted_for_model(evidence)) {
+        Ok(json) => crate::token_count::estimate_content_tokens(&json),
+        Err(_) => evidence.iter().map(chunk_token_cost).sum(),
     }
 }
 
 fn slice_chunk_to_token_budget(
-    mut chunk: super::assistant::GroundingEvidence,
+    chunk: super::assistant::GroundingEvidence,
     token_budget: usize,
 ) -> Option<super::assistant::GroundingEvidence> {
-    let meta_cost = crate::token_count::estimate_content_tokens(&chunk.path).saturating_add(24);
-    if token_budget <= meta_cost {
+    let lines: Vec<&str> = chunk.excerpt.lines().collect();
+    if lines.is_empty() || token_budget == 0 {
         return None;
     }
-    let excerpt_budget = token_budget - meta_cost;
-    let (sliced, _) = slice_text_to_token_budget(&chunk.excerpt, excerpt_budget);
-    let kept_lines = sliced.lines().count();
-    if kept_lines == 0 {
+    if chunk_token_cost(&chunk) <= token_budget {
+        return Some(chunk);
+    }
+    let mut empty_probe = chunk.clone();
+    empty_probe.end_line = chunk.start_line;
+    empty_probe.excerpt = String::new();
+    if chunk_token_cost(&empty_probe) >= token_budget {
         return None;
     }
-    chunk.end_line = chunk.start_line + kept_lines - 1;
-    chunk.excerpt = sliced;
-    Some(chunk)
+    let mut lo = 0usize;
+    let mut hi = lines.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let mut candidate = chunk.clone();
+        candidate.end_line = chunk.start_line + mid - 1;
+        candidate.excerpt = lines[..mid].join("\n");
+        if chunk_token_cost(&candidate) <= token_budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    while lo > 0 {
+        let mut candidate = chunk.clone();
+        candidate.end_line = chunk.start_line + lo - 1;
+        candidate.excerpt = lines[..lo].join("\n");
+        if chunk_token_cost(&candidate) <= token_budget {
+            return Some(candidate);
+        }
+        lo -= 1;
+    }
+    None
 }
 
+fn review_messages_fit_window(
+    assistant: &GroundedAssistant,
+    question: &str,
+    evidence: &[super::assistant::GroundingEvidence],
+    orientation: Option<&str>,
+) -> bool {
+    super::assistant::build_review_messages(question, evidence, orientation)
+        .ok()
+        .is_some_and(|messages| assistant.verify_prompt_fits_window(&messages).is_ok())
+}
+
+fn slice_single_chunk_to_review_window(
+    assistant: &GroundedAssistant,
+    question: &str,
+    orientation: Option<&str>,
+    mut chunk: super::assistant::GroundingEvidence,
+) -> Option<super::assistant::GroundingEvidence> {
+    chunk.id = "E1".to_string();
+    let lines: Vec<&str> = chunk.excerpt.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+    if review_messages_fit_window(
+        assistant,
+        question,
+        std::slice::from_ref(&chunk),
+        orientation,
+    ) {
+        return Some(chunk);
+    }
+    let mut first_line_probe = chunk.clone();
+    first_line_probe.end_line = chunk.start_line;
+    first_line_probe.excerpt = lines[0].to_string();
+    if !review_messages_fit_window(
+        assistant,
+        question,
+        std::slice::from_ref(&first_line_probe),
+        orientation,
+    ) {
+        return None;
+    }
+    let mut lo = 1usize;
+    let mut hi = lines.len().saturating_sub(1);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let mut candidate = chunk.clone();
+        candidate.end_line = chunk.start_line + mid - 1;
+        candidate.excerpt = lines[..mid].join("\n");
+        if review_messages_fit_window(
+            assistant,
+            question,
+            std::slice::from_ref(&candidate),
+            orientation,
+        ) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    while lo > 0 {
+        let mut candidate = chunk.clone();
+        candidate.end_line = chunk.start_line + lo - 1;
+        candidate.excerpt = lines[..lo].join("\n");
+        if review_messages_fit_window(
+            assistant,
+            question,
+            std::slice::from_ref(&candidate),
+            orientation,
+        ) {
+            return Some(candidate);
+        }
+        lo -= 1;
+    }
+    None
+}
+
+fn trim_evidence_to_review_window(
+    assistant: &GroundedAssistant,
+    question: &str,
+    orientation: Option<&str>,
+    evidence: &mut Vec<super::assistant::GroundingEvidence>,
+    complete: &mut bool,
+    omitted_files: &mut Vec<String>,
+) {
+    renumber_evidence(evidence);
+    if review_messages_fit_window(assistant, question, evidence, orientation) {
+        return;
+    }
+    *complete = false;
+    while evidence.len() > 1
+        && !review_messages_fit_window(assistant, question, evidence, orientation)
+    {
+        if let Some(dropped) = evidence.pop() {
+            omitted_files.push(dropped.path);
+        }
+    }
+    if evidence.len() == 1
+        && !review_messages_fit_window(assistant, question, evidence, orientation)
+    {
+        let chunk = evidence.pop().expect("single chunk present");
+        omitted_files.push(chunk.path.clone());
+        if let Some(sliced) =
+            slice_single_chunk_to_review_window(assistant, question, orientation, chunk)
+        {
+            evidence.push(sliced);
+        }
+    }
+    renumber_evidence(evidence);
+}
+
+#[cfg(test)]
 fn select_review_evidence(
     server: &EvolveServer,
     context: &super::ContextSummary,
     selected: DocumentSnapshot,
     scope: ReviewScope,
 ) -> Result<EvidenceSelection> {
+    select_review_evidence_with_question(server, context, selected, scope, "")
+}
+
+fn select_review_evidence_with_question(
+    server: &EvolveServer,
+    context: &super::ContextSummary,
+    selected: DocumentSnapshot,
+    scope: ReviewScope,
+    question: &str,
+) -> Result<EvidenceSelection> {
     let graph = server.graph_snapshot()?;
     let selection_revision = graph_revision(&graph)?;
+    let prompt_window = server
+        .context_length
+        .saturating_sub(server.assistant.effective_max_tokens());
+    let base_messages = super::assistant::build_review_messages(question, &[], None)?;
+    let base_prompt_tokens = crate::api::estimate_request_message_tokens(
+        &base_messages,
+        crate::api::ThinkingMode::Disabled,
+    );
+    let available_evidence_budget = prompt_window.saturating_sub(base_prompt_tokens);
+
     if matches!(scope, ReviewScope::SelectedDocument) {
         // Full mode excludes inline cfg(test) blocks from the selected
         // document, exactly as the active-context path excludes them from
@@ -3040,16 +3338,58 @@ fn select_review_evidence(
         let mut evidence = Vec::new();
         let mut used_tokens = 0usize;
         let mut budget_complete = true;
-        for chunk in raw_chunks {
+        for mut chunk in raw_chunks {
             let cost = chunk_token_cost(&chunk);
-            if used_tokens.saturating_add(cost) <= server.evidence_token_budget {
+            if prompt_window > base_prompt_tokens
+                && used_tokens.saturating_add(cost) <= available_evidence_budget
+            {
                 used_tokens += cost;
                 evidence.push(chunk);
+            } else if prompt_window > base_prompt_tokens
+                && used_tokens.saturating_add(cost) <= available_evidence_budget.saturating_add(64)
+            {
+                chunk.id = format!("E{}", evidence.len() + 1);
+                evidence.push(chunk);
+                if review_messages_fit_window(&server.assistant, question, &evidence, None) {
+                    used_tokens += cost;
+                } else {
+                    let overflow_chunk = evidence.pop().expect("pushed chunk");
+                    if evidence.is_empty() {
+                        if let Some(sliced) = slice_chunk_to_token_budget(
+                            overflow_chunk.clone(),
+                            available_evidence_budget.saturating_sub(used_tokens),
+                        )
+                        .or_else(|| {
+                            slice_single_chunk_to_review_window(
+                                &server.assistant,
+                                question,
+                                None,
+                                overflow_chunk,
+                            )
+                        }) {
+                            evidence.push(sliced);
+                        }
+                    }
+                    budget_complete = false;
+                    break;
+                }
             } else if evidence.is_empty() {
                 if let Some(sliced) = slice_chunk_to_token_budget(
-                    chunk,
-                    server.evidence_token_budget.saturating_sub(used_tokens),
-                ) {
+                    chunk.clone(),
+                    available_evidence_budget.saturating_sub(used_tokens),
+                )
+                .or_else(|| {
+                    if prompt_window > base_prompt_tokens {
+                        slice_single_chunk_to_review_window(
+                            &server.assistant,
+                            question,
+                            None,
+                            chunk,
+                        )
+                    } else {
+                        None
+                    }
+                }) {
                     evidence.push(sliced);
                 }
                 budget_complete = false;
@@ -3059,13 +3399,29 @@ fn select_review_evidence(
                 break;
             }
         }
-        renumber_evidence(&mut evidence);
+        let mut selection_complete = complete && chunk_complete && budget_complete;
+        let mut omitted_files = if !budget_complete {
+            vec![selected.path.clone()]
+        } else {
+            Vec::new()
+        };
+        trim_evidence_to_review_window(
+            &server.assistant,
+            question,
+            None,
+            &mut evidence,
+            &mut selection_complete,
+            &mut omitted_files,
+        );
+        omitted_files.sort();
+        omitted_files.dedup();
+        let evidence_files = usize::from(!evidence.is_empty());
         return Ok(EvidenceSelection {
             evidence,
-            complete: complete && chunk_complete && budget_complete,
+            complete: selection_complete,
             candidate_files: 1,
-            evidence_files: 1,
-            omitted_files: Vec::new(),
+            evidence_files,
+            omitted_files,
             read_failures: Vec::new(),
             partition_failures,
             excluded_test_ranges,
@@ -3204,7 +3560,6 @@ fn select_review_evidence(
 
     let candidate_files = documents.len() + read_failures.len();
     let mut evidence = Vec::new();
-    let mut evidence_files = 0usize;
     let mut used_tokens = 0usize;
     let mut omitted_files = Vec::new();
     let mut complete = read_failures.is_empty();
@@ -3240,14 +3595,65 @@ fn select_review_evidence(
         let chunk_count = chunks.len();
         let mut included_chunks = 0usize;
         let mut sliced_partial = false;
-        for chunk in chunks {
+        for mut chunk in chunks {
             let chunk_tokens = chunk_token_cost(&chunk);
-            if used_tokens.saturating_add(chunk_tokens) > server.evidence_token_budget {
+            if prompt_window > base_prompt_tokens
+                && used_tokens.saturating_add(chunk_tokens) <= available_evidence_budget
+            {
+                used_tokens += chunk_tokens;
+                included_chunks += 1;
+                evidence.push(chunk);
+            } else if prompt_window > base_prompt_tokens
+                && used_tokens.saturating_add(chunk_tokens)
+                    <= available_evidence_budget.saturating_add(64)
+            {
+                chunk.id = format!("E{}", evidence.len() + 1);
+                evidence.push(chunk);
+                if review_messages_fit_window(&server.assistant, question, &evidence, None) {
+                    used_tokens += chunk_tokens;
+                    included_chunks += 1;
+                } else {
+                    let overflow_chunk = evidence.pop().expect("pushed chunk");
+                    if evidence.is_empty() {
+                        if let Some(sliced) = slice_chunk_to_token_budget(
+                            overflow_chunk.clone(),
+                            available_evidence_budget.saturating_sub(used_tokens),
+                        )
+                        .or_else(|| {
+                            slice_single_chunk_to_review_window(
+                                &server.assistant,
+                                question,
+                                None,
+                                overflow_chunk,
+                            )
+                        }) {
+                            used_tokens += chunk_token_cost(&sliced);
+                            included_chunks += 1;
+                            sliced_partial = true;
+                            evidence.push(sliced);
+                        }
+                    }
+                    complete = false;
+                    break;
+                }
+            } else {
                 if evidence.is_empty() {
                     if let Some(sliced) = slice_chunk_to_token_budget(
-                        chunk,
-                        server.evidence_token_budget.saturating_sub(used_tokens),
-                    ) {
+                        chunk.clone(),
+                        available_evidence_budget.saturating_sub(used_tokens),
+                    )
+                    .or_else(|| {
+                        if prompt_window > base_prompt_tokens {
+                            slice_single_chunk_to_review_window(
+                                &server.assistant,
+                                question,
+                                None,
+                                chunk,
+                            )
+                        } else {
+                            None
+                        }
+                    }) {
                         used_tokens += chunk_token_cost(&sliced);
                         included_chunks += 1;
                         sliced_partial = true;
@@ -3257,21 +3663,27 @@ fn select_review_evidence(
                 complete = false;
                 break;
             }
-            used_tokens += chunk_tokens;
-            included_chunks += 1;
-            evidence.push(chunk);
-        }
-        if included_chunks > 0 {
-            evidence_files += 1;
         }
         if !document_complete || included_chunks < chunk_count || sliced_partial {
             complete = false;
             omitted_files.push(document.path);
         }
     }
+    trim_evidence_to_review_window(
+        &server.assistant,
+        question,
+        None,
+        &mut evidence,
+        &mut complete,
+        &mut omitted_files,
+    );
+    let evidence_files = evidence
+        .iter()
+        .map(|item| item.path.as_str())
+        .collect::<HashSet<_>>()
+        .len();
     omitted_files.sort();
     omitted_files.dedup();
-    renumber_evidence(&mut evidence);
 
     Ok(EvidenceSelection {
         evidence,
@@ -3591,7 +4003,7 @@ fn document_write_error(error: impl std::fmt::Display) -> ApiError {
 
 /// UI fallback for the evolve workspace. DEV OVERRIDE: when the operator
 /// names a source checkout's web dir (`SELFWARE_EVOLVE_WEB_DIR`) and it exists
-/// on disk, serve from it (`ServeDir`) so UI iteration doesn't need rebuilds.
+/// on disk, serve from it directly so UI iteration doesn't need rebuilds.
 /// Otherwise serve the assets embedded in the binary — release artifacts ship
 /// only binary + docs, so `src/evolve/web` doesn't exist at runtime there and
 /// a disk-only fallback 404s / and /app.js.
@@ -3600,10 +4012,145 @@ where
     S: Clone + Send + Sync + 'static,
 {
     if web_dir.is_dir() {
-        router.fallback_service(ServeDir::new(web_dir).append_index_html_on_directories(true))
+        let base = web_dir.to_path_buf();
+        router.fallback(move |uri: axum::http::Uri| {
+            let base = base.clone();
+            async move { serve_disk_web_asset(&base, uri.path()).await }
+        })
     } else {
         router.fallback(embedded_web)
     }
+}
+
+fn percent_decode_uri_path(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn disk_web_mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json" | "map") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("wasm") => "application/wasm",
+        Some("txt" | "md" | "dict") => "text/plain; charset=utf-8",
+        None if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_uppercase().contains("LICENSE")) =>
+        {
+            "text/plain; charset=utf-8"
+        }
+        _ => "application/octet-stream",
+    }
+}
+
+async fn serve_disk_web_asset(base: &Path, raw_path: &str) -> Response {
+    if raw_path.contains('\0')
+        || raw_path.contains('\\')
+        || raw_path.split('/').any(|seg| seg == "..")
+    {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+    let Some(decoded) = percent_decode_uri_path(raw_path) else {
+        return (StatusCode::BAD_REQUEST, "malformed URI path").into_response();
+    };
+    if decoded.contains('\0') || decoded.contains('\\') || decoded.split('/').any(|seg| seg == "..")
+    {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+
+    let Ok(canon_base) = tokio::fs::canonicalize(base).await else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+
+    let mut candidate = canon_base.clone();
+    for seg in decoded.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains('\0') || seg.contains('\\') {
+            return (StatusCode::FORBIDDEN, "forbidden").into_response();
+        }
+        let mut comps = Path::new(seg).components();
+        if !matches!(comps.next(), Some(std::path::Component::Normal(_))) || comps.next().is_some()
+        {
+            return (StatusCode::FORBIDDEN, "forbidden").into_response();
+        }
+        candidate.push(seg);
+        let Ok(sym_meta) = tokio::fs::symlink_metadata(&candidate).await else {
+            return (StatusCode::NOT_FOUND, "not found").into_response();
+        };
+        if sym_meta.file_type().is_symlink() {
+            let Ok(canon_step) = tokio::fs::canonicalize(&candidate).await else {
+                return (StatusCode::NOT_FOUND, "not found").into_response();
+            };
+            if !canon_step.starts_with(&canon_base) {
+                return (StatusCode::FORBIDDEN, "forbidden").into_response();
+            }
+            candidate = canon_step;
+        }
+    }
+
+    let Ok(meta) = tokio::fs::metadata(&candidate).await else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    if meta.is_dir() {
+        candidate.push("index.html");
+    }
+
+    if tokio::fs::symlink_metadata(&candidate).await.is_err() {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let Ok(canon_target) = tokio::fs::canonicalize(&candidate).await else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    if !canon_target.starts_with(&canon_base) {
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
+    let Ok(target_meta) = tokio::fs::metadata(&canon_target).await else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    if !target_meta.is_file() {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+
+    let Ok(bytes) = tokio::fs::read(&canon_target).await else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let mime = disk_web_mime_type(&candidate);
+    ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response()
 }
 
 /// The embedded asset map: path → (bytes, mime), compiled into the binary via
@@ -3742,6 +4289,14 @@ fn embedded_asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         "/phi/assets/fox_phi_banner.jpg" => (
             include_bytes!("web/phi/assets/fox_phi_banner.jpg").as_slice(),
             "image/jpeg",
+        ),
+        "/phi/assets/selfware-seal.png" => (
+            include_bytes!("web/phi/assets/selfware-seal.png").as_slice(),
+            "image/png",
+        ),
+        "/favicon.ico" | "/favicon.png" | "/phi/assets/favicon-64.png" => (
+            include_bytes!("web/phi/assets/favicon-64.png").as_slice(),
+            "image/png",
         ),
         "/phi/assets/cmudict.dict" => (
             include_bytes!("web/phi/assets/cmudict.dict").as_slice(),

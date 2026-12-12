@@ -2629,3 +2629,240 @@ fn decode_clipboard_stdout_rejects_invalid_utf8_instead_of_lossy_replacement() {
         Err(CLIPBOARD_INVALID_UTF8_MSG)
     );
 }
+
+#[test]
+fn confirming_modal_keys_override_non_chat_panes_block_tab_and_protect_input_buffer() {
+    use crossterm::event::KeyEvent;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut layout_engine = LayoutEngine::new();
+    let mut app = App::new("qwen3.8-27b");
+    let mut quit_armed_at = None;
+
+    // 1. Garden inspect refuses to clobber `app.input` while `Confirming` is active.
+    app.state = AppState::Confirming("Press Enter to exit, Esc to cancel".into());
+    inspect_garden_item_in_chat(
+        tmp.path(),
+        "src/main.rs",
+        false,
+        &mut app,
+        &mut layout_engine,
+    );
+    assert!(app.input.is_empty());
+    assert!(matches!(app.state, AppState::Confirming(_)));
+
+    // 2. Tab/BackTab are consumed while Confirming so pane focus cannot stray.
+    let tab_key = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(
+        handle_confirming_modal_key(&tab_key, true, &mut quit_armed_at, &mut app),
+        Some(false)
+    );
+    assert!(matches!(app.state, AppState::Confirming(_)));
+
+    // 3. Even if a non-Chat pane (`chat_focused == false`) has focus, Esc / n cancels Confirming.
+    let esc_key = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(
+        handle_confirming_modal_key(&esc_key, false, &mut quit_armed_at, &mut app),
+        Some(false)
+    );
+    assert_eq!(app.state, AppState::Chatting);
+    assert!(!app.should_quit);
+
+    app.state = AppState::Confirming("Press Enter to exit, Esc to cancel".into());
+    let n_key = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+    assert_eq!(
+        handle_confirming_modal_key(&n_key, false, &mut quit_armed_at, &mut app),
+        Some(false)
+    );
+    assert_eq!(app.state, AppState::Chatting);
+    assert!(!app.should_quit);
+
+    // 4. Even with non-Chat focus and non-empty `app.input`, Enter / y confirms quit without submitting.
+    app.input = "/analyze src/main.rs".to_string();
+    app.state = AppState::Confirming("Press Enter to exit, Esc to cancel".into());
+    let enter_key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        handle_confirming_modal_key(&enter_key, false, &mut quit_armed_at, &mut app),
+        Some(true)
+    );
+    assert!(app.should_quit);
+    assert_eq!(app.input, "/analyze src/main.rs");
+
+    let mut app_y = App::new("qwen3.8-27b");
+    app_y.state = AppState::Confirming("Press Enter to exit, Esc to cancel".into());
+    let y_key = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+    assert_eq!(
+        handle_confirming_modal_key(&y_key, true, &mut quit_armed_at, &mut app_y),
+        Some(true)
+    );
+    assert!(app_y.should_quit);
+
+    // 5. `refresh_tasks_inputs_from_log` surfaces unreadable log errors instead of swallowing them.
+    let bad_log_dir = tmp.path().join("events_as_dir.jsonl");
+    std::fs::create_dir(&bad_log_dir).unwrap();
+    let bad_log = crate::lifecycle::EventLog::at(&bad_log_dir);
+    let mut tasks_inputs = tasks_view::TasksInputs::default();
+    let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let control = crate::lifecycle::control::TaskControl::new(token);
+    let warn = refresh_tasks_inputs_from_log(&bad_log, &mut tasks_inputs, &control, false);
+    assert!(
+        warn.as_deref()
+            .is_some_and(|w| w.contains("events_as_dir.jsonl")),
+        "expected log warning for unreadable log, got: {warn:?}"
+    );
+}
+
+#[test]
+fn confirming_modal_has_top_level_precedence_across_chat_focus_modifiers_and_mouse() {
+    use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let shared_state = std::sync::Arc::new(std::sync::Mutex::new(DashboardState::new("m")));
+    let mut app = App::new("qwen3.8-27b");
+    app.input = "keep draft intact".to_string();
+    app.cursor = app.input.chars().count();
+    app.state = AppState::Confirming("Press Enter to exit, Esc to cancel".into());
+    let mut quit_armed_at = Some(Instant::now());
+
+    // 1. ALL non-decision keys — including `?`, `' '`, `'q'`, `Tab`, `BackTab`, `Ctrl+T`,
+    //    `Ctrl+F`, `Ctrl+G`, `Ctrl+L`, `Alt+1..6`, `Alt+Enter`, `Ctrl+Y`, `Ctrl+N`, and
+    //    character typing — are swallowed (`ConfirmModalOutcome::Swallow`) even when
+    //    `chat_focused == true`, without arming `quit_armed_at` or mutating `app.input`.
+    let swallowed_keys = [
+        KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char('4'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char('5'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char('6'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+    ];
+    for key in swallowed_keys {
+        assert_eq!(
+            classify_confirming_modal_key(&key, &mut quit_armed_at, &mut app),
+            Some(ConfirmModalOutcome::Swallow),
+            "expected Swallow for {key:?}"
+        );
+        assert!(
+            matches!(app.state, AppState::Confirming(_)),
+            "modal must remain open after {key:?}"
+        );
+        assert!(!app.should_quit, "must not quit on {key:?}");
+        assert!(
+            quit_armed_at.is_none(),
+            "double-q timer must not remain armed after {key:?}"
+        );
+        assert_eq!(app.input, "keep draft intact");
+
+        // `handle_confirming_modal_key` with `chat_focused = true` also intercepts as `Some(false)`.
+        assert_eq!(
+            handle_confirming_modal_key(&key, true, &mut quit_armed_at, &mut app),
+            Some(false),
+            "chat_focused=true must still swallow {key:?}"
+        );
+    }
+
+    // 2. Mouse pane-focus clicks and bracketed pastes are ignored while `Confirming` is active.
+    assert!(!should_accept_dashboard_mouse_event(
+        false, false, false, false, &app.state
+    ));
+    let mut layout_engine = LayoutEngine::new();
+    layout_engine.apply_preset(LayoutPreset::Dashboard);
+    focus_chat_pane(&mut layout_engine);
+    let focused_before = layout_engine.focused();
+    let term_area = Rect::new(0, 0, 120, 40);
+    let non_chat_rect = layout_engine
+        .calculate_layout(term_area)
+        .into_iter()
+        .find_map(|(id, rect)| {
+            layout_engine
+                .get_pane(id)
+                .filter(|p| p.pane_type != PaneType::Chat && p.pane_type != PaneType::StatusBar)
+                .map(|_| rect)
+        })
+        .expect("non-chat pane rect");
+    let mut garden_view = GardenView::new();
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: non_chat_rect.x + 1,
+        row: non_chat_rect.y + 1,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(!handle_dashboard_mouse_event(
+        click,
+        term_area,
+        tmp.path(),
+        &mut layout_engine,
+        &mut garden_view,
+        &mut app,
+        &shared_state,
+    ));
+    assert_eq!(
+        layout_engine.focused(),
+        focused_before,
+        "mouse click must not steal pane focus while Confirming is active"
+    );
+    assert!(!dispatch_tui_paste_event(
+        "injected paste",
+        tmp.path(),
+        false,
+        false,
+        false,
+        None,
+        true,
+        &mut app,
+        &shared_state,
+    ));
+    assert_eq!(app.input, "keep draft intact");
+
+    // 3. `Esc`, `'n'`, and `'N'` (without CONTROL/ALT) return `ConfirmModalOutcome::Cancel`.
+    for cancel_key in [
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
+    ] {
+        app.state = AppState::Confirming("Exit?".into());
+        assert_eq!(
+            classify_confirming_modal_key(&cancel_key, &mut quit_armed_at, &mut app),
+            Some(ConfirmModalOutcome::Cancel),
+            "expected Cancel for {cancel_key:?}"
+        );
+        assert_eq!(app.state, AppState::Chatting);
+        assert!(!app.should_quit);
+        assert_eq!(app.input, "keep draft intact");
+    }
+
+    // 4. `Enter`, `'y'`, `'Y'` (without CONTROL/ALT) and `Ctrl+C` return `ConfirmModalOutcome::ConfirmQuit`.
+    for confirm_key in [
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT),
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+    ] {
+        let mut confirm_app = App::new("qwen3.8-27b");
+        confirm_app.input = "keep draft intact".to_string();
+        confirm_app.state = AppState::Confirming("Exit?".into());
+        assert_eq!(
+            classify_confirming_modal_key(&confirm_key, &mut quit_armed_at, &mut confirm_app),
+            Some(ConfirmModalOutcome::ConfirmQuit),
+            "expected ConfirmQuit for {confirm_key:?}"
+        );
+        assert!(confirm_app.should_quit);
+        assert_eq!(confirm_app.input, "keep draft intact");
+    }
+}

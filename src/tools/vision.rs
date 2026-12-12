@@ -490,17 +490,189 @@ fn resolve_image_data_uri(args: &Value) -> Result<String> {
     }
 }
 
+fn contains_private_discovery_dir(path: &std::path::Path) -> bool {
+    crate::safety::source_context::path_contains_private_discovery_state(path)
+}
+
+fn reject_private_discovery_image_path(path: &str) -> Result<()> {
+    let raw = std::path::Path::new(path);
+    if contains_private_discovery_dir(raw) {
+        anyhow::bail!(
+            "Refusing to read image inside private discovery directory: {}",
+            path
+        );
+    }
+    let anchored = crate::tools::workspace_root::anchor(path);
+    let anchored_path = std::path::Path::new(&anchored);
+    if contains_private_discovery_dir(anchored_path) {
+        anyhow::bail!(
+            "Refusing to read image inside private discovery directory: {}",
+            path
+        );
+    }
+    if let Ok(canon) = std::fs::canonicalize(raw).or_else(|_| std::fs::canonicalize(anchored_path))
+    {
+        if contains_private_discovery_dir(&canon) {
+            anyhow::bail!(
+                "Refusing to read image inside private discovery directory: {}",
+                path
+            );
+        }
+    }
+    Ok(())
+}
+
+fn verify_image_descriptor_not_private(
+    real_path_res: std::io::Result<std::path::PathBuf>,
+    path: &str,
+) -> Result<std::path::PathBuf> {
+    let real_path = real_path_res
+        .with_context(|| format!("Failed to resolve real path for image descriptor: {}", path))?;
+    if contains_private_discovery_dir(&real_path) {
+        anyhow::bail!(
+            "Refusing to read image inside private discovery directory: {}",
+            path
+        );
+    }
+    Ok(real_path)
+}
+
+fn verify_session_screenshot_containment(
+    real_path_res: std::io::Result<std::path::PathBuf>,
+    canon_session_res: std::io::Result<std::path::PathBuf>,
+    path: &str,
+) -> Result<()> {
+    let real_path = verify_image_descriptor_not_private(real_path_res, path)?;
+    let canon_session = canon_session_res.with_context(|| {
+        format!(
+            "Failed to canonicalize session screenshot directory for: {}",
+            path
+        )
+    })?;
+    if !real_path.starts_with(&canon_session) || real_path.parent() != Some(canon_session.as_path())
+    {
+        anyhow::bail!(
+            "Session screenshot descriptor escaped session directory: {}",
+            path
+        );
+    }
+    Ok(())
+}
+
+fn open_image_nofollow(path: &str) -> Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .with_context(|| format!("Image file not found: {}", path))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("Image file not found: {}", path))?;
+        if !meta.is_file() {
+            anyhow::bail!("Image path is not a regular file: {}", path);
+        }
+        if meta.nlink() != 1 {
+            anyhow::bail!(
+                "Refusing to read image file with multiple hard links (nlink={}): {}",
+                meta.nlink(),
+                path
+            );
+        }
+        {
+            use std::os::unix::io::AsRawFd;
+            // Regular file confirmed: restore blocking mode before reading.
+            // SAFETY: plain fcntl flag get/set on a live descriptor.
+            unsafe {
+                let fd = file.as_raw_fd();
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags != -1 {
+                    libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+                }
+            }
+        }
+        file
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::mem::MaybeUninit;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .with_context(|| format!("Image file not found: {}", path))?;
+        let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        let ok = unsafe {
+            GetFileInformationByHandle(file.as_raw_handle() as HANDLE, info.as_mut_ptr())
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("Failed to inspect image handle: {}", path));
+        }
+        let info = unsafe { info.assume_init() };
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            anyhow::bail!("Refusing to read reparse-point image file: {}", path);
+        }
+        let meta = file
+            .metadata()
+            .with_context(|| format!("Image file not found: {}", path))?;
+        if !meta.is_file() {
+            anyhow::bail!("Image path is not a regular file: {}", path);
+        }
+        if info.nNumberOfLinks != 1 {
+            anyhow::bail!(
+                "Refusing to read image file with multiple hard links (nlink={}): {}",
+                info.nNumberOfLinks,
+                path
+            );
+        }
+        file
+    };
+    #[cfg(not(any(unix, windows)))]
+    {
+        anyhow::bail!(
+            "Cannot open image without following symlinks on this platform: {}",
+            path
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    {
+        verify_image_descriptor_not_private(
+            crate::safety::path_validator::fd_real_path(&file, std::path::Path::new(path)),
+            path,
+        )?;
+        Ok(file)
+    }
+}
+
 /// Validate a file path with tool path policy, open via `O_NONBLOCK | O_NOFOLLOW`
-/// descriptor check, enforce the 20MB size cap, and verify image magic bytes.
+/// descriptor check, enforce `nlink == 1` and the 20MB size cap, and verify image magic bytes.
 fn read_image_bytes_checked(path: &str, safety: &crate::config::SafetyConfig) -> Result<Vec<u8>> {
     if crate::tools::screen_capture::is_session_screenshot_path(path) {
-        let meta = std::fs::symlink_metadata(path)
-            .with_context(|| format!("Image file not found: {}", path))?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            anyhow::bail!("Session screenshot path is not a regular file: {}", path);
-        }
-        let file = std::fs::File::open(path)
-            .with_context(|| format!("Failed to open session screenshot: {}", path))?;
+        reject_private_discovery_image_path(path)?;
+        let file = open_image_nofollow(path)?;
+        #[cfg(any(unix, windows))]
+        verify_session_screenshot_containment(
+            crate::safety::path_validator::fd_real_path(&file, std::path::Path::new(path)),
+            std::fs::canonicalize(crate::tools::screen_capture::screenshot_session_dir()),
+            path,
+        )?;
+        #[cfg(not(any(unix, windows)))]
+        anyhow::bail!(
+            "Cannot verify session screenshot descriptor containment on this platform: {}",
+            path
+        );
         return read_checked_image_handle(file, path);
     }
     crate::tools::file::validate_tool_path(path, safety)?;
@@ -515,6 +687,42 @@ fn read_checked_image_handle(mut file: std::fs::File, path: &str) -> Result<Vec<
         .with_context(|| format!("Image file not found: {}", path))?;
     if !metadata.is_file() {
         anyhow::bail!("Image path is not a regular file: {}", path);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            anyhow::bail!(
+                "Refusing to read image file with multiple hard links (nlink={}): {}",
+                metadata.nlink(),
+                path
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::mem::MaybeUninit;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+
+        let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        let ok = unsafe {
+            GetFileInformationByHandle(file.as_raw_handle() as HANDLE, info.as_mut_ptr())
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("Failed to inspect image handle: {}", path));
+        }
+        let info = unsafe { info.assume_init() };
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks != 1 {
+            anyhow::bail!(
+                "Refusing to read reparse point or multiply-linked image file: {}",
+                path
+            );
+        }
     }
     if metadata.len() > MAX_IMAGE_SIZE {
         anyhow::bail!(
@@ -539,21 +747,11 @@ fn read_checked_image_handle(mut file: std::fs::File, path: &str) -> Result<Vec<
     Ok(bytes)
 }
 
-/// Read an image file, validate it, and return base64-encoded data.
+/// Read an image file, validate it (refusing private-discovery paths, symlinks,
+/// and multiply-linked files), and return base64-encoded data.
 pub fn encode_image_file(path: &str) -> Result<String> {
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(path)
-            .with_context(|| format!("Image file not found: {}", path))?
-    };
-    #[cfg(not(unix))]
-    let file =
-        std::fs::File::open(path).with_context(|| format!("Image file not found: {}", path))?;
-
+    reject_private_discovery_image_path(path)?;
+    let file = open_image_nofollow(path)?;
     let bytes = read_checked_image_handle(file, path)?;
     Ok(base64::engine::general_purpose::STANDARD.encode(&bytes))
 }

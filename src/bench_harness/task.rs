@@ -106,7 +106,7 @@ impl KeywordEvaluator {
     pub fn new(keywords: Vec<String>) -> Self {
         Self {
             keywords,
-            threshold: 0.5,
+            threshold: 1.0,
         }
     }
 
@@ -118,6 +118,19 @@ impl KeywordEvaluator {
 
 impl TaskEvaluator for KeywordEvaluator {
     fn evaluate(&self, response: &str) -> EvalResult {
+        if self.keywords.is_empty() {
+            return EvalResult {
+                score: 0.0,
+                passed: false,
+                details: vec![EvalDetail {
+                    criterion: "keywords".into(),
+                    score: 0.0,
+                    passed: false,
+                    message: "no keywords configured".into(),
+                }],
+            };
+        }
+
         let lower = response.to_lowercase();
         let mut details = Vec::new();
         let mut hits = 0;
@@ -139,15 +152,16 @@ impl TaskEvaluator for KeywordEvaluator {
             });
         }
 
-        let score = if self.keywords.is_empty() {
-            1.0
+        let score = hits as f64 / self.keywords.len() as f64;
+        let passed = if (self.threshold - 1.0).abs() <= f64::EPSILON {
+            hits == self.keywords.len()
         } else {
-            hits as f64 / self.keywords.len() as f64
+            score >= self.threshold
         };
 
         EvalResult {
             score,
-            passed: score >= self.threshold,
+            passed,
             details,
         }
     }

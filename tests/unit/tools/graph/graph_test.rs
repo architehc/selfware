@@ -1343,3 +1343,85 @@ async fn test_map_matches_qualified_test_fns_and_surfaces_unparsed_fn_truncation
     assert!(fn_names.contains(&"worker_unsafe_case"), "{fn_names:?}");
     assert!(fn_names.contains(&"worker_const_case"), "{fn_names:?}");
 }
+
+#[tokio::test]
+async fn git_probe_failure_and_non_utf8_graph_path_propagate_truncated_across_graph_envelopes() {
+    let clean = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(clean.path().join("src")).unwrap();
+    std::fs::write(clean.path().join("src/lib.rs"), "pub fn clean_item() {}\n").unwrap();
+    let clean_graph = crate::evolve::GraphBuilder::new(clean.path().join("src"))
+        .scan_src()
+        .expect("clean scan_src");
+    OntologyStore::new(clean.path().join(".selfware/evolve-graph.yaml"))
+        .save(&clean_graph)
+        .unwrap();
+
+    let clean_summary = GraphSummaryTool::new(clean.path().to_path_buf())
+        .execute(json!({"budget": 10000}))
+        .await
+        .unwrap();
+    assert_eq!(clean_summary["truncated"], false, "{clean_summary}");
+    assert!(clean_summary["dropped"]["git_probe_failed"].is_null());
+
+    let corrupt = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(corrupt.path().join("src")).unwrap();
+    std::fs::write(
+        corrupt.path().join("src/lib.rs"),
+        "pub fn unignored_item() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        corrupt.path().join(".git"),
+        "gitdir: /nonexistent/corrupt_git_probe_dir\n",
+    )
+    .unwrap();
+    if matches!(
+        crate::analysis::repo_inventory::probe_git_visible_files(corrupt.path()),
+        crate::analysis::repo_inventory::GitVisibleProbe::GitCommandFailed(_)
+    ) {
+        let corrupt_graph = crate::evolve::GraphBuilder::new(corrupt.path().join("src"))
+            .scan_src()
+            .expect("corrupt scan_src");
+        OntologyStore::new(corrupt.path().join(".selfware/evolve-graph.yaml"))
+            .save(&corrupt_graph)
+            .unwrap();
+
+        for out in [
+            GraphSummaryTool::new(corrupt.path().to_path_buf())
+                .execute(json!({"budget": 10000}))
+                .await
+                .unwrap(),
+            HotspotsTool::new(corrupt.path().to_path_buf())
+                .execute(json!({}))
+                .await
+                .unwrap(),
+            CyclesTool::new(corrupt.path().to_path_buf())
+                .execute(json!({}))
+                .await
+                .unwrap(),
+            DupsTool::new(corrupt.path().to_path_buf())
+                .execute(json!({}))
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(out["truncated"], true, "expected truncated=true: {out}");
+            assert_eq!(out["dropped"]["git_probe_failed"], true, "{out}");
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let index = crate::evolve::graph_cache::shared_graph_index(clean.path()).unwrap();
+        let bad_root = PathBuf::from(OsStr::from_bytes(b"/tmp/non_utf8_\xff_graph_root"));
+        let env = respond(&index, &bad_root, Map::new(), None, false, json!({}));
+        assert_eq!(env["truncated"], true, "{env}");
+        assert!(
+            env["graph_path"].is_null(),
+            "must omit lossy U+FFFD graph_path: {env}"
+        );
+        assert_eq!(env["dropped"]["invalid_utf8_graph_path"], true, "{env}");
+    }
+}

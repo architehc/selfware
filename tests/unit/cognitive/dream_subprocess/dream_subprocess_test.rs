@@ -693,3 +693,357 @@ async fn test_dream_gathers_all_sessions_parses_session_log_events_and_rejects_u
     assert!(ev_memories[1].content.contains("[context_compression]"));
     assert!(ev_memories[1].content.contains("micro_compact"));
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn test_orient_distinguishes_not_found_from_non_directory_and_permission_errors() {
+    let _g = crate::test_support::ExecGuard::hold();
+
+    // 1. Genuinely absent `.selfware` and `session_logs` (`NotFound`) remain benign empty trees.
+    let clean_project = tempdir().unwrap();
+    let missing_logs = clean_project.path().join("absent_session_logs");
+    let (empty_files, empty_errs) =
+        orient_phase_detailed(clean_project.path(), Some(&missing_logs), 0)
+            .await
+            .unwrap();
+    assert!(empty_files.is_empty());
+    assert!(empty_errs.is_empty(), "{empty_errs:?}");
+
+    // 2. A regular file occupying `.selfware` (even with `pending_sessions == 0`) records an
+    //    Orient error, withholds `success`, and keeps the dream clock unchanged.
+    let file_sw_project = tempdir().unwrap();
+    let file_sw_mem = tempdir().unwrap();
+    std::fs::write(file_sw_project.path().join(".selfware"), "not a directory").unwrap();
+
+    let dream_cfg = DreamConfig::new().with_base_dir(file_sw_mem.path());
+    let mut initial = DreamState::new();
+    initial.last_dream_timestamp = 77_000;
+    initial.sessions_since_last_dream = 0;
+    initial.dream_count = 3;
+    initial.save(&dream_cfg.state_path()).unwrap();
+
+    let res_sw_file = run_dream_consolidation(
+        file_sw_project.path(),
+        "file_sw_proj",
+        &AutoDreamConfig::default(),
+        &dream_cfg,
+    )
+    .await
+    .unwrap();
+    assert!(!res_sw_file.success, "{res_sw_file:?}");
+    assert!(
+        res_sw_file
+            .errors
+            .iter()
+            .any(|e| e.contains("Orient: expected directory")),
+        "{:?}",
+        res_sw_file.errors
+    );
+    let after_sw_file = DreamState::load(&dream_cfg.state_path()).unwrap();
+    assert_eq!(after_sw_file.last_dream_timestamp, 77_000);
+    assert_eq!(after_sw_file.dream_count, 3);
+
+    // 3. A regular file occupying `session_logs_dir` while `.selfware` has a valid session file
+    //    still withholds `success` and keeps `last_dream_timestamp` put.
+    let valid_sw_project = tempdir().unwrap();
+    let valid_sw_mem = tempdir().unwrap();
+    let sw_dir = valid_sw_project.path().join(".selfware");
+    std::fs::create_dir_all(&sw_dir).unwrap();
+    std::fs::write(
+        sw_dir.join("session_ok.md"),
+        "- [2026-07-10] Valid fact in .selfware\n",
+    )
+    .unwrap();
+    let non_dir_logs = valid_sw_mem.path().join("session_logs_is_a_file");
+    std::fs::write(&non_dir_logs, "regular file").unwrap();
+
+    let server = crate::testing::mock_api::MockLlmServer::builder()
+        .with_response("## Facts (consolidated)\n- [2026-07-10] Valid fact in .selfware\n")
+        .build()
+        .await;
+    let auto_cfg = AutoDreamConfig::default()
+        .with_endpoint(format!("{}/v1", server.url()))
+        .with_model("mock-dream-model");
+    let logs_file_cfg = DreamConfig::new()
+        .with_base_dir(valid_sw_mem.path())
+        .with_session_logs_dir(&non_dir_logs);
+    let mut st2 = DreamState::new();
+    st2.last_dream_timestamp = 88_000;
+    st2.sessions_since_last_dream = 1;
+    st2.dream_count = 4;
+    st2.save(&logs_file_cfg.state_path()).unwrap();
+
+    let res_logs_file = run_dream_consolidation(
+        valid_sw_project.path(),
+        "logs_file_proj",
+        &auto_cfg,
+        &logs_file_cfg,
+    )
+    .await
+    .unwrap();
+    server.stop().await;
+    assert!(!res_logs_file.success, "{res_logs_file:?}");
+    assert!(
+        res_logs_file
+            .errors
+            .iter()
+            .any(|e| e.contains("Orient: expected directory")),
+        "{:?}",
+        res_logs_file.errors
+    );
+    let after_logs_file = DreamState::load(&logs_file_cfg.state_path()).unwrap();
+    assert_eq!(after_logs_file.last_dream_timestamp, 88_000);
+    assert_eq!(after_logs_file.sessions_since_last_dream, 1);
+    assert_eq!(after_logs_file.dream_count, 4);
+
+    // 4. Non-NotFound `symlink_metadata` failure (e.g. PermissionDenied on parent of
+    //    `session_logs_dir`) records an Orient error instead of acting like `NotFound`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } != 0 {
+            let locked_parent = tempdir().unwrap();
+            let locked_logs = locked_parent.path().join("session_logs");
+            std::fs::create_dir_all(&locked_logs).unwrap();
+            std::fs::set_permissions(locked_parent.path(), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+
+            let (_, perm_errs) = orient_phase_detailed(clean_project.path(), Some(&locked_logs), 0)
+                .await
+                .unwrap();
+
+            std::fs::set_permissions(locked_parent.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+
+            assert!(
+                perm_errs
+                    .iter()
+                    .any(|e| e.contains("Orient: failed to inspect")),
+                "expected non-NotFound stat failure in orient_errors, got: {perm_errs:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_get_dream_status_distinguishes_not_found_from_corrupt_and_symlinked_state() {
+    let dir = tempdir().unwrap();
+
+    // 1. Genuine missing state directory / file reports `load_error: None` ("Never dreamed").
+    let absent_cfg = DreamConfig::new().with_base_dir(dir.path().join("absent_dream"));
+    let absent_status = get_dream_status(&absent_cfg).await;
+    assert!(absent_status.load_error.is_none());
+    assert!(absent_status.last_dream_timestamp.is_none());
+    assert_eq!(absent_status.dream_count, 0);
+    assert!(absent_status.summary_text().contains("Never dreamed"));
+    assert!(absent_status.to_json()["load_error"].is_null());
+
+    // 2. Corrupt `dream_state.json` surfaces `load_error` instead of "Never dreamed".
+    let corrupt_base = dir.path().join("corrupt_dream");
+    let corrupt_cfg = DreamConfig::new().with_base_dir(&corrupt_base);
+    std::fs::create_dir_all(corrupt_cfg.state_path()).unwrap();
+    let state_file = DreamState::state_file_path(&corrupt_cfg.state_path());
+    std::fs::write(&state_file, "{corrupt-dream-state").unwrap();
+
+    let corrupt_status = get_dream_status(&corrupt_cfg).await;
+    assert!(
+        corrupt_status.load_error.is_some(),
+        "corrupt dream_state.json must populate load_error"
+    );
+    assert!(
+        !corrupt_status.summary_text().contains("Never dreamed"),
+        "corrupt dream_state.json must not render as Never dreamed: {}",
+        corrupt_status.summary_text()
+    );
+    assert!(corrupt_status.to_json()["warning"].is_string());
+    assert!(
+        corrupt_status.hours_until_next > 0 || corrupt_status.sessions_until_next > 0,
+        "corrupt dream_state.json must not report 0/0 ready for next dream"
+    );
+
+    // 3. Dangling symlink at `dream_state.json` and symlinked state dir also surface `load_error`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::remove_file(&state_file).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing_dream_target.json"), &state_file)
+            .unwrap();
+        let symlink_status = get_dream_status(&corrupt_cfg).await;
+        assert!(symlink_status.load_error.is_some());
+
+        let linked_dir_base = dir.path().join("linked_dir_dream");
+        let real_target = dir.path().join("real_target_dir");
+        std::fs::create_dir_all(&real_target).unwrap();
+        let linked_cfg = DreamConfig::new().with_base_dir(&linked_dir_base);
+        std::os::unix::fs::symlink(&real_target, linked_cfg.state_path()).unwrap();
+        let linked_dir_status = get_dream_status(&linked_cfg).await;
+        assert!(linked_dir_status.load_error.is_some());
+
+        if unsafe { libc::geteuid() } != 0 {
+            let perm_base = dir.path().join("perm_dream");
+            let perm_cfg = DreamConfig::new().with_base_dir(&perm_base);
+            std::fs::create_dir_all(perm_cfg.state_path()).unwrap();
+            let perm_file = DreamState::state_file_path(&perm_cfg.state_path());
+            std::fs::write(&perm_file, "{}").unwrap();
+            std::fs::set_permissions(&perm_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let perm_status = get_dream_status(&perm_cfg).await;
+            std::fs::set_permissions(&perm_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(perm_status.load_error.is_some());
+        }
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn test_run_dream_consolidation_withholds_memory_write_when_dream_state_corrupt_or_symlink() {
+    let _g = crate::test_support::ExecGuard::hold();
+
+    // 1. Corrupt `dream_state.json` must fail closed BEFORE Phase 4 touches existing `MEMORY.md`.
+    let (project, memory_dir, auto_config, dream_config, server) =
+        dream_fixture("## Facts (consolidated)\n- [2026-07-02] Newly consolidated fact\n").await;
+
+    let mem_path = dream_config.memory_file_path("test_project");
+    std::fs::create_dir_all(mem_path.parent().unwrap()).unwrap();
+    let original_memory =
+        "# Project Memory\n\n## Facts (consolidated)\n- [2020-01-01] Durable memory must remain untouched\n";
+    std::fs::write(&mem_path, original_memory).unwrap();
+
+    let state_dir = dream_config.state_path();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let state_file = DreamState::state_file_path(&state_dir);
+    std::fs::write(&state_file, "{corrupt-dream-state-json").unwrap();
+
+    let corrupt_res =
+        run_dream_consolidation(project.path(), "test_project", &auto_config, &dream_config)
+            .await
+            .unwrap();
+    assert!(
+        !corrupt_res.success,
+        "corrupt dream_state.json must set success=false: {corrupt_res:?}"
+    );
+    assert_eq!(corrupt_res.memories_consolidated, 0);
+    assert_eq!(corrupt_res.memories_pruned, 0);
+    assert!(
+        !corrupt_res
+            .phases_completed
+            .contains(&DreamPhase::PruneAndIndex),
+        "PruneAndIndex must not execute when dream_state.json cannot load"
+    );
+    assert!(
+        corrupt_res
+            .errors
+            .iter()
+            .any(|e| e.starts_with("State load:")),
+        "expected State load error, got: {:?}",
+        corrupt_res.errors
+    );
+    assert_eq!(
+        std::fs::read_to_string(&mem_path).unwrap(),
+        original_memory,
+        "MEMORY.md must be byte-for-byte untouched when dream_state.json is corrupt"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&state_file).unwrap(),
+        "{corrupt-dream-state-json",
+        "corrupt dream_state.json must remain untouched"
+    );
+    server.stop().await;
+    let _ = memory_dir;
+
+    // 2. Dangling symlink, live symlink, and chmod 000 `dream_state.json` also skip creating/updating `MEMORY.md`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (project2, _memory_dir2, auto_config2, dream_config2, server2) =
+            dream_fixture("## Facts (consolidated)\n- [2026-07-02] Fact A\n").await;
+        let mem_path2 = dream_config2.memory_file_path("symlink_proj");
+        let state_dir2 = dream_config2.state_path();
+        std::fs::create_dir_all(&state_dir2).unwrap();
+        let state_file2 = DreamState::state_file_path(&state_dir2);
+
+        // Dangling symlink at dream_state.json
+        std::os::unix::fs::symlink(
+            project2.path().join("missing_dream_state.json"),
+            &state_file2,
+        )
+        .unwrap();
+        let dangling_res = run_dream_consolidation(
+            project2.path(),
+            "symlink_proj",
+            &auto_config2,
+            &dream_config2,
+        )
+        .await
+        .unwrap();
+        assert!(!dangling_res.success);
+        assert!(dangling_res
+            .errors
+            .iter()
+            .any(|e| e.starts_with("State load:")));
+        assert!(
+            !mem_path2.exists(),
+            "MEMORY.md must not be created when dream_state.json is a dangling symlink"
+        );
+
+        // Live symlink at dream_state.json
+        let real_state = project2.path().join("real_state.json");
+        std::fs::write(&real_state, "{}").unwrap();
+        std::fs::remove_file(&state_file2).unwrap();
+        std::os::unix::fs::symlink(&real_state, &state_file2).unwrap();
+        let server3 = crate::testing::mock_api::MockLlmServer::builder()
+            .with_response("## Facts (consolidated)\n- [2026-07-02] Fact B\n")
+            .build()
+            .await;
+        let auto_config3 = AutoDreamConfig::default()
+            .with_endpoint(format!("{}/v1", server3.url()))
+            .with_model("mock-dream-model");
+        let live_res = run_dream_consolidation(
+            project2.path(),
+            "symlink_proj",
+            &auto_config3,
+            &dream_config2,
+        )
+        .await
+        .unwrap();
+        assert!(!live_res.success);
+        assert!(live_res.errors.iter().any(|e| e.starts_with("State load:")));
+        assert!(
+            !mem_path2.exists(),
+            "MEMORY.md must not be created when dream_state.json is a live symlink"
+        );
+
+        // Unreadable chmod 000 regular dream_state.json
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::remove_file(&state_file2).unwrap();
+            std::fs::write(&state_file2, "{}").unwrap();
+            std::fs::set_permissions(&state_file2, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let server4 = crate::testing::mock_api::MockLlmServer::builder()
+                .with_response("## Facts (consolidated)\n- [2026-07-02] Fact C\n")
+                .build()
+                .await;
+            let auto_config4 = AutoDreamConfig::default()
+                .with_endpoint(format!("{}/v1", server4.url()))
+                .with_model("mock-dream-model");
+            let perm_res = run_dream_consolidation(
+                project2.path(),
+                "symlink_proj",
+                &auto_config4,
+                &dream_config2,
+            )
+            .await
+            .unwrap();
+            std::fs::set_permissions(&state_file2, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(!perm_res.success);
+            assert!(perm_res.errors.iter().any(|e| e.starts_with("State load:")));
+            assert!(
+                !mem_path2.exists(),
+                "MEMORY.md must not be created when dream_state.json is unreadable"
+            );
+            server4.stop().await;
+        }
+        server2.stop().await;
+        server3.stop().await;
+    }
+}

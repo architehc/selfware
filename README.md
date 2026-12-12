@@ -1,10 +1,16 @@
-# Selfware
+<p align="center">
+  <img src="assets/logo/selfware-seal.png" alt="Selfware Wax Seal Logo (selfware.design)" width="172" />
+</p>
 
-[![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-pink?logo=github)](https://github.com/sponsors/architehc)
-[![Crates.io](https://img.shields.io/crates/v/selfware.svg)](https://crates.io/crates/selfware)
-[![CI](https://github.com/architehc/selfware/actions/workflows/ci.yml/badge.svg)](https://github.com/architehc/selfware/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![codecov](https://codecov.io/gh/architehc/selfware/branch/main/graph/badge.svg)](https://codecov.io/gh/architehc/selfware)
+<h1 align="center">Selfware</h1>
+
+<p align="center">
+  <a href="https://github.com/sponsors/architehc"><img src="https://img.shields.io/badge/Sponsor-%E2%9D%A4-pink?logo=github" alt="Sponsor" /></a>
+  <a href="https://crates.io/crates/selfware"><img src="https://img.shields.io/crates/v/selfware.svg" alt="Crates.io" /></a>
+  <a href="https://github.com/architehc/selfware/actions/workflows/ci.yml"><img src="https://github.com/architehc/selfware/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
+  <a href="https://codecov.io/gh/architehc/selfware"><img src="https://codecov.io/gh/architehc/selfware/branch/main/graph/badge.svg" alt="codecov" /></a>
+</p>
 
 ```
        /\___/\

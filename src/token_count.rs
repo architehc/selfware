@@ -8,10 +8,10 @@
 //! The cache is capped at a fixed size and cleared entirely when full
 //! (simple eviction that avoids the overhead of an LRU bookkeeping structure).
 
-use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::RwLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, RwLock};
 use tiktoken_rs::{cl100k_base, CoreBPE};
 use tokenizers::Tokenizer;
 use tracing::{debug, warn};
@@ -132,7 +132,7 @@ pub fn set_configured_model(model: &str) {
     };
     if changed {
         clear_all_token_caches();
-        if let Some(active) = Lazy::get(&TOKENIZER) {
+        if let Some(active) = TOKENIZER.get() {
             active.reset_retry_cooldown();
             active.refresh_if_needed();
         }
@@ -174,6 +174,51 @@ struct ActiveTokenizer {
     state: RwLock<ActiveTokenizerSlot>,
 }
 
+fn hf_hub_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("HF_HUB_CACHE").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(hf_home) = std::env::var_os("HF_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(hf_home).join("hub"));
+    }
+    dirs::home_dir().map(|home| home.join(".cache").join("huggingface").join("hub"))
+}
+
+fn hf_repo_cache_dir(repo: &str) -> Option<PathBuf> {
+    if repo.is_empty() || repo.contains('\0') || repo.contains('\\') || repo.contains("..") {
+        return None;
+    }
+    let root = hf_hub_cache_dir()?;
+    Some(root.join(format!("models--{}", repo.replace('/', "--"))))
+}
+
+fn is_safe_snapshot_rev(rev: &str) -> bool {
+    !rev.is_empty() && !rev.contains('/') && !rev.contains('\\') && rev != "." && rev != ".."
+}
+
+fn cached_hf_tokenizer_path(repo: &str) -> Option<PathBuf> {
+    let repo_dir = hf_repo_cache_dir(repo)?;
+    if let Ok(raw_rev) = std::fs::read_to_string(repo_dir.join("refs").join("main")) {
+        let rev = raw_rev.trim();
+        if is_safe_snapshot_rev(rev) {
+            let candidate = repo_dir.join("snapshots").join(rev).join("tokenizer.json");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let snapshots_dir = repo_dir.join("snapshots");
+    if let Ok(entries) = std::fs::read_dir(snapshots_dir) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("tokenizer.json");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn hf_tokenizer_cached_or_mocked(repo: &str) -> bool {
     #[cfg(test)]
     if TEST_ISOLATED_CTX.with(|cell| {
@@ -183,10 +228,7 @@ fn hf_tokenizer_cached_or_mocked(repo: &str) -> bool {
     }) {
         return true;
     }
-    hf_hub::Cache::from_env()
-        .repo(hf_hub::Repo::model(repo.to_string()))
-        .get("tokenizer.json")
-        .is_some()
+    cached_hf_tokenizer_path(repo).is_some()
 }
 
 impl ActiveTokenizer {
@@ -299,19 +341,51 @@ impl ActiveTokenizer {
 // cl100k_base, and finally to a heuristic. ActiveTokenizer uses a read lock in
 // the steady state and transparently rebuilds when `set_configured_model` or
 // `SELFWARE_MODEL` switches the target HF tokenizer repo after first use.
-static TOKENIZER: Lazy<ActiveTokenizer> = Lazy::new(ActiveTokenizer::new);
+static TOKENIZER: OnceLock<ActiveTokenizer> = OnceLock::new();
+
+fn tokenizer() -> &'static ActiveTokenizer {
+    TOKENIZER.get_or_init(ActiveTokenizer::new)
+}
+
+#[cfg(test)]
+trait ActiveTokenizerLockExt {
+    fn count(&self, content: &str) -> usize;
+    fn active_repo(&self) -> Option<&'static str>;
+}
+
+#[cfg(test)]
+impl ActiveTokenizerLockExt for OnceLock<ActiveTokenizer> {
+    fn count(&self, content: &str) -> usize {
+        self.get_or_init(ActiveTokenizer::new).count(content)
+    }
+
+    fn active_repo(&self) -> Option<&'static str> {
+        self.get_or_init(ActiveTokenizer::new).active_repo()
+    }
+}
 
 type TokenCacheKey = (TokenizerBackendKey, u64, usize);
 type ToolTokenCacheEntry = (String, String, String, usize);
 /// Thread-safe cache mapping `(backend_key, content_hash, byte_len)` -> `(raw_tokens, calibrated_tokens)`.
-static TOKEN_CACHE: Lazy<RwLock<HashMap<TokenCacheKey, (usize, usize)>>> =
-    Lazy::new(|| RwLock::new(HashMap::with_capacity(MAX_CACHE_ENTRIES)));
-static TOOL_TOKEN_CACHE: Lazy<
-    std::sync::Mutex<HashMap<(TokenizerBackendKey, u64), ToolTokenCacheEntry>>,
-> = Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
-static RAW_TOOL_TOKEN_CACHE: Lazy<
-    std::sync::Mutex<HashMap<(TokenizerBackendKey, u64), ToolTokenCacheEntry>>,
-> = Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+static TOKEN_CACHE: OnceLock<RwLock<HashMap<TokenCacheKey, (usize, usize)>>> = OnceLock::new();
+static TOOL_TOKEN_CACHE: OnceLock<Mutex<HashMap<(TokenizerBackendKey, u64), ToolTokenCacheEntry>>> =
+    OnceLock::new();
+static RAW_TOOL_TOKEN_CACHE: OnceLock<
+    Mutex<HashMap<(TokenizerBackendKey, u64), ToolTokenCacheEntry>>,
+> = OnceLock::new();
+
+fn token_cache() -> &'static RwLock<HashMap<TokenCacheKey, (usize, usize)>> {
+    TOKEN_CACHE.get_or_init(|| RwLock::new(HashMap::with_capacity(MAX_CACHE_ENTRIES)))
+}
+
+fn tool_token_cache() -> &'static Mutex<HashMap<(TokenizerBackendKey, u64), ToolTokenCacheEntry>> {
+    TOOL_TOKEN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn raw_tool_token_cache() -> &'static Mutex<HashMap<(TokenizerBackendKey, u64), ToolTokenCacheEntry>>
+{
+    RAW_TOOL_TOKEN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn clear_all_token_caches() {
     #[cfg(test)]
@@ -324,17 +398,17 @@ fn clear_all_token_caches() {
     }) {
         return;
     }
-    if let Some(cache_lock) = Lazy::get(&TOKEN_CACHE) {
+    if let Some(cache_lock) = TOKEN_CACHE.get() {
         if let Ok(mut cache) = cache_lock.write() {
             cache.clear();
         }
     }
-    if let Some(tool_lock) = Lazy::get(&TOOL_TOKEN_CACHE) {
+    if let Some(tool_lock) = TOOL_TOKEN_CACHE.get() {
         if let Ok(mut cache) = tool_lock.lock() {
             cache.clear();
         }
     }
-    if let Some(raw_tool_lock) = Lazy::get(&RAW_TOOL_TOKEN_CACHE) {
+    if let Some(raw_tool_lock) = RAW_TOOL_TOKEN_CACHE.get() {
         if let Ok(mut cache) = raw_tool_lock.lock() {
             cache.clear();
         }
@@ -358,24 +432,97 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-static CL100K_FALLBACK: Lazy<Option<std::sync::Arc<CoreBPE>>> = Lazy::new(|| match cl100k_base() {
-    Ok(bpe) => Some(std::sync::Arc::new(bpe)),
-    Err(e) => {
-        warn!(
-            "Failed to initialize tiktoken cl100k_base: {}. \
-             Using heuristic token estimate.",
-            e
-        );
-        None
-    }
-});
+static CL100K_FALLBACK: OnceLock<Option<std::sync::Arc<CoreBPE>>> = OnceLock::new();
 
-/// Fetch (once, then from the HF cache) and load `repo`'s `tokenizer.json`.
-///
-/// `Tokenizer::from_pretrained` goes through hf-hub with its terminal
-/// progress bar on, so the first REPL start drew an unexplained
-/// "tokenizer.json [████] 6.71 MiB" bar over the welcome screen (UX field
-/// test, 0.9.2). Same download and cache, without the bar.
+fn cl100k_fallback() -> Option<&'static std::sync::Arc<CoreBPE>> {
+    CL100K_FALLBACK
+        .get_or_init(|| match cl100k_base() {
+            Ok(bpe) => Some(std::sync::Arc::new(bpe)),
+            Err(e) => {
+                warn!(
+                    "Failed to initialize tiktoken cl100k_base: {}. \
+                     Using heuristic token estimate.",
+                    e
+                );
+                None
+            }
+        })
+        .as_ref()
+}
+
+fn env_flag_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false)
+}
+
+fn fetch_hf_tokenizer_bytes_blocking(url: &str, token: Option<&str>) -> Result<Vec<u8>, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut req = client.get(url);
+    if let Some(tok) = token {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req.send().map_err(|e| e.to_string())?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {status} fetching HF tokenizer from {url}"));
+    }
+    let bytes = resp.bytes().map_err(|e| e.to_string())?;
+    Ok(bytes.to_vec())
+}
+
+fn write_atomic_best_effort(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let Some(parent) = target.parent() else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(parent)?;
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}"));
+    std::fs::write(&tmp_path, bytes)?;
+    if let Err(err) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn cache_hf_tokenizer_bytes_best_effort(repo: &str, bytes: &[u8]) {
+    let Some(repo_dir) = hf_repo_cache_dir(repo) else {
+        return;
+    };
+    let snapshot_file = repo_dir
+        .join("snapshots")
+        .join("main")
+        .join("tokenizer.json");
+    if write_atomic_best_effort(&snapshot_file, bytes).is_ok() {
+        let ref_file = repo_dir.join("refs").join("main");
+        let keep_existing_ref = std::fs::read_to_string(&ref_file)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|rev| is_safe_snapshot_rev(rev))
+            .is_some_and(|rev| {
+                repo_dir
+                    .join("snapshots")
+                    .join(rev)
+                    .join("tokenizer.json")
+                    .is_file()
+            });
+        if !keep_existing_ref {
+            let _ = write_atomic_best_effort(&ref_file, b"main");
+        }
+    }
+}
+
+/// Fetch (once, then from the local HF cache) and load `repo`'s `tokenizer.json`
+/// quietly without drawing any terminal progress bar over the welcome screen.
 fn load_hf_tokenizer_quietly(repo: &str) -> Result<Tokenizer, String> {
     #[cfg(test)]
     {
@@ -388,31 +535,40 @@ fn load_hf_tokenizer_quietly(repo: &str) -> Result<Tokenizer, String> {
             return loader(repo);
         }
     }
-    let cache = hf_hub::Cache::from_env();
-    if let Some(cached_path) = cache
-        .repo(hf_hub::Repo::model(repo.to_string()))
-        .get("tokenizer.json")
-    {
+    if let Some(cached_path) = cached_hf_tokenizer_path(repo) {
         return Tokenizer::from_file(cached_path).map_err(|e| e.to_string());
     }
-    let offline = std::env::var("HF_HUB_OFFLINE")
-        .or_else(|_| std::env::var("SELFWARE_OFFLINE"))
-        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
-        .unwrap_or(false);
-    if offline {
+    if env_flag_truthy("HF_HUB_OFFLINE") || env_flag_truthy("SELFWARE_OFFLINE") {
         return Err(format!(
             "HF tokenizer '{repo}' not in local cache and offline mode is enabled"
         ));
     }
-    let api = hf_hub::api::sync::ApiBuilder::from_env()
-        .with_progress(false)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let path = api
-        .model(repo.to_string())
-        .get("tokenizer.json")
-        .map_err(|e| e.to_string())?;
-    Tokenizer::from_file(path).map_err(|e| e.to_string())
+    let endpoint = std::env::var("HF_ENDPOINT")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://huggingface.co".to_string());
+    let url = format!("{endpoint}/{repo}/resolve/main/tokenizer.json");
+    let token = std::env::var("HF_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            std::env::var("HUGGING_FACE_HUB_TOKEN")
+                .ok()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+        });
+    let bytes = if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(move || fetch_hf_tokenizer_bytes_blocking(&url, token.as_deref()))
+            .join()
+            .map_err(|_| "HF tokenizer download thread panicked".to_string())??
+    } else {
+        fetch_hf_tokenizer_bytes_blocking(&url, token.as_deref())?
+    };
+    let tokenizer = Tokenizer::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    cache_hf_tokenizer_bytes_best_effort(repo, &bytes);
+    Ok(tokenizer)
 }
 
 enum TokenizerState {
@@ -469,7 +625,7 @@ impl TokenizerState {
         }
 
         // Generic fallback: shared tiktoken cl100k_base singleton
-        match CL100K_FALLBACK.as_ref() {
+        match cl100k_fallback() {
             Some(bpe) => {
                 debug!("Using tiktoken cl100k_base tokenizer as fallback");
                 TokenizerState::Tiktoken(std::sync::Arc::clone(bpe))
@@ -581,7 +737,7 @@ pub fn estimate_messages_tokens(messages: &[crate::api::types::Message]) -> usiz
 /// Estimate the token count of tool definitions sent via native function calling.
 /// vLLM/OpenAI count these as input tokens, so they must be included in budget calculations.
 pub fn estimate_tool_definitions_tokens(tools: &[crate::api::types::ToolDefinition]) -> usize {
-    let (backend_key, _) = TOKENIZER.current_backend_and_state();
+    let (backend_key, _) = tokenizer().current_backend_and_state();
     let mut total = 0;
     for tool in tools {
         let schema_str = serde_json::to_string(&tool.function.parameters).unwrap_or_default();
@@ -591,7 +747,7 @@ pub fn estimate_tool_definitions_tokens(tools: &[crate::api::types::ToolDefiniti
         schema_str.hash(&mut hasher);
         let key = (backend_key, hasher.finish());
 
-        if let Ok(cache) = TOOL_TOKEN_CACHE.lock() {
+        if let Ok(cache) = tool_token_cache().lock() {
             if let Some((n, d, s, cached)) = cache.get(&key) {
                 if n == &tool.function.name && d == &tool.function.description && s == &schema_str {
                     total += *cached;
@@ -605,7 +761,7 @@ pub fn estimate_tool_definitions_tokens(tools: &[crate::api::types::ToolDefiniti
             + estimate_tokens(&tool.function.name)
             + estimate_tokens(&tool.function.description)
             + estimate_tokens(&schema_str);
-        if let Ok(mut cache) = TOOL_TOKEN_CACHE.lock() {
+        if let Ok(mut cache) = tool_token_cache().lock() {
             if cache.len() >= 1024 {
                 cache.clear();
             }
@@ -656,12 +812,12 @@ fn cached_raw_and_calibrated_tokens(content: &str) -> (usize, usize) {
             return pair;
         }
     }
-    let (backend_key, state) = TOKENIZER.current_backend_and_state();
+    let (backend_key, state) = tokenizer().current_backend_and_state();
     let hash = hash_content(content);
     let len = content.len();
     let key = (backend_key, hash, len);
 
-    if let Ok(cache) = TOKEN_CACHE.read() {
+    if let Ok(cache) = token_cache().read() {
         if let Some(&pair) = cache.get(&key) {
             return pair;
         }
@@ -671,7 +827,7 @@ fn cached_raw_and_calibrated_tokens(content: &str) -> (usize, usize) {
     let calibrated = apply_code_calibration(raw, content);
     let pair = (raw, calibrated);
 
-    if let Ok(mut cache) = TOKEN_CACHE.write() {
+    if let Ok(mut cache) = token_cache().write() {
         if cache.len() >= MAX_CACHE_ENTRIES {
             cache.clear();
         }
@@ -719,7 +875,7 @@ pub fn estimate_raw_messages_tokens(messages: &[crate::api::types::Message]) -> 
 
 /// Estimate uncalibrated raw BPE tokens across tool definitions.
 pub fn estimate_raw_tool_definitions_tokens(tools: &[crate::api::types::ToolDefinition]) -> usize {
-    let (backend_key, _) = TOKENIZER.current_backend_and_state();
+    let (backend_key, _) = tokenizer().current_backend_and_state();
     let mut total = 0;
     for tool in tools {
         let schema_str = serde_json::to_string(&tool.function.parameters).unwrap_or_default();
@@ -729,7 +885,7 @@ pub fn estimate_raw_tool_definitions_tokens(tools: &[crate::api::types::ToolDefi
         schema_str.hash(&mut hasher);
         let key = (backend_key, hasher.finish());
 
-        if let Ok(cache) = RAW_TOOL_TOKEN_CACHE.lock() {
+        if let Ok(cache) = raw_tool_token_cache().lock() {
             if let Some((n, d, s, cached)) = cache.get(&key) {
                 if n == &tool.function.name && d == &tool.function.description && s == &schema_str {
                     total += *cached;
@@ -742,7 +898,7 @@ pub fn estimate_raw_tool_definitions_tokens(tools: &[crate::api::types::ToolDefi
             + estimate_raw_content_tokens(&tool.function.name).max(1)
             + estimate_raw_content_tokens(&tool.function.description).max(1)
             + estimate_raw_content_tokens(&schema_str).max(1);
-        if let Ok(mut cache) = RAW_TOOL_TOKEN_CACHE.lock() {
+        if let Ok(mut cache) = raw_tool_token_cache().lock() {
             if cache.len() >= 1024 {
                 cache.clear();
             }

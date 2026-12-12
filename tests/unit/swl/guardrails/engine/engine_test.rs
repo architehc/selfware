@@ -733,3 +733,155 @@ fn test_args_args_field_resolves_only_from_tool_input_never_workflow_state() {
         .evaluate_inline_expression("args.args.confirm == true", &valid_tool_arg)
         .is_pass());
 }
+
+#[tokio::test]
+async fn test_map_or_and_sibling_combinators_propagate_closure_errors_and_block() {
+    use crate::swl::guardrails::GuardrailEnforcer;
+
+    let engine = GuardrailEngine::new();
+    let ctx = GuardrailContext::new()
+        .with_state("n", 2)
+        .with_state("label", "release");
+
+    // 1. Closure body evaluation errors (e.g. comparing number to non-numeric string,
+    // invalid regex, or unresolvable expression) MUST return EvaluationResult::Error
+    // instead of falling back to a truthy raw expression string.
+    for bad_expr in [
+        r#"state.n.map_or(false, |n| n < "3")"#,
+        r#"state.n.map_or_else(|| false, |n| n < "3")"#,
+        r#"state.n.map(|n| n < "3")"#,
+        r#"state.n.and_then(|n| n < "3")"#,
+        r#"state.n.is_some_and(|n| n < "3")"#,
+        r#"state.n.filter(|n| n < "3")"#,
+        r#"state.label.map_or(false, |s| s.matches("[unclosed"))"#,
+        r#"state.n.map_or(false, |n| n.unknown_combinator(1 + 2))"#,
+        r#"(state.n < "3") != false"#,
+    ] {
+        let res = engine.evaluate_inline_internal(bad_expr, &ctx, &HashMap::new());
+        assert!(
+            matches!(res, InternalEval::Error(_)),
+            "expression '{bad_expr}' must return InternalEval::Error, got: {res:?}"
+        );
+        let pub_res = engine.evaluate_inline_expression(bad_expr, &ctx);
+        assert!(
+            pub_res.is_error(),
+            "expression '{bad_expr}' must propagate EvaluationResult::Error, got: {pub_res:?}"
+        );
+    }
+
+    // 2. Rust `let` bindings wrapping an errored combinator or invalid RHS must also propagate Error.
+    for bad_rust in [
+        r#"let ok = state.n.map_or(false, |n| n < "3"); true"#,
+        r#"let ok = state.n.and_then(|n| n < "3"); true"#,
+        r#"let ok = foo(1) / bar(2); ok"#,
+    ] {
+        let res = engine.evaluate_rust_code(bad_rust, &ctx);
+        assert!(
+            res.is_error(),
+            "Rust block '{bad_rust}' must propagate Error, got: {res:?}"
+        );
+    }
+
+    // 3. A Block guardrail using `state.n.map_or(false, |n| n < "3")` must actually block.
+    let enforcer = GuardrailEnforcer::new();
+    let def = GuardrailDef {
+        name: "numeric_bound".to_string(),
+        guardrail_type: GuardrailType::PreTool,
+        condition: Condition::Inline(r#"state.n.map_or(false, |n| n < "3")"#.to_string()),
+        on_violation: ViolationAction::Block,
+        description: None,
+        severity: None,
+        tags: Vec::new(),
+    };
+    let summary = enforcer.check_single(&def, &ctx).await;
+    assert!(
+        summary.should_block(),
+        "Block guardrail must block when map_or closure errors: {summary:?}"
+    );
+
+    // 4. Valid value-producing and boolean-producing combinator closures continue to resolve cleanly.
+    assert!(engine
+        .evaluate_inline_expression("state.n.map_or(false, |n| n < 3)", &ctx)
+        .is_pass());
+    assert!(engine
+        .evaluate_inline_expression("state.n.is_some_and(|n| n == 2)", &ctx)
+        .is_pass());
+    assert!(engine
+        .evaluate_inline_expression("state.label.map_or(0, |s| s.len()) == 7", &ctx)
+        .is_pass());
+    assert!(engine
+        .evaluate_inline_expression("state.n.unwrap_or_else(|| 0) < 3", &GuardrailContext::new())
+        .is_fail());
+}
+
+#[tokio::test]
+async fn test_resolve_operand_checked_rejects_arithmetic_indexing_and_malformed_quotes_fail_closed()
+{
+    use crate::swl::guardrails::GuardrailEnforcer;
+
+    let engine = GuardrailEngine::new();
+    let ctx = GuardrailContext::new()
+        .with_state("n", 2)
+        .with_state("m", 1)
+        .with_state("items", serde_json::json!(["secret", "public"]))
+        .with_state("name", "release");
+
+    // Arithmetic (`n + 1`), array indexing (`xs[0]`), and unclosed quotes (`"2`, `'secret`)
+    // in equality/inequality operands must return EvaluationResult::Error (fail-closed)
+    // instead of falling back to raw expression strings that make `!=` falsely Pass.
+    for bad_expr in [
+        r#"state.n.map_or(false, |n| n + 1 != 3)"#,
+        r#"state.items.map_or(false, |xs| xs[0] != "secret")"#,
+        r#"state.n.map_or(false, |n| n != "2)"#,
+        r#"state.n != "2"#,
+        r#"state.name != 'release"#,
+        r#"state.n + 1 != 3"#,
+        r#"state.items[0] != "secret""#,
+        r#"!state.items.map_or(false, |xs| xs[0] == "secret")"#,
+    ] {
+        let internal = engine.evaluate_inline_internal(bad_expr, &ctx, &HashMap::new());
+        assert!(
+            matches!(internal, InternalEval::Error(_)),
+            "expression '{bad_expr}' must return InternalEval::Error, got: {internal:?}"
+        );
+        let res = engine.evaluate_inline_expression(bad_expr, &ctx);
+        assert!(
+            res.is_error(),
+            "expression '{bad_expr}' must evaluate to EvaluationResult::Error, got: {res:?}"
+        );
+
+        let enforcer = GuardrailEnforcer::new();
+        let def = GuardrailDef {
+            name: "fail_closed_operand_check".to_string(),
+            guardrail_type: GuardrailType::PreTool,
+            condition: Condition::Inline(bad_expr.to_string()),
+            on_violation: ViolationAction::Block,
+            description: None,
+            severity: None,
+            tags: Vec::new(),
+        };
+        let summary = enforcer.check_single(&def, &ctx).await;
+        assert!(
+            summary.should_block(),
+            "Block guardrail '{bad_expr}' must fail closed and block, got: {summary:?}"
+        );
+    }
+
+    // Numeric `+` in Rust `let` bindings must also error rather than concatenating digits.
+    let bad_rust_add = engine.evaluate_rust_code("let total = state.n + state.m; total != 3", &ctx);
+    assert!(
+        bad_rust_add.is_error(),
+        "numeric `+` in Rust `let` must return Error rather than string-concatenating, got: {bad_rust_add:?}"
+    );
+
+    // Valid quoted literals, numbers, booleans, null, and parenthesized variable lookups keep working.
+    assert!(engine
+        .evaluate_inline_expression(r#"state.name == "release""#, &ctx)
+        .is_pass());
+    assert!(engine
+        .evaluate_inline_expression("(state.n) == 2", &ctx)
+        .is_pass());
+    assert!(engine
+        .evaluate_inline_expression("state.missing == null", &ctx)
+        .is_pass());
+}

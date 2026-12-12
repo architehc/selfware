@@ -640,6 +640,15 @@ fn escape_confirmation_enter_quits_while_second_escape_cancels() {
     assert_eq!(app.on_enter(), None);
     assert!(app.should_quit);
     assert_eq!(app.state, AppState::Chatting);
+
+    // Confirming with a non-empty input buffer MUST still confirm exit (`should_quit = true`)
+    // and return `None` instead of submitting `app.input`!
+    let mut app2 = App::new("qwen3.8-27b");
+    app2.input = "/analyze src/main.rs".to_string();
+    app2.state = AppState::Confirming("Press Enter to exit, Esc to cancel".into());
+    assert_eq!(app2.on_enter(), None);
+    assert!(app2.should_quit);
+    assert_eq!(app2.input, "/analyze src/main.rs");
 }
 
 #[test]

@@ -7,14 +7,13 @@
 // Feature-gated module
 
 use chrono::{DateTime, Utc};
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::RwLock;
+use std::sync::{LazyLock, Mutex, RwLock};
 
 /// YOLO mode configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,9 +152,9 @@ impl YoloConfig {
     /// Uses regex word-boundary matching with whitespace normalization to prevent
     /// bypass via extra whitespace, backslash escapes, or other trivial variations.
     pub fn is_forbidden(&self, operation: &str) -> bool {
-        static FORBIDDEN_RE_CACHE: std::sync::LazyLock<
-            parking_lot::Mutex<std::collections::HashMap<String, Option<Regex>>>,
-        > = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+        static FORBIDDEN_RE_CACHE: LazyLock<
+            Mutex<std::collections::HashMap<String, Option<Regex>>>,
+        > = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
         let normalized = normalize_input(operation);
         let decoded_forms: Vec<String> =
@@ -171,7 +170,7 @@ impl YoloConfig {
                 }
                 Err(_) => Vec::new(),
             };
-        let mut cache = FORBIDDEN_RE_CACHE.lock();
+        let mut cache = FORBIDDEN_RE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         self.forbidden_operations.iter().any(|f| {
             cache
                 .entry(f.clone())
@@ -312,7 +311,7 @@ impl YoloConfig {
 /// Collapses multiple whitespace characters into a single space and trims
 /// leading/trailing whitespace. This prevents bypass via extra spacing.
 fn normalize_input(input: &str) -> String {
-    static WS_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s+").unwrap());
+    static WS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
     WS_RE.replace_all(input.trim(), " ").to_lowercase()
 }
 
@@ -373,7 +372,7 @@ pub struct AuditEntry {
     pub duration_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuditResult {
     Success,
     Failed(String),
@@ -387,6 +386,7 @@ pub struct YoloManager {
     allow_destructive_shell: AtomicBool,
     allow_sandbox_destructive: AtomicBool,
     operation_count: AtomicUsize,
+    reserved_operations: AtomicUsize,
     start_time: RwLock<Option<std::time::Instant>>,
     audit_log: RwLock<Vec<AuditEntry>>,
 }
@@ -403,6 +403,7 @@ impl YoloManager {
             allow_destructive_shell: AtomicBool::new(allow_destructive_shell),
             allow_sandbox_destructive: AtomicBool::new(allow_sandbox_destructive),
             operation_count: AtomicUsize::new(0),
+            reserved_operations: AtomicUsize::new(0),
             start_time: RwLock::new(if enabled {
                 Some(std::time::Instant::now())
             } else {
@@ -439,10 +440,12 @@ impl YoloManager {
             return false;
         }
 
-        // Check operation limit
-        if self.config.max_operations > 0
-            && self.operation_count.load(Ordering::SeqCst) >= self.config.max_operations
-        {
+        // Check operation limit (committed + in-flight reserved auto-approvals)
+        let committed_plus_reserved = self
+            .operation_count
+            .load(Ordering::SeqCst)
+            .saturating_add(self.reserved_operations.load(Ordering::SeqCst));
+        if self.config.max_operations > 0 && committed_plus_reserved >= self.config.max_operations {
             return false;
         }
 
@@ -468,6 +471,7 @@ impl YoloManager {
             *start = Some(std::time::Instant::now());
         }
         self.operation_count.store(0, Ordering::SeqCst);
+        self.reserved_operations.store(0, Ordering::SeqCst);
     }
 
     /// Disable YOLO mode
@@ -724,6 +728,44 @@ impl YoloManager {
         }
 
         YoloDecision::AutoApprove
+    }
+
+    /// Reserve an operation slot at auto-approval time so `max_operations` is
+    /// respected across concurrent batch validations without prematurely writing
+    /// `AuditResult::Success` before the tool has executed (`G3-4`).
+    pub fn reserve_operation(&self) {
+        self.reserved_operations.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Release a previously reserved operation slot when the tool never ran
+    /// (e.g. skipped by a `PreToolUse` hook or cancelled before execution).
+    pub fn release_reserved_operation(&self) {
+        let _ = self
+            .reserved_operations
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+    }
+
+    /// Commit a reserved auto-approved operation with its real post-execution
+    /// `AuditResult` and `duration_ms`.
+    pub fn complete_reserved_operation(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        result: AuditResult,
+        duration_ms: u64,
+    ) {
+        self.release_reserved_operation();
+        self.record_operation(tool_name, args, true, result, duration_ms);
+    }
+
+    /// Return a snapshot of recorded audit entries.
+    pub fn audit_entries(&self) -> Vec<AuditEntry> {
+        self.audit_log
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Record an operation in the audit log
@@ -1239,7 +1281,7 @@ fn volume_host_path_is_dangerous(
 ///
 /// Each pattern uses word-boundary matching and flexible whitespace to prevent
 /// bypass via extra spacing, backslash insertion, or other trivial variations.
-static DESTRUCTIVE_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
+static DESTRUCTIVE_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     let patterns = [
         "rm -rf",
         "rm -r",
@@ -1290,7 +1332,7 @@ fn is_destructive_command(cmd: &str) -> bool {
     DESTRUCTIVE_PATTERNS.iter().any(|re| re.is_match(&dequoted))
 }
 
-static FORCE_GIT_PUSH_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
+static FORCE_GIT_PUSH_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         "git push -f",
         "git push --force",
@@ -1934,3 +1976,52 @@ static AUDIT_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 #[path = "../../tests/unit/safety/yolo/yolo_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod g3_4_reserved_audit_tests {
+    use super::*;
+
+    #[test]
+    fn reserved_operations_enforce_max_operations_and_commit_actual_outcome_and_duration() {
+        let mut config = YoloConfig::fully_autonomous();
+        config.max_operations = 2;
+        let manager = YoloManager::new(config);
+
+        assert!(manager.is_active());
+        manager.reserve_operation();
+        assert!(manager.is_active());
+        assert_eq!(manager.audit_summary().total_operations, 0);
+
+        manager.reserve_operation();
+        assert!(
+            !manager.is_active(),
+            "in-flight reserved auto-approvals must count toward max_operations"
+        );
+
+        manager.complete_reserved_operation(
+            "shell_exec",
+            &serde_json::json!({"command": "exit 1"}),
+            AuditResult::Failed("exit_code=1".to_string()),
+            42,
+        );
+        manager.complete_reserved_operation(
+            "file_read",
+            &serde_json::json!({"path": "Cargo.toml"}),
+            AuditResult::Success,
+            15,
+        );
+
+        let summary = manager.audit_summary();
+        assert_eq!(summary.total_operations, 2);
+        assert_eq!(summary.success, 1);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.total_duration_ms, 57);
+        let entries = manager.audit_entries();
+        assert_eq!(
+            entries[0].result,
+            AuditResult::Failed("exit_code=1".to_string())
+        );
+        assert_eq!(entries[0].duration_ms, 42);
+        assert!(entries[0].auto_approved);
+    }
+}

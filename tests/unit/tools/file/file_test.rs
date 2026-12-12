@@ -2580,3 +2580,471 @@ async fn test_file_read_rejects_private_discovery_and_hard_links_while_allowing_
         "file_read must refuse regular files with nlink != 1"
     );
 }
+
+#[tokio::test]
+#[cfg(unix)]
+async fn read_to_string_capped_and_patch_apply_refuse_hard_links() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path().canonicalize().unwrap();
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&root)
+        .status()
+        .unwrap();
+
+    let single = root.join("single.rs");
+    fs::write(&single, "fn ok() {}\n").unwrap();
+    assert_eq!(
+        read_to_string_capped(&single, MAX_SOURCE_READ_SIZE).unwrap(),
+        "fn ok() {}\n"
+    );
+    assert_eq!(
+        read_to_string_capped_async(&single, MAX_SOURCE_READ_SIZE)
+            .await
+            .unwrap(),
+        "fn ok() {}\n"
+    );
+
+    let outside = TempDir::new().unwrap();
+    let secret = outside.path().join("secret.rs");
+    fs::write(&secret, "fn secret() {}\n").unwrap();
+    let linked = root.join("linked.rs");
+    fs::hard_link(&secret, &linked).unwrap();
+
+    let sync_err = read_to_string_capped(&linked, MAX_SOURCE_READ_SIZE)
+        .expect_err("read_to_string_capped must refuse nlink != 1");
+    assert!(
+        sync_err.to_string().contains("multiple hard links"),
+        "unexpected sync error: {sync_err}"
+    );
+
+    let async_err = read_to_string_capped_async(&linked, MAX_SOURCE_READ_SIZE)
+        .await
+        .expect_err("read_to_string_capped_async must refuse nlink != 1");
+    assert!(
+        async_err.to_string().contains("multiple hard links"),
+        "unexpected async error: {async_err}"
+    );
+
+    let opened = fs::File::open(&linked).unwrap();
+    let handle_err = read_handle_to_string_capped(opened, MAX_SOURCE_READ_SIZE)
+        .expect_err("read_handle_to_string_capped must refuse nlink != 1");
+    assert!(
+        handle_err.to_string().contains("multiple hard links"),
+        "unexpected handle error: {handle_err}"
+    );
+
+    // patch_apply must fail closed when targeting or copying from a hard-linked file.
+    let cfg = restricted_safety_config(&root);
+    let edit_diff =
+        "--- a/linked.rs\n+++ b/linked.rs\n@@ -1 +1 @@\n-fn secret() {}\n+fn leaked() {}\n";
+    let patch_err = crate::tools::workspace_root::scope(
+        crate::tools::workspace_root::WorkspaceRoot::fixed(&root),
+        crate::tools::patch_apply::PatchApply::with_safety_config(cfg.clone())
+            .execute(serde_json::json!({"diff": edit_diff, "allow_3way": false})),
+    )
+    .await
+    .expect_err("patch_apply must refuse patching a hard-linked file");
+    assert!(
+        patch_err.to_string().contains("multiple hard links"),
+        "unexpected patch_apply error: {patch_err}"
+    );
+    assert_eq!(fs::read_to_string(&secret).unwrap(), "fn secret() {}\n");
+
+    let copy_diff = "diff --git a/linked.rs b/copied.rs\nsimilarity index 100%\ncopy from linked.rs\ncopy to copied.rs\n";
+    let copy_err = crate::tools::workspace_root::scope(
+        crate::tools::workspace_root::WorkspaceRoot::fixed(&root),
+        crate::tools::patch_apply::PatchApply::with_safety_config(cfg)
+            .execute(serde_json::json!({"diff": copy_diff, "allow_3way": false})),
+    )
+    .await
+    .expect_err("patch_apply must refuse copying from a hard-linked file");
+    assert!(
+        copy_err.to_string().contains("multiple hard links"),
+        "unexpected patch_apply copy error: {copy_err}"
+    );
+    assert!(!root.join("copied.rs").exists());
+}
+
+#[tokio::test]
+async fn partial_file_read_preserves_stale_snapshot_and_file_write_records_snapshot() {
+    let temp_dir = TempDir::new().unwrap();
+    let file_path = temp_dir.path().join("partial_snapshot.rs");
+    fs::write(
+        &file_path,
+        "pub fn one() {}\npub fn two() {}\npub fn three() {}\npub fn four() {}\n",
+    )
+    .unwrap();
+    let p = file_path.to_str().unwrap();
+
+    let read_tool = FileRead::with_safety_config(permissive_safety_config());
+    let edit_tool = FileEdit::with_safety_config(permissive_safety_config());
+    let write_tool = FileWrite::with_safety_config(permissive_safety_config());
+
+    // 1. Whole-file read records baseline snapshot.
+    read_tool
+        .execute(serde_json::json!({ "path": p }))
+        .await
+        .unwrap();
+    assert_eq!(is_file_stale(p), Some(false));
+
+    // 2. External modification on line 4 marks the file stale.
+    fs::write(
+        &file_path,
+        "pub fn one() {}\npub fn two() {}\npub fn three() {}\npub fn four_ext() {}\n",
+    )
+    .unwrap();
+    assert_eq!(is_file_stale(p), Some(true));
+
+    // 3. Partial `line_range` reads (`[1, 2]` with `has_more` and `[2, 4]` omitting line 1)
+    //    must NEVER refresh FILE_SNAPSHOTS to the full on-disk bytes.
+    let head_slice = read_tool
+        .execute(serde_json::json!({ "path": p, "line_range": [1, 2] }))
+        .await
+        .unwrap();
+    assert_eq!(head_slice["has_more"], true);
+    assert_eq!(head_slice["truncated"], true);
+    assert_eq!(is_file_stale(p), Some(true));
+
+    let tail_slice = read_tool
+        .execute(serde_json::json!({ "path": p, "line_range": [2, 4] }))
+        .await
+        .unwrap();
+    assert_eq!(tail_slice["truncated"], true);
+    assert_eq!(is_file_stale(p), Some(true));
+
+    let stale_edit = edit_tool
+        .execute(serde_json::json!({
+            "path": p,
+            "old_str": "pub fn one() {}",
+            "new_str": "pub fn one_edited() {}"
+        }))
+        .await
+        .expect_err("FileEdit must still fail with FileStale after partial line_range reads");
+    assert!(
+        stale_edit.to_string().contains("changed on disk"),
+        "{stale_edit}"
+    );
+
+    // 4. Full-file ranged read `[1, 4]` (`!has_more && !was_truncated`) refreshes the snapshot.
+    let full_ranged = read_tool
+        .execute(serde_json::json!({ "path": p, "line_range": [1, 4] }))
+        .await
+        .unwrap();
+    assert_eq!(full_ranged["truncated"], false);
+    assert_eq!(is_file_stale(p), Some(false));
+
+    // 5. `file_write` records the written content snapshot so external / shell edits afterwards
+    //    are detected by `is_file_stale`.
+    let written_path = temp_dir.path().join("written_tracked.rs");
+    let wp = written_path.to_str().unwrap();
+    write_tool
+        .execute(serde_json::json!({
+            "path": wp,
+            "content": "pub fn written_v1() {}\n"
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        is_file_stale(wp),
+        Some(false),
+        "file_write must record snapshot matching written bytes"
+    );
+
+    // Simulate external / shell_exec modification to the written file.
+    fs::write(&written_path, "pub fn written_external_clobber() {}\n").unwrap();
+    assert_eq!(
+        is_file_stale(wp),
+        Some(true),
+        "external modification after file_write must mark file stale"
+    );
+
+    let clobber_err = write_tool
+        .execute(serde_json::json!({
+            "path": wp,
+            "content": "pub fn written_v2() {}\n"
+        }))
+        .await
+        .expect_err("file_write after external modification must reject with FileStale");
+    assert!(
+        clobber_err.to_string().contains("changed on disk"),
+        "{clobber_err}"
+    );
+}
+
+#[tokio::test]
+async fn open_regular_single_link_nofollow_and_bytes_reader_refuse_symlinks_dirs_and_hardlinks() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+
+    let single = root.join("ok.bin");
+    fs::write(&single, b"\x89PNGsingle").unwrap();
+    assert_eq!(
+        read_regular_single_link_bytes_capped(&single, 64).unwrap(),
+        b"\x89PNGsingle"
+    );
+    assert!(
+        read_regular_single_link_bytes_capped(&single, 4)
+            .unwrap_err()
+            .downcast_ref::<ToolError>()
+            .is_some_and(|e| matches!(e, ToolError::FileTooLarge { .. })),
+        "oversized file must return ToolError::FileTooLarge"
+    );
+
+    let missing = root.join("missing.txt");
+    let missing_err = read_to_string_capped(&missing, 64).unwrap_err();
+    assert!(
+        missing_err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        "missing file must preserve ErrorKind::NotFound: {missing_err}"
+    );
+
+    let subdir = root.join("subdir");
+    fs::create_dir(&subdir).unwrap();
+    assert!(open_regular_single_link_nofollow(&subdir).is_err());
+    assert!(read_to_string_capped(&subdir, 64).is_err());
+
+    let target = root.join("target.txt");
+    fs::write(&target, "secret target\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        let sym = root.join("sym.txt");
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+        assert!(
+            open_regular_single_link_nofollow(&sym).is_err(),
+            "Unix symlink must be refused without following"
+        );
+        assert!(read_to_string_capped(&sym, 64).is_err());
+        assert!(read_to_string_capped_async(&sym, 64).await.is_err());
+        assert!(read_regular_single_link_bytes_capped(&sym, 64).is_err());
+
+        let hard = root.join("hard.txt");
+        fs::hard_link(&target, &hard).unwrap();
+        assert!(open_regular_single_link_nofollow(&hard).is_err());
+        assert!(read_regular_single_link_bytes_capped(&hard, 64).is_err());
+    }
+
+    #[cfg(windows)]
+    {
+        let hard = root.join("hard.txt");
+        fs::hard_link(&target, &hard).unwrap();
+        assert!(open_regular_single_link_nofollow(&hard).is_err());
+        assert!(read_regular_single_link_bytes_capped(&hard, 64).is_err());
+
+        let sym = root.join("sym.txt");
+        if std::os::windows::fs::symlink_file(&target, &sym).is_ok() {
+            assert!(
+                open_regular_single_link_nofollow(&sym).is_err(),
+                "Windows reparse point must be refused without following"
+            );
+            assert!(read_to_string_capped(&sym, 64).is_err());
+            assert!(read_to_string_capped_async(&sym, 64).await.is_err());
+            assert!(read_regular_single_link_bytes_capped(&sym, 64).is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn read_to_string_capped_refuses_intermediate_directory_symlinks_in_workspace_and_tempdir() {
+    let temp_dir = TempDir::new().unwrap();
+    let ws = temp_dir.path().join("workspace");
+    let outside = temp_dir.path().join("outside");
+    fs::create_dir_all(ws.join("real_sub")).unwrap();
+    fs::create_dir_all(ws.join(".selfware")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let legit_file = ws.join("real_sub/package.json");
+    fs::write(&legit_file, "{\"name\":\"legit\"}\n").unwrap();
+    let legit_private = ws.join(".selfware/rsi_state.json");
+    fs::write(&legit_private, "{\"cycle\":1}\n").unwrap();
+    let outside_pkg = outside.join("package.json");
+    fs::write(&outside_pkg, "{\"name\":\"secret-outside\"}\n").unwrap();
+
+    // 1. Normal single-link regular files read cleanly both outside and inside `workspace_root`.
+    assert_eq!(
+        read_to_string_capped(&legit_file, 1024).unwrap(),
+        "{\"name\":\"legit\"}\n"
+    );
+    assert_eq!(
+        read_to_string_capped_async(&legit_file, 1024)
+            .await
+            .unwrap(),
+        "{\"name\":\"legit\"}\n"
+    );
+    let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(&ws);
+    let (scoped_legit, scoped_priv) = crate::tools::workspace_root::scope(ws_root.clone(), async {
+        let a = read_to_string_capped_async(&legit_file, 1024)
+            .await
+            .unwrap();
+        let b = read_to_string_capped_async(&legit_private, 1024)
+            .await
+            .unwrap();
+        (a, b)
+    })
+    .await;
+    assert_eq!(scoped_legit, "{\"name\":\"legit\"}\n");
+    assert_eq!(scoped_priv, "{\"cycle\":1}\n");
+
+    // 2. Intermediate directory symlink (`sub -> outside` and `pub_alias -> .selfware`)
+    //    must fail closed even though the leaf `package.json` / `rsi_state.json` has `nlink == 1`.
+    #[cfg(unix)]
+    {
+        let ws_sym_sub = ws.join("swapped_sub");
+        std::os::unix::fs::symlink(&outside, &ws_sym_sub).unwrap();
+        let swapped_pkg = ws_sym_sub.join("package.json");
+
+        // Outside-workspace temp path traversal through intermediate symlink:
+        assert!(open_regular_single_link_nofollow(&swapped_pkg).is_err());
+        assert!(read_regular_single_link_bytes_capped(&swapped_pkg, 1024).is_err());
+        assert!(read_to_string_capped(&swapped_pkg, 1024).is_err());
+        assert!(read_to_string_capped_async(&swapped_pkg, 1024)
+            .await
+            .is_err());
+
+        // Inside-workspace traversal through intermediate symlink (both external and private):
+        let ws_priv_alias = ws.join("public_alias");
+        std::os::unix::fs::symlink(ws.join(".selfware"), &ws_priv_alias).unwrap();
+        let hopped_priv = ws_priv_alias.join("rsi_state.json");
+        crate::tools::workspace_root::scope(ws_root, async {
+            assert!(
+                read_to_string_capped(&swapped_pkg, 1024).is_err(),
+                "intermediate symlink escaping workspace must be refused"
+            );
+            assert!(
+                read_to_string_capped_async(&swapped_pkg, 1024)
+                    .await
+                    .is_err(),
+                "async capped read must refuse intermediate symlink escaping workspace"
+            );
+            assert!(
+                read_to_string_capped(&hopped_priv, 1024).is_err(),
+                "intermediate symlink hopping into private discovery state must be refused"
+            );
+            assert!(
+                read_to_string_capped_async(&hopped_priv, 1024)
+                    .await
+                    .is_err(),
+                "async capped read must refuse intermediate symlink hopping into private state"
+            );
+        })
+        .await;
+    }
+
+    #[cfg(windows)]
+    {
+        let ws_sym_sub = ws.join("swapped_sub");
+        if std::os::windows::fs::symlink_dir(&outside, &ws_sym_sub).is_ok() {
+            let swapped_pkg = ws_sym_sub.join("package.json");
+            assert!(read_to_string_capped(&swapped_pkg, 1024).is_err());
+            assert!(read_to_string_capped_async(&swapped_pkg, 1024)
+                .await
+                .is_err());
+        }
+    }
+}
+
+#[test]
+fn portable_batch_writer_rolls_back_readable_and_absent_without_deleting_unreadable_preimages() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+
+    // 1. Readable existing file + absent new file + existing directory failure:
+    //    readable file restores to `"original\n"`, newly created file is removed,
+    //    and directory remains untouched.
+    let good = root.join("good.txt");
+    fs::write(&good, "original\n").unwrap();
+    let brand_new = root.join("brand_new.txt");
+    let dir_target = root.join("a_directory");
+    fs::create_dir(&dir_target).unwrap();
+
+    let err = write_all_portable_blocking_with_cap(
+        &[
+            (good.clone(), "modified\n".to_string()),
+            (brand_new.clone(), "created\n".to_string()),
+            (dir_target.clone(), "fail".to_string()),
+        ],
+        MAX_READ_SIZE,
+    )
+    .expect_err("persist over a directory must fail and roll back");
+    assert!(err.to_string().contains("rolled back"), "unexpected: {err}");
+    assert_eq!(fs::read_to_string(&good).unwrap(), "original\n");
+    assert!(
+        !brand_new.exists(),
+        "genuinely absent pre-batch file must be removed on rollback"
+    );
+    assert!(dir_target.is_dir());
+
+    // 2. Existing hard-linked target (`nlink == 2`): pre-image snapshot fails closed
+    //    BEFORE mutating or deleting the existing file.
+    let anchor = root.join("anchor.txt");
+    fs::write(&anchor, "precious hardlinked data\n").unwrap();
+    let hardlinked = root.join("hardlinked.txt");
+    fs::hard_link(&anchor, &hardlinked).unwrap();
+
+    let hard_err = write_all_portable_blocking_with_cap(
+        &[
+            (hardlinked.clone(), "clobber\n".to_string()),
+            (dir_target.clone(), "fail".to_string()),
+        ],
+        MAX_READ_SIZE,
+    )
+    .expect_err("hard-linked existing target must abort pre-image capture");
+    assert!(
+        hard_err.to_string().contains("pre-image"),
+        "unexpected error: {hard_err}"
+    );
+    assert!(
+        hardlinked.exists(),
+        "existing hard-linked file must NOT be deleted when pre-image capture fails"
+    );
+    assert_eq!(
+        fs::read_to_string(&hardlinked).unwrap(),
+        "precious hardlinked data\n"
+    );
+
+    // 3. Existing oversized target (`size > pre_image_limit`): pre-image snapshot
+    //    aborts before persisting or deleting the existing file.
+    let oversized = root.join("oversized.txt");
+    fs::write(&oversized, "0123456789abcdef0123456789abcdef").unwrap();
+    let over_err = write_all_portable_blocking_with_cap(
+        &[
+            (oversized.clone(), "tiny\n".to_string()),
+            (dir_target.clone(), "fail".to_string()),
+        ],
+        8,
+    )
+    .expect_err("oversized existing target must abort pre-image capture");
+    assert!(over_err.to_string().contains("pre-image"), "{over_err}");
+    assert!(
+        oversized.exists(),
+        "existing oversized file must NOT be deleted"
+    );
+    assert_eq!(
+        fs::read_to_string(&oversized).unwrap(),
+        "0123456789abcdef0123456789abcdef"
+    );
+
+    // 4. Existing symlink target (Unix): pre-image snapshot aborts without unlinking it.
+    #[cfg(unix)]
+    {
+        let sym_target = root.join("sym_target.txt");
+        fs::write(&sym_target, "keep symlink\n").unwrap();
+        let sym = root.join("existing_sym.txt");
+        std::os::unix::fs::symlink(&sym_target, &sym).unwrap();
+        assert!(write_all_portable_blocking_with_cap(
+            &[
+                (sym.clone(), "replace\n".to_string()),
+                (dir_target.clone(), "fail".to_string()),
+            ],
+            MAX_READ_SIZE,
+        )
+        .is_err());
+        assert!(
+            fs::symlink_metadata(&sym).unwrap().file_type().is_symlink(),
+            "existing symlink must NOT be deleted"
+        );
+        assert_eq!(fs::read_to_string(&sym_target).unwrap(), "keep symlink\n");
+    }
+}

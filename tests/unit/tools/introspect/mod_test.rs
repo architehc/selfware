@@ -721,6 +721,11 @@ fn introspection_source_walk_rejects_a_root_below_private_state() {
     let walked = walk::source_files(&root, None, MAX_WALK_DEPTH).unwrap();
 
     assert!(walked.files.is_empty());
+    assert!(walked.truncated, "private root must report walk truncation");
+    assert!(
+        walked.files_skipped > 0,
+        "private root must count skipped root"
+    );
 }
 
 #[cfg(unix)]
@@ -755,7 +760,14 @@ async fn introspection_omits_discovered_hard_link_content_but_reads_an_exact_fil
         "{}",
         broad.content
     );
+    assert!(
+        broad.truncated,
+        "broad walk skipping hard link must set truncated=true: {broad:?}"
+    );
+    assert_eq!(broad.coverage.files_skipped, 1);
 
+    // R2-6: exact-file reads also refuse multiply-linked regular files (`nlink != 1`),
+    // never exposing outside hard-linked secret bytes and reporting truncation honestly.
     let exact_tool = CodeIntrospect::with_safety_config(config);
     let exact = introspect(
         &exact_tool,
@@ -763,10 +775,15 @@ async fn introspection_omits_discovered_hard_link_content_but_reads_an_exact_fil
     )
     .await;
     assert!(
-        exact.content.contains("hard_link_secret_symbol"),
-        "{}",
+        !exact.content.contains("hard_link_secret_symbol"),
+        "exact introspect must refuse hard-linked secret: {}",
         exact.content
     );
+    assert!(
+        exact.truncated,
+        "refused exact hard-linked file must report truncated=true: {exact:?}"
+    );
+    assert_eq!(exact.coverage.files_unreadable, 1);
 
     let query = CodeQuery::with_safety_config(scoped_config(
         format!("{}/**", root.path().to_string_lossy()),
@@ -788,6 +805,9 @@ async fn introspection_omits_discovered_hard_link_content_but_reads_an_exact_fil
         !broad_rendered.contains("hard_link_secret_symbol"),
         "{broad_rendered}"
     );
+    assert_eq!(broad_query["truncated"], true, "{broad_query}");
+    assert_eq!(broad_query["files_skipped"], 1, "{broad_query}");
+
     let exact_query = CodeQuery::with_safety_config(scoped_config(
         format!("{}/**", root.path().to_string_lossy()),
         vec![],
@@ -801,9 +821,11 @@ async fn introspection_omits_discovered_hard_link_content_but_reads_an_exact_fil
         .unwrap();
     let exact_rendered = serde_json::to_string(&exact_out["results"]).unwrap();
     assert!(
-        exact_rendered.contains("hard_link_secret_symbol"),
-        "{exact_rendered}"
+        !exact_rendered.contains("hard_link_secret_symbol"),
+        "exact code_query must refuse hard-linked secret: {exact_rendered}"
     );
+    assert_eq!(exact_out["truncated"], true, "{exact_out}");
+    assert_eq!(exact_out["files_unreadable"], 1, "{exact_out}");
 }
 
 #[cfg(unix)]
@@ -1307,4 +1329,139 @@ async fn test_code_query_propagates_parser_partial_to_truncated_and_emits_enum_k
         results.iter().any(|r| r["name"] == "handle_nested"),
         "nested-generic function must be indexed: {results:?}"
     );
+}
+
+#[tokio::test]
+async fn test_introspect_and_query_report_unextracted_languages_partial_and_extract_ts_classes_and_inline_attrs(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_file(root, "pkg/service.go", "package pkg\nfunc Serve() {}\n");
+    let config = scoped_config(format!("{}/**", root.to_string_lossy()), vec![]);
+
+    let go_introspect = introspect(
+        &CodeIntrospect::with_safety_config(config.clone()),
+        json!({"target": root.join("pkg").to_string_lossy(), "max_tokens": 8000}),
+    )
+    .await;
+    assert!(
+        go_introspect.truncated,
+        "non-empty Go source without a symbol extractor must report truncated=true: {go_introspect:?}"
+    );
+
+    let go_query = CodeQuery::with_safety_config(config.clone())
+        .execute(json!({
+            "query": "Serve",
+            "scope": root.join("pkg").to_string_lossy()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(go_query["partial_parse_files"], 1, "{go_query}");
+    assert_eq!(go_query["truncated"], true, "{go_query}");
+
+    write_file(
+        root,
+        "web/widget.tsx",
+        "export abstract class BaseWidget {}\nexport default class PrimaryWidget extends BaseWidget {}\n",
+    );
+    write_file(
+        root,
+        "rs/hot.rs",
+        "#[inline] pub fn hot_entry() -> usize { 1 }\n#[derive(Debug)] pub struct HotState;\n",
+    );
+
+    let web_introspect = introspect(
+        &CodeIntrospect::with_safety_config(config.clone()),
+        json!({"target": root.join("web").to_string_lossy(), "max_tokens": 8000}),
+    )
+    .await;
+    assert!(!web_introspect.truncated, "{web_introspect:?}");
+    assert!(web_introspect.content.contains("BaseWidget"));
+    assert!(web_introspect.content.contains("PrimaryWidget"));
+
+    let rs_introspect = introspect(
+        &CodeIntrospect::with_safety_config(config),
+        json!({"target": root.join("rs").to_string_lossy(), "max_tokens": 8000}),
+    )
+    .await;
+    assert!(!rs_introspect.truncated, "{rs_introspect:?}");
+    assert!(rs_introspect.content.contains("hot_entry"));
+    assert!(rs_introspect.content.contains("HotState"));
+}
+
+#[cfg(unix)]
+#[test]
+fn introspection_walk_flags_non_utf8_git_and_walked_paths_without_lossy_matching() {
+    use std::ffi::OsStr;
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+
+    // 1. Direct walked-path filter never matches U+FFFD lossy strings against git sets.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bad_path = root.join("src").join(OsStr::from_bytes(b"bad\xff.rs"));
+    let mut synthetic_walk = walk::SourceWalk {
+        files: vec![root.join("src/ok.rs"), bad_path],
+        ..Default::default()
+    };
+    let mut visible = std::collections::HashSet::new();
+    visible.insert("src/ok.rs".to_string());
+    visible.insert("src/bad\u{fffd}.rs".to_string());
+    walk::apply_git_visible_filter(
+        &mut synthetic_walk,
+        root,
+        crate::analysis::repo_inventory::GitVisibleProbe::Visible {
+            files: visible,
+            invalid_utf8_paths: vec![],
+        },
+        false,
+    );
+    assert!(synthetic_walk.truncated);
+    assert_eq!(synthetic_walk.files_skipped, 1);
+    assert_eq!(synthetic_walk.files, vec![root.join("src/ok.rs")]);
+
+    // 2. Real git index with non-UTF-8 path sets SourceWalk.truncated and files_skipped.
+    let git_ok = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !git_ok {
+        return;
+    }
+    write_file(root, "src/lib.rs", "pub fn clean_walk() {}\n");
+    let hash_out = std::process::Command::new("git")
+        .args(["hash-object", "-w", "src/lib.rs"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    if !hash_out.status.success() {
+        return;
+    }
+    let blob = String::from_utf8(hash_out.stdout).unwrap();
+    let blob = blob.trim();
+    let mut child = std::process::Command::new("git")
+        .args(["update-index", "-z", "--index-info"])
+        .current_dir(root)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin
+            .write_all(format!("100644 {blob} 0\t").as_bytes())
+            .unwrap();
+        stdin.write_all(b"src/bad_\xff.rs\0").unwrap();
+    }
+    if !child.wait().unwrap().success() {
+        return;
+    }
+
+    let walked = walk::source_files(root, None, MAX_WALK_DEPTH).unwrap();
+    assert!(walked.truncated, "non-UTF-8 git path must set truncated");
+    assert!(
+        walked.files_skipped >= 1,
+        "non-UTF-8 git path must increment files_skipped"
+    );
+    assert!(walked.files.iter().all(|p| p.to_str().is_some()));
 }

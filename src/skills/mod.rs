@@ -142,31 +142,57 @@ impl AdmissionLedger {
     /// `dir` must exist; it is canonicalized so the record is bound to the real
     /// directory, not to a symlink or a relative spelling of it.
     pub fn ledger_path(dir: &Path) -> Result<PathBuf, String> {
+        Self::ledger_path_and_base_with_home(dir, None).map(|(path, _)| path)
+    }
+
+    fn ledger_path_and_base_with_home(
+        dir: &Path,
+        home_override: Option<&Path>,
+    ) -> Result<(PathBuf, PathBuf), String> {
         let canonical = std::fs::canonicalize(dir)
             .map_err(|e| format!("Cannot resolve skills directory {}: {e}", dir.display()))?;
-        if Self::is_user_global_dir(&canonical) {
-            return Ok(canonical.join(Self::FILE_NAME));
+        if home_override.is_none() && Self::is_user_global_dir(&canonical) {
+            return Ok((canonical.join(Self::FILE_NAME), canonical));
         }
-        #[cfg(test)]
-        let home = {
-            static TEST_ADMISSIONS_HOME: std::sync::LazyLock<tempfile::TempDir> =
-                std::sync::LazyLock::new(|| tempfile::tempdir().expect("test admissions home"));
-            Some(TEST_ADMISSIONS_HOME.path().to_path_buf())
+        let home = match home_override {
+            Some(h) => Some(h.to_path_buf()),
+            None => {
+                #[cfg(test)]
+                {
+                    static TEST_ADMISSIONS_HOME: std::sync::LazyLock<tempfile::TempDir> =
+                        std::sync::LazyLock::new(|| {
+                            tempfile::tempdir().expect("test admissions home")
+                        });
+                    Some(TEST_ADMISSIONS_HOME.path().to_path_buf())
+                }
+                #[cfg(not(test))]
+                {
+                    dirs::home_dir()
+                }
+            }
         };
-        #[cfg(not(test))]
-        let home = dirs::home_dir();
         let home = home.ok_or_else(|| {
             "Cannot resolve home directory for the skill admission ledger".to_string()
         })?;
+        SkillRegistry::reject_symlink_dir_components(&home)?;
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&home)
+            .map_err(|e| format!("Invalid home directory {}: {e}", home.display()))?;
+        let canonical_home = std::fs::canonicalize(&home)
+            .map_err(|e| format!("Cannot resolve home directory {}: {e}", home.display()))?;
         let key = format!(
             "{:x}",
             sha2::Sha256::digest(canonical.to_string_lossy().as_bytes())
         );
-        Ok(home
+        let ledger_path = home
             .join(".selfware")
             .join(Self::ADMISSIONS_DIR)
-            .join(key)
-            .join(Self::FILE_NAME))
+            .join(&key)
+            .join(Self::FILE_NAME);
+        let expected_canonical_dir = canonical_home
+            .join(".selfware")
+            .join(Self::ADMISSIONS_DIR)
+            .join(&key);
+        Ok((ledger_path, expected_canonical_dir))
     }
 
     /// Load the operator's ledger for the skills directory `dir`.
@@ -174,6 +200,17 @@ impl AdmissionLedger {
     /// An `.admitted_ledger.json` inside a project directory itself is never consulted.
     pub fn load_from_dir(dir: &Path) -> Result<Self, String> {
         let ledger_path = Self::ledger_path(dir)?;
+        if let Some(ledger_dir) = ledger_path.parent() {
+            SkillRegistry::reject_symlink_dir_components(ledger_dir)?;
+            crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(ledger_dir).map_err(
+                |e| {
+                    format!(
+                        "Admission ledger directory traverses symlink or non-directory {}: {e}",
+                        ledger_dir.display()
+                    )
+                },
+            )?;
+        }
         match ledger_path.symlink_metadata() {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -243,16 +280,56 @@ impl AdmissionLedger {
 
     /// Persist the operator's ledger for the skills directory `dir`.
     pub fn save_to_dir(&self, dir: &Path) -> Result<(), String> {
-        let ledger_path = Self::ledger_path(dir)?;
+        self.save_to_dir_with_home(dir, None)
+    }
+
+    pub(crate) fn save_to_dir_with_home(
+        &self,
+        dir: &Path,
+        home_override: Option<&Path>,
+    ) -> Result<(), String> {
+        let (ledger_path, expected_canonical_dir) =
+            Self::ledger_path_and_base_with_home(dir, home_override)?;
         let ledger_dir = ledger_path
             .parent()
             .ok_or("Admission ledger path has no parent")?;
+        SkillRegistry::reject_symlink_dir_components(ledger_dir)?;
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(ledger_dir).map_err(
+            |e| {
+                format!(
+                    "Admission ledger directory traverses symlink or non-directory {}: {e}",
+                    ledger_dir.display()
+                )
+            },
+        )?;
         std::fs::create_dir_all(ledger_dir).map_err(|e| {
             format!(
                 "Failed to create admission ledger directory {}: {e}",
                 ledger_dir.display()
             )
         })?;
+        SkillRegistry::reject_symlink_dir_components(ledger_dir)?;
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(ledger_dir).map_err(
+            |e| {
+                format!(
+                    "Admission ledger directory traverses symlink or non-directory {}: {e}",
+                    ledger_dir.display()
+                )
+            },
+        )?;
+        let canonical_ledger_dir = std::fs::canonicalize(ledger_dir).map_err(|e| {
+            format!(
+                "Failed to canonicalize admission ledger directory {}: {e}",
+                ledger_dir.display()
+            )
+        })?;
+        if canonical_ledger_dir != expected_canonical_dir {
+            return Err(format!(
+                "Admission ledger directory {} escaped expected canonical base {}",
+                canonical_ledger_dir.display(),
+                expected_canonical_dir.display()
+            ));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -303,6 +380,32 @@ impl AdmissionLedger {
             return Err(format!(
                 "Failed to save admission ledger to {}: {e}",
                 ledger_path.display()
+            ));
+        }
+
+        let post_meta = ledger_path.symlink_metadata().map_err(|e| {
+            format!(
+                "Failed to verify written admission ledger {}: {e}",
+                ledger_path.display()
+            )
+        })?;
+        if post_meta.file_type().is_symlink() || !post_meta.file_type().is_file() {
+            return Err(format!(
+                "Written admission ledger is not a regular file: {}",
+                ledger_path.display()
+            ));
+        }
+        let canonical_written = std::fs::canonicalize(&ledger_path).map_err(|e| {
+            format!(
+                "Failed to canonicalize written admission ledger {}: {e}",
+                ledger_path.display()
+            )
+        })?;
+        if canonical_written.parent() != Some(expected_canonical_dir.as_path()) {
+            return Err(format!(
+                "Written admission ledger {} escaped expected directory {}",
+                canonical_written.display(),
+                expected_canonical_dir.display()
             ));
         }
         Ok(())
@@ -1137,8 +1240,8 @@ impl SkillRegistry {
         target_skills_dir: &Path,
         extra_denied: Option<&[String]>,
     ) -> Result<Skill, String> {
-        static ADMISSION_MUTEX: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-        let _guard = ADMISSION_MUTEX.lock();
+        static ADMISSION_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ADMISSION_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
         if crate::safety::killswitch::is_killswitch_active() {
             return Err("Killswitch is active: candidate admission blocked".to_string());
@@ -1412,3 +1515,61 @@ impl SkillRegistry {
 #[cfg(test)]
 #[path = "../../tests/unit/skills/mod_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod slice10_admission_ledger_symlink_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn admission_ledger_save_to_dir_rejects_symlinked_selfware_and_admissions_ancestors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_dir = tmp.path().join("project_skills");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let ledger = AdmissionLedger::default();
+
+        // 1. Symlinked `<home>/.selfware` -> refused BEFORE `create_dir_all` creates `outside/skill-admissions`!
+        let home_sym_sw = tmp.path().join("home_sym_sw");
+        std::fs::create_dir_all(&home_sym_sw).unwrap();
+        symlink(&outside, home_sym_sw.join(".selfware")).unwrap();
+
+        let err1 = ledger
+            .save_to_dir_with_home(&skills_dir, Some(&home_sym_sw))
+            .expect_err("symlinked .selfware must refuse AdmissionLedger::save_to_dir");
+        assert!(err1.to_ascii_lowercase().contains("symlink"), "{err1}");
+        assert!(
+            !outside.join(AdmissionLedger::ADMISSIONS_DIR).exists(),
+            "create_dir_all must not follow symlinked .selfware into outside"
+        );
+
+        // 2. Symlinked `<home>/.selfware/skill-admissions` -> refused BEFORE creating `<hash>` subdir!
+        let home_sym_adm = tmp.path().join("home_sym_adm");
+        std::fs::create_dir_all(home_sym_adm.join(".selfware")).unwrap();
+        symlink(
+            &outside,
+            home_sym_adm
+                .join(".selfware")
+                .join(AdmissionLedger::ADMISSIONS_DIR),
+        )
+        .unwrap();
+
+        let err2 = ledger
+            .save_to_dir_with_home(&skills_dir, Some(&home_sym_adm))
+            .expect_err("symlinked skill-admissions must refuse AdmissionLedger::save_to_dir");
+        assert!(err2.to_ascii_lowercase().contains("symlink"), "{err2}");
+        assert!(
+            std::fs::read_dir(&outside).unwrap().next().is_none(),
+            "outside directory must remain completely untouched"
+        );
+
+        // 3. Real `<home>` succeeds and writes confined regular file.
+        let home_real = tmp.path().join("home_real");
+        std::fs::create_dir_all(&home_real).unwrap();
+        ledger
+            .save_to_dir_with_home(&skills_dir, Some(&home_real))
+            .expect("real home directory must persist admission ledger cleanly");
+    }
+}

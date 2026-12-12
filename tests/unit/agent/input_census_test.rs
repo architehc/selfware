@@ -644,3 +644,119 @@ fn census_directive_names_selfware_and_keeps_accounting_out_of_deliverables() {
         "accounting must stay in working notes, out of the deliverable: {directive}"
     );
 }
+
+#[test]
+fn census_flags_truncation_on_depth_five_input_file() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir, "data/shallow.json", r#"{"visible_key": 1}"#);
+    // `a/b/c/d` is depth 4 (`CENSUS_MAX_DEPTH`), so `deep.json` at depth 5 is unvisited.
+    write(&dir, "a/b/c/d/deep.json", r#"{"hidden_depth5_key": 2}"#);
+
+    let census = census_task_inputs(dir.path());
+    assert!(
+        census.truncated,
+        "depth-5 file under depth-4 directory must set census.truncated"
+    );
+    let rendered = census.render().expect("shallow key renders census note");
+    assert!(
+        rendered.contains("(census truncated"),
+        "rendered census must disclose truncation: {rendered}"
+    );
+}
+
+#[test]
+fn census_bounds_single_wide_object_and_flags_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let pairs = (0..200)
+        .map(|i| format!("\"wide_key_{i:03}\": {i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    write(&dir, "data/wide.json", &format!("{{{pairs}}}"));
+
+    let census = census_task_inputs(dir.path());
+    assert_eq!(
+        census.key_paths.len(),
+        CENSUS_MAX_ENTRIES,
+        "single wide object must not push more than CENSUS_MAX_ENTRIES keys"
+    );
+    assert!(
+        census.truncated,
+        "omitting sibling keys past CENSUS_MAX_ENTRIES must set census.truncated"
+    );
+    let rendered = census.render().expect("wide file renders census note");
+    assert!(rendered.contains("(census truncated"), "{rendered}");
+}
+
+#[test]
+fn census_flags_truncation_when_fourth_array_element_introduces_new_key() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir,
+        "data/items.json",
+        r#"{"records": [{"a": 1}, {"a": 2}, {"a": 3}, {"a": 4, "fourth_only": true}]}"#,
+    );
+
+    let census = census_task_inputs(dir.path());
+    assert!(
+        census.truncated,
+        "unvisited 4th array element carrying a new key must set census.truncated"
+    );
+}
+
+#[test]
+fn census_flags_truncation_on_malformed_json_yaml_or_toml() {
+    for (rel, broken) in [
+        ("data/bad.json", "{ broken_json: "),
+        ("data/bad.yaml", "a: [unclosed"),
+        ("data/bad.toml", "[broken\nx = "),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "data/good.json", r#"{"ok": 1}"#);
+        write(&dir, rel, broken);
+        let census = census_task_inputs(dir.path());
+        assert!(
+            census.truncated,
+            "malformed data file `{rel}` must set census.truncated"
+        );
+    }
+}
+
+#[test]
+fn fifty_first_suspicious_identifier_sets_truncated_while_long_blob_does_not() {
+    // 50 identifiers + 1 extra short identifier -> 51st is dropped by cap -> truncated.
+    // Note: key `"secretKeys"` itself counts as 1 identifier, plus 49 values = 50;
+    // the 50th value (`secret-val-49`) is the 51st identifier and trips the cap.
+    let dir = tempfile::tempdir().unwrap();
+    let fifty_vals = (0..50)
+        .map(|i| format!("\"secret-val-{i:02}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    write(
+        &dir,
+        "data/config.json",
+        &format!(r#"{{"secretKeys": [{fifty_vals}]}}"#),
+    );
+    let capped = census_task_inputs(dir.path());
+    assert_eq!(capped.suspicious_identifiers.len(), 50);
+    assert!(
+        capped.truncated && capped.suspicious_truncated,
+        "dropping a 51st suspicious identifier must set truncated and suspicious_truncated"
+    );
+
+    // 49 values + 1 >200-char blob under `"secretKeys"` = 50 identifiers + ignored blob -> NOT truncated.
+    let blob_dir = tempfile::tempdir().unwrap();
+    let mut forty_nine_plus_blob: Vec<String> =
+        (0..49).map(|i| format!("\"secret-val-{i:02}\"")).collect();
+    forty_nine_plus_blob.push(format!("\"{}\"", "x".repeat(250)));
+    write(
+        &blob_dir,
+        "data/config.json",
+        &format!(r#"{{"secretKeys": [{}]}}"#, forty_nine_plus_blob.join(", ")),
+    );
+    let with_blob = census_task_inputs(blob_dir.path());
+    assert_eq!(with_blob.suspicious_identifiers.len(), 50);
+    assert!(
+        !with_blob.truncated && !with_blob.suspicious_truncated,
+        ">200-char blobs are intentionally ignored and must not trigger suspicious truncation"
+    );
+}

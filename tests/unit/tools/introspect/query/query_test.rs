@@ -59,6 +59,7 @@ async fn discovered_reads_skip_hard_links_and_keep_a_singly_linked_neighbor() {
     assert!(rendered.contains("visible_neighbor"), "{rendered}");
     assert!(!rendered.contains("hard_link_secret_symbol"), "{rendered}");
 
+    // R2-6: exact-file reads also refuse multiply-linked regular files (`nlink != 1`).
     let exact = CodeQueryEngine::new();
     let exact_results = exact
         .search(
@@ -70,9 +71,10 @@ async fn discovered_reads_skip_hard_links_and_keep_a_singly_linked_neighbor() {
         .unwrap();
     let exact_rendered = format!("{exact_results:?}");
     assert!(
-        exact_rendered.contains("hard_link_secret_symbol"),
-        "{exact_rendered}"
+        !exact_rendered.contains("hard_link_secret_symbol"),
+        "exact query read must refuse hard-linked secret: {exact_rendered}"
     );
+    assert_eq!(exact_results.files_unreadable, 1);
 }
 
 #[tokio::test]

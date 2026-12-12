@@ -73,6 +73,7 @@ fn always_on() -> Vec<(String, String)> {
     vec![
         ("core.fsmonitor".to_string(), "false".to_string()),
         ("core.hooksPath".to_string(), NULL_DEVICE.to_string()),
+        ("diff.submodule".to_string(), "short".to_string()),
         ("protocol.ext.allow".to_string(), "never".to_string()),
         ("safe.bareRepository".to_string(), "explicit".to_string()),
     ]
@@ -114,6 +115,7 @@ pub fn neutral_value(key: &str) -> Option<&'static str> {
         ("core", "editor") | ("sequence", "editor") => Some(":"),
         ("core", "sshcommand" | "gitproxy" | "askpass" | "alternaterefscommand") => Some(""),
         ("diff", "external") => Some(NEUTRAL_EXTERNAL_DIFF),
+        ("diff", "submodule") if !has_subsection => Some("short"),
         ("diff", "command") if has_subsection => Some(NEUTRAL_EXTERNAL_DIFF),
         ("diff", "textconv") if has_subsection => Some(NEUTRAL_FILTER),
         ("filter", "clean" | "smudge") if has_subsection => Some(NEUTRAL_FILTER),
@@ -192,6 +194,7 @@ fn work_tree_is_checkout(root: &Path, configured_worktree: &str) -> bool {
 /// config probe fails or when quarantining untrusted code.
 const FIXED_EXEC_KEYS: &[&str] = &[
     "diff.external",
+    "diff.submodule",
     "core.sshCommand",
     "core.gitProxy",
     "core.askPass",
@@ -578,6 +581,8 @@ pub fn repo_git_is_inert(dir: &Path) -> bool {
 pub fn hardening_args(dir: &Path, scope: GitScope) -> Vec<String> {
     if scope == GitScope::UserOperation && repo_is_trusted(dir) {
         return vec![
+            "-c".to_string(),
+            "diff.submodule=short".to_string(),
             "-c".to_string(),
             "protocol.ext.allow=never".to_string(),
             "-c".to_string(),

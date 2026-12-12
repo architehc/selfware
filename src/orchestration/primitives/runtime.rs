@@ -24,7 +24,7 @@ use super::types::{
     WorkerTurnReport, MAX_FINDINGS_PER_REPORT,
 };
 
-const PROMPT_RESERVE_TOKENS: usize = 2_048;
+const WORKER_FRAMING_PAD_TOKENS: usize = 256;
 const MIN_ARTIFACT_CONTEXT_TOKENS: usize = 512;
 const MIN_SUMMARY_TOKENS: usize = 512;
 const MAX_TITLE_TOKENS: usize = 512;
@@ -32,6 +32,29 @@ const MIN_RESPONSE_BYTES: usize = 64 * 1024;
 const RESPONSE_BYTES_PER_TOKEN: usize = 64;
 const TOKEN_BUDGET_SKIP_REASON: &str =
     "call was not issued because its measured reservation would exceed the token budget";
+const PRIMITIVE_USER_SCHEMA_INSTRUCTIONS: &str = "Return exactly this JSON shape:\n{\"summary\":\"concise analysis of this artifact\",\"findings\":[{\"line\":12,\"severity\":\"high|medium|low\",\"title\":\"defect and consequence\",\"evidence_quote\":\"exact source text\"}],\"messages\":[{\"to\":\"artifact-002\",\"kind\":\"dependency_question|interface_constraint|test_impact|risk\",\"evidence\":[{\"line\":12,\"quote\":\"exact source text\"}]}]}\nUse an empty array when there are no findings or messages. A recipient must appear in allowed_message_recipients. A message only signals its kind and broker-derived identifiers; no prose or source quote is forwarded. Do not include a message body, sender, path, run id, hashes, capabilities, hop, sequence, tools, or write requests in the JSON.";
+
+fn measured_base_worker_overhead_tokens(task: &str) -> usize {
+    let task_json = serde_json::to_string(task).unwrap_or_else(|_| format!("\"{task}\""));
+    let metadata = crate::cognitive::memory_system::frame_untrusted_file(
+        "artifact_metadata",
+        "activation-plan",
+        "{}",
+    );
+    let skeleton = "<artifact_skeleton path=\"none\">not available</artifact_skeleton>";
+    let source =
+        crate::cognitive::memory_system::frame_untrusted_file("artifact_source", "artifact", "");
+    let inbox = "<primitive_inbox>[]</primitive_inbox>";
+    let user = format!(
+        "Trusted task instruction (JSON string): {task_json}\n\n{metadata}\n\n{skeleton}\n\n{source}\n\n{inbox}\n\n{PRIMITIVE_USER_SCHEMA_INSTRUCTIONS}"
+    );
+    let msgs = vec![
+        Message::system(PRIMITIVE_SYSTEM_PROMPT),
+        Message::user(user),
+    ];
+    crate::api::estimate_request_message_tokens(&msgs, crate::api::ThinkingMode::Disabled)
+        .saturating_add(WORKER_FRAMING_PAD_TOKENS)
+}
 
 #[cfg(test)]
 pub(crate) fn compute_reply_tokens(config: &Config) -> usize {
@@ -39,19 +62,16 @@ pub(crate) fn compute_reply_tokens(config: &Config) -> usize {
 }
 
 pub(crate) fn compute_reply_tokens_for_task(config: &Config, task: &str) -> usize {
-    let min_non_reply = estimate_content_tokens(PRIMITIVE_SYSTEM_PROMPT)
-        .saturating_add(estimate_content_tokens(task))
-        .saturating_add(PROMPT_RESERVE_TOKENS)
-        .saturating_add(MIN_ARTIFACT_CONTEXT_TOKENS);
+    let min_non_reply =
+        measured_base_worker_overhead_tokens(task).saturating_add(MIN_ARTIFACT_CONTEXT_TOKENS);
     let max_reply = config.context_length.saturating_sub(min_non_reply).max(1);
     config.max_tokens.max(1).min(max_reply)
 }
 
 #[cfg(test)]
 pub(crate) fn compute_max_task_tokens(config: &Config, reply_tokens: usize) -> usize {
-    let fixed_overhead = estimate_content_tokens(PRIMITIVE_SYSTEM_PROMPT)
-        .saturating_add(PROMPT_RESERVE_TOKENS)
-        .saturating_add(MIN_ARTIFACT_CONTEXT_TOKENS);
+    let fixed_overhead =
+        measured_base_worker_overhead_tokens("").saturating_add(MIN_ARTIFACT_CONTEXT_TOKENS);
     config
         .context_length
         .saturating_sub(reply_tokens.saturating_add(fixed_overhead))
@@ -62,9 +82,7 @@ pub(crate) fn compute_artifact_context_budget(
     task: &str,
     reply_tokens: usize,
 ) -> usize {
-    let prompt_overhead = estimate_content_tokens(PRIMITIVE_SYSTEM_PROMPT)
-        .saturating_add(estimate_content_tokens(task))
-        .saturating_add(PROMPT_RESERVE_TOKENS);
+    let prompt_overhead = measured_base_worker_overhead_tokens(task);
     config
         .context_length
         .saturating_sub(reply_tokens.saturating_add(prompt_overhead))
@@ -101,6 +119,7 @@ struct WorkerJob {
 struct WorkerRawResult {
     key: String,
     status: WorkerCallStatus,
+    scope: SourceScope,
     raw: Option<RawPrimitiveReport>,
     usage: Option<AccountedUsage>,
     error: Option<String>,
@@ -149,12 +168,10 @@ pub(crate) async fn run_artifact_harness(
         let worker_context_room = config
             .context_length
             .saturating_sub(reply_tokens.saturating_add(worker_overhead));
-        if worker_context_room < 256 {
+        if worker_context_room == 0 {
             delivery_errors.insert(
                 assignment.key.clone(),
-                format!(
-                    "measured worker overhead leaves only {worker_context_room} tokens for artifact context (minimum 256)"
-                ),
+                "measured worker overhead leaves 0 tokens for artifact context".to_string(),
             );
             continue;
         }
@@ -294,7 +311,7 @@ pub(crate) async fn run_artifact_harness(
             let Some(assignment) = prepared.plan.assignment(&key).cloned() else {
                 continue;
             };
-            let Some(context) = delivered.get(&key).cloned() else {
+            let Some(mut context) = delivered.get(&key).cloned() else {
                 let error = delivery_errors
                     .get(&key)
                     .cloned()
@@ -312,7 +329,18 @@ pub(crate) async fn run_artifact_harness(
                 continue;
             };
             let inbox = inboxes.get(&key).cloned().unwrap_or_default();
-            let messages = worker_messages(task, &prepared, &assignment, &context, &inbox, round)?;
+            let (messages, inbox_sanitized) = worker_messages_with_sanitized(
+                task,
+                &prepared,
+                &assignment,
+                &context,
+                &inbox,
+                round,
+            )?;
+            context.scope.trust_gate_neutralized = context
+                .scope
+                .trust_gate_neutralized
+                .saturating_add(inbox_sanitized);
             let projected_tokens = projected_worker_tokens(&messages, reply_tokens);
             if projected_tokens > config.context_length {
                 turns.push(WorkerTurnReport {
@@ -415,7 +443,7 @@ pub(crate) async fn run_artifact_harness(
                     rejected_findings: 0,
                     messages_sent: 0,
                     rejected_messages: 0,
-                    source: context.scope.clone(),
+                    source: result.scope,
                     accounted_usage: result.usage,
                     error: stop_reason.clone(),
                 });
@@ -432,7 +460,7 @@ pub(crate) async fn run_artifact_harness(
                     rejected_findings: 0,
                     messages_sent: 0,
                     rejected_messages: 0,
-                    source: context.scope.clone(),
+                    source: result.scope,
                     accounted_usage: result.usage,
                     error: result.error,
                 });
@@ -461,7 +489,7 @@ pub(crate) async fn run_artifact_harness(
                 rejected_findings,
                 messages_sent,
                 rejected_messages: brokered.rejected,
-                source: context.scope.clone(),
+                source: result.scope,
                 accounted_usage: result.usage,
                 error: None,
             });
@@ -490,16 +518,19 @@ pub(crate) async fn run_artifact_harness(
     let failures = turns_planned.saturating_sub(turns_analyzed);
     let attempts_snapshot = client.usage_attempts();
     let transmission_attempted = !attempts_snapshot.is_empty();
-    let prompt_floor_failed = attempts_snapshot
-        .iter()
-        .any(|a| a.prompt_floor_verified == Some(false));
+    let prompt_floor_failed = attempts_snapshot.iter().any(|a| {
+        !(a.outcome == crate::api::usage::AttemptOutcome::Failed && a.usage.is_none())
+            && (a.prompt_floor_verified == Some(false)
+                || (a.expected_prompt_floor.is_some_and(|floor| floor > 0)
+                    && a.prompt_floor_verified != Some(true)))
+    });
     if prompt_floor_failed {
         prepared.plan.warnings.push(
             "provider-reported prompt_tokens dropped below the expected prompt floor on at least one model attempt; upstream prompt compression or truncation may have occurred".to_string(),
         );
     }
-    // Cap enforcement can continue on a measured fallback. The report flag
-    // below does not treat that fallback as provider usage.
+    // Cap enforcement requires complete provider token usage on every
+    // transmitted attempt; measured fallback stays visible in telemetry.
     let token_cap_enforceable = token_accounting_complete(&client);
     let usage = usage_report(&client);
     let cost_cap_unenforced =
@@ -626,10 +657,12 @@ async fn run_worker(
     reply_tokens: usize,
 ) -> WorkerRawResult {
     let key = job.assignment.key.clone();
+    let scope = job.delivered.scope;
     if job.cost_cap_active && !client.cost_accounting_status().0 {
         return WorkerRawResult {
             key,
             status: WorkerCallStatus::CostAccountingUnavailable,
+            scope,
             raw: None,
             usage: None,
             error: Some(
@@ -643,10 +676,11 @@ async fn run_worker(
             return WorkerRawResult {
                 key,
                 status: WorkerCallStatus::TokenAccountingUnavailable,
+                scope,
                 raw: None,
                 usage: None,
                 error: Some(
-                    "call was not issued because a prior attempt returned no reported or measured token usage, so the configured token cap can no longer be enforced"
+                    "call was not issued because a prior attempt returned incomplete provider token usage, so the configured token cap can no longer be enforced"
                         .into(),
                 ),
             };
@@ -659,6 +693,7 @@ async fn run_worker(
                 return WorkerRawResult {
                     key,
                     status: WorkerCallStatus::BudgetSkipped,
+                    scope,
                     raw: None,
                     usage: None,
                     error: Some(TOKEN_BUDGET_SKIP_REASON.to_string()),
@@ -670,6 +705,7 @@ async fn run_worker(
         return WorkerRawResult {
             key,
             status: WorkerCallStatus::KillswitchStopped,
+            scope,
             raw: None,
             usage: None,
             error: Some(format!(
@@ -684,6 +720,7 @@ async fn run_worker(
             return WorkerRawResult {
                 key,
                 status: WorkerCallStatus::TransportFailed,
+                scope,
                 raw: None,
                 usage: None,
                 error: Some(format!("concurrency governor unavailable: {error}")),
@@ -694,6 +731,7 @@ async fn run_worker(
         return WorkerRawResult {
             key,
             status: WorkerCallStatus::KillswitchStopped,
+            scope,
             raw: None,
             usage: None,
             error: Some(format!(
@@ -728,6 +766,7 @@ async fn run_worker(
                 Ok(raw) => WorkerRawResult {
                     key,
                     status: WorkerCallStatus::Analyzed,
+                    scope,
                     raw: Some(raw),
                     usage,
                     error: None,
@@ -735,6 +774,7 @@ async fn run_worker(
                 Err(error) => WorkerRawResult {
                     key,
                     status: WorkerCallStatus::FormatFailed,
+                    scope,
                     raw: None,
                     usage,
                     error: Some(safe_error(&error)),
@@ -752,6 +792,7 @@ async fn run_worker(
                 } else {
                     WorkerCallStatus::TransportFailed
                 },
+                scope,
                 raw: None,
                 usage: None,
                 error: Some(safe_error(&error)),
@@ -793,11 +834,8 @@ fn measured_worker_overhead_tokens(
     let msgs = worker_messages(task, prepared, assignment, &placeholder, &[], round)?;
     let measured =
         crate::api::estimate_request_message_tokens(&msgs, crate::api::ThinkingMode::Disabled)
-            .saturating_add(256);
-    let legacy_floor = estimate_content_tokens(PRIMITIVE_SYSTEM_PROMPT)
-        .saturating_add(estimate_content_tokens(task))
-        .saturating_add(PROMPT_RESERVE_TOKENS);
-    Ok(measured.max(legacy_floor))
+            .saturating_add(WORKER_FRAMING_PAD_TOKENS);
+    Ok(measured)
 }
 
 fn worker_messages(
@@ -808,6 +846,18 @@ fn worker_messages(
     inbox: &[PrimitiveMessage],
     round: u8,
 ) -> Result<Vec<Message>> {
+    worker_messages_with_sanitized(task, prepared, assignment, delivered, inbox, round)
+        .map(|(msgs, _)| msgs)
+}
+
+fn worker_messages_with_sanitized(
+    task: &str,
+    prepared: &PreparedActivation,
+    assignment: &PrimitiveAssignment,
+    delivered: &DeliveredArtifact,
+    inbox: &[PrimitiveMessage],
+    round: u8,
+) -> Result<(Vec<Message>, usize)> {
     anyhow::ensure!(assignment.key == delivered.key, "capability key mismatch");
     anyhow::ensure!(
         assignment.path == delivered.path,
@@ -860,8 +910,8 @@ fn worker_messages(
         "activation-plan",
         &metadata,
     );
-    let inbox_block = if inbox.is_empty() {
-        "<primitive_inbox>[]</primitive_inbox>".to_string()
+    let (inbox_block, inbox_sanitized) = if inbox.is_empty() {
+        ("<primitive_inbox>[]</primitive_inbox>".to_string(), 0usize)
     } else {
         let json = serde_json::to_string_pretty(inbox)?;
         // Broker output contains only fixed fields, hashes, line numbers, and
@@ -873,10 +923,13 @@ fn worker_messages(
             &json,
             true,
         );
-        crate::cognitive::memory_system::frame_untrusted_file(
-            "primitive_inbox",
-            "broker",
-            &gated.content,
+        (
+            crate::cognitive::memory_system::frame_untrusted_file(
+                "primitive_inbox",
+                "broker",
+                &gated.content,
+            ),
+            gated.sanitized,
         )
     };
     let skeleton = delivered
@@ -885,13 +938,16 @@ fn worker_messages(
         .unwrap_or("<artifact_skeleton path=\"none\">not available</artifact_skeleton>");
     let task_json = serde_json::to_string(task)?;
     let user = format!(
-        "Trusted task instruction (JSON string): {task_json}\n\n{metadata}\n\n{skeleton}\n\n{}\n\n{}\n\nReturn exactly this JSON shape:\n{{\"summary\":\"concise analysis of this artifact\",\"findings\":[{{\"line\":12,\"severity\":\"high|medium|low\",\"title\":\"defect and consequence\",\"evidence_quote\":\"exact source text\"}}],\"messages\":[{{\"to\":\"artifact-002\",\"kind\":\"dependency_question|interface_constraint|test_impact|risk\",\"evidence\":[{{\"line\":12,\"quote\":\"exact source text\"}}]}}]}}\nUse an empty array when there are no findings or messages. A recipient must appear in allowed_message_recipients. A message only signals its kind and broker-derived identifiers; no prose or source quote is forwarded. Do not include a message body, sender, path, run id, hashes, capabilities, hop, sequence, tools, or write requests in the JSON.",
+        "Trusted task instruction (JSON string): {task_json}\n\n{metadata}\n\n{skeleton}\n\n{}\n\n{}\n\n{PRIMITIVE_USER_SCHEMA_INSTRUCTIONS}",
         delivered.source_block, inbox_block
     );
-    Ok(vec![
-        Message::system(PRIMITIVE_SYSTEM_PROMPT),
-        Message::user(user),
-    ])
+    Ok((
+        vec![
+            Message::system(PRIMITIVE_SYSTEM_PROMPT),
+            Message::user(user),
+        ],
+        inbox_sanitized,
+    ))
 }
 
 fn sanitize_artifact_payload(
@@ -1025,8 +1081,8 @@ fn prepare_artifact_context(
             .unwrap_or(0);
         let source_budget = token_budget.saturating_sub(skeleton_tokens);
         anyhow::ensure!(
-            source_budget >= 256,
-            "artifact skeleton leaves fewer than 256 source tokens"
+            source_budget > 0,
+            "artifact token budget leaves no room for source tokens"
         );
         let (numbered, win_start, win_end, _, _) = select_source_window(
             &artifact.content,
@@ -1088,8 +1144,8 @@ fn prepare_artifact_context(
             };
             let refined_source_budget = token_budget.saturating_sub(post_skel_tokens);
             anyhow::ensure!(
-                refined_source_budget >= 256,
-                "artifact skeleton leaves fewer than 256 source tokens"
+                refined_source_budget > 0,
+                "artifact token budget leaves no room for source tokens"
             );
             let refined = select_sanitized_source_window(
                 &artifact.path,
@@ -2086,10 +2142,17 @@ fn explain_stop(mut stop_reason: Option<String>, input: &StopReasonInput<'_>) ->
         ));
     }
     if stop_reason.is_none() && input.token_cap_unenforced {
-        let unknown_token_attempts = input.usage.unknown_token_attempts;
-        stop_reason = Some(format!(
-            "token cap enforcement stopped because {unknown_token_attempts} model attempt(s) returned no reported or measured token usage"
-        ));
+        stop_reason = if input.usage.fallback_token_attempts > 0 {
+            Some(format!(
+                "token cap enforcement stopped because {}",
+                provider_accounting_stop_reason(input.usage)
+            ))
+        } else {
+            let unknown_token_attempts = input.usage.unknown_token_attempts;
+            Some(format!(
+                "token cap enforcement stopped because {unknown_token_attempts} model attempt(s) returned no complete provider token usage"
+            ))
+        };
     }
     if stop_reason.is_none() && input.activation_incomplete {
         stop_reason = Some(
@@ -2268,18 +2331,26 @@ fn token_accounting_complete(client: &ApiClient) -> bool {
         .all(attempt_token_accounting_complete)
 }
 
-/// Provider-reported prompt, completion, and total. A measured fallback
-/// charged beside that report does not make the provider fields incomplete.
+/// Provider-reported prompt, completion, and total with non-zero usage.
+/// An explicit `0/0/0` report is not complete provider accounting.
 fn attempt_provider_usage_complete(attempt: &crate::api::usage::UsageAttempt) -> bool {
+    let provider_nonzero = attempt
+        .usage
+        .as_ref()
+        .or(attempt.raw_usage.as_ref())
+        .is_some_and(crate::api::types::Usage::is_complete_for_budget);
     attempt.reported_fields.prompt
         && attempt.reported_fields.completion
         && attempt.reported_fields.total
+        && provider_nonzero
 }
 
-/// The token cap can still be enforced when a measured fallback was charged.
-/// That charge is not a complete provider report.
+/// Complete provider token accounting is required to keep enforcing
+/// `max_budget_tokens`. A measured fallback remains visible in telemetry,
+/// while both missing (`usage: None`) and explicit `0/0/0` provider reports
+/// halt subsequent token-capped worker calls.
 fn attempt_token_accounting_complete(attempt: &crate::api::usage::UsageAttempt) -> bool {
-    attempt_provider_usage_complete(attempt) || attempt.estimated_usage.is_some()
+    attempt_provider_usage_complete(attempt)
 }
 
 fn safe_error(error: &(impl std::fmt::Display + ?Sized)) -> String {

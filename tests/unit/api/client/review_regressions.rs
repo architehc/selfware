@@ -457,3 +457,393 @@ async fn clean_sse_eof_after_finish_reason_is_completed_in_attempt_ledger() {
     );
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn prompt_floor_verifies_winning_attempt_before_folding_discarded_or_retry_usage() {
+    const HALF_EXHAUSTED: &str = r#"{"id":"x","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"hidden"},"finish_reason":"length"}],"usage":{"prompt_tokens":1200,"completion_tokens":100,"total_tokens":1300,"cost":0.1}}"#;
+    const HALF_ANSWER: &str = r#"{"id":"x","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1200,"completion_tokens":10,"total_tokens":1210,"cost":0.02}}"#;
+    const HALF_503: &str = r#"{"error":"overloaded","usage":{"prompt_tokens":1200,"completion_tokens":0,"total_tokens":1200}}"#;
+    const HALF_SSE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":10,\"total_tokens\":1210}}\n\ndata: [DONE]\n\n";
+
+    // ~3,600+ estimated tokens -> expected_prompt_floor >= 1,800.
+    // Individual winning attempt has 1,200 (< floor), whereas 1,200 + 1,200 = 2,400 (>= floor).
+    let large_messages = vec![Message::user(
+        (0..1_200)
+            .map(|i| format!("token_segment_{i} "))
+            .collect::<String>(),
+    )];
+
+    // 1. Non-streaming `chat` after reasoning-budget retry must check winning attempt's 1,200.
+    let (endpoint, _, task) = server(vec![(200, HALF_EXHAUSTED), (200, HALF_ANSWER)]).await;
+    let mut cfg = config(endpoint);
+    cfg.context_length = 65_536;
+    let client = ApiClient::new(&cfg).unwrap();
+    let chat_err = client
+        .chat(large_messages.clone(), None, ThinkingMode::Enabled)
+        .await
+        .expect_err("summed retry prompt_tokens must not mask below-floor winning response");
+    assert!(
+        matches!(
+            chat_err.downcast_ref::<ApiError>(),
+            Some(ApiError::PromptFloorViolation {
+                effective_prompt_tokens: 1_200,
+                ..
+            })
+        ),
+        "expected PromptFloorViolation(1200) on chat, got: {chat_err:?}"
+    );
+    task.await.unwrap();
+
+    // 2. `chat_with_profile` after reasoning-budget retry must check winning attempt's 1,200.
+    let (p_endpoint, _, p_task) = server(vec![(200, HALF_EXHAUSTED), (200, HALF_ANSWER)]).await;
+    let mut p_cfg = config(p_endpoint.clone());
+    p_cfg.context_length = 65_536;
+    let p_client = ApiClient::new(&p_cfg).unwrap();
+    let profile: crate::config::ModelProfile = serde_json::from_value(
+        json!({"endpoint": p_endpoint, "model": "qwen38-flash-next", "context_length": 65536, "max_retries": 0}),
+    )
+    .unwrap();
+    let profile_err = p_client
+        .chat_with_profile(
+            large_messages.clone(),
+            None,
+            ThinkingMode::Enabled,
+            &profile,
+        )
+        .await
+        .expect_err("profile chat must check winning attempt before folding discarded attempt");
+    assert!(
+        matches!(
+            profile_err.downcast_ref::<ApiError>(),
+            Some(ApiError::PromptFloorViolation {
+                effective_prompt_tokens: 1_200,
+                ..
+            })
+        ),
+        "expected PromptFloorViolation(1200) on chat_with_profile, got: {profile_err:?}"
+    );
+    p_task.await.unwrap();
+
+    // 3. `chat_stream(...).collect()` after a retryable error carrying usage must check winning stream's 1,200.
+    let (s_endpoint, _, s_task) = server(vec![(503, HALF_503), (200, HALF_SSE)]).await;
+    let mut s_cfg = config(s_endpoint);
+    s_cfg.context_length = 65_536;
+    s_cfg.retry.max_retries = 1;
+    s_cfg.retry.base_delay_ms = 0;
+    let s_client = ApiClient::new(&s_cfg).unwrap();
+    let stream_err = s_client
+        .chat_stream(large_messages, None, ThinkingMode::Enabled)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .expect_err("stream collect must verify winning stream usage before folding prior retry");
+    assert!(
+        matches!(
+            stream_err.downcast_ref::<ApiError>(),
+            Some(ApiError::PromptFloorViolation {
+                effective_prompt_tokens: 1_200,
+                ..
+            })
+        ),
+        "expected PromptFloorViolation(1200) on stream collect, got: {stream_err:?}"
+    );
+    s_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_zero_usage_keeps_metadata_and_fim_unknown_charges_fallback_and_enforces_floor() {
+    const ZERO_CHAT: &str = r#"{"id":"x","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"Measured zero reply"},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}"#;
+    const ZERO_FIM: &str = r#"{"id":"x","object":"text_completion","created":0,"model":"m","choices":[{"index":0,"text":"replacement","finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}"#;
+
+    // 1. Small chat prompt (< MIN_PROMPT_TOKENS_FOR_FLOOR_CHECK): metadata stays None
+    // (never Some(0)) and measured fallback is charged into accounted_usage.
+    let (endpoint, _, task) = server(vec![(200, ZERO_CHAT), (200, ZERO_FIM)]).await;
+    let client = ApiClient::new(&config(endpoint)).unwrap();
+    let (_, meta) = client
+        .chat_with_meta(
+            vec![Message::user("Explain token accounting")],
+            None,
+            ThinkingMode::Enabled,
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta.prompt_tokens, None);
+    assert_eq!(meta.completion_tokens, None);
+    assert_eq!(meta.total_tokens, None);
+    let measured = meta.accounted_usage.expect("accounted fallback usage");
+    assert!(measured.prompt_tokens > 0);
+    assert_eq!(
+        measured.completion_tokens,
+        crate::token_count::estimate_content_tokens("Measured zero reply")
+    );
+    assert_eq!(client.accounted_usage().total_tokens, measured.total_tokens);
+
+    // 2. FIM completion with explicit 0/0/0 keeps response.usage None while charging fallback.
+    let fim_resp = client.completion("prefix", Some(32), None).await.unwrap();
+    assert!(fim_resp.usage.is_none());
+    assert!(client.accounted_usage().total_tokens > measured.total_tokens);
+    let attempts = client.usage_attempts();
+    assert!(attempts[0].usage.is_none());
+    assert_eq!(
+        attempts[0].reported_fields,
+        super::super::usage::UsageCoverage::default()
+    );
+    assert!(attempts[0].estimated_usage.is_some());
+    assert!(attempts[1].usage.is_none());
+    assert!(attempts[1].estimated_usage.is_some());
+    task.await.unwrap();
+
+    // 3. Armed prompt floor still fails closed on explicit 0/0/0 AND missing usage
+    // strictly before discarded reasoning-retry usage is folded.
+    const BIG_EXHAUSTED: &str = r#"{"id":"x","object":"chat.completion","created":0,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"hidden"},"finish_reason":"length"}],"usage":{"prompt_tokens":3000,"completion_tokens":100,"total_tokens":3100,"cost":0.1}}"#;
+    let large_messages = vec![Message::user(
+        (0..1_200)
+            .map(|i| format!("token_segment_{i} "))
+            .collect::<String>(),
+    )];
+    let (f_endpoint, _, f_task) = server(vec![(200, BIG_EXHAUSTED), (200, ZERO_CHAT)]).await;
+    let mut f_cfg = config(f_endpoint);
+    f_cfg.context_length = 65_536;
+    let f_client = ApiClient::new(&f_cfg).unwrap();
+    let floor_err = f_client
+        .chat_with_meta(large_messages, None, ThinkingMode::Enabled)
+        .await
+        .expect_err(
+            "0/0/0 winning response after 3000-token discarded retry must fail prompt floor",
+        );
+    assert!(
+        matches!(
+            floor_err.downcast_ref::<ApiError>(),
+            Some(ApiError::PromptFloorViolation {
+                effective_prompt_tokens: 0,
+                ..
+            })
+        ),
+        "expected PromptFloorViolation(0), got: {floor_err:?}"
+    );
+    f_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn streaming_absent_or_zero_usage_charges_measured_fallback_for_budget_and_enforces_floor() {
+    const SSE_NO_USAGE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"streamed answer text\",\"reasoning_content\":\"streamed thought\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    const SSE_ZERO_USAGE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"streamed zero answer\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}\n\ndata: [DONE]\n\n";
+
+    // 1. Both absent usage and explicit 0/0/0 charge measured fallback to the ledger
+    // before collect() / side_chat() returns Ok so max_budget_tokens stops the next call.
+    for sse in [SSE_NO_USAGE, SSE_ZERO_USAGE] {
+        let (endpoint, captured, task) = server(vec![(200, sse)]).await;
+        let mut cfg = config(endpoint);
+        cfg.agent.max_budget_tokens = Some(5);
+        let client = ApiClient::new(&cfg).unwrap();
+
+        let (resp, side_meta) = client
+            .side_chat_with_meta(
+                vec![Message::user("Summarize fallback accounting concisely")],
+                SideCall::new("test_side_fallback").single_attempt(),
+            )
+            .await
+            .unwrap();
+        assert!(!resp.choices[0].message.content.text_all().is_empty());
+        assert_eq!(side_meta.prompt_tokens, None);
+        assert_eq!(side_meta.completion_tokens, None);
+        assert_eq!(side_meta.total_tokens, None);
+        assert!(
+            client.accounted_usage().total_tokens >= 5,
+            "measured streaming fallback must be recorded before side_chat returns Ok"
+        );
+
+        let next_err = client
+            .chat_stream(
+                vec![Message::user("second call")],
+                None,
+                ThinkingMode::Disabled,
+            )
+            .await
+            .expect_err("budget_stop must see measured fallback from prior stream");
+        assert!(
+            next_err.downcast_ref::<UsageBudgetExceeded>().is_some(),
+            "expected UsageBudgetExceeded, got: {next_err:?}"
+        );
+        assert_eq!(captured.lock().unwrap().len(), 1);
+        task.await.unwrap();
+    }
+
+    // 2. Armed prompt floor fails closed on explicit 0/0/0 in stream collect(), while an
+    // absent usage stream leaves prompt_floor_verified None (unverified) and still charges
+    // measured fallback into the ledger.
+    let large_messages = vec![Message::user(
+        (0..1_200)
+            .map(|i| format!("token_segment_{i} "))
+            .collect::<String>(),
+    )];
+    {
+        let (endpoint, _, task) = server(vec![(200, SSE_ZERO_USAGE)]).await;
+        let mut cfg = config(endpoint);
+        cfg.context_length = 65_536;
+        let client = ApiClient::new(&cfg).unwrap();
+        let err = client
+            .chat_stream(large_messages.clone(), None, ThinkingMode::Disabled)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .expect_err("armed prompt floor must fail on explicit 0/0/0 streamed usage");
+        assert!(
+            matches!(
+                err.downcast_ref::<ApiError>(),
+                Some(ApiError::PromptFloorViolation {
+                    effective_prompt_tokens: 0,
+                    ..
+                })
+            ),
+            "expected PromptFloorViolation(0), got: {err:?}"
+        );
+        assert!(
+            client.accounted_usage().total_tokens > 1_000,
+            "measured fallback must still be retained in ledger on floor failure"
+        );
+        task.await.unwrap();
+    }
+    {
+        let (endpoint, _, task) = server(vec![(200, SSE_NO_USAGE)]).await;
+        let mut cfg = config(endpoint);
+        cfg.context_length = 65_536;
+        let client = ApiClient::new(&cfg).unwrap();
+        let (_resp, side_meta) = client
+            .side_chat_with_meta(
+                large_messages,
+                SideCall::new("test_side_no_usage").single_attempt(),
+            )
+            .await
+            .expect("absent usage stream charges fallback with unverified floor");
+        assert_eq!(side_meta.prompt_floor_verified, None);
+        assert_eq!(side_meta.prompt_tokens, None);
+        assert!(
+            client.accounted_usage().total_tokens > 1_000,
+            "measured fallback must be charged on large stream without usage chunk"
+        );
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn corrected_below_floor_stream_chunk_and_retried_degraded_side_chat_fail_raw_winning_floor()
+{
+    const SSE_HIGH_THEN_BELOW_FLOOR: &str = "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":3000,\"completion_tokens\":1,\"total_tokens\":3001}}\n\ndata: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":12,\"total_tokens\":112}}\n\ndata: [DONE]\n\n";
+    const ERR_500_WITH_HIGH_PROMPT_USAGE: &str = "{\"error\":{\"message\":\"backend overloaded\"},\"usage\":{\"prompt_tokens\":3000,\"completion_tokens\":5,\"total_tokens\":3005}}";
+    const SSE_WINNING_BELOW_FLOOR: &str = "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,\"total_tokens\":110}}\n\ndata: [DONE]\n\n";
+
+    let large_messages = vec![Message::user(
+        (0..1_200)
+            .map(|i| format!("token_segment_{i} "))
+            .collect::<String>(),
+    )];
+
+    // (a) Early above-floor chunk (3000) followed by corrected below-floor final chunk (100)
+    //     must fail `collect()` with `PromptFloorViolation(100)` while preserving the
+    //     monotonic `max(3000, 100) = 3000` budget charge in the ledger.
+    {
+        let (endpoint, _, task) = server(vec![
+            (200, SSE_HIGH_THEN_BELOW_FLOOR),
+            (200, SSE_HIGH_THEN_BELOW_FLOOR),
+        ])
+        .await;
+        let mut cfg = config(endpoint);
+        cfg.context_length = 65_536;
+        let client = ApiClient::new(&cfg).unwrap();
+
+        let err = client
+            .chat_stream(large_messages.clone(), None, ThinkingMode::Disabled)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .expect_err("corrected below-floor final usage chunk must fail stream collect()");
+        assert!(
+            matches!(
+                err.downcast_ref::<ApiError>(),
+                Some(ApiError::PromptFloorViolation {
+                    effective_prompt_tokens: 100,
+                    ..
+                })
+            ),
+            "expected PromptFloorViolation(100), got: {err:?}"
+        );
+        assert_eq!(
+            client.accounted_usage().prompt_tokens,
+            3_000,
+            "monotonic max budget charge must still retain 3000 prompt tokens"
+        );
+
+        let (degraded_resp, degraded_meta) = client
+            .side_chat_with_meta(
+                large_messages.clone(),
+                SideCall::new("corrected_chunk_degraded")
+                    .single_attempt()
+                    .degrade_on_prompt_floor_violation(),
+            )
+            .await
+            .expect("degraded side_chat_with_meta must retain response");
+        assert_eq!(degraded_resp.usage.prompt_tokens, 3_000);
+        assert_eq!(degraded_meta.prompt_floor_verified, Some(false));
+
+        task.await.unwrap();
+    }
+
+    // (b) After a retry where Attempt 1 reported 3000 prompt tokens on HTTP 500 and the
+    //     winning Attempt 2 reported 100 (< floor), strict side_chat fails closed and
+    //     degraded side_chat_with_meta keeps `prompt_floor_verified == Some(false)` even
+    //     though folded `prior_attempt + winning_attempt == 3100 >= floor`.
+    {
+        let (endpoint, _, task) = server(vec![
+            (500, ERR_500_WITH_HIGH_PROMPT_USAGE),
+            (200, SSE_WINNING_BELOW_FLOOR),
+            (500, ERR_500_WITH_HIGH_PROMPT_USAGE),
+            (200, SSE_WINNING_BELOW_FLOOR),
+        ])
+        .await;
+        let mut cfg = config(endpoint);
+        cfg.context_length = 65_536;
+        cfg.retry.max_retries = 1;
+        cfg.retry.base_delay_ms = 1;
+        cfg.retry.max_delay_ms = 5;
+        let client = ApiClient::new(&cfg).unwrap();
+
+        let strict_err = client
+            .side_chat_with_meta(large_messages.clone(), SideCall::new("retry_strict"))
+            .await
+            .expect_err("strict side_chat must fail when winning retry attempt is below floor");
+        assert!(
+            strict_err.chain().any(|c| matches!(
+                c.downcast_ref::<ApiError>(),
+                Some(ApiError::PromptFloorViolation {
+                    effective_prompt_tokens: 100,
+                    ..
+                })
+            )),
+            "expected PromptFloorViolation(100) on strict retried side_chat, got: {strict_err:?}"
+        );
+
+        let (resp, meta) = client
+            .side_chat_with_meta(
+                large_messages,
+                SideCall::new("retry_degraded").degrade_on_prompt_floor_violation(),
+            )
+            .await
+            .expect("degraded side_chat_with_meta must succeed after retry");
+        assert_eq!(
+            resp.usage.prompt_tokens, 3_100,
+            "folded billing usage must sum discarded attempt (3000) + winning attempt (100)"
+        );
+        assert_eq!(meta.prompt_tokens, Some(3_100));
+        assert_eq!(
+            meta.prompt_floor_verified,
+            Some(false),
+            "degraded side_chat_with_meta must never badge Some(true) from folded prior-attempt prompt tokens"
+        );
+
+        task.await.unwrap();
+    }
+}

@@ -527,6 +527,9 @@ struct ChatCallResult {
     body: serde_json::Value,
     coverage: super::usage::UsageCoverage,
     accounted_usage: Usage,
+    winning_usage: Usage,
+    winning_coverage: super::usage::UsageCoverage,
+    winning_raw_prompt_present: bool,
 }
 
 fn measured_chat_tokens(body: &serde_json::Value, response: &ChatResponse) -> (usize, usize) {
@@ -1546,7 +1549,12 @@ impl ApiClient {
                     );
                     resp.usage = receipts
                         .iter()
-                        .any(|receipt| receipt.usage().is_some())
+                        .any(|receipt| {
+                            receipt
+                                .usage()
+                                .as_ref()
+                                .is_some_and(Usage::is_complete_for_budget)
+                        })
                         .then(|| super::usage::aggregate_receipts(&receipts));
                     attempt_usage.complete();
                     return Ok(resp);
@@ -1684,6 +1692,9 @@ impl ApiClient {
             mut body,
             mut coverage,
             mut accounted_usage,
+            mut winning_usage,
+            mut winning_coverage,
+            mut winning_raw_prompt_present,
         } = self.send_with_retry(&body).await?;
 
         // Reasoning-budget exhaustion (measured with hosted GLM 5.3): the
@@ -1737,6 +1748,9 @@ impl ApiClient {
             super::usage::add_response_usage(&mut accounted_usage, &retried.accounted_usage);
             resp = retried.response;
             body = retried.body;
+            winning_usage = retried.winning_usage;
+            winning_coverage = retried.winning_coverage;
+            winning_raw_prompt_present = retried.winning_raw_prompt_present;
             if let Some(reasoning_chars) = reasoning_budget_exhausted(&resp) {
                 return Err(ApiError::ReasoningBudgetExhausted {
                     reasoning_chars,
@@ -1772,6 +1786,38 @@ impl ApiClient {
             return Err(ApiError::ZeroContentLongCall { elapsed_ms }.into());
         }
 
+        let effective_prompt_for_floor = if winning_coverage.prompt {
+            winning_usage.effective_prompt_tokens_for_floor()
+        } else {
+            0
+        };
+        let expected_floor = crate::api::types::expected_prompt_floor_for(estimated_tokens);
+        let prompt_floor_verified = if winning_coverage.prompt || winning_raw_prompt_present {
+            expected_floor.map(|floor| {
+                let ok = winning_coverage.prompt && winning_usage.verifies_prompt_floor(floor);
+                if !ok {
+                    warn!(
+                        model = %resp.model,
+                        reported_prompt_tokens = winning_usage.prompt_tokens,
+                        provider_reported_prompt = winning_coverage.prompt,
+                        effective_prompt_tokens = effective_prompt_for_floor,
+                        expected_prompt_floor = floor,
+                        "Chat response failed prompt-floor verification"
+                    );
+                }
+                ok
+            })
+        } else {
+            None
+        };
+        if prompt_floor_verified == Some(false) && !allow_degraded_floor {
+            return Err(ApiError::PromptFloorViolation {
+                effective_prompt_tokens: effective_prompt_for_floor,
+                expected_floor: expected_floor.unwrap_or(0),
+            }
+            .into());
+        }
+
         if let Some(discarded) = discarded_usage {
             super::usage::add_response_usage(&mut resp.usage, &discarded);
         }
@@ -1792,33 +1838,6 @@ impl ApiClient {
         let max_tokens_clamped = final_effective_max_tokens < out_budget.requested_max_tokens;
         resp.effective_max_tokens = Some(final_effective_max_tokens);
         resp.max_tokens_clamped = max_tokens_clamped;
-
-        let effective_prompt_for_floor = resp.usage.effective_prompt_tokens_for_floor();
-        let expected_floor = crate::api::types::expected_prompt_floor_for(estimated_tokens);
-        let prompt_floor_verified = if coverage.prompt && effective_prompt_for_floor > 0 {
-            expected_floor.map(|floor| {
-                let ok = resp.usage.verifies_prompt_floor(floor);
-                if !ok {
-                    warn!(
-                        model = %resp.model,
-                        reported_prompt_tokens = resp.usage.prompt_tokens,
-                        effective_prompt_tokens = effective_prompt_for_floor,
-                        expected_prompt_floor = floor,
-                        "Chat response failed prompt-floor verification"
-                    );
-                }
-                ok
-            })
-        } else {
-            None
-        };
-        if prompt_floor_verified == Some(false) && !allow_degraded_floor {
-            return Err(ApiError::PromptFloorViolation {
-                effective_prompt_tokens: effective_prompt_for_floor,
-                expected_floor: expected_floor.unwrap_or(0),
-            }
-            .into());
-        }
         let meta = ChatMetadata {
             request_body: body,
             elapsed_ms,
@@ -2171,6 +2190,14 @@ impl ApiClient {
     /// and no token count is claimed (`tokens_source = none`); no spinner is
     /// updated from this layer.
     pub async fn side_chat(&self, messages: Vec<Message>, spec: SideCall) -> Result<ChatResponse> {
+        Ok(self.side_chat_with_meta(messages, spec).await?.0)
+    }
+
+    pub async fn side_chat_with_meta(
+        &self,
+        messages: Vec<Message>,
+        spec: SideCall,
+    ) -> Result<(ChatResponse, ChatMetadata)> {
         // Boxed: side calls are awaited inline from deep agent frames (the
         // auto-continue chain runs test threads at the edge of their 2 MB
         // stack); the caller's future then holds a pointer, not this body.
@@ -2181,7 +2208,7 @@ impl ApiClient {
         &self,
         messages: Vec<Message>,
         spec: SideCall,
-    ) -> Result<ChatResponse> {
+    ) -> Result<(ChatResponse, ChatMetadata)> {
         use crate::agent::llm_wait::{await_with_phase_ticks, LlmWaitPhase, LlmWaitTicker};
         crate::safety::killswitch::check_killswitch(None)?;
         if crate::is_shutdown_requested() {
@@ -2296,7 +2323,11 @@ impl ApiClient {
                             CircuitBreakerError::OperationFailed(err) => err,
                         }
                     })?;
-                stream.collect().await
+                stream
+                    .collect_with_expected_prompt_floor_and_coverage(
+                        crate::api::types::expected_prompt_floor_for(estimated_tokens),
+                    )
+                    .await
             };
             let attempt = await_with_phase_ticks(
                 tokio::time::timeout(remaining, call),
@@ -2317,36 +2348,46 @@ impl ApiClient {
             };
             let err = match attempt_res {
                 Err(_elapsed) => return Err(timeout_err(started)),
-                Ok(Ok(mut response)) => {
-                    let effective_p = response.usage.effective_prompt_tokens_for_floor();
-                    if !spec.degrade_on_prompt_floor_violation && effective_p > 0 {
-                        if let Some(floor) =
-                            crate::api::types::expected_prompt_floor_for(estimated_tokens)
-                        {
-                            if !response.usage.verifies_prompt_floor(floor) {
-                                return Err(ApiError::PromptFloorViolation {
-                                    effective_prompt_tokens: effective_p,
-                                    expected_floor: floor,
-                                }
-                                .into());
-                            }
-                        }
-                    }
+                Ok(Ok((mut response, coverage, winning_prompt_floor_verified))) => {
                     response.effective_max_tokens = Some(effective_side_max_tokens);
                     response.max_tokens_clamped = side_max_tokens_clamped;
-                    let finish_reason = response
+                    let raw_finish_reason = response
                         .choices
                         .first()
-                        .and_then(|c| c.finish_reason.clone())
+                        .and_then(|c| c.finish_reason.clone());
+                    let finish_reason = raw_finish_reason
+                        .clone()
                         .unwrap_or_else(|| "unknown".into());
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
                     self.progress_emitter.emit(
                         crate::agent::progress::ProgressEvent::LlmResponseReceived {
                             finish_reason,
                             completion_tokens: response.usage.completion_tokens as u32,
-                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            elapsed_ms,
                         },
                     );
-                    return Ok(response);
+                    let logprobs = response.choices.first().and_then(|c| c.logprobs.clone());
+                    let meta = ChatMetadata {
+                        request_body: attempt_body,
+                        elapsed_ms,
+                        time_to_headers_ms: None,
+                        finish_reason: raw_finish_reason,
+                        prompt_tokens: coverage
+                            .prompt
+                            .then_some(response.usage.prompt_tokens as u32),
+                        completion_tokens: coverage
+                            .completion
+                            .then_some(response.usage.completion_tokens as u32),
+                        total_tokens: coverage.total.then_some(response.usage.total_tokens as u32),
+                        cost: response.usage.cost,
+                        accounted_usage: None,
+                        logprobs,
+                        requested_max_tokens: Some(max_tokens),
+                        effective_max_tokens: Some(effective_side_max_tokens),
+                        max_tokens_clamped: side_max_tokens_clamped,
+                        prompt_floor_verified: winning_prompt_floor_verified,
+                    };
+                    return Ok((response, meta));
                 }
                 Ok(Err(err)) => err,
             };
@@ -2479,8 +2520,9 @@ impl ApiClient {
             let attempt_usage = self
                 .usage_ledger
                 .begin(body["model"].as_str().unwrap_or_default());
+            let measured_body_prompt_tokens = estimate_body_prompt_tokens(&body);
             let expected_prompt_floor =
-                crate::api::types::expected_prompt_floor_for(estimate_body_prompt_tokens(&body));
+                crate::api::types::expected_prompt_floor_for(measured_body_prompt_tokens);
             attempt_usage.set_expected_prompt_floor(expected_prompt_floor);
             let prior_receipts = receipts.clone();
             receipts.push(attempt_usage.receipt());
@@ -2585,6 +2627,7 @@ impl ApiClient {
                                     .with_adaptive_token_budget(adaptive_budget)
                                     .with_speed_tracker(self.speed_tracker.clone())
                                     .with_expected_prompt_floor(expected_prompt_floor)
+                                    .with_estimated_prompt_tokens(measured_body_prompt_tokens)
                                     .with_degrade_on_prompt_floor_violation(
                                         opts.degrade_on_prompt_floor_violation,
                                     )
@@ -3430,6 +3473,11 @@ impl ApiClient {
                             eprintln!("=== RAW API RESPONSE ===\n{}\n=== END RAW ===", redacted);
                         }
 
+                        let winning_raw_prompt_present =
+                            serde_json::from_str::<serde_json::Value>(&body_text)
+                                .ok()
+                                .and_then(|v| v.get("usage")?.get("prompt_tokens")?.as_u64())
+                                .is_some();
                         let _ = attempt_usage.record_json(&body_text);
                         let mut chat_response: ChatResponse = serde_json::from_str(&body_text)
                             .context("Failed to parse response JSON")?;
@@ -3464,14 +3512,22 @@ impl ApiClient {
                                     chat_response.usage.completion_tokens as f64 / elapsed_secs,
                                 );
                         }
-                        let coverage = super::usage::receipt_coverage(&[attempt_usage.receipt()]);
-                        if !coverage.prompt || !coverage.completion || !coverage.total {
+                        let winning_coverage =
+                            super::usage::receipt_coverage(&[attempt_usage.receipt()]);
+                        if !winning_coverage.prompt
+                            || !winning_coverage.completion
+                            || !winning_coverage.total
+                        {
                             let (prompt, completion) = measured_chat_tokens(&body, &chat_response);
                             attempt_usage.record_fallback(prompt, completion);
                         }
                         if reasoning_budget_exhausted(&chat_response).is_none() {
                             attempt_usage.complete();
                         }
+                        let winning_usage = attempt_usage
+                            .receipt()
+                            .usage()
+                            .unwrap_or_else(|| chat_response.usage.clone());
                         chat_response.usage = super::usage::aggregate_receipts(&receipts);
                         let has_reasoning_content = chat_response.choices.iter().any(|c| {
                             c.reasoning_content
@@ -3505,6 +3561,9 @@ impl ApiClient {
                             body,
                             coverage: super::usage::receipt_coverage(&receipts),
                             accounted_usage: super::usage::accounted_receipts(&receipts),
+                            winning_usage,
+                            winning_coverage,
+                            winning_raw_prompt_present,
                         });
                     }
 
@@ -3795,7 +3854,9 @@ impl ApiClient {
         let ChatCallResult {
             mut response,
             mut body,
-            mut coverage,
+            mut winning_usage,
+            mut winning_coverage,
+            mut winning_raw_prompt_present,
             ..
         } = self
             .send_request_with_retry(
@@ -3805,6 +3866,7 @@ impl ApiClient {
                 Some(profile),
             )
             .await?;
+        let mut discarded_usage: Option<Usage> = None;
         if let Some(reasoning_chars) = reasoning_budget_exhausted(&response) {
             let pinned = extra_body_pins_reasoning(profile.extra_body.as_ref());
             if pinned || matches!(thinking, ThinkingMode::StepDown(_)) {
@@ -3822,7 +3884,7 @@ impl ApiClient {
                 .into());
             };
             let step_desc = step_down.describe();
-            let discarded = response.usage.clone();
+            discarded_usage = Some(response.usage.clone());
             let retried = self
                 .send_request_with_retry(
                     body,
@@ -3831,9 +3893,11 @@ impl ApiClient {
                     Some(profile),
                 )
                 .await?;
-            coverage = coverage.intersect(retried.coverage);
             body = retried.body;
             response = retried.response;
+            winning_usage = retried.winning_usage;
+            winning_coverage = retried.winning_coverage;
+            winning_raw_prompt_present = retried.winning_raw_prompt_present;
             if let Some(reasoning_chars) = reasoning_budget_exhausted(&response) {
                 return Err(ApiError::ReasoningBudgetExhausted {
                     reasoning_chars,
@@ -3841,7 +3905,6 @@ impl ApiClient {
                 }
                 .into());
             }
-            super::usage::add_response_usage(&mut response.usage, &discarded);
         }
         let final_effective_max_tokens = body
             .get("max_tokens")
@@ -3850,13 +3913,18 @@ impl ApiClient {
             .unwrap_or(out_budget.effective_max_tokens);
         response.effective_max_tokens = Some(final_effective_max_tokens);
         response.max_tokens_clamped = final_effective_max_tokens < out_budget.requested_max_tokens;
-        let effective_prompt_for_floor = response.usage.effective_prompt_tokens_for_floor();
-        if coverage.prompt && effective_prompt_for_floor > 0 {
+        let effective_prompt_for_floor = if winning_coverage.prompt {
+            winning_usage.effective_prompt_tokens_for_floor()
+        } else {
+            0
+        };
+        if winning_coverage.prompt || winning_raw_prompt_present {
             if let Some(floor) = crate::api::types::expected_prompt_floor_for(estimated_tokens) {
-                if !response.usage.verifies_prompt_floor(floor) {
+                if !winning_coverage.prompt || !winning_usage.verifies_prompt_floor(floor) {
                     warn!(
                         model = %response.model,
-                        reported_prompt_tokens = response.usage.prompt_tokens,
+                        reported_prompt_tokens = winning_usage.prompt_tokens,
+                        provider_reported_prompt = winning_coverage.prompt,
                         effective_prompt_tokens = effective_prompt_for_floor,
                         expected_prompt_floor = floor,
                         "Profile chat response failed prompt-floor verification"
@@ -3869,10 +3937,13 @@ impl ApiClient {
                 }
             }
         }
+        if let Some(discarded) = discarded_usage {
+            super::usage::add_response_usage(&mut response.usage, &discarded);
+        }
         let elapsed_ms = call_timing.elapsed_ms();
         self.record_call_shape(
-            response.usage.prompt_tokens as u64,
-            response.usage.completion_tokens as u64,
+            winning_usage.prompt_tokens as u64,
+            winning_usage.completion_tokens as u64,
             elapsed_ms,
         );
         if elapsed_ms >= self.zero_content_long_call_threshold_ms()
