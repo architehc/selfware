@@ -4,7 +4,7 @@ Ready-to-paste Play Store listing copy, **Google Play Data Safety Form** exact a
 
 > **Application ID:** `design.selfware.substrate`  
 > **ABI:** `arm64-v8a` (64-bit native Rust `libselfware_mobile.so` + C99 JNI `libselfware_mobile_jni.so`)  
-> **SDK Envelope:** `minSdk = 31` (Android 12+, required for `SpeechRecognizer.createOnDeviceSpeechRecognizer`), `targetSdk = 35` (Android 15)
+> **SDK Envelope:** `minSdk = 29` (Android 10+, with API 31+ `SpeechRecognizer.createOnDeviceSpeechRecognizer` and 16 kHz local PCM fallback on API 29–30), `targetSdk = 35` (Android 15)
 
 ---
 

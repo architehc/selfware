@@ -92,7 +92,7 @@ private struct LiquidMaterializeModifier: ViewModifier {
             .onAppear {
                 triggerBloom()
             }
-            .onChange(of: materializationKey) { _, _ in
+            .onChangeCompat(of: materializationKey) { _ in
                 if calmMode {
                     appeared = true
                 } else {
@@ -196,8 +196,8 @@ private struct VaultSealRecordsBadge: View {
         .onAppear {
             lastSeenCount = totalRecords
         }
-        .onChange(of: totalRecords) { oldValue, newValue in
-            let baseline = max(oldValue, lastSeenCount)
+        .onChangeCompat(of: totalRecords) { newValue in
+            let baseline = lastSeenCount
             lastSeenCount = newValue
             if newValue > baseline {
                 triggerVaultSealShimmer()

@@ -505,9 +505,11 @@ class HardwareProbeInstrumentedTest {
         assertNotNull(serviceMap.optJSONArray("saga_specific"))
 
         // Probe on-device STT, 16 kHz PCM AudioRecord buffer, and offline TTS voices honestly.
-        val onDeviceSttAvailable = runCatching {
-            SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
-        }.getOrDefault(false)
+        val onDeviceSttAvailable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }.getOrDefault(false)
+        } else {
+            false
+        }
         val pcmMinBufferBytes = runCatching {
             AudioRecord.getMinBufferSize(
                 16_000,

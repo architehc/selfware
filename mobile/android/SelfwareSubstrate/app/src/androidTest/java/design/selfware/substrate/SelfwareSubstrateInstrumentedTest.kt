@@ -51,7 +51,11 @@ class SelfwareSubstrateInstrumentedTest {
         val orbNode = composeTestRule.onNodeWithTag("floating_phi_orb").assertIsDisplayed()
         val orbBounds = orbNode.getUnclippedBoundsInRoot()
         val dm = composeTestRule.activity.resources.displayMetrics
-        val winBounds = composeTestRule.activity.windowManager.currentWindowMetrics.bounds
+        val winBounds = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            composeTestRule.activity.windowManager.currentWindowMetrics.bounds
+        } else {
+            android.graphics.Rect(0, 0, dm.widthPixels, dm.heightPixels)
+        }
         val screenWidthDp = winBounds.width().toFloat() / dm.density
         val screenHeightDp = winBounds.height().toFloat() / dm.density
         assertTrue("Orb clipped left on live device: $orbBounds", orbBounds.left.value >= -0.5f)

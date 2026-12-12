@@ -712,6 +712,10 @@ public struct RealDeviceToolExecutionView: View {
                             "neural_live": isLive,
                             "elapsed_ms": round(ms * 10.0) / 10.0,
                             "generated_tokens": res.generatedTokens,
+                            "compute_backend": res.routerComputeBackend ?? "unknown",
+                            "prefill_ms": round((res.timingsMs["router_prefill_ms"] ?? res.timingsMs["prefill_ms"] ?? 0.0) * 10.0) / 10.0,
+                            "decode_ms": round((res.timingsMs["router_decode_ms"] ?? res.timingsMs["decode_ms"] ?? 0.0) * 10.0) / 10.0,
+                            "decode_tps": round((res.timingsMs["router_decode_tps"] ?? res.timingsMs["decode_tps"] ?? 0.0) * 10.0) / 10.0,
                         ])
                     }
                     let sortedMs = s18Latencies.sorted()

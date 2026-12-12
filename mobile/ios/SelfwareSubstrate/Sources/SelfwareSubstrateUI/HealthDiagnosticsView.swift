@@ -476,7 +476,7 @@ public struct HealthDiagnosticsView: View {
                 viewModel.burnEphemeralSession()
             }
         }
-        .onChange(of: scenePhase) { _, newPhase in
+        .onChangeCompat(of: scenePhase) { newPhase in
             if newPhase == .background && viewModel.persistenceMode == .ephemeralBurn {
                 viewModel.burnEphemeralSession()
             }
@@ -494,10 +494,10 @@ public struct HealthDiagnosticsView: View {
         }
         #endif
         #if canImport(PhotosUI) && !os(macOS)
-        .onChange(of: selectedPhotoItem) { _, newItem in
+        .onChangeCompat(of: selectedPhotoItem) { newItem in
             viewModel.handlePhotoPickerSelectionChanged(hasSelection: newItem != nil)
         }
-        .onChange(of: viewModel.hasImageAttachment) { _, isAttached in
+        .onChangeCompat(of: viewModel.hasImageAttachment) { isAttached in
             if !isAttached {
                 selectedPhotoItem = nil
             }

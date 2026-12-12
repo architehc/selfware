@@ -22,7 +22,7 @@
 use std::cell::UnsafeCell;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -41,10 +41,15 @@ use super::gguf_loader::{
 };
 use super::gguf_preflight::GgmlType;
 use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
+use super::gpu_vulkan::{
+    VulkanBuffer, VulkanComputeBackend, VulkanKernelKind, VulkanSingleCbOp, VulkanSingleCbPool,
+    VulkanWeightRegion,
+};
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{
-    dequantize_row, matvec_batch_q8_0_with_acts, matvec_rows_q8_0, uses_q8_0_activation,
-    Q8_0Activation,
+    dequantize_row, hint_batch_pool_park, matvec_batch_q8_0_with_acts,
+    matvec_indexed_rows_q8_0_argmax, matvec_rows_q8_0, matvec_rows_q8_0_argmax,
+    uses_q8_0_activation, Q8_0Activation,
 };
 use super::kv_cache::{
     measured_available_ram_mb_for_auto_kv, resolve_auto_kv_plan_with_provenance, KvCache,
@@ -54,8 +59,9 @@ use super::native_server::{
     format_chat_prompt_for_arch, NativeCausalModel, NativeChatMessage, NativeStreamResult,
 };
 use super::quant_kernels::{
-    detect_cpu_isa, geglu_tanh_mul_inplace, rms_norm_inplace, rms_norm_into, vec_add_inplace,
-    CpuIsa,
+    current_android_tid, current_mobile_thermal_level, detect_cpu_isa, geglu_tanh_mul_inplace,
+    rms_norm_inplace, rms_norm_into, vec_add_inplace, CpuIsa, MobilePcorePinGuard,
+    MobilePerfHintSession,
 };
 use super::EngineKind;
 
@@ -450,17 +456,41 @@ struct Gemma3LayerWeights {
 
 const POOL_FAST_SPIN_ITERS: u32 = 1_024;
 #[cfg(target_os = "android")]
-const POOL_SPIN_BUDGET_MICROS: u64 = 250;
+const POOL_SPIN_BUDGET_MICROS: u64 = 50;
 #[cfg(not(target_os = "android"))]
 const POOL_SPIN_BUDGET_MICROS: u64 = 60;
 const MAIN_WAIT_FAST_SPIN_ITERS: u32 = 2_048;
-#[cfg(target_os = "android")]
-const MAIN_WAIT_SPIN_BUDGET_MICROS: u64 = 250;
-#[cfg(not(target_os = "android"))]
 const MAIN_WAIT_SPIN_BUDGET_MICROS: u64 = 60;
 const CONTENDED_SPIN_ITERS: u32 = 256;
-const CONTENDED_BACKOFF_DISPATCHES: u32 = 64;
+const CONTENDED_BACKOFF_DISPATCHES: u32 = 4;
 const MAX_MULTI_MATRICES: usize = 3;
+const MAX_POOL_THREADS: usize = 32;
+
+#[repr(align(64))]
+struct ArgmaxSlot {
+    best_id: UnsafeCell<u32>,
+    best_val: UnsafeCell<f32>,
+}
+
+impl ArgmaxSlot {
+    fn new() -> Self {
+        Self {
+            best_id: UnsafeCell::new(0),
+            best_val: UnsafeCell::new(f32::NEG_INFINITY),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MatvecJobKind {
+    Dense,
+    ArgmaxContiguous,
+    ArgmaxIndexed {
+        ids_ptr: usize,
+        ids_len: usize,
+        total_vocab_rows: usize,
+    },
+}
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
@@ -490,6 +520,7 @@ impl MatvecTarget {
 
 #[derive(Clone, Copy)]
 struct MatvecJob {
+    kind: MatvecJobKind,
     targets: [MatvecTarget; MAX_MULTI_MATRICES],
     num_targets: usize,
     x_ptr: usize,
@@ -501,27 +532,34 @@ struct MatvecJob {
 }
 
 struct PoolShared {
-    generation: CachePadded<AtomicU64>,
+    pcore_gen: CachePadded<AtomicU64>,
+    ecore_gen: CachePadded<AtomicU64>,
     active_workers: CachePadded<AtomicUsize>,
     next_row: CachePadded<AtomicUsize>,
-    sleeping_workers: AtomicUsize,
+    pcore_sleeping: AtomicUsize,
+    ecore_sleeping: AtomicUsize,
     contended_countdown: AtomicU32,
     main_waiting: AtomicBool,
     shutdown: AtomicBool,
     had_error: AtomicBool,
     dispatch_busy: AtomicBool,
+    worker_tids: Box<[AtomicI32]>,
+    argmax_slots: Box<[ArgmaxSlot]>,
     job: UnsafeCell<Option<MatvecJob>>,
-    park_mu: Mutex<()>,
-    park_cv: Condvar,
+    pcore_park_mu: Mutex<()>,
+    pcore_park_cv: Condvar,
+    ecore_park_mu: Mutex<()>,
+    ecore_park_cv: Condvar,
     done_mu: Mutex<()>,
     done_cv: Condvar,
 }
 
 // SAFETY: `job` is written ONLY while holding `dispatch_busy` and
-// `active_workers == 0`, published via `generation.fetch_add(1, SeqCst)`, read
-// ONLY after `Acquire` load of `generation`, and cleared ONLY after
-// `active_workers.load(Acquire) == 0` synchronizes-with every worker's
-// `active_workers.fetch_sub(1, SeqCst)` in `WorkerFinishGuard`.
+// `active_workers == 0`, published via `pcore_gen`/`ecore_gen` `SeqCst`
+// increments, read ONLY after `Acquire` load of the worker's tier generation,
+// and cleared ONLY after `active_workers.load(Acquire) == 0` synchronizes-with
+// every dispatched worker's `active_workers.fetch_sub(1, SeqCst)` in
+// `WorkerFinishGuard`.
 unsafe impl Sync for PoolShared {}
 
 struct WorkerFinishGuard<'a> {
@@ -613,9 +651,93 @@ impl Drop for MainWaitGuard<'_> {
 /// Caller holds `MainWaitGuard` ensuring all referenced slices remain live
 /// until every worker completes, and `next_row` hands out strictly disjoint
 /// virtual row intervals `[v_start, v_end)` so output sub-slices never alias.
-unsafe fn execute_matvec_dynamic(job: MatvecJob, next_row: &AtomicUsize) -> bool {
+unsafe fn execute_matvec_dynamic(
+    job: MatvecJob,
+    next_row: &AtomicUsize,
+    slot_idx: usize,
+    argmax_slots: &[ArgmaxSlot],
+) -> bool {
     let x = std::slice::from_raw_parts(job.x_ptr as *const f32, job.x_len);
     let act_q8 = &*(job.act_q8_ptr as *const Q8_0Activation);
+
+    match job.kind {
+        MatvecJobKind::ArgmaxContiguous => {
+            let t = &job.targets[0];
+            let w = std::slice::from_raw_parts(t.w_ptr as *const u8, t.w_len);
+            let mut local_best_id = u32::MAX;
+            let mut local_best_val = f32::NEG_INFINITY;
+            loop {
+                let start = next_row.fetch_add(job.tile_rows, Ordering::Relaxed);
+                if start >= job.total_rows {
+                    break;
+                }
+                let end = (start + job.tile_rows).min(job.total_rows);
+                let w_chunk = &w[start * t.row_bytes..end * t.row_bytes];
+                let Ok((idx, val)) = matvec_rows_q8_0_argmax(
+                    t.qtype,
+                    w_chunk,
+                    t.row_bytes,
+                    end - start,
+                    start,
+                    x,
+                    act_q8,
+                    job.isa,
+                ) else {
+                    return false;
+                };
+                let idx_u32 = idx as u32;
+                if val > local_best_val || (val == local_best_val && idx_u32 < local_best_id) {
+                    local_best_val = val;
+                    local_best_id = idx_u32;
+                }
+            }
+            if let Some(slot) = argmax_slots.get(slot_idx) {
+                *slot.best_id.get() = local_best_id;
+                *slot.best_val.get() = local_best_val;
+            }
+            return true;
+        }
+        MatvecJobKind::ArgmaxIndexed {
+            ids_ptr,
+            ids_len,
+            total_vocab_rows,
+        } => {
+            let t = &job.targets[0];
+            let w = std::slice::from_raw_parts(t.w_ptr as *const u8, t.w_len);
+            let ids = std::slice::from_raw_parts(ids_ptr as *const u32, ids_len);
+            let mut local_best_id = u32::MAX;
+            let mut local_best_val = f32::NEG_INFINITY;
+            loop {
+                let start = next_row.fetch_add(job.tile_rows, Ordering::Relaxed);
+                if start >= ids_len {
+                    break;
+                }
+                let end = (start + job.tile_rows).min(ids_len);
+                let Ok((id, val)) = matvec_indexed_rows_q8_0_argmax(
+                    t.qtype,
+                    w,
+                    t.row_bytes,
+                    total_vocab_rows,
+                    &ids[start..end],
+                    x,
+                    act_q8,
+                    job.isa,
+                ) else {
+                    return false;
+                };
+                if val > local_best_val || (val == local_best_val && id < local_best_id) {
+                    local_best_val = val;
+                    local_best_id = id;
+                }
+            }
+            if let Some(slot) = argmax_slots.get(slot_idx) {
+                *slot.best_id.get() = local_best_id;
+                *slot.best_val.get() = local_best_val;
+            }
+            return true;
+        }
+        MatvecJobKind::Dense => {}
+    }
 
     if job.num_targets == 1 {
         let t = &job.targets[0];
@@ -669,28 +791,55 @@ unsafe fn execute_matvec_dynamic(job: MatvecJob, next_row: &AtomicUsize) -> bool
     }
 }
 
+/// Two-tier heterogeneous work-stealing matvec thread pool.
+///
+/// - **Tier 0 (`1..pcore_threads`)**: Performance/Prime cores pinned via
+///   `pin_current_thread_to_mobile_pcores()`, woken on every multi-threaded
+///   projection with minimal spin-wait latency.
+/// - **Tier 1 (`pcore_threads..num_threads`)**: Efficiency/remaining physical
+///   cores pinned via `pin_current_thread_to_mobile_ecores()`, kept asleep at
+///   `0` futex overhead on small per-layer matvecs and woken dynamically with
+///   fine-grained work-stealing tiles on memory-bandwidth-bound bursts
+///   (`lm_head`, large projections on `<= 2` P-core mid-range phones, and
+///   batched prefill).
 struct MatvecPool {
+    pcore_threads: usize,
     num_threads: usize,
     shared: Arc<PoolShared>,
     workers: Vec<JoinHandle<()>>,
 }
 
 impl MatvecPool {
-    fn new(num_threads: usize) -> Self {
-        let num_threads = num_threads.max(1);
+    fn new(pcore_threads: usize, total_threads: usize) -> Self {
+        let num_threads = total_threads.max(pcore_threads).clamp(1, MAX_POOL_THREADS);
+        let pcore_threads = pcore_threads.clamp(1, num_threads);
+        let worker_tids: Box<[AtomicI32]> = (0..num_threads)
+            .map(|_| AtomicI32::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let argmax_slots: Box<[ArgmaxSlot]> = (0..num_threads)
+            .map(|_| ArgmaxSlot::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let shared = Arc::new(PoolShared {
-            generation: CachePadded(AtomicU64::new(0)),
+            pcore_gen: CachePadded(AtomicU64::new(0)),
+            ecore_gen: CachePadded(AtomicU64::new(0)),
             active_workers: CachePadded(AtomicUsize::new(0)),
             next_row: CachePadded(AtomicUsize::new(0)),
-            sleeping_workers: AtomicUsize::new(0),
+            pcore_sleeping: AtomicUsize::new(0),
+            ecore_sleeping: AtomicUsize::new(0),
             contended_countdown: AtomicU32::new(0),
             main_waiting: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             had_error: AtomicBool::new(false),
             dispatch_busy: AtomicBool::new(false),
+            worker_tids,
+            argmax_slots,
             job: UnsafeCell::new(None),
-            park_mu: Mutex::new(()),
-            park_cv: Condvar::new(),
+            pcore_park_mu: Mutex::new(()),
+            pcore_park_cv: Condvar::new(),
+            ecore_park_mu: Mutex::new(()),
+            ecore_park_cv: Condvar::new(),
             done_mu: Mutex::new(()),
             done_cv: Condvar::new(),
         });
@@ -698,14 +847,47 @@ impl MatvecPool {
         let mut workers = Vec::with_capacity(num_threads.saturating_sub(1));
         for worker_idx in 1..num_threads {
             let s = Arc::clone(&shared);
+            let is_ecore = worker_idx >= pcore_threads;
             let handle = thread::Builder::new()
-                .name(format!("selfware-gemma3-w{worker_idx}"))
+                .name(if is_ecore {
+                    format!("selfware-gemma3-e{worker_idx}")
+                } else {
+                    format!("selfware-gemma3-w{worker_idx}")
+                })
                 .spawn(move || {
-                    super::quant_kernels::pin_current_thread_to_mobile_pcores();
+                    if is_ecore {
+                        super::quant_kernels::pin_current_thread_to_mobile_ecores();
+                    } else {
+                        super::quant_kernels::pin_current_thread_to_mobile_pcores();
+                    }
+                    let tid = current_android_tid();
+                    if tid > 0 {
+                        s.worker_tids[worker_idx].store(tid, Ordering::Relaxed);
+                    }
+                    let tier_gen = if is_ecore {
+                        &s.ecore_gen.0
+                    } else {
+                        &s.pcore_gen.0
+                    };
+                    let tier_sleeping = if is_ecore {
+                        &s.ecore_sleeping
+                    } else {
+                        &s.pcore_sleeping
+                    };
+                    let tier_mu = if is_ecore {
+                        &s.ecore_park_mu
+                    } else {
+                        &s.pcore_park_mu
+                    };
+                    let tier_cv = if is_ecore {
+                        &s.ecore_park_cv
+                    } else {
+                        &s.pcore_park_cv
+                    };
                     let mut seen_gen = 0u64;
                     loop {
                         let contended = s.contended_countdown.load(Ordering::Relaxed) > 0;
-                        let fast_limit = if contended {
+                        let fast_limit = if is_ecore || contended {
                             CONTENDED_SPIN_ITERS
                         } else {
                             POOL_FAST_SPIN_ITERS
@@ -714,7 +896,7 @@ impl MatvecPool {
                         let mut spin_start: Option<std::time::Instant> = None;
                         let budget = std::time::Duration::from_micros(POOL_SPIN_BUDGET_MICROS);
                         loop {
-                            let g = s.generation.0.load(Ordering::Acquire);
+                            let g = tier_gen.load(Ordering::Acquire);
                             if g != seen_gen {
                                 seen_gen = g;
                                 break;
@@ -724,7 +906,8 @@ impl MatvecPool {
                             }
                             spins = spins.wrapping_add(1);
                             if spins >= fast_limit {
-                                let should_park = if contended
+                                let should_park = if is_ecore
+                                    || contended
                                     || s.contended_countdown.load(Ordering::Relaxed) > 0
                                 {
                                     true
@@ -734,24 +917,21 @@ impl MatvecPool {
                                     spins & 0x7f == 0 && start.elapsed() >= budget
                                 };
                                 if should_park {
-                                    let mut guard = s
-                                        .park_mu
-                                        .lock()
-                                        .unwrap_or_else(|poison| poison.into_inner());
-                                    s.sleeping_workers.fetch_add(1, Ordering::SeqCst);
+                                    let mut guard =
+                                        tier_mu.lock().unwrap_or_else(|poison| poison.into_inner());
+                                    tier_sleeping.fetch_add(1, Ordering::SeqCst);
                                     loop {
-                                        let g2 = s.generation.0.load(Ordering::SeqCst);
+                                        let g2 = tier_gen.load(Ordering::SeqCst);
                                         if g2 != seen_gen {
                                             seen_gen = g2;
-                                            s.sleeping_workers.fetch_sub(1, Ordering::Relaxed);
+                                            tier_sleeping.fetch_sub(1, Ordering::Relaxed);
                                             break;
                                         }
                                         if s.shutdown.load(Ordering::SeqCst) {
-                                            s.sleeping_workers.fetch_sub(1, Ordering::Relaxed);
+                                            tier_sleeping.fetch_sub(1, Ordering::Relaxed);
                                             return;
                                         }
-                                        guard = s
-                                            .park_cv
+                                        guard = tier_cv
                                             .wait(guard)
                                             .unwrap_or_else(|poison| poison.into_inner());
                                     }
@@ -768,7 +948,12 @@ impl MatvecPool {
                             // Catch unwinds so a worker never exits permanently and deadlocks future jobs.
                             let ok =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                                    execute_matvec_dynamic(j, &s.next_row.0)
+                                    execute_matvec_dynamic(
+                                        j,
+                                        &s.next_row.0,
+                                        worker_idx,
+                                        &s.argmax_slots,
+                                    )
                                 }))
                                 .unwrap_or(false);
                             if !ok {
@@ -782,9 +967,57 @@ impl MatvecPool {
         }
 
         Self {
+            pcore_threads,
             num_threads,
             shared,
             workers,
+        }
+    }
+
+    /// Decide whether a matvec of `total_ops` MACs should wake Tier-1 E-core /
+    /// remaining physical cores in addition to Tier-0 P-cores.
+    ///
+    /// - On `<= 2` P-core mid-range phones (e.g. Moto G71 / Galaxy M32 / Tab A9+
+    ///   with 2P+6E), unleashes all 8 cores for `>= 1M` ops (QKV, FFN, `lm_head`).
+    /// - On `>= 3` P-core flagships (e.g. Pixel 7–10, Galaxy S23/S24 10-core),
+    ///   keeps tiny per-layer matvecs strictly zero-futex on P-cores and unleashes
+    ///   ALL physical cores on giant memory-bandwidth-bound projections (`>= 12M`
+    ///   ops, e.g. `lm_head` `167.8M` ops).
+    #[inline]
+    fn should_use_all_cores(&self, total_ops: usize) -> bool {
+        if self.num_threads <= self.pcore_threads {
+            return false;
+        }
+        if self.pcore_threads <= 2 {
+            total_ops >= 1_048_576
+        } else {
+            total_ops >= 12_000_000
+        }
+    }
+
+    #[inline]
+    fn wake_workers(&self, use_all: bool) {
+        if self.pcore_threads > 1 {
+            self.shared.pcore_gen.0.fetch_add(1, Ordering::SeqCst);
+            if self.shared.pcore_sleeping.load(Ordering::SeqCst) > 0 {
+                let _guard = self
+                    .shared
+                    .pcore_park_mu
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                self.shared.pcore_park_cv.notify_all();
+            }
+        }
+        if use_all && self.num_threads > self.pcore_threads {
+            self.shared.ecore_gen.0.fetch_add(1, Ordering::SeqCst);
+            if self.shared.ecore_sleeping.load(Ordering::SeqCst) > 0 {
+                let _guard = self
+                    .shared
+                    .ecore_park_mu
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                self.shared.ecore_park_cv.notify_all();
+            }
         }
     }
 
@@ -831,8 +1064,15 @@ impl MatvecPool {
             total_ops = total_ops.saturating_add(mat.out_rows.saturating_mul(mat.in_cols));
         }
 
+        let use_all = self.should_use_all_cores(total_ops);
+        let active_threads = if use_all {
+            self.num_threads
+        } else {
+            self.pcore_threads
+        };
+
         // Small projections run inline without thread wake overhead.
-        if self.num_threads <= 1
+        if active_threads <= 1
             || total_rows < 64
             || total_ops < 262_144
             || self
@@ -873,9 +1113,14 @@ impl MatvecPool {
             return Ok(());
         }
 
-        let n_workers = self.workers.len();
-        let tile_rows = ((total_rows / (self.num_threads * 4)).clamp(16, 256) + 3) & !3;
+        let n_workers = active_threads - 1;
+        let tile_rows = if use_all {
+            ((total_rows / (active_threads * 12)).clamp(16, 128) + 3) & !3
+        } else {
+            ((total_rows / (active_threads * 4)).clamp(16, 256) + 3) & !3
+        };
         let job = MatvecJob {
+            kind: MatvecJobKind::Dense,
             targets,
             num_targets,
             x_ptr: x.as_ptr() as usize,
@@ -903,15 +1148,7 @@ impl MatvecPool {
             .0
             .store(n_workers, Ordering::Relaxed);
 
-        self.shared.generation.0.fetch_add(1, Ordering::SeqCst);
-        if self.shared.sleeping_workers.load(Ordering::SeqCst) > 0 {
-            let _guard = self
-                .shared
-                .park_mu
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            self.shared.park_cv.notify_all();
-        }
+        self.wake_workers(use_all);
 
         // Calling thread participates in dynamic work-stealing alongside workers.
         // SAFETY: `MainWaitGuard` guarantees every slice remains live until all workers finish.
@@ -919,13 +1156,202 @@ impl MatvecPool {
             let _wait_guard = MainWaitGuard {
                 shared: &self.shared,
             };
-            unsafe { execute_matvec_dynamic(job, &self.shared.next_row.0) }
+            unsafe {
+                execute_matvec_dynamic(job, &self.shared.next_row.0, 0, &self.shared.argmax_slots)
+            }
         };
 
         if !main_ok || self.shared.had_error.load(Ordering::Relaxed) {
             bail!("matvec kernel error on {:?} matrix", items[0].0.qtype);
         }
         Ok(())
+    }
+
+    fn collect_adpf_tids(&self) -> Vec<i32> {
+        let mut tids = Vec::with_capacity(self.pcore_threads);
+        let main_tid = current_android_tid();
+        if main_tid > 0 {
+            tids.push(main_tid);
+        }
+        // Register main + Tier-0 P-core workers with ADPF uclamp boosting so EAS
+        // maximizes Prime/Big clocks while Tier-1 E-core workers stay pinned on E-cores.
+        for slot in self
+            .shared
+            .worker_tids
+            .iter()
+            .skip(1)
+            .take(self.pcore_threads.saturating_sub(1))
+        {
+            let t = slot.load(Ordering::Relaxed);
+            if t > 0 && !tids.contains(&t) {
+                tids.push(t);
+            }
+        }
+        tids
+    }
+
+    /// Parallel fused `lm_head` matvec + exact greedy argmax without writing
+    /// a `vocab_size * 4 B` `logits` slice. If `shortlist_ids` is `Some(ids)`
+    /// (non-empty sorted unique token IDs), evaluates only those rows.
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_argmax(
+        &self,
+        raw_file: &[u8],
+        mat: &MatrixRef,
+        x: &[f32],
+        act_q8: &mut Q8_0Activation,
+        isa: CpuIsa,
+        shortlist_ids: Option<&[u32]>,
+    ) -> Result<u32> {
+        ensure!(
+            x.len() == mat.in_cols,
+            "matvec_argmax dimension mismatch: mat_cols={}, x={}",
+            mat.in_cols,
+            x.len()
+        );
+        if mat.out_rows == 0 {
+            return Ok(0);
+        }
+        if uses_q8_0_activation(mat.qtype) {
+            act_q8.quantize_into(x)?;
+        }
+        let w = &raw_file[mat.range.clone()];
+        let work_rows = shortlist_ids.map_or(mat.out_rows, <[u32]>::len);
+        if work_rows == 0 {
+            return Ok(0);
+        }
+
+        let work_ops = work_rows.saturating_mul(mat.in_cols);
+        let use_all = self.should_use_all_cores(work_ops);
+        let active_threads = if use_all {
+            self.num_threads
+        } else {
+            self.pcore_threads
+        };
+
+        if active_threads <= 1
+            || work_rows < 64
+            || work_ops < 262_144
+            || self
+                .shared
+                .dispatch_busy
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            return if let Some(ids) = shortlist_ids {
+                let (best_id, _) = matvec_indexed_rows_q8_0_argmax(
+                    mat.qtype,
+                    w,
+                    mat.row_bytes,
+                    mat.out_rows,
+                    ids,
+                    x,
+                    act_q8,
+                    isa,
+                )?;
+                Ok(best_id)
+            } else {
+                let (best_idx, _) = matvec_rows_q8_0_argmax(
+                    mat.qtype,
+                    w,
+                    mat.row_bytes,
+                    mat.out_rows,
+                    0,
+                    x,
+                    act_q8,
+                    isa,
+                )?;
+                Ok(best_idx as u32)
+            };
+        }
+
+        let mut targets = [MatvecTarget::EMPTY; MAX_MULTI_MATRICES];
+        targets[0] = MatvecTarget {
+            w_ptr: w.as_ptr() as usize,
+            w_len: w.len(),
+            out_ptr: 0,
+            row_bytes: mat.row_bytes,
+            qtype: mat.qtype,
+            rows: mat.out_rows,
+            row_offset: 0,
+        };
+        let n_workers = active_threads - 1;
+        let tile_rows = if use_all {
+            ((work_rows / (active_threads * 16)).clamp(16, 128) + 7) & !7
+        } else {
+            ((work_rows / (active_threads * 8)).clamp(32, 1024) + 7) & !7
+        };
+        let kind = match shortlist_ids {
+            Some(ids) => MatvecJobKind::ArgmaxIndexed {
+                ids_ptr: ids.as_ptr() as usize,
+                ids_len: ids.len(),
+                total_vocab_rows: mat.out_rows,
+            },
+            None => MatvecJobKind::ArgmaxContiguous,
+        };
+        let job = MatvecJob {
+            kind,
+            targets,
+            num_targets: 1,
+            x_ptr: x.as_ptr() as usize,
+            x_len: x.len(),
+            act_q8_ptr: (act_q8 as *const Q8_0Activation) as usize,
+            isa,
+            total_rows: work_rows,
+            tile_rows,
+        };
+
+        // SAFETY: We hold `dispatch_busy` and `active_workers == 0`.
+        unsafe {
+            for slot in self.shared.argmax_slots.iter().take(active_threads) {
+                *slot.best_id.get() = u32::MAX;
+                *slot.best_val.get() = f32::NEG_INFINITY;
+            }
+            *self.shared.job.get() = Some(job);
+        }
+        let prev_contended = self.shared.contended_countdown.load(Ordering::Relaxed);
+        if prev_contended > 0 {
+            self.shared
+                .contended_countdown
+                .store(prev_contended - 1, Ordering::Relaxed);
+        }
+        self.shared.had_error.store(false, Ordering::Relaxed);
+        self.shared.next_row.0.store(0, Ordering::Relaxed);
+        self.shared
+            .active_workers
+            .0
+            .store(n_workers, Ordering::Relaxed);
+
+        self.wake_workers(use_all);
+
+        let main_ok = {
+            let _wait_guard = MainWaitGuard {
+                shared: &self.shared,
+            };
+            unsafe {
+                execute_matvec_dynamic(job, &self.shared.next_row.0, 0, &self.shared.argmax_slots)
+            }
+        };
+
+        if !main_ok || self.shared.had_error.load(Ordering::Relaxed) {
+            bail!("matvec_argmax kernel error on {:?} matrix", mat.qtype);
+        }
+
+        let mut best_id = shortlist_ids.and_then(|s| s.first().copied()).unwrap_or(0);
+        let mut best_val = f32::NEG_INFINITY;
+        // SAFETY: `MainWaitGuard` dropped above after `active_workers == 0` (`Acquire`/`SeqCst`),
+        // so all workers have finished writing their disjoint `argmax_slots`.
+        unsafe {
+            for slot in self.shared.argmax_slots.iter().take(active_threads) {
+                let v = *slot.best_val.get();
+                let id = *slot.best_id.get();
+                if id != u32::MAX && (v > best_val || (v == best_val && id < best_id)) {
+                    best_val = v;
+                    best_id = id;
+                }
+            }
+        }
+        Ok(best_id)
     }
 
     fn matvec_prequant(
@@ -982,10 +1408,18 @@ impl Drop for MatvecPool {
         {
             let _guard = self
                 .shared
-                .park_mu
+                .pcore_park_mu
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            self.shared.park_cv.notify_all();
+            self.shared.pcore_park_cv.notify_all();
+        }
+        {
+            let _guard = self
+                .shared
+                .ecore_park_mu
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            self.shared.ecore_park_cv.notify_all();
         }
         for handle in self.workers.drain(..) {
             let _ = handle.join();
@@ -2520,9 +2954,19 @@ struct Gemma3MetalSwaCheckpoint {
 }
 
 #[derive(Clone)]
+struct Gemma3VulkanSwaCheckpoint {
+    seq_len: usize,
+    token_hash: u64,
+    had_swa_eviction: bool,
+    /// Snapshotted raw interleaved `[K_f16 | V_f16]` bytes ONLY for local SWA layers.
+    swa_layers: Vec<(usize, Vec<u8>)>,
+}
+
+#[derive(Clone)]
 enum Gemma3PrefixCheckpoint {
     Cpu(KvPrefixCheckpoint),
     Metal(Gemma3MetalSwaCheckpoint),
+    Vulkan(Gemma3VulkanSwaCheckpoint),
 }
 
 impl Gemma3PrefixCheckpoint {
@@ -2531,6 +2975,7 @@ impl Gemma3PrefixCheckpoint {
         match self {
             Self::Cpu(c) => c.seq_len(),
             Self::Metal(c) => c.seq_len,
+            Self::Vulkan(c) => c.seq_len,
         }
     }
 
@@ -2539,6 +2984,7 @@ impl Gemma3PrefixCheckpoint {
         match self {
             Self::Cpu(c) => c.token_hash(),
             Self::Metal(c) => c.token_hash,
+            Self::Vulkan(c) => c.token_hash,
         }
     }
 }
@@ -3038,19 +3484,730 @@ impl Gemma3MetalDecodeState {
 }
 
 // ============================================================================
+// Single-Command-Buffer Vulkan 1.1+ GPU-Resident Decode State (Interleaved F16 KV)
+// ============================================================================
+
+/// Returns `true` when `SELFWARE_GEMMA3_VULKAN_SINGLE_CB` is not explicitly
+/// disabled (`"0"`, `"false"`, `"off"`, `"no"`). Defaults to `true`.
+fn gemma3_vulkan_single_cb_enabled() -> bool {
+    match std::env::var("SELFWARE_GEMMA3_VULKAN_SINGLE_CB") {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+struct Gemma3VulkanLayerState {
+    is_global: bool,
+    kv_capacity: usize,
+    kv_buf_bytes: usize,
+    kv_cache: VulkanBuffer,
+    attn_norm_off: u32,
+    q_norm_off: u32,
+    k_norm_off: u32,
+    post_attn_norm_off: u32,
+    ffn_norm_off: u32,
+    post_ffw_norm_off: u32,
+    q_kind: VulkanKernelKind,
+    q_woff: u32,
+    q_gx: u32,
+    ds_q: u64,
+    k_kind: VulkanKernelKind,
+    k_woff: u32,
+    k_gx: u32,
+    ds_k: u64,
+    v_kind: VulkanKernelKind,
+    v_woff: u32,
+    v_gx: u32,
+    ds_v: u64,
+    o_kind: VulkanKernelKind,
+    o_woff: u32,
+    o_gx: u32,
+    ds_o: u64,
+    gate_kind: VulkanKernelKind,
+    gate_woff: u32,
+    gate_gx: u32,
+    ds_gate: u64,
+    up_kind: VulkanKernelKind,
+    up_woff: u32,
+    up_gx: u32,
+    ds_up: u64,
+    down_kind: VulkanKernelKind,
+    down_woff: u32,
+    down_gx: u32,
+    ds_down: u64,
+    ds_k_norm_rope_kv: u64,
+    ds_flash_attn: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gemma3VulkanKvPrecision {
+    F16,
+    GsqQ4_0,
+    RotatedQ4_0,
+    TurboQuantK4V2,
+    RotatedQ2_0,
+}
+
+impl Gemma3VulkanKvPrecision {
+    #[inline]
+    fn from_kv_precision(precision: KvPrecision, head_dim: usize) -> Self {
+        if !head_dim.is_multiple_of(32) {
+            return Self::F16;
+        }
+        match precision {
+            KvPrecision::GsqQ4_0 => Self::GsqQ4_0,
+            KvPrecision::RotatedQ4_0 => Self::RotatedQ4_0,
+            KvPrecision::RotatedQ4K2V | KvPrecision::TurboQuantK3V2 => Self::TurboQuantK4V2,
+            KvPrecision::RotatedQ2_0 => Self::RotatedQ2_0,
+            KvPrecision::F32 | KvPrecision::F16 | KvPrecision::Q8_0 => Self::F16,
+        }
+    }
+
+    #[inline]
+    fn as_kv_precision(self) -> KvPrecision {
+        match self {
+            Self::F16 => KvPrecision::F16,
+            Self::GsqQ4_0 => KvPrecision::GsqQ4_0,
+            Self::RotatedQ4_0 => KvPrecision::RotatedQ4_0,
+            Self::TurboQuantK4V2 => KvPrecision::RotatedQ4K2V,
+            Self::RotatedQ2_0 => KvPrecision::RotatedQ2_0,
+        }
+    }
+
+    #[inline]
+    fn shader_mode(self) -> u32 {
+        match self {
+            Self::F16 => 0,
+            Self::GsqQ4_0 => 1,
+            Self::RotatedQ4_0 => 2,
+            Self::TurboQuantK4V2 => 3,
+            Self::RotatedQ2_0 => 4,
+        }
+    }
+
+    /// Number of 32-bit `u32` words per `(slot, kv_head)` storing both K and V.
+    #[inline]
+    fn kv_head_words(self, head_dim: usize) -> usize {
+        match self {
+            Self::F16 => head_dim,
+            Self::GsqQ4_0 => (head_dim / 32) * 12,
+            Self::RotatedQ4_0 => (head_dim / 32) * 10,
+            Self::TurboQuantK4V2 => (head_dim / 32) * 8,
+            Self::RotatedQ2_0 => (head_dim / 32) * 6,
+        }
+    }
+
+    #[inline]
+    fn kv_pair_head_bytes(self, head_dim: usize) -> usize {
+        self.kv_head_words(head_dim).saturating_mul(4)
+    }
+}
+
+/// Persistent single-command-buffer Vulkan 1.1+ GPU-resident decode state for
+/// Gemma 3 / FunctionGemma with interleaved `F16` or compressed 4-bit GSQ /
+/// TurboQuant (`GsqQ4_0`, `RotatedQ4_0`, `TurboQuantK4V2`, `RotatedQ2_0`) KV
+/// ring buffers, pre-baked descriptor sets, word-unpacked 4-row `Q8_0`/`Q4_0`
+/// decode kernels, and 4-byte GPU argmax readback (1 `vkQueueSubmit + vkWaitForFences`
+/// per token).
+///
+/// **CRITICAL DROP ORDER**: `vulkan_decode: Option<Gemma3VulkanDecodeState>`
+/// MUST be declared strictly BEFORE `gpu: Option<GpuComputeExecutor>` so every
+/// `VulkanBuffer` and `VulkanSingleCbPool` drops before `vkDestroyDevice`.
+// Owned GPU handles (`desc_pool`, `norms_f32`, activation scratch buffers) are
+// kept alive here solely for RAII drop ordering while pre-baked descriptor sets
+// reference their raw Vulkan handles.
+#[allow(dead_code)]
+struct Gemma3VulkanDecodeState {
+    kv_precision: Gemma3VulkanKvPrecision,
+    desc_pool: VulkanSingleCbPool,
+    layers: Vec<Gemma3VulkanLayerState>,
+    norms_f32: VulkanBuffer,
+    x: VulkanBuffer,
+    norm: VulkanBuffer,
+    q: VulkanBuffer,
+    k: VulkanBuffer,
+    v: VulkanBuffer,
+    attn_out: VulkanBuffer,
+    proj: VulkanBuffer,
+    ffn_gate: VulkanBuffer,
+    ffn_up: VulkanBuffer,
+    ffn_hidden: VulkanBuffer,
+    logits: VulkanBuffer,
+    argmax_pvals: VulkanBuffer,
+    argmax_pids: VulkanBuffer,
+    argmax_out_id: VulkanBuffer,
+    output_norm_off: u32,
+    lm_kind: VulkanKernelKind,
+    lm_woff: u32,
+    lm_gx: u32,
+    ds_lm_head: u64,
+    ds_rms_x_to_norm: u64,
+    ds_rms_proj_to_norm: u64,
+    ds_add_x_norm: u64,
+    ds_geglu: u64,
+    ds_q_norm_rope: u64,
+    ds_softcap: u64,
+    ds_argmax_p1: u64,
+    ds_argmax_p2: u64,
+    argmax_num_partials: u32,
+    neg_ln_step_local_bits: u32,
+    neg_ln_step_global_bits: u32,
+    ops_scratch: Vec<VulkanSingleCbOp>,
+    gpu_seq_len: usize,
+    had_swa_eviction: bool,
+}
+
+impl Gemma3VulkanDecodeState {
+    #[allow(clippy::too_many_arguments)]
+    fn try_new(
+        vk: &VulkanComputeBackend,
+        weight_region: &VulkanWeightRegion,
+        config: &Gemma3Config,
+        chosen_precision: KvPrecision,
+        output_weight: &MatrixRef,
+        output_norm: &[f32],
+        layers: &[Gemma3LayerWeights],
+    ) -> Result<Option<Self>> {
+        // 1. Validate kernel architectural invariants.
+        if layers.is_empty()
+            || config.head_dim_k == 0
+            || config.head_dim_k > 256
+            || !config.head_dim_k.is_multiple_of(2)
+            || config.head_dim_k != config.head_dim_v
+            || config.rope_dim != config.head_dim_k
+            || config.n_head_kv == 0
+            || config.n_head_kv > 255
+            || config.n_head < config.n_head_kv
+            || !config.n_head.is_multiple_of(config.n_head_kv)
+            || (config.rope_scaling_factor - 1.0).abs() > 1e-6
+            || config.attn_logit_softcapping != 0.0
+            || !config.query_pre_attn_scalar.is_finite()
+            || config.query_pre_attn_scalar <= 0.0
+            || !config.rms_eps.is_finite()
+            || config.rms_eps <= 0.0
+            || !config.rope_freq_base_global.is_finite()
+            || config.rope_freq_base_global <= 0.0
+            || !config.rope_freq_base_local.is_finite()
+            || config.rope_freq_base_local <= 0.0
+            || !config.final_logit_softcapping.is_finite()
+        {
+            tracing::debug!(
+                head_dim_k = config.head_dim_k,
+                rope_dim = config.rope_dim,
+                rope_scale = config.rope_scaling_factor,
+                attn_cap = config.attn_logit_softcapping,
+                "Gemma3 Vulkan Single-CB disabled: model geometry outside SPIR-V kernel bounds"
+            );
+            return Ok(None);
+        }
+
+        // 2. Verify every matrix resolves inside a single Vulkan chunk and is unguarded on this GPU.
+        let check_mat = |mat: &MatrixRef| -> bool {
+            vk.supports_qtype_for_device(mat.qtype)
+                && weight_region.can_resolve_slice(mat.qtype, mat.range.start, mat.range.len())
+                && u32::try_from(mat.in_cols).is_ok()
+                && u32::try_from(mat.out_rows).is_ok()
+        };
+        if !check_mat(output_weight) {
+            tracing::debug!(
+                qtype = output_weight.qtype.name(),
+                "Gemma3 Vulkan Single-CB disabled: output_weight unsupported or guarded on Vulkan GPU"
+            );
+            return Ok(None);
+        }
+        for (l, layer) in layers.iter().enumerate() {
+            let ok = check_mat(&layer.attn_q)
+                && check_mat(&layer.attn_k)
+                && check_mat(&layer.attn_v)
+                && check_mat(&layer.attn_output)
+                && check_mat(&layer.ffn_gate)
+                && check_mat(&layer.ffn_up)
+                && check_mat(&layer.ffn_down);
+            if !ok {
+                tracing::debug!(
+                    layer = l,
+                    "Gemma3 Vulkan Single-CB disabled: layer matrix unsupported or guarded on Vulkan GPU"
+                );
+                return Ok(None);
+            }
+        }
+
+        // 3. Validate per-layer KV ring buffer limits against Vulkan maxStorageBufferRange.
+        let kv_precision =
+            Gemma3VulkanKvPrecision::from_kv_precision(chosen_precision, config.head_dim_k);
+        let kv_words_per_head = kv_precision.kv_head_words(config.head_dim_k);
+        let max_range = vk.device_info().max_storage_buffer_range as usize;
+        let mut total_kv_bytes = 0usize;
+        for l in 0..config.n_layers {
+            let is_global = config.is_global_layer(l);
+            let kv_cap = if is_global {
+                config.max_context
+            } else {
+                config.sliding_window.min(config.max_context)
+            };
+            if kv_cap == 0 || kv_cap > 0x007F_FFFF {
+                return Ok(None);
+            }
+            let Some(kv_words) = kv_cap
+                .checked_mul(config.n_head_kv)
+                .and_then(|n| n.checked_mul(kv_words_per_head))
+            else {
+                return Ok(None);
+            };
+            let Some(kv_bytes) = kv_words.checked_mul(4) else {
+                return Ok(None);
+            };
+            if max_range > 0 && kv_bytes > max_range {
+                tracing::debug!(
+                    layer = l,
+                    kv_bytes,
+                    max_range,
+                    "Gemma3 Vulkan Single-CB disabled: layer KV buffer exceeds maxStorageBufferRange"
+                );
+                return Ok(None);
+            }
+            total_kv_bytes = total_kv_bytes.saturating_add(kv_bytes);
+        }
+        let logits_bytes = config.vocab_size.saturating_mul(4);
+        if max_range > 0 && logits_bytes > max_range {
+            return Ok(None);
+        }
+
+        // 4. Pack all F32 RMSNorm vectors (6 per layer + output_norm) into one compact GPU buffer.
+        let mut packed_norms = Vec::with_capacity(
+            config.n_layers * (4 * config.n_embd + 2 * config.head_dim_k) + config.n_embd,
+        );
+        let mut norm_offs = Vec::with_capacity(config.n_layers);
+        for layer in layers {
+            let attn_off = packed_norms.len() as u32;
+            packed_norms.extend_from_slice(&layer.attn_norm);
+            let q_off = packed_norms.len() as u32;
+            packed_norms.extend_from_slice(&layer.attn_q_norm);
+            let k_off = packed_norms.len() as u32;
+            packed_norms.extend_from_slice(&layer.attn_k_norm);
+            let post_attn_off = packed_norms.len() as u32;
+            packed_norms.extend_from_slice(&layer.post_attention_norm);
+            let ffn_off = packed_norms.len() as u32;
+            packed_norms.extend_from_slice(&layer.ffn_norm);
+            let post_ffw_off = packed_norms.len() as u32;
+            packed_norms.extend_from_slice(&layer.post_ffw_norm);
+            norm_offs.push((attn_off, q_off, k_off, post_attn_off, ffn_off, post_ffw_off));
+        }
+        let output_norm_off = packed_norms.len() as u32;
+        packed_norms.extend_from_slice(output_norm);
+        let mut norms_f32 = vk.alloc_buffer_f32(packed_norms.len())?;
+        norms_f32.write_f32(&packed_norms)?;
+
+        // 5. Allocate persistent single-token activation + GPU argmax buffers.
+        let q_len = config.n_head * config.head_dim_k;
+        let kv_len = config.n_head_kv * config.head_dim_k;
+        let argmax_num_partials = (config.vocab_size as u32).div_ceil(1024).max(1);
+
+        let x = vk.alloc_buffer_f32(config.n_embd)?;
+        let norm = vk.alloc_buffer_f32(config.n_embd)?;
+        let q = vk.alloc_buffer_f32(q_len)?;
+        let k = vk.alloc_buffer_f32(kv_len)?;
+        let v = vk.alloc_buffer_f32(kv_len)?;
+        let attn_out = vk.alloc_buffer_f32(q_len)?;
+        let proj = vk.alloc_buffer_f32(config.n_embd)?;
+        let ffn_gate = vk.alloc_buffer_f32(config.n_ff)?;
+        let ffn_up = vk.alloc_buffer_f32(config.n_ff)?;
+        let ffn_hidden = vk.alloc_buffer_f32(config.n_ff)?;
+        let logits = vk.alloc_buffer_f32(config.vocab_size)?;
+        let argmax_pvals = vk.alloc_buffer_f32(argmax_num_partials as usize)?;
+        let argmax_pids = vk.alloc_buffer_u32(argmax_num_partials as usize)?;
+        let argmax_out_id = vk.alloc_buffer_u32(1)?;
+
+        // 6. Create dedicated descriptor pool and pre-bake every descriptor set once.
+        let max_sets = (64 + config.n_layers * 4).min(512);
+        let mut desc_pool = vk.create_single_cb_pool(max_sets)?;
+        let mut ds_cache: std::collections::HashMap<(u64, u64, u64, u64), u64> =
+            std::collections::HashMap::new();
+        let iq3s_h = vk.iq3s_grid_buffer_handle();
+
+        let mut get_or_bake = |b0: u64, b1: u64, b2: u64, b3: u64| -> Result<u64> {
+            if let Some(&ds) = ds_cache.get(&(b0, b1, b2, b3)) {
+                return Ok(ds);
+            }
+            let ds = desc_pool.bake_desc_set(b0, b1, b2, b3)?;
+            ds_cache.insert((b0, b1, b2, b3), ds);
+            Ok(ds)
+        };
+
+        let resolve_mat = |mat: &MatrixRef| -> Result<(u64, VulkanKernelKind, u32, u32)> {
+            let (chunk_idx, byte_off) =
+                weight_region.resolve_byte_slice(mat.range.start, mat.range.len())?;
+            let chunk_h = weight_region
+                .chunk_buffer_handle(chunk_idx)
+                .ok_or_else(|| anyhow::anyhow!("missing Vulkan weight chunk {chunk_idx}"))?;
+            let w_off = if matches!(mat.qtype, GgmlType::F32) {
+                byte_off / 4
+            } else {
+                byte_off
+            };
+            if let Some(r4) = VulkanKernelKind::matvec_r4_for_ggml(mat.qtype) {
+                if w_off.is_multiple_of(2) && mat.in_cols.is_multiple_of(32) {
+                    return Ok((chunk_h, r4, w_off, (mat.out_rows as u32).div_ceil(4)));
+                }
+            }
+            let kind = VulkanKernelKind::matvec_for_ggml(mat.qtype).ok_or_else(|| {
+                anyhow::anyhow!("unsupported Vulkan matvec qtype {}", mat.qtype.name())
+            })?;
+            Ok((chunk_h, kind, w_off, mat.out_rows as u32))
+        };
+
+        let ds_rms_x_to_norm = get_or_bake(
+            x.raw_handle(),
+            norms_f32.raw_handle(),
+            norm.raw_handle(),
+            iq3s_h,
+        )?;
+        let ds_rms_proj_to_norm = get_or_bake(
+            proj.raw_handle(),
+            norms_f32.raw_handle(),
+            norm.raw_handle(),
+            iq3s_h,
+        )?;
+        let ds_add_x_norm = get_or_bake(x.raw_handle(), norm.raw_handle(), x.raw_handle(), iq3s_h)?;
+        let ds_geglu = get_or_bake(
+            ffn_gate.raw_handle(),
+            ffn_up.raw_handle(),
+            ffn_hidden.raw_handle(),
+            iq3s_h,
+        )?;
+        let ds_softcap = get_or_bake(
+            logits.raw_handle(),
+            norm.raw_handle(),
+            norm.raw_handle(),
+            iq3s_h,
+        )?;
+        let ds_argmax_p1 = get_or_bake(
+            logits.raw_handle(),
+            argmax_pvals.raw_handle(),
+            argmax_pids.raw_handle(),
+            iq3s_h,
+        )?;
+        let ds_argmax_p2 = get_or_bake(
+            argmax_pvals.raw_handle(),
+            argmax_pids.raw_handle(),
+            argmax_out_id.raw_handle(),
+            iq3s_h,
+        )?;
+
+        let (lm_chunk_h, lm_kind, lm_woff, lm_gx) = resolve_mat(output_weight)?;
+        let ds_lm_head = get_or_bake(lm_chunk_h, norm.raw_handle(), logits.raw_handle(), iq3s_h)?;
+
+        let mut vk_layers = Vec::with_capacity(config.n_layers);
+        for (l, layer) in layers.iter().enumerate() {
+            let is_global = config.is_global_layer(l);
+            let kv_capacity = if is_global {
+                config.max_context
+            } else {
+                config.sliding_window.min(config.max_context)
+            };
+            let kv_words = kv_capacity * config.n_head_kv * kv_words_per_head;
+            let kv_cache = vk.alloc_buffer_u32(kv_words)?;
+            let kv_buf_bytes = kv_cache.byte_len();
+
+            let (q_ch, q_kind, q_woff, q_gx) = resolve_mat(&layer.attn_q)?;
+            let (k_ch, k_kind, k_woff, k_gx) = resolve_mat(&layer.attn_k)?;
+            let (v_ch, v_kind, v_woff, v_gx) = resolve_mat(&layer.attn_v)?;
+            let (o_ch, o_kind, o_woff, o_gx) = resolve_mat(&layer.attn_output)?;
+            let (g_ch, gate_kind, gate_woff, gate_gx) = resolve_mat(&layer.ffn_gate)?;
+            let (u_ch, up_kind, up_woff, up_gx) = resolve_mat(&layer.ffn_up)?;
+            let (d_ch, down_kind, down_woff, down_gx) = resolve_mat(&layer.ffn_down)?;
+
+            let ds_q = get_or_bake(q_ch, norm.raw_handle(), q.raw_handle(), iq3s_h)?;
+            let ds_k = get_or_bake(k_ch, norm.raw_handle(), k.raw_handle(), iq3s_h)?;
+            let ds_v = get_or_bake(v_ch, norm.raw_handle(), v.raw_handle(), iq3s_h)?;
+            let ds_o = get_or_bake(o_ch, attn_out.raw_handle(), proj.raw_handle(), iq3s_h)?;
+            let ds_gate = get_or_bake(g_ch, norm.raw_handle(), ffn_gate.raw_handle(), iq3s_h)?;
+            let ds_up = get_or_bake(u_ch, norm.raw_handle(), ffn_up.raw_handle(), iq3s_h)?;
+            let ds_down = get_or_bake(d_ch, ffn_hidden.raw_handle(), proj.raw_handle(), iq3s_h)?;
+
+            let ds_k_norm_rope_kv = get_or_bake(
+                k.raw_handle(),
+                norms_f32.raw_handle(),
+                v.raw_handle(),
+                kv_cache.raw_handle(),
+            )?;
+            let ds_flash_attn = get_or_bake(
+                q.raw_handle(),
+                kv_cache.raw_handle(),
+                attn_out.raw_handle(),
+                iq3s_h,
+            )?;
+
+            let (
+                attn_norm_off,
+                q_norm_off,
+                k_norm_off,
+                post_attn_norm_off,
+                ffn_norm_off,
+                post_ffw_norm_off,
+            ) = norm_offs[l];
+            vk_layers.push(Gemma3VulkanLayerState {
+                is_global,
+                kv_capacity,
+                kv_buf_bytes,
+                kv_cache,
+                attn_norm_off,
+                q_norm_off,
+                k_norm_off,
+                post_attn_norm_off,
+                ffn_norm_off,
+                post_ffw_norm_off,
+                q_kind,
+                q_woff,
+                q_gx,
+                ds_q,
+                k_kind,
+                k_woff,
+                k_gx,
+                ds_k,
+                v_kind,
+                v_woff,
+                v_gx,
+                ds_v,
+                o_kind,
+                o_woff,
+                o_gx,
+                ds_o,
+                gate_kind,
+                gate_woff,
+                gate_gx,
+                ds_gate,
+                up_kind,
+                up_woff,
+                up_gx,
+                ds_up,
+                down_kind,
+                down_woff,
+                down_gx,
+                ds_down,
+                ds_k_norm_rope_kv,
+                ds_flash_attn,
+            });
+        }
+
+        let ds_q_norm_rope = get_or_bake(
+            q.raw_handle(),
+            norms_f32.raw_handle(),
+            v.raw_handle(),
+            vk_layers[0].kv_cache.raw_handle(),
+        )?;
+
+        let head_dim_f = config.head_dim_k as f64;
+        let neg_ln_step_local =
+            (-2.0 * f64::from(config.rope_freq_base_local).ln() / head_dim_f) as f32;
+        let neg_ln_step_global =
+            (-2.0 * f64::from(config.rope_freq_base_global).ln() / head_dim_f) as f32;
+
+        tracing::info!(
+            gpu = %vk.device_info().name,
+            n_layers = config.n_layers,
+            kv_precision = ?kv_precision,
+            baked_desc_sets = ds_cache.len(),
+            kv_mib = total_kv_bytes as f64 / (1024.0 * 1024.0),
+            "NativeGemma3Engine initialized Vulkan Single-CB GPU-resident decode candidate"
+        );
+
+        Ok(Some(Self {
+            kv_precision,
+            desc_pool,
+            layers: vk_layers,
+            norms_f32,
+            x,
+            norm,
+            q,
+            k,
+            v,
+            attn_out,
+            proj,
+            ffn_gate,
+            ffn_up,
+            ffn_hidden,
+            logits,
+            argmax_pvals,
+            argmax_pids,
+            argmax_out_id,
+            output_norm_off,
+            lm_kind,
+            lm_woff,
+            lm_gx,
+            ds_lm_head,
+            ds_rms_x_to_norm,
+            ds_rms_proj_to_norm,
+            ds_add_x_norm,
+            ds_geglu,
+            ds_q_norm_rope,
+            ds_softcap,
+            ds_argmax_p1,
+            ds_argmax_p2,
+            argmax_num_partials,
+            neg_ln_step_local_bits: neg_ln_step_local.to_bits(),
+            neg_ln_step_global_bits: neg_ln_step_global.to_bits(),
+            ops_scratch: Vec::with_capacity(config.n_layers * 32 + 16),
+            gpu_seq_len: 0,
+            had_swa_eviction: false,
+        }))
+    }
+
+    fn clear_seq(&mut self) {
+        self.gpu_seq_len = 0;
+        self.had_swa_eviction = false;
+    }
+
+    fn record_written_pos(&mut self, max_pos: usize) {
+        self.gpu_seq_len = self.gpu_seq_len.max(max_pos + 1);
+        for layer in &self.layers {
+            if !layer.is_global && max_pos >= layer.kv_capacity {
+                self.had_swa_eviction = true;
+                break;
+            }
+        }
+    }
+
+    fn can_truncate_prefix_losslessly(&self, target_seq_len: usize) -> bool {
+        if target_seq_len > self.gpu_seq_len {
+            return false;
+        }
+        if target_seq_len == self.gpu_seq_len {
+            return true;
+        }
+        if self.had_swa_eviction {
+            return false;
+        }
+        for layer in &self.layers {
+            if !layer.is_global && self.gpu_seq_len > layer.kv_capacity {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn truncate(&mut self, new_seq_len: usize) {
+        if new_seq_len == 0 {
+            self.clear_seq();
+            return;
+        }
+        self.gpu_seq_len = self.gpu_seq_len.min(new_seq_len);
+    }
+
+    fn capture_swa_checkpoint(&self, token_hash: u64) -> Result<Gemma3VulkanSwaCheckpoint> {
+        let mut swa_layers = Vec::new();
+        for (idx, layer) in self.layers.iter().enumerate() {
+            if !layer.is_global {
+                let mut buf = vec![0u8; layer.kv_buf_bytes];
+                layer.kv_cache.read_bytes(&mut buf)?;
+                swa_layers.push((idx, buf));
+            }
+        }
+        Ok(Gemma3VulkanSwaCheckpoint {
+            seq_len: self.gpu_seq_len,
+            token_hash,
+            had_swa_eviction: self.had_swa_eviction,
+            swa_layers,
+        })
+    }
+
+    fn restore_swa_checkpoint(&mut self, ckpt: &Gemma3VulkanSwaCheckpoint) -> Result<()> {
+        ensure!(
+            ckpt.seq_len <= self.gpu_seq_len,
+            "cannot restore Gemma3 Vulkan SWA checkpoint at seq_len={} past gpu_seq_len={}",
+            ckpt.seq_len,
+            self.gpu_seq_len
+        );
+        let expected_swa = self.layers.iter().filter(|l| !l.is_global).count();
+        ensure!(
+            ckpt.swa_layers.len() == expected_swa,
+            "Gemma3 Vulkan SWA checkpoint layer count {} != expected {expected_swa}",
+            ckpt.swa_layers.len()
+        );
+        for (idx, snap) in &ckpt.swa_layers {
+            let layer = self.layers.get(*idx).ok_or_else(|| {
+                anyhow::anyhow!("Gemma3 Vulkan SWA checkpoint layer {idx} out of bounds")
+            })?;
+            ensure!(!layer.is_global && layer.kv_buf_bytes == snap.len());
+        }
+        for (idx, snap) in &ckpt.swa_layers {
+            self.layers[*idx].kv_cache.write_bytes(snap)?;
+        }
+        self.gpu_seq_len = ckpt.seq_len;
+        self.had_swa_eviction = ckpt.had_swa_eviction;
+        Ok(())
+    }
+
+    fn kv_stats(&self, config: &Gemma3Config) -> KvCacheStats {
+        let mut allocated_bytes = 0usize;
+        let mut logical_f32_bytes = 0usize;
+        let mut swa_saved_bytes = 0usize;
+        let mut pages_allocated = 0usize;
+        let pair_head_bytes = self.kv_precision.kv_pair_head_bytes(config.head_dim_k);
+
+        for layer in &self.layers {
+            allocated_bytes = allocated_bytes.saturating_add(layer.kv_buf_bytes);
+            if self.gpu_seq_len > 0 {
+                let stored_slots = self.gpu_seq_len.min(layer.kv_capacity);
+                pages_allocated =
+                    pages_allocated.saturating_add(stored_slots.div_ceil(DEFAULT_KV_PAGE_TOKENS));
+            }
+            let layer_logical_f32 = self
+                .gpu_seq_len
+                .saturating_mul(2)
+                .saturating_mul(config.n_head_kv)
+                .saturating_mul(config.head_dim_k)
+                .saturating_mul(std::mem::size_of::<f32>());
+            logical_f32_bytes = logical_f32_bytes.saturating_add(layer_logical_f32);
+            if !layer.is_global {
+                let evicted = self.gpu_seq_len.saturating_sub(layer.kv_capacity);
+                swa_saved_bytes = swa_saved_bytes.saturating_add(
+                    evicted
+                        .saturating_mul(config.n_head_kv)
+                        .saturating_mul(pair_head_bytes),
+                );
+            }
+        }
+
+        let compression_ratio = if allocated_bytes == 0 {
+            1.0
+        } else {
+            (logical_f32_bytes as f64) / (allocated_bytes as f64)
+        };
+
+        KvCacheStats {
+            precision: self.kv_precision.as_kv_precision(),
+            seq_len: self.gpu_seq_len,
+            max_context: config.max_context,
+            allocated_bytes,
+            logical_f32_bytes,
+            swa_saved_bytes,
+            compression_ratio,
+            pages_allocated,
+            recurrent_state_bytes: 0,
+        }
+    }
+}
+
+// ============================================================================
 // Pure-Rust Gemma 3 Neural Inference Engine
 // ============================================================================
 
 /// Pure-Rust in-process Gemma 3 neural inference engine (`EngineKind::InProcessRust`).
 pub struct NativeGemma3Engine {
     // SAFETY: Rust drops struct fields strictly top-to-bottom:
-    // 1. `metal_decode` and `metal_scratch` drop all owned `MTLBuffer` handles
-    //    BEFORE `gpu` releases `MetalComputeBackend`'s `MTLCommandQueue` / `MTLDevice`.
+    // 1. `metal_decode`, `metal_scratch`, and `vulkan_decode` drop all owned
+    //    `MTLBuffer` / `VulkanBuffer` / `VulkanSingleCbPool` handles BEFORE
+    //    `gpu` releases the GPU device / command queue.
     // 2. `gpu` MUST be declared BEFORE `gguf` so `GpuComputeExecutor`'s
     //    zero-copy weight mapping (`MetalWeightRegion` / `AmdWeightBacking::Uma`)
     //    is released BEFORE `GgufModelFile` unmaps the backing `mmap`.
     metal_decode: Option<Gemma3MetalDecodeState>,
     metal_scratch: Option<MetalScratchBuffers>,
+    vulkan_decode: Option<Gemma3VulkanDecodeState>,
     gpu: Option<GpuComputeExecutor>,
     gguf: GgufModelFile,
     model_id: String,
@@ -3078,6 +4235,10 @@ pub struct NativeGemma3Engine {
     scratch: ScratchBuffers,
     prefill_scratch: PrefillBatchScratch,
     pool: MatvecPool,
+    greedy_argmax_only: bool,
+    last_greedy_argmax: Option<u32>,
+    router_vocab_shortlist_base: Option<Vec<u32>>,
+    active_turn_shortlist: Vec<u32>,
 }
 
 impl NativeGemma3Engine {
@@ -3407,10 +4568,11 @@ impl NativeGemma3Engine {
         let rope_cache_local = RopeTableCache::new(half_rope, rope_cap);
         let rope_cache_global = RopeTableCache::new(half_rope, rope_cap);
 
-        let num_threads = resolve_native_thread_count(&config);
+        let pcore_threads = resolve_native_thread_count(&config);
+        let all_core_threads = resolve_native_all_core_thread_count(&config);
         let scratch = ScratchBuffers::new(&config, kv_cache.required_scratch_len());
         let prefill_scratch = PrefillBatchScratch::new();
-        let pool = MatvecPool::new(num_threads);
+        let pool = MatvecPool::new(pcore_threads, all_core_threads);
         let model_id = config
             .model_name
             .as_deref()
@@ -3431,8 +4593,12 @@ impl NativeGemma3Engine {
         // zero-copy UMA mappings over `gguf.raw_bytes()` drop before `gguf`
         // unmaps the backing `mmap`. Any early `?` error below drops `gpu`
         // while `gguf` is still live.
-        let gpu = unsafe {
-            GpuComputeExecutor::try_open_for_weights(device_pref, gguf.raw_bytes(), gguf.is_mmap())?
+        let mut gpu = unsafe {
+            GpuComputeExecutor::try_open_for_weights_with_vulkan_single_cb(
+                device_pref,
+                gguf.raw_bytes(),
+                gguf.is_mmap(),
+            )?
         };
         let gpu_min_batch_ops = if gpu.as_ref().is_some_and(|exec| exec.as_metal().is_none())
             && gpu_min_batch_ops == DEFAULT_METAL_MIN_BATCH_OPS
@@ -3444,7 +4610,7 @@ impl NativeGemma3Engine {
 
         // Pre-compute whether at least ONE loaded projection actually passes
         // the GPU dispatch gate (qtype + op threshold + single-chunk slice).
-        let gpu_dispatches_any = gpu.as_ref().is_some_and(|exec| {
+        let mut gpu_dispatches_any = gpu.as_ref().is_some_and(|exec| {
             let any_layer = layers.iter().any(|layer| {
                 can_dispatch_gpu_group(
                     exec,
@@ -3491,6 +4657,48 @@ impl NativeGemma3Engine {
             None
         };
 
+        let vulkan_decode = if gemma3_vulkan_single_cb_enabled() {
+            if let Some((vk_backend, vk_weights)) =
+                gpu.as_ref().and_then(GpuComputeExecutor::as_vulkan)
+            {
+                match Gemma3VulkanDecodeState::try_new(
+                    vk_backend,
+                    vk_weights,
+                    &config,
+                    chosen_precision,
+                    &output_weight,
+                    &output_norm,
+                    &layers,
+                ) {
+                    Ok(state) => state,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "NativeGemma3Engine Vulkan Single-CB init failed; falling back to CPU SIMD"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // In Auto mode, never retain a Vulkan executor when Single-CB decode is unavailable
+        // (e.g. Adreno 840 driver quirk or oversized head_dim) so zero VkDeviceMemory is wasted.
+        if device_pref == ComputeDevicePreference::Auto
+            && gpu.as_ref().is_some_and(|exec| exec.as_vulkan().is_some())
+            && vulkan_decode.is_none()
+        {
+            gpu = None;
+            gpu_dispatches_any = false;
+        }
+        if vulkan_decode.is_some() {
+            gpu_dispatches_any = true;
+        }
+
         let metal_scratch = if gpu_dispatches_any && metal_decode.is_none() {
             if let Some((backend, _)) = gpu.as_ref().and_then(GpuComputeExecutor::as_metal) {
                 match MetalScratchBuffers::new(backend, &config) {
@@ -3515,21 +4723,10 @@ impl NativeGemma3Engine {
             None
         };
 
-        if let Some(exec) = &gpu {
-            tracing::info!(
-                backend = %exec.kind(),
-                gpu = %exec.device_name(),
-                zero_copy = exec.is_zero_copy(),
-                min_batch_ops = gpu_min_batch_ops,
-                dispatches_any = gpu_dispatches_any,
-                metal_single_cb = metal_decode.is_some(),
-                "initialized GPU compute executor for NativeGemma3Engine"
-            );
-        }
-
-        Ok(Self {
+        let mut engine = Self {
             metal_decode,
             metal_scratch,
+            vulkan_decode,
             gpu,
             gguf,
             model_id,
@@ -3557,7 +4754,30 @@ impl NativeGemma3Engine {
             scratch,
             prefill_scratch,
             pool,
-        })
+            greedy_argmax_only: false,
+            last_greedy_argmax: None,
+            router_vocab_shortlist_base: None,
+            active_turn_shortlist: Vec::new(),
+        };
+
+        if engine.vulkan_decode.is_some() {
+            engine.verify_and_gate_vulkan_single_cb(device_pref)?;
+        }
+
+        if let Some(exec) = &engine.gpu {
+            tracing::info!(
+                backend = %exec.kind(),
+                gpu = %exec.device_name(),
+                zero_copy = exec.is_zero_copy(),
+                min_batch_ops = engine.gpu_min_batch_ops,
+                dispatches_any = engine.gpu_dispatches_any,
+                metal_single_cb = engine.metal_decode.is_some(),
+                vulkan_single_cb = engine.vulkan_decode.is_some(),
+                "initialized GPU compute executor for NativeGemma3Engine"
+            );
+        }
+
+        Ok(engine)
     }
 
     pub fn config(&self) -> &Gemma3Config {
@@ -3572,6 +4792,33 @@ impl NativeGemma3Engine {
         self.cpu_isa
     }
 
+    /// Number of CPU worker threads (including Thread 0) active in the decode pool.
+    pub fn num_cpu_threads(&self) -> usize {
+        self.pool.num_threads
+    }
+
+    /// Configure an optional base vocabulary shortlist of token IDs for greedy
+    /// (`temperature <= 0.0`) CPU `lm_head` decoding. On every greedy turn, the
+    /// active shortlist is dynamically unioned with the current prompt's unique
+    /// token IDs so user-supplied identifiers/numbers remain copyable.
+    pub fn set_router_vocab_shortlist(&mut self, mut base_ids: Vec<u32>) {
+        let vocab_limit = self.config.vocab_size as u32;
+        base_ids.retain(|&id| id < vocab_limit);
+        base_ids.sort_unstable();
+        base_ids.dedup();
+        self.router_vocab_shortlist_base = if base_ids.is_empty() {
+            None
+        } else {
+            Some(base_ids)
+        };
+    }
+
+    /// Disable any active vocabulary shortlist (always evaluate full `vocab_size`).
+    pub fn clear_router_vocab_shortlist(&mut self) {
+        self.router_vocab_shortlist_base = None;
+        self.active_turn_shortlist.clear();
+    }
+
     /// Active pure-Rust compute execution backend.
     ///
     /// Returns the live GPU backend kind **only** when a GPU executor is active
@@ -3582,7 +4829,7 @@ impl NativeGemma3Engine {
         if self.gpu_runtime_fallback.load(Ordering::Acquire) {
             return ComputeBackendKind::CpuSimd;
         }
-        if self.metal_decode.is_some() || self.gpu_dispatches_any {
+        if self.metal_decode.is_some() || self.vulkan_decode.is_some() || self.gpu_dispatches_any {
             if let Some(gpu) = &self.gpu {
                 if !gpu.has_runtime_fallback() {
                     return gpu.kind();
@@ -3597,6 +4844,14 @@ impl NativeGemma3Engine {
     pub fn uses_metal_single_cb(&self) -> bool {
         !self.gpu_runtime_fallback.load(Ordering::Acquire)
             && self.metal_decode.is_some()
+            && self.gpu.as_ref().is_some_and(|g| !g.has_runtime_fallback())
+    }
+
+    /// Returns `true` when the single-command-buffer full-GPU Vulkan 1.1+ decode
+    /// pipeline is active (1 `vkQueueSubmit` per token, GPU-resident F16 KV cache).
+    pub fn uses_vulkan_single_cb(&self) -> bool {
+        !self.gpu_runtime_fallback.load(Ordering::Acquire)
+            && self.vulkan_decode.is_some()
             && self.gpu.as_ref().is_some_and(|g| !g.has_runtime_fallback())
     }
 
@@ -3615,6 +4870,8 @@ impl NativeGemma3Engine {
     pub fn kv_stats(&self) -> KvCacheStats {
         if let Some(md) = &self.metal_decode {
             md.kv_stats(&self.config)
+        } else if let Some(vk) = &self.vulkan_decode {
+            vk.kv_stats(&self.config)
         } else {
             self.kv_cache.stats()
         }
@@ -3634,6 +4891,8 @@ impl NativeGemma3Engine {
     fn live_seq_len(&self) -> usize {
         if let Some(md) = &self.metal_decode {
             md.gpu_seq_len
+        } else if let Some(vk) = &self.vulkan_decode {
+            vk.gpu_seq_len
         } else {
             self.kv_cache.seq_len()
         }
@@ -3656,6 +4915,9 @@ impl NativeGemma3Engine {
         self.kv_cache.shrink_to_fit();
         if let Some(md) = &mut self.metal_decode {
             md.reset_state();
+        }
+        if let Some(vk) = &mut self.vulkan_decode {
+            vk.clear_seq();
         }
         self.cached_prompt_tokens.clear();
         self.cached_prefix_checkpoint = None;
@@ -3727,6 +4989,8 @@ impl NativeGemma3Engine {
     fn can_truncate_prefix_losslessly(&self, target_seq_len: usize) -> bool {
         if let Some(md) = &self.metal_decode {
             md.can_truncate_prefix_losslessly(target_seq_len)
+        } else if let Some(vk) = &self.vulkan_decode {
+            vk.can_truncate_prefix_losslessly(target_seq_len)
         } else {
             self.kv_cache.can_truncate_prefix_losslessly(target_seq_len)
         }
@@ -3735,6 +4999,8 @@ impl NativeGemma3Engine {
     fn truncate_prefix(&mut self, new_seq_len: usize) {
         if let Some(md) = &mut self.metal_decode {
             md.truncate(new_seq_len);
+        } else if let Some(vk) = &mut self.vulkan_decode {
+            vk.truncate(new_seq_len);
         } else {
             self.kv_cache.truncate(new_seq_len);
         }
@@ -3745,6 +5011,10 @@ impl NativeGemma3Engine {
             md.capture_swa_checkpoint(token_hash)
                 .ok()
                 .map(Gemma3PrefixCheckpoint::Metal)
+        } else if let Some(vk) = &self.vulkan_decode {
+            vk.capture_swa_checkpoint(token_hash)
+                .ok()
+                .map(Gemma3PrefixCheckpoint::Vulkan)
         } else {
             Some(Gemma3PrefixCheckpoint::Cpu(
                 self.kv_cache
@@ -3754,9 +5024,12 @@ impl NativeGemma3Engine {
     }
 
     fn restore_prefix_checkpoint(&mut self, ckpt: &Gemma3PrefixCheckpoint) -> Result<()> {
-        match (&mut self.metal_decode, ckpt) {
-            (Some(md), Gemma3PrefixCheckpoint::Metal(mckpt)) => md.restore_swa_checkpoint(mckpt),
-            (None, Gemma3PrefixCheckpoint::Cpu(cckpt)) => {
+        match (&mut self.metal_decode, &mut self.vulkan_decode, ckpt) {
+            (Some(md), _, Gemma3PrefixCheckpoint::Metal(mckpt)) => md.restore_swa_checkpoint(mckpt),
+            (_, Some(vk), Gemma3PrefixCheckpoint::Vulkan(vckpt)) => {
+                vk.restore_swa_checkpoint(vckpt)
+            }
+            (None, None, Gemma3PrefixCheckpoint::Cpu(cckpt)) => {
                 self.kv_cache.restore_prefix_checkpoint(cckpt)
             }
             _ => bail!("Gemma 3 prefix checkpoint backend mismatch"),
@@ -3774,6 +5047,9 @@ impl NativeGemma3Engine {
             self.kv_cache.clear();
             if let Some(md) = &mut self.metal_decode {
                 md.clear_seq();
+            }
+            if let Some(vk) = &mut self.vulkan_decode {
+                vk.clear_seq();
             }
         }
         self.forward_step(token_id, pos, true)?;
@@ -3818,6 +5094,7 @@ impl NativeGemma3Engine {
                 }
             }
         }
+        self.last_greedy_argmax = None;
         if !done_on_gpu {
             rms_norm_into(
                 &self.scratch.x,
@@ -3825,6 +5102,25 @@ impl NativeGemma3Engine {
                 rms_eps,
                 &mut self.scratch.normed,
             );
+            // Note: `cap * tanh(x / cap)` is strictly monotonically increasing on `(-inf, +inf)`,
+            // so greedy argmax before softcapping is exact even when `final_logit_softcapping > 0`.
+            if self.greedy_argmax_only {
+                let shortlist = if self.active_turn_shortlist.is_empty() {
+                    None
+                } else {
+                    Some(self.active_turn_shortlist.as_slice())
+                };
+                let best_id = self.pool.matvec_argmax(
+                    raw_file,
+                    &self.output_weight,
+                    &self.scratch.normed,
+                    &mut self.scratch.act_q8,
+                    isa,
+                    shortlist,
+                )?;
+                self.last_greedy_argmax = Some(best_id);
+                return Ok(());
+            }
             self.pool.matvec(
                 raw_file,
                 &self.output_weight,
@@ -3894,6 +5190,41 @@ impl NativeGemma3Engine {
                     }
                     self.gpu_dispatches_any = false;
                     self.metal_decode = None;
+                    if pos > 0 {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        if self.uses_vulkan_single_cb()
+            && self
+                .gpu
+                .as_ref()
+                .and_then(GpuComputeExecutor::as_vulkan)
+                .is_some()
+        {
+            match self.forward_step_vulkan_single_cb(
+                token_id,
+                pos,
+                compute_logits,
+                copy_metal_logits,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if let Some(gpu) = &self.gpu {
+                        record_gpu_fallback(
+                            gpu,
+                            &self.gpu_runtime_fallback,
+                            &mut self.gpu_fallback_warned,
+                            "vulkan_single_cb_decode",
+                            &err,
+                        );
+                    } else {
+                        self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    }
+                    self.gpu_dispatches_any = false;
+                    self.vulkan_decode = None;
                     if pos > 0 {
                         return Err(err);
                     }
@@ -4540,6 +5871,560 @@ impl NativeGemma3Engine {
         Ok(())
     }
 
+    /// Execute one complete autoregressive Gemma 3 forward step inside **ONE**
+    /// Vulkan 1.1+ `VkCommandBuffer` with pre-baked descriptor sets, GPU-resident
+    /// interleaved `F16` KV ring buffers, word-unpacked 4-row `Q8_0`/`Q4_0` decode
+    /// matvecs, and 4-byte GPU argmax readback on greedy decode turns.
+    fn forward_step_vulkan_single_cb(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+        compute_logits: bool,
+        copy_logits_to_scratch: bool,
+    ) -> Result<()> {
+        let (vk_backend, _) = self
+            .gpu
+            .as_ref()
+            .and_then(GpuComputeExecutor::as_vulkan)
+            .ok_or_else(|| anyhow::anyhow!("Vulkan executor unavailable for Gemma3 Single-CB"))?;
+        let vk = self
+            .vulkan_decode
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Gemma3VulkanDecodeState not initialized"))?;
+
+        let n_embd = self.config.n_embd;
+        let n_ff = self.config.n_ff;
+        let n_head = self.config.n_head;
+        let n_head_kv = self.config.n_head_kv;
+        let head_dim = self.config.head_dim_k;
+        let q_out = (n_head * head_dim) as u32;
+        let k_out = (n_head_kv * head_dim) as u32;
+        let v_out = k_out;
+        let eps_bits = self.config.rms_eps.to_bits();
+        let attn_scale_bits = (1.0f32 / self.config.query_pre_attn_scalar.sqrt()).to_bits();
+        let gsize = (n_head / n_head_kv) as u32;
+        let n_kv_g = (n_head_kv as u32) | (gsize << 16);
+        let n_embd_u = n_embd as u32;
+        let n_ff_u = n_ff as u32;
+        let head_dim_u = head_dim as u32;
+        let vocab_u = self.config.vocab_size as u32;
+        let add_gx = n_embd_u.div_ceil(64);
+        let geglu_gx = n_ff_u.div_ceil(64);
+        let softcap_gx = vocab_u.div_ceil(64);
+        let end_pos = (pos + 1) as u32;
+        let pos_u = pos as u32;
+
+        // 1. Dequantize token embedding on CPU + sqrt(n_embd) scaling and upload 2.5 KiB to UMA `vk.x`.
+        let tok_idx = token_id as usize;
+        let emb_start = self.token_embd.range.start + tok_idx * self.token_embd.row_bytes;
+        let emb_row = &self.gguf.raw_bytes()[emb_start..emb_start + self.token_embd.row_bytes];
+        dequantize_row(self.token_embd.qtype, emb_row, &mut self.scratch.x)?;
+        let emb_scale = (n_embd as f32).sqrt();
+        for val in &mut self.scratch.x {
+            *val *= emb_scale;
+        }
+        vk.x.write_f32(&self.scratch.x)?;
+
+        let use_gpu_argmax = compute_logits
+            && self.greedy_argmax_only
+            && !copy_logits_to_scratch
+            && self.active_turn_shortlist.is_empty();
+
+        // 2. Encode ALL transformer blocks + optional LM head + argmax into ONE command buffer.
+        vk.ops_scratch.clear();
+        let n_layers = vk.layers.len();
+        let ds_rms_x = vk.ds_rms_x_to_norm;
+        let ds_rms_proj = vk.ds_rms_proj_to_norm;
+        let ds_add = vk.ds_add_x_norm;
+        let ds_geglu = vk.ds_geglu;
+        let ds_q_rope = vk.ds_q_norm_rope;
+        let neg_ln_local = vk.neg_ln_step_local_bits;
+        let neg_ln_global = vk.neg_ln_step_global_bits;
+        let kv_shader_mode = vk.kv_precision.shader_mode();
+        let (qk_rope_kind, flash_attn_kind, dim_pc0) = if kv_shader_mode == 0 {
+            (
+                VulkanKernelKind::Gemma3QkNormRopeKvWriteF16,
+                VulkanKernelKind::Gemma3FlashAttnDecodeF16,
+                head_dim_u,
+            )
+        } else {
+            (
+                VulkanKernelKind::Gemma3QkNormRopeKvWriteCompressed,
+                VulkanKernelKind::Gemma3FlashAttnDecodeCompressed,
+                head_dim_u | (kv_shader_mode << 16),
+            )
+        };
+
+        for (layer_idx, layer) in vk.layers.iter().enumerate() {
+            // 2a. Pre-attention RMSNorm
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: VulkanKernelKind::RmsNormF32,
+                desc_set: ds_rms_x,
+                pc: [n_embd_u, eps_bits, 1, 0, layer.attn_norm_off, 0],
+                groups_x: 1,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+
+            // 2b. Concurrent Q / K / V matvecs
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: layer.q_kind,
+                desc_set: layer.ds_q,
+                pc: [q_out, n_embd_u, layer.q_woff, 1, 0, 0],
+                groups_x: layer.q_gx,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: layer.k_kind,
+                desc_set: layer.ds_k,
+                pc: [k_out, n_embd_u, layer.k_woff, 1, 0, 0],
+                groups_x: layer.k_gx,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: layer.v_kind,
+                desc_set: layer.ds_v,
+                pc: [v_out, n_embd_u, layer.v_woff, 1, 0, 0],
+                groups_x: layer.v_gx,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+
+            // 2c. Concurrent Q norm+RoPE & K norm+RoPE+interleaved F16 KV ring write
+            let neg_ln_bits = if layer.is_global {
+                neg_ln_global
+            } else {
+                neg_ln_local
+            };
+            let kv_slot = (pos % layer.kv_capacity) as u32;
+            let packed_kv = ((n_head_kv as u32) << 24) | (1u32 << 23) | kv_slot;
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: qk_rope_kind,
+                desc_set: ds_q_rope,
+                pc: [dim_pc0, eps_bits, layer.q_norm_off, pos_u, neg_ln_bits, 0],
+                groups_x: n_head as u32,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: qk_rope_kind,
+                desc_set: layer.ds_k_norm_rope_kv,
+                pc: [
+                    dim_pc0,
+                    eps_bits,
+                    layer.k_norm_off,
+                    pos_u,
+                    neg_ln_bits,
+                    packed_kv,
+                ],
+                groups_x: n_head_kv as u32,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+
+            // 2d. GPU-resident FlashAttention-2 decode (F16 or GSQ/TurboQuant compressed KV ring)
+            let start_pos = if layer.is_global {
+                0u32
+            } else {
+                (pos + 1).saturating_sub(layer.kv_capacity) as u32
+            };
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: flash_attn_kind,
+                desc_set: layer.ds_flash_attn,
+                pc: [
+                    dim_pc0,
+                    n_kv_g,
+                    start_pos,
+                    end_pos,
+                    layer.kv_capacity as u32,
+                    attn_scale_bits,
+                ],
+                groups_x: n_head as u32,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+
+            // 2e. Output projection -> post_attention_norm -> residual add
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: layer.o_kind,
+                desc_set: layer.ds_o,
+                pc: [n_embd_u, q_out, layer.o_woff, 1, 0, 0],
+                groups_x: layer.o_gx,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: VulkanKernelKind::RmsNormF32,
+                desc_set: ds_rms_proj,
+                pc: [n_embd_u, eps_bits, 1, 0, layer.post_attn_norm_off, 0],
+                groups_x: 1,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: VulkanKernelKind::AddF32,
+                desc_set: ds_add,
+                pc: [n_embd_u, 0, 0, 0, 0, 0],
+                groups_x: add_gx,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+
+            // 2f. Pre-FFN norm -> concurrent gate & up -> GEGLU -> down -> post_ffw_norm -> residual add
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: VulkanKernelKind::RmsNormF32,
+                desc_set: ds_rms_x,
+                pc: [n_embd_u, eps_bits, 1, 0, layer.ffn_norm_off, 0],
+                groups_x: 1,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: layer.gate_kind,
+                desc_set: layer.ds_gate,
+                pc: [n_ff_u, n_embd_u, layer.gate_woff, 1, 0, 0],
+                groups_x: layer.gate_gx,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: layer.up_kind,
+                desc_set: layer.ds_up,
+                pc: [n_ff_u, n_embd_u, layer.up_woff, 1, 0, 0],
+                groups_x: layer.up_gx,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: VulkanKernelKind::GegluMulF32,
+                desc_set: ds_geglu,
+                pc: [n_ff_u, 0, 0, 0, 0, 0],
+                groups_x: geglu_gx,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: layer.down_kind,
+                desc_set: layer.ds_down,
+                pc: [n_embd_u, n_ff_u, layer.down_woff, 1, 0, 0],
+                groups_x: layer.down_gx,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: VulkanKernelKind::RmsNormF32,
+                desc_set: ds_rms_proj,
+                pc: [n_embd_u, eps_bits, 1, 0, layer.post_ffw_norm_off, 0],
+                groups_x: 1,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: VulkanKernelKind::AddF32,
+                desc_set: ds_add,
+                pc: [n_embd_u, 0, 0, 0, 0, 0],
+                groups_x: add_gx,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            if layer_idx + 1 < n_layers || compute_logits {
+                vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+            }
+        }
+
+        // 3. Final RMSNorm + tied LM head + either 4-byte GPU argmax or full logit readback.
+        if compute_logits {
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: VulkanKernelKind::RmsNormF32,
+                desc_set: ds_rms_x,
+                pc: [n_embd_u, eps_bits, 1, 0, vk.output_norm_off, 0],
+                groups_x: 1,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+            vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                kind: vk.lm_kind,
+                desc_set: vk.ds_lm_head,
+                pc: [vocab_u, n_embd_u, vk.lm_woff, 1, 0, 0],
+                groups_x: vk.lm_gx,
+                groups_y: 1,
+                groups_z: 1,
+            });
+            if use_gpu_argmax {
+                vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+                vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                    kind: VulkanKernelKind::ArgmaxF32Part1,
+                    desc_set: vk.ds_argmax_p1,
+                    pc: [vocab_u, 0, 0, 0, 0, 0],
+                    groups_x: vk.argmax_num_partials,
+                    groups_y: 1,
+                    groups_z: 1,
+                });
+                vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+                vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                    kind: VulkanKernelKind::ArgmaxF32Part2,
+                    desc_set: vk.ds_argmax_p2,
+                    pc: [vk.argmax_num_partials, 0, 0, 0, 0, 0],
+                    groups_x: 1,
+                    groups_y: 1,
+                    groups_z: 1,
+                });
+            } else if self.config.final_logit_softcapping > 0.0 {
+                vk.ops_scratch.push(VulkanSingleCbOp::Barrier);
+                vk.ops_scratch.push(VulkanSingleCbOp::Dispatch {
+                    kind: VulkanKernelKind::LogitSoftcapF32,
+                    desc_set: vk.ds_softcap,
+                    pc: [
+                        vocab_u,
+                        self.config.final_logit_softcapping.to_bits(),
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                    groups_x: softcap_gx,
+                    groups_y: 1,
+                    groups_z: 1,
+                });
+            }
+        }
+
+        // 4. ONE vkQueueSubmit + vkWaitForFences for the entire token!
+        vk_backend.execute_single_cb(&vk.ops_scratch)?;
+        vk.record_written_pos(pos);
+
+        self.last_greedy_argmax = None;
+        if use_gpu_argmax {
+            let mut out_id = [0u32; 1];
+            vk.argmax_out_id.read_u32(&mut out_id)?;
+            self.last_greedy_argmax = Some(out_id[0]);
+        } else if compute_logits {
+            vk.logits.read_f32(&mut self.scratch.logits)?;
+        }
+
+        Ok(())
+    }
+
+    /// Live end-to-end Vulkan Single-CB parity (`cosine >= 0.995` + exact argmax
+    /// match vs CPU SIMD) and (in `Auto` mode) 3-step decode speed gate.
+    ///
+    /// Guarantees (`AGENTS.md` Rules 3–4):
+    /// - Never emits silent garbage tokens on any mobile Vulkan driver.
+    /// - In `Auto` mode, retains Vulkan ONLY when Vulkan Single-CB measurably beats
+    ///   optimized CPU SIMD on this exact physical device; otherwise releases
+    ///   `vulkan_decode` and `gpu` (`0 B` extra `VkDeviceMemory`) cleanly.
+    fn verify_and_gate_vulkan_single_cb(
+        &mut self,
+        device_pref: ComputeDevicePreference,
+    ) -> Result<()> {
+        let bos_id = self
+            .tokenizer
+            .bos_id
+            .min(self.config.vocab_size.saturating_sub(1) as u32);
+        let probe_toks = [
+            bos_id,
+            (bos_id + 1) % (self.config.vocab_size as u32),
+            (bos_id + 2) % (self.config.vocab_size as u32),
+            (bos_id + 3) % (self.config.vocab_size as u32),
+        ];
+        let gpu_name = self
+            .gpu
+            .as_ref()
+            .map(|g| g.device_name().to_string())
+            .unwrap_or_else(|| "vulkan".to_string());
+
+        // Step 1: CPU reference logits & argmax at pos=0 (temporarily suspend GPU).
+        let saved_vk = self.vulkan_decode.take();
+        let saved_disp = self.gpu_dispatches_any;
+        self.gpu_dispatches_any = false;
+        self.greedy_argmax_only = false;
+        let cpu_res = self.forward_step(probe_toks[0], 0, true);
+        if let Err(err) = cpu_res {
+            self.vulkan_decode = saved_vk;
+            self.gpu_dispatches_any = saved_disp;
+            self.reset_kv();
+            return Err(err);
+        }
+        let cpu_logits = self.scratch.logits.clone();
+        let cpu_argmax = crate::engine::gguf_loader::greedy_argmax_f32(&cpu_logits);
+        self.kv_cache.clear();
+        self.vulkan_decode = saved_vk;
+        self.gpu_dispatches_any = saved_disp;
+
+        // Step 2: Vulkan Single-CB full logits at pos=0 AND 4-byte GPU argmax at pos=0.
+        let vk_full_res = self.forward_step_vulkan_single_cb(probe_toks[0], 0, true, true);
+        let mut parity_err: Option<String> = None;
+        let mut cosine = 0.0f64;
+        match vk_full_res {
+            Err(err) => parity_err = Some(format!("Vulkan Single-CB execution failed: {err}")),
+            Ok(()) => {
+                let vk_logits = &self.scratch.logits;
+                let all_finite = vk_logits.iter().all(|v| v.is_finite());
+                if !all_finite {
+                    parity_err = Some("Vulkan Single-CB emitted NaN/Inf logits".to_string());
+                } else {
+                    let mut dot = 0.0f64;
+                    let mut n_cpu = 0.0f64;
+                    let mut n_vk = 0.0f64;
+                    for (&a, &b) in cpu_logits.iter().zip(vk_logits.iter()) {
+                        let af = f64::from(a);
+                        let bf = f64::from(b);
+                        dot += af * bf;
+                        n_cpu += af * af;
+                        n_vk += bf * bf;
+                    }
+                    let denom = (n_cpu * n_vk).sqrt();
+                    cosine = if denom > 0.0 { dot / denom } else { 1.0 };
+                    let vk_logits_argmax = crate::engine::gguf_loader::greedy_argmax_f32(vk_logits);
+
+                    // Also verify GPU ArgmaxF32Part1 + ArgmaxF32Part2 4-byte readback at pos=0!
+                    if let Some(vk) = &mut self.vulkan_decode {
+                        vk.clear_seq();
+                    }
+                    self.greedy_argmax_only = true;
+                    let argmax_res =
+                        self.forward_step_vulkan_single_cb(probe_toks[0], 0, true, false);
+                    self.greedy_argmax_only = false;
+                    let gpu_argmax = self.last_greedy_argmax.take();
+
+                    let min_cosine = match self.vulkan_decode.as_ref().map(|v| v.kv_precision) {
+                        Some(Gemma3VulkanKvPrecision::RotatedQ2_0) => 0.980,
+                        Some(Gemma3VulkanKvPrecision::TurboQuantK4V2) => 0.988,
+                        Some(
+                            Gemma3VulkanKvPrecision::GsqQ4_0 | Gemma3VulkanKvPrecision::RotatedQ4_0,
+                        ) => 0.992,
+                        _ => 0.995,
+                    };
+                    if let Err(err) = argmax_res {
+                        parity_err = Some(format!("Vulkan GPU argmax failed: {err}"));
+                    } else if cosine < min_cosine
+                        || vk_logits_argmax != cpu_argmax
+                        || gpu_argmax != Some(cpu_argmax)
+                    {
+                        parity_err = Some(format!(
+                            "Vulkan Single-CB parity mismatch on {gpu_name}: cosine={cosine:.6} (min={min_cosine:.3}), cpu_argmax={cpu_argmax}, vk_logits_argmax={vk_logits_argmax}, gpu_argmax={gpu_argmax:?}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(reason) = parity_err {
+            self.reset_kv();
+            if matches!(
+                device_pref,
+                ComputeDevicePreference::Vulkan | ComputeDevicePreference::VulkanOrdinal(_)
+            ) {
+                bail!("{reason}");
+            }
+            tracing::warn!(
+                gpu = %gpu_name,
+                reason = %reason,
+                "Gemma3 Vulkan Single-CB failed live parity gate in Auto mode; releasing Vulkan and using CPU SIMD"
+            );
+            self.vulkan_decode = None;
+            self.gpu = None;
+            self.gpu_dispatches_any = false;
+            return Ok(());
+        }
+
+        // Step 3: Measured 3-token decode speed race vs optimized CPU SIMD in Auto mode.
+        let skip_bench = std::env::var("SELFWARE_VULKAN_SKIP_BENCH")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if device_pref == ComputeDevicePreference::Auto
+            && !skip_bench
+            && self.config.max_context >= 4
+        {
+            let steps = 3usize;
+            // Vulkan Single-CB 3-step greedy decode (pos=1..=3; pos=0 already warm from Step 2!).
+            self.greedy_argmax_only = true;
+            let vk_t0 = Instant::now();
+            let mut vk_bench_ok = true;
+            for s in 0..steps {
+                if self
+                    .forward_step_vulkan_single_cb(probe_toks[s + 1], s + 1, true, false)
+                    .is_err()
+                {
+                    vk_bench_ok = false;
+                    break;
+                }
+            }
+            let vk_ms = vk_t0.elapsed().as_secs_f64() * 1000.0;
+            self.greedy_argmax_only = false;
+            self.last_greedy_argmax = None;
+
+            // CPU SIMD 3-step greedy decode (with P-core pin + fused parallel argmax).
+            let saved_vk = self.vulkan_decode.take();
+            let saved_disp = self.gpu_dispatches_any;
+            self.gpu_dispatches_any = false;
+            self.kv_cache.clear();
+            let _pin = MobilePcorePinGuard::enter();
+            let _ = self.forward_step(probe_toks[0], 0, false);
+            self.greedy_argmax_only = self.config.vocab_size >= 8_192;
+            let cpu_t0 = Instant::now();
+            let mut cpu_bench_ok = true;
+            for s in 0..steps {
+                if self.forward_step(probe_toks[s + 1], s + 1, true).is_err() {
+                    cpu_bench_ok = false;
+                    break;
+                }
+            }
+            let cpu_ms = cpu_t0.elapsed().as_secs_f64() * 1000.0;
+            self.greedy_argmax_only = false;
+            self.last_greedy_argmax = None;
+            self.kv_cache.clear();
+            self.vulkan_decode = saved_vk;
+            self.gpu_dispatches_any = saved_disp;
+
+            if !vk_bench_ok || (cpu_bench_ok && cpu_ms <= vk_ms) {
+                tracing::info!(
+                    gpu = %gpu_name,
+                    cosine = format_args!("{cosine:.6}"),
+                    vk_3tok_ms = format_args!("{vk_ms:.2}"),
+                    cpu_3tok_ms = format_args!("{cpu_ms:.2}"),
+                    "Gemma3 Auto speed gate: CPU SIMD beat Vulkan Single-CB; releasing Vulkan GPU buffers"
+                );
+                self.vulkan_decode = None;
+                self.gpu = None;
+                self.gpu_dispatches_any = false;
+            } else {
+                tracing::info!(
+                    gpu = %gpu_name,
+                    cosine = format_args!("{cosine:.6}"),
+                    vk_3tok_ms = format_args!("{vk_ms:.2}"),
+                    cpu_3tok_ms = format_args!("{cpu_ms:.2}"),
+                    speedup = format_args!("{:.2}x", cpu_ms / vk_ms.max(0.01)),
+                    "Gemma3 Auto speed gate: Vulkan Single-CB beat CPU SIMD and is ACTIVE"
+                );
+            }
+        } else {
+            tracing::info!(
+                gpu = %gpu_name,
+                cosine = format_args!("{cosine:.6}"),
+                "Gemma3 Vulkan Single-CB passed live full-network parity gate and is ACTIVE"
+            );
+        }
+
+        self.reset_kv();
+        Ok(())
+    }
+
     /// Batched multi-token (`B = 2..=16`) single-command-buffer Apple Metal
     /// prompt prefill chunk for Gemma 3, keeping `metal_decode` GPU KV buffers
     /// 100% synchronized across both global and SWA layers (including exact
@@ -5112,6 +6997,48 @@ impl NativeGemma3Engine {
             }
         }
 
+        if self.uses_vulkan_single_cb()
+            && self
+                .gpu
+                .as_ref()
+                .and_then(GpuComputeExecutor::as_vulkan)
+                .is_some()
+        {
+            for (idx, &tok) in token_ids.iter().enumerate() {
+                let is_last = idx + 1 == batch_size;
+                match self.forward_step_vulkan_single_cb(
+                    tok,
+                    start_pos + idx,
+                    compute_last_logits && is_last,
+                    copy_metal_logits,
+                ) {
+                    Ok(()) => {}
+                    Err(err) => {
+                        if let Some(gpu) = &self.gpu {
+                            record_gpu_fallback(
+                                gpu,
+                                &self.gpu_runtime_fallback,
+                                &mut self.gpu_fallback_warned,
+                                "vulkan_single_cb_prefill",
+                                &err,
+                            );
+                        } else {
+                            self.gpu_runtime_fallback.store(true, Ordering::Release);
+                        }
+                        self.gpu_dispatches_any = false;
+                        self.vulkan_decode = None;
+                        if start_pos + idx > 0 {
+                            return Err(err);
+                        }
+                        break;
+                    }
+                }
+            }
+            if self.vulkan_decode.is_some() {
+                return Ok(());
+            }
+        }
+
         self.prefill_scratch
             .ensure_capacity(&self.config, batch_size);
 
@@ -5613,6 +7540,11 @@ impl NativeGemma3Engine {
         opts: &NativeGenOptions,
         rng: &mut SplitMix64,
     ) -> Result<u32> {
+        if let Some(best_id) = self.last_greedy_argmax.take() {
+            if opts.temperature <= 0.0 || !opts.temperature.is_finite() {
+                return Ok(best_id);
+            }
+        }
         if let Some(md) = &self.metal_decode {
             if self
                 .gpu
@@ -5747,6 +7679,34 @@ impl NativeGemma3Engine {
 
         let mut rng = SplitMix64::new(opts.seed);
 
+        // Pin main decode Thread 0 to Android P-cores (restoring caller affinity on drop)
+        // and open an Android ADPF hint session across all pool TIDs so Tensor/Exynos/Qualcomm
+        // EAS keeps decode threads off LITTLE Cortex-A520 cores.
+        let _pcore_pin = MobilePcorePinGuard::enter();
+        let adpf_tids = self.pool.collect_adpf_tids();
+        let adpf_session = MobilePerfHintSession::start(&adpf_tids, 8_000_000);
+
+        // Configure fused greedy argmax:
+        // - Vulkan Single-CB: 2-stage GPU ArgmaxF32Part1+Part2 with 4-byte u32 readback.
+        // - CPU SIMD: fused parallel MatvecPool::matvec_argmax skipping 1.05 MiB logits store.
+        let use_greedy_argmax = (opts.temperature <= 0.0 || !opts.temperature.is_finite())
+            && self.metal_decode.is_none()
+            && (self.vulkan_decode.is_some()
+                || (!self.gpu_dispatches_any
+                    && (self.config.vocab_size >= 8_192
+                        || self.router_vocab_shortlist_base.is_some())));
+        self.greedy_argmax_only = use_greedy_argmax;
+        self.last_greedy_argmax = None;
+        self.active_turn_shortlist.clear();
+        if use_greedy_argmax && self.vulkan_decode.is_none() {
+            if let Some(base) = self.router_vocab_shortlist_base.as_ref() {
+                self.active_turn_shortlist.extend_from_slice(base);
+                self.active_turn_shortlist.extend_from_slice(&prompt_ids);
+                self.active_turn_shortlist.sort_unstable();
+                self.active_turn_shortlist.dedup();
+            }
+        }
+
         // Prefill phase: only process tokens beyond `reuse_len` in micro-batches,
         // skipping vocabulary logits until the final prompt token.
         let prefill_tokens_run = prompt_tokens - reuse_len;
@@ -5754,8 +7714,15 @@ impl NativeGemma3Engine {
         if let Err(err) =
             self.prefill_tokens_with_logits_copy(&prompt_ids[reuse_len..], reuse_len, true, false)
         {
+            self.greedy_argmax_only = false;
+            self.last_greedy_argmax = None;
             self.reset_kv();
             return Err(err);
+        }
+        // Park `BatchMatvecPool` prefill workers immediately so they don't spin on
+        // Android P-cores while `MatvecPool` runs single-token decode.
+        if prefill_tokens_run >= 2 && self.metal_decode.is_none() {
+            hint_batch_pool_park();
         }
         self.cached_prompt_tokens
             .extend_from_slice(&prompt_ids[reuse_len..]);
@@ -5782,6 +7749,8 @@ impl NativeGemma3Engine {
 
         let mut generated_ids: Vec<u32> = Vec::with_capacity(opts.max_tokens);
         if opts.max_tokens == 0 {
+            self.greedy_argmax_only = false;
+            self.last_greedy_argmax = None;
             let kv_stats = self.kv_stats();
             return Ok((
                 NativeGenResult {
@@ -5833,10 +7802,15 @@ impl NativeGemma3Engine {
             if generated_ids.len() >= opts.max_tokens || pos >= self.config.max_context {
                 break;
             }
+            let step_start = Instant::now();
             if let Err(err) = self.forward_step_with_logits_copy(next_tok, pos, true, false) {
+                self.greedy_argmax_only = false;
+                self.last_greedy_argmax = None;
                 self.reset_kv();
                 return Err(err);
             }
+            adpf_session
+                .report_actual_ns(step_start.elapsed().as_nanos().min(i64::MAX as u128) as i64);
             // Only record tokens actually forwarded into the live KV cache,
             // keeping `cached_prompt_tokens.len() == live_seq_len()` exact.
             self.cached_prompt_tokens.push(next_tok);
@@ -5844,6 +7818,8 @@ impl NativeGemma3Engine {
             pos += 1;
             next_tok = self.sample_active_logits(opts, &mut rng)?;
         }
+        self.greedy_argmax_only = false;
+        self.last_greedy_argmax = None;
         debug_assert_eq!(self.cached_prompt_tokens.len(), self.live_seq_len());
 
         // Sync final Metal logits once at the end of generation (avoiding per-token
@@ -6085,9 +8061,7 @@ fn resolve_native_thread_count(cfg: &Gemma3Config) -> usize {
     }
     #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
     {
-        super::k_quants::detect_mobile_pcore_threads(
-            super::hardware_probe::MobileThermalLevel::Nominal,
-        )
+        super::k_quants::detect_mobile_pcore_threads(current_mobile_thermal_level())
     }
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
     {
@@ -6095,6 +8069,28 @@ fn resolve_native_thread_count(cfg: &Gemma3Config) -> usize {
             .map(usize::from)
             .unwrap_or(1)
             .clamp(1, 12)
+    }
+}
+
+fn resolve_native_all_core_thread_count(cfg: &Gemma3Config) -> usize {
+    if let Ok(raw) = std::env::var("SELFWARE_NATIVE_THREADS") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            return n.clamp(1, 32);
+        }
+    }
+    if cfg.vocab_size < 1024 && cfg.n_embd < 128 {
+        return 1;
+    }
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
+    {
+        super::k_quants::detect_mobile_all_core_threads(current_mobile_thermal_level())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
+    {
+        thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 16)
     }
 }
 
@@ -7816,15 +9812,16 @@ mod tests {
             }
         };
 
-        // FunctionGemma-like Q/K/V shapes (1024 / 256 / 256)
+        // FunctionGemma-like Q/K/V shapes (1024 / 256 / 256) + large >1M-op argmax shape
         let m_q = make_q8_mat(1024);
         let m_k = make_q8_mat(256);
         let m_v = make_q8_mat(256);
+        let m_big = make_q8_mat(2048);
 
         let mut ref_q = vec![0.0f32; 1024];
         let mut ref_k = vec![0.0f32; 256];
         let mut ref_v = vec![0.0f32; 256];
-        let pool1 = MatvecPool::new(1);
+        let pool1 = MatvecPool::new(1, 1);
         pool1
             .matvec_prequant(&raw, &m_q, &x, &act_q8, &mut ref_q, isa)
             .unwrap();
@@ -7835,7 +9832,7 @@ mod tests {
             .matvec_prequant(&raw, &m_v, &x, &act_q8, &mut ref_v, isa)
             .unwrap();
 
-        let pool4 = MatvecPool::new(4);
+        let pool4 = MatvecPool::new(2, 6);
         let mut q = vec![0.0f32; 1024];
         let mut k = vec![0.0f32; 256];
         let mut v = vec![0.0f32; 256];
@@ -7857,5 +9854,54 @@ mod tests {
             .unwrap();
         assert_eq!(q, ref_q);
         assert_eq!(k, ref_k);
+
+        // Also test 2-tier heterogeneous all-core `matvec_argmax` (> 1M ops with 2 P-cores -> wakes all 6!).
+        let mut ref_big = vec![0.0f32; 2048];
+        pool1
+            .matvec_prequant(&raw, &m_big, &x, &act_q8, &mut ref_big, isa)
+            .unwrap();
+        let expected_argmax = crate::engine::gguf_loader::greedy_argmax_f32(&ref_big);
+        let mut act_mut = Q8_0Activation::quantize(&x).unwrap();
+        let got_argmax = pool4
+            .matvec_argmax(&raw, &m_big, &x, &mut act_mut, isa, None)
+            .unwrap();
+        assert_eq!(got_argmax, expected_argmax);
+    }
+
+    #[test]
+    fn vulkan_compressed_kv_precision_geometry_and_ratios() {
+        let hd = 256usize;
+        let f16_bytes = Gemma3VulkanKvPrecision::F16.kv_pair_head_bytes(hd);
+        let gsq_bytes = Gemma3VulkanKvPrecision::GsqQ4_0.kv_pair_head_bytes(hd);
+        let q4_bytes = Gemma3VulkanKvPrecision::RotatedQ4_0.kv_pair_head_bytes(hd);
+        let tq_bytes = Gemma3VulkanKvPrecision::TurboQuantK4V2.kv_pair_head_bytes(hd);
+        let q2_bytes = Gemma3VulkanKvPrecision::RotatedQ2_0.kv_pair_head_bytes(hd);
+        assert_eq!(f16_bytes, 1024);
+        assert_eq!(gsq_bytes, 384); // 2.67x vs F16
+        assert_eq!(q4_bytes, 320); // 3.20x vs F16
+        assert_eq!(tq_bytes, 256); // 4.00x vs F16
+        assert_eq!(q2_bytes, 192); // 5.33x vs F16
+        assert_eq!(
+            Gemma3VulkanKvPrecision::from_kv_precision(KvPrecision::GsqQ4_0, hd).shader_mode(),
+            1
+        );
+        assert_eq!(
+            Gemma3VulkanKvPrecision::from_kv_precision(KvPrecision::RotatedQ4_0, hd).shader_mode(),
+            2
+        );
+        assert_eq!(
+            Gemma3VulkanKvPrecision::from_kv_precision(KvPrecision::TurboQuantK3V2, hd)
+                .shader_mode(),
+            3
+        );
+        assert_eq!(
+            Gemma3VulkanKvPrecision::from_kv_precision(KvPrecision::RotatedQ2_0, hd).shader_mode(),
+            4
+        );
+        // Non-multiple-of-32 head_dim gracefully falls back to F16.
+        assert_eq!(
+            Gemma3VulkanKvPrecision::from_kv_precision(KvPrecision::RotatedQ4_0, 48),
+            Gemma3VulkanKvPrecision::F16
+        );
     }
 }

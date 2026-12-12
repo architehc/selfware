@@ -884,7 +884,7 @@ const POOL_SPIN_BUDGET_MICROS: u64 = 60;
 const MAIN_WAIT_FAST_SPIN_ITERS: u32 = 2_048;
 const MAIN_WAIT_SPIN_BUDGET_MICROS: u64 = 60;
 const CONTENDED_SPIN_ITERS: u32 = 256;
-const CONTENDED_BACKOFF_DISPATCHES: u32 = 64;
+const CONTENDED_BACKOFF_DISPATCHES: u32 = 4;
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
@@ -3721,7 +3721,8 @@ impl NativeInkling2Engine {
     ) -> Result<()> {
         let raw_file = self.gguf.raw_bytes();
         let isa = self.cpu_isa;
-        let num_threads = self.pool.num_threads;
+        let num_threads =
+            resolve_native_all_core_thread_count(&self.config).max(self.pool.num_threads);
         let n_embd = self.config.n_embd;
         let head_dim = self.config.head_dim_k;
         let n_rel = self.config.n_relative;
@@ -6286,7 +6287,7 @@ fn resolve_native_thread_count(cfg: &Inkling2Config) -> usize {
     #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
     {
         super::k_quants::detect_mobile_pcore_threads(
-            super::hardware_probe::MobileThermalLevel::Nominal,
+            super::quant_kernels::current_mobile_thermal_level(),
         )
     }
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
@@ -6295,6 +6296,30 @@ fn resolve_native_thread_count(cfg: &Inkling2Config) -> usize {
             .map(usize::from)
             .unwrap_or(1)
             .clamp(1, 12)
+    }
+}
+
+fn resolve_native_all_core_thread_count(cfg: &Inkling2Config) -> usize {
+    if let Ok(raw) = std::env::var("SELFWARE_NATIVE_THREADS") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            return n.clamp(1, 32);
+        }
+    }
+    if cfg.vocab_size_unpadded < 1024 && cfg.n_embd < 128 {
+        return 1;
+    }
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
+    {
+        super::k_quants::detect_mobile_all_core_threads(
+            super::quant_kernels::current_mobile_thermal_level(),
+        )
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
+    {
+        thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 16)
     }
 }
 

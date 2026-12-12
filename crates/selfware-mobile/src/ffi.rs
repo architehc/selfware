@@ -507,6 +507,13 @@ pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
         let snapshot: EnergyThermalSnapshot = serde_json::from_str(raw)
             .map_err(|e| format!("invalid EnergyThermalSnapshot JSON: {e}"))?;
         let sanitized = snapshot.sanitized();
+        let thermal_level = match sanitized.thermal_status.to_ascii_lowercase().as_str() {
+            "fair" | "light" | "moderate" => crate::engine::MobileThermalLevel::Fair,
+            "serious" | "severe" => crate::engine::MobileThermalLevel::Serious,
+            "critical" | "emergency" | "shutdown" => crate::engine::MobileThermalLevel::Critical,
+            _ => crate::engine::MobileThermalLevel::Nominal,
+        };
+        crate::engine::quant_kernels::set_mobile_thermal_level(thermal_level);
         state.latest_energy_snapshot = Some(sanitized.clone());
         Ok(json!({
             "ok": true,

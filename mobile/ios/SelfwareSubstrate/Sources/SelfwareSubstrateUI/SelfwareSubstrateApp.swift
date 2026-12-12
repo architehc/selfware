@@ -1760,7 +1760,7 @@ public struct SubstrateRootView: View {
             .onAppear {
                 orbController.updateViewport(viewport)
             }
-            .onChange(of: viewport) { _, updated in
+            .onChangeCompat(of: viewport) { updated in
                 orbController.updateViewport(updated)
             }
             .task(id: "\(coordinator.activeAppId ?? "")|\(heroHasInteracted)|\(isListening)|\(coordinator.isMorphing)") {
@@ -1810,10 +1810,10 @@ public struct SubstrateRootView: View {
                 .tint(coordinator.dynamicAccentColor)
             }
         }
-        .onChange(of: scenePhase) { _, newPhase in
+        .onChangeCompat(of: scenePhase) { newPhase in
             coordinator.handleScenePhase(newPhase)
         }
-        .onChange(of: voiceEngine.shouldFocusComposer) { _, shouldFocus in
+        .onChangeCompat(of: voiceEngine.shouldFocusComposer) { shouldFocus in
             if shouldFocus {
                 activeSheet = .morphType
                 isCommandFieldFocused = true

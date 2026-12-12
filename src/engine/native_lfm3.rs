@@ -609,7 +609,7 @@ const POOL_SPIN_BUDGET_MICROS: u64 = 60;
 const MAIN_WAIT_FAST_SPIN_ITERS: u32 = 2_048;
 const MAIN_WAIT_SPIN_BUDGET_MICROS: u64 = 60;
 const CONTENDED_SPIN_ITERS: u32 = 256;
-const CONTENDED_BACKOFF_DISPATCHES: u32 = 64;
+const CONTENDED_BACKOFF_DISPATCHES: u32 = 4;
 const MAX_MULTI_MATRICES: usize = 3;
 
 #[repr(align(64))]
@@ -6054,7 +6054,8 @@ impl NativeLfm3Engine {
         let rms_eps = self.config.rms_eps;
         let attn_scale = 1.0f32 / (head_dim_k as f32).sqrt();
         let isa = self.cpu_isa;
-        let num_threads = self.pool.num_threads;
+        let num_threads =
+            resolve_native_all_core_thread_count(&self.config).max(self.pool.num_threads);
         let gpu = if self.gpu_dispatches_any && !self.gpu_runtime_fallback.load(Ordering::Acquire) {
             self.gpu.as_ref()
         } else {
@@ -7156,7 +7157,7 @@ fn resolve_native_thread_count(cfg: &Lfm3Config) -> usize {
     #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
     {
         super::k_quants::detect_mobile_pcore_threads(
-            super::hardware_probe::MobileThermalLevel::Nominal,
+            super::quant_kernels::current_mobile_thermal_level(),
         )
     }
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
@@ -7165,6 +7166,30 @@ fn resolve_native_thread_count(cfg: &Lfm3Config) -> usize {
             .map(usize::from)
             .unwrap_or(1)
             .clamp(1, 12)
+    }
+}
+
+fn resolve_native_all_core_thread_count(cfg: &Lfm3Config) -> usize {
+    if let Ok(raw) = std::env::var("SELFWARE_NATIVE_THREADS") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            return n.clamp(1, 32);
+        }
+    }
+    if cfg.vocab_size < 1024 && cfg.n_embd < 128 {
+        return 1;
+    }
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos"))]
+    {
+        super::k_quants::detect_mobile_all_core_threads(
+            super::quant_kernels::current_mobile_thermal_level(),
+        )
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
+    {
+        thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 16)
     }
 }
 

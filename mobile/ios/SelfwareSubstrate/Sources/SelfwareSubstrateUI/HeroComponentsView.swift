@@ -299,10 +299,10 @@ public struct ShiningPrimarySpeakButton: View {
         .onAppear {
             startAnimationsIfNeeded()
         }
-        .onChange(of: calmMode) { _, _ in
+        .onChangeCompat(of: calmMode) { _ in
             startAnimationsIfNeeded()
         }
-        .onChange(of: isGuiding) { _, _ in
+        .onChangeCompat(of: isGuiding) { _ in
             startAnimationsIfNeeded()
         }
     }

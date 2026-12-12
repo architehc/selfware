@@ -692,7 +692,8 @@ data class VoiceCommandResult(
     val generatedTokens: Int = 0,
     val error: String? = null,
     val peakRssMb: Long? = null,
-    val cloudEgressBytes: Long = 0L
+    val cloudEgressBytes: Long = 0L,
+    val routerComputeBackend: String? = null
 )
 
 /** Point-in-time battery, current/energy, thermal, and RAM headroom snapshot (`0 B` egress invariant). */
@@ -2022,6 +2023,18 @@ object SelfwareJsonParser {
             builderTelemetry?.firstNullableDouble("prefill_ms", "prefillMs")?.let { timings["prefill_ms"] = it }
             builderTelemetry?.firstNullableDouble("decode_ms", "decodeMs")?.let { timings["decode_ms"] = it }
             builderTelemetry?.firstNullableDouble("decode_tps", "decodeTps")?.takeIf { it > 0.0 }?.let { timings["decode_tps"] = it }
+            routerTelemetry?.firstNullableDouble("prefill_ms", "prefillMs")?.let {
+                timings["router_prefill_ms"] = it
+                timings.putIfAbsent("prefill_ms", it)
+            }
+            routerTelemetry?.firstNullableDouble("decode_ms", "decodeMs")?.let {
+                timings["router_decode_ms"] = it
+                timings.putIfAbsent("decode_ms", it)
+            }
+            routerTelemetry?.firstNullableDouble("decode_tps", "decodeTps")?.takeIf { it > 0.0 }?.let {
+                timings["router_decode_tps"] = it
+                timings.putIfAbsent("decode_tps", it)
+            }
             if (routeMs != null || buildMs != null) {
                 timings["total_ms"] = (routeMs ?: 0.0) + (buildMs ?: 0.0)
             }
@@ -2064,7 +2077,8 @@ object SelfwareJsonParser {
             generatedTokens = generatedTokens,
             error = obj.firstNonBlankString("error"),
             peakRssMb = peakRssMb,
-            cloudEgressBytes = 0L
+            cloudEgressBytes = obj.firstLong("cloud_egress_bytes", "cloudEgressBytes", defaultValue = 0L),
+            routerComputeBackend = routerTelemetry?.firstNonBlankString("compute_backend", "computeBackend")
         )
     }
 

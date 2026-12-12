@@ -318,6 +318,7 @@ jobs:
           set -euo pipefail
           cargo ndk \
             -t arm64-v8a \
+            -p 29 \
             -o mobile/android/SelfwareSubstrate/app/src/main/jniLibs \
             build --release -p selfware-mobile
 
@@ -335,7 +336,7 @@ jobs:
       - name: Compile and link Android arm64-v8a JNI bridge (libselfware_mobile_jni.so)
         run: |
           set -euo pipefail
-          CLANG="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang"
+          CLANG="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
           test -x "$CLANG"
           JNI_SO="mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile_jni.so"
           "$CLANG" -std=c99 -Wall -Wextra -Werror -shared -fPIC \

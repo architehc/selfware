@@ -10,8 +10,8 @@ android {
 
     defaultConfig {
         applicationId = "design.selfware.substrate"
-        // API 31+ is required for SpeechRecognizer.createOnDeviceSpeechRecognizer(context).
-        minSdk = 31
+        // API 29+ (Android 10+); on-device SpeechRecognizer is guarded at API 31+ with 16 kHz local PCM fallback on API 29-30.
+        minSdk = 29
         targetSdk = 35
         versionCode = 917
         versionName = "0.9.17"
@@ -74,7 +74,7 @@ android {
         }
     }
 
-    // CI pre-builds `libselfware_mobile_jni.so` with `aarch64-linux-android31-clang` and verifies
+    // CI pre-builds `libselfware_mobile_jni.so` with `aarch64-linux-android29-clang` and verifies
     // all 13 JNI symbols before invoking Gradle. Skip CMake when the prebuilt `.so` is already
     // staged in `jniLibs/arm64-v8a/` (or when `-PskipCmakeJni=true` is passed) so AGP never hits a
     // duplicate `lib/arm64-v8a/libselfware_mobile_jni.so` merge conflict, while local Android Studio

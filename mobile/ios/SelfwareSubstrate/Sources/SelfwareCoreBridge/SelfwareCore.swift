@@ -3484,6 +3484,8 @@ private struct RustLoadedModelsInnerReport: Decodable {
 
 private struct RustNeuralTelemetrySnippet: Decodable {
     let inference_mode: InferenceMode?
+    let compute_backend: String?
+    let kv_precision: String?
     let elapsed_ms: Double?
     let prefill_ms: Double?
     let decode_ms: Double?
@@ -3898,6 +3900,7 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
     public let reusedPrefixTokens: Int
     public let generatedTokens: Int
     public let error: String?
+    public let routerComputeBackend: String?
 
     public init(
         ok: Bool,
@@ -3912,7 +3915,8 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         timingsMs: [String: Double] = [:],
         reusedPrefixTokens: Int = 0,
         generatedTokens: Int = 0,
-        error: String? = nil
+        error: String? = nil,
+        routerComputeBackend: String? = nil
     ) {
         self.ok = ok
         self.inferenceMode = inferenceMode
@@ -3927,6 +3931,7 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         self.reusedPrefixTokens = reusedPrefixTokens
         self.generatedTokens = generatedTokens
         self.error = error
+        self.routerComputeBackend = routerComputeBackend
     }
 
     enum CodingKeys: String, CodingKey {
@@ -3991,6 +3996,18 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
             if let prefillMs = builderTel?.prefill_ms { measured["prefill_ms"] = prefillMs }
             if let decodeMs = builderTel?.decode_ms { measured["decode_ms"] = decodeMs }
             if let decodeTps = builderTel?.decode_tps, decodeTps > 0 { measured["decode_tps"] = decodeTps }
+            if let rPrefill = routerTel?.prefill_ms {
+                measured["router_prefill_ms"] = rPrefill
+                if measured["prefill_ms"] == nil { measured["prefill_ms"] = rPrefill }
+            }
+            if let rDecode = routerTel?.decode_ms {
+                measured["router_decode_ms"] = rDecode
+                if measured["decode_ms"] == nil { measured["decode_ms"] = rDecode }
+            }
+            if let rTps = routerTel?.decode_tps, rTps > 0 {
+                measured["router_decode_tps"] = rTps
+                if measured["decode_tps"] == nil { measured["decode_tps"] = rTps }
+            }
             if routeMs != nil || buildMs != nil {
                 measured["total_ms"] = (routeMs ?? 0.0) + (buildMs ?? 0.0)
             }
@@ -4008,6 +4025,7 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
             c.decodeFirst(Int.self, forKeys: [.generated_tokens, .generatedTokens]) ?? telemetryGenerated
         )
         self.error = try? c.decodeIfPresent(String.self, forKey: .error)
+        self.routerComputeBackend = routerTel?.compute_backend
     }
 
     public func encode(to encoder: Encoder) throws {

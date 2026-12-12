@@ -1075,10 +1075,10 @@ def build_android_native_and_apks(
 ) -> tuple[Path, Path]:
     if not skip_rust_build:
         env = {
-            "CC_aarch64_linux_android": f"{DEFAULT_NDK_BIN}/aarch64-linux-android31-clang",
-            "CXX_aarch64_linux_android": f"{DEFAULT_NDK_BIN}/aarch64-linux-android31-clang++",
+            "CC_aarch64_linux_android": f"{DEFAULT_NDK_BIN}/aarch64-linux-android29-clang",
+            "CXX_aarch64_linux_android": f"{DEFAULT_NDK_BIN}/aarch64-linux-android29-clang++",
             "AR_aarch64_linux_android": f"{DEFAULT_NDK_BIN}/llvm-ar",
-            "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER": f"{DEFAULT_NDK_BIN}/aarch64-linux-android31-clang",
+            "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER": f"{DEFAULT_NDK_BIN}/aarch64-linux-android29-clang",
             "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS": "-C link-arg=-Wl,-z,max-page-size=16384",
             "CARGO_TARGET_DIR": DEFAULT_TARGET_DIR,
         }
@@ -1127,7 +1127,7 @@ def build_android_native_and_apks(
     prebuilt_jni = jni_libs_dir / "libselfware_mobile_jni.so"
     rc_jni, out_jni, err_jni = run_cmd(
         [
-            f"{DEFAULT_NDK_BIN}/aarch64-linux-android31-clang",
+            f"{DEFAULT_NDK_BIN}/aarch64-linux-android29-clang",
             "-shared",
             "-fPIC",
             "-std=c99",
@@ -1642,7 +1642,7 @@ def run_browserstack_ios_waves(
   SelfwareSubstrateUITests:
     type: bundle.ui-testing
     platform: iOS
-    deploymentTarget: "17.0"
+    deploymentTarget: "16.0"
     sources:
       - path: UITests
     settings:

@@ -11,7 +11,7 @@ Actionable compliance audit for `mobile/android/SelfwareSubstrate/` before build
 | Check | Current Value | Play Store Status |
 |---|---|---|
 | `compileSdk` / `targetSdk` | `35` / `35` | **PASS** — meets Google Play Android 15 target API mandate |
-| `minSdk` | `31` (Android 12) | **PASS** — required for `createOnDeviceSpeechRecognizer` |
+| `minSdk` | `29` (Android 10) | **PASS** — on-device `SpeechRecognizer` guarded at API 31+ with 16 kHz local PCM fallback on API 29–30 |
 | 64-bit native ABI | `abiFilters += "arm64-v8a"` | **PASS** — 64-bit compliant |
 | `AD_ID` stripped | `tools:node="remove"` | **PASS** — enforces zero advertising ID collection |
 | Backup & Transfer Lockout | `allowBackup="false"`, `fullBackupContent="false"`, `data_extraction_rules.xml` | **PASS** — excludes all domains from cloud backup & device transfer |

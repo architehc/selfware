@@ -278,18 +278,22 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         // 2. CoreML / Apple Neural Engine probe
         var coreMlDevices: [[String: Any]] = []
         var aneCores = 0
-        for comp in MLComputeDevice.allComputeDevices {
-            switch comp {
-            case .cpu:
-                coreMlDevices.append(["kind": "cpu"])
-            case .gpu:
-                coreMlDevices.append(["kind": "gpu"])
-            case .neuralEngine(let ne):
-                aneCores = ne.totalCoreCount
-                coreMlDevices.append(["kind": "neural_engine", "total_core_count": ne.totalCoreCount])
-            @unknown default:
-                coreMlDevices.append(["kind": "unknown"])
+        if #available(iOS 17.0, macOS 14.0, *) {
+            for comp in MLComputeDevice.allComputeDevices {
+                switch comp {
+                case .cpu:
+                    coreMlDevices.append(["kind": "cpu"])
+                case .gpu:
+                    coreMlDevices.append(["kind": "gpu"])
+                case .neuralEngine(let ne):
+                    aneCores = ne.totalCoreCount
+                    coreMlDevices.append(["kind": "neural_engine", "total_core_count": ne.totalCoreCount])
+                @unknown default:
+                    coreMlDevices.append(["kind": "unknown"])
+                }
             }
+        } else {
+            coreMlDevices.append(["kind": "unenumerated_pre_ios17"])
         }
 
         // 3. Dynamic framework dlopen probes (18 Apple system frameworks)

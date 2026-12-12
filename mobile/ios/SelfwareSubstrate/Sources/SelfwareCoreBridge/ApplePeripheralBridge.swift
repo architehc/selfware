@@ -1302,7 +1302,12 @@ public enum ApplePeripheralBridge {
             @unknown default: return "not_determined"
             }
         } else {
-            return "not_determined"
+            switch AVAudioSession.sharedInstance().recordPermission {
+            case .granted: return "granted"
+            case .denied: return "denied"
+            case .undetermined: return "not_determined"
+            @unknown default: return "not_determined"
+            }
         }
         #elseif canImport(AVFoundation)
         switch AVCaptureDevice.authorizationStatus(for: .audio) {

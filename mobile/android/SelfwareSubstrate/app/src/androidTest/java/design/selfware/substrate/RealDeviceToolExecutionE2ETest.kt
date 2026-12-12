@@ -723,6 +723,10 @@ class RealDeviceToolExecutionE2ETest {
                                 .put("neural_live", isLive)
                                 .put("elapsed_ms", Math.round(ms * 10.0) / 10.0)
                                 .put("generated_tokens", res.generatedTokens)
+                                .put("compute_backend", res.routerComputeBackend ?: "unknown")
+                                .put("prefill_ms", Math.round((res.timingsMs["router_prefill_ms"] ?: res.timingsMs["prefill_ms"] ?: 0.0) * 10.0) / 10.0)
+                                .put("decode_ms", Math.round((res.timingsMs["router_decode_ms"] ?: res.timingsMs["decode_ms"] ?: 0.0) * 10.0) / 10.0)
+                                .put("decode_tps", Math.round((res.timingsMs["router_decode_tps"] ?: res.timingsMs["decode_tps"] ?: 0.0) * 10.0) / 10.0)
                         )
                     }
                     val sortedMs = s18Latencies.sorted()

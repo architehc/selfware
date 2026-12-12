@@ -2409,6 +2409,67 @@ impl SamplingScratch {
     }
 }
 
+/// Vectorized exact greedy `argmax` over `logits`, preserving strict first-max
+/// tie-breaking (`val > best_val`) across NaN/Inf/finite values.
+#[inline]
+pub(crate) fn greedy_argmax_f32(logits: &[f32]) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    if logits.len() >= 16 && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON detected above; slice bounds checked inside helper.
+        return unsafe { greedy_argmax_f32_neon(logits) };
+    }
+    let mut best_id = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (idx, &val) in logits.iter().enumerate() {
+        if val > best_val {
+            best_val = val;
+            best_id = idx;
+        }
+    }
+    best_id as u32
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn greedy_argmax_f32_neon(logits: &[f32]) -> u32 {
+    use std::arch::aarch64::*;
+    let mut best_id = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    let ptr = logits.as_ptr();
+    let len = logits.len();
+    let mut i = 0usize;
+    // Scan 16 floats per step using `vmaxnmq_f32` (ignores NaNs); only descend
+    // into scalar first-max update on blocks that actually beat `best_val`.
+    while i + 16 <= len {
+        let v0 = vld1q_f32(ptr.add(i));
+        let v1 = vld1q_f32(ptr.add(i + 4));
+        let v2 = vld1q_f32(ptr.add(i + 8));
+        let v3 = vld1q_f32(ptr.add(i + 12));
+        let m01 = vmaxnmq_f32(v0, v1);
+        let m23 = vmaxnmq_f32(v2, v3);
+        let chunk_max = vmaxnmvq_f32(vmaxnmq_f32(m01, m23));
+        if chunk_max > best_val {
+            for k in 0..16 {
+                let val = *ptr.add(i + k);
+                if val > best_val {
+                    best_val = val;
+                    best_id = i + k;
+                }
+            }
+        }
+        i += 16;
+    }
+    while i < len {
+        let val = *ptr.add(i);
+        if val > best_val {
+            best_val = val;
+            best_id = i;
+        }
+        i += 1;
+    }
+    best_id as u32
+}
+
 /// Sample a token ID from `logits` using `scratch` without per-token heap allocations,
 /// preserving exact parity with `select_nth_unstable_by` + `sort_unstable_by` + softmax
 /// + nucleus `top_p` + [`SplitMix64::next_f32`].
@@ -2421,15 +2482,7 @@ pub(crate) fn sample_logits_with_scratch(
     scratch: &mut SamplingScratch,
 ) -> u32 {
     if temperature <= 0.0 || !temperature.is_finite() {
-        let mut best_id = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (idx, &val) in logits.iter().enumerate() {
-            if val > best_val {
-                best_val = val;
-                best_id = idx;
-            }
-        }
-        return best_id as u32;
+        return greedy_argmax_f32(logits);
     }
 
     debug_assert!(logits.len() <= u32::MAX as usize);

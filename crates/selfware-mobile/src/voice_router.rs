@@ -2852,6 +2852,32 @@ pub fn recommend_mobile_builder_kv_precision(
     }
 }
 
+/// Recommend the optimal mobile Tier 1 router (FunctionGemma 270M) KV-cache
+/// precision from a live [`MobileDeviceProfile`] (`AGENTS.md` Rule 4):
+///
+/// - Tight RAM (`<= 4 GiB` total or `< 2 GiB` available), `low_power_mode`, or
+///   `Serious`/`Critical` thermals -> [`crate::engine::KvPrecision::TurboQuantK3V2`]
+///   (`5.57x` vs `F16` on CPU w/ QJL; `4.0x–4.74x` TurboQuant K4V2 on Vulkan & Metal Single-CB).
+/// - Standard & flagship devices -> [`crate::engine::KvPrecision::RotatedQ4_0`]
+///   (4-bit Sylvester FWHT compressed KV: `3.2x–3.56x` smaller than `F16` on CPU,
+///   Apple Metal Single-CB, AND Android Vulkan Single-CB with full 4-bit fidelity).
+pub fn recommend_mobile_router_kv_precision(
+    profile: &MobileDeviceProfile,
+) -> crate::engine::KvPrecision {
+    if profile.total_ram_mb <= 4_096
+        || profile.available_ram_mb < 2_048
+        || profile.low_power_mode
+        || matches!(
+            profile.thermal_state,
+            ThermalState::Serious | ThermalState::Critical
+        )
+    {
+        crate::engine::KvPrecision::TurboQuantK3V2
+    } else {
+        crate::engine::KvPrecision::RotatedQ4_0
+    }
+}
+
 /// Format a [`crate::engine::KvPrecision`] into the canonical mobile JSON label
 /// (`"GsqQ4_0"`, `"RotatedQ4_0"`, `"TurboQuantK3V2"`, `"RotatedQ4K2V"`, `"RotatedQ2_0"`, `"Q8_0"`, `"F16"`, `"F32"`).
 pub fn mobile_kv_precision_label(precision: crate::engine::KvPrecision) -> &'static str {

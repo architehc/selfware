@@ -2,7 +2,7 @@ name: SelfwareSubstrate
 options:
   bundleIdPrefix: design.selfware
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "16.0"
   minimumXcodeGenVersion: "2.38.0"
   createIntermediateGroups: true
   defaultConfig: Debug
@@ -14,7 +14,7 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
     MARKETING_VERSION: "0.10.0"
     CURRENT_PROJECT_VERSION: "1"
     "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
@@ -23,7 +23,7 @@ targets:
   SelfwareSubstrate:
     type: application
     platform: iOS
-    deploymentTarget: "17.0"
+    deploymentTarget: "16.0"
     sources:
       - path: Sources
       - path: Resources/Assets.xcassets
@@ -88,7 +88,7 @@ targets:
   SelfwareSubstrateTests:
     type: bundle.unit-test
     platform: iOS
-    deploymentTarget: "17.0"
+    deploymentTarget: "16.0"
     sources:
       - path: Tests
     settings:
@@ -107,7 +107,7 @@ targets:
   SelfwareSubstrateRealDeviceUITests:
     type: bundle.ui-testing
     platform: iOS
-    deploymentTarget: "17.0"
+    deploymentTarget: "16.0"
     sources:
       - path: UITests
     settings:

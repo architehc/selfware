@@ -41,11 +41,11 @@ use crate::voice_router::{
     build_promptless_v4_router_prompt_with_ux_vision, classify_device_group_id,
     extract_first_json_object, is_zero_tool_safety_abstention, mobile_kv_precision_label,
     parse_functiongemma_call_chain, plan_mobile_runtime, recommend_mobile_builder_kv_precision,
-    route_voice_intent_deterministic_with_active, MobileDeviceProfile, MobileToolName,
-    ParsedFunctionGemmaCall, RoutedSubstrateCommand, RoutedVoiceCommand, ThermalState,
-    UxContextSnapshot, VisionContextDigest, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT,
-    FUNCTIONGEMMA_MOBILE_TOOLS, TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID,
-    TIER2_SLQ_BUILDER_MODEL_ID,
+    recommend_mobile_router_kv_precision, route_voice_intent_deterministic_with_active,
+    MobileDeviceProfile, MobileToolName, ParsedFunctionGemmaCall, RoutedSubstrateCommand,
+    RoutedVoiceCommand, ThermalState, UxContextSnapshot, VisionContextDigest,
+    COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT, FUNCTIONGEMMA_MOBILE_TOOLS, TIER1_ROUTER_MODEL_ID,
+    TIER2_BUILDER_MODEL_ID, TIER2_SLQ_BUILDER_MODEL_ID,
 };
 
 /// Pinned GGUF filename for Tier 1 FunctionGemma 270M IT router.
@@ -588,6 +588,7 @@ pub struct MobileNeuralRuntime {
     builder_path: Option<PathBuf>,
     builder_model_id: Option<String>,
     builder_max_context: usize,
+    router_kv_precision: KvPrecision,
     builder_kv_precision: KvPrecision,
     builder_kv_precision_override: Option<KvPrecision>,
     router_engine: Option<NativeGemma3Engine>,
@@ -641,6 +642,7 @@ impl MobileNeuralRuntime {
             builder_path: None,
             builder_model_id: None,
             builder_max_context: 8_192,
+            router_kv_precision: KvPrecision::RotatedQ4_0,
             builder_kv_precision: KvPrecision::RotatedQ4_0,
             builder_kv_precision_override: None,
             router_engine: None,
@@ -695,6 +697,10 @@ impl MobileNeuralRuntime {
             builder_path: None,
             builder_model_id,
             builder_max_context,
+            router_kv_precision: router_engine
+                .as_ref()
+                .map(|e| e.kv_stats().precision)
+                .unwrap_or(KvPrecision::RotatedQ4_0),
             builder_kv_precision: builder_engine
                 .as_ref()
                 .map(|e| NativeCausalModel::kv_stats(e).precision)
@@ -830,6 +836,15 @@ impl MobileNeuralRuntime {
         }
     }
 
+    /// Active router (FunctionGemma 270M) KV-cache precision (`builder_kv_precision_override`
+    /// if explicitly set, otherwise the RAM/thermal-adaptive compressed KV precision).
+    pub const fn active_router_kv_precision(&self) -> KvPrecision {
+        match self.builder_kv_precision_override {
+            Some(prec) => prec,
+            None => self.router_kv_precision,
+        }
+    }
+
     /// Active builder KV-cache precision (`builder_kv_precision_override` if explicitly set,
     /// otherwise the RAM/thermal-adaptive precision computed from the host profile).
     pub const fn active_builder_kv_precision(&self) -> KvPrecision {
@@ -839,33 +854,43 @@ impl MobileNeuralRuntime {
         }
     }
 
-    /// Return any explicit builder KV-cache precision override (`None` = Auto).
+    /// Return any explicit KV-cache precision override (`None` = Auto).
     pub const fn kv_precision_override(&self) -> Option<KvPrecision> {
         self.builder_kv_precision_override
     }
 
-    /// Synchronize the adaptive (Auto) builder KV-cache precision from `device` without
-    /// clobbering an explicit caller override.
+    /// Synchronize the adaptive (Auto) router & builder KV-cache precisions from `device`
+    /// without clobbering an explicit caller override.
     pub fn sync_default_builder_kv_precision(&mut self, device: &MobileDeviceProfile) {
+        self.router_kv_precision = recommend_mobile_router_kv_precision(device);
         self.builder_kv_precision = recommend_mobile_builder_kv_precision(device);
     }
 
-    /// Set or clear an explicit mobile builder KV-cache precision override (`None` = Auto).
+    /// Set or clear an explicit mobile KV-cache precision override (`None` = Auto)
+    /// for BOTH Tier 1 FunctionGemma (4-bit GSQ / TurboQuant / FWHT / Q8 / F16) and
+    /// Tier 2 LFM3 Builder.
     ///
-    /// If the builder engine is currently loaded with a different KV precision, evicts it
-    /// cleanly (`advise_release_weight_pages()`) so the next synthesis reloads with the new
+    /// If either engine is currently loaded with a different KV precision, evicts it
+    /// cleanly (`advise_release_weight_pages()`) so the next turn reloads with the new
     /// precision. Returns the active canonical precision label.
     pub fn set_kv_precision_override(&mut self, precision: Option<KvPrecision>) -> &'static str {
-        let prev = self.active_builder_kv_precision();
+        let prev_builder = self.active_builder_kv_precision();
+        let prev_router = self.active_router_kv_precision();
         self.builder_kv_precision_override = precision;
-        let next = self.active_builder_kv_precision();
-        if prev != next {
+        let next_builder = self.active_builder_kv_precision();
+        let next_router = self.active_router_kv_precision();
+        if prev_builder != next_builder {
             if let Some(builder) = self.builder_engine.take() {
                 let _ = builder.advise_release_weight_pages();
             }
             self.builder_grammar_vocab = None;
         }
-        mobile_kv_precision_label(next)
+        if prev_router != next_router {
+            if let Some(router) = self.router_engine.take() {
+                let _ = router.advise_release_weight_pages();
+            }
+        }
+        mobile_kv_precision_label(next_builder)
     }
 
     /// Update active privacy policy used during Micro-App validation.
@@ -941,6 +966,7 @@ impl MobileNeuralRuntime {
             ResidencyPolicy::DualResident
         };
         self.builder_max_context = plan.max_context_tokens.clamp(4_096, 32_768);
+        self.router_kv_precision = recommend_mobile_router_kv_precision(device);
         self.builder_kv_precision = recommend_mobile_builder_kv_precision(device);
         self.privacy_mode = ledger.privacy_mode;
         self.router_device_group_id = classify_device_group_id(device).to_string();
@@ -2032,8 +2058,9 @@ impl MobileNeuralRuntime {
                 let _ = health.advise_release_weight_pages();
             }
         }
+        let active_router_kv = self.active_router_kv_precision();
         let engine =
-            NativeGemma3Engine::load_with_kv(&path, ROUTER_MAX_CONTEXT, Some(ROUTER_KV_PRECISION))
+            NativeGemma3Engine::load_with_kv(&path, ROUTER_MAX_CONTEXT, Some(active_router_kv))
                 .map_err(|e| NeuralError::Engine(format!("FunctionGemma load failed: {e}")))?;
         self.router_engine = Some(engine);
         Ok(())

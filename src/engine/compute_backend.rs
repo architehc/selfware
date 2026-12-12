@@ -1019,6 +1019,7 @@ impl GpuComputeExecutor {
         is_mmap: bool,
         explicit_ordinal: Option<usize>,
         is_auto: bool,
+        skip_legacy_perf_bench: bool,
     ) -> Result<Self> {
         let allow_cpu = std::env::var("SELFWARE_VULKAN_ALLOW_CPU")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1144,9 +1145,10 @@ impl GpuComputeExecutor {
             // per device ordinal). Per-layer mobile Vulkan submit overhead can trail
             // multi-core ARMv9 NEON/SME2; Auto only activates Vulkan when it actually
             // wins on this silicon (explicit `--device vulkan` always bypasses this).
-            let skip_bench = std::env::var("SELFWARE_VULKAN_SKIP_BENCH")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
+            let skip_bench = skip_legacy_perf_bench
+                || std::env::var("SELFWARE_VULKAN_SKIP_BENCH")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
             if is_auto && !skip_bench {
                 static VULKAN_ORDINAL_PERF: std::sync::OnceLock<
                     std::sync::Mutex<
@@ -1236,6 +1238,30 @@ impl GpuComputeExecutor {
         raw_bytes: &[u8],
         is_mmap: bool,
     ) -> Result<Option<Self>> {
+        Self::try_open_for_weights_inner(pref, raw_bytes, is_mmap, false)
+    }
+
+    /// Like [`Self::try_open_for_weights`], but for engines that implement full
+    /// single-command-buffer GPU-resident Vulkan decode (e.g. `NativeGemma3Engine`)
+    /// and perform their own live Single-CB parity + multi-token speed gate against
+    /// CPU SIMD rather than relying on the legacy per-op Vulkan micro-benchmark.
+    ///
+    /// # Safety
+    /// Same safety invariants as [`Self::try_open_for_weights`].
+    pub unsafe fn try_open_for_weights_with_vulkan_single_cb(
+        pref: ComputeDevicePreference,
+        raw_bytes: &[u8],
+        is_mmap: bool,
+    ) -> Result<Option<Self>> {
+        Self::try_open_for_weights_inner(pref, raw_bytes, is_mmap, true)
+    }
+
+    unsafe fn try_open_for_weights_inner(
+        pref: ComputeDevicePreference,
+        raw_bytes: &[u8],
+        is_mmap: bool,
+        skip_legacy_vulkan_perf_bench: bool,
+    ) -> Result<Option<Self>> {
         match pref {
             ComputeDevicePreference::Cpu => Ok(None),
             ComputeDevicePreference::Metal => Ok(Some(Self::open_metal(raw_bytes, is_mmap)?)),
@@ -1250,14 +1276,15 @@ impl GpuComputeExecutor {
             ComputeDevicePreference::AmdMlirOrdinal(ord) => {
                 Ok(Some(Self::open_amd_mlir(raw_bytes, is_mmap, ord)?))
             }
-            ComputeDevicePreference::Vulkan => {
-                Ok(Some(Self::open_vulkan(raw_bytes, is_mmap, None, false)?))
-            }
+            ComputeDevicePreference::Vulkan => Ok(Some(Self::open_vulkan(
+                raw_bytes, is_mmap, None, false, true,
+            )?)),
             ComputeDevicePreference::VulkanOrdinal(ord) => Ok(Some(Self::open_vulkan(
                 raw_bytes,
                 is_mmap,
                 Some(ord),
                 false,
+                true,
             )?)),
             ComputeDevicePreference::Auto => {
                 match Self::open_metal(raw_bytes, is_mmap) {
@@ -1272,7 +1299,13 @@ impl GpuComputeExecutor {
                     Ok(exec) => return Ok(Some(exec)),
                     Err(err) => debug!(error = %err, "auto GPU probe: AMD MLIR/HIP unavailable"),
                 }
-                match Self::open_vulkan(raw_bytes, is_mmap, None, true) {
+                match Self::open_vulkan(
+                    raw_bytes,
+                    is_mmap,
+                    None,
+                    true,
+                    skip_legacy_vulkan_perf_bench,
+                ) {
                     Ok(exec) => return Ok(Some(exec)),
                     Err(err) => debug!(error = %err, "auto GPU probe: Vulkan unavailable"),
                 }

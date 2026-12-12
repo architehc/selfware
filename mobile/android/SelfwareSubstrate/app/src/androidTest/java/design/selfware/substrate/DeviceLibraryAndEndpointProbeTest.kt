@@ -222,8 +222,12 @@ class DeviceLibraryAndEndpointProbeTest {
             .put("display_refresh_hz", kotlin.math.round(refreshHz * 10.0) / 10.0)
             .put("thermal_status", power.currentThermalStatus)
             .put("thermal_headroom_10s", runCatching {
-                val h = power.getThermalHeadroom(10).toDouble()
-                if (h.isFinite()) kotlin.math.round(h * 1000.0) / 1000.0 else -1.0
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val h = power.getThermalHeadroom(10).toDouble()
+                    if (h.isFinite()) kotlin.math.round(h * 1000.0) / 1000.0 else -1.0
+                } else {
+                    -1.0
+                }
             }.getOrElse { -1.0 })
 
         // 3. Hardware Features & HAL Endpoints
@@ -287,7 +291,13 @@ class DeviceLibraryAndEndpointProbeTest {
 
         val biometricStrongStatus = runCatching {
             val bm = ctx.getSystemService(BiometricManager::class.java)
-            when (val code = bm?.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) ?: -98) {
+            val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                bm?.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) ?: -98
+            } else {
+                @Suppress("DEPRECATION")
+                bm?.canAuthenticate() ?: -98
+            }
+            when (code) {
                 BiometricManager.BIOMETRIC_SUCCESS -> "ready"
                 BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED -> "hardware_present_unenrolled"
                 BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE -> "no_hardware"

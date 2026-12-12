@@ -2226,7 +2226,7 @@ impl PagedKvLayer {
                 while i < head_dim {
                     let n = (head_dim - i).min(chunk_buf.len());
                     for (dst, &bits) in chunk_buf[..n].iter_mut().zip(k_u16[i..i + n].iter()) {
-                        *dst = f16_to_f32(bits);
+                        *dst = f16_to_f32_fast(bits);
                     }
                     dot += dot_f32_slice(&q_head[i..i + n], &chunk_buf[..n], isa);
                     i += n;
@@ -2262,7 +2262,7 @@ impl PagedKvLayer {
                     while j < head_dim {
                         let n = (head_dim - j).min(chunk_buf.len());
                         for (dst, &bits) in chunk_buf[..n].iter_mut().zip(v_u16[j..j + n].iter()) {
-                            *dst = f16_to_f32(bits);
+                            *dst = f16_to_f32_fast(bits);
                         }
                         axpy_f32_slice(&mut out_head[j..j + n], &chunk_buf[..n], weight, isa);
                         j += n;
@@ -2498,8 +2498,10 @@ impl PagedKvLayer {
         let end = valid_range.end;
 
         #[cfg(target_arch = "aarch64")]
-        let use_neon_sdot = matches!(isa, CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm)
-            && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
+        let use_neon_sdot = matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && q_rot.len() <= STACK_HEAD_SCRATCH_CAP
             && std::arch::is_aarch64_feature_detected!("neon")
             && std::arch::is_aarch64_feature_detected!("dotprod");
 
@@ -4654,7 +4656,97 @@ unsafe fn fwht_normalized_inplace_neon(data: &mut [f32], block_size: usize) {
 /// - `(qs[j] >> 2) & 0x03` -> element `j + 16` (`16..32`)
 /// - `(qs[j] >> 4) & 0x03` -> element `j + 32` (`32..48`)
 /// - `qs[j] >> 6` -> element `j + 48` (`48..64`)
+#[inline]
+fn f16_to_f32_fast(bits: u16) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: `fcvt s, h` is mandatory on every AArch64 CPU (ARMv8.0-A NEON).
+        unsafe { neon_f16_to_f32(bits) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        f16_to_f32(bits)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn quantize_rotated_q2_0_block_neon(src: &[f32; QK_Q2_0]) -> [u8; BYTES_Q2_0] {
+    use std::arch::aarch64::*;
+    let p = src.as_ptr();
+    let mut sq0 = vdupq_n_f32(0.0);
+    let mut sq1 = vdupq_n_f32(0.0);
+    let mut sq2 = vdupq_n_f32(0.0);
+    let mut sq3 = vdupq_n_f32(0.0);
+    for i in (0..QK_Q2_0).step_by(16) {
+        let v0 = vld1q_f32(p.add(i));
+        let v1 = vld1q_f32(p.add(i + 4));
+        let v2 = vld1q_f32(p.add(i + 8));
+        let v3 = vld1q_f32(p.add(i + 12));
+        sq0 = vfmaq_f32(sq0, v0, v0);
+        sq1 = vfmaq_f32(sq1, v1, v1);
+        sq2 = vfmaq_f32(sq2, v2, v2);
+        sq3 = vfmaq_f32(sq3, v3, v3);
+    }
+    let sum_sq = vaddvq_f32(vaddq_f32(vaddq_f32(sq0, sq1), vaddq_f32(sq2, sq3)));
+    let sigma = (sum_sq / (QK_Q2_0 as f32)).sqrt();
+    if sigma == 0.0 || !sigma.is_finite() {
+        return [0u8; BYTES_Q2_0];
+    }
+    let d_f16 = f32_to_f16(sigma);
+    let d = neon_f16_to_f32(d_f16);
+    if d == 0.0 || !d.is_finite() {
+        return [0u8; BYTES_Q2_0];
+    }
+
+    let mut block = [0u8; BYTES_Q2_0];
+    let d_bytes = d_f16.to_le_bytes();
+    block[0] = d_bytes[0];
+    block[1] = d_bytes[1];
+
+    let v_t_hi = vdupq_n_f32(d * LLOYD_MAX_Q2_BOUNDARY);
+    let v_t_lo = vdupq_n_f32(-(d * LLOYD_MAX_Q2_BOUNDARY));
+    let v_zero = vdupq_n_f32(0.0);
+    let one_u32 = vdupq_n_u32(1);
+
+    // Compute 2-bit Lloyd-Max codes 4 lanes at a time across all 4 split planes.
+    let code4 = |v: float32x4_t| -> uint32x4_t {
+        let g0 = vandq_u32(vcgeq_f32(v, v_t_lo), one_u32);
+        let g1 = vandq_u32(vcgeq_f32(v, v_zero), one_u32);
+        let g2 = vandq_u32(vcgeq_f32(v, v_t_hi), one_u32);
+        vaddq_u32(vaddq_u32(g0, g1), g2)
+    };
+
+    for j in (0..16).step_by(4) {
+        let c0 = code4(vld1q_f32(p.add(j)));
+        let c1 = vshlq_n_u32::<2>(code4(vld1q_f32(p.add(j + 16))));
+        let c2 = vshlq_n_u32::<4>(code4(vld1q_f32(p.add(j + 32))));
+        let c3 = vshlq_n_u32::<6>(code4(vld1q_f32(p.add(j + 48))));
+        let packed = vorrq_u32(vorrq_u32(c0, c1), vorrq_u32(c2, c3));
+        let mut tmp = [0u32; 4];
+        vst1q_u32(tmp.as_mut_ptr(), packed);
+        block[2 + j] = tmp[0] as u8;
+        block[2 + j + 1] = tmp[1] as u8;
+        block[2 + j + 2] = tmp[2] as u8;
+        block[2 + j + 3] = tmp[3] as u8;
+    }
+    block
+}
+
 pub fn quantize_rotated_q2_0_block(src: &[f32; QK_Q2_0]) -> [u8; BYTES_Q2_0] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: ARMv8.0-A NEON is mandatory on all aarch64 targets.
+        unsafe { quantize_rotated_q2_0_block_neon(src) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        quantize_rotated_q2_0_block_scalar(src)
+    }
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+fn quantize_rotated_q2_0_block_scalar(src: &[f32; QK_Q2_0]) -> [u8; BYTES_Q2_0] {
     let mut sum_sq = 0.0f32;
     for &v in src {
         sum_sq += v * v;
@@ -5078,16 +5170,41 @@ pub fn quantize_turboquant_k3_block(src: &[f32; QK_Q2_0]) -> [u8; BYTES_TURBOQUA
     dequantize_rotated_q2_0_block(&q2, &mut mse);
 
     let mut residual = [0.0f32; QK_Q2_0];
-    let mut sum_sq = 0.0f32;
-    for i in 0..QK_Q2_0 {
-        let r = src[i] - mse[i];
-        residual[i] = r;
-        sum_sq += r * r;
-    }
+    #[cfg(target_arch = "aarch64")]
+    let sum_sq = {
+        use std::arch::aarch64::*;
+        // SAFETY: ARMv8.0-A NEON is mandatory on all aarch64 targets.
+        unsafe {
+            let sp = src.as_ptr();
+            let mp = mse.as_ptr();
+            let rp = residual.as_mut_ptr();
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            for i in (0..QK_Q2_0).step_by(8) {
+                let r0 = vsubq_f32(vld1q_f32(sp.add(i)), vld1q_f32(mp.add(i)));
+                let r1 = vsubq_f32(vld1q_f32(sp.add(i + 4)), vld1q_f32(mp.add(i + 4)));
+                vst1q_f32(rp.add(i), r0);
+                vst1q_f32(rp.add(i + 4), r1);
+                acc0 = vfmaq_f32(acc0, r0, r0);
+                acc1 = vfmaq_f32(acc1, r1, r1);
+            }
+            vaddvq_f32(vaddq_f32(acc0, acc1))
+        }
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let sum_sq = {
+        let mut s = 0.0f32;
+        for i in 0..QK_Q2_0 {
+            let r = src[i] - mse[i];
+            residual[i] = r;
+            s += r * r;
+        }
+        s
+    };
 
     let gamma = sum_sq.sqrt();
     let gamma_f16 = f32_to_f16(gamma);
-    let gamma_dec = f16_to_f32(gamma_f16);
+    let gamma_dec = f16_to_f32_fast(gamma_f16);
     if gamma_dec == 0.0 || !gamma_dec.is_finite() {
         return block;
     }
@@ -5123,7 +5240,7 @@ pub fn dequantize_turboquant_k3_block(
         .expect("exact Q2_0 prefix in TurboQuantK3 block");
     dequantize_rotated_q2_0_block(q2, out);
 
-    let gamma = f16_to_f32(u16::from_le_bytes([block[18], block[19]]));
+    let gamma = f16_to_f32_fast(u16::from_le_bytes([block[18], block[19]]));
     if gamma == 0.0 || !gamma.is_finite() {
         return;
     }
@@ -6603,24 +6720,22 @@ fn decode_turboquant_v2_padded(
 pub fn find_gsq_top2_salient_64(group: &[f32; QK_GSQ_Q4]) -> (u8, u8, u16, u16) {
     let mut idx0 = 0usize;
     let mut max0 = -1.0f32;
+    let mut idx1 = 1usize;
+    let mut max1 = -1.0f32;
     for (i, &raw) in group.iter().enumerate() {
         let av = if raw.is_finite() { raw.abs() } else { 0.0 };
         if av > max0 {
+            max1 = max0;
+            idx1 = idx0;
             max0 = av;
             idx0 = i;
-        }
-    }
-    let mut idx1 = if idx0 == 0 { 1usize } else { 0usize };
-    let mut max1 = -1.0f32;
-    for (i, &raw) in group.iter().enumerate() {
-        if i == idx0 {
-            continue;
-        }
-        let av = if raw.is_finite() { raw.abs() } else { 0.0 };
-        if av > max1 {
+        } else if av > max1 {
             max1 = av;
             idx1 = i;
         }
+    }
+    if idx1 == idx0 {
+        idx1 = usize::from(idx0 == 0);
     }
     let s0 = if group[idx0].is_finite() {
         f32_to_f16(group[idx0])
@@ -6678,8 +6793,8 @@ pub fn encode_gsq_q4_0_into(
             .try_into()
             .expect("exact 64-elem GSQ group");
         let (i0, i1, s0_bits, s1_bits) = find_gsq_top2_salient_64(grp);
-        buf[base + usize::from(i0)] -= f16_to_f32(s0_bits);
-        buf[base + usize::from(i1)] -= f16_to_f32(s1_bits);
+        buf[base + usize::from(i0)] -= f16_to_f32_fast(s0_bits);
+        buf[base + usize::from(i1)] -= f16_to_f32_fast(s1_bits);
 
         let tr = &mut dst
             [bulk_bytes + g * BYTES_GSQ_Q4_SALIENT..bulk_bytes + (g + 1) * BYTES_GSQ_Q4_SALIENT];
@@ -6732,8 +6847,8 @@ pub fn decode_gsq_q4_0_padded(
         let base = g * QK_GSQ_Q4;
         let idx0 = base + usize::from(tr[0] & 63);
         let idx1 = base + usize::from(tr[1] & 63);
-        let s0 = f16_to_f32(u16::from_le_bytes([tr[2], tr[3]]));
-        let s1 = f16_to_f32(u16::from_le_bytes([tr[4], tr[5]]));
+        let s0 = f16_to_f32_fast(u16::from_le_bytes([tr[2], tr[3]]));
+        let s1 = f16_to_f32_fast(u16::from_le_bytes([tr[4], tr[5]]));
         out_padded[idx0] += s0;
         out_padded[idx1] += s1;
     }
@@ -6748,8 +6863,8 @@ fn gsq_salient_dot(trailer: &[u8], q_pad: &[f32], n_groups: usize) -> f32 {
         let base = g * QK_GSQ_Q4;
         let idx0 = base + usize::from(tr[0] & 63);
         let idx1 = base + usize::from(tr[1] & 63);
-        let s0 = f16_to_f32(u16::from_le_bytes([tr[2], tr[3]]));
-        let s1 = f16_to_f32(u16::from_le_bytes([tr[4], tr[5]]));
+        let s0 = f16_to_f32_fast(u16::from_le_bytes([tr[2], tr[3]]));
+        let s1 = f16_to_f32_fast(u16::from_le_bytes([tr[4], tr[5]]));
         sum += q_pad[idx0] * s0 + q_pad[idx1] * s1;
     }
     sum
@@ -6762,8 +6877,8 @@ fn gsq_salient_axpy(trailer: &[u8], weight: f32, out_sal: &mut [f32], n_groups: 
         let base = g * QK_GSQ_Q4;
         let idx0 = base + usize::from(tr[0] & 63);
         let idx1 = base + usize::from(tr[1] & 63);
-        let s0 = f16_to_f32(u16::from_le_bytes([tr[2], tr[3]]));
-        let s1 = f16_to_f32(u16::from_le_bytes([tr[4], tr[5]]));
+        let s0 = f16_to_f32_fast(u16::from_le_bytes([tr[2], tr[3]]));
+        let s1 = f16_to_f32_fast(u16::from_le_bytes([tr[4], tr[5]]));
         out_sal[idx0] += weight * s0;
         out_sal[idx1] += weight * s1;
     }
@@ -6823,8 +6938,8 @@ fn vec_dot_gsq_q4_0_rotated(
         let base = g * QK_GSQ_Q4;
         let idx0 = base + usize::from(tr[0] & 63);
         let idx1 = base + usize::from(tr[1] & 63);
-        let s0 = f16_to_f32(u16::from_le_bytes([tr[2], tr[3]]));
-        let s1 = f16_to_f32(u16::from_le_bytes([tr[4], tr[5]]));
+        let s0 = f16_to_f32_fast(u16::from_le_bytes([tr[2], tr[3]]));
+        let s1 = f16_to_f32_fast(u16::from_le_bytes([tr[4], tr[5]]));
         if s0 != 0.0 {
             dot += fwht_eval_single_coord(q_rot_padded, rot_block_size, idx0) * s0;
         }
@@ -6851,8 +6966,8 @@ fn axpy_gsq_q4_0_rotated(
         let base = g * QK_GSQ_Q4;
         let idx0 = base + usize::from(tr[0] & 63);
         let idx1 = base + usize::from(tr[1] & 63);
-        let s0 = f16_to_f32(u16::from_le_bytes([tr[2], tr[3]]));
-        let s1 = f16_to_f32(u16::from_le_bytes([tr[4], tr[5]]));
+        let s0 = f16_to_f32_fast(u16::from_le_bytes([tr[2], tr[3]]));
+        let s1 = f16_to_f32_fast(u16::from_le_bytes([tr[4], tr[5]]));
         fwht_scatter_single_coord(out_rot_padded, rot_block_size, idx0, weight * s0);
         fwht_scatter_single_coord(out_rot_padded, rot_block_size, idx1, weight * s1);
     }
@@ -10731,5 +10846,43 @@ mod tests {
                 "GsqQ4_0 axpy_v_head ({a}) != axpy_v_rotated_head ({b})"
             );
         }
+    }
+
+    #[test]
+    fn gsq_and_turboquant_neon_quantize_and_sme2_parity() {
+        // 1. Single-pass find_gsq_top2_salient_64 edge cases (ties, zeros, NaNs, negatives).
+        let zeros = [0.0f32; QK_GSQ_Q4];
+        let (i0, i1, s0, s1) = find_gsq_top2_salient_64(&zeros);
+        assert_eq!((i0, i1, s0, s1), (0, 1, 0, 0));
+
+        let mut tied = [0.0f32; QK_GSQ_Q4];
+        tied[7] = -9.5;
+        tied[19] = 9.5;
+        tied[3] = f32::NAN;
+        let (ti0, ti1, ts0, ts1) = find_gsq_top2_salient_64(&tied);
+        assert_eq!((ti0, ti1), (7, 19));
+        assert!((f16_to_f32_fast(ts0) + 9.5).abs() < 1e-2);
+        assert!((f16_to_f32_fast(ts1) - 9.5).abs() < 1e-2);
+
+        // 2. NEON quantize_rotated_q2_0_block parity against scalar reference.
+        let mut src = [0.0f32; QK_Q2_0];
+        for (i, v) in src.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.37).sin() * 2.5;
+        }
+        src[0] = -0.0;
+        let got = quantize_rotated_q2_0_block(&src);
+        let expected = quantize_rotated_q2_0_block_scalar(&src);
+        assert_eq!(got, expected);
+
+        let z_got = quantize_rotated_q2_0_block(&zeros);
+        assert_eq!(z_got, [0u8; BYTES_Q2_0]);
+
+        // 3. TurboQuant K3 block roundtrip stays finite and strongly correlated.
+        let k3 = quantize_turboquant_k3_block(&src);
+        let mut dec = [0.0f32; QK_Q2_0];
+        dequantize_turboquant_k3_block(&k3, &mut dec);
+        assert!(dec.iter().all(|v| v.is_finite()));
+        let cos = cosine_similarity(&src, &dec);
+        assert!(cos > 0.90, "TurboQuant K3 cosine {cos} unexpectedly low");
     }
 }

@@ -1158,20 +1158,31 @@ object AndroidPeripheralBridge {
         val dm = safeCall { appContext.resources.displayMetrics }
         val densityDpi = (dm?.densityDpi ?: 160).coerceAtLeast(1)
         val wm = safeCall { appContext.getSystemService(WindowManager::class.java) }
-        val windowMetrics = safeCall { wm?.currentWindowMetrics }
-        val bounds = safeCall { windowMetrics?.bounds }
-        val widthPx = (bounds?.width()?.takeIf { it > 0 } ?: dm?.widthPixels ?: 0).coerceAtLeast(0)
-        val heightPx = (bounds?.height()?.takeIf { it > 0 } ?: dm?.heightPixels ?: 0).coerceAtLeast(0)
+        val widthPx: Int
+        val heightPx: Int
+        val safeTopDp: Float
+        val safeBottomDp: Float
+        val densityScale = densityDpi.toFloat() / 160f
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val windowMetrics = safeCall { wm?.currentWindowMetrics }
+            val bounds = safeCall { windowMetrics?.bounds }
+            widthPx = (bounds?.width()?.takeIf { it > 0 } ?: dm?.widthPixels ?: 0).coerceAtLeast(0)
+            heightPx = (bounds?.height()?.takeIf { it > 0 } ?: dm?.heightPixels ?: 0).coerceAtLeast(0)
+            val insets = safeCall {
+                windowMetrics?.windowInsets?.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                )
+            }
+            safeTopDp = if (insets != null && densityScale > 0f) insets.top / densityScale else 0f
+            safeBottomDp = if (insets != null && densityScale > 0f) insets.bottom / densityScale else 0f
+        } else {
+            widthPx = (dm?.widthPixels ?: 0).coerceAtLeast(0)
+            heightPx = (dm?.heightPixels ?: 0).coerceAtLeast(0)
+            safeTopDp = 0f
+            safeBottomDp = 0f
+        }
         val (widthDp, viewportClass) = computeViewportClassFromPx(widthPx, densityDpi)
         val heightDp = if (densityDpi > 0) heightPx * 160f / densityDpi.toFloat() else 0f
-        val insets = safeCall {
-            windowMetrics?.windowInsets?.getInsetsIgnoringVisibility(
-                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
-            )
-        }
-        val densityScale = densityDpi.toFloat() / 160f
-        val safeTopDp = if (insets != null && densityScale > 0f) insets.top / densityScale else 0f
-        val safeBottomDp = if (insets != null && densityScale > 0f) insets.bottom / densityScale else 0f
         val displayManager = safeCall { appContext.getSystemService(DisplayManager::class.java) }
         val defaultDisplay = safeCall { displayManager?.getDisplay(Display.DEFAULT_DISPLAY) }
         val refreshRateHz = (safeCall { defaultDisplay?.refreshRate } ?: 60f)
@@ -1383,7 +1394,11 @@ object AndroidPeripheralBridge {
             model = Build.MODEL ?: ""
         )
         val socOrPlatform = listOfNotNull(
-            safeCall { Build.SOC_MODEL }?.takeIf { it.isNotBlank() && it != "unknown" },
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                safeCall { Build.SOC_MODEL }?.takeIf { it.isNotBlank() && it != "unknown" }
+            } else {
+                null
+            },
             (Build.HARDWARE ?: "").takeIf { it.isNotBlank() }
         ).firstOrNull()
 
@@ -1502,7 +1517,11 @@ object AndroidPeripheralBridge {
             model = Build.MODEL ?: ""
         )
         val soc = listOfNotNull(
-            safeCall { Build.SOC_MODEL }?.takeIf { it.isNotBlank() && it != "unknown" },
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                safeCall { Build.SOC_MODEL }?.takeIf { it.isNotBlank() && it != "unknown" }
+            } else {
+                null
+            },
             (Build.HARDWARE ?: "").takeIf { it.isNotBlank() }
         ).firstOrNull()
         val accelerators = buildList {

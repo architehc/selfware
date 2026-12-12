@@ -79,8 +79,9 @@ pub use gpu_metal::{
 #[cfg(unix)]
 pub use gpu_vulkan::{verify_vulkan_backend_cpu_parity, verify_vulkan_backend_cpu_parity_detailed};
 pub use gpu_vulkan::{
-    VulkanComputeBackend, VulkanDeviceInfo, VulkanKernelKind, VulkanMatvecJob, VulkanMultiTokenJob,
-    VulkanParityReport, VulkanProbeStatus, VulkanVendorFamily, VulkanWeightRegion,
+    VulkanBuffer, VulkanComputeBackend, VulkanDeviceInfo, VulkanKernelKind, VulkanMatvecJob,
+    VulkanMultiTokenJob, VulkanParityReport, VulkanProbeStatus, VulkanSingleCbOp,
+    VulkanSingleCbPool, VulkanVendorFamily, VulkanWeightRegion,
 };
 pub use hardware_probe::{
     assess_medgemma_e4b_capability, ios_available_memory_mb, medgemma_e4b_fits_budget,

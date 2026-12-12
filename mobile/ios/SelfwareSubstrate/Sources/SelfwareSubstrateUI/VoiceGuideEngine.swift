@@ -2259,11 +2259,20 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
         }()
         let micPermStr: String = {
             #if os(iOS)
-            switch AVAudioApplication.shared.recordPermission {
-            case .granted: return "granted"
-            case .denied: return "denied"
-            case .undetermined: return "undetermined"
-            @unknown default: return "unknown"
+            if #available(iOS 17.0, *) {
+                switch AVAudioApplication.shared.recordPermission {
+                case .granted: return "granted"
+                case .denied: return "denied"
+                case .undetermined: return "undetermined"
+                @unknown default: return "unknown"
+                }
+            } else {
+                switch AVAudioSession.sharedInstance().recordPermission {
+                case .granted: return "granted"
+                case .denied: return "denied"
+                case .undetermined: return "undetermined"
+                @unknown default: return "unknown"
+                }
             }
             #else
             return "not_applicable_macos"
@@ -2396,8 +2405,14 @@ public final class VoiceGuideEngine: NSObject, ObservableObject {
     private func requestMicrophonePermissionOnly() async -> Bool {
         #if os(iOS)
         return await withCheckedContinuation { continuation in
-            AVAudioApplication.requestRecordPermission { granted in
-                continuation.resume(returning: granted)
+            if #available(iOS 17.0, *) {
+                AVAudioApplication.requestRecordPermission { granted in
+                    continuation.resume(returning: granted)
+                }
+            } else {
+                AVAudioSession.sharedInstance().requestRecordPermission { granted in
+                    continuation.resume(returning: granted)
+                }
             }
         }
         #else

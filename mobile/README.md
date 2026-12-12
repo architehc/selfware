@@ -155,10 +155,10 @@ Both native apps embed **Phi (Φ) the Fox** as a 100% native vector companion re
 
 ### Directory Layout
 
-- `mobile/ios/SelfwareSubstrate/` — Swift 5.9+ / SwiftUI iOS 17+ & macOS 14+ Swift Package (`CSelfwareMobile`, `SelfwareCoreBridge`, `SelfwareSubstrateUI` including `PhiMascotView.swift`, `SelfwareSubstrateMacApp`, `SelfwareSubstrateUITests`).
+- `mobile/ios/SelfwareSubstrate/` — Swift 5.9+ / SwiftUI iOS 16+ & macOS 14+ Swift Package (`CSelfwareMobile`, `SelfwareCoreBridge`, `SelfwareSubstrateUI` including `PhiMascotView.swift`, `SelfwareSubstrateMacApp`, `SelfwareSubstrateUITests`).
 - `mobile/ios/SelfwareSubstrateApp/` — XcodeGen iOS App wrapper (`project.yml`, `Info.plist`, `Sources/AppEntry.swift`, `SelfwareSubstrateTests`) linking `SelfwareCore.xcframework` for 1-click Xcode, iOS Simulator XCTest, & TestFlight builds.
 - `mobile/ios/run_macos_preview.sh` — One-command Apple Silicon Metal live preview launcher.
-- `mobile/android/SelfwareSubstrate/` — Gradle KTS / Kotlin / Material 3 Jetpack Compose Android app (`minSdk = 31`, `targetSdk = 35`, `arm64-v8a`, including `PhiMascot.kt`) + CMake C99 JNI shim (`app/src/main/cpp/selfware_jni.c` -> `libselfware_mobile_jni.so`, auto-skipped when a prebuilt `.so` is already staged in `jniLibs/arm64-v8a/`).
+- `mobile/android/SelfwareSubstrate/` — Gradle KTS / Kotlin / Material 3 Jetpack Compose Android app (`minSdk = 29`, `targetSdk = 35`, `arm64-v8a`, including `PhiMascot.kt`) + CMake C99 JNI shim (`app/src/main/cpp/selfware_jni.c` -> `libselfware_mobile_jni.so`, auto-skipped when a prebuilt `.so` is already staged in `jniLibs/arm64-v8a/`).
 - `scripts/mobile_simulator_validation.sh` — Standard 5-Stage Simulator & Physical-Device Validation Suite (Rust Core, macOS SwiftUI Preview, iOS Simulator/iPhone S1–S3, Android Emulator/Device S1–S3, and structured JSON/Markdown reporting).
 - `.github/workflows/mobile-ci.yml` — Automated Rust host tests + validation script syntax check, iOS `SelfwareCore.xcframework` + XcodeGen `.xcodeproj` + `SelfwareSubstrateTests`, and Android `arm64-v8a` `libselfware_mobile.so` + 13-symbol `libselfware_mobile_jni.so` + JVM tests + sideloadable `android-arm64-v8a-apk` build.
 

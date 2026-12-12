@@ -125,7 +125,7 @@ let package = Package(
     name: "SelfwareSubstrate",
     defaultLocalization: "en",
     platforms: [
-        .iOS(.v17),
+        .iOS(.v16),
         .macOS(.v14),
     ],
     products: products,

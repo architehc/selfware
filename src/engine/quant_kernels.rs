@@ -226,6 +226,50 @@ pub(crate) unsafe fn f16_to_f32_avx512(bits: u16) -> f32 {
     _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(bits))))
 }
 
+/// Hardware ARMv8.2-A FP16 -> FP32 scalar conversion (`fmov` + `fcvt s, h`),
+/// eliminating branching software bit-twiddling in hot AArch64 loops.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,fp16")]
+#[inline]
+pub(crate) unsafe fn f16_to_f32_neon_fp16(bits: u16) -> f32 {
+    let out: f32;
+    let bits_u32 = u32::from(bits);
+    core::arch::asm!(
+        "fmov {h:h}, {b:w}",
+        "fcvt {out:s}, {h:h}",
+        b = in(reg) bits_u32,
+        h = lateout(vreg) _,
+        out = lateout(vreg) out,
+        options(pure, nomem, nostack, preserves_flags),
+    );
+    out
+}
+
+/// Hardware ARMv8.2-A FP16 -> FP32 4-lane vector conversion (`fmov` + `fcvtl v.4s, v.4h`),
+/// converting all four 4-row matvec block scales in 2 instructions with zero branches or
+/// cross-domain `vsetq_lane_f32` stalls.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,fp16")]
+#[inline]
+pub(crate) unsafe fn f16x4_to_f32x4_neon_fp16(
+    b0: u16,
+    b1: u16,
+    b2: u16,
+    b3: u16,
+) -> std::arch::aarch64::float32x4_t {
+    let packed: u64 =
+        u64::from(b0) | (u64::from(b1) << 16) | (u64::from(b2) << 32) | (u64::from(b3) << 48);
+    let out: std::arch::aarch64::float32x4_t;
+    core::arch::asm!(
+        "fmov {out:d}, {bits}",
+        "fcvtl {out:v}.4s, {out:v}.4h",
+        bits = in(reg) packed,
+        out = out(vreg) out,
+        options(pure, nomem, nostack, preserves_flags),
+    );
+    out
+}
+
 fn detect_hw_cpu_isa() -> CpuIsa {
     #[cfg(target_arch = "x86_64")]
     {
@@ -812,6 +856,10 @@ pub fn vec_dot_q8_0_f32(weights: &[u8], activations: &[f32], isa: CpuIsa) -> Res
                 | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
+            if std::arch::is_aarch64_feature_detected!("fp16") {
+                // SAFETY: NEON + FP16 detected above; buffer lengths validated.
+                return Ok(unsafe { vec_dot_q8_0_f32_neon_fp16(weights, activations, n_blocks) });
+            }
             // SAFETY: NEON was checked immediately above and buffer lengths were validated.
             return Ok(unsafe { vec_dot_q8_0_f32_neon(weights, activations, n_blocks) });
         }
@@ -845,6 +893,51 @@ unsafe fn vec_dot_q8_0_f32_neon(weights: &[u8], activations: &[f32], n_blocks: u
     let mut a_ptr = activations.as_ptr();
     for _ in 0..n_blocks {
         let d = f16_to_f32(u16::from_le_bytes([*w_ptr, *w_ptr.add(1)]));
+        let qs = w_ptr.add(2) as *const i8;
+        let q0 = vld1q_s8(qs);
+        let q1 = vld1q_s8(qs.add(16));
+
+        let q0_lo = vmovl_s8(vget_low_s8(q0));
+        let q0_hi = vmovl_s8(vget_high_s8(q0));
+        let q1_lo = vmovl_s8(vget_low_s8(q1));
+        let q1_hi = vmovl_s8(vget_high_s8(q1));
+
+        let f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q0_lo)));
+        let f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q0_lo)));
+        let f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q0_hi)));
+        let f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q0_hi)));
+        let f4 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q1_lo)));
+        let f5 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q1_lo)));
+        let f6 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q1_hi)));
+        let f7 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q1_hi)));
+
+        let mut acc0 = vmulq_f32(f0, vld1q_f32(a_ptr));
+        let mut acc1 = vmulq_f32(f1, vld1q_f32(a_ptr.add(4)));
+        let mut acc2 = vmulq_f32(f2, vld1q_f32(a_ptr.add(8)));
+        let mut acc3 = vmulq_f32(f3, vld1q_f32(a_ptr.add(12)));
+        acc0 = vfmaq_f32(acc0, f4, vld1q_f32(a_ptr.add(16)));
+        acc1 = vfmaq_f32(acc1, f5, vld1q_f32(a_ptr.add(20)));
+        acc2 = vfmaq_f32(acc2, f6, vld1q_f32(a_ptr.add(24)));
+        acc3 = vfmaq_f32(acc3, f7, vld1q_f32(a_ptr.add(28)));
+
+        let sum_vec = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+        total += vaddvq_f32(sum_vec) * d;
+
+        w_ptr = w_ptr.add(BYTES_Q8_0);
+        a_ptr = a_ptr.add(QK_Q8_0);
+    }
+    total
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,fp16")]
+unsafe fn vec_dot_q8_0_f32_neon_fp16(weights: &[u8], activations: &[f32], n_blocks: usize) -> f32 {
+    use std::arch::aarch64::*;
+    let mut total = 0.0f32;
+    let mut w_ptr = weights.as_ptr();
+    let mut a_ptr = activations.as_ptr();
+    for _ in 0..n_blocks {
+        let d = f16_to_f32_neon_fp16(u16::from_le_bytes([*w_ptr, *w_ptr.add(1)]));
         let qs = w_ptr.add(2) as *const i8;
         let q0 = vld1q_s8(qs);
         let q1 = vld1q_s8(qs.add(16));
@@ -1439,6 +1532,11 @@ fn axpy_q8_0_f32_full_blocks(
                 | CpuIsa::Arm64Sme2
         ) && std::arch::is_aarch64_feature_detected!("neon")
         {
+            if std::arch::is_aarch64_feature_detected!("fp16") {
+                // SAFETY: NEON + FP16 detected above and `full_blocks` bounds verified.
+                unsafe { axpy_q8_0_f32_neon_fp16(q8_bytes, weight, out, full_blocks) };
+                return;
+            }
             // SAFETY: NEON checked immediately above and `full_blocks` bounds verified.
             unsafe { axpy_q8_0_f32_neon(q8_bytes, weight, out, full_blocks) };
             return;
@@ -1468,6 +1566,52 @@ unsafe fn axpy_q8_0_f32_neon(q8_bytes: &[u8], weight: f32, out: &mut [f32], full
     let mut o_ptr = out.as_mut_ptr();
     for _ in 0..full_blocks {
         let wd = vdupq_n_f32(weight * f16_to_f32(u16::from_le_bytes([*w_ptr, *w_ptr.add(1)])));
+        let qs = w_ptr.add(2) as *const i8;
+        let q0 = vld1q_s8(qs);
+        let q1 = vld1q_s8(qs.add(16));
+
+        let q0_lo = vmovl_s8(vget_low_s8(q0));
+        let q0_hi = vmovl_s8(vget_high_s8(q0));
+        let q1_lo = vmovl_s8(vget_low_s8(q1));
+        let q1_hi = vmovl_s8(vget_high_s8(q1));
+
+        let f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q0_lo)));
+        let f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q0_lo)));
+        let f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q0_hi)));
+        let f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q0_hi)));
+        let f4 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q1_lo)));
+        let f5 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q1_lo)));
+        let f6 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q1_hi)));
+        let f7 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q1_hi)));
+
+        vst1q_f32(o_ptr, vfmaq_f32(vld1q_f32(o_ptr), f0, wd));
+        vst1q_f32(o_ptr.add(4), vfmaq_f32(vld1q_f32(o_ptr.add(4)), f1, wd));
+        vst1q_f32(o_ptr.add(8), vfmaq_f32(vld1q_f32(o_ptr.add(8)), f2, wd));
+        vst1q_f32(o_ptr.add(12), vfmaq_f32(vld1q_f32(o_ptr.add(12)), f3, wd));
+        vst1q_f32(o_ptr.add(16), vfmaq_f32(vld1q_f32(o_ptr.add(16)), f4, wd));
+        vst1q_f32(o_ptr.add(20), vfmaq_f32(vld1q_f32(o_ptr.add(20)), f5, wd));
+        vst1q_f32(o_ptr.add(24), vfmaq_f32(vld1q_f32(o_ptr.add(24)), f6, wd));
+        vst1q_f32(o_ptr.add(28), vfmaq_f32(vld1q_f32(o_ptr.add(28)), f7, wd));
+
+        w_ptr = w_ptr.add(BYTES_Q8_0);
+        o_ptr = o_ptr.add(QK_Q8_0);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,fp16")]
+unsafe fn axpy_q8_0_f32_neon_fp16(
+    q8_bytes: &[u8],
+    weight: f32,
+    out: &mut [f32],
+    full_blocks: usize,
+) {
+    use std::arch::aarch64::*;
+    let mut w_ptr = q8_bytes.as_ptr();
+    let mut o_ptr = out.as_mut_ptr();
+    for _ in 0..full_blocks {
+        let wd =
+            vdupq_n_f32(weight * f16_to_f32_neon_fp16(u16::from_le_bytes([*w_ptr, *w_ptr.add(1)])));
         let qs = w_ptr.add(2) as *const i8;
         let q0 = vld1q_s8(qs);
         let q1 = vld1q_s8(qs.add(16));
@@ -3280,6 +3424,7 @@ fn apply_mobile_thermal_thread_cap(
 
 const ARM_CPU_IMPLEMENTER: u32 = 0x41;
 const QUALCOMM_CPU_IMPLEMENTER: u32 = 0x51;
+const SAMSUNG_CPU_IMPLEMENTER: u32 = 0x53;
 
 #[inline]
 fn is_known_arm_little_core(implementer: u32, part: u32) -> bool {
@@ -3291,6 +3436,7 @@ fn is_known_arm_little_core(implementer: u32, part: u32) -> bool {
                 | 0xd05 // Cortex-A55
                 | 0xd46 // Cortex-A510
                 | 0xd80 // Cortex-A520
+                | 0xd88 // Cortex-A520AE
                 | 0xd8a // Cortex-C1-Nano
         )
 }
@@ -3319,6 +3465,7 @@ fn is_known_mobile_big_core(implementer: u32, part: u32) -> bool {
                 | 0xd87 // Cortex-A725 (Tensor G5 / Pixel 10 Pro)
                 | 0xd8b // Cortex-C1-Pro (Tensor G6 / Dimensity 9500 All-Big-Core)
                 | 0xd8c // Cortex-C1-Ultra (Tensor G6 / Dimensity 9500 All-Big-Core)
+                | 0xd8e // Neoverse N3
                 | 0xd90 // Cortex-C1-Premium (MediaTek Dimensity 9500 MT6993 / Galaxy Tab S12 Plus)
         ),
         QUALCOMM_CPU_IMPLEMENTER => matches!(
@@ -3327,6 +3474,10 @@ fn is_known_mobile_big_core(implementer: u32, part: u32) -> bool {
                 | 0x002 // Qualcomm Oryon v3 (Snapdragon 8 Elite Gen 5 / Galaxy S26 SM8850)
                 | 0x802 // Kryo 385 Gold
                 | 0x804 // Kryo 485 Gold
+        ),
+        SAMSUNG_CPU_IMPLEMENTER => matches!(
+            part,
+            0x002..=0x004 // Exynos M3/M4/M5 (Mongoose, Galaxy S10 / S20 Exynos 990)
         ),
         _ => false,
     }
@@ -3784,6 +3935,8 @@ pub fn pin_current_thread_to_mobile_pcores() {
     #[cfg(target_os = "android")]
     {
         static PCORE_IDS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+        static AFFINITY_WARNED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
         let ids = PCORE_IDS.get_or_init(|| {
             detect_mobile_pcore_cpu_ids(crate::engine::hardware_probe::MobileThermalLevel::Nominal)
         });
@@ -3804,10 +3957,417 @@ pub fn pin_current_thread_to_mobile_pcores() {
                 }
             }
             if added > 0 {
-                let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+                let rc = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+                if rc != 0 && !AFFINITY_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(
+                        rc,
+                        pcores = ?ids,
+                        "Android sched_setaffinity to P-cores was rejected by OS cgroup"
+                    );
+                }
             }
         }
     }
+}
+
+/// Process-wide live mobile thermal level updated by Android `PowerManager`
+/// (`OnThermalStatusChangedListener`) or iOS `ProcessInfo.thermalState`.
+static LIVE_MOBILE_THERMAL_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Update the live process-wide [`MobileThermalLevel`](crate::engine::hardware_probe::MobileThermalLevel)
+/// used by native thread-count resolution and thermal-aware mobile decode caps.
+pub fn set_mobile_thermal_level(level: crate::engine::hardware_probe::MobileThermalLevel) {
+    use crate::engine::hardware_probe::MobileThermalLevel;
+    let code = match level {
+        MobileThermalLevel::Nominal => 0u8,
+        MobileThermalLevel::Fair => 1u8,
+        MobileThermalLevel::Serious => 2u8,
+        MobileThermalLevel::Critical => 3u8,
+    };
+    LIVE_MOBILE_THERMAL_LEVEL.store(code, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Read the latest live [`MobileThermalLevel`](crate::engine::hardware_probe::MobileThermalLevel)
+/// reported by the mobile host (defaults to `Nominal`).
+pub fn current_mobile_thermal_level() -> crate::engine::hardware_probe::MobileThermalLevel {
+    use crate::engine::hardware_probe::MobileThermalLevel;
+    match LIVE_MOBILE_THERMAL_LEVEL.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => MobileThermalLevel::Fair,
+        2 => MobileThermalLevel::Serious,
+        3 => MobileThermalLevel::Critical,
+        _ => MobileThermalLevel::Nominal,
+    }
+}
+
+/// Return the calling thread's Linux kernel TID (`gettid`) on Android (`0` elsewhere)
+/// so worker pools can register their thread IDs with Android ADPF (`APerformanceHintManager`).
+#[inline]
+pub fn current_android_tid() -> i32 {
+    #[cfg(target_os = "android")]
+    {
+        // SAFETY: `SYS_gettid` takes no arguments and cannot fail on Linux/Android.
+        unsafe { libc::syscall(libc::SYS_gettid) as i32 }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        0
+    }
+}
+
+/// RAII guard that pins the calling thread (e.g. main decode Thread 0) to
+/// Android Performance/Big cores for the duration of an inference turn and
+/// restores its prior CPU affinity mask on `Drop` so host caller threads are
+/// never permanently mutated. Safe zero-cost no-op on non-Android platforms.
+pub struct MobilePcorePinGuard {
+    #[cfg(target_os = "android")]
+    prev_mask: Option<libc::cpu_set_t>,
+}
+
+impl MobilePcorePinGuard {
+    /// Save the calling thread's current affinity mask (on Android) and pin it
+    /// to detected P-cores until this guard is dropped.
+    pub fn enter() -> Self {
+        #[cfg(target_os = "android")]
+        {
+            let prev_mask = unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0
+                {
+                    Some(set)
+                } else {
+                    None
+                }
+            };
+            pin_current_thread_to_mobile_pcores();
+            Self { prev_mask }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for MobilePcorePinGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            if let Some(ref prev) = self.prev_mask {
+                // SAFETY: `prev` was populated by a successful `sched_getaffinity(0, ...)`.
+                unsafe {
+                    let _ =
+                        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), prev);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+mod android_adpf {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    type GetManagerFn = unsafe extern "C" fn() -> *mut c_void;
+    type CreateSessionFn = unsafe extern "C" fn(*mut c_void, *const i32, usize, i64) -> *mut c_void;
+    type ReportActualFn = unsafe extern "C" fn(*mut c_void, i64) -> i32;
+    type CloseSessionFn = unsafe extern "C" fn(*mut c_void);
+
+    struct AdpfVtable {
+        manager: usize,
+        create_session: CreateSessionFn,
+        report_actual: ReportActualFn,
+        close_session: CloseSessionFn,
+    }
+
+    static ADPF_VTABLE: OnceLock<Option<AdpfVtable>> = OnceLock::new();
+
+    fn vtable() -> Option<&'static AdpfVtable> {
+        ADPF_VTABLE
+            .get_or_init(|| unsafe {
+                let lib =
+                    libc::dlopen(c"libandroid.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+                if lib.is_null() {
+                    return None;
+                }
+                let get_mgr = libc::dlsym(lib, c"APerformanceHint_getManager".as_ptr());
+                let create = libc::dlsym(lib, c"APerformanceHint_createSession".as_ptr());
+                let report =
+                    libc::dlsym(lib, c"APerformanceHint_reportActualWorkDuration".as_ptr());
+                let close = libc::dlsym(lib, c"APerformanceHint_closeSession".as_ptr());
+                if get_mgr.is_null() || create.is_null() || report.is_null() || close.is_null() {
+                    return None;
+                }
+                let get_mgr_fn: GetManagerFn = std::mem::transmute(get_mgr);
+                let manager = get_mgr_fn();
+                if manager.is_null() {
+                    return None;
+                }
+                Some(AdpfVtable {
+                    manager: manager as usize,
+                    create_session: std::mem::transmute(create),
+                    report_actual: std::mem::transmute(report),
+                    close_session: std::mem::transmute(close),
+                })
+            })
+            .as_ref()
+    }
+
+    pub(super) struct AdpfHandle {
+        session: *mut c_void,
+    }
+
+    impl AdpfHandle {
+        pub(super) fn start(tids: &[i32], target_duration_ns: i64) -> Option<Self> {
+            if tids.is_empty() || target_duration_ns <= 0 {
+                return None;
+            }
+            let vt = vtable()?;
+            // SAFETY: `vt.manager` and `vt.create_session` come from verified `libandroid.so`
+            // symbols; `tids` is a valid non-empty slice of kernel TIDs.
+            let session = unsafe {
+                (vt.create_session)(
+                    vt.manager as *mut c_void,
+                    tids.as_ptr(),
+                    tids.len(),
+                    target_duration_ns,
+                )
+            };
+            if session.is_null() {
+                None
+            } else {
+                Some(Self { session })
+            }
+        }
+
+        pub(super) fn report_actual_ns(&self, actual_ns: i64) {
+            if actual_ns <= 0 {
+                return;
+            }
+            if let Some(vt) = vtable() {
+                // SAFETY: `self.session` is live until `Drop`.
+                unsafe {
+                    let _ = (vt.report_actual)(self.session, actual_ns);
+                }
+            }
+        }
+    }
+
+    impl Drop for AdpfHandle {
+        fn drop(&mut self) {
+            if let Some(vt) = vtable() {
+                // SAFETY: `self.session` is closed exactly once on `Drop`.
+                unsafe {
+                    (vt.close_session)(self.session);
+                }
+            }
+        }
+    }
+}
+
+/// Optional Android Dynamic Performance Framework (`APerformanceHintManager`)
+/// session guard loaded dynamically from `libandroid.so` (API 33+, zero
+/// compile-time dependency so `minSdk=29` stays ABI-clean). Signals EAS on
+/// Pixel/Samsung/MediaTek Android 13–17 devices to boost `uclamp.min` onto
+/// Prime/Big cores for decode worker TIDs. Safe no-op on non-Android platforms.
+pub struct MobilePerfHintSession {
+    #[cfg(target_os = "android")]
+    inner: Option<android_adpf::AdpfHandle>,
+}
+
+impl MobilePerfHintSession {
+    /// Start an ADPF hint session for `tids` targeting `target_duration_ns` per token.
+    pub fn start(tids: &[i32], target_duration_ns: i64) -> Self {
+        #[cfg(target_os = "android")]
+        {
+            Self {
+                inner: android_adpf::AdpfHandle::start(tids, target_duration_ns),
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (tids, target_duration_ns);
+            Self {}
+        }
+    }
+
+    /// Report actual measured work duration (in nanoseconds) to Android EAS.
+    #[inline]
+    pub fn report_actual_ns(&self, actual_ns: i64) {
+        #[cfg(target_os = "android")]
+        {
+            if let Some(ref inner) = self.inner {
+                inner.report_actual_ns(actual_ns);
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = actual_ns;
+        }
+    }
+}
+
+/// Query Apple Silicon total physical CPU count (`hw.physicalcpu`) via
+/// `sysctlbyname` on macOS and iOS so all-core bandwidth bursts never
+/// oversubscribe logical threads.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn detect_apple_physical_cpu_count() -> Option<usize> {
+    let mut val: u32 = 0;
+    let mut size = std::mem::size_of::<u32>();
+    // SAFETY: NUL-terminated static sysctl name and matching `u32` buffer.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.physicalcpu".as_ptr(),
+            (&mut val as *mut u32).cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && val > 0 {
+        Some(val as usize)
+    } else {
+        None
+    }
+}
+
+/// Apply the mobile thermal curve for an all-available-cores burst pool
+/// (`1..=16` physical cores under `Nominal`/`Fair`, dropping E-cores back to
+/// `pcore_threads` under `Serious`, and `1` thread under `Critical`).
+#[inline]
+pub fn apply_mobile_all_core_thermal_cap(
+    total_cores: usize,
+    pcore_cores: usize,
+    thermal: crate::engine::hardware_probe::MobileThermalLevel,
+) -> usize {
+    use crate::engine::hardware_probe::MobileThermalLevel;
+    let total = total_cores.clamp(1, 16);
+    let pcores = pcore_cores.clamp(1, total);
+    match thermal {
+        MobileThermalLevel::Nominal | MobileThermalLevel::Fair => total,
+        MobileThermalLevel::Serious => pcores,
+        MobileThermalLevel::Critical => 1,
+    }
+}
+
+/// Pure, host-testable Android Efficiency/remaining CPU ID selector complementing
+/// [`parse_android_pcore_cpu_ids_with_cpu_parts`].
+///
+/// Returns every reported CPU index that is NOT part of the selected P-core set,
+/// sorted ascending, so Tier-1 E-core workers in a 2-tier heterogeneous work-stealing
+/// pool can pin strictly to E-cores via `sched_setaffinity` and never preempt P-core
+/// workers during all-core memory-bandwidth bursts (`lm_head` / batched prefill).
+pub fn parse_android_ecore_cpu_ids_with_cpu_parts(
+    cpu_capacities: &[(usize, u32)],
+    proc_cpuinfo: Option<&str>,
+    thermal: crate::engine::hardware_probe::MobileThermalLevel,
+) -> Vec<usize> {
+    let pcores = parse_android_pcore_cpu_ids_with_cpu_parts(cpu_capacities, proc_cpuinfo, thermal);
+    let mut all_ids: Vec<usize> = cpu_capacities.iter().map(|&(id, _)| id).collect();
+    if let Some(info) = proc_cpuinfo {
+        for (id, _, _) in parse_proc_cpuinfo_parts(info) {
+            all_ids.push(id);
+        }
+    }
+    all_ids.sort_unstable();
+    all_ids.dedup();
+    all_ids.retain(|id| !pcores.contains(id));
+    all_ids
+}
+
+/// Detect the exact Efficiency/secondary CPU IDs on Android for Tier-1 worker
+/// pinning in heterogeneous all-core pools (returns empty on non-Android platforms
+/// or All-Big-Core SoCs where every core is a Performance/Prime core).
+pub fn detect_mobile_ecore_cpu_ids(
+    thermal: crate::engine::hardware_probe::MobileThermalLevel,
+) -> Vec<usize> {
+    #[cfg(target_os = "android")]
+    {
+        let caps = read_cpu_capacities_from_sysfs(std::path::Path::new("/sys/devices/system/cpu"));
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok();
+        parse_android_ecore_cpu_ids_with_cpu_parts(&caps, cpuinfo.as_deref(), thermal)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = thermal;
+        Vec::new()
+    }
+}
+
+/// Best-effort pin a Tier-1 heterogeneous worker thread strictly to Android
+/// Efficiency/secondary cores (`sched_setaffinity(0, ...)`) so all-core memory
+/// bandwidth bursts (`lm_head` / batched prefill) utilize every physical core
+/// without ever preempting Tier-0 P-core workers. On All-Big-Core SoCs (empty
+/// E-core list) or non-Android platforms, falls back cleanly to P-core pinning / no-op.
+pub fn pin_current_thread_to_mobile_ecores() {
+    #[cfg(target_os = "android")]
+    {
+        static ECORE_IDS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+        static ECORE_AFFINITY_WARNED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        let ids = ECORE_IDS.get_or_init(|| {
+            detect_mobile_ecore_cpu_ids(crate::engine::hardware_probe::MobileThermalLevel::Nominal)
+        });
+        if ids.is_empty() {
+            // All-Big-Core SoC (e.g. Dimensity 9400+/9500 or Snapdragon 8 Elite):
+            // pin to the P-core set instead.
+            pin_current_thread_to_mobile_pcores();
+            return;
+        }
+        // SAFETY: `cpu_set_t` is POD and initialized via `CPU_ZERO`; `CPU_SET`
+        // is only called for `cpu < CPU_SETSIZE`; `sched_setaffinity(0, ...)`
+        // targets only the calling thread.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut set);
+            let mut added = 0usize;
+            for &cpu in ids {
+                if cpu < libc::CPU_SETSIZE as usize {
+                    libc::CPU_SET(cpu, &mut set);
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                let rc = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+                if rc != 0
+                    && !ECORE_AFFINITY_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    tracing::warn!(
+                        rc,
+                        ecores = ?ids,
+                        "Android sched_setaffinity to E-cores was rejected by OS cgroup"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Detect the recommended all-available-cores thread count (`1..=16`) for
+/// dynamic work-stealing memory-bandwidth-bound bursts (`lm_head`, large FFN on
+/// 2-P-core mid-range phones, and batched prompt prefill) under `thermal`.
+///
+/// Unlike [`detect_mobile_pcore_threads`] (which stays strictly on Performance/Big
+/// cores `1..=8` for low-latency per-layer matvecs), this unlocks ALL available
+/// physical cores on the device (e.g. all 8 cores on Moto G71 / Galaxy M32 /
+/// Pixel 7–10 / Galaxy S23–S26, all 10 cores on Exynos 2400 Galaxy S24, all 6–16
+/// physical cores on Apple Silicon) under `Nominal`/`Fair` thermals, stepping down
+/// to P-cores under `Serious` and `1` under `Critical`.
+pub fn detect_mobile_all_core_threads(
+    thermal: crate::engine::hardware_probe::MobileThermalLevel,
+) -> usize {
+    let avail = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .max(1);
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let total = detect_apple_physical_cpu_count()
+        .map(|p| p.clamp(1, avail))
+        .unwrap_or(avail);
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let total = avail;
+    let pcores = detect_mobile_pcore_threads(thermal);
+    apply_mobile_all_core_thermal_cap(total, pcores, thermal)
 }
 
 /// Detect the recommended mobile Performance-core thread count for parallel
@@ -5159,5 +5719,189 @@ mod tests {
         assert!(ext_geglu.iter().all(|v| v.is_finite()));
         assert!(ext_geglu[0].abs() < 1e-30);
         assert!((ext_geglu[6] - 120.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn arm64_neon_fp16_scale_conversion_and_thermal_state_parity() {
+        use crate::engine::hardware_probe::MobileThermalLevel;
+        set_mobile_thermal_level(MobileThermalLevel::Serious);
+        assert_eq!(current_mobile_thermal_level(), MobileThermalLevel::Serious);
+        set_mobile_thermal_level(MobileThermalLevel::Nominal);
+        assert_eq!(current_mobile_thermal_level(), MobileThermalLevel::Nominal);
+
+        let _pin = MobilePcorePinGuard::enter();
+        let adpf = MobilePerfHintSession::start(&[current_android_tid()], 8_000_000);
+        adpf.report_actual_ns(4_000_000);
+
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon")
+            && std::arch::is_aarch64_feature_detected!("fp16")
+        {
+            use std::arch::aarch64::vst1q_f32;
+            for base in (0u32..=65_535u32).step_by(4) {
+                let b0 = base as u16;
+                let b1 = (base + 1) as u16;
+                let b2 = (base + 2) as u16;
+                let b3 = (base + 3) as u16;
+                let mut got4 = [0.0f32; 4];
+                // SAFETY: NEON + FP16 detected above.
+                unsafe {
+                    let v = f16x4_to_f32x4_neon_fp16(b0, b1, b2, b3);
+                    vst1q_f32(got4.as_mut_ptr(), v);
+                }
+                for (lane, bits) in [b0, b1, b2, b3].into_iter().enumerate() {
+                    let expected = f16_to_f32(bits);
+                    // SAFETY: NEON + FP16 detected above.
+                    let scalar_hw = unsafe { f16_to_f32_neon_fp16(bits) };
+                    if expected.is_nan() {
+                        assert!(got4[lane].is_nan(), "expected NaN for fp16 {bits:#06x}");
+                        assert!(
+                            scalar_hw.is_nan(),
+                            "expected NaN scalar for fp16 {bits:#06x}"
+                        );
+                    } else {
+                        assert_eq!(
+                            got4[lane].to_bits(),
+                            expected.to_bits(),
+                            "fp16x4 bit mismatch for {bits:#06x}"
+                        );
+                        assert_eq!(
+                            scalar_hw.to_bits(),
+                            expected.to_bits(),
+                            "fp16 scalar bit mismatch for {bits:#06x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mobile_all_core_and_ecore_topology_matrix() {
+        use crate::engine::hardware_probe::MobileThermalLevel;
+
+        // 1. 2P+6E mid-range phone (Moto G71 5G / Galaxy M32 / Tab A9+: 6x A55 + 2x A78).
+        let caps_2p6e = [
+            (0, 446),
+            (1, 446),
+            (2, 446),
+            (3, 446),
+            (4, 446),
+            (5, 446),
+            (6, 1024),
+            (7, 1024),
+        ];
+        let cpuinfo_2p6e = "\
+processor\t: 0\nCPU implementer\t: 0x41\nCPU part\t: 0xd05\n\n\
+processor\t: 1\nCPU implementer\t: 0x41\nCPU part\t: 0xd05\n\n\
+processor\t: 2\nCPU implementer\t: 0x41\nCPU part\t: 0xd05\n\n\
+processor\t: 3\nCPU implementer\t: 0x41\nCPU part\t: 0xd05\n\n\
+processor\t: 4\nCPU implementer\t: 0x41\nCPU part\t: 0xd05\n\n\
+processor\t: 5\nCPU implementer\t: 0x41\nCPU part\t: 0xd05\n\n\
+processor\t: 6\nCPU implementer\t: 0x41\nCPU part\t: 0xd41\n\n\
+processor\t: 7\nCPU implementer\t: 0x41\nCPU part\t: 0xd41\n";
+        let p_2p6e = parse_android_pcore_cpu_ids_with_cpu_parts(
+            &caps_2p6e,
+            Some(cpuinfo_2p6e),
+            MobileThermalLevel::Nominal,
+        );
+        let e_2p6e = parse_android_ecore_cpu_ids_with_cpu_parts(
+            &caps_2p6e,
+            Some(cpuinfo_2p6e),
+            MobileThermalLevel::Nominal,
+        );
+        assert_eq!(p_2p6e, vec![6, 7]);
+        assert_eq!(e_2p6e, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            apply_mobile_all_core_thermal_cap(8, p_2p6e.len(), MobileThermalLevel::Nominal),
+            8
+        );
+        assert_eq!(
+            apply_mobile_all_core_thermal_cap(8, p_2p6e.len(), MobileThermalLevel::Serious),
+            2
+        );
+        assert_eq!(
+            apply_mobile_all_core_thermal_cap(8, p_2p6e.len(), MobileThermalLevel::Critical),
+            1
+        );
+
+        // 2. 10-core Exynos 2400 (Galaxy S24: 4x A520 + 5x A720 + 1x X4).
+        let caps_10c = [
+            (0, 380),
+            (1, 380),
+            (2, 380),
+            (3, 380),
+            (4, 760),
+            (5, 760),
+            (6, 760),
+            (7, 860),
+            (8, 860),
+            (9, 1024),
+        ];
+        let cpuinfo_10c = "\
+processor\t: 0\nCPU implementer\t: 0x41\nCPU part\t: 0xd80\n\n\
+processor\t: 1\nCPU implementer\t: 0x41\nCPU part\t: 0xd80\n\n\
+processor\t: 2\nCPU implementer\t: 0x41\nCPU part\t: 0xd80\n\n\
+processor\t: 3\nCPU implementer\t: 0x41\nCPU part\t: 0xd80\n\n\
+processor\t: 4\nCPU implementer\t: 0x41\nCPU part\t: 0xd81\n\n\
+processor\t: 5\nCPU implementer\t: 0x41\nCPU part\t: 0xd81\n\n\
+processor\t: 6\nCPU implementer\t: 0x41\nCPU part\t: 0xd81\n\n\
+processor\t: 7\nCPU implementer\t: 0x41\nCPU part\t: 0xd81\n\n\
+processor\t: 8\nCPU implementer\t: 0x41\nCPU part\t: 0xd81\n\n\
+processor\t: 9\nCPU implementer\t: 0x41\nCPU part\t: 0xd82\n";
+        let p_10c = parse_android_pcore_cpu_ids_with_cpu_parts(
+            &caps_10c,
+            Some(cpuinfo_10c),
+            MobileThermalLevel::Nominal,
+        );
+        let e_10c = parse_android_ecore_cpu_ids_with_cpu_parts(
+            &caps_10c,
+            Some(cpuinfo_10c),
+            MobileThermalLevel::Nominal,
+        );
+        assert_eq!(p_10c, vec![4, 5, 6, 7, 8, 9]);
+        assert_eq!(e_10c, vec![0, 1, 2, 3]);
+        assert_eq!(
+            apply_mobile_all_core_thermal_cap(10, p_10c.len(), MobileThermalLevel::Nominal),
+            10
+        );
+
+        // 3. Samsung Exynos 990 (Galaxy S20: 4x A55 + 2x A76 + 2x Mongoose M5 0x53/0x004).
+        let caps_s20 = [
+            (0, 400),
+            (1, 400),
+            (2, 400),
+            (3, 400),
+            (4, 780),
+            (5, 780),
+            (6, 1024),
+            (7, 1024),
+        ];
+        let cpuinfo_s20 = "\
+processor\t: 0\nCPU implementer\t: 0x41\nCPU part\t: 0xd05\n\n\
+processor\t: 1\nCPU implementer\t: 0x41\nCPU part\t: 0xd05\n\n\
+processor\t: 2\nCPU implementer\t: 0x41\nCPU part\t: 0xd05\n\n\
+processor\t: 3\nCPU implementer\t: 0x41\nCPU part\t: 0xd05\n\n\
+processor\t: 4\nCPU implementer\t: 0x41\nCPU part\t: 0xd0b\n\n\
+processor\t: 5\nCPU implementer\t: 0x41\nCPU part\t: 0xd0b\n\n\
+processor\t: 6\nCPU implementer\t: 0x53\nCPU part\t: 0x004\n\n\
+processor\t: 7\nCPU implementer\t: 0x53\nCPU part\t: 0x004\n";
+        let p_s20 = parse_android_pcore_cpu_ids_with_cpu_parts(
+            &caps_s20,
+            Some(cpuinfo_s20),
+            MobileThermalLevel::Nominal,
+        );
+        let e_s20 = parse_android_ecore_cpu_ids_with_cpu_parts(
+            &caps_s20,
+            Some(cpuinfo_s20),
+            MobileThermalLevel::Nominal,
+        );
+        assert_eq!(p_s20, vec![4, 5, 6, 7]);
+        assert_eq!(e_s20, vec![0, 1, 2, 3]);
+
+        // Live host sanity check: all_core >= pcore >= 1.
+        let p_live = detect_mobile_pcore_threads(MobileThermalLevel::Nominal);
+        let all_live = detect_mobile_all_core_threads(MobileThermalLevel::Nominal);
+        assert!(all_live >= p_live && p_live >= 1 && all_live <= 16);
     }
 }

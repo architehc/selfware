@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Microphone access strictly for 100% on-device speech recognition (API 31+ createOnDeviceSpeechRecognizer). -->
+    <!-- Microphone access strictly for 100% on-device speech recognition (API 31+ createOnDeviceSpeechRecognizer; 16 kHz local PCM fallback on API 29-30). -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <!-- Local tactile feedback via AndroidPeripheralBridge (VibratorManager / VibrationEffect). -->

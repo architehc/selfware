@@ -386,8 +386,12 @@ class VoiceGuideManager private constructor(
     private var ttsReady: Boolean = false
     private var latestPartial: String = ""
 
+    private fun isOnDeviceRecognitionAvailableCompat(ctx: Context): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx) }.getOrDefault(false)
+
     val isOnDeviceSpeechSupported: Boolean
-        get() = context?.let { SpeechRecognizer.isOnDeviceRecognitionAvailable(it) } ?: false
+        get() = context?.let { isOnDeviceRecognitionAvailableCompat(it) } ?: false
 
     /** Thread-safe snapshot of captured 16 kHz mono PCM16 samples ready for local Whisper STT. */
     val capturedPcm16kHz: ShortArray
@@ -440,7 +444,7 @@ class VoiceGuideManager private constructor(
         }
 
         // Strict privacy invariant: NEVER construct cloud SpeechRecognizer.createSpeechRecognizer(ctx).
-        if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx)) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx)) {
             startLocalPcm16kCapture(ctx, mode)
             return
         }
@@ -487,6 +491,7 @@ class VoiceGuideManager private constructor(
             override fun onBufferReceived(buffer: ByteArray?) = Unit
             override fun onEndOfSpeech() = Unit
 
+            @SuppressLint("InlinedApi")
             override fun onError(error: Int) {
                 updateDiagnostics {
                     it.copy(sttLastErrorCode = error)
@@ -1101,8 +1106,7 @@ class VoiceGuideManager private constructor(
             }
             return
         }
-        val onDeviceStt = runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx) }
-            .getOrDefault(false)
+        val onDeviceStt = isOnDeviceRecognitionAvailableCompat(ctx)
         val hasMic = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         val minBuf = runCatching {
