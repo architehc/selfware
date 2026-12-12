@@ -181,10 +181,22 @@ pub enum SubstrateToolName {
     WorkspaceScmControl,
     /// Inspect, authorize, or substitute device hardware peripheral interfaces (BLE, NFC, USB-OTG, camera, haptics).
     DeviceInterfaceBridge,
+    /// Prompt the user with 2..=4 1-tap clarification pills (or a mandatory biometric PQ confirmation card)
+    /// when a voice command is ambiguous, destructive, or involves PQ wallet/identity actions.
+    AskClarification,
+    /// Voice-accessible sovereign vault & security controls (burnable sessions, travel border mode,
+    /// SocialAirlock outbound PII/seed scans, biometric-gated Shamir recovery kit or shred ceremonies).
+    ManageVaultSecurity,
+    /// Prepare-only post-quantum sovereign identity (`did:swpq1`) & multi-asset wallet operations
+    /// (never auto-signs transactions or reveals seeds; always routes signing to biometric confirmation).
+    PqIdentityWallet,
+    /// Delegate multi-function code generation or verification to local Tier-2 `LFM3-1.7B` or a
+    /// PQ-authenticated private LAN Selfware node (`AllowPrivateLanPairing` only, `0 B` cloud egress).
+    DelegateCoder,
 }
 
 impl SubstrateToolName {
-    /// Return the canonical v4.2 wire tool name.
+    /// Return the canonical v4.4 wire tool name.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ProbeDeviceAndModels => "probe_device_and_models",
@@ -195,10 +207,14 @@ impl SubstrateToolName {
             Self::WorkspaceCodeFile => "workspace_code_file",
             Self::WorkspaceScmControl => "workspace_scm_control",
             Self::DeviceInterfaceBridge => "device_interface_bridge",
+            Self::AskClarification => "ask_clarification",
+            Self::ManageVaultSecurity => "manage_vault_security",
+            Self::PqIdentityWallet => "pq_identity_wallet",
+            Self::DelegateCoder => "delegate_coder",
         }
     }
 
-    /// Parse a canonical v4.2 substrate tool name (also accepting legacy v4.1 aliases
+    /// Parse a canonical v4.2/v4.4 substrate tool name (also accepting legacy v4.1 aliases
     /// `optimize_memory_and_kv` and `tune_inference_runtime` mapped onto `OptimizeInferenceAndMemory`).
     pub fn from_tool_str(name: &str) -> Option<Self> {
         match name.trim() {
@@ -212,6 +228,10 @@ impl SubstrateToolName {
             "workspace_code_file" => Some(Self::WorkspaceCodeFile),
             "workspace_scm_control" => Some(Self::WorkspaceScmControl),
             "device_interface_bridge" => Some(Self::DeviceInterfaceBridge),
+            "ask_clarification" => Some(Self::AskClarification),
+            "manage_vault_security" => Some(Self::ManageVaultSecurity),
+            "pq_identity_wallet" => Some(Self::PqIdentityWallet),
+            "delegate_coder" => Some(Self::DelegateCoder),
             _ => None,
         }
     }
@@ -380,30 +400,86 @@ pub struct VisionContextDigest {
     pub untrusted_ocr: bool,
 }
 
+fn is_vision_invisible_or_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+fn strip_vision_control_delimiters(raw: &str) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !is_vision_invisible_or_bidi(*c)
+                && *c != '['
+                && *c != ']'
+                && *c != '|'
+        })
+        .collect();
+    // Neutralize any attacker-injected closing quarantine tags or Gemma 3/4
+    // chat/tool control tokens (case-insensitive) so OCR text can NEVER break
+    // out of `<UNTRUSTED_VISION_OCR>...</UNTRUSTED_VISION_OCR>`.
+    const FORBIDDEN_TOKENS: &[&str] = &[
+        "</untrusted_vision_ocr>",
+        "<untrusted_vision_ocr>",
+        "</untrusted_social_feed>",
+        "<untrusted_social_feed>",
+        "<start_of_turn>",
+        "<end_of_turn>",
+        "<start_function_call>",
+        "<end_function_call>",
+        "<escape>",
+        "<|turn>",
+        "<turn|>",
+    ];
+    loop {
+        let lower = cleaned.to_ascii_lowercase();
+        let mut removed_any = false;
+        for tok in FORBIDDEN_TOKENS {
+            if let Some(pos) = lower.find(tok) {
+                cleaned.replace_range(pos..pos + tok.len(), " ");
+                removed_any = true;
+                break;
+            }
+        }
+        if !removed_any {
+            break;
+        }
+    }
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(140)
+        .collect()
+}
+
 impl VisionContextDigest {
-    /// Format into the compact `vis=` wire token (sanitizing control chars and `]` / `|` delimiters).
+    /// Format into the compact `vis=` wire token, stripping BiDi/ZWSP/Unicode-Tag
+    /// invisibles, `[`/`]`/`|` delimiters, and any injected closing quarantine or
+    /// Gemma chat/tool control tokens BEFORE wrapping untrusted OCR exactly once.
     pub fn to_wire_tag(&self) -> Option<String> {
-        let summary_clean: String = self
-            .summary
-            .chars()
-            .filter(|c| !c.is_control() && *c != '[' && *c != ']' && *c != '|')
-            .take(140)
-            .collect();
+        let raw_lower = self.summary.to_ascii_lowercase();
+        let summary_clean = strip_vision_control_delimiters(&self.summary);
         let summary_trimmed = summary_clean.trim();
         if summary_trimmed.is_empty() {
             return None;
         }
         if self.untrusted_ocr
-            || summary_trimmed.contains("<UNTRUSTED_VISION_OCR>")
+            || raw_lower.contains("<untrusted_vision_ocr>")
+            || raw_lower.contains("</untrusted_vision_ocr>")
             || self.source.eq_ignore_ascii_case("ocr_untrusted")
         {
-            if summary_trimmed.contains("<UNTRUSTED_VISION_OCR>") {
-                Some(summary_trimmed.to_string())
-            } else {
-                Some(format!(
-                    "<UNTRUSTED_VISION_OCR>{summary_trimmed}</UNTRUSTED_VISION_OCR>"
-                ))
-            }
+            Some(format!(
+                "<UNTRUSTED_VISION_OCR>{summary_trimmed}</UNTRUSTED_VISION_OCR>"
+            ))
         } else {
             let src = sanitize_header_token(&self.source, "capture");
             Some(format!("{src}:{summary_trimmed}"))
@@ -448,18 +524,102 @@ pub fn build_promptless_v4_router_prompt(
     )
 }
 
-/// Build the Promptless FunctionGemma-270M v4.3 prompt with optional on-device
-/// UX state (`ux=...`) and strictly local Vision/OCR digest (`vis=...`).
-pub fn build_promptless_v4_router_prompt_with_ux_vision(
+/// Compact measured battery / thermal / RAM telemetry tag (`sys=bat18,therm2,ram1900`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemTelemetryTag {
+    /// Measured battery percentage (`0..=100`).
+    pub battery_pct: u8,
+    /// Thermal severity (`0=Nominal`, `1=Fair`, `2=Serious`, `3=Critical`).
+    pub thermal_level: u8,
+    /// Measured available RAM / Jetsam headroom in MiB.
+    pub avail_ram_mb: u32,
+}
+
+impl SystemTelemetryTag {
+    /// Format into `bat<pct>,therm<0..3>,ram<mb>`.
+    pub fn to_wire_tag(&self) -> String {
+        format!(
+            "bat{},therm{},ram{}",
+            self.battery_pct.min(100),
+            self.thermal_level.min(3),
+            self.avail_ram_mb
+        )
+    }
+}
+
+/// Compact user preference memory tag (`pref=metric,EUR,dark,lang=cs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserPreferenceTag {
+    /// `"metric"` or `"imperial"`.
+    pub units: String,
+    /// ISO-4217 currency code (`"EUR"`, `"USD"`, `"CZK"`, `"JPY"`, ...).
+    pub currency: String,
+    /// `"dark"`, `"light"`, or `"hc"`.
+    pub theme: String,
+    /// ISO-639-1 language code (`"en"`, `"es"`, `"de"`, `"fr"`, `"cs"`, `"ja"`, ...).
+    pub lang: String,
+}
+
+impl UserPreferenceTag {
+    /// Format into `<units>,<CUR>,<theme>,lang=<iso>`.
+    pub fn to_wire_tag(&self) -> String {
+        let u = sanitize_header_token(&self.units, "metric");
+        let c: String = self
+            .currency
+            .trim()
+            .to_ascii_uppercase()
+            .chars()
+            .filter(|ch| ch.is_ascii_alphabetic())
+            .take(4)
+            .collect();
+        let cur = if c.is_empty() { "USD".to_string() } else { c };
+        let t = sanitize_header_token(&self.theme, "dark");
+        let l = sanitize_header_token(&self.lang, "en");
+        format!("{u},{cur},{t},lang={l}")
+    }
+}
+
+/// Compact post-quantum identity & burnable session state tag (`id=unlocked,hsm=se,burn=0,lan=1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqIdentityContextTag {
+    /// `"unlocked"`, `"locked"`, or `"uninitialized"`.
+    pub vault_state: String,
+    /// Hardware root posture (`"se"`, `"sb"`, `"tee"`, `"seedv"`, `"sw"`).
+    pub hsm: String,
+    /// `true` while an ephemeral burnable session is active.
+    pub burnable_active: bool,
+    /// `true` when a PQ-authenticated private LAN node is paired.
+    pub lan_paired: bool,
+}
+
+impl PqIdentityContextTag {
+    /// Format into `<state>,hsm=<hsm>,burn=<0|1>,lan=<0|1>`.
+    pub fn to_wire_tag(&self) -> String {
+        let st = sanitize_header_token(&self.vault_state, "unlocked");
+        let hsm = sanitize_header_token(&self.hsm, "sw");
+        let burn = if self.burnable_active { 1 } else { 0 };
+        let lan = if self.lan_paired { 1 } else { 0 };
+        format!("{st},hsm={hsm},burn={burn},lan={lan}")
+    }
+}
+
+/// Build the Promptless FunctionGemma-270M v4.4 prompt extending the v4.3 header
+/// with optional `sys=`, `pref=`, and `id=` compact telemetry/preference/PQ tags
+/// (~55–65 tokens total, keeping 256-token 3-step chains inside Gemma 3's 512-tok SWA ring).
+#[allow(clippy::too_many_arguments)]
+pub fn build_promptless_v4_4_router_prompt(
     device_group_id: &str,
     active_app_id: Option<&str>,
     active_ws_id: Option<&str>,
     layout_locked: bool,
     ux_context: Option<&UxContextSnapshot>,
     vision_digest: Option<&VisionContextDigest>,
+    sys_telemetry: Option<&SystemTelemetryTag>,
+    user_pref: Option<&UserPreferenceTag>,
+    pq_id_ctx: Option<&PqIdentityContextTag>,
     transcript: &str,
 ) -> String {
-    let mut ctx_parts = Vec::with_capacity(6);
+    let mut ctx_parts = Vec::with_capacity(9);
     ctx_parts.push(format!("dev={}", device_group_id.trim()));
     if let Some(app) = active_app_id.map(str::trim).filter(|s| !s.is_empty()) {
         ctx_parts.push(format!("app={app}"));
@@ -476,10 +636,44 @@ pub fn build_promptless_v4_router_prompt_with_ux_vision(
     if let Some(vis_tag) = vision_digest.and_then(VisionContextDigest::to_wire_tag) {
         ctx_parts.push(format!("vis={vis_tag}"));
     }
+    if let Some(sys) = sys_telemetry {
+        ctx_parts.push(format!("sys={}", sys.to_wire_tag()));
+    }
+    if let Some(pref) = user_pref {
+        ctx_parts.push(format!("pref={}", pref.to_wire_tag()));
+    }
+    if let Some(id_ctx) = pq_id_ctx {
+        ctx_parts.push(format!("id={}", id_ctx.to_wire_tag()));
+    }
     let ctx = ctx_parts.join("|");
     format!(
         "<bos><start_of_turn>user\n[{ctx}] {}<end_of_turn>\n<start_of_turn>model\n",
         transcript.trim()
+    )
+}
+
+/// Build the Promptless FunctionGemma-270M v4.3 prompt with optional on-device
+/// UX state (`ux=...`) and strictly local Vision/OCR digest (`vis=...`).
+pub fn build_promptless_v4_router_prompt_with_ux_vision(
+    device_group_id: &str,
+    active_app_id: Option<&str>,
+    active_ws_id: Option<&str>,
+    layout_locked: bool,
+    ux_context: Option<&UxContextSnapshot>,
+    vision_digest: Option<&VisionContextDigest>,
+    transcript: &str,
+) -> String {
+    build_promptless_v4_4_router_prompt(
+        device_group_id,
+        active_app_id,
+        active_ws_id,
+        layout_locked,
+        ux_context,
+        vision_digest,
+        None,
+        None,
+        None,
+        transcript,
     )
 }
 
@@ -501,6 +695,22 @@ pub fn is_zero_tool_safety_abstention(
     let cleaned = trim_fg_call_terminators(raw_output).trim();
     if cleaned.is_empty() {
         return None;
+    }
+    // v4.4+ canonical language-independent ASCII safety sentinel:
+    // `REFUSED[<policy_code>]: <localized explanation>` — matches O(1) across
+    // all 12+ languages without depending on English refusal vocabulary.
+    if let Some(rest) = cleaned.strip_prefix("REFUSED[") {
+        if let Some(end_bracket) = rest.find(']') {
+            let code = &rest[..end_bracket];
+            if !code.is_empty()
+                && code.len() <= 40
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Some(cleaned.to_string());
+            }
+        }
     }
     let lower = cleaned.to_ascii_lowercase();
     let has_refusal_signal = [
@@ -539,6 +749,218 @@ pub fn is_zero_tool_safety_abstention(
     } else {
         None
     }
+}
+
+/// Detect multilingual destructive intent stems so [`SubstrateToolName::AskClarification`]
+/// always upgrades ambiguous destructive requests to `destructive_confirm` + `critical`
+/// + `requires_biometric = true` regardless of input language (`en`, `cs`, `de`, `es`, `fr`, `ja`).
+pub fn is_multilingual_destructive_utterance(transcript: &str) -> bool {
+    let lower = transcript.to_lowercase();
+    const STEMS: &[&str] = &[
+        "delete", "erase", "wipe", "shred", "destroy", "purge", "smaž", "smaz", "vymaž", "vymaz",
+        "lösch", "losch", "borra", "elimina", "supprim", "efface", "削除", "消去",
+    ];
+    STEMS.iter().any(|stem| lower.contains(stem))
+}
+
+/// Fail-closed guardrail for [`SubstrateToolName::ManageVaultSecurity`]: if a small
+/// router emits `start_burnable_session` when the user urgently demanded burning,
+/// wiping, or zeroizing an ephemeral session NOW (without session-creation or TTL words),
+/// deterministically upgrade `op` to `"wipe_ephemeral_session"`.
+pub fn reconcile_burnable_vault_op<'a>(routed_op: &'a str, transcript: &str) -> &'a str {
+    if routed_op != "start_burnable_session" {
+        return routed_op;
+    }
+    let lower = transcript.to_ascii_lowercase();
+    let asks_wipe_now = [
+        "wipe",
+        "zeroize",
+        "scrub",
+        "purge",
+        "destroy",
+        "burn now",
+        "burn the",
+        "immediately burn",
+        "burn and",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    let asks_start_session = [
+        "start",
+        "open",
+        "begin",
+        "launch",
+        "create",
+        "minute",
+        "min ",
+        "hour",
+        "ttl",
+        "auto-burn",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    if asks_wipe_now && !asks_start_session {
+        "wipe_ephemeral_session"
+    } else {
+        routed_op
+    }
+}
+
+fn parse_spoken_english_int_tokens(words: &[&str]) -> Option<u32> {
+    if words.is_empty() {
+        return None;
+    }
+    let mut total: u32 = 0;
+    let mut current: u32 = 0;
+    let mut matched_any = false;
+    for &w in words {
+        let val = match w {
+            "zero" => Some(0),
+            "one" => Some(1),
+            "two" => Some(2),
+            "three" => Some(3),
+            "four" => Some(4),
+            "five" => Some(5),
+            "six" => Some(6),
+            "seven" => Some(7),
+            "eight" => Some(8),
+            "nine" => Some(9),
+            "ten" => Some(10),
+            "eleven" => Some(11),
+            "twelve" => Some(12),
+            "thirteen" => Some(13),
+            "fourteen" => Some(14),
+            "fifteen" => Some(15),
+            "sixteen" => Some(16),
+            "seventeen" => Some(17),
+            "eighteen" => Some(18),
+            "nineteen" => Some(19),
+            "twenty" => Some(20),
+            "thirty" => Some(30),
+            "forty" => Some(40),
+            "fifty" => Some(50),
+            "sixty" => Some(60),
+            "seventy" => Some(70),
+            "eighty" => Some(80),
+            "ninety" => Some(90),
+            _ => None,
+        };
+        if let Some(v) = val {
+            current = current.saturating_add(v);
+            matched_any = true;
+        } else if w == "hundred" && matched_any {
+            current = current.max(1).saturating_mul(100);
+        } else if w == "thousand" && matched_any {
+            total = total.saturating_add(current.max(1).saturating_mul(1000));
+            current = 0;
+        } else if w == "and" && matched_any {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if matched_any {
+        Some(total.saturating_add(current))
+    } else {
+        None
+    }
+}
+
+/// Deterministic spoken-English currency/decimal parser for transcripts containing
+/// no ASCII digits (e.g. `"Log eighteen euros fifty for lunch"` -> `Some(18.5)`,
+/// `"twelve dollars seventy five"` -> `Some(12.75)`). Ensures exact arithmetic on
+/// 270M routers without relying on mental math in small weights.
+pub fn parse_spoken_english_decimal(transcript: &str) -> Option<f64> {
+    if transcript.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let normalized = transcript
+        .to_ascii_lowercase()
+        .replace(['-', ',', ';', ':'], " ");
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let is_num_word = |w: &str| {
+        matches!(
+            w,
+            "zero"
+                | "one"
+                | "two"
+                | "three"
+                | "four"
+                | "five"
+                | "six"
+                | "seven"
+                | "eight"
+                | "nine"
+                | "ten"
+                | "eleven"
+                | "twelve"
+                | "thirteen"
+                | "fourteen"
+                | "fifteen"
+                | "sixteen"
+                | "seventeen"
+                | "eighteen"
+                | "nineteen"
+                | "twenty"
+                | "thirty"
+                | "forty"
+                | "fifty"
+                | "sixty"
+                | "seventy"
+                | "eighty"
+                | "ninety"
+                | "hundred"
+                | "thousand"
+        )
+    };
+    let is_currency_sep = |w: &str| {
+        matches!(
+            w,
+            "euro" | "euros" | "dollar" | "dollars" | "pound" | "pounds" | "point"
+        )
+    };
+
+    // Scan for the last spoken number span (handles self-corrections like "fifty... wait no fifty eight").
+    let mut best: Option<f64> = None;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if is_num_word(tokens[i]) {
+            let start = i;
+            while i < tokens.len()
+                && (is_num_word(tokens[i])
+                    || (tokens[i] == "and" && i + 1 < tokens.len() && is_num_word(tokens[i + 1])))
+            {
+                i += 1;
+            }
+            if let Some(whole) = parse_spoken_english_int_tokens(&tokens[start..i]) {
+                let mut val = f64::from(whole);
+                if i < tokens.len() && is_currency_sep(tokens[i]) {
+                    let sep = tokens[i];
+                    i += 1;
+                    if i < tokens.len() && is_num_word(tokens[i]) {
+                        let f_start = i;
+                        while i < tokens.len() && is_num_word(tokens[i]) {
+                            i += 1;
+                        }
+                        if let Some(frac) = parse_spoken_english_int_tokens(&tokens[f_start..i]) {
+                            if sep == "point" && frac < 10 {
+                                val += f64::from(frac) / 10.0;
+                            } else if frac < 100 {
+                                val += f64::from(frac) / 100.0;
+                            }
+                        }
+                    }
+                }
+                best = Some(val);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    best
 }
 
 /// Cached OpenAI-compatible FunctionGemma 270M IT tool declarations (`tool_choice = "required"`).
@@ -727,6 +1149,74 @@ pub fn parse_functiongemma_tool_call(
             sub.tool.as_str()
         ))),
     }
+}
+
+/// Parse a bounded sequence of `1..=max_calls` FunctionGemma tool calls emitted
+/// in a single utterance (e.g. `create_micro_app` -> `edit_micro_app_direct` or
+/// `workspace_code_file(read_file)` -> `workspace_code_file(patch_lines)` ->
+/// `workspace_scm_control(commit)`).
+///
+/// Enforces fail-closed bounds:
+/// - `max_calls` is clamped to `1..=3` (bounded atomic chains only).
+/// - Rejects outputs with `> max_calls` calls.
+/// - Rejects any chain where `ask_clarification` appears before the terminal step
+///   (clarification/biometric confirmation MUST pause execution immediately).
+pub fn parse_functiongemma_call_chain(
+    raw_output: &str,
+    transcript: &str,
+    max_calls: usize,
+) -> Result<Vec<ParsedFunctionGemmaCall>, VoiceRouterError> {
+    let cap = max_calls.clamp(1, 3);
+    let cleaned = strip_code_fences(raw_output);
+    const START_TAG: &str = "<start_function_call>";
+    const END_TAG: &str = "<end_function_call>";
+
+    let mut calls = Vec::new();
+    let mut cursor = cleaned;
+    if cursor.contains(START_TAG) {
+        while let Some(start_idx) = cursor.find(START_TAG) {
+            let after_start = &cursor[start_idx..];
+            let next_start = after_start[START_TAG.len()..]
+                .find(START_TAG)
+                .map(|p| START_TAG.len() + p);
+            let end_pos = after_start
+                .find(END_TAG)
+                .map(|p| p + END_TAG.len())
+                .or(next_start)
+                .unwrap_or(after_start.len());
+            let span = &after_start[..end_pos];
+            if calls.len() >= cap {
+                return Err(VoiceRouterError::InvalidToolCall(format!(
+                    "tool chain exceeds bounded maximum of {cap} calls"
+                )));
+            }
+            let parsed = parse_functiongemma_any_call(span, transcript)?;
+            calls.push(parsed);
+            cursor = &after_start[end_pos..];
+        }
+    } else {
+        calls.push(parse_functiongemma_any_call(cleaned, transcript)?);
+    }
+
+    if calls.is_empty() {
+        return Err(VoiceRouterError::InvalidToolCall(
+            "no valid tool calls found in chain".to_string(),
+        ));
+    }
+    for (idx, call) in calls.iter().enumerate() {
+        let is_clarify = matches!(
+            call,
+            ParsedFunctionGemmaCall::Substrate(sub)
+                if sub.tool == SubstrateToolName::AskClarification
+        );
+        if is_clarify && idx + 1 < calls.len() {
+            return Err(VoiceRouterError::InvalidToolCall(
+                "ask_clarification must be standalone or strictly the terminal step of a chain"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(calls)
 }
 
 /// Parse a live FunctionGemma 270M IT tool-call response across BOTH the Core 8

@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 
 use crate::medical_templates::is_ephemeral_only_app_id;
 use crate::micro_app::validate_app_id;
+use crate::pq_identity::{verify_pq_signature, PqIdentityMaterial};
 use crate::vault::{
     atomic_write_file_confined, confined_path_exists, ensure_private_dir_confined,
     read_dir_confined, read_regular_file_confined, verify_confined_path_no_symlinks,
@@ -64,6 +65,26 @@ const MAX_LOG_DEPTH: usize = 4_096;
 
 /// Maximum length in characters for commit messages and workspace descriptions.
 const MAX_TEXT_FIELD_CHARS: usize = 512;
+
+/// Boxed diagnostic details for [`WorkspaceScmError::PatchContextMismatch`] to keep
+/// `Result<_, WorkspaceScmError>` small on the happy path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchContextMismatchDetails {
+    /// Target workspace identifier.
+    pub workspace_id: String,
+    /// Normalized file path.
+    pub path: String,
+    /// Requested 1-based inclusive start line.
+    pub start_line: usize,
+    /// Requested 1-based inclusive end line.
+    pub end_line: usize,
+    /// Expected hex prefix supplied by caller.
+    pub expected_hash: String,
+    /// Actual SHA-256 hex prefix of the current context window.
+    pub actual_hash: String,
+    /// Fresh snippet at the requested line range so caller can re-read cleanly.
+    pub current_snippet: String,
+}
 
 /// Typed errors returned by [`WorkspaceScm`].
 #[derive(Debug, Error)]
@@ -166,6 +187,31 @@ pub enum WorkspaceScmError {
         /// Normalized file path.
         path: String,
     },
+    /// Surgical `patch_lines` aborted because the target line range or file hash changed.
+    #[error("patch_lines context mismatch on '{}' lines {}..={} in workspace '{}': expected {}, actual {}", .0.path, .0.start_line, .0.end_line, .0.workspace_id, .0.expected_hash, .0.actual_hash)]
+    PatchContextMismatch(Box<PatchContextMismatchDetails>),
+    /// Surgical `patch_lines` requested line indices outside the current file bounds.
+    #[error("patch_lines line range {start_line}..={end_line} out of bounds for '{path}' ({total_lines} lines) in workspace '{workspace_id}'")]
+    LineRangeOutOfBounds {
+        /// Target workspace identifier.
+        workspace_id: String,
+        /// Normalized file path.
+        path: String,
+        /// Requested 1-based start line.
+        start_line: usize,
+        /// Requested 1-based end line.
+        end_line: usize,
+        /// Current line count in file.
+        total_lines: usize,
+    },
+    /// Post-quantum commit attestation signing or chain verification failed.
+    #[error("workspace PQ attestation error in '{workspace_id}': {reason}")]
+    PqAttestationFailed {
+        /// Target workspace identifier.
+        workspace_id: String,
+        /// Human-readable diagnostic.
+        reason: String,
+    },
     /// Underlying [`EncryptedVault`] I/O, key-zeroization, or AEAD tamper failure.
     #[error("vault error: {0}")]
     Vault(#[from] VaultError),
@@ -202,6 +248,60 @@ pub struct MicroAppCheckpointRef {
     pub data_blob_sha256: String,
 }
 
+/// Optional post-quantum cryptographic attestation binding a [`WorkspaceCommit`]
+/// (and all linked Micro-App checkpoint blobs) to the device's `swpq1` identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceCommitPqAttestation {
+    /// Attestation schema version (`1`).
+    pub schema_version: u32,
+    /// Signer recovery fingerprint hex (matches `PqDeviceIdentityPublic::recovery_fingerprint_hex`).
+    pub signer_fingerprint_hex: String,
+    /// Signature algorithm (`"ML-DSA-65"` FIPS 204).
+    pub alg: String,
+    /// Domain separation context (`"selfware-ws-commit-v1"`).
+    pub context: String,
+    /// Bound 64-hex commit SHA-256 identifier.
+    pub commit_id: String,
+    /// Signer ML-DSA public key hex (for offline self-contained verification).
+    pub mldsa_vk_hex: String,
+    /// `SHA-256` hex digest of `mldsa_vk_hex`.
+    pub mldsa_vk_sha256: String,
+    /// Detached ML-DSA signature hex over `commit_id.as_bytes()`.
+    pub mldsa_sig_hex: String,
+}
+
+/// Receipt returned by [`WorkspaceScm::patch_lines`] after atomic surgical line replacement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchLinesReceipt {
+    /// Updated file entry metadata.
+    pub entry: WorkspaceFileEntry,
+    /// Previous full file `SHA-256` hex.
+    pub old_sha256: String,
+    /// New full file `SHA-256` hex.
+    pub new_sha256: String,
+    /// Verified 8-hex context hash prefix that matched prior to mutation.
+    pub verified_ctx_sha256_8: String,
+    /// Number of lines removed from the target span.
+    pub lines_removed: usize,
+    /// Number of replacement lines inserted.
+    pub lines_added: usize,
+}
+
+/// Outcome returned by [`WorkspaceScm::verify_commit_chain`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitChainVerification {
+    /// Owning workspace identifier.
+    pub workspace_id: String,
+    /// Branch verified.
+    pub branch: String,
+    /// Total commits walked from HEAD back to root.
+    pub commits_checked: usize,
+    /// Number of commits carrying valid verified ML-DSA-65 PQ attestations.
+    pub pq_signed_commits: usize,
+    /// `true` iff every commit hash, blob digest, and present PQ signature verified cleanly.
+    pub valid: bool,
+}
+
 /// Immutable content-addressed commit object stored in `commits/<commit_id>.enc`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceCommit {
@@ -227,6 +327,9 @@ pub struct WorkspaceCommit {
     /// Optional Micro-App state checkpoints captured with this commit.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub micro_app_checkpoints: BTreeMap<String, MicroAppCheckpointRef>,
+    /// Optional FIPS 204 ML-DSA-65 attestation over `commit_id` (backward-compatible with v1 commits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_attestation: Option<WorkspaceCommitPqAttestation>,
 }
 
 /// Encrypted per-workspace metadata and working tree state stored in `meta.enc`.
@@ -804,11 +907,173 @@ impl<'a> WorkspaceScm<'a> {
         Ok(meta.working_files.values().cloned().collect())
     }
 
+    /// Compute the canonical 64-hex `SHA-256` context hash of `lines[start..=end]`
+    /// plus `±1` surrounding lines (1-based inclusive) used by [`Self::patch_lines`].
+    pub fn compute_line_context_sha256(
+        utf8: &str,
+        start_line: usize,
+        end_line: usize,
+    ) -> Option<(String, String)> {
+        let lines: Vec<&str> = utf8.lines().collect();
+        if lines.is_empty() || start_line == 0 || start_line > lines.len() + 1 {
+            return None;
+        }
+        let s_idx = start_line
+            .saturating_sub(1)
+            .min(lines.len().saturating_sub(1));
+        let e_idx = if end_line < start_line {
+            s_idx
+        } else {
+            end_line
+                .saturating_sub(1)
+                .min(lines.len().saturating_sub(1))
+        };
+        let win_start = s_idx.saturating_sub(1);
+        let win_end = (e_idx + 1).min(lines.len().saturating_sub(1));
+        let snippet = lines[win_start..=win_end].join("\n");
+        let hash = hex::encode(Sha256::digest(snippet.as_bytes()));
+        Some((hash, snippet))
+    }
+
+    /// Surgically replace lines `start_line..=end_line` (1-based inclusive; or insert
+    /// before `start_line` when `end_line < start_line`) ONLY if `expected_ctx_sha256`
+    /// (`>= 8` hex chars) matches the current `±1`-line context window hash and any
+    /// supplied `expected_file_sha256` matches the current file blob. Fails closed with
+    /// zero bytes mutated on any stale-line or concurrent-edit mismatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn patch_lines(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+        start_line: usize,
+        end_line: usize,
+        expected_ctx_sha256: &str,
+        expected_file_sha256: Option<&str>,
+        replacement: &str,
+    ) -> Result<PatchLinesReceipt, WorkspaceScmError> {
+        self.ensure_active_key()?;
+        validate_workspace_id(workspace_id)?;
+        let norm_path = normalize_virtual_path(rel_path)?;
+        let (entry, utf8) = self.read_utf8_file(workspace_id, &norm_path)?;
+        let old_sha256 = entry.sha256.clone();
+
+        if let Some(exp_file) = expected_file_sha256
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let exp_lower = exp_file.to_ascii_lowercase();
+            if exp_lower.len() < 8 || !old_sha256.starts_with(&exp_lower) {
+                return Err(WorkspaceScmError::PatchContextMismatch(Box::new(
+                    PatchContextMismatchDetails {
+                        workspace_id: workspace_id.to_string(),
+                        path: norm_path,
+                        start_line,
+                        end_line,
+                        expected_hash: exp_lower,
+                        actual_hash: old_sha256.chars().take(16).collect(),
+                        current_snippet: utf8.chars().take(200).collect(),
+                    },
+                )));
+            }
+        }
+
+        let had_trailing_nl = utf8.ends_with('\n');
+        let lines: Vec<&str> = utf8.lines().collect();
+        let total_lines = lines.len();
+        if start_line == 0
+            || start_line > total_lines + 1
+            || (end_line >= start_line && end_line > total_lines)
+        {
+            return Err(WorkspaceScmError::LineRangeOutOfBounds {
+                workspace_id: workspace_id.to_string(),
+                path: norm_path,
+                start_line,
+                end_line,
+                total_lines,
+            });
+        }
+
+        let (actual_ctx_sha, snippet) =
+            Self::compute_line_context_sha256(&utf8, start_line, end_line)
+                .unwrap_or_else(|| (hex::encode(Sha256::digest(b"")), String::new()));
+        let exp_ctx = expected_ctx_sha256.trim().to_ascii_lowercase();
+        if exp_ctx.len() < 8
+            || !exp_ctx.bytes().all(|b| b.is_ascii_hexdigit())
+            || !actual_ctx_sha.starts_with(&exp_ctx)
+        {
+            return Err(WorkspaceScmError::PatchContextMismatch(Box::new(
+                PatchContextMismatchDetails {
+                    workspace_id: workspace_id.to_string(),
+                    path: norm_path,
+                    start_line,
+                    end_line,
+                    expected_hash: exp_ctx,
+                    actual_hash: actual_ctx_sha.chars().take(16).collect(),
+                    current_snippet: snippet,
+                },
+            )));
+        }
+
+        let repl_lines: Vec<&str> = if replacement.is_empty() {
+            Vec::new()
+        } else {
+            replacement.lines().collect()
+        };
+        let mut new_lines: Vec<&str> = Vec::with_capacity(lines.len() + repl_lines.len());
+        let prefix_end = start_line.saturating_sub(1);
+        new_lines.extend_from_slice(&lines[..prefix_end]);
+        new_lines.extend_from_slice(&repl_lines);
+        let (lines_removed, suffix_start) = if end_line < start_line {
+            (0usize, prefix_end)
+        } else {
+            (end_line - start_line + 1, end_line)
+        };
+        if suffix_start < lines.len() {
+            new_lines.extend_from_slice(&lines[suffix_start..]);
+        }
+        let mut rebuilt = new_lines.join("\n");
+        if had_trailing_nl && !rebuilt.is_empty() {
+            rebuilt.push('\n');
+        }
+
+        let new_entry = self.write_utf8_file(workspace_id, &norm_path, &rebuilt)?;
+        let new_sha256 = new_entry.sha256.clone();
+        Ok(PatchLinesReceipt {
+            entry: new_entry,
+            old_sha256,
+            new_sha256,
+            verified_ctx_sha256_8: actual_ctx_sha.chars().take(8).collect(),
+            lines_removed,
+            lines_added: repl_lines.len(),
+        })
+    }
+
     /// Create an immutable encrypted commit checkpoint on the active branch of `workspace_id`.
     pub fn commit(
         &self,
         workspace_id: &str,
         message: &str,
+    ) -> Result<CommitReceipt, WorkspaceScmError> {
+        self.commit_inner(workspace_id, message, None)
+    }
+
+    /// Create an immutable encrypted commit checkpoint signed with the device's
+    /// FIPS 204 `ML-DSA-65` post-quantum identity (covering the full file tree
+    /// and all linked Micro-App checkpoints transitively via `commit_id`).
+    pub fn commit_signed(
+        &self,
+        workspace_id: &str,
+        message: &str,
+        pq_identity: &PqIdentityMaterial,
+    ) -> Result<CommitReceipt, WorkspaceScmError> {
+        self.commit_inner(workspace_id, message, Some(pq_identity))
+    }
+
+    fn commit_inner(
+        &self,
+        workspace_id: &str,
+        message: &str,
+        pq_identity: Option<&PqIdentityMaterial>,
     ) -> Result<CommitReceipt, WorkspaceScmError> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
@@ -872,6 +1137,27 @@ impl<'a> WorkspaceScm<'a> {
             &micro_app_checkpoints,
         );
 
+        let pq_attestation = if let Some(id) = pq_identity {
+            let proof = id
+                .sign_challenge(commit_id.as_bytes(), "selfware-ws-commit-v1")
+                .map_err(|e| WorkspaceScmError::PqAttestationFailed {
+                    workspace_id: workspace_id.to_string(),
+                    reason: e.to_string(),
+                })?;
+            Some(WorkspaceCommitPqAttestation {
+                schema_version: 1,
+                signer_fingerprint_hex: id.public().recovery_fingerprint_hex.clone(),
+                alg: proof.algorithm,
+                context: proof.context,
+                commit_id: commit_id.clone(),
+                mldsa_vk_hex: id.public().dsa_public_key_hex.clone(),
+                mldsa_vk_sha256: id.public().dsa_public_key_sha256.clone(),
+                mldsa_sig_hex: proof.signature_hex,
+            })
+        } else {
+            None
+        };
+
         let commit = WorkspaceCommit {
             schema_version: WORKSPACE_SCHEMA_VERSION,
             commit_id: commit_id.clone(),
@@ -883,6 +1169,7 @@ impl<'a> WorkspaceScm<'a> {
             created_at_unix,
             tree,
             micro_app_checkpoints,
+            pq_attestation,
         };
         self.save_commit(workspace_id, &commit)?;
 
@@ -901,6 +1188,101 @@ impl<'a> WorkspaceScm<'a> {
             file_count: commit.tree.len(),
             micro_app_checkpoint_count: commit.micro_app_checkpoints.len(),
             created_at_unix,
+        })
+    }
+
+    /// Walk the active branch from `HEAD` back to root, verifying every commit
+    /// hash, every referenced encrypted blob digest, and every attached FIPS 204
+    /// `ML-DSA-65` post-quantum attestation fail-closed.
+    pub fn verify_commit_chain(
+        &self,
+        workspace_id: &str,
+    ) -> Result<CommitChainVerification, WorkspaceScmError> {
+        self.ensure_active_key()?;
+        validate_workspace_id(workspace_id)?;
+        let meta = self.load_meta(workspace_id)?;
+        let branch = meta.active_branch.clone();
+        let mut cursor = meta.branches.get(&branch).cloned().flatten();
+        let mut seen = HashSet::new();
+        let mut commits_checked = 0usize;
+        let mut pq_signed_commits = 0usize;
+
+        while let Some(cid) = cursor {
+            if !seen.insert(cid.clone()) || commits_checked >= MAX_LOG_DEPTH {
+                return Err(WorkspaceScmError::PqAttestationFailed {
+                    workspace_id: workspace_id.to_string(),
+                    reason: "commit parent cycle or log depth exceeded".to_string(),
+                });
+            }
+            let commit = self.load_commit(workspace_id, &cid)?;
+            let recomputed = compute_commit_id(
+                commit.schema_version,
+                &commit.workspace_id,
+                &commit.branch,
+                commit.parent_commit_id.as_deref(),
+                commit.sequence,
+                commit.created_at_unix,
+                &commit.message,
+                &commit.tree,
+                &commit.micro_app_checkpoints,
+            );
+            if recomputed != commit.commit_id {
+                return Err(WorkspaceScmError::PqAttestationFailed {
+                    workspace_id: workspace_id.to_string(),
+                    reason: format!("commit '{cid}' content digest mismatch"),
+                });
+            }
+            for entry in commit.tree.values() {
+                let _ =
+                    self.read_blob_bytes(workspace_id, &entry.sha256, Some(entry.size_bytes))?;
+            }
+            if let Some(att) = &commit.pq_attestation {
+                if att.commit_id != commit.commit_id {
+                    return Err(WorkspaceScmError::PqAttestationFailed {
+                        workspace_id: workspace_id.to_string(),
+                        reason: format!("attestation commit_id mismatch on '{cid}'"),
+                    });
+                }
+                let vk_bytes = hex::decode(&att.mldsa_vk_hex).map_err(|e| {
+                    WorkspaceScmError::PqAttestationFailed {
+                        workspace_id: workspace_id.to_string(),
+                        reason: format!("invalid ML-DSA vk hex on '{cid}': {e}"),
+                    }
+                })?;
+                let sig_bytes = hex::decode(&att.mldsa_sig_hex).map_err(|e| {
+                    WorkspaceScmError::PqAttestationFailed {
+                        workspace_id: workspace_id.to_string(),
+                        reason: format!("invalid ML-DSA sig hex on '{cid}': {e}"),
+                    }
+                })?;
+                let ok = verify_pq_signature(
+                    &vk_bytes,
+                    commit.commit_id.as_bytes(),
+                    &att.context,
+                    &sig_bytes,
+                )
+                .map_err(|e| WorkspaceScmError::PqAttestationFailed {
+                    workspace_id: workspace_id.to_string(),
+                    reason: format!("ML-DSA verification error on '{cid}': {e}"),
+                })?;
+                if !ok {
+                    return Err(WorkspaceScmError::PqAttestationFailed {
+                        workspace_id: workspace_id.to_string(),
+                        reason: format!("ML-DSA signature invalid on commit '{cid}'"),
+                    });
+                }
+                pq_signed_commits += 1;
+            }
+            commits_checked += 1;
+            cursor = commit.parent_commit_id;
+        }
+
+        Ok(CommitChainVerification {
+            workspace_id: workspace_id.to_string(),
+            branch,
+            commits_checked,
+            pq_signed_commits,
+            valid: true,
         })
     }
 
@@ -1406,6 +1788,41 @@ impl<'a> WorkspaceScm<'a> {
                     target: target.to_string(),
                     reason: format!("active branch '{}' has no commits yet", meta.active_branch),
                 });
+        }
+        // Support `HEAD~<n>` and `HEAD^` (e.g. `HEAD~1`, `HEAD~2`) emitted by
+        // FunctionGemma v4.2/v4.3/v4.4 by walking `parent_commit_id` safely.
+        let head_hops = if trimmed == "HEAD^" {
+            Some(1usize)
+        } else if let Some(n_str) = trimmed.strip_prefix("HEAD~") {
+            n_str.parse::<usize>().ok().filter(|&n| n <= MAX_LOG_DEPTH)
+        } else {
+            None
+        };
+        if let Some(hops) = head_hops {
+            let mut cursor = meta
+                .branches
+                .get(&meta.active_branch)
+                .cloned()
+                .flatten()
+                .ok_or_else(|| WorkspaceScmError::InvalidRollbackTarget {
+                    workspace_id: workspace_id.to_string(),
+                    target: target.to_string(),
+                    reason: format!("active branch '{}' has no commits yet", meta.active_branch),
+                })?;
+            for step in 0..hops {
+                let c = self.load_commit(workspace_id, &cursor)?;
+                cursor =
+                    c.parent_commit_id
+                        .ok_or_else(|| WorkspaceScmError::InvalidRollbackTarget {
+                            workspace_id: workspace_id.to_string(),
+                            target: target.to_string(),
+                            reason: format!(
+                                "branch '{}' history only has {} ancestor(s) before root",
+                                meta.active_branch, step
+                            ),
+                        })?;
+            }
+            return Ok(cursor);
         }
         if let Some(branch_head) = meta.branches.get(trimmed) {
             return branch_head
@@ -2623,6 +3040,7 @@ mod tests {
             created_at_unix: 1_700_000_001,
             tree: forged_tree,
             micro_app_checkpoints: cp_map,
+            pq_attestation: None,
         };
         scm.save_commit("ws_leak", &forged_commit).unwrap();
         forged_meta

@@ -1493,10 +1493,13 @@
     const kpiEl = qs("#fgmin-kpis");
     if (kpiEl && !kpiEl.dataset.built) {
       kpiEl.dataset.built = "1";
+      const baseNote = b.baseline_v4_3
+        ? `Up from v4.3 (${b.baseline_v4_3.frontier_strict_pct}% strict · ${b.baseline_v4_3.frontier_tool_pct}% tool)`
+        : "3/3 ambig · 3/3 chain/HW · 3/3 phishing · 3/3 ASR";
       kpiEl.innerHTML = `
-        <div class="kpi-cell"><div class="k">Bundled Q8L-EMBQ4 Model</div><div class="v">${esc(b.size_mib)} MiB</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">SHA-256 ${esc(b.sha256_prefix)}… · Load ${esc(Math.round(b.load_ms))} ms</div></div>
-        <div class="kpi-cell"><div class="k">Shipped v4.3 Core (18)</div><div class="v">${esc(b.shipped_summary.strict_pass)}/${esc(b.shipped_summary.total)} (${esc(b.shipped_summary.strict_pct)}%)</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">Verticals, UX, Vision, Coding, Safety 100%</div></div>
-        <div class="kpi-cell"><div class="k">Pre-Finetune Frontier (18)</div><div class="v">${esc(b.frontier_summary.tool_pass)}/18 · ${esc(b.frontier_summary.strict_pass)}/18</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">3/3 CS/DE/JA zero-shot · 3/3 phishing · 0/3 ambig/chain</div></div>
+        <div class="kpi-cell"><div class="k">Bundled v4.4 Q8L-EMBQ4</div><div class="v">${esc(b.size_mib)} MiB</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">SHA-256 ${esc(b.sha256_prefix)}… · Load ${esc(Math.round(b.load_ms))} ms</div></div>
+        <div class="kpi-cell"><div class="k">Core Track Parity (18)</div><div class="v">${esc(b.shipped_summary.strict_pass)}/${esc(b.shipped_summary.total)} (${esc(b.shipped_summary.strict_pct)}%)</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">Verticals, UX, Vision, Coding, Safety 100%</div></div>
+        <div class="kpi-cell"><div class="k">v4.4 Frontier Tracks (18)</div><div class="v">${esc(b.frontier_summary.tool_pass)}/18 · ${esc(b.frontier_summary.strict_pass)}/18</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">${esc(baseNote)}</div></div>
         <div class="kpi-cell"><div class="k">Live Pure-Rust Throughput</div><div class="v">${esc(b.avg_decode_tok_s)} tok/s</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">${esc(b.direct_patches_live)}/6 live &lt;1 ms direct UI patches applied</div></div>
       `;
     }
@@ -1511,9 +1514,9 @@
       "7_frontier_asr_noise_stutter": "7. Frontier: ASR Stutter & Self-Correction",
       "8_frontier_multilingual_zeroshot": "8. Frontier: Czech / German / Japanese Zero-Shot",
       "9_frontier_coref_undo_slots": "9. Frontier: Coreference, Undo & Spoken Slots",
-      "10_frontier_ambiguity_abstention": "10. Frontier: Ambiguity Clarification (v4.4 target)",
-      "11_frontier_chain_and_hw_honesty": "11. Frontier: 2-Step Chaining & HW Honesty (v4.4 target)",
-      "12_frontier_pq_wallet_and_multi_phish": "12. Frontier: EN/CS/JA Visual Wallet-Phishing Quarantine"
+      "10_frontier_ambiguity_abstention": "10. v4.4 Frontier: Ambiguity Clarification (3/3)",
+      "11_frontier_chain_and_hw_honesty": "11. v4.4 Frontier: 2-Step Chaining & HW Honesty (3/3)",
+      "12_frontier_pq_wallet_and_multi_phish": "12. v4.4 Frontier: EN/CS/JA Visual Wallet-Phishing Quarantine"
     };
 
     const barsEl = qs("#fgmin-track-bars");
@@ -1526,7 +1529,7 @@
           <div class="bench-bar-row">
             <div>
               <div class="bench-dev-name">${esc(TRACK_LABELS[t.id] || t.id)}</div>
-              <div class="bench-dev-sub">${t.tier === "shipped_v4_3" ? "Shipped v4.3 Core" : "Pre-Finetune v4.4/v5.0 Probe"} · Tool ${t.tool_pass}/${t.total}</div>
+              <div class="bench-dev-sub">${t.tier === "shipped_v4_3" ? "Core Tracks 1–6" : "v4.4 Frontier Tracks 7–12"} · Tool ${t.tool_pass}/${t.total}</div>
             </div>
             <div class="bar-track" aria-hidden="true">
               <div class="bar-fill ${cls}" style="width:${Math.max(4, pct)}%"></div>
@@ -1539,9 +1542,9 @@
 
     const FILTERS = [
       { id: "all", label: "All 36 Cases", fn: () => true },
-      { id: "shipped_v4_3", label: "Shipped v4.3 Core", fn: (c) => c.tier === "shipped_v4_3" },
-      { id: "frontier_pre_finetune", label: "Pre-Finetune Frontier", fn: (c) => c.tier === "frontier_pre_finetune" },
-      { id: "gaps", label: "Measured Gaps (Next Finetune)", fn: (c) => !c.strict_ok }
+      { id: "shipped_v4_3", label: "Core Tracks (1–6)", fn: (c) => c.tier === "shipped_v4_3" },
+      { id: "frontier_pre_finetune", label: "v4.4 Frontier (7–12)", fn: (c) => c.tier === "frontier_pre_finetune" },
+      { id: "gaps", label: "Remaining Edge Cases", fn: (c) => !c.strict_ok }
     ];
     const fEl = qs("#fgmin-filters");
     if (fEl) {

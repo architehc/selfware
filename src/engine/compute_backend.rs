@@ -1691,17 +1691,85 @@ impl GpuComputeExecutor {
 }
 
 #[cfg(unix)]
-fn verify_vulkan_beats_cpu_decode(vk: &VulkanComputeBackend, device_name: &str) -> Result<()> {
-    use super::k_quants::{vec_dot_row_f32, BYTES_IQ4_XS};
-    use super::quant_kernels::f32_to_f16;
+fn bench_cpu_matvec_persistent_us(
+    qtype: GgmlType,
+    w_bytes: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    x: &[f32],
+    threads: usize,
+    isa: CpuIsa,
+) -> Result<f64> {
+    use super::k_quants::{matvec_rows_q8_0, Q8_0Activation};
+    use std::sync::Barrier;
 
+    let act_q8 = Q8_0Activation::quantize(x)?;
+    let mut cpu_out = vec![0.0f32; rows];
+    let n_threads = threads.clamp(1, rows.max(1));
+    let chunk = rows.div_ceil(n_threads);
+    let actual_workers = cpu_out.chunks_mut(chunk).len();
+    let barrier = Barrier::new(actual_workers);
+    let mut elapsed_us = 0.0f64;
+
+    std::thread::scope(|s| -> Result<()> {
+        let mut handles = Vec::with_capacity(actual_workers);
+        for (tid, out_slice) in cpu_out.chunks_mut(chunk).enumerate() {
+            let row_start = tid * chunk;
+            let row_cnt = out_slice.len();
+            let w_slice = &w_bytes[row_start * row_bytes..(row_start + row_cnt) * row_bytes];
+            let act_ref = &act_q8;
+            let bar_ref = &barrier;
+            handles.push(s.spawn(move || -> Result<Option<f64>> {
+                super::quant_kernels::pin_current_thread_to_mobile_pcores();
+                for _ in 0..2 {
+                    matvec_rows_q8_0(qtype, w_slice, row_bytes, x, act_ref, out_slice, isa)?;
+                    bar_ref.wait();
+                }
+                let t0 = if tid == 0 {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
+                for _ in 0..4 {
+                    matvec_rows_q8_0(qtype, w_slice, row_bytes, x, act_ref, out_slice, isa)?;
+                    bar_ref.wait();
+                }
+                Ok(t0.map(|st| st.elapsed().as_secs_f64() * 1_000_000.0 / 4.0))
+            }));
+        }
+        for h in handles {
+            if let Some(us) = h
+                .join()
+                .map_err(|_| anyhow::anyhow!("CPU benchmark worker panicked"))??
+            {
+                elapsed_us = us;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(elapsed_us.max(1.0))
+}
+
+#[cfg(unix)]
+fn verify_vulkan_beats_cpu_decode(vk: &VulkanComputeBackend, device_name: &str) -> Result<()> {
+    use super::k_quants::BYTES_IQ4_XS;
+    use super::quant_kernels::{f32_to_f16, BYTES_Q4_0, BYTES_Q8_0};
+
+    const MIN_VULKAN_AUTO_SPEEDUP: f64 = 1.50;
+    let isa = detect_cpu_isa();
+    let threads = super::quant_kernels::detect_mobile_pcore_threads(
+        super::hardware_probe::MobileThermalLevel::Nominal,
+    )
+    .clamp(1, 8);
+    let scale = f32_to_f16(0.015).to_le_bytes();
+
+    // 1. Probe 1024x1024 IQ4_XS (1B-4B decode shape) against persistent P-core 4-row sdot/i8mm CPU.
     const ROWS: usize = 1024;
     const COLS: usize = 1024;
     const BLOCKS_PER_ROW: usize = COLS / 256;
     const ROW_BYTES: usize = BLOCKS_PER_ROW * BYTES_IQ4_XS;
 
     let mut w_bytes = vec![0u8; ROWS * ROW_BYTES];
-    let scale = f32_to_f16(0.015).to_le_bytes();
     for r in 0..ROWS {
         for b in 0..BLOCKS_PER_ROW {
             let off = r * ROW_BYTES + b * BYTES_IQ4_XS;
@@ -1726,46 +1794,15 @@ fn verify_vulkan_beats_cpu_decode(vk: &VulkanComputeBackend, device_name: &str) 
         vk.matvec_quant_multi_token(GgmlType::Iq4Xs, &region, 0, ROWS, COLS, 1, &x, &mut vk_out)?;
     }
     let vk_us = t_vk.elapsed().as_secs_f64() * 1_000_000.0 / 4.0;
-
-    let isa = detect_cpu_isa();
-    let threads = super::quant_kernels::detect_mobile_pcore_threads(
-        super::hardware_probe::MobileThermalLevel::Nominal,
-    )
-    .clamp(1, 8);
-    let mut cpu_out = vec![0.0f32; ROWS];
-    let run_cpu = |dst: &mut [f32]| -> Result<()> {
-        let chunk = ROWS.div_ceil(threads);
-        std::thread::scope(|s| -> Result<()> {
-            let mut handles = Vec::with_capacity(threads);
-            for (tid, out_slice) in dst.chunks_mut(chunk).enumerate() {
-                let row_start = tid * chunk;
-                let w_ref = &w_bytes;
-                let x_ref = &x;
-                handles.push(s.spawn(move || -> Result<()> {
-                    for (local_r, slot) in out_slice.iter_mut().enumerate() {
-                        let r = row_start + local_r;
-                        let w_row = &w_ref[r * ROW_BYTES..(r + 1) * ROW_BYTES];
-                        *slot = vec_dot_row_f32(GgmlType::Iq4Xs, w_row, x_ref, isa)?;
-                    }
-                    Ok(())
-                }));
-            }
-            for h in handles {
-                h.join()
-                    .map_err(|_| anyhow::anyhow!("CPU benchmark worker panicked"))??;
-            }
-            Ok(())
-        })
-    };
-
-    for _ in 0..2 {
-        run_cpu(&mut cpu_out)?;
-    }
-    let t_cpu = std::time::Instant::now();
-    for _ in 0..4 {
-        run_cpu(&mut cpu_out)?;
-    }
-    let cpu_us = t_cpu.elapsed().as_secs_f64() * 1_000_000.0 / 4.0;
+    let cpu_us = bench_cpu_matvec_persistent_us(
+        GgmlType::Iq4Xs,
+        &w_bytes,
+        ROW_BYTES,
+        ROWS,
+        &x,
+        threads,
+        isa,
+    )?;
 
     debug!(
         device = device_name,
@@ -1773,19 +1810,158 @@ fn verify_vulkan_beats_cpu_decode(vk: &VulkanComputeBackend, device_name: &str) 
         cpu_us,
         cpu_isa = ?isa,
         threads,
-        "Measured 1024x1024 IQ4_XS T=1 decode: Vulkan vs CPU-SIMD (P-cores)"
+        "Measured 1024x1024 IQ4_XS T=1 decode: Vulkan vs persistent P-core CPU-SIMD"
     );
-    // Require a real >= 15% decode win before selecting non-zero-copy Vulkan
-    // in Auto mode; marginal Mali/PowerVR GPUs that merely tie a single 1024x1024
-    // micro-benchmark regress 2-5x on multi-layer Transformer token decode due
-    // to per-layer command buffer submit latency.
-    const MIN_VULKAN_AUTO_SPEEDUP: f64 = 1.15;
     if vk_us * MIN_VULKAN_AUTO_SPEEDUP > cpu_us {
         bail!(
             "Vulkan auto-skip on {device_name}: measured 1024x1024 IQ4_XS T=1 decode {:.0}us vs CPU-SIMD ({threads}P) {:.0}us ({:.2}x speedup < {:.2}x auto margin — use --device vulkan to force)",
             vk_us,
             cpu_us,
             cpu_us / vk_us.max(1.0),
+            MIN_VULKAN_AUTO_SPEEDUP,
+        );
+    }
+
+    // 2. Probe FFN-shaped Q8_0 (2048x640, matching FunctionGemma-270M Q8L-EMBQ4 layers).
+    const Q8_ROWS: usize = 2048;
+    const Q8_COLS: usize = 640;
+    const Q8_ROW_BYTES: usize = (Q8_COLS / 32) * BYTES_Q8_0;
+    let mut q8_bytes = vec![0u8; Q8_ROWS * Q8_ROW_BYTES];
+    for r in 0..Q8_ROWS {
+        for b in 0..(Q8_COLS / 32) {
+            let off = r * Q8_ROW_BYTES + b * BYTES_Q8_0;
+            q8_bytes[off..off + 2].copy_from_slice(&scale);
+            for (i, slot) in q8_bytes[off + 2..off + BYTES_Q8_0].iter_mut().enumerate() {
+                *slot = (((r.wrapping_mul(13) ^ b.wrapping_mul(7) ^ i.wrapping_mul(5)) & 0x7F)
+                    as i8) as u8;
+            }
+        }
+    }
+    let q8_x = &x[..Q8_COLS];
+    let q8_region = vk.upload_weight_region(&q8_bytes)?;
+    let mut q8_vk_out = vec![0.0f32; Q8_ROWS];
+    for _ in 0..2 {
+        vk.matvec_quant_multi_token(
+            GgmlType::Q8_0,
+            &q8_region,
+            0,
+            Q8_ROWS,
+            Q8_COLS,
+            1,
+            q8_x,
+            &mut q8_vk_out,
+        )?;
+    }
+    let t_q8_vk = std::time::Instant::now();
+    for _ in 0..4 {
+        vk.matvec_quant_multi_token(
+            GgmlType::Q8_0,
+            &q8_region,
+            0,
+            Q8_ROWS,
+            Q8_COLS,
+            1,
+            q8_x,
+            &mut q8_vk_out,
+        )?;
+    }
+    let q8_vk_us = t_q8_vk.elapsed().as_secs_f64() * 1_000_000.0 / 4.0;
+    let q8_cpu_us = bench_cpu_matvec_persistent_us(
+        GgmlType::Q8_0,
+        &q8_bytes,
+        Q8_ROW_BYTES,
+        Q8_ROWS,
+        q8_x,
+        threads,
+        isa,
+    )?;
+    debug!(
+        device = device_name,
+        q8_vk_us,
+        q8_cpu_us,
+        cpu_isa = ?isa,
+        threads,
+        "Measured 2048x640 Q8_0 T=1 decode: Vulkan vs persistent P-core CPU-SIMD"
+    );
+    if q8_vk_us * MIN_VULKAN_AUTO_SPEEDUP > q8_cpu_us {
+        bail!(
+            "Vulkan auto-skip on {device_name}: measured 2048x640 Q8_0 T=1 decode {:.0}us vs CPU-SIMD ({threads}P) {:.0}us ({:.2}x speedup < {:.2}x auto margin — use --device vulkan to force)",
+            q8_vk_us,
+            q8_cpu_us,
+            q8_cpu_us / q8_vk_us.max(1.0),
+            MIN_VULKAN_AUTO_SPEEDUP,
+        );
+    }
+
+    // 3. Probe lm_head-shaped Q4_0 (16384x640): on Gemma 3 270M (262k vocab), `output_weight`
+    //    is a single massive Q4_0 matvec (> 16M ops) whose uncached host logit readback
+    //    stalled Adreno 740 (Galaxy S23) & PowerVR (Pixel 10) at 60-130 ms/tok when CPU
+    //    NEON/i8mm finishes the entire token in 10-15 ms.
+    const LM_ROWS: usize = 16_384;
+    const LM_COLS: usize = 640;
+    const LM_ROW_BYTES: usize = (LM_COLS / 32) * BYTES_Q4_0;
+    let mut lm_bytes = vec![0u8; LM_ROWS * LM_ROW_BYTES];
+    for r in 0..LM_ROWS {
+        for b in 0..(LM_COLS / 32) {
+            let off = r * LM_ROW_BYTES + b * BYTES_Q4_0;
+            lm_bytes[off..off + 2].copy_from_slice(&scale);
+            for (i, slot) in lm_bytes[off + 2..off + BYTES_Q4_0].iter_mut().enumerate() {
+                *slot =
+                    ((r.wrapping_mul(19) ^ b.wrapping_mul(11) ^ i.wrapping_mul(7)) & 0xFF) as u8;
+            }
+        }
+    }
+    let lm_region = vk.upload_weight_region(&lm_bytes)?;
+    let mut lm_vk_out = vec![0.0f32; LM_ROWS];
+    for _ in 0..2 {
+        vk.matvec_quant_multi_token(
+            GgmlType::Q4_0,
+            &lm_region,
+            0,
+            LM_ROWS,
+            LM_COLS,
+            1,
+            q8_x,
+            &mut lm_vk_out,
+        )?;
+    }
+    let t_lm_vk = std::time::Instant::now();
+    for _ in 0..4 {
+        vk.matvec_quant_multi_token(
+            GgmlType::Q4_0,
+            &lm_region,
+            0,
+            LM_ROWS,
+            LM_COLS,
+            1,
+            q8_x,
+            &mut lm_vk_out,
+        )?;
+    }
+    let lm_vk_us = t_lm_vk.elapsed().as_secs_f64() * 1_000_000.0 / 4.0;
+    let lm_cpu_us = bench_cpu_matvec_persistent_us(
+        GgmlType::Q4_0,
+        &lm_bytes,
+        LM_ROW_BYTES,
+        LM_ROWS,
+        q8_x,
+        threads,
+        isa,
+    )?;
+    debug!(
+        device = device_name,
+        lm_vk_us,
+        lm_cpu_us,
+        cpu_isa = ?isa,
+        threads,
+        "Measured 16384x640 Q4_0 lm_head decode: Vulkan vs persistent P-core CPU-SIMD"
+    );
+    if lm_vk_us * MIN_VULKAN_AUTO_SPEEDUP > lm_cpu_us {
+        bail!(
+            "Vulkan auto-skip on {device_name}: measured 16384x640 Q4_0 lm_head {:.0}us vs CPU-SIMD ({threads}P) {:.0}us ({:.2}x speedup < {:.2}x auto margin — use --device vulkan to force)",
+            lm_vk_us,
+            lm_cpu_us,
+            lm_cpu_us / lm_vk_us.max(1.0),
             MIN_VULKAN_AUTO_SPEEDUP,
         );
     }

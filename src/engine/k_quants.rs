@@ -18863,6 +18863,7 @@ impl BatchMatvecPool {
             let spawn_res = thread::Builder::new()
                 .name(format!("selfware-kquant-w{worker_idx}"))
                 .spawn(move || {
+                    super::quant_kernels::pin_current_thread_to_mobile_pcores();
                     let mut seen_gen = current_gen;
                     loop {
                         // Phase 1+2: Adaptive bounded lock-free spin.

@@ -56,6 +56,7 @@ targets:
         NSSpeechRecognitionUsageDescription: "Selfware Substrate runs Apple on-device speech recognition locally without sending audio to cloud servers."
         NSLocalNetworkUsageDescription: "Selfware Substrate optionally discovers and pairs with your own local RFC-1918 Selfware desktop node over private mTLS when Private LAN Pairing is explicitly enabled."
         NSFaceIDUsageDescription: "Selfware Substrate uses Face ID locally via Secure Enclave to gate sensitive encrypted micro-apps and zero-trust hardware peripheral grants."
+        NSCameraUsageDescription: "Selfware Substrate uses the camera strictly on-device for local QR pairing, document OCR, and air-gapped recovery shard scanning with zero cloud egress."
     settings:
       base:
         PRODUCT_NAME: SelfwareSubstrate

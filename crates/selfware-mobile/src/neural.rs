@@ -40,7 +40,7 @@ use crate::privacy::{
 use crate::voice_router::{
     build_promptless_v4_router_prompt_with_ux_vision, classify_device_group_id,
     extract_first_json_object, is_zero_tool_safety_abstention, mobile_kv_precision_label,
-    parse_functiongemma_any_call, plan_mobile_runtime, recommend_mobile_builder_kv_precision,
+    parse_functiongemma_call_chain, plan_mobile_runtime, recommend_mobile_builder_kv_precision,
     route_voice_intent_deterministic_with_active, MobileDeviceProfile, MobileToolName,
     ParsedFunctionGemmaCall, RoutedSubstrateCommand, RoutedVoiceCommand, ThermalState,
     UxContextSnapshot, VisionContextDigest, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT,
@@ -97,6 +97,12 @@ const ROUTER_MAX_CONTEXT: usize = 4_096;
 /// (typically 18–35 tokens), so 192 tokens provides ample headroom for verbose multi-field
 /// `create_micro_app` / `run_micro_app_action` payloads without adding latency.
 pub const ROUTER_MAX_TOKENS: usize = 192;
+
+/// Maximum completion token budget for a Promptless v4.4+ bounded multi-step chain (2–3 calls).
+pub const ROUTER_CHAIN_MAX_TOKENS: usize = 256;
+
+/// Hard upper bound on sequential tool calls permitted in a single voice utterance.
+pub const MAX_CHAIN_STEPS: usize = 3;
 
 /// KV-cache precision for the Tier 1 FunctionGemma 270M IT router (`n_head_kv = 1`).
 ///
@@ -525,9 +531,13 @@ pub struct NeuralRouteOutcome {
     /// or `substrate_command` is populated).
     pub command: RoutedVoiceCommand,
     /// Optional Promptless v4 substrate command when FunctionGemma routed to one of the
-    /// 8 substrate / inference / coding / HAL functions.
+    /// substrate / inference / coding / HAL / PQ / clarification functions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub substrate_command: Option<RoutedSubstrateCommand>,
+    /// Bounded 1..=3 sequential parsed tool calls emitted by Promptless v4.4+ routers
+    /// (empty for single-call legacy/fallback routes or zero-tool safety abstentions).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chained_calls: Vec<ParsedFunctionGemmaCall>,
     /// When an unprimed fine-tuned FunctionGemma model intentionally abstained from calling
     /// any tool (zero-tool safety refusal on prompt injection or `layout_lock` clinical
     /// mutation), holds the model's refusal message.
@@ -733,17 +743,29 @@ impl MobileNeuralRuntime {
     /// (`SELFWARE-V4-PROMPTLESS-*`) that takes ~41-token zero-schema prompts.
     pub fn is_promptless_v4_router(&self) -> bool {
         self.router_quant_format.as_deref().is_some_and(|q| {
-            q.starts_with("SELFWARE-V4-PROMPTLESS") || q.starts_with("SELFWARE-V4_")
+            q.starts_with("SELFWARE-V4-PROMPTLESS")
+                || q.starts_with("SELFWARE-V4_")
+                || q.starts_with("SELFWARE-V5")
         })
     }
 
-    /// Returns `true` when the active router is a fine-tuned Selfware FunctionGemma
-    /// model (`SELFWARE-V3-*` or `SELFWARE-V4-*`) that MUST NOT be forced with `FG_PRIME`
-    /// so zero-tool safety abstention works natively on-device.
-    pub fn is_finetuned_selfware_router(&self) -> bool {
+    /// Returns `true` when the active router supports v4.4+ bounded multi-step
+    /// tool chaining (2–3 sequential calls inside `ROUTER_CHAIN_MAX_TOKENS = 256`).
+    pub fn is_promptless_v4_4_chain_router(&self) -> bool {
         self.router_quant_format
             .as_deref()
-            .is_some_and(|q| q.starts_with("SELFWARE-V3") || q.starts_with("SELFWARE-V4"))
+            .is_some_and(|q| q.starts_with("SELFWARE-V4_4") || q.starts_with("SELFWARE-V5"))
+    }
+
+    /// Returns `true` when the active router is a fine-tuned Selfware FunctionGemma
+    /// model (`SELFWARE-V3-*`, `SELFWARE-V4-*`, or `SELFWARE-V5-*`) that MUST NOT
+    /// be forced with `FG_PRIME` so zero-tool safety abstention works natively on-device.
+    pub fn is_finetuned_selfware_router(&self) -> bool {
+        self.router_quant_format.as_deref().is_some_and(|q| {
+            q.starts_with("SELFWARE-V3")
+                || q.starts_with("SELFWARE-V4")
+                || q.starts_with("SELFWARE-V5")
+        })
     }
 
     /// Return the active router prompt protocol label (`promptless_v4`,
@@ -1110,6 +1132,7 @@ impl MobileNeuralRuntime {
         }
 
         let is_promptless_v4 = self.is_promptless_v4_router();
+        let is_v44_chain = self.is_promptless_v4_4_chain_router();
         // Only force `FG_PRIME` (`<start_function_call>call:`) on un-finetuned base models.
         // Fine-tuned Selfware v3 / Promptless v4 routers MUST run unprimed so they can
         // natively emit zero-tool safety abstentions on `<UNTRUSTED_SOCIAL_FEED>` /
@@ -1170,18 +1193,35 @@ impl MobileNeuralRuntime {
             }
         }
 
+        let router_max_tokens = if is_v44_chain {
+            ROUTER_CHAIN_MAX_TOKENS
+        } else {
+            ROUTER_MAX_TOKENS
+        };
         let mut streamed = String::new();
         let mut on_piece = |piece: &str| -> bool {
             streamed.push_str(piece);
-            !streamed.contains("<end_function_call>")
-                && !streamed.contains("<end_of_turn>")
-                && !streamed.contains("<eos>")
+            if streamed.contains("<end_of_turn>") || streamed.contains("<eos>") {
+                return false;
+            }
+            if is_v44_chain {
+                let end_calls = streamed.matches("<end_function_call>").count();
+                if end_calls >= MAX_CHAIN_STEPS {
+                    return false;
+                }
+                if end_calls >= 1 && streamed.contains("call:ask_clarification{") {
+                    return false;
+                }
+                true
+            } else {
+                !streamed.contains("<end_function_call>")
+            }
         };
 
         let gen_res = NativeCausalModel::generate_streaming_with_prefix_reuse(
             engine,
             &prompt,
-            ROUTER_MAX_TOKENS,
+            router_max_tokens,
             0.0,
             40,
             0.95,
@@ -1250,6 +1290,7 @@ impl MobileNeuralRuntime {
                         transcript: trimmed.to_string(),
                     },
                     substrate_command: None,
+                    chained_calls: Vec::new(),
                     abstained_reason: Some(refusal_reply),
                     raw_output: Some(full_output),
                     telemetry,
@@ -1257,8 +1298,17 @@ impl MobileNeuralRuntime {
             }
         }
 
-        match parse_functiongemma_any_call(&full_output, trimmed) {
-            Ok(ParsedFunctionGemmaCall::Substrate(sub_cmd)) => {
+        let parsed_chain = parse_functiongemma_call_chain(
+            &full_output,
+            trimmed,
+            if is_v44_chain { MAX_CHAIN_STEPS } else { 1 },
+        );
+        match parsed_chain {
+            Ok(chain) if matches!(chain.first(), Some(ParsedFunctionGemmaCall::Substrate(_))) => {
+                let sub_cmd = match chain.first().cloned().unwrap() {
+                    ParsedFunctionGemmaCall::Substrate(s) => s,
+                    _ => unreachable!(),
+                };
                 let telemetry = NeuralTelemetry {
                     inference_mode: InferenceMode::NeuralLive,
                     model_id: model_label,
@@ -1287,12 +1337,17 @@ impl MobileNeuralRuntime {
                         transcript: trimmed.to_string(),
                     },
                     substrate_command: Some(sub_cmd),
+                    chained_calls: chain,
                     abstained_reason: None,
                     raw_output: Some(full_output),
                     telemetry,
                 })
             }
-            Ok(ParsedFunctionGemmaCall::Core(mut cmd)) => {
+            Ok(chain) => {
+                let mut cmd = match chain.first().cloned().unwrap() {
+                    ParsedFunctionGemmaCall::Core(c) => c,
+                    _ => unreachable!(),
+                };
                 // Guard against small-model hallucination of `pair_lan_node` without LAN/URL
                 // intent or incomplete `run_micro_app_action` missing required `action_id`.
                 let invalid_reason = if cmd.tool == MobileToolName::PairLanNode
@@ -1371,6 +1426,7 @@ impl MobileNeuralRuntime {
                 Ok(NeuralRouteOutcome {
                     command: cmd,
                     substrate_command: None,
+                    chained_calls: chain,
                     abstained_reason: None,
                     raw_output: Some(full_output),
                     telemetry,
@@ -2178,6 +2234,7 @@ fn deterministic_route_fallback(
     NeuralRouteOutcome {
         command,
         substrate_command: None,
+        chained_calls: Vec::new(),
         abstained_reason: None,
         raw_output: None,
         telemetry,

@@ -167,7 +167,7 @@ fn contains_any_word(lower: &str, needles: &[&str]) -> bool {
         } else {
             lower
                 .split(|c: char| {
-                    !c.is_ascii_alphanumeric() && c != '%' && c != '$' && c != '€' && c != '£'
+                    !c.is_alphanumeric() && c != '%' && c != '$' && c != '€' && c != '£'
                 })
                 .any(|tok| tok == *needle)
         }

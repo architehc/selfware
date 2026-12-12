@@ -1293,6 +1293,7 @@ impl PeripheralPolicyEngine {
             }
             PeripheralCommand::ProbeInventory
             | PeripheralCommand::ReadImu { .. }
+            | PeripheralCommand::ReadBarometer
             | PeripheralCommand::CameraLocalCapture { .. }
             | PeripheralCommand::CameraTorch { .. }
             | PeripheralCommand::ReadLocalGnss { .. }
@@ -1675,6 +1676,10 @@ pub enum PeripheralCommand {
         /// Desired accuracy tier.
         accuracy: GnssAccuracy,
     },
+    /// Read local barometric pressure (`hPa`) and relative altitude via the
+    /// dedicated `EnvironmentSensors` interface (so environment sensor toggles
+    /// govern barometer reads independently of `ImuMotion`).
+    ReadBarometer,
     /// Read local battery, thermal, memory, and storage telemetry.
     ReadSystemTelemetry,
 }
@@ -1688,6 +1693,7 @@ impl PeripheralCommand {
             }
             Self::TriggerHaptic { .. } => PeripheralInterface::Haptics,
             Self::ReadImu { .. } => PeripheralInterface::ImuMotion,
+            Self::ReadBarometer => PeripheralInterface::EnvironmentSensors,
             Self::BleScan { .. }
             | Self::BleReadCharacteristic { .. }
             | Self::BleWriteCharacteristic { .. } => PeripheralInterface::BleGatt,

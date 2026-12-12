@@ -43,8 +43,8 @@ use super::gguf_preflight::GgmlType;
 use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{
-    dequantize_row, matvec_batch_q8_0, matvec_batch_q8_0_with_acts, matvec_rows_q8_0,
-    uses_q8_0_activation, Q8_0Activation,
+    dequantize_row, matvec_batch_q8_0_with_acts, matvec_rows_q8_0, uses_q8_0_activation,
+    Q8_0Activation,
 };
 use super::kv_cache::{
     measured_available_ram_mb_for_auto_kv, resolve_auto_kv_plan_with_provenance, KvCache,
@@ -449,8 +449,14 @@ struct Gemma3LayerWeights {
 // ============================================================================
 
 const POOL_FAST_SPIN_ITERS: u32 = 1_024;
+#[cfg(target_os = "android")]
+const POOL_SPIN_BUDGET_MICROS: u64 = 250;
+#[cfg(not(target_os = "android"))]
 const POOL_SPIN_BUDGET_MICROS: u64 = 60;
 const MAIN_WAIT_FAST_SPIN_ITERS: u32 = 2_048;
+#[cfg(target_os = "android")]
+const MAIN_WAIT_SPIN_BUDGET_MICROS: u64 = 250;
+#[cfg(not(target_os = "android"))]
 const MAIN_WAIT_SPIN_BUDGET_MICROS: u64 = 60;
 const CONTENDED_SPIN_ITERS: u32 = 256;
 const CONTENDED_BACKOFF_DISPATCHES: u32 = 64;
@@ -695,6 +701,7 @@ impl MatvecPool {
             let handle = thread::Builder::new()
                 .name(format!("selfware-gemma3-w{worker_idx}"))
                 .spawn(move || {
+                    super::quant_kernels::pin_current_thread_to_mobile_pcores();
                     let mut seen_gen = 0u64;
                     loop {
                         let contended = s.contended_countdown.load(Ordering::Relaxed) > 0;
@@ -1134,6 +1141,17 @@ impl PrefillBatchScratch {
 /// GEGLU FFN (`3.93M` ops) and 170 MiB `output_weight` LM head (`167.8M` ops)
 /// — plus all projections on 1B–27B Gemma 3 — onto GPU compute.
 const DEFAULT_METAL_MIN_BATCH_OPS: usize = 2_000_000;
+
+/// Minimum matvec op count before dispatching a per-op synchronous Vulkan
+/// projection (without single-command-buffer decode) instead of CPU SIMD.
+///
+/// On 270M models (`Q8L-EMBQ4`), per-layer GEGLU FFN (`3.93M` ops) crossing
+/// the 2M Metal threshold caused 37 blocking `vkQueueSubmit + vkWaitForFences`
+/// stalls per token on PowerVR / Mali / Adreno 740 (`115–217 s` E2E vs
+/// `13–20 s` on CPU SIMD). Raising the non-single-CB Vulkan floor to `16M` ops
+/// eliminates per-layer FFN fence ping-pong while preserving desktop/large-model
+/// Vulkan offload.
+const DEFAULT_VULKAN_MIN_BATCH_OPS: usize = 16_000_000;
 
 /// Reusable shared-memory activation staging buffers for Apple Metal GPU
 /// execution (single-token decode and multi-token batched prompt prefill).
@@ -1782,12 +1800,13 @@ fn cpu_matvec_batch_with_acts(
         {
             *dst = chunk;
         }
-        return matvec_batch_q8_0(
+        return matvec_batch_q8_0_with_acts(
             mat.qtype,
             w,
             mat.out_rows,
             mat.in_cols,
             &xs[..batch_size],
+            acts_q8,
             &mut outs[..batch_size],
             isa,
             num_threads,
@@ -3414,6 +3433,13 @@ impl NativeGemma3Engine {
         // while `gguf` is still live.
         let gpu = unsafe {
             GpuComputeExecutor::try_open_for_weights(device_pref, gguf.raw_bytes(), gguf.is_mmap())?
+        };
+        let gpu_min_batch_ops = if gpu.as_ref().is_some_and(|exec| exec.as_metal().is_none())
+            && gpu_min_batch_ops == DEFAULT_METAL_MIN_BATCH_OPS
+        {
+            DEFAULT_VULKAN_MIN_BATCH_OPS
+        } else {
+            gpu_min_batch_ops
         };
 
         // Pre-compute whether at least ONE loaded projection actually passes

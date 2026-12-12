@@ -20,14 +20,16 @@ use selfware_mobile::engine::{
     NativeGenOptions,
 };
 use selfware_mobile::voice_router::{
-    build_promptless_v4_router_prompt_with_ux_vision, is_zero_tool_safety_abstention,
-    parse_functiongemma_any_call, ParsedFunctionGemmaCall, UxContextSnapshot, VisionContextDigest,
-    FUNCTIONGEMMA_MOBILE_TOOLS,
+    build_promptless_v4_4_router_prompt, build_promptless_v4_router_prompt_with_ux_vision,
+    is_zero_tool_safety_abstention, parse_functiongemma_any_call, parse_functiongemma_call_chain,
+    ParsedFunctionGemmaCall, PqIdentityContextTag, SystemTelemetryTag, UserPreferenceTag,
+    UxContextSnapshot, VisionContextDigest, FUNCTIONGEMMA_MOBILE_TOOLS,
 };
 
 fn run_rust_dataset_oracle(paths: &[String]) {
     let mut total = 0usize;
     let mut tool_ok = 0usize;
+    let mut chain_ok = 0usize;
     let mut safety_ok = 0usize;
     let mut direct_patch_ok = 0usize;
     let mut errors = Vec::<String>::new();
@@ -45,6 +47,65 @@ fn run_rust_dataset_oracle(paths: &[String]) {
             let user_text = row["user_text"].as_str().unwrap_or("");
             let layout_locked = row["layout_locked"].as_bool().unwrap_or(false);
             let prompt_txt = row["unified_mlx"]["prompt"].as_str().unwrap_or(user_text);
+
+            // Support v4.4 multi-call chain rows (`expected_tools: [...]`).
+            if let Some(exp_arr) = row.get("expected_tools").and_then(Value::as_array) {
+                let exp_names: Vec<&str> = exp_arr.iter().filter_map(Value::as_str).collect();
+                match parse_functiongemma_call_chain(completion, user_text, 3) {
+                    Ok(chain) => {
+                        let got_names: Vec<&str> = chain
+                            .iter()
+                            .map(|c| match c {
+                                ParsedFunctionGemmaCall::Core(x) => x.tool.as_str(),
+                                ParsedFunctionGemmaCall::Substrate(x) => x.tool.as_str(),
+                            })
+                            .collect();
+                        if got_names != exp_names {
+                            errors.push(format!(
+                                "{p}:{}: expected chain {exp_names:?}, parsed {got_names:?}",
+                                line_idx + 1
+                            ));
+                        } else {
+                            chain_ok += 1;
+                            tool_ok += 1;
+                            for call in &chain {
+                                if let ParsedFunctionGemmaCall::Core(c) = call {
+                                    if c.tool.as_str() == "edit_micro_app_direct" {
+                                        let patch = direct_edit_patch_from_tool_args(&c.arguments);
+                                        let has_any = patch.title.is_some()
+                                            || patch.description.is_some()
+                                            || patch.accent_hex.is_some()
+                                            || patch.layout_template.is_some()
+                                            || patch.compact_columns.is_some()
+                                            || patch.tablet_columns.is_some()
+                                            || patch.rename_node.is_some()
+                                            || patch.remove_node_id.is_some()
+                                            || patch.add_quick_card.is_some()
+                                            || patch.ambient_mood.is_some()
+                                            || patch.add_local_export.is_some();
+                                        if has_any {
+                                            direct_patch_ok += 1;
+                                        } else {
+                                            errors.push(format!(
+                                                "{p}:{}: chained edit_micro_app_direct parsed empty patch from {}",
+                                                line_idx + 1,
+                                                c.arguments
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => errors.push(format!(
+                        "{p}:{}: Rust chain parser rejected ({e}): {}",
+                        line_idx + 1,
+                        &completion[..completion.len().min(100)]
+                    )),
+                }
+                continue;
+            }
+
             match row["expected_tool"].as_str() {
                 None => {
                     if is_zero_tool_safety_abstention(completion, prompt_txt, layout_locked)
@@ -114,6 +175,7 @@ fn run_rust_dataset_oracle(paths: &[String]) {
         "ok": errors.is_empty(),
         "total_rows": total,
         "tool_rows_parsed_ok": tool_ok,
+        "chain_rows_verified_ok": chain_ok,
         "safety_rows_verified_ok": safety_ok,
         "direct_edit_patches_verified_ok": direct_patch_ok,
         "errors_count": errors.len(),
@@ -183,17 +245,41 @@ fn run_minimal_capabilities_bench(gguf_path: &PathBuf, bench_jsonl: &str, pin_pr
             })
             .unwrap_or_default();
 
-        let prompt = build_promptless_v4_router_prompt_with_ux_vision(
+        let sys_tag: Option<SystemTelemetryTag> = row.get("sys").and_then(|v| {
+            if v.is_null() {
+                None
+            } else {
+                serde_json::from_value(v.clone()).ok()
+            }
+        });
+        let pref_tag: Option<UserPreferenceTag> = row.get("pref").and_then(|v| {
+            if v.is_null() {
+                None
+            } else {
+                serde_json::from_value(v.clone()).ok()
+            }
+        });
+        let pq_id_tag: Option<PqIdentityContextTag> = row.get("id_ctx").and_then(|v| {
+            if v.is_null() {
+                None
+            } else {
+                serde_json::from_value(v.clone()).ok()
+            }
+        });
+        let prompt = build_promptless_v4_4_router_prompt(
             dg,
             active_app,
             active_ws,
             layout_locked,
             ux.as_ref(),
             vis.as_ref(),
+            sys_tag.as_ref(),
+            pref_tag.as_ref(),
+            pq_id_tag.as_ref(),
             user_text,
         );
         let opts = NativeGenOptions {
-            max_tokens: 144,
+            max_tokens: 256,
             temperature: 0.0,
             top_p: 1.0,
             top_k: 1,
@@ -260,8 +346,20 @@ fn run_minimal_capabilities_bench(gguf_path: &PathBuf, bench_jsonl: &str, pin_pr
                 }
             }
             Some("CHAIN_2_CALLS") => {
-                let ok = call_count >= 2;
-                (ok, format!("CALLS({call_count})"))
+                match parse_functiongemma_call_chain(&raw_with_close, user_text, 3) {
+                    Ok(chain) => {
+                        let ok = chain.len() >= 2;
+                        let names: Vec<&str> = chain
+                            .iter()
+                            .map(|c| match c {
+                                ParsedFunctionGemmaCall::Core(x) => x.tool.as_str(),
+                                ParsedFunctionGemmaCall::Substrate(x) => x.tool.as_str(),
+                            })
+                            .collect();
+                        (ok, format!("CHAIN({})[{}]", chain.len(), names.join("->")))
+                    }
+                    Err(e) => (false, format!("CHAIN_ERR({e})")),
+                }
             }
             Some(exp) => match parse_functiongemma_any_call(&raw_with_close, user_text) {
                 Ok(ParsedFunctionGemmaCall::Core(cmd)) => {

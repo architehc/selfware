@@ -1463,7 +1463,9 @@ fn detect_pq_or_nostr_recovery_key(_cleaned: &str, lower: &str) -> bool {
         c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']')
     }) {
         let t = tok.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
-        if t.starts_with("swpq1") && t.len() >= 24 {
+        if (t.starts_with("swpq1") || t.starts_with("swpqs1") || t.starts_with("swpqsk1"))
+            && t.len() >= 24
+        {
             return true;
         }
         if t.starts_with("nsec1") && t.len() >= 32 {
@@ -1475,7 +1477,11 @@ fn detect_pq_or_nostr_recovery_key(_cleaned: &str, lower: &str) -> bool {
             return true;
         }
     }
-    lower.contains("swpq1:") || lower.contains("pq recovery key")
+    lower.contains("swpq1:")
+        || lower.contains("swpqs1:")
+        || lower.contains("swpqsk1:")
+        || lower.contains("pq recovery key")
+        || lower.contains("shamir share")
 }
 
 fn detect_private_key(cleaned: &str, lower: &str) -> bool {

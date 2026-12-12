@@ -3655,6 +3655,161 @@ fn detect_apple_pcore_count() -> Option<usize> {
     }
 }
 
+/// Pure, host-testable Android big.LITTLE and All-Big-Core P-core CPU ID
+/// selector combining sysfs capacities/frequencies with `/proc/cpuinfo`
+/// `CPU implementer` and `CPU part` identification.
+///
+/// Unlike [`parse_android_pcore_count_with_cpu_parts`], this preserves the
+/// exact kernel CPU indices so Android worker pools can pin threads via
+/// `sched_setaffinity` to Performance/Big cores and prevent EAS migration onto
+/// slow `Cortex-A510`/`Cortex-A520` Little cores during parallel matvec tiles.
+pub fn parse_android_pcore_cpu_ids_with_cpu_parts(
+    cpu_capacities: &[(usize, u32)],
+    proc_cpuinfo: Option<&str>,
+    thermal: crate::engine::hardware_probe::MobileThermalLevel,
+) -> Vec<usize> {
+    let cpu_parts = proc_cpuinfo
+        .map(parse_proc_cpuinfo_parts)
+        .unwrap_or_default();
+    let mut selected: Vec<(usize, u32)> = Vec::new();
+    if cpu_capacities.is_empty() {
+        let mut non_little: Vec<usize> = cpu_parts
+            .iter()
+            .filter(|&&(_, imp, part)| !is_known_arm_little_core(imp, part))
+            .map(|&(id, _, _)| id)
+            .collect();
+        if non_little.is_empty() {
+            non_little = cpu_parts.iter().map(|&(id, _, _)| id).collect();
+        }
+        non_little.sort_unstable();
+        non_little.dedup();
+        let cap = apply_mobile_thermal_thread_cap(non_little.len().max(1), thermal);
+        if non_little.len() > cap {
+            // Prefer highest-numbered CPU IDs (Android SoCs place Prime/Big cores at top indices).
+            let start = non_little.len() - cap;
+            return non_little[start..].to_vec();
+        }
+        return non_little;
+    }
+
+    let parts_by_cpu: std::collections::HashMap<usize, (u32, u32)> = cpu_parts
+        .iter()
+        .map(|&(cpu_id, imp, part)| (cpu_id, (imp, part)))
+        .collect();
+
+    for &(cpu_id, cap) in cpu_capacities {
+        match parts_by_cpu.get(&cpu_id) {
+            Some(&(imp, part)) if is_known_arm_little_core(imp, part) => {}
+            _ => selected.push((cpu_id, cap)),
+        }
+    }
+    if selected.is_empty() {
+        selected.extend_from_slice(cpu_capacities);
+    }
+
+    // Preserve exact Tensor G6 3-cluster slowest-core exclusion (matching pcore_count).
+    let has_dimensity_9500_c1_premium = parts_by_cpu
+        .values()
+        .any(|&(imp, part)| imp == ARM_CPU_IMPLEMENTER && part == 0xd90);
+    let has_tensor_g6_c1 = !has_dimensity_9500_c1_premium
+        && selected.iter().any(|&(cpu_id, _)| {
+            parts_by_cpu
+                .get(&cpu_id)
+                .is_some_and(|&(imp, part)| is_tensor_g6_arm_c1_core(imp, part))
+        });
+    if has_tensor_g6_c1 {
+        let mut distinct_caps: Vec<u32> = selected.iter().map(|&(_, cap)| cap).collect();
+        distinct_caps.sort_unstable();
+        distinct_caps.dedup();
+        if distinct_caps.len() >= 3 {
+            let min_cap = distinct_caps[0];
+            selected.retain(|&(_, cap)| cap > min_cap);
+        }
+    }
+
+    // If any remaining cores are unknown parts, keep only >= 60% of peak capacity.
+    let all_known_big = !selected.is_empty()
+        && selected.iter().all(|&(cpu_id, _)| {
+            parts_by_cpu
+                .get(&cpu_id)
+                .is_some_and(|&(imp, part)| is_known_mobile_big_core(imp, part))
+        });
+    if !all_known_big {
+        if let Some(max_cap) = selected.iter().map(|&(_, c)| c).max() {
+            let threshold = (max_cap as u64 * 60).div_ceil(100) as u32;
+            let filtered: Vec<(usize, u32)> = selected
+                .iter()
+                .copied()
+                .filter(|&(_, c)| c >= threshold)
+                .collect();
+            if !filtered.is_empty() {
+                selected = filtered;
+            }
+        }
+    }
+
+    // Order by highest capacity first (then highest CPU ID) before applying thermal cap.
+    selected.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let max_threads = apply_mobile_thermal_thread_cap(selected.len().max(1), thermal);
+    selected.truncate(max_threads);
+    let mut ids: Vec<usize> = selected.into_iter().map(|(id, _)| id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Detect the exact Performance/Big CPU IDs on Android for `sched_setaffinity`
+/// worker thread pinning (returns empty on non-Android platforms).
+pub fn detect_mobile_pcore_cpu_ids(
+    thermal: crate::engine::hardware_probe::MobileThermalLevel,
+) -> Vec<usize> {
+    #[cfg(target_os = "android")]
+    {
+        let caps = read_cpu_capacities_from_sysfs(std::path::Path::new("/sys/devices/system/cpu"));
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok();
+        parse_android_pcore_cpu_ids_with_cpu_parts(&caps, cpuinfo.as_deref(), thermal)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = thermal;
+        Vec::new()
+    }
+}
+
+/// Best-effort pin the calling worker thread to Android Performance/Big cores
+/// via `sched_setaffinity(0, ...)` so parallel `Q8_0`/`Q4_0` matvec tiles never
+/// stall behind `Cortex-A510`/`Cortex-A520` Little cores after waking from
+/// `Condvar`. Safe no-op on non-Android platforms or if affinity is restricted.
+pub fn pin_current_thread_to_mobile_pcores() {
+    #[cfg(target_os = "android")]
+    {
+        static PCORE_IDS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+        let ids = PCORE_IDS.get_or_init(|| {
+            detect_mobile_pcore_cpu_ids(crate::engine::hardware_probe::MobileThermalLevel::Nominal)
+        });
+        if ids.is_empty() {
+            return;
+        }
+        // SAFETY: `cpu_set_t` is POD and initialized via `CPU_ZERO`; `CPU_SET`
+        // is only called for `cpu < CPU_SETSIZE`; `sched_setaffinity(0, ...)`
+        // targets only the calling thread.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut set);
+            let mut added = 0usize;
+            for &cpu in ids {
+                if cpu < libc::CPU_SETSIZE as usize {
+                    libc::CPU_SET(cpu, &mut set);
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+            }
+        }
+    }
+}
+
 /// Detect the recommended mobile Performance-core thread count for parallel
 /// quantized matvec execution under the given [`MobileThermalLevel`](crate::engine::hardware_probe::MobileThermalLevel).
 ///

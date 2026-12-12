@@ -20,6 +20,8 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Selfware Substrate uses the camera strictly on-device for local QR pairing, document OCR, and air-gapped recovery shard scanning with zero cloud egress.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Selfware Substrate uses Face ID locally via Secure Enclave to gate sensitive encrypted micro-apps and zero-trust hardware peripheral grants.</string>
 	<key>NSLocalNetworkUsageDescription</key>

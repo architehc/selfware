@@ -8,6 +8,9 @@
     <!-- Local tactile feedback via AndroidPeripheralBridge (VibratorManager / VibrationEffect). -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <!-- Foreground-only optical camera for local QR/NDEF fallback, receipt OCR, and airgapped cold signing (0 B cloud). -->
+    <uses-permission android:name="android.permission.CAMERA" />
+
     <!--
         INTERNET permission is strictly gated in code behind explicit user opt-in for:
           1. Resumable SHA-256 verified GGUF model download in ModelManagerScreen, OR

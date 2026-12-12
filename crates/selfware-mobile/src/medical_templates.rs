@@ -595,6 +595,19 @@ pub fn is_layout_locked_app_id(app_id: &str) -> bool {
     MedicalTemplateId::from_id(app_id).is_some_and(|tid| medical_template_spec(tid).layout_lock)
 }
 
+/// Returns `true` when `app_id` is a persistent clinical vault whose layout,
+/// guardrails, and safety cards MUST NEVER be mutated by vision/OCR input
+/// (extending `is_layout_locked_app_id` to also protect `clinical_lab_vault`,
+/// `cardiometabolic_vault`, and `medgemma_health_timeline`).
+pub fn is_vision_mutation_locked_app_id(app_id: &str) -> bool {
+    let trimmed = app_id.trim();
+    is_layout_locked_app_id(trimmed)
+        || matches!(
+            trimmed,
+            "clinical_lab_vault" | "cardiometabolic_vault" | "medgemma_health_timeline"
+        )
+}
+
 /// Returns `true` when `app_id` belongs to an ephemeral-only Micro-App (such as
 /// `burnable_confidant`) whose state must never be linked into workspace SCM,
 /// written to workspace FS, or restored from immutable commit checkpoints.

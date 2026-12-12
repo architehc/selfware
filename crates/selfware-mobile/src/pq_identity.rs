@@ -856,6 +856,342 @@ pub fn verify_swpq_recovery_key(
     })
 }
 
+/// BIP-350 Bech32m Human-Readable Part for M-of-N Shamir recovery shares (`swpqs1...`).
+pub const SWPQS_SHAMIR_BECH32M_HRP: &str = "swpqs";
+
+/// Hardware-bound biometric confirmation proof required by sensitive PQ recovery
+/// export, wallet signing, or vault shred ceremonies (`AGENTS.md` Rule 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BiometricApprovalProof {
+    /// Single-use 32-hex+ challenge nonce issued by Rust for this exact intent.
+    pub challenge_nonce: String,
+    /// `SHA-256` hex digest binding approval to the exact pending operation/payload.
+    pub intent_sha256: String,
+    /// Hardware root posture (`"secure_enclave"`, `"strongbox"`, `"tee"`, `"seed_vault"`).
+    pub hsm_posture: String,
+    /// Native OS biometric attestation / signature payload (non-empty hex/base64).
+    pub attestation_payload: String,
+    /// Unix timestamp (seconds) when biometric ceremony succeeded.
+    pub verified_at_unix: u64,
+}
+
+impl BiometricApprovalProof {
+    /// Fail-closed structural validation of a native biometric ceremony proof.
+    pub fn validate_for_intent(
+        &self,
+        expected_nonce: &str,
+        expected_intent_sha256: &str,
+        now_unix: u64,
+        max_age_secs: u64,
+    ) -> Result<(), PqIdentityError> {
+        if self.challenge_nonce.trim().len() < 16 || self.challenge_nonce != expected_nonce {
+            return Err(PqIdentityError::InvalidRecoveryKey(
+                "biometric challenge nonce mismatch".to_string(),
+            ));
+        }
+        if self.intent_sha256.trim().len() != 64 || self.intent_sha256 != expected_intent_sha256 {
+            return Err(PqIdentityError::InvalidRecoveryKey(
+                "biometric intent SHA-256 mismatch".to_string(),
+            ));
+        }
+        if self.attestation_payload.trim().len() < 16 {
+            return Err(PqIdentityError::InvalidRecoveryKey(
+                "biometric hardware attestation payload missing".to_string(),
+            ));
+        }
+        if now_unix.saturating_sub(self.verified_at_unix) > max_age_secs {
+            return Err(PqIdentityError::InvalidRecoveryKey(
+                "biometric approval proof expired".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Decoded single M-of-N Shamir share metadata (secret bytes held in [`Zeroizing`]).
+#[derive(Debug, Clone)]
+pub struct DecodedShamirShare {
+    /// Format version (`1`).
+    pub version: u8,
+    /// Minimum shares required to reconstruct `R_pq` (`2..=n`).
+    pub threshold_m: u8,
+    /// Total shares generated (`m..=7`).
+    pub total_n: u8,
+    /// 1-based x-coordinate (`1..=total_n`).
+    pub share_index: u8,
+    /// First 4 bytes of `SHA-256(R_pq)` recovery fingerprint for cross-share consistency.
+    pub root_fp_prefix: [u8; 4],
+    /// 32-byte GF(256) y-evaluations of the secret polynomial.
+    pub share_y: Zeroizing<[u8; 32]>,
+}
+
+/// Output of splitting a 256-bit `R_pq` root into M-of-N `swpqs1...` Bech32m shares.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShamirRecoveryKit {
+    /// Minimum threshold `M`.
+    pub threshold_m: u8,
+    /// Total share count `N`.
+    pub total_n: u8,
+    /// Non-secret recovery fingerprint matching the parent `PqDeviceIdentityPublic`.
+    pub recovery_fingerprint_hex: String,
+    /// Individual Bech32m `swpqs1...` shares (fit in single QR v5-H or NTAG 424 NFC card).
+    pub shares_bech32m: Vec<String>,
+}
+
+#[inline]
+fn gf256_mul(mut a: u8, mut b: u8) -> u8 {
+    // AES / Rijndael GF(2^8) irreducible polynomial x^8 + x^4 + x^3 + x + 1 (0x11B).
+    let mut acc = 0u8;
+    for _ in 0..8 {
+        if (b & 1) != 0 {
+            acc ^= a;
+        }
+        let hi = (a & 0x80) != 0;
+        a <<= 1;
+        if hi {
+            a ^= 0x1b;
+        }
+        b >>= 1;
+    }
+    acc
+}
+
+fn gf256_inv(a: u8) -> u8 {
+    debug_assert!(a != 0, "cannot invert 0 in GF(256)");
+    // Fermat's Little Theorem in GF(2^8): a^254 = a^-1.
+    let mut result = 1u8;
+    let mut base = a;
+    let mut exp = 254u8;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            result = gf256_mul(result, base);
+        }
+        base = gf256_mul(base, base);
+        exp >>= 1;
+    }
+    result
+}
+
+/// Split a 256-bit `R_pq` root into `total_n` (`2..=7`) pure-Rust GF(256) Shamir shares
+/// with reconstruction threshold `threshold_m` (`2..=total_n`), encoded as BIP-350
+/// Bech32m `swpqs1...` strings (`40 B` payload -> ~74 chars, fits in a single QR v5-H).
+pub fn split_swpq_shamir_shares(
+    root: &[u8; 32],
+    threshold_m: u8,
+    total_n: u8,
+) -> Result<ShamirRecoveryKit, PqIdentityError> {
+    if !(2..=7).contains(&total_n) || threshold_m < 2 || threshold_m > total_n {
+        return Err(PqIdentityError::InvalidRecoveryKey(format!(
+            "invalid Shamir M-of-N parameters: {threshold_m}-of-{total_n} (expected 2 <= M <= N <= 7)"
+        )));
+    }
+    if root.iter().all(|&b| b == 0) {
+        return Err(PqIdentityError::WeakOrInvalidRoot);
+    }
+    let identity = PqIdentityMaterial::from_root_bytes(Zeroizing::new(*root))?;
+    let fp_bytes =
+        hex::decode(&identity.public().recovery_fingerprint_hex).unwrap_or_else(|_| vec![0u8; 4]);
+    let mut fp_prefix = [0u8; 4];
+    fp_prefix.copy_from_slice(&fp_bytes[..4]);
+
+    // Generate `threshold_m - 1` random 32-byte polynomial coefficients per byte lane.
+    let mut coeffs: Vec<Zeroizing<[u8; 32]>> = Vec::with_capacity(threshold_m as usize);
+    coeffs.push(Zeroizing::new(*root));
+    for _ in 1..threshold_m {
+        let mut c = Zeroizing::new([0u8; 32]);
+        rand::rng().fill_bytes(&mut *c);
+        coeffs.push(c);
+    }
+
+    let mut shares_bech32m = Vec::with_capacity(total_n as usize);
+    for idx in 1..=total_n {
+        let mut payload = Zeroizing::new([0u8; 40]);
+        payload[0] = 1; // schema v1
+        payload[1] = threshold_m;
+        payload[2] = total_n;
+        payload[3] = idx;
+        payload[4..8].copy_from_slice(&fp_prefix);
+        for lane in 0..32 {
+            // Horner evaluation f(idx) = c_0 + c_1*x + ... + c_{m-1}*x^{m-1} in GF(256).
+            let mut y = 0u8;
+            for coeff in coeffs.iter().rev() {
+                y = gf256_mul(y, idx) ^ coeff[lane];
+            }
+            payload[8 + lane] = y;
+        }
+        let words_5bit = convert_8bit_to_5bit(&*payload);
+        let checksum = bech32m_create_checksum(SWPQS_SHAMIR_BECH32M_HRP, &words_5bit);
+        let mut out =
+            String::with_capacity(SWPQS_SHAMIR_BECH32M_HRP.len() + 1 + words_5bit.len() + 6);
+        out.push_str(SWPQS_SHAMIR_BECH32M_HRP);
+        out.push('1');
+        for w in words_5bit.iter().chain(checksum.iter()) {
+            out.push(BECH32_CHARSET[*w as usize] as char);
+        }
+        shares_bech32m.push(out);
+    }
+
+    Ok(ShamirRecoveryKit {
+        threshold_m,
+        total_n,
+        recovery_fingerprint_hex: identity.public().recovery_fingerprint_hex.clone(),
+        shares_bech32m,
+    })
+}
+
+/// Decode and Bech32m-verify a single `swpqs1...` Shamir recovery share.
+pub fn decode_swpq_shamir_share(encoded: &str) -> Result<DecodedShamirShare, PqIdentityError> {
+    let trimmed = encoded.trim();
+    if trimmed.is_empty() || trimmed.len() > 160 {
+        return Err(PqIdentityError::InvalidRecoveryKey(
+            "unexpected Shamir share length".to_string(),
+        ));
+    }
+    let has_lower = trimmed.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = trimmed.bytes().any(|b| b.is_ascii_uppercase());
+    if has_lower && has_upper {
+        return Err(PqIdentityError::InvalidRecoveryKey(
+            "mixed-case Bech32m Shamir share is invalid".to_string(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let Some((hrp, data_part)) = lower.rsplit_once('1') else {
+        return Err(PqIdentityError::InvalidRecoveryKey(
+            "missing Bech32m '1' separator in Shamir share".to_string(),
+        ));
+    };
+    if hrp != SWPQS_SHAMIR_BECH32M_HRP {
+        return Err(PqIdentityError::InvalidRecoveryKey(format!(
+            "expected HRP '{SWPQS_SHAMIR_BECH32M_HRP}', got '{hrp}'"
+        )));
+    }
+    if data_part.len() < 7 {
+        return Err(PqIdentityError::InvalidRecoveryKey(
+            "Shamir share payload too short".to_string(),
+        ));
+    }
+    let mut values = Vec::with_capacity(data_part.len());
+    for b in data_part.bytes() {
+        let Some(pos) = BECH32_CHARSET.iter().position(|&c| c == b) else {
+            return Err(PqIdentityError::InvalidRecoveryKey(format!(
+                "invalid Bech32m character '{}'",
+                b as char
+            )));
+        };
+        values.push(pos as u8);
+    }
+    if !bech32m_verify_checksum(hrp, &values) {
+        return Err(PqIdentityError::InvalidRecoveryKey(
+            "Shamir share Bech32m checksum failed".to_string(),
+        ));
+    }
+    let raw = Zeroizing::new(convert_5bit_to_8bit(&values[..values.len() - 6])?);
+    if raw.len() != 40 || raw[0] != 1 {
+        return Err(PqIdentityError::InvalidRecoveryKey(format!(
+            "invalid Shamir share payload size/version (len={})",
+            raw.len()
+        )));
+    }
+    let threshold_m = raw[1];
+    let total_n = raw[2];
+    let share_index = raw[3];
+    if !(2..=7).contains(&total_n)
+        || threshold_m < 2
+        || threshold_m > total_n
+        || share_index == 0
+        || share_index > total_n
+    {
+        return Err(PqIdentityError::InvalidRecoveryKey(
+            "invalid Shamir share header parameters".to_string(),
+        ));
+    }
+    let mut root_fp_prefix = [0u8; 4];
+    root_fp_prefix.copy_from_slice(&raw[4..8]);
+    let mut share_y = Zeroizing::new([0u8; 32]);
+    share_y.copy_from_slice(&raw[8..40]);
+    Ok(DecodedShamirShare {
+        version: raw[0],
+        threshold_m,
+        total_n,
+        share_index,
+        root_fp_prefix,
+        share_y,
+    })
+}
+
+/// Reconstruct a 256-bit `R_pq` root from at least `M` valid `swpqs1...` Shamir shares
+/// using Lagrange interpolation at `x = 0` in `GF(256)` and verify fingerprint parity.
+pub fn reconstruct_swpq_from_shamir_shares(
+    encoded_shares: &[&str],
+) -> Result<Zeroizing<[u8; 32]>, PqIdentityError> {
+    if encoded_shares.len() < 2 {
+        return Err(PqIdentityError::InvalidRecoveryKey(
+            "at least 2 Shamir shares are required".to_string(),
+        ));
+    }
+    let mut decoded = Vec::with_capacity(encoded_shares.len());
+    let mut seen_indices = std::collections::BTreeSet::new();
+    for s in encoded_shares {
+        let sh = decode_swpq_shamir_share(s)?;
+        if !seen_indices.insert(sh.share_index) {
+            return Err(PqIdentityError::InvalidRecoveryKey(format!(
+                "duplicate Shamir share index {}",
+                sh.share_index
+            )));
+        }
+        decoded.push(sh);
+    }
+    let m = decoded[0].threshold_m;
+    let n = decoded[0].total_n;
+    let fp = decoded[0].root_fp_prefix;
+    for sh in &decoded[1..] {
+        if sh.threshold_m != m || sh.total_n != n || sh.root_fp_prefix != fp {
+            return Err(PqIdentityError::InvalidRecoveryKey(
+                "Shamir shares belong to different recovery kits or mismatched thresholds"
+                    .to_string(),
+            ));
+        }
+    }
+    if decoded.len() < m as usize {
+        return Err(PqIdentityError::InvalidRecoveryKey(format!(
+            "need at least {m} shares to reconstruct, got {}",
+            decoded.len()
+        )));
+    }
+    let subset = &decoded[..m as usize];
+    let mut root = Zeroizing::new([0u8; 32]);
+    for lane in 0..32 {
+        let mut acc = 0u8;
+        for (i, si) in subset.iter().enumerate() {
+            let xi = si.share_index;
+            let mut num = 1u8;
+            let mut den = 1u8;
+            for (j, sj) in subset.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let xj = sj.share_index;
+                // Lagrange basis at x = 0 in GF(2^8): prod_{j != i} xj / (xj ^ xi).
+                num = gf256_mul(num, xj);
+                den = gf256_mul(den, xj ^ xi);
+            }
+            let lagrange = gf256_mul(num, gf256_inv(den));
+            acc ^= gf256_mul(si.share_y[lane], lagrange);
+        }
+        root[lane] = acc;
+    }
+    // Fail-closed fingerprint check against the 4-byte prefix committed in every share!
+    let identity = PqIdentityMaterial::from_root_bytes(Zeroizing::new(*root))?;
+    let recovered_fp =
+        hex::decode(&identity.public().recovery_fingerprint_hex).unwrap_or_else(|_| vec![0u8; 4]);
+    if recovered_fp.len() < 4 || recovered_fp[..4] != fp {
+        return Err(PqIdentityError::InvalidRecoveryKey(
+            "reconstructed root fingerprint does not match Shamir share prefix".to_string(),
+        ));
+    }
+    Ok(root)
+}
+
 fn bech32_polymod(values: &[u8]) -> u32 {
     const GEN: [u32; 5] = [
         0x3b6a_57b2,

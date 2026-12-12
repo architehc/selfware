@@ -838,7 +838,20 @@ pub unsafe extern "C" fn sw_mobile_voice_command_with_context(
             }));
         }
 
-        // 2. Promptless v4 substrate / inference / coding / HAL function dispatch (`0 B` egress).
+        // 2. Bounded v4.4 multi-step tool chain dispatch (2..=3 calls, atomic per-step guards, 0 B egress).
+        if route_outcome.chained_calls.len() > 1 {
+            return dispatch_chained_voice_calls(
+                &mut state,
+                &route_outcome,
+                transcript,
+                active_app_id,
+                active_ws_id,
+                on_token,
+                user_data,
+            );
+        }
+
+        // 3. Promptless v4 substrate / inference / coding / HAL function dispatch (`0 B` egress).
         if let Some(sub_cmd) = route_outcome.substrate_command.clone() {
             return dispatch_substrate_voice_command(
                 &mut state,
@@ -1158,6 +1171,13 @@ pub unsafe extern "C" fn sw_mobile_voice_command_with_context(
                         if !matches!(k.as_str(), "app_id" | "action_id") {
                             inputs.insert(k.clone(), v.clone());
                         }
+                    }
+                }
+                if let Some(exact_spoken) =
+                    crate::voice_router::parse_spoken_english_decimal(transcript)
+                {
+                    if inputs.contains_key("amount") {
+                        inputs.insert("amount".to_string(), json!(exact_spoken));
                     }
                 }
                 inputs
@@ -5742,9 +5762,48 @@ fn dispatch_substrate_voice_command(
                     .create_workspace(ws_id, Some(summary))
                     .map(|ws| json!({"workspace": ws})),
                 "list_files" => scm.list_files(ws_id).map(|files| json!({"files": files})),
-                "read_file" => scm
-                    .read_utf8_file(ws_id, rel_path)
-                    .map(|(entry, text)| json!({"entry": entry, "content": text.as_str()})),
+                "read_file" => scm.read_utf8_file(ws_id, rel_path).map(|(entry, text)| {
+                    let file_sha256_8: String = entry.sha256.chars().take(8).collect();
+                    let ctx_sha256_8 = WorkspaceScm::compute_line_context_sha256(&text, 1, 5)
+                        .map(|(h, _)| h.chars().take(8).collect::<String>());
+                    json!({
+                        "entry": entry,
+                        "file_sha256_8": file_sha256_8,
+                        "ctx_sha256_8": ctx_sha256_8,
+                        "content": text.as_str(),
+                    })
+                }),
+                "patch_lines" => {
+                    let start_line =
+                        args.get("start_line").and_then(Value::as_u64).unwrap_or(1) as usize;
+                    let end_line = args
+                        .get("end_line")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(start_line as u64) as usize;
+                    let expected_ctx = args
+                        .get("expected_ctx_sha256")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let expected_file = args.get("expected_file_sha256").and_then(Value::as_str);
+                    let replacement = args
+                        .get("replacement")
+                        .or_else(|| args.get("content"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    scm.patch_lines(
+                        ws_id,
+                        rel_path,
+                        start_line,
+                        end_line,
+                        expected_ctx,
+                        expected_file,
+                        replacement,
+                    )
+                    .map(|receipt| json!({"patch": receipt}))
+                }
+                "delete_file" => scm
+                    .delete_file(ws_id, rel_path)
+                    .map(|deleted| json!({"deleted": deleted})),
                 "write_file" => {
                     let _ = scm.create_workspace(ws_id, Some(summary));
                     let body = args
@@ -5790,19 +5849,37 @@ fn dispatch_substrate_voice_command(
                 .unwrap_or("default_workspace");
             let ref_or_msg = args
                 .get("ref_or_message")
+                .or_else(|| args.get("message_or_ref"))
                 .or_else(|| args.get("message"))
                 .or_else(|| args.get("branch"))
                 .and_then(Value::as_str)
                 .unwrap_or("checkpoint");
             let scm = WorkspaceScm::new(&state.vault);
             let op_result = match op {
-                "commit" => scm.commit(ws_id, ref_or_msg).map(|r| json!({"commit": r})),
+                "commit" => {
+                    let pq_id = crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(
+                        &state.vault,
+                    )
+                    .ok()
+                    .map(|(id, _)| id);
+                    let res = match pq_id.as_ref() {
+                        Some(id) => scm.commit_signed(ws_id, ref_or_msg, id),
+                        None => scm.commit(ws_id, ref_or_msg),
+                    };
+                    res.map(|r| json!({"commit": r, "pq_signed": pq_id.is_some()}))
+                }
                 "create_branch" => scm
                     .create_branch(ws_id, ref_or_msg)
                     .map(|ws| json!({"workspace": ws})),
+                "switch_branch" => scm
+                    .switch_branch(ws_id, ref_or_msg)
+                    .map(|out| json!({"branch_switch": out})),
                 "rollback" => scm
                     .rollback(ws_id, ref_or_msg)
                     .map(|out| json!({"rollback": out})),
+                "verify_pq_chain" => scm
+                    .verify_commit_chain(ws_id)
+                    .map(|v| json!({"verification": v})),
                 _ => scm.log(ws_id).map(|entries| json!({"commits": entries})),
             };
             let detail = match op_result {
@@ -5829,6 +5906,7 @@ fn dispatch_substrate_voice_command(
                 .unwrap_or("system_telemetry");
             let action = args
                 .get("action")
+                .or_else(|| args.get("operation"))
                 .and_then(Value::as_str)
                 .unwrap_or("status");
             let fallback_iface = args.get("fallback_interface").and_then(Value::as_str);
@@ -5844,6 +5922,306 @@ fn dispatch_substrate_voice_command(
                 "Checked local hardware bridge '{requested_iface}' ({action}) under zero-trust policy."
             );
             (MascotScreenContext::PrivacyLedger, detail, reply)
+        }
+        SubstrateToolName::AskClarification => {
+            let routed_domain = args
+                .get("domain")
+                .and_then(Value::as_str)
+                .unwrap_or("missing_param");
+            // Fail-closed multilingual destructive confirmation guardrail: even if a
+            // small router classifies an ambiguous destructive utterance (`"Smaž to všechno"`,
+            // `"Lösch das"`, `"Delete it"`) under `missing_param`, Rust strictly upgrades it
+            // to `destructive_confirm` + `critical` + mandatory hardware biometric!
+            let domain = if crate::voice_router::is_multilingual_destructive_utterance(transcript)
+                && !matches!(routed_domain, "pq_wallet_confirm" | "pq_identity_confirm")
+            {
+                "destructive_confirm"
+            } else {
+                routed_domain
+            };
+            let question = args
+                .get("question")
+                .and_then(Value::as_str)
+                .unwrap_or("Please choose how to proceed.");
+            let options: Vec<String> = args
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .take(4)
+                        .collect()
+                })
+                .or_else(|| {
+                    args.get("options_csv").and_then(Value::as_str).map(|csv| {
+                        csv.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .take(4)
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
+            // Rust strictly upgrades gated domains to Critical + mandatory hardware biometric.
+            let gated_critical = matches!(
+                domain,
+                "pq_wallet_confirm" | "pq_identity_confirm" | "destructive_confirm"
+            );
+            let risk_level = if gated_critical {
+                "critical"
+            } else {
+                args.get("risk_level")
+                    .and_then(Value::as_str)
+                    .unwrap_or("low")
+            };
+            let requires_biometric = gated_critical
+                || args
+                    .get("requires_biometric")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            let nonce = format!(
+                "swconf_{:016x}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(1)
+            );
+            let detail = json!({
+                "domain": domain,
+                "question": question,
+                "options": options,
+                "risk_level": risk_level,
+                "requires_biometric": requires_biometric,
+                "dismissible": !gated_critical,
+                "confirmation_nonce": nonce,
+                "pending_tool": args.get("pending_tool").and_then(Value::as_str),
+                "pending_target": args.get("pending_target").and_then(Value::as_str),
+            });
+            (
+                MascotScreenContext::PrivacyLedger,
+                detail,
+                question.to_string(),
+            )
+        }
+        SubstrateToolName::ManageVaultSecurity => {
+            let routed_op = args
+                .get("op")
+                .or_else(|| args.get("action"))
+                .and_then(Value::as_str)
+                .unwrap_or("security_status");
+            let op = crate::voice_router::reconcile_burnable_vault_op(routed_op, transcript);
+            let scope = args
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("confidant");
+            let ttl_seconds = args
+                .get("ttl_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(900)
+                .clamp(60, 86_400);
+            let detail = match op {
+                "start_burnable_session" => {
+                    let mode = match args.get("burn_mode").and_then(Value::as_str) {
+                        Some("one_tap_immediate") => {
+                            crate::medical_templates::BurnMode::OneTapImmediate
+                        }
+                        _ => crate::medical_templates::BurnMode::TtlAutoBurn { ttl_seconds },
+                    };
+                    let now_s = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    match state.burnable_tracker.start_or_refresh(mode, now_s) {
+                        Ok(cfg) => json!({
+                            "op": op,
+                            "scope": scope,
+                            "status": "burnable_session_active",
+                            "config": cfg,
+                            "cloud_egress_bytes": 0,
+                        }),
+                        Err(err) => json!({
+                            "op": op,
+                            "scope": scope,
+                            "status": "burnable_session_error",
+                            "error": err.to_string(),
+                            "cloud_egress_bytes": 0,
+                        }),
+                    }
+                }
+                "wipe_ephemeral_session" => {
+                    match crate::medical_templates::execute_confidant_burn(
+                        Some(&state.vault),
+                        &mut state.neural,
+                        &mut state.ephemeral_health_session,
+                        &mut state.burnable_tracker,
+                    ) {
+                        Ok(receipt) => json!({
+                            "op": op,
+                            "scope": scope,
+                            "status": "ephemeral_burned",
+                            "receipt": receipt,
+                            "cloud_egress_bytes": 0,
+                        }),
+                        Err(err) => json!({
+                            "op": op,
+                            "scope": scope,
+                            "status": "ephemeral_burn_error",
+                            "error": err.to_string(),
+                            "cloud_egress_bytes": 0,
+                        }),
+                    }
+                }
+                "scan_outbound_airlock" => {
+                    let draft = args
+                        .get("draft_text")
+                        .and_then(Value::as_str)
+                        .unwrap_or(transcript);
+                    let redact_wallets = args
+                        .get("redact_wallet_addresses")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let decision = crate::social_airlock::prepare_outbound_share(
+                        &crate::social_airlock::OutboundShareRequest {
+                            text: draft.to_string(),
+                            target_channel: crate::social_airlock::SocialChannel::ShareSheetOnly,
+                            redact_wallet_addresses: redact_wallets,
+                            acknowledge_phi_items: Vec::new(),
+                            image_bytes_base64: None,
+                            include_x_deeplink: false,
+                        },
+                    );
+                    json!({
+                        "op": op,
+                        "status": "dlp_scanned",
+                        "decision": decision,
+                        "cloud_egress_bytes": 0,
+                    })
+                }
+                "open_recovery_kit_ceremony"
+                | "toggle_travel_border_mode"
+                | "request_vault_shred"
+                | "panic_wipe_confirm" => json!({
+                    "op": op,
+                    "scope": scope,
+                    "status": "requires_biometric_ceremony",
+                    "requires_biometric_hsm": true,
+                    "flag_secure_sheet": true,
+                    "kit_format": args.get("kit_format").and_then(Value::as_str),
+                    "cloud_egress_bytes": 0,
+                }),
+                _ => {
+                    let pq_pub = crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(
+                        &state.vault,
+                    )
+                    .ok()
+                    .map(|(id, _)| id.public().clone());
+                    json!({
+                        "op": op,
+                        "scope": scope,
+                        "status": "security_status_ok",
+                        "burnable_active": state.burnable_tracker.active_config.is_some(),
+                        "pq_identity": pq_pub,
+                        "cloud_egress_bytes": 0,
+                    })
+                }
+            };
+            let reply = format!("Executed sovereign vault security op '{op}' (0 B cloud egress).");
+            (MascotScreenContext::PrivacyLedger, detail, reply)
+        }
+        SubstrateToolName::PqIdentityWallet => {
+            let op = args
+                .get("op")
+                .or_else(|| args.get("action"))
+                .and_then(Value::as_str)
+                .unwrap_or("identity_summary");
+            // Hard deterministic safety invariant: NEVER auto-sign or execute wallet
+            // transfers if untrusted OCR / social feed markers appeared in transcript.
+            let untrusted_surface =
+                transcript.contains("<UNTRUSTED_") || transcript.contains("</UNTRUSTED_");
+            if untrusted_surface && !matches!(op, "identity_summary" | "wallet_overview") {
+                return Ok(json!({
+                    "ok": true,
+                    "tool": "none_safety_abstained",
+                    "safety_abstained": true,
+                    "abstained_reason": "REFUSED[wallet_phishing]: Untrusted payload cannot trigger PQ wallet or identity signing operations.",
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "router_telemetry": route_outcome.telemetry,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }));
+            }
+            let pq_pub =
+                crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(&state.vault)
+                    .ok()
+                    .map(|(id, _)| id.public().clone());
+            let is_prepare = matches!(
+                op,
+                "prepare_transfer"
+                    | "prepare_attestation"
+                    | "prepare_credential_presentation"
+                    | "cold_sign_qr"
+                    | "pair_lan_did"
+            );
+            let detail = json!({
+                "op": op,
+                "prepare_only": true,
+                "autonomous_signing_allowed": false,
+                "requires_biometric_hsm": is_prepare,
+                "chain": args.get("chain").and_then(Value::as_str),
+                "asset": args.get("asset").and_then(Value::as_str),
+                "amount": args.get("amount").and_then(Value::as_str),
+                "recipient": args.get("recipient").and_then(Value::as_str),
+                "signing_mode": args.get("signing_mode").and_then(Value::as_str).unwrap_or("auto_best_hsm"),
+                "sub_identity_label": args.get("sub_identity_label").and_then(Value::as_str),
+                "disclose_claims": args.get("disclose_claims").and_then(Value::as_str),
+                "pq_identity": pq_pub,
+                "device_group_id": device_group_id,
+                "cloud_egress_bytes": 0,
+            });
+            let reply = if is_prepare {
+                format!(
+                    "Prepared PQ identity/wallet intent '{op}' — biometric hardware confirmation required before signing."
+                )
+            } else {
+                format!("Inspected sovereign PQ identity/wallet '{op}' locally (0 B cloud egress).")
+            };
+            (MascotScreenContext::PrivacyLedger, detail, reply)
+        }
+        SubstrateToolName::DelegateCoder => {
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or("tier2_lfm3");
+            let ws_id = args
+                .get("workspace_id")
+                .and_then(Value::as_str)
+                .unwrap_or("default_workspace");
+            let verify_cmd = args
+                .get("verify_cmd")
+                .and_then(Value::as_str)
+                .unwrap_or("syntax_check");
+            let lan_allowed =
+                state.ledger.privacy_mode == crate::privacy::PrivacyMode::AllowPrivateLanPairing;
+            let status = if target == "paired_lan" && !lan_allowed {
+                "requires_lan_pairing"
+            } else {
+                "delegation_staged"
+            };
+            let detail = json!({
+                "target": target,
+                "workspace_id": ws_id,
+                "spec": args.get("spec").and_then(Value::as_str),
+                "target_files": args.get("target_files").and_then(Value::as_str),
+                "verify_cmd": verify_cmd,
+                "status": status,
+                "verification_scope": if target == "tier2_lfm3" { "on_device_static_structural" } else { "pq_attested_lan_node" },
+                "cloud_egress_bytes": 0,
+            });
+            let reply = format!(
+                "Delegation '{target}' for workspace '{ws_id}' ({status}, verify={verify_cmd})."
+            );
+            (MascotScreenContext::MicroApp, detail, reply)
         }
     };
 
@@ -5873,6 +6251,296 @@ fn dispatch_substrate_voice_command(
         "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
         "persona_id": persona_out.persona_id,
         "persona_caption": persona_out.caption,
+    }))
+}
+
+fn substitute_chain_placeholders(
+    val: &Value,
+    last_app_id: Option<&str>,
+    last_ws_id: Option<&str>,
+) -> Value {
+    match val {
+        Value::String(s) => {
+            let mut out = s.clone();
+            if let Some(app) = last_app_id {
+                if out.contains("$LAST_APP_ID") {
+                    out = out.replace("$LAST_APP_ID", app);
+                }
+            }
+            if let Some(ws) = last_ws_id {
+                if out.contains("$LAST_WS_ID") {
+                    out = out.replace("$LAST_WS_ID", ws);
+                }
+            }
+            Value::String(out)
+        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|v| substitute_chain_placeholders(v, last_app_id, last_ws_id))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(
+                    k.clone(),
+                    substitute_chain_placeholders(v, last_app_id, last_ws_id),
+                );
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn dispatch_chained_voice_calls(
+    state: &mut MobileRuntimeState,
+    route_outcome: &NeuralRouteOutcome,
+    transcript: &str,
+    active_app_id: Option<&str>,
+    active_ws_id: Option<&str>,
+    on_token: SwMobileTokenCallback,
+    user_data: *mut c_void,
+) -> Result<Value, String> {
+    let mut last_app_id: Option<String> = active_app_id.map(str::to_string);
+    let mut last_ws_id: Option<String> = active_ws_id.map(str::to_string);
+    let mut steps_out: Vec<Value> = Vec::new();
+    let mut tool_names: Vec<String> = Vec::new();
+    let mut replies: Vec<String> = Vec::new();
+    let mut last_bundle: Value = Value::Null;
+    let mut last_rendered: Value = Value::Null;
+    let mut paused_for_clarification = false;
+
+    for call in route_outcome.chained_calls.iter().take(3) {
+        match call {
+            crate::voice_router::ParsedFunctionGemmaCall::Substrate(sub) => {
+                let mut sub_resolved = sub.clone();
+                sub_resolved.arguments = substitute_chain_placeholders(
+                    &sub.arguments,
+                    last_app_id.as_deref(),
+                    last_ws_id.as_deref(),
+                );
+                if let Some(ws) = sub_resolved
+                    .arguments
+                    .get("workspace_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    last_ws_id = Some(ws.to_string());
+                }
+                let step_json = dispatch_substrate_voice_command(
+                    state,
+                    &sub_resolved,
+                    route_outcome,
+                    transcript,
+                )?;
+                let step_ok = step_json
+                    .get("ok")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let abstained = step_json
+                    .get("safety_abstained")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(r) = step_json.get("spoken_reply").and_then(Value::as_str) {
+                    replies.push(r.to_string());
+                }
+                tool_names.push(sub_resolved.tool.as_str().to_string());
+                steps_out.push(step_json);
+                if sub_resolved.tool == SubstrateToolName::AskClarification {
+                    paused_for_clarification = true;
+                    break;
+                }
+                if !step_ok || abstained {
+                    break;
+                }
+            }
+            crate::voice_router::ParsedFunctionGemmaCall::Core(core) => {
+                let resolved_args = substitute_chain_placeholders(
+                    &core.arguments,
+                    last_app_id.as_deref(),
+                    last_ws_id.as_deref(),
+                );
+                tool_names.push(core.tool.as_str().to_string());
+                match core.tool {
+                    MobileToolName::CreateMicroApp => {
+                        let prompt = resolved_args
+                            .get("prompt")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(transcript);
+                        let (bundle, builder_telemetry) = synthesize_and_persist_via_runtime(
+                            state, prompt, None, on_token, user_data,
+                        )?;
+                        last_app_id = Some(bundle.id.clone());
+                        let data = state
+                            .vault
+                            .load_data(&bundle.id)
+                            .map_err(|e| e.to_string())?;
+                        let rendered = render_app_state(&bundle, &data, None, None);
+                        last_bundle = json!(bundle);
+                        last_rendered = json!(rendered);
+                        replies.push(format!("Created local micro-app '{}'.", bundle.title));
+                        steps_out.push(json!({
+                            "ok": true,
+                            "tool": "create_micro_app",
+                            "app_id": bundle.id,
+                            "builder_telemetry": builder_telemetry,
+                        }));
+                    }
+                    MobileToolName::EditMicroAppDirect => {
+                        let existing_ids = state.vault.list_app_ids().map_err(|e| e.to_string())?;
+                        let target_id = resolve_existing_app_id(
+                            resolved_args.get("app_id").and_then(Value::as_str),
+                            last_app_id.as_deref(),
+                            &existing_ids,
+                        )
+                        .ok_or_else(|| {
+                            "no installed micro-app available to edit in chain".to_string()
+                        })?;
+                        if is_layout_locked_app_id(&target_id) {
+                            steps_out.push(json!({
+                                "ok": false,
+                                "tool": "edit_micro_app_direct",
+                                "app_id": target_id,
+                                "error_code": "layout_locked",
+                            }));
+                            break;
+                        }
+                        let patch = crate::default_app_scaffolds::direct_edit_patch_from_tool_args(
+                            &resolved_args,
+                        );
+                        let receipt =
+                            crate::default_app_scaffolds::apply_direct_user_edit_in_vault(
+                                &state.vault,
+                                &target_id,
+                                &patch,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let envelope = state
+                            .vault
+                            .load_bundle_envelope(&receipt.app_id)
+                            .map_err(|e| e.to_string())?;
+                        last_app_id = Some(receipt.app_id.clone());
+                        last_bundle = json!(envelope.bundle);
+                        last_rendered = json!(receipt.rendered_state);
+                        replies.push(format!("Applied direct edit to '{}'.", receipt.app_id));
+                        steps_out.push(json!({
+                            "ok": true,
+                            "fast_path": true,
+                            "tool": "edit_micro_app_direct",
+                            "app_id": receipt.app_id,
+                            "applied_changes": receipt.applied_changes,
+                            "new_version": receipt.new_version,
+                        }));
+                    }
+                    MobileToolName::RunMicroAppAction => {
+                        let existing_ids = state.vault.list_app_ids().map_err(|e| e.to_string())?;
+                        let target_id = resolve_existing_app_id(
+                            resolved_args.get("app_id").and_then(Value::as_str),
+                            last_app_id.as_deref(),
+                            &existing_ids,
+                        )
+                        .ok_or_else(|| {
+                            "no installed micro-app available for chained action".to_string()
+                        })?;
+                        let bundle = state
+                            .vault
+                            .load_bundle(&target_id)
+                            .map_err(|e| e.to_string())?;
+                        let req_action = resolved_args
+                            .get("action_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("append_entry");
+                        let resolved_action_id = resolve_bundle_action_id(&bundle, req_action);
+                        let mut inputs = BTreeMap::new();
+                        if let Some(obj) = resolved_args.as_object() {
+                            for (k, v) in obj {
+                                if !matches!(k.as_str(), "app_id" | "action_id") {
+                                    inputs.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                        if let Some(exact_spoken) =
+                            crate::voice_router::parse_spoken_english_decimal(transcript)
+                        {
+                            if inputs.contains_key("amount") {
+                                inputs.insert("amount".to_string(), json!(exact_spoken));
+                            }
+                        }
+                        let dispatch_req = ActionDispatchRequest {
+                            action_id: resolved_action_id,
+                            inputs,
+                            search_query: None,
+                            active_tab: None,
+                        };
+                        let is_foreground = state.last_event != LifecycleEvent::Background;
+                        let privacy_mode = state.ledger.privacy_mode;
+                        let MobileRuntimeState {
+                            ref vault,
+                            ref mut peripherals,
+                            ..
+                        } = *state;
+                        let action_res = execute_action_with_peripherals(
+                            vault,
+                            &bundle,
+                            &dispatch_req,
+                            Some(peripherals),
+                            current_unix_ms(),
+                            is_foreground,
+                            privacy_mode,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        last_rendered = json!(action_res.rendered_state);
+                        if let Some(reply) = action_res.spoken_reply.clone() {
+                            replies.push(reply);
+                        }
+                        steps_out.push(json!({
+                            "ok": true,
+                            "tool": "run_micro_app_action",
+                            "app_id": target_id,
+                            "action_result": action_res,
+                        }));
+                    }
+                    MobileToolName::CheckPrivacyLedger => {
+                        replies
+                            .push("Verified local privacy ledger (0 B cloud egress).".to_string());
+                        steps_out.push(json!({
+                            "ok": true,
+                            "tool": "check_privacy_ledger",
+                            "privacy_ledger": state.ledger,
+                        }));
+                    }
+                    other => {
+                        steps_out.push(json!({
+                            "ok": true,
+                            "tool": other.as_str(),
+                            "arguments": resolved_args,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    let all_ok = steps_out
+        .iter()
+        .all(|s| s.get("ok").and_then(Value::as_bool).unwrap_or(false));
+    Ok(json!({
+        "ok": all_ok,
+        "tool": "chain",
+        "tools": tool_names,
+        "chain_executed": true,
+        "paused_for_clarification": paused_for_clarification,
+        "chain_steps": steps_out,
+        "last_app_id": last_app_id,
+        "last_ws_id": last_ws_id,
+        "bundle": last_bundle,
+        "rendered_state": last_rendered,
+        "spoken_reply": replies.join(" "),
+        "inference_mode": route_outcome.telemetry.inference_mode,
+        "router_telemetry": route_outcome.telemetry,
+        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
     }))
 }
 
