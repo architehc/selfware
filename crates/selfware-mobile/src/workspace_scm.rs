@@ -476,6 +476,15 @@ pub struct CommitLogEntry {
     pub checkpointed_apps: Vec<String>,
     /// Unix timestamp (seconds).
     pub created_at_unix: u64,
+    /// `true` when this commit carries a FIPS 204 `ML-DSA-65` post-quantum attestation.
+    #[serde(default)]
+    pub pq_signed: bool,
+    /// Post-quantum signature algorithm when signed (e.g. `"ML-DSA-65"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_alg: Option<String>,
+    /// Signer recovery fingerprint hex when signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_signer_fingerprint_hex: Option<String>,
 }
 
 /// Validate a `workspace_id` against `^[a-z0-9][a-z0-9_-]{0,47}$`.
@@ -1477,6 +1486,10 @@ impl<'a> WorkspaceScm<'a> {
             }
             let commit = self.load_commit(workspace_id, &cid)?;
             cursor = commit.parent_commit_id.clone();
+            let (pq_signed, pq_alg, pq_signer_fingerprint_hex) = match commit.pq_attestation {
+                Some(att) => (true, Some(att.alg), Some(att.signer_fingerprint_hex)),
+                None => (false, None, None),
+            };
             out.push(CommitLogEntry {
                 commit_id: commit.commit_id,
                 parent_commit_id: commit.parent_commit_id,
@@ -1485,6 +1498,9 @@ impl<'a> WorkspaceScm<'a> {
                 file_count: commit.tree.len(),
                 checkpointed_apps: commit.micro_app_checkpoints.keys().cloned().collect(),
                 created_at_unix: commit.created_at_unix,
+                pq_signed,
+                pq_alg,
+                pq_signer_fingerprint_hex,
             });
         }
         Ok(out)

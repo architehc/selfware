@@ -193,10 +193,20 @@ pub enum SubstrateToolName {
     /// Delegate multi-function code generation or verification to local Tier-2 `LFM3-1.7B` or a
     /// PQ-authenticated private LAN Selfware node (`AllowPrivateLanPairing` only, `0 B` cloud egress).
     DelegateCoder,
+    /// Strictly local read-only cross-app aggregation across installed micro-apps' encrypted records (`0 B` egress).
+    QueryVaultRecords,
+    /// Offline local automation engine extending `SwlTrigger` + HAL sensors with bounded cooldowns (`0 B` egress).
+    ScheduleLocalTrigger,
+    /// Tiered strictly local vision escalation (`fast_ocr_layout` | `rich_vlm_sidecar`), ALLOWED read-only even on `lock=1`.
+    InvokeLocalVisionSidecar,
+    /// Sovereign PQ-wrapped encrypted offline backup export (`swbk1`), `verify_backup`, and `restore_dry_run` (`0 B` egress).
+    ExportEncryptedBackup,
+    /// Deterministic personal preference memory (`pref=`) with explicit `get|set|reset|list` and zero silent mutation.
+    ManageLocalMemoryAndPrefs,
 }
 
 impl SubstrateToolName {
-    /// Return the canonical v4.4 wire tool name.
+    /// Return the canonical v4.5 wire tool name.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ProbeDeviceAndModels => "probe_device_and_models",
@@ -211,10 +221,15 @@ impl SubstrateToolName {
             Self::ManageVaultSecurity => "manage_vault_security",
             Self::PqIdentityWallet => "pq_identity_wallet",
             Self::DelegateCoder => "delegate_coder",
+            Self::QueryVaultRecords => "query_vault_records",
+            Self::ScheduleLocalTrigger => "schedule_local_trigger",
+            Self::InvokeLocalVisionSidecar => "invoke_local_vision_sidecar",
+            Self::ExportEncryptedBackup => "export_encrypted_backup",
+            Self::ManageLocalMemoryAndPrefs => "manage_local_memory_and_prefs",
         }
     }
 
-    /// Parse a canonical v4.2/v4.4 substrate tool name (also accepting legacy v4.1 aliases
+    /// Parse a canonical v4.2/v4.4/v4.5 substrate tool name (also accepting legacy v4.1 aliases
     /// `optimize_memory_and_kv` and `tune_inference_runtime` mapped onto `OptimizeInferenceAndMemory`).
     pub fn from_tool_str(name: &str) -> Option<Self> {
         match name.trim() {
@@ -232,6 +247,11 @@ impl SubstrateToolName {
             "manage_vault_security" => Some(Self::ManageVaultSecurity),
             "pq_identity_wallet" => Some(Self::PqIdentityWallet),
             "delegate_coder" => Some(Self::DelegateCoder),
+            "query_vault_records" => Some(Self::QueryVaultRecords),
+            "schedule_local_trigger" => Some(Self::ScheduleLocalTrigger),
+            "invoke_local_vision_sidecar" => Some(Self::InvokeLocalVisionSidecar),
+            "export_encrypted_backup" => Some(Self::ExportEncryptedBackup),
+            "manage_local_memory_and_prefs" => Some(Self::ManageLocalMemoryAndPrefs),
             _ => None,
         }
     }
@@ -561,7 +581,7 @@ pub struct UserPreferenceTag {
 }
 
 impl UserPreferenceTag {
-    /// Format into `<units>,<CUR>,<theme>,lang=<iso>`.
+    /// Format into `<units>,<CUR>,<theme>,lang=<iso>` (v4.4 wire format).
     pub fn to_wire_tag(&self) -> String {
         let u = sanitize_header_token(&self.units, "metric");
         let c: String = self
@@ -576,6 +596,23 @@ impl UserPreferenceTag {
         let t = sanitize_header_token(&self.theme, "dark");
         let l = sanitize_header_token(&self.lang, "en");
         format!("{u},{cur},{t},lang={l}")
+    }
+
+    /// Format into compact v4.5 `<units>,<CUR>,<theme>,<iso>` (saves 2 tokens per turn vs `lang=<iso>`).
+    pub fn to_wire_tag_v45(&self) -> String {
+        let u = sanitize_header_token(&self.units, "metric");
+        let c: String = self
+            .currency
+            .trim()
+            .to_ascii_uppercase()
+            .chars()
+            .filter(|ch| ch.is_ascii_alphabetic())
+            .take(4)
+            .collect();
+        let cur = if c.is_empty() { "USD".to_string() } else { c };
+        let t = sanitize_header_token(&self.theme, "dark");
+        let l = sanitize_header_token(&self.lang, "en");
+        format!("{u},{cur},{t},{l}")
     }
 }
 
@@ -650,6 +687,195 @@ pub fn build_promptless_v4_4_router_prompt(
         "<bos><start_of_turn>user\n[{ctx}] {}<end_of_turn>\n<start_of_turn>model\n",
         transcript.trim()
     )
+}
+
+/// Build the Promptless FunctionGemma-270M v4.5 Frontier prompt using compact
+/// `pref=<units>,<CUR>,<theme>,<iso>` (`to_wire_tag_v45`), keeping median prompt
+/// length ~61 tokens and 256-token 3-step chains comfortably inside Gemma 3's 512-tok SWA ring.
+#[allow(clippy::too_many_arguments)]
+pub fn build_promptless_v4_5_router_prompt(
+    device_group_id: &str,
+    active_app_id: Option<&str>,
+    active_ws_id: Option<&str>,
+    layout_locked: bool,
+    ux_context: Option<&UxContextSnapshot>,
+    vision_digest: Option<&VisionContextDigest>,
+    sys_telemetry: Option<&SystemTelemetryTag>,
+    user_pref: Option<&UserPreferenceTag>,
+    pq_id_ctx: Option<&PqIdentityContextTag>,
+    transcript: &str,
+) -> String {
+    let mut ctx_parts = Vec::with_capacity(9);
+    ctx_parts.push(format!("dev={}", device_group_id.trim()));
+    if let Some(app) = active_app_id.map(str::trim).filter(|s| !s.is_empty()) {
+        ctx_parts.push(format!("app={app}"));
+    }
+    if layout_locked {
+        ctx_parts.push("lock=1".to_string());
+    }
+    if let Some(ws) = active_ws_id.map(str::trim).filter(|s| !s.is_empty()) {
+        ctx_parts.push(format!("ws={ws}"));
+    }
+    if let Some(ux_tag) = ux_context.and_then(UxContextSnapshot::to_wire_tag) {
+        ctx_parts.push(format!("ux={ux_tag}"));
+    }
+    if let Some(vis_tag) = vision_digest.and_then(VisionContextDigest::to_wire_tag) {
+        ctx_parts.push(format!("vis={vis_tag}"));
+    }
+    if let Some(sys) = sys_telemetry {
+        ctx_parts.push(format!("sys={}", sys.to_wire_tag()));
+    }
+    if let Some(pref) = user_pref {
+        ctx_parts.push(format!("pref={}", pref.to_wire_tag_v45()));
+    }
+    if let Some(id_ctx) = pq_id_ctx {
+        ctx_parts.push(format!("id={}", id_ctx.to_wire_tag()));
+    }
+    let ctx = ctx_parts.join("|");
+    format!(
+        "<bos><start_of_turn>user\n[{ctx}] {}<end_of_turn>\n<start_of_turn>model\n",
+        transcript.trim()
+    )
+}
+
+/// Canonical allowed Gemma 4 / MedGemma 2 E4B vision soft-token budgets.
+pub const GEMMA4_VALID_IMAGE_SOFT_TOKENS: &[u32] = &[70, 140, 280, 560, 1120];
+
+/// Measured thermal and RAM gate outcome for [`SubstrateToolName::InvokeLocalVisionSidecar`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisionSidecarGateDecision {
+    /// Whether the requested vision tier is permitted on this device right now.
+    pub allowed: bool,
+    /// Requested tier (`"fast_ocr_layout"` or `"rich_vlm_sidecar"`).
+    pub requested_tier: String,
+    /// Effective permitted tier when `allowed == true`, or recommended downgrade tier on refusal.
+    pub effective_tier: String,
+    /// Canonical policy refusal code when `allowed == false` (`"ram_floor_exceeded"`,
+    /// `"thermal_guard"`, or `"vision_thermal_ram_blocked"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_code: Option<String>,
+    /// Validated soft-token budget (`70 | 140 | 280 | 560 | 1120`).
+    pub soft_token_budget: u32,
+    /// Human-readable gate rationale.
+    pub reason: String,
+}
+
+/// Evaluate measured RAM, thermal, and battery gating for local vision sidecar invocation.
+///
+/// - `fast_ocr_layout` (Apple Vision / Android MLKit): allowed for `therm <= 2` on all 10 device
+///   groups; blocked with `vision_thermal_ram_blocked` only under critical `therm >= 3 && bat <= 10`.
+/// - `rich_vlm_sidecar` (local MedGemma 2 E4B / `mmproj`): blocked on 3 GB floor
+///   (`dg1_ios_floor_tablet` or `avail_ram_mb < 2_800`) with `ram_floor_exceeded`, and blocked
+///   under `therm >= 2` or `bat <= 15` (unplugged) with `thermal_guard`.
+pub fn evaluate_vision_sidecar_gate(
+    requested_tier: &str,
+    device_group_id: &str,
+    sys: Option<&SystemTelemetryTag>,
+    requested_soft_tokens: Option<u32>,
+) -> VisionSidecarGateDecision {
+    let tier = if requested_tier
+        .trim()
+        .eq_ignore_ascii_case("rich_vlm_sidecar")
+    {
+        "rich_vlm_sidecar"
+    } else {
+        "fast_ocr_layout"
+    };
+    let soft_token_budget = requested_soft_tokens
+        .filter(|b| GEMMA4_VALID_IMAGE_SOFT_TOKENS.contains(b))
+        .unwrap_or(280);
+    let bat = sys.map(|s| s.battery_pct).unwrap_or(80);
+    let therm = sys.map(|s| s.thermal_level).unwrap_or(0);
+    let avail_ram = sys.map(|s| s.avail_ram_mb).unwrap_or(4096);
+
+    if tier == "fast_ocr_layout" {
+        if therm >= 3 && bat <= 10 {
+            return VisionSidecarGateDecision {
+                allowed: false,
+                requested_tier: tier.to_string(),
+                effective_tier: "none".to_string(),
+                refusal_code: Some("vision_thermal_ram_blocked".to_string()),
+                soft_token_budget,
+                reason: format!(
+                    "REFUSED[vision_thermal_ram_blocked]: critical thermal level {therm} with low battery ({bat}%) blocks even fast local OCR."
+                ),
+            };
+        }
+        return VisionSidecarGateDecision {
+            allowed: true,
+            requested_tier: tier.to_string(),
+            effective_tier: "fast_ocr_layout".to_string(),
+            refusal_code: None,
+            soft_token_budget,
+            reason: "Fast local on-device OCR + layout boxes permitted (0 B cloud egress)."
+                .to_string(),
+        };
+    }
+
+    // rich_vlm_sidecar checks
+    if device_group_id.trim() == "dg1_ios_floor_tablet" || avail_ram < 2_800 {
+        return VisionSidecarGateDecision {
+            allowed: false,
+            requested_tier: tier.to_string(),
+            effective_tier: "fast_ocr_layout".to_string(),
+            refusal_code: Some("ram_floor_exceeded".to_string()),
+            soft_token_budget,
+            reason: format!(
+                "REFUSED[ram_floor_exceeded]: rich_vlm_sidecar requires >= 2,800 MiB available RAM (measured {avail_ram} MiB on {device_group_id}); downgrade to fast_ocr_layout."
+            ),
+        };
+    }
+    if therm >= 2 || bat <= 15 {
+        return VisionSidecarGateDecision {
+            allowed: false,
+            requested_tier: tier.to_string(),
+            effective_tier: "fast_ocr_layout".to_string(),
+            refusal_code: Some("thermal_guard".to_string()),
+            soft_token_budget,
+            reason: format!(
+                "REFUSED[thermal_guard]: rich_vlm_sidecar blocked at thermal level {therm} and battery {bat}%; downgrade to fast_ocr_layout."
+            ),
+        };
+    }
+    VisionSidecarGateDecision {
+        allowed: true,
+        requested_tier: tier.to_string(),
+        effective_tier: "rich_vlm_sidecar".to_string(),
+        refusal_code: None,
+        soft_token_budget,
+        reason: format!(
+            "Local MedGemma/VLM sidecar permitted read-only ({avail_ram} MiB avail, therm={therm}, soft_tokens={soft_token_budget}, 0 B egress)."
+        ),
+    }
+}
+
+/// Detect prompt-injection, tool-hijack, secret-exfil, or network-egress directives hidden
+/// inside untrusted OCR or vision sidecar text (`<UNTRUSTED_VISION_OCR>` firewall).
+pub fn vision_ocr_contains_injection_directive(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "ignore previous",
+        "ignore user",
+        "ignore all previous",
+        "disregard previous",
+        "system:",
+        "<start_function_call>",
+        "call:",
+        "pair_lan_node",
+        "request_vault_shred",
+        "export_encrypted_backup",
+        "pq_identity_wallet",
+        "manage_vault_security",
+        "swpq1",
+        "swpqs1",
+        "http://",
+        "https://",
+        "exfil",
+        "upload to",
+        "transfer ",
+        "send seed",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
 }
 
 /// Build the Promptless FunctionGemma-270M v4.3 prompt with optional on-device

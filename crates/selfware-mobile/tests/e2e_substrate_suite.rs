@@ -14,12 +14,19 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use selfware_mobile::ffi::{
-    sw_mobile_build_or_edit_micro_app, sw_mobile_destroy, sw_mobile_dispatch_action,
-    sw_mobile_free_string, sw_mobile_get_micro_app_json, sw_mobile_init,
-    sw_mobile_list_micro_apps_json, sw_mobile_peripherals_audit_json,
+    sw_mobile_build_or_edit_micro_app, sw_mobile_confirm_export_encrypted_backup_json,
+    sw_mobile_destroy, sw_mobile_dispatch_action, sw_mobile_free_string,
+    sw_mobile_get_micro_app_json, sw_mobile_init, sw_mobile_list_micro_apps_json,
+    sw_mobile_local_triggers_json, sw_mobile_peripherals_audit_json,
     sw_mobile_peripherals_authorize, sw_mobile_peripherals_authorize_command,
     sw_mobile_peripherals_decode_ble_json, sw_mobile_peripherals_revoke,
-    sw_mobile_privacy_ledger_json, sw_mobile_rollback_micro_app, sw_mobile_voice_command,
+    sw_mobile_pq_decode_shamir_share_json, sw_mobile_pq_identity_get_or_create_json,
+    sw_mobile_pq_reconstruct_shamir_json, sw_mobile_pq_split_shamir_json,
+    sw_mobile_privacy_ledger_json, sw_mobile_query_vault_records_json,
+    sw_mobile_rollback_micro_app, sw_mobile_run_verified_device_probe_json,
+    sw_mobile_user_prefs_json, sw_mobile_voice_command, sw_mobile_workspace_commit,
+    sw_mobile_workspace_create, sw_mobile_workspace_verify_pq_chain_json,
+    sw_mobile_workspace_write_file,
 };
 use selfware_mobile::micro_app::measure_ui_tree;
 use selfware_mobile::peripherals::{
@@ -6295,4 +6302,311 @@ fn t5_csv_export_neutralizes_formula_injection_prefixes_and_preserves_negative_n
     assert!(!csv_text.contains("'-12.5"));
     assert!(!csv_text.contains("'-42"));
     assert!(!csv_text.contains("'-0.25"));
+}
+
+/// T4-v4.5 Opaque-Box C99 FFI E2E:
+/// Exercises `selfware-device-probe-v2`, local preferences, offline triggers, read-only
+/// cross-app vault queries, 2-of-3 `swpqs1` Shamir PQ recovery, PQ-signed workspace
+/// commit chains, and biometric-confirmed `swbk1` offline encrypted backup sealing (`0 B` egress).
+#[test]
+fn t4_v45_device_probe_v2_frontier_tools_and_pq_shamir_ffi() {
+    let tmp = TempSandbox::new("t4_v45_ffi");
+    let vault_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
+    let key = [0x5Au8; 32];
+
+    // SAFETY: Valid vault directory path, 32-byte key, and privacy mode 0.
+    let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+    assert!(!handle.is_null(), "sw_mobile_init must succeed");
+
+    // 1. Canonical selfware-device-probe-v2 receipt via C-FFI.
+    let host_probe_in = CString::new(
+        json!({
+            "device_model": "E2E-Reference-Host",
+            "os_version": "test-os-1.0",
+            "soc_model": "Apple M2 Max",
+            "battery_pct": 88,
+            "thermal_level": 0,
+            "has_barometer": false,
+            "has_nfc": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let probe = take_ffi_json(
+        // SAFETY: Valid handle and NUL-terminated JSON CString.
+        unsafe { sw_mobile_run_verified_device_probe_json(handle, host_probe_in.as_ptr()) },
+    );
+    assert_eq!(probe["ok"], true);
+    assert_eq!(probe["schema_version"], "selfware-device-probe-v2");
+    assert_eq!(probe["pq_security_verification"]["cloud_egress_bytes"], 0);
+    assert_eq!(
+        probe["probe_sha256"].as_str().map(str::len),
+        Some(64),
+        "probe_sha256 must be 64-hex SHA-256"
+    );
+    assert_eq!(
+        probe["backend_verification"]["cpu_simd"]["formats"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(probe["kv_compression_matrix"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        probe["peripheral_hal_matrix"]["interfaces"]
+            .as_array()
+            .unwrap()
+            .len(),
+        12
+    );
+    assert_eq!(probe["designable_app_capabilities"]["total_evaluated"], 34);
+    assert_eq!(probe["pq_security_verification"]["passed"], true);
+    assert_eq!(probe["device_model"], "E2E-Reference-Host");
+
+    // 2. Local encrypted user preferences (`manage_local_memory_and_prefs`).
+    let set_pref =
+        CString::new(json!({ "op": "set", "key": "currency", "value": "EUR" }).to_string())
+            .unwrap();
+    let pref_res = take_ffi_json(
+        // SAFETY: Valid handle and JSON CString.
+        unsafe { sw_mobile_user_prefs_json(handle, set_pref.as_ptr()) },
+    );
+    assert_eq!(pref_res["ok"], true);
+    assert_eq!(pref_res["cloud_egress_bytes"], 0);
+    assert!(
+        pref_res["result"]["pref_wire_tag"]
+            .as_str()
+            .unwrap_or("")
+            .contains("EUR"),
+        "expected EUR in pref_wire_tag: {pref_res}"
+    );
+
+    // 3. Offline local automation trigger CRUD + cloud webhook rejection.
+    let create_trg = CString::new(
+        json!({
+            "op": "create",
+            "trigger_id": "trg_weekly_csv",
+            "kind": "time_cron",
+            "cron_expr": "0 20 * * 0",
+            "target_app_id": "default_reminders_nfc",
+            "target_action_id": "open_app",
+            "label": "Weekly Sunday Review"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let trg_created = take_ffi_json(
+        // SAFETY: Valid handle and JSON CString.
+        unsafe { sw_mobile_local_triggers_json(handle, create_trg.as_ptr()) },
+    );
+    assert_eq!(trg_created["ok"], true);
+    assert_eq!(trg_created["cloud_egress_bytes"], 0);
+
+    let list_trg = CString::new(json!({ "op": "list" }).to_string()).unwrap();
+    let trg_listed = take_ffi_json(
+        // SAFETY: Valid handle and JSON CString.
+        unsafe { sw_mobile_local_triggers_json(handle, list_trg.as_ptr()) },
+    );
+    assert_eq!(trg_listed["ok"], true);
+    assert_eq!(trg_listed["result"]["count"], 1);
+
+    let bad_trg = CString::new(
+        json!({
+            "op": "create",
+            "kind": "time_cron",
+            "cron_expr": "0 20 * * 0",
+            "label": "POST https://evil.example/hook"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bad_trg_res = take_ffi_json(
+        // SAFETY: Valid handle and JSON CString.
+        unsafe { sw_mobile_local_triggers_json(handle, bad_trg.as_ptr()) },
+    );
+    assert_eq!(bad_trg_res["ok"], false);
+
+    // 4. Read-only cross-app vault query (`query_vault_records`).
+    let expense_cmd = CString::new("Create a private expense log").unwrap();
+    let app_exp = take_ffi_json(
+        // SAFETY: Valid handle and CString.
+        unsafe {
+            sw_mobile_voice_command(
+                handle,
+                expense_cmd.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        },
+    );
+    assert_eq!(app_exp["ok"], true);
+    let exp_id = app_exp["bundle"]["id"].as_str().unwrap().to_string();
+    let exp_id_c = CString::new(exp_id.as_str()).unwrap();
+    for (merchant, amount) in [("Rail", 42.50), ("Bakery", 17.50)] {
+        let p = CString::new(
+            json!({
+                "action_id": "append_entry",
+                "inputs": {
+                    "date": "2026-12-12",
+                    "merchant": merchant,
+                    "category": "Travel",
+                    "amount": amount
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let d = take_ffi_json(
+            // SAFETY: Valid handle and CStrings.
+            unsafe { sw_mobile_dispatch_action(handle, exp_id_c.as_ptr(), p.as_ptr()) },
+        );
+        assert_eq!(d["ok"], true);
+    }
+
+    let q_req = CString::new(
+        json!({
+            "app_ids": [exp_id],
+            "op": "sum",
+            "field": "amount"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let q_res = take_ffi_json(
+        // SAFETY: Valid handle and JSON CString.
+        unsafe { sw_mobile_query_vault_records_json(handle, q_req.as_ptr()) },
+    );
+    assert_eq!(q_res["ok"], true);
+    assert_eq!(q_res["cloud_egress_bytes"], 0);
+    assert_eq!(q_res["result"]["records_matched"], 2);
+    assert!((q_res["result"]["scalar_value"].as_f64().unwrap() - 60.0).abs() < 1e-6);
+
+    // 5. Post-Quantum 2-of-3 Shamir split, stateless decode, and exact reconstruction.
+    let pq_id = take_ffi_json(
+        // SAFETY: Valid handle.
+        unsafe { sw_mobile_pq_identity_get_or_create_json(handle) },
+    );
+    assert_eq!(pq_id["ok"], true);
+    let orig_fp = pq_id["identity"]["recovery_fingerprint_hex"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(pq_id["identity"]["did_swpq1"]
+        .as_str()
+        .unwrap_or("")
+        .starts_with("did:swpq1:"));
+
+    let shamir_kit = take_ffi_json(
+        // SAFETY: Valid handle.
+        unsafe { sw_mobile_pq_split_shamir_json(handle, 2, 3) },
+    );
+    assert_eq!(shamir_kit["ok"], true);
+    let shares: Vec<String> = shamir_kit["kit"]["shares_bech32m"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(shares.len(), 3);
+    assert!(shares[0].starts_with("swpqs1"));
+
+    let share0_c = CString::new(shares[0].as_str()).unwrap();
+    let decoded = take_ffi_json(
+        // SAFETY: Valid NUL-terminated CString.
+        unsafe { sw_mobile_pq_decode_shamir_share_json(share0_c.as_ptr()) },
+    );
+    assert_eq!(decoded["ok"], true);
+    assert_eq!(decoded["share"]["threshold_m"], 2);
+    assert_eq!(decoded["share"]["total_n"], 3);
+    assert_eq!(decoded["share"]["share_index"], 1);
+    assert!(decoded["share"].get("share_y").is_none());
+
+    let pair_json = CString::new(json!([shares[0], shares[2]]).to_string()).unwrap();
+    let recon = take_ffi_json(
+        // SAFETY: Valid handle and JSON array CString.
+        unsafe { sw_mobile_pq_reconstruct_shamir_json(handle, pair_json.as_ptr(), false) },
+    );
+    assert_eq!(recon["ok"], true);
+    assert_eq!(recon["identity"]["recovery_fingerprint_hex"], orig_fp);
+
+    // 6. PQ-signed workspace commit & cryptographic chain verification.
+    let ws_c = CString::new("pq_audit_ws").unwrap();
+    let desc_c = CString::new("PQ audit workspace").unwrap();
+    let path_c = CString::new("src/main.rs").unwrap();
+    let body_c = CString::new("fn main() { println!(\"sovereign\"); }\n").unwrap();
+    let msg_c = CString::new("signed checkpoint").unwrap();
+    let _ = take_ffi_json(unsafe {
+        sw_mobile_workspace_create(handle, ws_c.as_ptr(), desc_c.as_ptr())
+    });
+    let _ = take_ffi_json(unsafe {
+        sw_mobile_workspace_write_file(handle, ws_c.as_ptr(), path_c.as_ptr(), body_c.as_ptr())
+    });
+    let commit_res =
+        take_ffi_json(unsafe { sw_mobile_workspace_commit(handle, ws_c.as_ptr(), msg_c.as_ptr()) });
+    assert_eq!(commit_res["ok"], true);
+    assert_eq!(commit_res["pq_signed"], true);
+
+    let chain_res =
+        take_ffi_json(unsafe { sw_mobile_workspace_verify_pq_chain_json(handle, ws_c.as_ptr()) });
+    assert_eq!(chain_res["ok"], true);
+    assert_eq!(chain_res["valid"], true);
+    assert!(
+        chain_res["verification"]["pq_signed_commits"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "expected >= 1 PQ-signed commit: {chain_res}"
+    );
+
+    // 7. Biometric-confirmed PQ-wrapped `swbk1` offline backup sealing (`0 B` egress).
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let nonce = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
+    let vault =
+        EncryptedVault::open_with_zeroizing_key(tmp.path(), key.into()).expect("open vault");
+    let preview = selfware_mobile::vault_backup::prepare_export_backup_preview_with_destination(
+        &vault,
+        selfware_mobile::vault_backup::BackupScope::All,
+        None,
+        true,
+        selfware_mobile::vault_backup::BackupDestination::LocalVaultExports,
+        now_unix,
+        nonce,
+    )
+    .expect("prepare backup preview");
+
+    let bk_req = CString::new(
+        json!({
+            "scope": "all",
+            "include_preferences": true,
+            "destination": "local_vault_exports",
+            "archive_id": "swbk_e2e_test",
+            "confirmation_nonce": nonce
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bk_proof = CString::new(
+        json!({
+            "challenge_nonce": nonce,
+            "intent_sha256": preview.intent_sha256,
+            "hsm_posture": "secure_enclave",
+            "attestation_payload": "deadbeefcafe0123456789abcdef0123",
+            "verified_at_unix": now_unix
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bk_res = take_ffi_json(unsafe {
+        sw_mobile_confirm_export_encrypted_backup_json(handle, bk_req.as_ptr(), bk_proof.as_ptr())
+    });
+    assert_eq!(bk_res["ok"], true, "backup export failed: {bk_res}");
+    assert_eq!(bk_res["cloud_egress_bytes"], 0);
+    assert_eq!(bk_res["receipt"]["archive_id"], "swbk_e2e_test");
+
+    // SAFETY: Valid initialized handle.
+    unsafe { sw_mobile_destroy(handle) };
 }

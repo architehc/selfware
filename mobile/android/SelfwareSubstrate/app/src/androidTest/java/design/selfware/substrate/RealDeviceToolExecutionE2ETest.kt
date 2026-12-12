@@ -1,7 +1,13 @@
 package design.selfware.substrate
 
+import android.content.Context
+import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorManager
 import android.net.TrafficStats
+import android.os.BatteryManager
 import android.os.Build
+import android.os.PowerManager
 import android.os.Process
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -11,6 +17,7 @@ import design.selfware.substrate.bridge.KvPrecision
 import design.selfware.substrate.bridge.PrivacyMode
 import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
+import design.selfware.substrate.peripherals.AndroidPeripheralBridge
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -21,6 +28,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import java.util.UUID
+import kotlin.math.roundToInt
 
 /**
  * End-to-end real-device functional verification of EVERY Selfware Mobile tool category:
@@ -358,6 +366,92 @@ class RealDeviceToolExecutionE2ETest {
                 assertTrue("Vulkan SPIR-V GPU parity MUST pass on real GPU: $vkObj", vkObj.optBoolean("passed"))
             }
 
+            // 13C. Verified Cross-Platform Device Probe v2 (`selfware-device-probe-v2`)
+            val pm = ctx.packageManager
+            val sensorMgr = ctx.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+            val batteryMgr = ctx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            val powerMgr = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val display = AndroidPeripheralBridge.probeDisplayMetrics(ctx)
+            val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Build.SOC_MODEL.ifBlank { Build.HARDWARE }
+            } else {
+                Build.HARDWARE
+            }
+            val thermalLevel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                when (powerMgr?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE) {
+                    PowerManager.THERMAL_STATUS_NONE -> 0
+                    PowerManager.THERMAL_STATUS_LIGHT, PowerManager.THERMAL_STATUS_MODERATE -> 1
+                    PowerManager.THERMAL_STATUS_SEVERE -> 2
+                    else -> 3
+                }
+            } else {
+                0
+            }
+            val batteryPct = batteryMgr
+                ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                ?.takeIf { it in 0..100 } ?: 100
+            val hasStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                pm.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
+            val hasUwb = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                pm.hasSystemFeature("android.hardware.uwb")
+            val hostSensorInput = JSONObject()
+                .put("device_model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+                .put("os_version", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+                .put("soc_model", socModel)
+                .put("platform", "android")
+                .put("viewport_class", display.viewportClass)
+                .put("has_nfc", pm.hasSystemFeature(PackageManager.FEATURE_NFC))
+                .put("has_barometer", sensorMgr?.getDefaultSensor(Sensor.TYPE_PRESSURE) != null)
+                .put("has_ble", pm.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE))
+                .put("has_camera", pm.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY))
+                .put("has_gnss", pm.hasSystemFeature(PackageManager.FEATURE_LOCATION_GPS))
+                .put("has_haptics", true)
+                .put("has_uwb", hasUwb)
+                .put("hsm_posture", if (hasStrongBox) "sb" else "tee")
+                .put("battery_pct", batteryPct)
+                .put("thermal_level", thermalLevel)
+                .put("screen_dp_width", display.widthDp.roundToInt())
+                .put("screen_dp_height", display.heightDp.roundToInt())
+
+            val probeV2 = client.runVerifiedDeviceProbeJson(hostSensorInput.toString())
+            val probeV2Str = probeV2.toString()
+            val chunkSize = 700
+            val totalChunks = maxOf(1, (probeV2Str.length + chunkSize - 1) / chunkSize)
+            Log.i(TAG, "SELFWARE_PROBE_V2_BEGIN:chunks=$totalChunks:bytes=${probeV2Str.length}")
+            for (chunkIdx in 0 until totalChunks) {
+                val start = chunkIdx * chunkSize
+                val end = minOf(start + chunkSize, probeV2Str.length)
+                Log.i(TAG, "SELFWARE_PROBE_V2_CHUNK:$chunkIdx/$totalChunks:${probeV2Str.substring(start, end)}")
+            }
+            Log.i(TAG, "SELFWARE_PROBE_V2_END")
+            assertTrue("device_probe_v2 must return ok=true: $probeV2", probeV2.optBoolean("ok"))
+            assertEquals("selfware-device-probe-v2", probeV2.optString("schema_version"))
+            assertEquals(64, probeV2.optString("probe_sha256").length)
+            assertTrue(
+                "All 4 CPU SIMD formats must pass parity",
+                probeV2.getJSONObject("backend_verification")
+                    .getJSONObject("cpu_simd")
+                    .optBoolean("all_formats_parity_passed")
+            )
+            assertEquals(6, probeV2.getJSONArray("kv_compression_matrix").length())
+            assertEquals(
+                10,
+                probeV2.getJSONObject("designable_app_capabilities").optInt("total_default_scaffolds")
+            )
+            assertEquals(
+                24,
+                probeV2.getJSONObject("designable_app_capabilities").optInt("total_frontier_blueprints")
+            )
+            assertTrue(
+                "FIPS 203/204 PQ roundtrip must pass",
+                probeV2.getJSONObject("pq_security_verification").optBoolean("passed")
+            )
+            assertEquals(
+                0L,
+                probeV2.getJSONObject("pq_security_verification").optLong("cloud_egress_bytes", -1L)
+            )
+            suites.put("13c_verified_device_probe_v2", probeV2)
+
             // 13B. Optional Live Bundled 158 MiB FunctionGemma-270M v3 GGUF Neural Routing E2E
             //      Activates automatically when `assets/models/functiongemma-270m-it-bundled.gguf`
             //      is staged in the test APK (cleanly skipped in lightweight git/CI builds).
@@ -376,6 +470,8 @@ class RealDeviceToolExecutionE2ETest {
                 }
                 val isV44Router = loadReport.verifiedModels.any {
                     it.quantization.startsWith("SELFWARE-V4_4")
+                        || it.quantization.startsWith("SELFWARE-V4_5")
+                        || it.quantization.startsWith("SELFWARE-V5")
                 }
                 val routerReadyOrSwap = loadReport.routerReady || loadReport.memoryMode == "single_resident_swap"
                 assertTrue("Bundled GGUF must pass SHA-256 & prepare router: $loadReport", loadReport.ok && routerReadyOrSwap && shaOk)
@@ -422,10 +518,16 @@ class RealDeviceToolExecutionE2ETest {
                 val postBench = client.benchmarkLiveInferenceJson("turboquant_k3v2", 512)
                 val postMem = postBench.optJSONObject("memory_endurance") ?: JSONObject()
                 val minRequiredHits = maxOf(4, neuralProbes.size - 1)
+                val isV45Router = loadReport.verifiedModels.any {
+                    it.quantization.startsWith("SELFWARE-V4_5")
+                        || it.quantization.startsWith("SELFWARE-V5")
+                }
                 val isMxfp4Router = loadReport.verifiedModels.any {
                     it.quantization.contains("MXFP4")
                 }
                 val variantTag = when {
+                    isV45Router && isMxfp4Router -> "v4.5-awq-rco-mxfp4-frontier"
+                    isV45Router -> "v4.5-q8l-frontier"
                     isV44Router && isMxfp4Router -> "v4.4-awq-rco-mxfp4-pq-chain-multi"
                     isV44Router -> "v4.4-q8l-pq-chain-multi"
                     isPromptlessV4 -> "v4.3-q8l-coding-ux-vis"

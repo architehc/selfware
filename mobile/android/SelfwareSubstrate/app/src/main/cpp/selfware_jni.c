@@ -2144,6 +2144,188 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeBenchmarkLiveInferen
     return take_rust_json_to_jstring(env, raw);
 }
 
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunVerifiedDeviceProbeJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring host_sensor_json_or_null
+) {
+    (void)clazz;
+    char *sensor_c = host_sensor_json_or_null != NULL
+        ? jstring_dup_utf8(env, host_sensor_json_or_null)
+        : NULL;
+    char *raw = sw_mobile_run_verified_device_probe_json(
+        handle_from_jlong(handle),
+        sensor_c
+    );
+    if (sensor_c != NULL) {
+        zeroize_and_free_cstr(sensor_c);
+    }
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeQueryVaultRecordsJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring request_json
+) {
+    (void)clazz;
+    char *req_c = jstring_dup_utf8(env, request_json);
+    char *raw = sw_mobile_query_vault_records_json(handle_from_jlong(handle), req_c);
+    if (req_c != NULL) zeroize_and_free_cstr(req_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeLocalTriggersJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring request_json
+) {
+    (void)clazz;
+    char *req_c = jstring_dup_utf8(env, request_json);
+    char *raw = sw_mobile_local_triggers_json(handle_from_jlong(handle), req_c);
+    if (req_c != NULL) zeroize_and_free_cstr(req_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeConfirmExportEncryptedBackupJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring request_json,
+    jstring proof_json
+) {
+    (void)clazz;
+    char *req_c = jstring_dup_utf8(env, request_json);
+    char *proof_c = jstring_dup_utf8(env, proof_json);
+    char *raw = sw_mobile_confirm_export_encrypted_backup_json(handle_from_jlong(handle), req_c, proof_c);
+    if (req_c != NULL) zeroize_and_free_cstr(req_c);
+    if (proof_c != NULL) zeroize_and_free_cstr(proof_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeUserPrefsJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring request_json
+) {
+    (void)clazz;
+    char *req_c = jstring_dup_utf8(env, request_json);
+    char *raw = sw_mobile_user_prefs_json(handle_from_jlong(handle), req_c);
+    if (req_c != NULL) zeroize_and_free_cstr(req_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePqSplitShamirJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jint threshold_m,
+    jint total_n
+) {
+    (void)clazz;
+    char *raw = sw_mobile_pq_split_shamir_json(
+        handle_from_jlong(handle),
+        (uint8_t)threshold_m,
+        (uint8_t)total_n
+    );
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePqDecodeShamirShareJson(
+    JNIEnv *env,
+    jclass clazz,
+    jstring share_utf8
+) {
+    (void)clazz;
+    char *sh_c = jstring_dup_utf8(env, share_utf8);
+    char *raw = sw_mobile_pq_decode_shamir_share_json(sh_c);
+    if (sh_c != NULL) zeroize_and_free_cstr(sh_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePqReconstructShamirJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring shares_json_array,
+    jboolean persist_to_vault
+) {
+    (void)clazz;
+    char *arr_c = jstring_dup_utf8(env, shares_json_array);
+    char *raw = sw_mobile_pq_reconstruct_shamir_json(
+        handle_from_jlong(handle),
+        arr_c,
+        persist_to_vault == JNI_TRUE
+    );
+    if (arr_c != NULL) zeroize_and_free_cstr(arr_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeWorkspaceVerifyPqChainJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring workspace_id
+) {
+    (void)clazz;
+    char *ws_c = jstring_dup_utf8(env, workspace_id);
+    char *raw = sw_mobile_workspace_verify_pq_chain_json(handle_from_jlong(handle), ws_c);
+    if (ws_c != NULL) zeroize_and_free_cstr(ws_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeConfirmBiometricIntentJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring nonce_utf8,
+    jstring selected_option_utf8,
+    jstring proof_json_utf8
+) {
+    (void)clazz;
+    char *nonce_c = jstring_dup_utf8(env, nonce_utf8);
+    char *opt_c = selected_option_utf8 != NULL ? jstring_dup_utf8(env, selected_option_utf8) : NULL;
+    char *proof_c = jstring_dup_utf8(env, proof_json_utf8);
+    char *raw = sw_mobile_confirm_biometric_intent_json(
+        handle_from_jlong(handle),
+        nonce_c,
+        opt_c,
+        proof_c
+    );
+    if (nonce_c != NULL) zeroize_and_free_cstr(nonce_c);
+    if (opt_c != NULL) zeroize_and_free_cstr(opt_c);
+    if (proof_c != NULL) zeroize_and_free_cstr(proof_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRollbackChainSnapshotJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring snapshot_id_utf8
+) {
+    (void)clazz;
+    char *snap_c = jstring_dup_utf8(env, snapshot_id_utf8);
+    char *raw = sw_mobile_rollback_chain_snapshot_json(handle_from_jlong(handle), snap_c);
+    if (snap_c != NULL) zeroize_and_free_cstr(snap_c);
+    return take_rust_json_to_jstring(env, raw);
+}
+
 /* Live OpenCL 1024f vector-add GPU compute smoke via dlopen (zero compile-time OpenCL SDK dep). */
 JNIEXPORT jstring JNICALL
 Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRunOpenClComputeSmokeJson(

@@ -972,6 +972,112 @@ char *sw_mobile_benchmark_live_inference_json(
     uint32_t num_tokens
 );
 
+/**
+ * Execute the complete `selfware-device-probe-v2` verified hardware, backend, 6-mode KV,
+ * residency, 12-interface peripheral HAL, 10-scaffold + 24-blueprint capability, and
+ * NIST FIPS 203/204 Post-Quantum self-test suite, returning a SHA-256-sealed JSON report
+ * (`0 B` cloud egress).
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_run_verified_device_probe_json(
+    SwMobileHandle *handle,
+    const char *host_sensor_json_or_null
+);
+
+/**
+ * Execute a strictly local read-only cross-app vault query (`query_vault_records`, `0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_query_vault_records_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
+ * Manage or evaluate offline local trigger rules (`schedule_local_trigger`, `0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_local_triggers_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
+ * Confirm and seal a biometric-gated PQ-wrapped `swbk1` offline vault backup (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_confirm_export_encrypted_backup_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8,
+    const char *biometric_proof_json_utf8
+);
+
+/**
+ * Read or update local encrypted user preferences (`manage_local_memory_and_prefs`, `0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_user_prefs_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
+ * Split the device's 256-bit `R_pq` sovereign root into `M`-of-`N` pure-Rust `GF(256)` Shamir
+ * Bech32m `swpqs1...` shares (`2 <= M <= N <= 7`, `0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_pq_split_shamir_json(
+    SwMobileHandle *handle,
+    uint8_t threshold_m,
+    uint8_t total_n
+);
+
+/**
+ * Statelessly decode non-secret metadata from a `swpqs1...` Shamir share (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_pq_decode_shamir_share_json(const char *share_utf8);
+
+/**
+ * Reconstruct the device's PQ sovereign identity from `>= M` `swpqs1...` Shamir shares (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_pq_reconstruct_shamir_json(
+    SwMobileHandle *handle,
+    const char *shares_json_array_utf8,
+    bool persist_to_vault
+);
+
+/**
+ * Verify the SHA-256 + NIST FIPS 204 `ML-DSA-65` commit chain of a local workspace (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_workspace_verify_pq_chain_json(
+    SwMobileHandle *handle,
+    const char *workspace_id
+);
+
+/**
+ * Validate a single-use hardware `BiometricApprovalProof` for a pending critical intent (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_confirm_biometric_intent_json(
+    SwMobileHandle *handle,
+    const char *confirmation_nonce_utf8,
+    const char *selected_option_utf8,
+    const char *biometric_proof_json_utf8
+);
+
+/**
+ * Atomically roll back the most recent bounded multi-step chain execution (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_rollback_chain_snapshot_json(
+    SwMobileHandle *handle,
+    const char *rollback_snapshot_id_utf8
+);
+
 #ifdef __cplusplus
 }
 #endif

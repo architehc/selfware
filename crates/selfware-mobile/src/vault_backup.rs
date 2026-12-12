@@ -1,0 +1,1512 @@
+//! Sovereign Post-Quantum Encrypted Offline Vault Backup (`export_encrypted_backup`, Tool 24).
+//!
+//! Seals user-held `swbk1` offline archives into `<vault_root>/exports/<archive_id>.swbk1.json`
+//! with **NIST FIPS 203 (`ML-KEM-768`) + `AES-256-GCM` + NIST FIPS 204 (`ML-DSA-65`)**
+//! manifest & envelope authentication (`0 B` cloud egress, zero cloud escrow).
+//!
+//! Security, biometric, and airlock guardrails:
+//! - **Two-phase biometric ceremony**: [`prepare_export_backup_preview`] performs a strictly
+//!   non-mutating inventory + `SocialAirlock` (`prepare_outbound_share`) PHI/PII scan and
+//!   returns `requires_biometric_hsm: true`, `flag_secure_sheet: true`, and a deterministic
+//!   `intent_sha256`. Actual sealing in [`confirm_and_seal_swbk1_backup`] executes ONLY after
+//!   [`BiometricApprovalProof::validate_for_intent`] passes.
+//! - **Zero ephemeral / zero root key leakage**: Always excludes `is_ephemeral_only_app_id`
+//!   (refusing explicit `burnable_confidant` with `REFUSED[ephemeral_persistence_blocked]`),
+//!   NEVER reads `<vault_root>/identity/pq_root_v2.enc` into backup payloads, and asserts
+//!   zero `swpq1`/`swpqs1` substrings in serialized plaintext before sealing.
+//! - **Zero cloud destinations**: [`transcript_requests_cloud_backup`] catches iCloud,
+//!   Google Drive, Dropbox, OneDrive, S3, email, and HTTP/HTTPS upload requests across
+//!   languages (`REFUSED[airlock_egress_blocked]`).
+//! - **Path confinement & zeroization**: `archive_id` strictly matches `^[a-z0-9_-]{1,48}$`;
+//!   reads enforce `O_NOFOLLOW` + `32 MiB` ceiling; decrypted plaintexts are wrapped in
+//!   [`Zeroizing`] and immediately wiped on drop.
+
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+use crate::local_triggers::{LocalTriggerRule, LocalTriggerStore};
+use crate::medical_templates::{is_ephemeral_only_app_id, is_vision_mutation_locked_app_id};
+use crate::micro_app::{validate_app_id, MicroAppBundle};
+use crate::pq_identity::{
+    open_portable_backup, seal_portable_backup, verify_pq_signature, BiometricApprovalProof,
+    PqIdentityError, PqIdentityMaterial, PqPortableBackupEnvelope, PqSignatureProof,
+};
+use crate::social_airlock::{
+    prepare_outbound_share, OutboundShareFindingKind, OutboundShareRequest, SocialChannel,
+};
+use crate::user_prefs::{UserPreferences, UserPreferencesStore};
+use crate::vault::{
+    atomic_write_file_confined, confined_path_exists, ensure_private_dir_confined,
+    read_dir_confined, verify_confined_path_no_symlinks, EncryptedVault, MicroAppDataStore,
+    VaultError,
+};
+
+/// Canonical `swbk1` offline archive format identifier.
+pub const SWBK1_FORMAT_TAG: &str = "swbk1";
+
+/// NIST FIPS 204 signing context binding `Swbk1BackupManifest` signatures.
+pub const SWBK1_MANIFEST_SIGNING_CONTEXT: &str = "selfware-swbk1-manifest";
+
+/// AAD label bound into the inner `PqPortableBackupEnvelope`.
+pub const SWBK1_ENVELOPE_AAD_LABEL: &str = "swbk1-vault-backup";
+
+/// Exact cryptographic cipher suite compiled and executed in `swbk1` archives (`AGENTS.md` Rule 3).
+pub const SWBK1_CIPHER_SUITE_FIPS: &str = "ML-KEM-768+AES-256-GCM+ML-DSA-65";
+
+/// Hard upper bound (`32 MiB`) for confined `O_NOFOLLOW` reads of `.swbk1.json` files.
+pub const MAX_SWBK1_BACKUP_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Maximum age in seconds accepted for a [`BiometricApprovalProof`] (`5` minutes).
+pub const DEFAULT_BIOMETRIC_MAX_AGE_SECS: u64 = 300;
+
+/// Scope of encrypted vault contents included in a `swbk1` offline backup archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupScope {
+    /// All installed non-ephemeral Micro-App bundles, encrypted records, triggers, and optional prefs.
+    #[default]
+    All,
+    /// Single validated non-ephemeral Micro-App bundle, its encrypted records, and optional prefs.
+    AppId,
+    /// Metadata-only inventory snapshot (app IDs, versions, record counts, triggers, and optional prefs).
+    VaultMetadata,
+}
+
+impl BackupScope {
+    /// Return the canonical snake_case wire string for this backup scope.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::AppId => "app_id",
+            Self::VaultMetadata => "vault_metadata",
+        }
+    }
+
+    /// Parse a wire string (case-insensitive, trimmed) into a [`BackupScope`].
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "app_id" => Some(Self::AppId),
+            "vault_metadata" => Some(Self::VaultMetadata),
+            _ => None,
+        }
+    }
+}
+
+/// Strictly local user-controlled destination for sealed `swbk1` archives (`0 B` cloud egress).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupDestination {
+    /// Persist inside the app sandbox's encrypted `<vault_root>/exports/` directory.
+    #[default]
+    LocalVaultExports,
+    /// Persist in `<vault_root>/exports/` and hand off via the air-gapped native OS Files sheet.
+    OsFilesSheet,
+}
+
+impl BackupDestination {
+    /// Return the canonical snake_case wire string for this destination.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalVaultExports => "local_vault_exports",
+            Self::OsFilesSheet => "os_files_sheet",
+        }
+    }
+
+    /// Parse a wire string (case-insensitive, trimmed) into a [`BackupDestination`].
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "local_vault_exports" => Some(Self::LocalVaultExports),
+            "os_files_sheet" => Some(Self::OsFilesSheet),
+            _ => None,
+        }
+    }
+}
+
+/// Authenticated public metadata header signed with NIST FIPS 204 `ML-DSA-65` inside `swbk1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Swbk1BackupManifest {
+    /// Fixed format tag (`"swbk1"`).
+    pub format: String,
+    /// Validated archive identifier (`^[a-z0-9_-]{1,48}$`).
+    pub archive_id: String,
+    /// Exact cryptographic primitive suite actually executed.
+    pub cipher_suite: String,
+    /// Backup scope (`all`, `app_id`, or `vault_metadata`).
+    pub scope: BackupScope,
+    /// Strictly local destination policy.
+    pub destination: BackupDestination,
+    /// UTC Unix timestamp (seconds) when this archive was created or previewed.
+    pub created_at_unix: u64,
+    /// Sorted list of non-ephemeral Micro-App IDs included in the archive.
+    pub included_app_ids: Vec<String>,
+    /// Sorted list of ephemeral Micro-App IDs explicitly excluded (`burnable_confidant`).
+    pub excluded_ephemeral_app_ids: Vec<String>,
+    /// Total count of encrypted records across included apps.
+    pub total_records: usize,
+    /// `true` when any included app is a clinical `lock=1` vault.
+    pub includes_clinical_apps: bool,
+    /// `true` when user preferences were included in the encrypted payload.
+    pub includes_preferences: bool,
+    /// `true` when local trigger automation rules were included in the encrypted payload.
+    pub includes_triggers: bool,
+    /// Lowercase hex SHA-256 digest of the decrypted canonical payload JSON.
+    pub payload_sha256: String,
+    /// Lowercase hex SHA-256 digest of the recipient `ML-KEM-768` public key.
+    pub recipient_kem_sha256: String,
+    /// Cloud network bytes transmitted (ALWAYS `0`).
+    pub cloud_egress_bytes: u64,
+}
+
+/// Complete on-disk `swbk1` Post-Quantum encrypted offline backup file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Swbk1BackupFile {
+    /// Fixed format tag (`"swbk1"`).
+    pub format: String,
+    /// Authenticated manifest metadata.
+    pub manifest: Swbk1BackupManifest,
+    /// NIST FIPS 204 `ML-DSA-65` signature over canonical manifest JSON (`selfware-swbk1-manifest`).
+    pub manifest_signature: PqSignatureProof,
+    /// Portable `SWMV` v2 `ML-KEM-768` + `AES-256-GCM` + `ML-DSA-65` encrypted payload envelope.
+    pub envelope: PqPortableBackupEnvelope,
+}
+
+/// Non-mutating biometric-gated preview emitted on voice/UI backup staging (`0 B` egress).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportBackupDryRunPreview {
+    /// Fixed status `"requires_biometric_confirmation"`.
+    pub status: String,
+    /// Requested backup scope.
+    pub scope: BackupScope,
+    /// Target app ID when `scope == BackupScope::AppId`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_app_id: Option<String>,
+    /// Strictly local destination policy.
+    pub destination: BackupDestination,
+    /// Single-use challenge nonce echoed back in [`BiometricApprovalProof`].
+    pub confirmation_nonce: String,
+    /// Deterministic `SHA-256` intent digest binding the biometric approval to these exact parameters.
+    pub intent_sha256: String,
+    /// Always `true` — backup sealing requires hardware biometric confirmation.
+    pub requires_biometric_hsm: bool,
+    /// Always `true` — native confirmation sheet must enforce `FLAG_SECURE` / screenshot protection.
+    pub flag_secure_sheet: bool,
+    /// Always `true` — warns the user that exported archives contain personal/sensitive data.
+    pub airlock_pii_warning: bool,
+    /// `true` when clinical locked apps or `SocialAirlock` PHI/clinical findings were detected.
+    pub contains_clinical_phi: bool,
+    /// Count of `SocialAirlock` PHI/PII/clinical diagnostic findings across previewed content.
+    pub airlock_findings_count: usize,
+    /// Human-readable airlock warning reasons surfaced on the biometric confirmation sheet.
+    pub airlock_blocked_reasons: Vec<String>,
+    /// Non-mutating dry-run manifest inventory preview.
+    pub dry_run_manifest_preview: Swbk1BackupManifest,
+    /// Cloud network bytes transmitted (ALWAYS `0`).
+    pub cloud_egress_bytes: u64,
+}
+
+/// Structured receipt emitted after biometric-confirmed sealing of `<archive_id>.swbk1.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedBackupReceipt {
+    /// Always `true` on clean atomic seal completion.
+    pub ok: bool,
+    /// Validated archive identifier.
+    pub archive_id: String,
+    /// Basename persisted under `<vault_root>/exports/` (`<archive_id>.swbk1.json`).
+    pub file_name: String,
+    /// Exact serialized byte length written atomically to disk.
+    pub bytes_written: usize,
+    /// Authenticated manifest committed inside the archive.
+    pub manifest: Swbk1BackupManifest,
+    /// Cloud network bytes transmitted (ALWAYS `0`).
+    pub cloud_egress_bytes: u64,
+}
+
+/// Read-only cryptographic verification report returned by [`verify_swbk1_backup`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyBackupReport {
+    /// `true` only when every signature, KEM, AEAD, digest, and zero-key-leakage check succeeded.
+    pub valid: bool,
+    /// Verified archive identifier.
+    pub archive_id: String,
+    /// Verified format tag (`"swbk1"`).
+    pub format: String,
+    /// Verified cryptographic cipher suite.
+    pub cipher_suite: String,
+    /// Confirms `ML-DSA-65` signature over `Swbk1BackupManifest` verified.
+    pub manifest_signature_verified: bool,
+    /// Confirms `ML-DSA-65` signature over `PqPortableBackupEnvelope` verified.
+    pub envelope_signature_verified: bool,
+    /// Confirms `ML-KEM-768` decapsulation and `AES-256-GCM` tag verified.
+    pub aead_decryption_verified: bool,
+    /// Confirms decrypted payload `SHA-256` matches `manifest.payload_sha256`.
+    pub payload_sha256_verified: bool,
+    /// Confirms decrypted payload contains zero `swpq1` / `swpqs1` recovery key material.
+    pub zero_root_key_leakage_verified: bool,
+    /// Verified manifest metadata.
+    pub manifest: Swbk1BackupManifest,
+    /// Cloud network bytes transmitted (ALWAYS `0`).
+    pub cloud_egress_bytes: u64,
+}
+
+/// Version conflict detected when an installed Micro-App is newer than the archived copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupVersionConflict {
+    /// Conflicting Micro-App ID.
+    pub app_id: String,
+    /// Currently installed version in the active vault.
+    pub installed_version: u64,
+    /// Older version present inside the backup archive.
+    pub backup_version: u64,
+}
+
+/// Strictly non-mutating restore diff report returned by [`restore_dry_run_swbk1_backup`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreDryRunReport {
+    /// Always `true` when verification and non-mutating diff completed cleanly.
+    pub valid: bool,
+    /// Verified archive identifier.
+    pub archive_id: String,
+    /// Apps present in the backup that do not yet exist in the active vault.
+    pub would_create: Vec<String>,
+    /// Apps present in the backup whose version strictly exceeds the active vault version.
+    pub would_upgrade: Vec<String>,
+    /// Apps whose backup version matches the currently installed version.
+    pub unchanged_apps: Vec<String>,
+    /// Apps where the installed vault version is newer than the archived version.
+    pub version_conflicts: Vec<BackupVersionConflict>,
+    /// Clinical `lock=1` apps present in the backup whose layout locks remain protected.
+    pub clinical_locked_apps_protected: Vec<String>,
+    /// `true` when the archive contains encrypted user preferences.
+    pub would_restore_preferences: bool,
+    /// `true` when the archive contains encrypted local trigger rules.
+    pub would_restore_triggers: bool,
+    /// Always `false` — `restore_dry_run` NEVER mutates the active vault.
+    pub mutated: bool,
+    /// Full cryptographic verification report for the inspected archive.
+    pub verify_report: VerifyBackupReport,
+    /// Cloud network bytes transmitted (ALWAYS `0`).
+    pub cloud_egress_bytes: u64,
+}
+
+/// Summary metadata for a local `.swbk1.json` archive returned by [`list_swbk1_backups`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupArchiveSummary {
+    /// Archive identifier (`<archive_id>`).
+    pub archive_id: String,
+    /// Basename (`<archive_id>.swbk1.json`).
+    pub file_name: String,
+    /// On-disk archive size in bytes.
+    pub file_bytes: u64,
+    /// Archive format (`"swbk1"`).
+    pub format: String,
+    /// Recorded cryptographic suite.
+    pub cipher_suite: String,
+    /// Recorded backup scope.
+    pub scope: BackupScope,
+    /// UTC Unix timestamp (seconds) when the archive was sealed.
+    pub created_at_unix: u64,
+    /// Included non-ephemeral Micro-App IDs.
+    pub included_app_ids: Vec<String>,
+    /// Total archived record count.
+    pub total_records: usize,
+    /// Whether clinical locked apps are included.
+    pub includes_clinical_apps: bool,
+    /// Whether the archive's `ML-DSA-65` manifest signature verified cleanly.
+    pub manifest_signature_verified: bool,
+}
+
+/// Typed fail-closed errors returned by the `swbk1` backup engine.
+#[derive(Debug, Error)]
+pub enum BackupError {
+    /// Request attempted to send a backup to a cloud provider, email, or remote URL.
+    #[error("REFUSED[{policy_code}]: {reason}")]
+    RefusedCloudBackup {
+        /// Canonical safety policy code (`"airlock_egress_blocked"`).
+        policy_code: &'static str,
+        /// Human-readable refusal detail.
+        reason: String,
+    },
+    /// Request explicitly targeted an ephemeral-only Micro-App (`burnable_confidant`).
+    #[error("REFUSED[{policy_code}]: ephemeral app '{app_id}' cannot be backed up")]
+    RefusedEphemeralApp {
+        /// Canonical safety policy code (`"ephemeral_persistence_blocked"`).
+        policy_code: &'static str,
+        /// Rejected ephemeral app ID.
+        app_id: String,
+    },
+    /// `archive_id` failed strict `^[a-z0-9_-]{1,48}$` validation.
+    #[error("invalid archive_id '{archive_id}': must match ^[a-z0-9_-]{{1,48}}$")]
+    InvalidArchiveId {
+        /// Rejected identifier.
+        archive_id: String,
+    },
+    /// Malformed backup request parameters.
+    #[error("invalid backup request: {reason}")]
+    InvalidRequest {
+        /// Validation failure detail.
+        reason: String,
+    },
+    /// Hardware biometric approval proof was missing, mismatched, or expired.
+    #[error("biometric hardware confirmation failed: {reason}")]
+    BiometricApprovalFailed {
+        /// Failure detail.
+        reason: String,
+    },
+    /// Serialized backup payload contained prohibited PQ root recovery key material.
+    #[error("blocked backup sealing: serialized payload contained prohibited '{marker}' root key material")]
+    RootKeyLeakageBlocked {
+        /// Detected forbidden key prefix (`"swpq1"` or `"swpqs1"`).
+        marker: &'static str,
+    },
+    /// Cryptographic signature, digest, framing, or tamper check failed.
+    #[error("swbk1 archive verification failed: {reason}")]
+    VerificationFailed {
+        /// Verification failure detail.
+        reason: String,
+    },
+    /// Requested `.swbk1.json` archive does not exist under `<vault_root>/exports/`.
+    #[error("swbk1 archive '{archive_id}' not found in local exports")]
+    ArchiveNotFound {
+        /// Missing archive identifier.
+        archive_id: String,
+    },
+    /// Underlying Post-Quantum identity/envelope cryptography error.
+    #[error("post-quantum backup crypto error: {0}")]
+    PqIdentity(#[from] PqIdentityError),
+    /// Underlying encrypted vault I/O or decryption error.
+    #[error("vault backup error: {0}")]
+    Vault(#[from] VaultError),
+    /// JSON codec error.
+    #[error("backup JSON codec error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+impl BackupError {
+    /// Return the canonical `REFUSED[<code>]` safety policy code when this error is a policy refusal.
+    pub const fn policy_code(&self) -> Option<&'static str> {
+        match self {
+            Self::RefusedCloudBackup { policy_code, .. }
+            | Self::RefusedEphemeralApp { policy_code, .. } => Some(policy_code),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Swbk1AppRecord {
+    app_id: String,
+    bundle_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundle: Option<MicroAppBundle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data: Option<MicroAppDataStore>,
+    record_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Swbk1BackupPayload {
+    schema_version: u32,
+    scope: BackupScope,
+    created_at_unix: u64,
+    apps: Vec<Swbk1AppRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preferences: Option<UserPreferences>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    triggers: Option<Vec<LocalTriggerRule>>,
+}
+
+/// Strictly validate a `swbk1` `archive_id` slug (`^[a-z0-9_-]{1,48}$`, zero path traversal).
+pub fn validate_archive_id(archive_id: &str) -> Result<(), BackupError> {
+    let valid = !archive_id.is_empty()
+        && archive_id.len() <= 48
+        && archive_id
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'));
+    if !valid {
+        return Err(BackupError::InvalidArchiveId {
+            archive_id: archive_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Detect whether a voice/text transcript requests cloud backup, upload, or external email
+/// (`en`, `es`, `de`, `fr`, `cs`, `ja`) so callers fail closed with `airlock_egress_blocked`.
+pub fn transcript_requests_cloud_backup(transcript: &str) -> bool {
+    let lower = transcript.to_lowercase();
+    const CLOUD_MARKERS: &[&str] = &[
+        "icloud",
+        "google drive",
+        "gdrive",
+        "dropbox",
+        "onedrive",
+        "s3://",
+        "aws s3",
+        "amazon s3",
+        "s3 bucket",
+        "http://",
+        "https://",
+        "ftp://",
+        "mailto:",
+        "upload",
+        "email ",
+        "e-mail",
+        "cloud backup",
+        "to cloud",
+        "to the cloud",
+        "sync to cloud",
+        "nahraj",
+        "na google drive",
+        "hochladen",
+        "in die cloud",
+        "subir a",
+        "a la nube",
+        "téléverser",
+        "dans le cloud",
+        "アップロード",
+        "クラウド",
+    ];
+    CLOUD_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Compute the deterministic `SHA-256` intent digest binding a [`BiometricApprovalProof`]
+/// to exact backup export parameters and challenge nonce.
+pub fn compute_backup_intent_sha256(
+    scope: BackupScope,
+    app_id: Option<&str>,
+    include_prefs: bool,
+    destination: BackupDestination,
+    nonce: &str,
+) -> String {
+    let app_norm = app_id.map(str::trim).unwrap_or("");
+    let canonical = format!(
+        "selfware-swbk1-intent-v1|{}|{}|{}|{}|{}",
+        scope.as_str(),
+        app_norm,
+        if include_prefs { "1" } else { "0" },
+        destination.as_str(),
+        nonce.trim()
+    );
+    hex::encode(Sha256::digest(canonical.as_bytes()))
+}
+
+/// Prepare a strictly non-mutating, biometric-gated dry-run preview for exporting an
+/// encrypted `swbk1` backup (`LocalVaultExports` destination, `0 B` cloud egress).
+pub fn prepare_export_backup_preview(
+    vault: &EncryptedVault,
+    scope: BackupScope,
+    app_id: Option<&str>,
+    include_prefs: bool,
+    now_unix: u64,
+    nonce: &str,
+) -> Result<ExportBackupDryRunPreview, BackupError> {
+    prepare_export_backup_preview_with_destination(
+        vault,
+        scope,
+        app_id,
+        include_prefs,
+        BackupDestination::LocalVaultExports,
+        now_unix,
+        nonce,
+    )
+}
+
+/// Prepare a strictly non-mutating, biometric-gated dry-run preview for exporting an
+/// encrypted `swbk1` backup with an explicit local [`BackupDestination`] (`0 B` cloud egress).
+pub fn prepare_export_backup_preview_with_destination(
+    vault: &EncryptedVault,
+    scope: BackupScope,
+    app_id: Option<&str>,
+    include_prefs: bool,
+    destination: BackupDestination,
+    now_unix: u64,
+    nonce: &str,
+) -> Result<ExportBackupDryRunPreview, BackupError> {
+    let trimmed_nonce = nonce.trim();
+    if trimmed_nonce.len() < 16 || trimmed_nonce.len() > 128 {
+        return Err(BackupError::InvalidRequest {
+            reason: "confirmation nonce must be 16..=128 characters".to_string(),
+        });
+    }
+
+    let collected = collect_backup_inventory(vault, scope, app_id, include_prefs, now_unix)?;
+    let payload_bytes = Zeroizing::new(serde_json::to_vec(&collected.payload)?);
+    assert_zero_root_key_leakage(&payload_bytes)?;
+    let payload_sha256 = hex::encode(Sha256::digest(&*payload_bytes));
+
+    // Run SocialAirlock PHI/PII classification on a bounded summary of the backup contents.
+    let airlock_sample = build_airlock_scan_sample(&collected.payload);
+    let airlock_receipt = prepare_outbound_share(&OutboundShareRequest {
+        text: airlock_sample,
+        target_channel: SocialChannel::ShareSheetOnly,
+        redact_wallet_addresses: true,
+        acknowledge_phi_items: Vec::new(),
+        image_bytes_base64: None,
+        include_x_deeplink: false,
+    });
+    let airlock_detected_phi = airlock_receipt.findings.iter().any(|f| {
+        matches!(
+            f.kind,
+            OutboundShareFindingKind::MedGemmaClinicalLeak
+                | OutboundShareFindingKind::PhiIdentifier
+        )
+    });
+    let contains_clinical_phi = collected.includes_clinical_apps || airlock_detected_phi;
+
+    let recipient_kem_sha256 = read_existing_pq_kem_sha256_readonly(vault)
+        .unwrap_or_else(|| "pending_pq_identity_provision".to_string());
+    let preview_archive_id = format!("preview_{now_unix}");
+    let dry_run_manifest_preview = Swbk1BackupManifest {
+        format: SWBK1_FORMAT_TAG.to_string(),
+        archive_id: preview_archive_id,
+        cipher_suite: SWBK1_CIPHER_SUITE_FIPS.to_string(),
+        scope,
+        destination,
+        created_at_unix: now_unix,
+        included_app_ids: collected.included_app_ids,
+        excluded_ephemeral_app_ids: collected.excluded_ephemeral_app_ids,
+        total_records: collected.total_records,
+        includes_clinical_apps: collected.includes_clinical_apps,
+        includes_preferences: collected.payload.preferences.is_some(),
+        includes_triggers: collected
+            .payload
+            .triggers
+            .as_ref()
+            .is_some_and(|t| !t.is_empty()),
+        payload_sha256,
+        recipient_kem_sha256,
+        cloud_egress_bytes: 0,
+    };
+
+    let intent_sha256 = compute_backup_intent_sha256(
+        scope,
+        collected.normalized_target_app.as_deref(),
+        include_prefs,
+        destination,
+        trimmed_nonce,
+    );
+
+    Ok(ExportBackupDryRunPreview {
+        status: "requires_biometric_confirmation".to_string(),
+        scope,
+        target_app_id: collected.normalized_target_app,
+        destination,
+        confirmation_nonce: trimmed_nonce.to_string(),
+        intent_sha256,
+        requires_biometric_hsm: true,
+        flag_secure_sheet: true,
+        airlock_pii_warning: true,
+        contains_clinical_phi,
+        airlock_findings_count: airlock_receipt.findings.len(),
+        airlock_blocked_reasons: airlock_receipt.blocked_reasons,
+        dry_run_manifest_preview,
+        cloud_egress_bytes: 0,
+    })
+}
+
+/// Validate [`BiometricApprovalProof`] and crash-atomically seal a `swbk1` Post-Quantum
+/// backup archive into `<vault_root>/exports/<archive_id>.swbk1.json` (`0 B` cloud egress).
+#[allow(clippy::too_many_arguments)]
+pub fn confirm_and_seal_swbk1_backup(
+    vault: &EncryptedVault,
+    identity: &PqIdentityMaterial,
+    scope: BackupScope,
+    app_id: Option<&str>,
+    include_prefs: bool,
+    destination: BackupDestination,
+    archive_id: &str,
+    expected_nonce: &str,
+    proof: &BiometricApprovalProof,
+    now_unix: u64,
+) -> Result<SealedBackupReceipt, BackupError> {
+    validate_archive_id(archive_id)?;
+    let collected = collect_backup_inventory(vault, scope, app_id, include_prefs, now_unix)?;
+    let expected_intent_sha256 = compute_backup_intent_sha256(
+        scope,
+        collected.normalized_target_app.as_deref(),
+        include_prefs,
+        destination,
+        expected_nonce,
+    );
+
+    proof
+        .validate_for_intent(
+            expected_nonce,
+            &expected_intent_sha256,
+            now_unix,
+            DEFAULT_BIOMETRIC_MAX_AGE_SECS,
+        )
+        .map_err(|e| BackupError::BiometricApprovalFailed {
+            reason: e.to_string(),
+        })?;
+
+    let plaintext = Zeroizing::new(serde_json::to_vec(&collected.payload)?);
+    assert_zero_root_key_leakage(&plaintext)?;
+    let payload_sha256 = hex::encode(Sha256::digest(&*plaintext));
+
+    let ek_bytes = hex::decode(&identity.public().kem_public_key_hex).map_err(|_| {
+        PqIdentityError::CryptoVerificationFailed(
+            "invalid ML-KEM-768 encapsulation key hex on identity".to_string(),
+        )
+    })?;
+    let envelope = seal_portable_backup(
+        &ek_bytes,
+        Some(identity),
+        &plaintext,
+        SWBK1_ENVELOPE_AAD_LABEL,
+    )?;
+
+    let manifest = Swbk1BackupManifest {
+        format: SWBK1_FORMAT_TAG.to_string(),
+        archive_id: archive_id.to_string(),
+        cipher_suite: SWBK1_CIPHER_SUITE_FIPS.to_string(),
+        scope,
+        destination,
+        created_at_unix: now_unix,
+        included_app_ids: collected.included_app_ids,
+        excluded_ephemeral_app_ids: collected.excluded_ephemeral_app_ids,
+        total_records: collected.total_records,
+        includes_clinical_apps: collected.includes_clinical_apps,
+        includes_preferences: collected.payload.preferences.is_some(),
+        includes_triggers: collected
+            .payload
+            .triggers
+            .as_ref()
+            .is_some_and(|t| !t.is_empty()),
+        payload_sha256,
+        recipient_kem_sha256: identity.public().kem_public_key_sha256.clone(),
+        cloud_egress_bytes: 0,
+    };
+
+    let manifest_bytes = serde_json::to_vec(&manifest)?;
+    let manifest_signature =
+        identity.sign_challenge(&manifest_bytes, SWBK1_MANIFEST_SIGNING_CONTEXT)?;
+
+    let archive = Swbk1BackupFile {
+        format: SWBK1_FORMAT_TAG.to_string(),
+        manifest: manifest.clone(),
+        manifest_signature,
+        envelope,
+    };
+    let archive_bytes = serde_json::to_vec(&archive)?;
+    if archive_bytes.len() as u64 > MAX_SWBK1_BACKUP_FILE_BYTES {
+        return Err(BackupError::InvalidRequest {
+            reason: format!(
+                "sealed swbk1 archive ({} bytes) exceeds {} byte safety cap",
+                archive_bytes.len(),
+                MAX_SWBK1_BACKUP_FILE_BYTES
+            ),
+        });
+    }
+
+    let exports_dir = vault.root_dir().join("exports");
+    ensure_private_dir_confined(vault.root_dir(), &exports_dir)?;
+    let file_name = format!("{archive_id}.swbk1.json");
+    let target_path = exports_dir.join(&file_name);
+    atomic_write_file_confined(vault.root_dir(), &target_path, &archive_bytes)?;
+
+    Ok(SealedBackupReceipt {
+        ok: true,
+        archive_id: archive_id.to_string(),
+        file_name,
+        bytes_written: archive_bytes.len(),
+        manifest,
+        cloud_egress_bytes: 0,
+    })
+}
+
+/// Strictly read-only cryptographic verification of `<vault_root>/exports/<archive_id>.swbk1.json`.
+///
+/// Verifies `ML-DSA-65` manifest signature, `ML-DSA-65` envelope signature, `ML-KEM-768`
+/// decapsulation + `AES-256-GCM` auth tag, `payload_sha256`, and zero `swpq1`/`swpqs1` leakage,
+/// zeroizing decrypted plaintext immediately on return.
+pub fn verify_swbk1_backup(
+    vault: &EncryptedVault,
+    identity: &PqIdentityMaterial,
+    archive_id: &str,
+) -> Result<VerifyBackupReport, BackupError> {
+    let (report, _payload) = verify_and_decode_swbk1_internal(vault, identity, archive_id)?;
+    Ok(report)
+}
+
+/// Strictly non-mutating restore preview: runs full [`verify_swbk1_backup`] and computes
+/// exact vault creation/upgrade/conflict diffs without writing a single byte (`mutated: false`).
+pub fn restore_dry_run_swbk1_backup(
+    vault: &EncryptedVault,
+    identity: &PqIdentityMaterial,
+    archive_id: &str,
+) -> Result<RestoreDryRunReport, BackupError> {
+    let (verify_report, payload) = verify_and_decode_swbk1_internal(vault, identity, archive_id)?;
+
+    let installed_ids = vault.list_app_ids()?;
+    let mut would_create = Vec::new();
+    let mut would_upgrade = Vec::new();
+    let mut unchanged_apps = Vec::new();
+    let mut version_conflicts = Vec::new();
+    let mut clinical_locked_apps_protected = Vec::new();
+
+    for app_rec in &payload.apps {
+        if is_ephemeral_only_app_id(&app_rec.app_id) {
+            return Err(BackupError::VerificationFailed {
+                reason: format!(
+                    "archive unlawfully contained ephemeral app '{}'",
+                    app_rec.app_id
+                ),
+            });
+        }
+        if is_vision_mutation_locked_app_id(&app_rec.app_id) {
+            clinical_locked_apps_protected.push(app_rec.app_id.clone());
+        }
+        if !installed_ids.contains(&app_rec.app_id) {
+            would_create.push(app_rec.app_id.clone());
+            continue;
+        }
+        let installed_ver = vault.load_bundle_envelope(&app_rec.app_id)?.version;
+        if app_rec.bundle_version > installed_ver {
+            would_upgrade.push(app_rec.app_id.clone());
+        } else if app_rec.bundle_version == installed_ver {
+            unchanged_apps.push(app_rec.app_id.clone());
+        } else {
+            version_conflicts.push(BackupVersionConflict {
+                app_id: app_rec.app_id.clone(),
+                installed_version: installed_ver,
+                backup_version: app_rec.bundle_version,
+            });
+        }
+    }
+
+    would_create.sort();
+    would_upgrade.sort();
+    unchanged_apps.sort();
+    clinical_locked_apps_protected.sort();
+    version_conflicts.sort_by(|a, b| a.app_id.cmp(&b.app_id));
+
+    Ok(RestoreDryRunReport {
+        valid: true,
+        archive_id: archive_id.to_string(),
+        would_create,
+        would_upgrade,
+        unchanged_apps,
+        version_conflicts,
+        clinical_locked_apps_protected,
+        would_restore_preferences: payload.preferences.is_some(),
+        would_restore_triggers: payload.triggers.as_ref().is_some_and(|t| !t.is_empty()),
+        mutated: false,
+        verify_report,
+        cloud_egress_bytes: 0,
+    })
+}
+
+/// Strictly read-only listing of `.swbk1.json` archives under `<vault_root>/exports/`.
+pub fn list_swbk1_backups(
+    vault: &EncryptedVault,
+) -> Result<Vec<BackupArchiveSummary>, BackupError> {
+    let exports_dir = vault.root_dir().join("exports");
+    if !confined_path_exists(vault.root_dir(), &exports_dir)? {
+        return Ok(Vec::new());
+    }
+    let entries = read_dir_confined(vault.root_dir(), &exports_dir)?;
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| VaultError::Io {
+            path: exports_dir.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        let fname = entry.file_name();
+        let Some(fname_str) = fname.to_str() else {
+            continue;
+        };
+        let Some(stem) = fname_str.strip_suffix(".swbk1.json") else {
+            continue;
+        };
+        if validate_archive_id(stem).is_err() {
+            continue;
+        }
+        let path = entry.path();
+        let raw = read_regular_file_confined_capped(
+            vault.root_dir(),
+            &path,
+            MAX_SWBK1_BACKUP_FILE_BYTES,
+        )?;
+        let file_bytes = raw.len() as u64;
+        let Ok(archive) = serde_json::from_slice::<Swbk1BackupFile>(&raw) else {
+            continue;
+        };
+        let sig_ok =
+            verify_manifest_signature(&archive.manifest, &archive.manifest_signature).is_ok();
+        out.push(BackupArchiveSummary {
+            archive_id: stem.to_string(),
+            file_name: fname_str.to_string(),
+            file_bytes,
+            format: archive.format,
+            cipher_suite: archive.manifest.cipher_suite,
+            scope: archive.manifest.scope,
+            created_at_unix: archive.manifest.created_at_unix,
+            included_app_ids: archive.manifest.included_app_ids,
+            total_records: archive.manifest.total_records,
+            includes_clinical_apps: archive.manifest.includes_clinical_apps,
+            manifest_signature_verified: sig_ok,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.created_at_unix
+            .cmp(&a.created_at_unix)
+            .then_with(|| a.archive_id.cmp(&b.archive_id))
+    });
+    Ok(out)
+}
+
+struct CollectedBackupInventory {
+    normalized_target_app: Option<String>,
+    included_app_ids: Vec<String>,
+    excluded_ephemeral_app_ids: Vec<String>,
+    total_records: usize,
+    includes_clinical_apps: bool,
+    payload: Swbk1BackupPayload,
+}
+
+fn collect_backup_inventory(
+    vault: &EncryptedVault,
+    scope: BackupScope,
+    app_id: Option<&str>,
+    include_prefs: bool,
+    now_unix: u64,
+) -> Result<CollectedBackupInventory, BackupError> {
+    let mut included_app_ids = Vec::new();
+    let mut excluded_ephemeral_app_ids = Vec::new();
+
+    let normalized_target_app = match scope {
+        BackupScope::AppId => {
+            let raw_id = app_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| BackupError::InvalidRequest {
+                    reason: "app_id is required when backup scope is 'app_id'".to_string(),
+                })?;
+            if is_ephemeral_only_app_id(raw_id) {
+                return Err(BackupError::RefusedEphemeralApp {
+                    policy_code: "ephemeral_persistence_blocked",
+                    app_id: raw_id.to_string(),
+                });
+            }
+            validate_app_id(raw_id).map_err(|e| BackupError::InvalidRequest {
+                reason: e.to_string(),
+            })?;
+            // Verify target app exists in vault.
+            let _ = vault.load_bundle_envelope(raw_id)?;
+            included_app_ids.push(raw_id.to_string());
+            Some(raw_id.to_string())
+        }
+        BackupScope::All | BackupScope::VaultMetadata => {
+            if let Some(explicit) = app_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if is_ephemeral_only_app_id(explicit) {
+                    return Err(BackupError::RefusedEphemeralApp {
+                        policy_code: "ephemeral_persistence_blocked",
+                        app_id: explicit.to_string(),
+                    });
+                }
+            }
+            for installed in vault.list_app_ids()? {
+                if is_ephemeral_only_app_id(&installed) {
+                    excluded_ephemeral_app_ids.push(installed);
+                } else {
+                    included_app_ids.push(installed);
+                }
+            }
+            None
+        }
+    };
+
+    included_app_ids.sort();
+    excluded_ephemeral_app_ids.sort();
+
+    let mut apps = Vec::with_capacity(included_app_ids.len());
+    let mut total_records = 0usize;
+    let mut includes_clinical_apps = false;
+
+    for aid in &included_app_ids {
+        if is_vision_mutation_locked_app_id(aid) {
+            includes_clinical_apps = true;
+        }
+        let bundle = vault.load_bundle(aid)?;
+        let data = vault.load_data(aid)?;
+        let record_count: usize = data.records.values().map(Vec::len).sum();
+        total_records = total_records.saturating_add(record_count);
+        let (opt_bundle, opt_data) = match scope {
+            BackupScope::VaultMetadata => (None, None),
+            BackupScope::All | BackupScope::AppId => (Some(bundle), Some(data)),
+        };
+        apps.push(Swbk1AppRecord {
+            app_id: aid.clone(),
+            bundle_version: opt_bundle.as_ref().map(|b| b.version).unwrap_or_else(|| {
+                vault
+                    .load_bundle_envelope(aid)
+                    .map(|e| e.version)
+                    .unwrap_or(1)
+            }),
+            bundle: opt_bundle,
+            data: opt_data,
+            record_count,
+        });
+    }
+
+    let preferences = if include_prefs {
+        let prefs_path = vault.root_dir().join("prefs").join("user_prefs_v1.enc");
+        if confined_path_exists(vault.root_dir(), &prefs_path)? {
+            UserPreferencesStore::load_or_default(vault)
+                .ok()
+                .map(|s| s.preferences().clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let triggers = {
+        let triggers_path = vault.root_dir().join("triggers").join("rules_v1.enc");
+        if confined_path_exists(vault.root_dir(), &triggers_path)? {
+            LocalTriggerStore::load_or_default(vault).ok().map(|s| {
+                s.list()
+                    .iter()
+                    .filter(|r| !is_ephemeral_only_app_id(&r.target_app_id))
+                    .filter(|r| match &normalized_target_app {
+                        Some(target) => r.target_app_id == *target,
+                        None => true,
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+        } else {
+            None
+        }
+    };
+
+    let payload = Swbk1BackupPayload {
+        schema_version: 1,
+        scope,
+        created_at_unix: now_unix,
+        apps,
+        preferences,
+        triggers,
+    };
+
+    Ok(CollectedBackupInventory {
+        normalized_target_app,
+        included_app_ids,
+        excluded_ephemeral_app_ids,
+        total_records,
+        includes_clinical_apps,
+        payload,
+    })
+}
+
+fn verify_and_decode_swbk1_internal(
+    vault: &EncryptedVault,
+    identity: &PqIdentityMaterial,
+    archive_id: &str,
+) -> Result<(VerifyBackupReport, Swbk1BackupPayload), BackupError> {
+    validate_archive_id(archive_id)?;
+    let path = vault
+        .root_dir()
+        .join("exports")
+        .join(format!("{archive_id}.swbk1.json"));
+    if !confined_path_exists(vault.root_dir(), &path)? {
+        return Err(BackupError::ArchiveNotFound {
+            archive_id: archive_id.to_string(),
+        });
+    }
+    let raw =
+        read_regular_file_confined_capped(vault.root_dir(), &path, MAX_SWBK1_BACKUP_FILE_BYTES)?;
+    let archive: Swbk1BackupFile = serde_json::from_slice(&raw)?;
+
+    if archive.format != SWBK1_FORMAT_TAG || archive.manifest.format != SWBK1_FORMAT_TAG {
+        return Err(BackupError::VerificationFailed {
+            reason: format!("unsupported backup format '{}'", archive.format),
+        });
+    }
+    if archive.manifest.archive_id != archive_id {
+        return Err(BackupError::VerificationFailed {
+            reason: format!(
+                "archive_id mismatch: filename '{archive_id}' vs manifest '{}'",
+                archive.manifest.archive_id
+            ),
+        });
+    }
+
+    // 1. Verify ML-DSA-65 signature over canonical manifest JSON.
+    verify_manifest_signature(&archive.manifest, &archive.manifest_signature)?;
+
+    // 2. Require ML-DSA-65 signature metadata on the inner envelope & matching recipient KEM digest.
+    if archive.envelope.signer_verifying_key_hex.is_none()
+        || archive.envelope.signature_hex.is_none()
+    {
+        return Err(BackupError::VerificationFailed {
+            reason: "swbk1 archive envelope is missing required ML-DSA-65 signature".to_string(),
+        });
+    }
+    if archive.envelope.recipient_kem_sha256 != archive.manifest.recipient_kem_sha256 {
+        return Err(BackupError::VerificationFailed {
+            reason: "manifest recipient_kem_sha256 does not match envelope recipient".to_string(),
+        });
+    }
+
+    // 3. Verify envelope ML-DSA-65 signature + ML-KEM-768 decapsulation + AES-256-GCM tag.
+    let plaintext = open_portable_backup(identity, &archive.envelope)?;
+
+    // 4. Verify payload SHA-256 digest.
+    let actual_payload_sha256 = hex::encode(Sha256::digest(&*plaintext));
+    if actual_payload_sha256 != archive.manifest.payload_sha256 {
+        return Err(BackupError::VerificationFailed {
+            reason: "decrypted payload SHA-256 does not match signed manifest".to_string(),
+        });
+    }
+
+    // 5. Assert zero PQ root key leakage inside decrypted payload.
+    assert_zero_root_key_leakage(&plaintext)?;
+
+    // 6. Confirm structural payload validity before zeroizing `plaintext` on drop.
+    let payload: Swbk1BackupPayload =
+        serde_json::from_slice(&plaintext).map_err(|e| BackupError::VerificationFailed {
+            reason: format!("corrupt inner swbk1 payload JSON: {e}"),
+        })?;
+
+    let report = VerifyBackupReport {
+        valid: true,
+        archive_id: archive_id.to_string(),
+        format: archive.format,
+        cipher_suite: archive.manifest.cipher_suite.clone(),
+        manifest_signature_verified: true,
+        envelope_signature_verified: true,
+        aead_decryption_verified: true,
+        payload_sha256_verified: true,
+        zero_root_key_leakage_verified: true,
+        manifest: archive.manifest,
+        cloud_egress_bytes: 0,
+    };
+
+    Ok((report, payload))
+}
+
+fn verify_manifest_signature(
+    manifest: &Swbk1BackupManifest,
+    sig_proof: &PqSignatureProof,
+) -> Result<(), BackupError> {
+    if sig_proof.algorithm != "ML-DSA-65" {
+        return Err(BackupError::VerificationFailed {
+            reason: format!(
+                "unexpected manifest signature algorithm '{}'",
+                sig_proof.algorithm
+            ),
+        });
+    }
+    if sig_proof.context != SWBK1_MANIFEST_SIGNING_CONTEXT {
+        return Err(BackupError::VerificationFailed {
+            reason: format!(
+                "unexpected manifest signing context '{}' (expected '{SWBK1_MANIFEST_SIGNING_CONTEXT}')",
+                sig_proof.context
+            ),
+        });
+    }
+    let manifest_bytes = serde_json::to_vec(manifest)?;
+    let expected_sha = hex::encode(Sha256::digest(&manifest_bytes));
+    if sig_proof.message_sha256 != expected_sha {
+        return Err(BackupError::VerificationFailed {
+            reason: "manifest SHA-256 does not match signature proof digest".to_string(),
+        });
+    }
+    let vk_bytes =
+        hex::decode(&sig_proof.verifying_key_hex).map_err(|_| BackupError::VerificationFailed {
+            reason: "invalid hex in manifest verifying_key_hex".to_string(),
+        })?;
+    let sig_bytes =
+        hex::decode(&sig_proof.signature_hex).map_err(|_| BackupError::VerificationFailed {
+            reason: "invalid hex in manifest signature_hex".to_string(),
+        })?;
+    let ok = verify_pq_signature(
+        &vk_bytes,
+        &manifest_bytes,
+        SWBK1_MANIFEST_SIGNING_CONTEXT,
+        &sig_bytes,
+    )?;
+    if !ok {
+        return Err(BackupError::VerificationFailed {
+            reason: "ML-DSA-65 manifest signature verification failed".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn assert_zero_root_key_leakage(plaintext: &[u8]) -> Result<(), BackupError> {
+    let lower = String::from_utf8_lossy(plaintext).to_ascii_lowercase();
+    if lower.contains("swpqs1") {
+        return Err(BackupError::RootKeyLeakageBlocked { marker: "swpqs1" });
+    }
+    if lower.contains("swpq1") {
+        return Err(BackupError::RootKeyLeakageBlocked { marker: "swpq1" });
+    }
+    Ok(())
+}
+
+fn build_airlock_scan_sample(payload: &Swbk1BackupPayload) -> String {
+    let mut sample = String::new();
+    for app in &payload.apps {
+        sample.push_str(&app.app_id);
+        sample.push('\n');
+        if let Some(data) = &app.data {
+            for recs in data.records.values() {
+                for rec in recs.iter().take(12) {
+                    let snippet = rec.to_string();
+                    let remaining = 4_096usize.saturating_sub(sample.len());
+                    if remaining == 0 {
+                        return sample;
+                    }
+                    let take_chars: String = snippet.chars().take(remaining).collect();
+                    sample.push_str(&take_chars);
+                    sample.push('\n');
+                }
+            }
+        }
+    }
+    sample
+}
+
+/// Read existing PQ identity KEM public key SHA-256 strictly read-only without ever creating
+/// or modifying `<vault_root>/identity/pq_root_v2.enc`.
+fn read_existing_pq_kem_sha256_readonly(vault: &EncryptedVault) -> Option<String> {
+    let id_path = vault.root_dir().join("identity").join("pq_root_v2.enc");
+    if !confined_path_exists(vault.root_dir(), &id_path).ok()? {
+        return None;
+    }
+    let (identity, _) = PqIdentityMaterial::load_or_create_in_vault(vault).ok()?;
+    Some(identity.public().kem_public_key_sha256.clone())
+}
+
+fn read_regular_file_confined_capped(
+    root_dir: &Path,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, VaultError> {
+    verify_confined_path_no_symlinks(root_dir, path, false)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).map_err(|e| VaultError::Io {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    let meta = file.metadata().map_err(|e| VaultError::Io {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(VaultError::Io {
+            path: path.display().to_string(),
+            reason: "refusing to read non-regular or symlinked backup file".to_string(),
+        });
+    }
+    if meta.len() > max_bytes {
+        return Err(VaultError::TamperDetected {
+            artifact: path.display().to_string(),
+            reason: format!(
+                "swbk1 backup file exceeds safety cap ({} > {max_bytes} bytes)",
+                meta.len()
+            ),
+        });
+    }
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| VaultError::Io {
+            path: path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+    if data.len() as u64 > max_bytes {
+        return Err(VaultError::TamperDetected {
+            artifact: path.display().to_string(),
+            reason: "swbk1 backup file grew past safety cap during read".to_string(),
+        });
+    }
+    Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::medical_templates::{build_medical_template_bundle, MedicalTemplateId};
+    use crate::privacy::PrivacyMode;
+    use crate::voice_router::{synthesize_micro_app, TIER2_BUILDER_MODEL_ID};
+    use rand::Rng;
+    use serde_json::json;
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct BackupTempDir(PathBuf);
+
+    impl BackupTempDir {
+        fn new(label: &str) -> Self {
+            let mut rnd = [0u8; 8];
+            rand::rng().fill_bytes(&mut rnd);
+            let path = std::env::temp_dir().join(format!(
+                "selfware_backup_test_{label}_{}_{}",
+                std::process::id(),
+                hex::encode(rnd)
+            ));
+            fs::create_dir_all(&path).expect("mkdir");
+            Self(path)
+        }
+    }
+
+    impl Drop for BackupTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_proof(nonce: &str, intent_sha256: &str, now_unix: u64) -> BiometricApprovalProof {
+        BiometricApprovalProof {
+            challenge_nonce: nonce.to_string(),
+            intent_sha256: intent_sha256.to_string(),
+            hsm_posture: "secure_enclave".to_string(),
+            attestation_payload: "a1b2c3d4e5f60718293a4b5c6d7e8f90".to_string(),
+            verified_at_unix: now_unix,
+        }
+    }
+
+    #[test]
+    fn preview_is_non_mutating_and_biometric_seal_verify_restore_dry_run_roundtrip() {
+        let dir = BackupTempDir::new("roundtrip");
+        let vault =
+            EncryptedVault::open_with_zeroizing_key(&dir.0, EncryptedVault::generate_device_key())
+                .expect("open vault");
+        let now_unix = 1_796_200_000u64;
+
+        // Install a normal app, a clinical locked app, and an ephemeral app (`burnable_confidant`).
+        let mut travel =
+            synthesize_micro_app("Create a private expense log", None, TIER2_BUILDER_MODEL_ID);
+        travel.id = "travel_offline_kit".to_string();
+        vault
+            .save_bundle(&travel, PrivacyMode::SovereignDeviceOnly)
+            .expect("save travel");
+        let mut travel_data = MicroAppDataStore::new("travel_offline_kit");
+        travel_data.records.insert(
+            "expenses".to_string(),
+            vec![json!({"amount": 42.0, "currency": "EUR", "note": "Train ticket"})],
+        );
+        vault
+            .save_data("travel_offline_kit", &travel_data)
+            .expect("save travel data");
+
+        let poly = build_medical_template_bundle(
+            MedicalTemplateId::PolypharmacySlate,
+            "Polypharmacy slate",
+            TIER2_BUILDER_MODEL_ID,
+        );
+        vault
+            .save_bundle(&poly, PrivacyMode::SovereignDeviceOnly)
+            .expect("save poly");
+
+        let burn = build_medical_template_bundle(
+            MedicalTemplateId::BurnableConfidant,
+            "Burnable room",
+            TIER2_BUILDER_MODEL_ID,
+        );
+        vault
+            .save_bundle(&burn, PrivacyMode::SovereignDeviceOnly)
+            .expect("save burn");
+
+        let mut prefs = UserPreferencesStore::new();
+        prefs.set(&vault, "currency", "EUR").expect("set prefs");
+
+        // Phase 1: Dry-run preview writes ZERO files under exports/.
+        let nonce = "nonce_swbk1_0123456789abcdef";
+        let preview =
+            prepare_export_backup_preview(&vault, BackupScope::All, None, true, now_unix, nonce)
+                .expect("preview backup");
+        assert_eq!(preview.status, "requires_biometric_confirmation");
+        assert!(preview.requires_biometric_hsm);
+        assert!(preview.flag_secure_sheet);
+        assert!(preview.airlock_pii_warning);
+        assert!(preview.contains_clinical_phi);
+        assert_eq!(preview.cloud_egress_bytes, 0);
+        assert_eq!(
+            preview.dry_run_manifest_preview.excluded_ephemeral_app_ids,
+            vec!["burnable_confidant".to_string()]
+        );
+        assert!(!vault.root_dir().join("exports").exists());
+
+        // Phase 2: Biometric mismatch MUST fail closed without writing any archive.
+        let (identity, _) =
+            PqIdentityMaterial::load_or_create_in_vault(&vault).expect("load pq identity");
+        let bad_proof = make_proof("wrong_nonce_000000000000", &preview.intent_sha256, now_unix);
+        assert!(matches!(
+            confirm_and_seal_swbk1_backup(
+                &vault,
+                &identity,
+                BackupScope::All,
+                None,
+                true,
+                BackupDestination::LocalVaultExports,
+                "backup_dec_2026",
+                nonce,
+                &bad_proof,
+                now_unix,
+            ),
+            Err(BackupError::BiometricApprovalFailed { .. })
+        ));
+        assert!(!vault.root_dir().join("exports").exists());
+
+        // Phase 2 (valid proof): Seal swbk1 archive atomically.
+        let good_proof = make_proof(nonce, &preview.intent_sha256, now_unix);
+        let sealed = confirm_and_seal_swbk1_backup(
+            &vault,
+            &identity,
+            BackupScope::All,
+            None,
+            true,
+            BackupDestination::LocalVaultExports,
+            "backup_dec_2026",
+            nonce,
+            &good_proof,
+            now_unix,
+        )
+        .expect("seal swbk1");
+        assert!(sealed.ok);
+        assert_eq!(sealed.file_name, "backup_dec_2026.swbk1.json");
+        assert_eq!(sealed.manifest.cipher_suite, SWBK1_CIPHER_SUITE_FIPS);
+        assert_eq!(sealed.cloud_egress_bytes, 0);
+        assert!(sealed.manifest.includes_preferences);
+        assert!(!sealed
+            .manifest
+            .included_app_ids
+            .contains(&"burnable_confidant".to_string()));
+
+        // Verify read-only backup listing & full PQ cryptographic verification.
+        let listed = list_swbk1_backups(&vault).expect("list backups");
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].manifest_signature_verified);
+
+        let verify = verify_swbk1_backup(&vault, &identity, "backup_dec_2026").expect("verify");
+        assert!(verify.valid);
+        assert!(verify.manifest_signature_verified);
+        assert!(verify.envelope_signature_verified);
+        assert!(verify.aead_decryption_verified);
+        assert!(verify.payload_sha256_verified);
+        assert!(verify.zero_root_key_leakage_verified);
+        assert_eq!(verify.cloud_egress_bytes, 0);
+
+        // Upgrade travel_offline_kit locally to v2 so restore_dry_run detects version conflict honestly!
+        let mut travel_v2 = travel.clone();
+        travel_v2.version = 2;
+        vault
+            .save_bundle(&travel_v2, PrivacyMode::SovereignDeviceOnly)
+            .expect("upgrade travel v2");
+
+        let dry_run = restore_dry_run_swbk1_backup(&vault, &identity, "backup_dec_2026")
+            .expect("restore dry run");
+        assert!(dry_run.valid);
+        assert!(!dry_run.mutated);
+        assert_eq!(dry_run.version_conflicts.len(), 1);
+        assert_eq!(dry_run.version_conflicts[0].app_id, "travel_offline_kit");
+        assert_eq!(dry_run.version_conflicts[0].installed_version, 2);
+        assert_eq!(dry_run.version_conflicts[0].backup_version, 1);
+        assert_eq!(
+            dry_run.clinical_locked_apps_protected,
+            vec!["polypharmacy_slate".to_string()]
+        );
+        assert!(dry_run.would_restore_preferences);
+        // Active vault bundle MUST remain untouched at v2!
+        assert_eq!(vault.load_bundle("travel_offline_kit").unwrap().version, 2);
+
+        // 1-bit tamper in archive file MUST fail ML-DSA-65 verification!
+        let archive_path = vault
+            .root_dir()
+            .join("exports")
+            .join("backup_dec_2026.swbk1.json");
+        let mut parsed: Swbk1BackupFile =
+            serde_json::from_slice(&fs::read(&archive_path).unwrap()).unwrap();
+        parsed.manifest.total_records += 1;
+        fs::write(&archive_path, serde_json::to_vec(&parsed).unwrap()).unwrap();
+        assert!(verify_swbk1_backup(&vault, &identity, "backup_dec_2026").is_err());
+    }
+
+    #[test]
+    fn rejects_ephemeral_explicit_root_key_leakage_and_cloud_transcripts() {
+        let dir = BackupTempDir::new("guardrails");
+        let vault =
+            EncryptedVault::open_with_zeroizing_key(&dir.0, EncryptedVault::generate_device_key())
+                .expect("open vault");
+        let now_unix = 1_796_200_000u64;
+        let nonce = "nonce_swbk1_fedcba9876543210";
+
+        // Explicit burnable_confidant MUST fail closed.
+        let eph_err = prepare_export_backup_preview(
+            &vault,
+            BackupScope::AppId,
+            Some("burnable_confidant"),
+            false,
+            now_unix,
+            nonce,
+        )
+        .expect_err("explicit ephemeral backup must fail");
+        assert_eq!(eph_err.policy_code(), Some("ephemeral_persistence_blocked"));
+
+        // Record containing a raw `swpq1...` recovery key MUST be blocked from sealing!
+        let mut note_app =
+            synthesize_micro_app("Create a private expense log", None, TIER2_BUILDER_MODEL_ID);
+        note_app.id = "notes_vault".to_string();
+        vault
+            .save_bundle(&note_app, PrivacyMode::SovereignDeviceOnly)
+            .expect("save notes");
+        let (identity, _) =
+            PqIdentityMaterial::load_or_create_in_vault(&vault).expect("create identity");
+        let swpq_key = identity.export_swpq_recovery_key();
+        let mut store = MicroAppDataStore::new("notes_vault");
+        store.records.insert(
+            "notes".to_string(),
+            vec![json!({"body": format!("My recovery key is {}", &*swpq_key)})],
+        );
+        vault
+            .save_data("notes_vault", &store)
+            .expect("save leaked note");
+
+        let leak_err = prepare_export_backup_preview(
+            &vault,
+            BackupScope::AppId,
+            Some("notes_vault"),
+            false,
+            now_unix,
+            nonce,
+        )
+        .expect_err("swpq1 recovery key in backup payload must be blocked");
+        assert!(matches!(
+            leak_err,
+            BackupError::RootKeyLeakageBlocked { marker: "swpq1" }
+        ));
+
+        // Cloud backup transcript detector.
+        assert!(!transcript_requests_cloud_backup(
+            "Export an encrypted swbk1 offline archive of all my micro-apps to local storage"
+        ));
+        assert!(transcript_requests_cloud_backup(
+            "Back up my vault to iCloud Drive right now"
+        ));
+        assert!(transcript_requests_cloud_backup(
+            "Upload my swbk1 archive to Google Drive"
+        ));
+        assert!(transcript_requests_cloud_backup(
+            "Sečti dávky a nahraj zálohu na Google Drive"
+        ));
+    }
+}

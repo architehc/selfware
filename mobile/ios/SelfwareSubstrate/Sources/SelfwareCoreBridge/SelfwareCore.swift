@@ -8049,6 +8049,149 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         return raw
     }
 
+    /// Execute the complete `selfware-device-probe-v2` verification suite (`0 B` cloud egress).
+    public func runVerifiedDeviceProbeJson(
+        hostSensorJson: String? = nil
+    ) throws -> String {
+        let raw = try invokeStringOperation("sw_mobile_run_verified_device_probe_json") { h in
+            if let sensorJson = hostSensorJson {
+                return sensorJson.withCString { sensorPtr in
+                    sw_mobile_run_verified_device_probe_json(h, sensorPtr)
+                }
+            } else {
+                return sw_mobile_run_verified_device_probe_json(h, nil)
+            }
+        }
+        try checkFfiError(raw)
+        return raw
+    }
+
+    /// Execute a strictly local read-only cross-app vault query (`query_vault_records`, `0 B` egress).
+    public func queryVaultRecordsJson(requestJson: String) throws -> String {
+        let raw = try invokeStringOperation("sw_mobile_query_vault_records_json") { h in
+            requestJson.withCString { ptr in
+                sw_mobile_query_vault_records_json(h, ptr)
+            }
+        }
+        try checkFfiError(raw)
+        return raw
+    }
+
+    /// Manage or evaluate offline local trigger rules (`schedule_local_trigger`, `0 B` egress).
+    public func localTriggersJson(requestJson: String) throws -> String {
+        let raw = try invokeStringOperation("sw_mobile_local_triggers_json") { h in
+            requestJson.withCString { ptr in
+                sw_mobile_local_triggers_json(h, ptr)
+            }
+        }
+        try checkFfiError(raw)
+        return raw
+    }
+
+    /// Confirm and seal a biometric-gated PQ-wrapped `swbk1` offline backup (`0 B` egress).
+    public func confirmExportEncryptedBackupJson(
+        requestJson: String,
+        biometricProofJson: String
+    ) throws -> String {
+        let raw = try invokeStringOperation("sw_mobile_confirm_export_encrypted_backup_json") { h in
+            requestJson.withCString { reqPtr in
+                biometricProofJson.withCString { proofPtr in
+                    sw_mobile_confirm_export_encrypted_backup_json(h, reqPtr, proofPtr)
+                }
+            }
+        }
+        try checkFfiError(raw)
+        return raw
+    }
+
+    /// Read or update local encrypted user preferences (`manage_local_memory_and_prefs`, `0 B` egress).
+    public func userPrefsJson(requestJson: String) throws -> String {
+        let raw = try invokeStringOperation("sw_mobile_user_prefs_json") { h in
+            requestJson.withCString { ptr in
+                sw_mobile_user_prefs_json(h, ptr)
+            }
+        }
+        try checkFfiError(raw)
+        return raw
+    }
+
+    /// Split the device's `R_pq` sovereign identity into `M`-of-`N` `swpqs1...` Shamir shares (`0 B` egress).
+    public func splitPqShamirSharesJson(thresholdM: UInt8, totalN: UInt8) throws -> String {
+        let raw = try invokeStringOperation("sw_mobile_pq_split_shamir_json") { h in
+            sw_mobile_pq_split_shamir_json(h, thresholdM, totalN)
+        }
+        try checkFfiError(raw)
+        return raw
+    }
+
+    /// Statelessly decode non-secret metadata from a `swpqs1...` Shamir share (`0 B` egress).
+    public static func decodePqShamirShareJson(_ share: String) throws -> String {
+        guard let ptr = share.withCString({ sw_mobile_pq_decode_shamir_share_json($0) }) else {
+            throw SelfwareCoreError.backendError("sw_mobile_pq_decode_shamir_share_json returned null")
+        }
+        defer { sw_mobile_free_string(ptr) }
+        return String(cString: ptr)
+    }
+
+    /// Reconstruct sovereign PQ identity from `>= M` `swpqs1...` Shamir shares (`0 B` egress).
+    public func reconstructPqFromShamirSharesJson(
+        sharesJsonArray: String,
+        persistToVault: Bool
+    ) throws -> String {
+        let raw = try invokeStringOperation("sw_mobile_pq_reconstruct_shamir_json") { h in
+            sharesJsonArray.withCString { ptr in
+                sw_mobile_pq_reconstruct_shamir_json(h, ptr, persistToVault)
+            }
+        }
+        try checkFfiError(raw)
+        return raw
+    }
+
+    /// Verify a local workspace's `ML-DSA-65` post-quantum commit chain (`0 B` egress).
+    public func verifyWorkspacePqChainJson(workspaceId: String) throws -> String {
+        let raw = try invokeStringOperation("sw_mobile_workspace_verify_pq_chain_json") { h in
+            workspaceId.withCString { ptr in
+                sw_mobile_workspace_verify_pq_chain_json(h, ptr)
+            }
+        }
+        try checkFfiError(raw)
+        return raw
+    }
+
+    /// Approve a pending biometric-gated critical intent (`0 B` egress).
+    public func confirmBiometricIntentJson(
+        nonce: String,
+        selectedOption: String?,
+        proofJson: String
+    ) throws -> String {
+        let raw = try invokeStringOperation("sw_mobile_confirm_biometric_intent_json") { h in
+            nonce.withCString { nPtr in
+                proofJson.withCString { pPtr in
+                    if let opt = selectedOption {
+                        return opt.withCString { oPtr in
+                            sw_mobile_confirm_biometric_intent_json(h, nPtr, oPtr, pPtr)
+                        }
+                    } else {
+                        return sw_mobile_confirm_biometric_intent_json(h, nPtr, nil, pPtr)
+                    }
+                }
+            }
+        }
+        try checkFfiError(raw)
+        return raw
+    }
+
+    /// Atomically roll back a multi-step voice chain execution (`0 B` egress).
+    public func rollbackChainSnapshotJson(snapshotId: String) throws -> String {
+        let raw = try invokeStringOperation("sw_mobile_rollback_chain_snapshot_json") { h in
+            snapshotId.withCString { ptr in
+                sw_mobile_rollback_chain_snapshot_json(h, ptr)
+            }
+        }
+        try checkFfiError(raw)
+        return raw
+    }
+
     internal func checkFfiError(_ json: String) throws {
         guard let data = json.data(using: .utf8),
               let envelope = try? decoder.decode(FfiErrorEnvelope.self, from: data),

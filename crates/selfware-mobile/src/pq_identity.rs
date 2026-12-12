@@ -129,6 +129,9 @@ pub struct PqDeviceIdentityPublic {
     pub aead_algorithm: String,
     /// Non-secret 16-byte recovery verification badge (32 lowercase hex chars).
     pub recovery_fingerprint_hex: String,
+    /// Public decentralized identifier derived strictly from non-secret fingerprint (`did:swpq1:<fp>`).
+    #[serde(default)]
+    pub did_swpq1: String,
     /// Lowercase hex SHA-256 digest of the `1,184 B` `ML-KEM-768` encapsulation key.
     pub kem_public_key_sha256: String,
     /// Lowercase hex SHA-256 digest of the `1,952 B` `ML-DSA-65` verifying key.
@@ -284,12 +287,15 @@ impl PqIdentityMaterial {
         let vk_slice: &[u8] = vk_bytes.as_slice();
         debug_assert_eq!(vk_slice.len(), ML_DSA_65_VK_BYTES);
 
+        let recovery_fingerprint_hex = hex::encode(recovery_fingerprint);
+        let did_swpq1 = format!("did:swpq1:{recovery_fingerprint_hex}");
         let public = PqDeviceIdentityPublic {
             version: SWMV_V2_VERSION,
             kem_algorithm: "ML-KEM-768".to_string(),
             sig_algorithm: "ML-DSA-65".to_string(),
             aead_algorithm: "AES-256-GCM".to_string(),
-            recovery_fingerprint_hex: hex::encode(recovery_fingerprint),
+            recovery_fingerprint_hex,
+            did_swpq1,
             kem_public_key_sha256: hex::encode(Sha256::digest(ek_slice)),
             dsa_public_key_sha256: hex::encode(Sha256::digest(vk_slice)),
             kem_public_key_hex: hex::encode(ek_slice),

@@ -354,6 +354,104 @@ public struct RealDeviceToolExecutionView: View {
             }
             record("14_live_inference_kv_jetsam_endurance", "14. Live Q4_0 + KV + Jetsam Endurance", benchOk, benchDetail)
 
+            // 14B. Verified Cross-Platform Device Probe v2 (`selfware-device-probe-v2`)
+            let osMeta = ApplePeripheralBridge.probeOsVersionMetadata()
+            let displaySnap = ApplePeripheralBridge.probeDisplayMetrics()
+            let sysTelRaw = ApplePeripheralBridge.readSystemTelemetryJson()
+            let sysTelObj = (sysTelRaw.data(using: .utf8).flatMap {
+                try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+            }) ?? [:]
+            let invObj = (invJson.data(using: .utf8).flatMap {
+                try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+            }) ?? [:]
+            let invInterfaces = (invObj["interfaces"] as? [[String: Any]]) ?? []
+            func ifacePresent(_ name: String) -> Bool {
+                guard let entry = invInterfaces.first(where: { ($0["interface"] as? String) == name }),
+                      let avail = entry["availability"] as? String
+                else { return false }
+                return avail == "available" || avail == "permission_required"
+            }
+            let thermalInt: Int = {
+                switch ApplePeripheralBridge.currentThermalStateLabel().lowercased() {
+                case "nominal": return 0
+                case "fair": return 1
+                case "serious": return 2
+                default: return 3
+                }
+            }()
+            let batteryPct = max(0, min(100, (sysTelObj["battery_percent"] as? Int) ?? 100))
+            let platformTag: String = {
+                if osMeta.osType.lowercased().contains("ipad") { return "ipados" }
+                if osMeta.osType.lowercased().contains("mac") { return "macos" }
+                return "ios"
+            }()
+            let isSim = osMeta.osType.lowercased().contains("simulator")
+            let hostProbePayload: [String: Any] = [
+                "device_model": osMeta.deviceModel,
+                "os_version": osMeta.osVersion,
+                "soc_model": osMeta.deviceModel,
+                "platform": platformTag,
+                "viewport_class": displaySnap.viewportClass,
+                "has_nfc": ifacePresent("nfc_ndef"),
+                "has_barometer": ifacePresent("environment_sensors"),
+                "has_ble": ifacePresent("ble_gatt"),
+                "has_camera": ifacePresent("camera_optical"),
+                "has_gnss": ifacePresent("local_gnss"),
+                "has_haptics": ifacePresent("haptics"),
+                "has_uwb": !isSim && platformTag == "ios",
+                "hsm_posture": isSim ? "sw" : "se",
+                "battery_pct": batteryPct,
+                "thermal_level": thermalInt,
+                "screen_dp_width": Int(displaySnap.logicalWidth.rounded()),
+                "screen_dp_height": Int(displaySnap.logicalHeight.rounded()),
+            ]
+            let hostProbeJson = (try? JSONSerialization.data(withJSONObject: hostProbePayload, options: [.sortedKeys]))
+                .flatMap { String(data: $0, encoding: .utf8) }
+            let probeV2Raw = try client.runVerifiedDeviceProbeJson(hostSensorJson: hostProbeJson)
+            let p2Chars = Array(probeV2Raw)
+            let p2ChunkSize = 900
+            let p2Total = max(1, (p2Chars.count + p2ChunkSize - 1) / p2ChunkSize)
+            NSLog("SELFWARE_PROBE_V2_BEGIN:chunks=%d:bytes=%d", p2Total, p2Chars.count)
+            for idx in 0..<p2Total {
+                let s = idx * p2ChunkSize
+                let e = min(s + p2ChunkSize, p2Chars.count)
+                NSLog("SELFWARE_PROBE_V2_CHUNK:%d/%d:%@", idx, p2Total, String(p2Chars[s..<e]))
+            }
+            NSLog("SELFWARE_PROBE_V2_END")
+
+            var probeV2Ok = false
+            var probeV2Detail = "device_probe_v2 JSON parse failed"
+            if let probeData = probeV2Raw.data(using: .utf8),
+               let probeObj = try? JSONSerialization.jsonObject(with: probeData) as? [String: Any]
+            {
+                let okFlag = (probeObj["ok"] as? Bool) ?? false
+                let schema = (probeObj["schema_version"] as? String) ?? ""
+                let sha = (probeObj["probe_sha256"] as? String) ?? ""
+                let dg = (probeObj["device_group"] as? String) ?? "?"
+                let backend = ((probeObj["backend_verification"] as? [String: Any])?["recommended_backend"] as? String) ?? "?"
+                let cpuOk = (((probeObj["backend_verification"] as? [String: Any])?["cpu_simd"] as? [String: Any])?["all_formats_parity_passed"] as? Bool) ?? false
+                let kvCount = (probeObj["kv_compression_matrix"] as? [[String: Any]])?.count ?? 0
+                let caps = probeObj["designable_app_capabilities"] as? [String: Any]
+                let scaffoldsN = (caps?["total_default_scaffolds"] as? Int) ?? 0
+                let blueprintsN = (caps?["total_frontier_blueprints"] as? Int) ?? 0
+                let pqObj = probeObj["pq_security_verification"] as? [String: Any]
+                let pqOk = (pqObj?["passed"] as? Bool) ?? false
+                let egress = (pqObj?["cloud_egress_bytes"] as? Int) ?? -1
+
+                probeV2Ok = okFlag
+                    && schema == "selfware-device-probe-v2"
+                    && sha.count == 64
+                    && cpuOk
+                    && kvCount == 6
+                    && scaffoldsN == 10
+                    && blueprintsN == 24
+                    && pqOk
+                    && egress == 0
+                probeV2Detail = "\(dg) backend=\(backend) kv=\(kvCount)m apps=\(scaffoldsN)+\(blueprintsN) pq=\(pqOk) sha=\(sha.prefix(12))"
+                jsonMap["14b_verified_device_probe_v2_raw"] = probeObj
+            }
+            record("14b_verified_device_probe_v2", "14B. Verified Device Probe v2", probeV2Ok, probeV2Detail)
+
             // 15. Optional Live Bundled 158 MiB FunctionGemma-270M v3 Neural Routing E2E
             //     Automatically activates when `Models/functiongemma-270m-it-bundled.gguf` is
             //     packaged inside the app bundle (skipped cleanly in lightweight CI builds).
@@ -376,6 +474,8 @@ public struct RealDeviceToolExecutionView: View {
                 }
                 let isV44Router = loadRep.verifiedModels.contains {
                     $0.quantization.hasPrefix("SELFWARE-V4_4")
+                        || $0.quantization.hasPrefix("SELFWARE-V4_5")
+                        || $0.quantization.hasPrefix("SELFWARE-V5")
                 }
 
                 // Ensure default_reminders_nfc has Pathway C (`export_tasks_csv` ExportLocalFile) installed
@@ -461,7 +561,21 @@ public struct RealDeviceToolExecutionView: View {
                     && neuralHits >= minRequiredHits
                     && postLedger.cloudBytesSent == 0
                 let jetsamPostTxt = postJetsamMb.map { "\($0)MB Jetsam" } ?? "sim/macOS"
-                let variantTag = isV44Router ? "v4.4-q8l-pq-chain-multi" : (isPromptlessV4 ? "v4.3-q8l-coding-ux-vis" : "v3")
+                let isV45Router = loadRep.verifiedModels.contains {
+                    $0.quantization.hasPrefix("SELFWARE-V4_5")
+                        || $0.quantization.hasPrefix("SELFWARE-V5")
+                }
+                let isMxfp4Router = loadRep.verifiedModels.contains {
+                    $0.quantization.contains("MXFP4")
+                }
+                let variantTag: String = {
+                    if isV45Router && isMxfp4Router { return "v4.5-awq-rco-mxfp4-frontier" }
+                    if isV45Router { return "v4.5-q8l-frontier" }
+                    if isV44Router && isMxfp4Router { return "v4.4-awq-rco-mxfp4-pq-chain-multi" }
+                    if isV44Router { return "v4.4-q8l-pq-chain-multi" }
+                    if isPromptlessV4 { return "v4.3-q8l-coding-ux-vis" }
+                    return "v3"
+                }()
                 let neuralDetail = String(
                     format: "%@ GGUF SHA256=%@ mode=%@ load=%.0fms neural_live=%d/%d acc=%d/%d RSS=%.1fMB %@ egress=%dB",
                     variantTag, shaOk ? "OK" : "FAIL", loadRep.memoryMode, loadMs, neuralLiveCount, neuralProbes.count,

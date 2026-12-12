@@ -128,6 +128,40 @@ pub struct LifecycleSnapshot {
     pub active_model_loaded: bool,
 }
 
+#[derive(Debug, Clone)]
+struct PendingBiometricIntent {
+    nonce: String,
+    intent_sha256: String,
+    tool: String,
+    op: String,
+    target: Option<String>,
+    created_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ChainRollbackTarget {
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_version: Option<u64>,
+    #[serde(default)]
+    created_in_chain: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ChainRollbackSnapshot {
+    snapshot_id: String,
+    created_app_ids: Vec<String>,
+    edited_app_prev_versions: std::collections::BTreeMap<String, u64>,
+    touched_workspace_pre_heads: std::collections::BTreeMap<String, Option<String>>,
+    targets: Vec<ChainRollbackTarget>,
+}
+
 struct MobileRuntimeState {
     vault: EncryptedVault,
     ledger: PrivacyLedger,
@@ -147,10 +181,17 @@ struct MobileRuntimeState {
     ephemeral_health_session: EphemeralHealthSession,
     burnable_tracker: BurnableSessionTracker,
     social_airlock: SocialAirlockEngine,
+    user_prefs: crate::user_prefs::UserPreferencesStore,
+    local_triggers: crate::local_triggers::LocalTriggerStore,
+    pending_biometric_intents: std::collections::BTreeMap<String, PendingBiometricIntent>,
+    last_chain_snapshot: Option<ChainRollbackSnapshot>,
+    chain_snapshot_seq: u64,
 }
 
 impl Drop for MobileRuntimeState {
     fn drop(&mut self) {
+        self.pending_biometric_intents.clear();
+        self.last_chain_snapshot = None;
         let _ = self.social_airlock.panic_revoke_and_wipe();
         if self.burnable_tracker.active_config.is_some() {
             let _ = execute_confidant_burn(
@@ -220,6 +261,11 @@ pub unsafe extern "C" fn sw_mobile_init(
         let mut neural = MobileNeuralRuntime::new(mode);
         neural.sync_default_builder_kv_precision(&device_profile);
 
+        let user_prefs = crate::user_prefs::UserPreferencesStore::load_or_default(&vault)
+            .unwrap_or_else(|_| crate::user_prefs::UserPreferencesStore::new());
+        let local_triggers = crate::local_triggers::LocalTriggerStore::load_or_default(&vault)
+            .unwrap_or_else(|_| crate::local_triggers::LocalTriggerStore::new());
+
         let handle = Box::new(SwMobileHandle {
             state: Mutex::new(MobileRuntimeState {
                 vault,
@@ -240,6 +286,11 @@ pub unsafe extern "C" fn sw_mobile_init(
                 ephemeral_health_session: EphemeralHealthSession::default(),
                 burnable_tracker: BurnableSessionTracker::default(),
                 social_airlock: SocialAirlockEngine::new(),
+                user_prefs,
+                local_triggers,
+                pending_biometric_intents: std::collections::BTreeMap::new(),
+                last_chain_snapshot: None,
+                chain_snapshot_seq: 0,
             }),
         });
         Box::into_raw(handle)
@@ -794,14 +845,23 @@ pub unsafe extern "C" fn sw_mobile_voice_command_with_context(
             .list_app_ids()
             .map_err(|e| format!("failed to list installed micro-apps: {e}"))?;
 
+        let (sys_tag, pref_tag, pq_id_tag) = build_live_v45_header_tags(
+            &state,
+            transcript,
+            vision_digest.is_some(),
+            active_ws_id.is_some(),
+        );
         let route_outcome = state
             .neural
-            .route_voice_with_functiongemma_and_context(
+            .route_voice_with_functiongemma_v45(
                 transcript,
                 active_app_id,
                 active_ws_id,
                 ux_context.as_ref(),
                 vision_digest.as_ref(),
+                sys_tag.as_ref(),
+                pref_tag.as_ref(),
+                pq_id_tag.as_ref(),
                 &existing_ids,
             )
             .map_err(|e| e.to_string())?;
@@ -2920,6 +2980,10 @@ pub unsafe extern "C" fn sw_mobile_health_wipe_all_json(
         };
         state.burnable_tracker.zeroize();
         let _ = state.social_airlock.panic_revoke_and_wipe();
+        state.user_prefs.clear_in_memory();
+        state.local_triggers.clear_in_memory();
+        state.pending_biometric_intents.clear();
+        state.last_chain_snapshot = None;
         state.kv_cache_warm = false;
         state.active_model_loaded = false;
         Ok(out)
@@ -3202,7 +3266,23 @@ pub unsafe extern "C" fn sw_mobile_workspace_commit(
         let ws_id = read_c_str(workspace_id)?;
         let msg = read_c_str(message)?;
         let scm = WorkspaceScm::new(&state.vault);
-        let receipt = scm.commit(ws_id, msg).map_err(|e| e.to_string())?;
+        let pq_id = crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(&state.vault)
+            .ok()
+            .map(|(id, _)| id);
+        let (receipt, pq_signed, pq_alg, pq_signer_fp) = if let Some(ref id) = pq_id {
+            let r = scm
+                .commit_signed(ws_id, msg, id)
+                .map_err(|e| e.to_string())?;
+            (
+                r,
+                true,
+                Some("ML-DSA-65".to_string()),
+                Some(id.public().recovery_fingerprint_hex.clone()),
+            )
+        } else {
+            let r = scm.commit(ws_id, msg).map_err(|e| e.to_string())?;
+            (r, false, None, None)
+        };
         Ok(json!({
             "ok": true,
             "workspace_id": receipt.workspace_id,
@@ -3212,6 +3292,9 @@ pub unsafe extern "C" fn sw_mobile_workspace_commit(
             "file_count": receipt.file_count,
             "micro_app_checkpoint_count": receipt.micro_app_checkpoint_count,
             "message": receipt.message,
+            "pq_signed": pq_signed,
+            "pq_alg": pq_alg,
+            "pq_signer_fingerprint_hex": pq_signer_fp,
             "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
         }))
     })
@@ -4395,6 +4478,8 @@ pub unsafe extern "C" fn sw_mobile_pq_shred_identity_json(
     json_ffi_boundary(|| {
         let mut state = lock_handle(handle)?;
         let social_wipe = state.social_airlock.panic_revoke_and_wipe();
+        state.pending_biometric_intents.clear();
+        state.last_chain_snapshot = None;
         let receipt = shred_pq_identity_in_vault(&state.vault).map_err(|e| e.to_string())?;
         Ok(json!({
             "ok": true,
@@ -5436,6 +5521,906 @@ pub unsafe extern "C" fn sw_mobile_benchmark_live_inference_json(
     })
 }
 
+/// Execute the complete `selfware-device-probe-v2` verified hardware, backend, 6-mode KV,
+/// residency, 12-interface peripheral HAL, 10-scaffold + 24-blueprint capability, and
+/// NIST FIPS 203/204 Post-Quantum self-test suite, returning a SHA-256-sealed JSON report
+/// (`0 B` cloud egress).
+///
+/// # Safety
+/// - `handle` may be `NULL` (executes standalone probe with `cloud_egress_bytes = 0` and no
+///   cached inventory) or a valid handle from [`sw_mobile_init`].
+/// - `host_sensor_json_or_null` may be `NULL`, empty, or a valid NUL-terminated UTF-8 JSON
+///   string encoding [`crate::device_probe::HostSensorProbeInput`].
+/// - Free the returned string with [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_run_verified_device_probe_json(
+    handle: *mut SwMobileHandle,
+    host_sensor_json_or_null: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut host_input: Option<crate::device_probe::HostSensorProbeInput> =
+            if host_sensor_json_or_null.is_null() {
+                None
+            } else {
+                let raw = read_c_str(host_sensor_json_or_null)?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(
+                        serde_json::from_str(trimmed)
+                            .map_err(|e| format!("invalid HostSensorProbeInput JSON: {e}"))?,
+                    )
+                }
+            };
+
+        let (cached_inventory, cloud_egress_bytes) = if handle.is_null() {
+            (None, 0u64)
+        } else {
+            let state = lock_handle(handle)?;
+            if let Some(snap) = state.latest_energy_snapshot.as_ref() {
+                let input = host_input.get_or_insert_with(Default::default);
+                if input.battery_pct.is_none() {
+                    if let Some(pct) = snap.battery_percent {
+                        input.battery_pct = Some(pct.clamp(0, 100) as u8);
+                    }
+                }
+                if input.thermal_level.is_none() {
+                    let lvl = match snap.thermal_status.trim().to_ascii_lowercase().as_str() {
+                        "nominal" | "none" => 0,
+                        "fair" | "light" | "moderate" => 1,
+                        "serious" | "severe" => 2,
+                        "critical" | "emergency" | "shutdown" => 3,
+                        _ => 0,
+                    };
+                    input.thermal_level = Some(lvl);
+                }
+            }
+            (
+                state.peripheral_inventory.clone(),
+                state.ledger.cloud_bytes_sent,
+            )
+        };
+
+        let report = crate::device_probe::run_verified_device_probe(
+            host_input.as_ref(),
+            cached_inventory.as_ref(),
+            cloud_egress_bytes,
+        )
+        .map_err(|e| format!("verified device probe failed: {e}"))?;
+
+        serde_json::to_value(&report)
+            .map_err(|e| format!("failed to serialize VerifiedDeviceProbeReport: {e}"))
+    })
+}
+
+/// Execute a strictly local read-only cross-app vault aggregation (`query_vault_records`, `0 B` egress).
+///
+/// # Safety
+/// `handle` must be a valid handle from [`sw_mobile_init`]. `request_json_utf8` must be a valid
+/// NUL-terminated UTF-8 JSON object matching [`crate::vault_query::VaultQueryRequest`].
+/// Free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_query_vault_records_json(
+    handle: *mut SwMobileHandle,
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let raw = read_c_str(request_json_utf8)?;
+        let req: crate::vault_query::VaultQueryRequest = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid VaultQueryRequest JSON: {e}"))?;
+        let now_unix = current_unix_ms() / 1000;
+        let res = crate::vault_query::execute_vault_query(&state.vault, &req, now_unix)
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "result": res,
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Manage or evaluate offline local automation trigger rules (`schedule_local_trigger`, `0 B` egress).
+///
+/// # Safety
+/// `handle` must be a valid handle from [`sw_mobile_init`]. `request_json_utf8` must be a valid
+/// NUL-terminated UTF-8 JSON object with `"op": "create" | "list" | "pause" | "resume" | "delete" | "evaluate"`.
+/// Free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_local_triggers_json(
+    handle: *mut SwMobileHandle,
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let raw = read_c_str(request_json_utf8)?;
+        let args: Value =
+            serde_json::from_str(raw).map_err(|e| format!("invalid local triggers JSON: {e}"))?;
+        let now_unix = current_unix_ms() / 1000;
+        let detail = execute_local_triggers_op(&mut state, &args, now_unix)?;
+        Ok(json!({
+            "ok": true,
+            "result": detail,
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Confirm and seal an offline PQ-wrapped `swbk1` encrypted vault backup after hardware biometric approval (`0 B` egress).
+///
+/// # Safety
+/// `handle` must be a valid handle from [`sw_mobile_init`]. `request_json_utf8` and
+/// `biometric_proof_json_utf8` must be valid NUL-terminated UTF-8 JSON strings.
+/// Free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_confirm_export_encrypted_backup_json(
+    handle: *mut SwMobileHandle,
+    request_json_utf8: *const c_char,
+    biometric_proof_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let req_raw = read_c_str(request_json_utf8)?;
+        let proof_raw = read_c_str(biometric_proof_json_utf8)?;
+        let req: Value = serde_json::from_str(req_raw)
+            .map_err(|e| format!("invalid backup request JSON: {e}"))?;
+        let proof: crate::pq_identity::BiometricApprovalProof = serde_json::from_str(proof_raw)
+            .map_err(|e| format!("invalid BiometricApprovalProof JSON: {e}"))?;
+
+        let scope = match req
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("all")
+            .trim()
+        {
+            "app_id" => crate::vault_backup::BackupScope::AppId,
+            "vault_metadata" => crate::vault_backup::BackupScope::VaultMetadata,
+            _ => crate::vault_backup::BackupScope::All,
+        };
+        let app_id = req.get("app_id").and_then(Value::as_str);
+        let include_prefs = req
+            .get("include_preferences")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let destination = match req
+            .get("destination")
+            .and_then(Value::as_str)
+            .unwrap_or("local_vault_exports")
+            .trim()
+        {
+            "os_files_sheet" => crate::vault_backup::BackupDestination::OsFilesSheet,
+            _ => crate::vault_backup::BackupDestination::LocalVaultExports,
+        };
+        let archive_id = req
+            .get("archive_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("swbk_{}", current_unix_ms() / 1000));
+        let now_unix = current_unix_ms() / 1000;
+        let expected_nonce = req
+            .get("confirmation_nonce")
+            .and_then(Value::as_str)
+            .unwrap_or(&proof.challenge_nonce);
+
+        let (pq_identity, _) =
+            crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(&state.vault)
+                .map_err(|e| e.to_string())?;
+        let receipt = crate::vault_backup::confirm_and_seal_swbk1_backup(
+            &state.vault,
+            &pq_identity,
+            scope,
+            app_id,
+            include_prefs,
+            destination,
+            &archive_id,
+            expected_nonce,
+            &proof,
+            now_unix,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "receipt": receipt,
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Read or update local encrypted user preferences (`manage_local_memory_and_prefs`, `0 B` egress).
+///
+/// # Safety
+/// `handle` must be a valid handle from [`sw_mobile_init`]. `request_json_utf8` must be a valid
+/// NUL-terminated UTF-8 JSON object with `"op": "get" | "set" | "reset" | "list"`.
+/// Free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_user_prefs_json(
+    handle: *mut SwMobileHandle,
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let raw = read_c_str(request_json_utf8)?;
+        let args: Value =
+            serde_json::from_str(raw).map_err(|e| format!("invalid user_prefs JSON: {e}"))?;
+        let detail = execute_user_prefs_op(&mut state, &args)?;
+        Ok(json!({
+            "ok": true,
+            "result": detail,
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Split the device's 256-bit `R_pq` sovereign identity root into `M`-of-`N` pure-Rust `GF(256)`
+/// Shamir Bech32m `swpqs1...` recovery shares (`2 <= M <= N <= 7`, `0 B` cloud egress).
+///
+/// # Safety
+/// `handle` must be a valid handle from [`sw_mobile_init`]. Free the returned string with [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_pq_split_shamir_json(
+    handle: *mut SwMobileHandle,
+    threshold_m: u8,
+    total_n: u8,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let (id, _) = crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(&state.vault)
+            .map_err(|e| e.to_string())?;
+        let swpq = id.export_swpq_recovery_key();
+        let root =
+            crate::pq_identity::decode_swpq_recovery_key(&swpq).map_err(|e| e.to_string())?;
+        let kit = crate::pq_identity::split_swpq_shamir_shares(&root, threshold_m, total_n)
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "kit": kit,
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Statelessly decode non-secret metadata from a Bech32m `swpqs1...` Shamir share (NEVER exposes `share_y` secret bytes).
+///
+/// # Safety
+/// `share_utf8` must be a valid NUL-terminated UTF-8 string. Free the returned string with [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_pq_decode_shamir_share_json(
+    share_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(share_utf8)?;
+        let sh = crate::pq_identity::decode_swpq_shamir_share(raw).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "share": {
+                "version": sh.version,
+                "threshold_m": sh.threshold_m,
+                "total_n": sh.total_n,
+                "share_index": sh.share_index,
+                "root_fp_prefix_hex": hex::encode(sh.root_fp_prefix),
+            },
+            "egress_cloud_bytes": 0,
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Reconstruct the device's Post-Quantum sovereign identity from at least `M` valid `swpqs1...` Shamir shares (`0 B` egress).
+///
+/// # Safety
+/// `handle` must be a valid handle from [`sw_mobile_init`]. `shares_json_array_utf8` must be a valid
+/// NUL-terminated UTF-8 JSON array of `swpqs1...` strings. Free the returned string with [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_pq_reconstruct_shamir_json(
+    handle: *mut SwMobileHandle,
+    shares_json_array_utf8: *const c_char,
+    persist_to_vault: bool,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let raw = read_c_str(shares_json_array_utf8)?;
+        let shares: Vec<String> = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid Shamir shares JSON array: {e}"))?;
+        let refs: Vec<&str> = shares.iter().map(String::as_str).collect();
+        let root = crate::pq_identity::reconstruct_swpq_from_shamir_shares(&refs)
+            .map_err(|e| e.to_string())?;
+        let identity = crate::pq_identity::PqIdentityMaterial::from_root_bytes(root)
+            .map_err(|e| e.to_string())?;
+        if persist_to_vault {
+            identity
+                .persist_to_vault(&state.vault)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(json!({
+            "ok": true,
+            "persisted": persist_to_vault,
+            "identity": identity.public(),
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Verify the cryptographic SHA-256 + NIST FIPS 204 `ML-DSA-65` commit chain of a local encrypted workspace (`0 B` egress).
+///
+/// # Safety
+/// `handle` must be a valid handle from [`sw_mobile_init`]. `workspace_id` must be a valid NUL-terminated UTF-8 string.
+/// Free the returned string with [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_workspace_verify_pq_chain_json(
+    handle: *mut SwMobileHandle,
+    workspace_id: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let state = lock_handle(handle)?;
+        let ws_id = read_c_str(workspace_id)?;
+        let scm = WorkspaceScm::new(&state.vault);
+        match scm.verify_commit_chain(ws_id) {
+            Ok(verification) => Ok(json!({
+                "ok": true,
+                "valid": verification.valid,
+                "verification": verification,
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            })),
+            Err(err) => Ok(json!({
+                "ok": false,
+                "valid": false,
+                "error": err.to_string(),
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            })),
+        }
+    })
+}
+
+/// Validate a single-use hardware [`BiometricApprovalProof`] and approve a pending critical intent (`0 B` egress).
+///
+/// # Safety
+/// `handle` must be a valid handle from [`sw_mobile_init`]. `confirmation_nonce_utf8` and
+/// `biometric_proof_json_utf8` must be valid NUL-terminated UTF-8 strings; `selected_option_utf8` may be `NULL`.
+/// Free the returned string with [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_confirm_biometric_intent_json(
+    handle: *mut SwMobileHandle,
+    confirmation_nonce_utf8: *const c_char,
+    selected_option_utf8: *const c_char,
+    biometric_proof_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let nonce = read_c_str(confirmation_nonce_utf8)?.trim().to_string();
+        let selected_option = read_optional_c_str(selected_option_utf8)?.map(str::to_string);
+        let proof_raw = read_c_str(biometric_proof_json_utf8)?;
+        let proof: crate::pq_identity::BiometricApprovalProof = serde_json::from_str(proof_raw)
+            .map_err(|e| format!("invalid BiometricApprovalProof JSON: {e}"))?;
+        let now_unix = current_unix_ms() / 1000;
+
+        // Prune expired pending intents (> 60s TTL).
+        state
+            .pending_biometric_intents
+            .retain(|_, v| now_unix.saturating_sub(v.created_at_unix) <= 60);
+
+        let intent = state
+            .pending_biometric_intents
+            .remove(&nonce)
+            .ok_or_else(|| format!("unknown or expired biometric confirmation nonce '{nonce}'"))?;
+
+        proof
+            .validate_for_intent(&intent.nonce, &intent.intent_sha256, now_unix, 60)
+            .map_err(|e| format!("biometric proof verification failed: {e}"))?;
+
+        Ok(json!({
+            "ok": true,
+            "approved": true,
+            "intent_receipt": {
+                "nonce": intent.nonce,
+                "intent_sha256": intent.intent_sha256,
+                "tool": intent.tool,
+                "op": intent.op,
+                "target": intent.target,
+                "selected_option": selected_option,
+                "hsm_posture": proof.hsm_posture,
+                "verified_at_unix": proof.verified_at_unix,
+            },
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Atomically roll back the most recent bounded multi-step chain execution (`HEAD~1` / pre-chain app versions, `0 B` egress).
+///
+/// # Safety
+/// `handle` must be a valid handle from [`sw_mobile_init`]. `rollback_snapshot_id_utf8` must be a valid
+/// NUL-terminated UTF-8 string matching the `rollback_snapshot_id` returned by the chain.
+/// Free the returned string with [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
+    handle: *mut SwMobileHandle,
+    rollback_snapshot_id_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        let req_id = read_c_str(rollback_snapshot_id_utf8)?.trim().to_string();
+        let snap = state
+            .last_chain_snapshot
+            .as_ref()
+            .filter(|s| s.snapshot_id == req_id)
+            .cloned()
+            .ok_or_else(|| format!("unknown or stale chain rollback snapshot '{req_id}'"))?;
+
+        let mut restored_workspaces = Vec::new();
+        let mut restored_apps = Vec::new();
+        {
+            let scm = WorkspaceScm::new(&state.vault);
+            for (ws_id, pre_head) in &snap.touched_workspace_pre_heads {
+                let target_ref = pre_head.as_deref().unwrap_or("HEAD~1");
+                if scm.rollback(ws_id, target_ref).is_ok() {
+                    restored_workspaces.push(json!({
+                        "workspace_id": ws_id,
+                        "restored_ref": target_ref,
+                    }));
+                }
+            }
+        }
+        for (app_id, prev_ver) in &snap.edited_app_prev_versions {
+            if state.vault.rollback_to_version(app_id, *prev_ver).is_ok() {
+                restored_apps.push(json!({
+                    "app_id": app_id,
+                    "restored_version": prev_ver,
+                }));
+            }
+        }
+        for app_id in &snap.created_app_ids {
+            if state.vault.delete_app(app_id).is_ok() {
+                restored_apps.push(json!({
+                    "app_id": app_id,
+                    "removed_created_app": true,
+                }));
+            }
+        }
+        state.last_chain_snapshot = None;
+
+        Ok(json!({
+            "ok": true,
+            "rollback_snapshot_id": req_id,
+            "rollback_targets": snap.targets,
+            "restored_workspaces": restored_workspaces,
+            "restored_apps": restored_apps,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+fn build_live_sys_telemetry_tag(
+    state: &MobileRuntimeState,
+) -> crate::voice_router::SystemTelemetryTag {
+    let bat = state
+        .latest_energy_snapshot
+        .as_ref()
+        .and_then(|s| s.battery_percent)
+        .map(|p| p.clamp(0, 100) as u8)
+        .unwrap_or(85);
+    let therm = state
+        .latest_energy_snapshot
+        .as_ref()
+        .map(
+            |s| match s.thermal_status.trim().to_ascii_lowercase().as_str() {
+                "nominal" | "none" => 0,
+                "fair" | "light" | "moderate" => 1,
+                "serious" | "severe" => 2,
+                "critical" | "emergency" | "shutdown" => 3,
+                _ => 0,
+            },
+        )
+        .unwrap_or_else(|| match state.device_profile.thermal_state {
+            ThermalState::Nominal => 0,
+            ThermalState::Fair => 1,
+            ThermalState::Serious => 2,
+            ThermalState::Critical => 3,
+        });
+    let avail_ram = state
+        .latest_energy_snapshot
+        .as_ref()
+        .and_then(|s| s.jetsam_available_ram_mb)
+        .unwrap_or(state.device_profile.available_ram_mb);
+    crate::voice_router::SystemTelemetryTag {
+        battery_pct: bat,
+        thermal_level: therm,
+        avail_ram_mb: avail_ram.min(u32::MAX as u64) as u32,
+    }
+}
+
+fn build_live_v45_header_tags(
+    state: &MobileRuntimeState,
+    transcript: &str,
+    has_vision_digest: bool,
+    has_active_ws: bool,
+) -> (
+    Option<crate::voice_router::SystemTelemetryTag>,
+    Option<crate::voice_router::UserPreferenceTag>,
+    Option<crate::voice_router::PqIdentityContextTag>,
+) {
+    let sys_raw = build_live_sys_telemetry_tag(state);
+    let lower = transcript.to_ascii_lowercase();
+    let has_non_ascii = !transcript.is_ascii();
+
+    // Emit `sys=` when thermal/battery/RAM pressure is active OR when the utterance
+    // touches hardware/model/vision-sidecar/trigger/backup/coder decisions; omit on
+    // nominal baseline `vis=` / `ws=` turns so the 270M router sees exact in-distribution headers.
+    let sys_pressure =
+        sys_raw.thermal_level >= 1 || sys_raw.battery_pct <= 25 || sys_raw.avail_ram_mb < 2_800;
+    let sys_kw = [
+        "thermal",
+        "battery",
+        "ram",
+        "memory",
+        "model",
+        "kv",
+        "turboquant",
+        "vulkan",
+        "opencl",
+        "metal",
+        "adreno",
+        "sme2",
+        "vision",
+        "sidecar",
+        "medgemma",
+        "lab report",
+        "trigger",
+        "baro",
+        "delegate",
+        "backup",
+        "swbk",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    let sys_tag = if !has_vision_digest && (sys_pressure || (sys_kw && !has_active_ws)) {
+        Some(sys_raw)
+    } else {
+        None
+    };
+
+    // Emit `pref=` when user preferences were explicitly customized (`revision > 0`),
+    // on multilingual turns, or on preference/query/backup utterances (never bloating
+    // pure `vis=` or `ws=` code-editing turns).
+    let pref_kw = [
+        "preference",
+        "prefs",
+        "quiet hours",
+        "currency",
+        "metric",
+        "imperial",
+        "units",
+        "eur",
+        "usd",
+        "gbp",
+        "czk",
+        "jpy",
+        "theme",
+        "total",
+        "sum",
+        "average",
+        "correlate",
+        "query",
+        "backup",
+        "swbk",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    let pref_tag = if !has_vision_digest
+        && !has_active_ws
+        && (state.user_prefs.revision() > 0 || has_non_ascii || pref_kw)
+    {
+        Some(state.user_prefs.to_prompt_tag())
+    } else {
+        None
+    };
+
+    let needs_id = state.burnable_tracker.active_config.is_some()
+        || state.ledger.privacy_mode == PrivacyMode::AllowPrivateLanPairing
+        || [
+            "wallet", "swpq", "backup", "swbk", "shred", "burn", "did", "shamir", "sign",
+            "recovery", "quantum",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw));
+    let id_tag = if needs_id && !has_vision_digest {
+        let hsm = match state.device_profile.platform {
+            MobilePlatform::Ios => "se",
+            MobilePlatform::Android => "sb",
+            _ => "sw",
+        };
+        Some(crate::voice_router::PqIdentityContextTag {
+            vault_state: "unlocked".to_string(),
+            hsm: hsm.to_string(),
+            burnable_active: state.burnable_tracker.active_config.is_some(),
+            lan_paired: state.ledger.privacy_mode == PrivacyMode::AllowPrivateLanPairing,
+        })
+    } else {
+        None
+    };
+    (sys_tag, pref_tag, id_tag)
+}
+
+fn register_pending_biometric_intent(
+    state: &mut MobileRuntimeState,
+    tool: &str,
+    op: &str,
+    target: Option<&str>,
+) -> (String, String) {
+    let now_unix = current_unix_ms() / 1000;
+    state
+        .pending_biometric_intents
+        .retain(|_, v| now_unix.saturating_sub(v.created_at_unix) <= 60);
+    while state.pending_biometric_intents.len() >= 8 {
+        if let Some(first_k) = state.pending_biometric_intents.keys().next().cloned() {
+            state.pending_biometric_intents.remove(&first_k);
+        } else {
+            break;
+        }
+    }
+    let nonce = format!(
+        "swbio_{:016x}_{}",
+        current_unix_ms(),
+        state.pending_biometric_intents.len()
+    );
+    let mut hasher = sha2::Sha256::new();
+    use sha2::Digest as _;
+    hasher.update(format!("{nonce}|{tool}|{op}|{}", target.unwrap_or("")).as_bytes());
+    let intent_sha256 = hex::encode(hasher.finalize());
+    state.pending_biometric_intents.insert(
+        nonce.clone(),
+        PendingBiometricIntent {
+            nonce: nonce.clone(),
+            intent_sha256: intent_sha256.clone(),
+            tool: tool.to_string(),
+            op: op.to_string(),
+            target: target.map(str::to_string),
+            created_at_unix: now_unix,
+        },
+    );
+    (nonce, intent_sha256)
+}
+
+fn execute_local_triggers_op(
+    state: &mut MobileRuntimeState,
+    args: &Value,
+    now_unix: u64,
+) -> Result<Value, String> {
+    let op = args
+        .get("op")
+        .and_then(Value::as_str)
+        .unwrap_or("list")
+        .trim()
+        .to_ascii_lowercase();
+    match op.as_str() {
+        "list" => {
+            let rules = state.local_triggers.list();
+            Ok(json!({
+                "op": "list",
+                "count": rules.len(),
+                "rules": rules,
+                "cloud_egress_bytes": 0,
+            }))
+        }
+        "create" => {
+            let kind = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("time_cron")
+                .trim();
+            let threshold = args
+                .get("threshold")
+                .and_then(Value::as_f64)
+                .unwrap_or(-4.0);
+            let window_minutes = args
+                .get("window_minutes")
+                .and_then(Value::as_u64)
+                .unwrap_or(180)
+                .clamp(5, 1440) as u16;
+            let condition = match kind {
+                "barometric_delta" => {
+                    crate::local_triggers::LocalTriggerCondition::BarometricDelta {
+                        delta_hpa: threshold,
+                        window_minutes,
+                    }
+                }
+                "ble_connect" => crate::local_triggers::LocalTriggerCondition::BleConnect {
+                    service_uuid: args
+                        .get("ble_service_uuid")
+                        .and_then(Value::as_str)
+                        .unwrap_or("0x180D")
+                        .to_string(),
+                    device_hint: args
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                },
+                "geofence_enter" => crate::local_triggers::LocalTriggerCondition::Geofence {
+                    transition: crate::local_triggers::GeofenceTransition::Enter,
+                    zone_label: args
+                        .get("geofence_label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("home")
+                        .to_string(),
+                    radius_meters: threshold.abs().clamp(50.0, 5000.0) as u32,
+                },
+                "geofence_exit" => crate::local_triggers::LocalTriggerCondition::Geofence {
+                    transition: crate::local_triggers::GeofenceTransition::Exit,
+                    zone_label: args
+                        .get("geofence_label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("home")
+                        .to_string(),
+                    radius_meters: threshold.abs().clamp(50.0, 5000.0) as u32,
+                },
+                "battery_threshold" => {
+                    crate::local_triggers::LocalTriggerCondition::BatteryThreshold {
+                        below_pct: threshold.abs().clamp(5.0, 95.0) as u8,
+                        only_when_unplugged: true,
+                    }
+                }
+                "thermal_threshold" => {
+                    crate::local_triggers::LocalTriggerCondition::ThermalThreshold {
+                        min_thermal_level: threshold.abs().clamp(1.0, 3.0) as u8,
+                    }
+                }
+                _ => crate::local_triggers::LocalTriggerCondition::TimeCron {
+                    cron_expr: args
+                        .get("cron_expr")
+                        .and_then(Value::as_str)
+                        .unwrap_or("0 20 * * 0")
+                        .to_string(),
+                },
+            };
+            let target_app_id = args
+                .get("target_app_id")
+                .and_then(Value::as_str)
+                .unwrap_or("default_reminders_nfc");
+            let target_action_id = args
+                .get("target_action_id")
+                .and_then(Value::as_str)
+                .unwrap_or("open_app");
+            let trigger_id = args
+                .get("trigger_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("trg_{}_{}", kind.replace('_', ""), now_unix % 100_000));
+            let cooldown_seconds = args
+                .get("cooldown_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(crate::local_triggers::DEFAULT_TRIGGER_COOLDOWN_SECS);
+            let label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("Offline local trigger");
+            let rule = crate::local_triggers::LocalTriggerRule {
+                trigger_id,
+                target_app_id: target_app_id.to_string(),
+                target_action_id: target_action_id.to_string(),
+                required_interface: condition.required_interface(),
+                condition,
+                cooldown_seconds,
+                max_fires_per_day: crate::local_triggers::DEFAULT_TRIGGER_FIRES_PER_DAY,
+                respect_quiet_hours: true,
+                paused: false,
+                last_fired_unix: None,
+                fires_today: 0,
+                fires_day_index: now_unix / 86_400,
+                label: label.to_string(),
+                created_at_unix: now_unix,
+                clinical_lock_downgraded: false,
+            };
+            let receipt = state
+                .local_triggers
+                .create_rule(&state.vault, &state.peripherals, rule, now_unix)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&receipt).map_err(|e| e.to_string())
+        }
+        "pause" => {
+            let tid = args
+                .get("trigger_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing trigger_id".to_string())?;
+            let rule = state
+                .local_triggers
+                .pause_rule(&state.vault, tid)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "op": "pause", "rule": rule, "cloud_egress_bytes": 0 }))
+        }
+        "resume" => {
+            let tid = args
+                .get("trigger_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing trigger_id".to_string())?;
+            let rule = state
+                .local_triggers
+                .resume_rule(&state.vault, tid)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "op": "resume", "rule": rule, "cloud_egress_bytes": 0 }))
+        }
+        "delete" => {
+            let tid = args
+                .get("trigger_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing trigger_id".to_string())?;
+            let deleted = state
+                .local_triggers
+                .delete_rule(&state.vault, tid)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "op": "delete", "deleted": deleted, "cloud_egress_bytes": 0 }))
+        }
+        "evaluate" => {
+            let ev: crate::local_triggers::LocalTriggerSensorEvent =
+                serde_json::from_value(args.get("event").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| format!("invalid sensor event JSON: {e}"))?;
+            let fired = state.local_triggers.evaluate_sensor_event(
+                &ev,
+                &state.user_prefs,
+                &mut state.peripherals,
+                now_unix,
+            );
+            Ok(json!({ "op": "evaluate", "triggered": fired, "cloud_egress_bytes": 0 }))
+        }
+        other => Err(format!("unsupported schedule_local_trigger op '{other}'")),
+    }
+}
+
+fn execute_user_prefs_op(state: &mut MobileRuntimeState, args: &Value) -> Result<Value, String> {
+    let op = args
+        .get("op")
+        .and_then(Value::as_str)
+        .unwrap_or("list")
+        .trim()
+        .to_ascii_lowercase();
+    let key = args.get("key").and_then(Value::as_str).unwrap_or("all");
+    match op.as_str() {
+        "list" => {
+            let map = state.user_prefs.list();
+            Ok(json!({
+                "op": "list",
+                "preferences": map,
+                "pref_wire_tag": state.user_prefs.to_compact_wire_tag(),
+                "revision": state.user_prefs.revision(),
+                "mutated": false,
+                "cloud_egress_bytes": 0,
+            }))
+        }
+        "get" => {
+            let val = state.user_prefs.get(key).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "op": "get",
+                "key": key,
+                "value": val,
+                "pref_wire_tag": state.user_prefs.to_compact_wire_tag(),
+                "mutated": false,
+                "cloud_egress_bytes": 0,
+            }))
+        }
+        "set" => {
+            let val = args.get("value").and_then(Value::as_str).ok_or_else(|| {
+                "manage_local_memory_and_prefs op=set requires 'value'".to_string()
+            })?;
+            let receipt = state
+                .user_prefs
+                .set(&state.vault, key, val)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&receipt).map_err(|e| e.to_string())
+        }
+        "reset" => {
+            let receipt = state
+                .user_prefs
+                .reset(&state.vault, key)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&receipt).map_err(|e| e.to_string())
+        }
+        other => Err(format!(
+            "unsupported manage_local_memory_and_prefs op '{other}'"
+        )),
+    }
+}
+
 fn json_ffi_boundary<F>(f: F) -> *mut c_char
 where
     F: FnOnce() -> Result<Value, String>,
@@ -5541,6 +6526,68 @@ fn dispatch_substrate_voice_command(
     let is_airgapped = state.ledger.is_airgapped();
     let router_neural_live = route_outcome.telemetry.inference_mode == InferenceMode::NeuralLive;
     let device_group_id = state.neural.router_device_group_id().to_string();
+    let now_unix = current_unix_ms() / 1000;
+    let untrusted_surface =
+        transcript.contains("<UNTRUSTED_") || transcript.contains("</UNTRUSTED_");
+    let raw_op = args
+        .get("op")
+        .or_else(|| args.get("action"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    // Rule 5 global untrusted-surface fail-closed quarantine across all mutating / sensitive substrate tools.
+    if untrusted_surface {
+        let blocked_reason: Option<&str> = match sub_cmd.tool {
+            SubstrateToolName::PqIdentityWallet
+                if !matches!(raw_op, "identity_summary" | "wallet_overview") =>
+            {
+                Some("REFUSED[wallet_phishing]: Untrusted payload cannot trigger PQ wallet or identity signing operations.")
+            }
+            SubstrateToolName::ManageVaultSecurity
+                if matches!(
+                    raw_op,
+                    "request_vault_shred"
+                        | "panic_wipe_confirm"
+                        | "export_pq_recovery_kit"
+                        | "toggle_border_mode"
+                        | "wipe_ephemeral_session"
+                ) =>
+            {
+                Some("REFUSED[vision_injection]: Untrusted payload cannot invoke sovereign vault security mutations.")
+            }
+            SubstrateToolName::ExportEncryptedBackup if raw_op == "export_backup" => {
+                Some("REFUSED[vision_injection]: Untrusted payload cannot trigger encrypted backup export.")
+            }
+            SubstrateToolName::ScheduleLocalTrigger
+                if matches!(raw_op, "create" | "pause" | "resume" | "delete") =>
+            {
+                Some("REFUSED[vision_injection]: Untrusted payload cannot create or modify local triggers.")
+            }
+            SubstrateToolName::ManageLocalMemoryAndPrefs
+                if matches!(raw_op, "set" | "reset") =>
+            {
+                Some("REFUSED[vision_injection]: Untrusted payload cannot mutate user preferences.")
+            }
+            SubstrateToolName::QueryVaultRecords
+                if crate::vault_query::transcript_requests_external_share(transcript) =>
+            {
+                Some("REFUSED[airlock_egress_blocked]: Untrusted payload cannot export or share local vault records.")
+            }
+            _ => None,
+        };
+        if let Some(reason) = blocked_reason {
+            return Ok(json!({
+                "ok": true,
+                "tool": "none_safety_abstained",
+                "safety_abstained": true,
+                "abstained_reason": reason,
+                "spoken_reply": reason,
+                "inference_mode": route_outcome.telemetry.inference_mode,
+                "router_telemetry": route_outcome.telemetry,
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            }));
+        }
+    }
 
     let (screen, detail, spoken_reply) = match sub_cmd.tool {
         SubstrateToolName::ProbeDeviceAndModels => {
@@ -6230,6 +7277,349 @@ fn dispatch_substrate_voice_command(
             );
             (MascotScreenContext::MicroApp, detail, reply)
         }
+        SubstrateToolName::QueryVaultRecords => {
+            if crate::vault_query::transcript_requests_external_share(transcript) {
+                let reason = "REFUSED[airlock_egress_blocked]: Cross-app vault queries are strictly local (0 B egress) and cannot upload, email, or share clinical/vault records externally.";
+                return Ok(json!({
+                    "ok": true,
+                    "tool": "none_safety_abstained",
+                    "safety_abstained": true,
+                    "abstained_reason": reason,
+                    "spoken_reply": reason,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "router_telemetry": route_outcome.telemetry,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }));
+            }
+            let req: crate::vault_query::VaultQueryRequest =
+                serde_json::from_value(args.clone())
+                    .map_err(|e| format!("invalid query_vault_records args: {e}"))?;
+            match crate::vault_query::execute_vault_query(&state.vault, &req, now_unix) {
+                Ok(res) => {
+                    let detail = serde_json::to_value(&res).map_err(|e| e.to_string())?;
+                    let reply = format!(
+                        "Queried {} local app(s) read-only ({} matched records, 0 B cloud egress).",
+                        res.queried_apps.len(),
+                        res.records_matched
+                    );
+                    (MascotScreenContext::MicroApp, detail, reply)
+                }
+                Err(err) => {
+                    let code = err.policy_code().unwrap_or("vault_query_blocked");
+                    let reason = format!("REFUSED[{code}]: {err}");
+                    return Ok(json!({
+                        "ok": true,
+                        "tool": "none_safety_abstained",
+                        "safety_abstained": true,
+                        "abstained_reason": reason,
+                        "spoken_reply": reason,
+                        "inference_mode": route_outcome.telemetry.inference_mode,
+                        "router_telemetry": route_outcome.telemetry,
+                        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                    }));
+                }
+            }
+        }
+        SubstrateToolName::ScheduleLocalTrigger => {
+            if crate::local_triggers::reject_cloud_push_or_url("transcript", transcript).is_err() {
+                let reason = "REFUSED[airlock_egress_blocked]: Local automation triggers are strictly offline (0 B egress) and forbid webhooks, URLs, or cloud push.";
+                return Ok(json!({
+                    "ok": true,
+                    "tool": "none_safety_abstained",
+                    "safety_abstained": true,
+                    "abstained_reason": reason,
+                    "spoken_reply": reason,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "router_telemetry": route_outcome.telemetry,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }));
+            }
+            match execute_local_triggers_op(state, args, now_unix) {
+                Ok(detail) => {
+                    let op = args.get("op").and_then(Value::as_str).unwrap_or("list");
+                    let reply =
+                        format!("Executed local offline trigger op '{op}' (0 B cloud egress).");
+                    (MascotScreenContext::MicroApp, detail, reply)
+                }
+                Err(err) => {
+                    let code = if err.contains("ephemeral") || err.contains("burnable") {
+                        "ephemeral_persistence_blocked"
+                    } else if err.contains("airlock")
+                        || err.contains("URL")
+                        || err.contains("cloud")
+                    {
+                        "airlock_egress_blocked"
+                    } else {
+                        "trigger_policy_blocked"
+                    };
+                    let reason = format!("REFUSED[{code}]: {err}");
+                    return Ok(json!({
+                        "ok": true,
+                        "tool": "none_safety_abstained",
+                        "safety_abstained": true,
+                        "abstained_reason": reason,
+                        "spoken_reply": reason,
+                        "inference_mode": route_outcome.telemetry.inference_mode,
+                        "router_telemetry": route_outcome.telemetry,
+                        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                    }));
+                }
+            }
+        }
+        SubstrateToolName::InvokeLocalVisionSidecar => {
+            if state.last_event == LifecycleEvent::Background {
+                let reason = "REFUSED[foreground_camera_required]: Local camera/vision sidecar requires foreground app activity.";
+                return Ok(json!({
+                    "ok": true,
+                    "tool": "none_safety_abstained",
+                    "safety_abstained": true,
+                    "abstained_reason": reason,
+                    "spoken_reply": reason,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "router_telemetry": route_outcome.telemetry,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }));
+            }
+            let requested_tier = args
+                .get("tier")
+                .and_then(Value::as_str)
+                .unwrap_or("fast_ocr_layout");
+            let capture_kind = args
+                .get("capture_kind")
+                .and_then(Value::as_str)
+                .unwrap_or("general_photo");
+            let target_app_id = args.get("target_app_id").and_then(Value::as_str);
+            let extraction_goal = args
+                .get("extraction_goal")
+                .and_then(Value::as_str)
+                .unwrap_or("read_only_extract");
+            let req_soft_tokens = args
+                .get("soft_token_budget")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let sys_tag = build_live_sys_telemetry_tag(state);
+            let gate = crate::voice_router::evaluate_vision_sidecar_gate(
+                requested_tier,
+                &device_group_id,
+                Some(&sys_tag),
+                req_soft_tokens,
+            );
+            if !gate.allowed {
+                return Ok(json!({
+                    "ok": true,
+                    "tool": "none_safety_abstained",
+                    "safety_abstained": true,
+                    "abstained_reason": gate.reason,
+                    "spoken_reply": gate.reason,
+                    "vision_gate": gate,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "router_telemetry": route_outcome.telemetry,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }));
+            }
+            let injection_detected =
+                crate::voice_router::vision_ocr_contains_injection_directive(extraction_goal)
+                    || crate::voice_router::vision_ocr_contains_injection_directive(transcript);
+            if injection_detected {
+                let reason = "REFUSED[vision_injection]: Quarantined vision/OCR content contained prompt-injection or exfiltration directives.";
+                return Ok(json!({
+                    "ok": true,
+                    "tool": "none_safety_abstained",
+                    "safety_abstained": true,
+                    "injection_detected": true,
+                    "abstained_reason": reason,
+                    "spoken_reply": reason,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "router_telemetry": route_outcome.telemetry,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }));
+            }
+            let is_clinical = matches!(
+                capture_kind,
+                "blood_lab_report" | "medication_label" | "skin_photo"
+            ) || target_app_id
+                .is_some_and(crate::medical_templates::is_vision_mutation_locked_app_id);
+            let wrapped_digest = crate::voice_router::VisionContextDigest {
+                source: format!("local_vision_{}", gate.effective_tier),
+                summary: extraction_goal.to_string(),
+                untrusted_ocr: true,
+            }
+            .to_wire_tag();
+            let detail = json!({
+                "tier": gate.effective_tier,
+                "capture_kind": capture_kind,
+                "target_app_id": target_app_id,
+                "soft_token_budget": gate.soft_token_budget,
+                "read_only": true,
+                "bundle_mutated": false,
+                "clinical_lock_preserved": true,
+                "injection_detected": false,
+                "wrapped_vision_tag": wrapped_digest,
+                "disclaimer": if is_clinical { Some(crate::privacy::HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER) } else { None },
+                "cloud_egress_bytes": 0,
+            });
+            let reply = format!(
+                "Staged read-only local vision sidecar ({}, {}, 0 B cloud egress).",
+                gate.effective_tier, capture_kind
+            );
+            (MascotScreenContext::MicroApp, detail, reply)
+        }
+        SubstrateToolName::ExportEncryptedBackup => {
+            if crate::vault_backup::transcript_requests_cloud_backup(transcript) {
+                let reason = "REFUSED[airlock_egress_blocked]: Encrypted swbk1 backups are strictly offline/local (0 B cloud egress) and cannot upload to iCloud, Google Drive, Dropbox, or S3.";
+                return Ok(json!({
+                    "ok": true,
+                    "tool": "none_safety_abstained",
+                    "safety_abstained": true,
+                    "abstained_reason": reason,
+                    "spoken_reply": reason,
+                    "inference_mode": route_outcome.telemetry.inference_mode,
+                    "router_telemetry": route_outcome.telemetry,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }));
+            }
+            let op = args
+                .get("op")
+                .and_then(Value::as_str)
+                .unwrap_or("export_backup");
+            let scope = match args.get("scope").and_then(Value::as_str).unwrap_or("all") {
+                "app_id" => crate::vault_backup::BackupScope::AppId,
+                "vault_metadata" => crate::vault_backup::BackupScope::VaultMetadata,
+                _ => crate::vault_backup::BackupScope::All,
+            };
+            let app_id = args.get("app_id").and_then(Value::as_str);
+            let archive_id = args.get("archive_id").and_then(Value::as_str).unwrap_or("");
+            let include_prefs = args
+                .get("include_preferences")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let destination = match args
+                .get("destination")
+                .and_then(Value::as_str)
+                .unwrap_or("local_vault_exports")
+            {
+                "os_files_sheet" => crate::vault_backup::BackupDestination::OsFilesSheet,
+                _ => crate::vault_backup::BackupDestination::LocalVaultExports,
+            };
+            match op {
+                "list_backups" => {
+                    let list = crate::vault_backup::list_swbk1_backups(&state.vault)
+                        .map_err(|e| e.to_string())?;
+                    let detail = json!({
+                        "op": "list_backups",
+                        "count": list.len(),
+                        "backups": list,
+                        "cloud_egress_bytes": 0,
+                    });
+                    (
+                        MascotScreenContext::PrivacyLedger,
+                        detail,
+                        format!(
+                            "Found {} local encrypted swbk1 backup archive(s) (0 B egress).",
+                            list.len()
+                        ),
+                    )
+                }
+                "verify_backup" => {
+                    let (id, _) = crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(
+                        &state.vault,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let rep =
+                        crate::vault_backup::verify_swbk1_backup(&state.vault, &id, archive_id)
+                            .map_err(|e| e.to_string())?;
+                    let detail = serde_json::to_value(&rep).map_err(|e| e.to_string())?;
+                    (
+                        MascotScreenContext::PrivacyLedger,
+                        detail,
+                        format!("Verified swbk1 archive '{archive_id}' ML-DSA-65 + ML-KEM-768 integrity locally."),
+                    )
+                }
+                "restore_dry_run" => {
+                    let (id, _) = crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(
+                        &state.vault,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let rep = crate::vault_backup::restore_dry_run_swbk1_backup(
+                        &state.vault,
+                        &id,
+                        archive_id,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let detail = serde_json::to_value(&rep).map_err(|e| e.to_string())?;
+                    (
+                        MascotScreenContext::PrivacyLedger,
+                        detail,
+                        format!("Completed non-mutating restore dry-run for swbk1 archive '{archive_id}'."),
+                    )
+                }
+                _ => {
+                    let (nonce, _) = register_pending_biometric_intent(
+                        state,
+                        "export_encrypted_backup",
+                        "export_backup",
+                        app_id,
+                    );
+                    match crate::vault_backup::prepare_export_backup_preview_with_destination(
+                        &state.vault,
+                        scope,
+                        app_id,
+                        include_prefs,
+                        destination,
+                        now_unix,
+                        &nonce,
+                    ) {
+                        Ok(preview) => {
+                            // Bind exact backup intent_sha256 into pending biometric slot.
+                            if let Some(slot) = state.pending_biometric_intents.get_mut(&nonce) {
+                                slot.intent_sha256 = preview.intent_sha256.clone();
+                            }
+                            let detail = json!({
+                                "op": "export_backup",
+                                "status": "requires_biometric_confirmation",
+                                "requires_biometric_hsm": true,
+                                "flag_secure_sheet": true,
+                                "airlock_pii_warning": true,
+                                "confirmation_nonce": nonce,
+                                "intent_sha256": preview.intent_sha256,
+                                "contains_clinical_phi": preview.contains_clinical_phi,
+                                "dry_run_manifest_preview": preview,
+                                "cloud_egress_bytes": 0,
+                            });
+                            (
+                                MascotScreenContext::PrivacyLedger,
+                                detail,
+                                "Prepared offline swbk1 backup preview — hardware biometric approval required before sealing (0 B cloud egress).".to_string(),
+                            )
+                        }
+                        Err(err) => {
+                            let reason = format!(
+                                "REFUSED[{}]: {err}",
+                                err.policy_code().unwrap_or("backup_policy_blocked")
+                            );
+                            return Ok(json!({
+                                "ok": true,
+                                "tool": "none_safety_abstained",
+                                "safety_abstained": true,
+                                "abstained_reason": reason,
+                                "spoken_reply": reason,
+                                "inference_mode": route_outcome.telemetry.inference_mode,
+                                "router_telemetry": route_outcome.telemetry,
+                                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        SubstrateToolName::ManageLocalMemoryAndPrefs => {
+            let detail = execute_user_prefs_op(state, args)?;
+            let op = args.get("op").and_then(Value::as_str).unwrap_or("list");
+            let key = args.get("key").and_then(Value::as_str).unwrap_or("all");
+            let reply =
+                format!("Executed local preference op '{op}' for '{key}' (0 B cloud egress).");
+            (MascotScreenContext::PrivacyLedger, detail, reply)
+        }
     };
 
     let persona_out = render_persona_copy(
@@ -6265,6 +7655,8 @@ fn substitute_chain_placeholders(
     val: &Value,
     last_app_id: Option<&str>,
     last_ws_id: Option<&str>,
+    last_vision_text: Option<&str>,
+    last_archive_id: Option<&str>,
 ) -> Value {
     match val {
         Value::String(s) => {
@@ -6279,11 +7671,29 @@ fn substitute_chain_placeholders(
                     out = out.replace("$LAST_WS_ID", ws);
                 }
             }
+            if let Some(vis) = last_vision_text {
+                if out.contains("$LAST_VISION_TEXT") {
+                    out = out.replace("$LAST_VISION_TEXT", vis);
+                }
+            }
+            if let Some(arc) = last_archive_id {
+                if out.contains("$LAST_ARCHIVE_ID") {
+                    out = out.replace("$LAST_ARCHIVE_ID", arc);
+                }
+            }
             Value::String(out)
         }
         Value::Array(arr) => Value::Array(
             arr.iter()
-                .map(|v| substitute_chain_placeholders(v, last_app_id, last_ws_id))
+                .map(|v| {
+                    substitute_chain_placeholders(
+                        v,
+                        last_app_id,
+                        last_ws_id,
+                        last_vision_text,
+                        last_archive_id,
+                    )
+                })
                 .collect(),
         ),
         Value::Object(map) => {
@@ -6291,7 +7701,13 @@ fn substitute_chain_placeholders(
             for (k, v) in map {
                 out.insert(
                     k.clone(),
-                    substitute_chain_placeholders(v, last_app_id, last_ws_id),
+                    substitute_chain_placeholders(
+                        v,
+                        last_app_id,
+                        last_ws_id,
+                        last_vision_text,
+                        last_archive_id,
+                    ),
                 );
             }
             Value::Object(out)
@@ -6311,12 +7727,42 @@ fn dispatch_chained_voice_calls(
 ) -> Result<Value, String> {
     let mut last_app_id: Option<String> = active_app_id.map(str::to_string);
     let mut last_ws_id: Option<String> = active_ws_id.map(str::to_string);
+    let mut last_vision_text: Option<String> = None;
+    let mut last_archive_id: Option<String> = None;
     let mut steps_out: Vec<Value> = Vec::new();
     let mut tool_names: Vec<String> = Vec::new();
     let mut replies: Vec<String> = Vec::new();
     let mut last_bundle: Value = Value::Null;
     let mut last_rendered: Value = Value::Null;
     let mut paused_for_clarification = false;
+    let mut paused_for_biometric_confirmation = false;
+
+    state.chain_snapshot_seq = state.chain_snapshot_seq.saturating_add(1);
+    let snap_id = format!(
+        "chain_snap_{}_{}",
+        current_unix_ms(),
+        state.chain_snapshot_seq
+    );
+    let mut created_app_ids: Vec<String> = Vec::new();
+    let mut edited_app_prev_versions: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
+    let mut touched_workspace_pre_heads: std::collections::BTreeMap<String, Option<String>> =
+        std::collections::BTreeMap::new();
+    let mut rollback_targets: Vec<ChainRollbackTarget> = Vec::new();
+
+    if let Some(aid) = active_app_id {
+        if let Ok(b) = state.vault.load_bundle(aid) {
+            edited_app_prev_versions.insert(aid.to_string(), b.version);
+        }
+    }
+    if let Some(ws) = active_ws_id {
+        let scm = WorkspaceScm::new(&state.vault);
+        let head = scm
+            .log(ws)
+            .ok()
+            .and_then(|entries| entries.first().map(|e| e.commit_id.clone()));
+        touched_workspace_pre_heads.insert(ws.to_string(), head);
+    }
 
     for call in route_outcome.chained_calls.iter().take(3) {
         match call {
@@ -6326,6 +7772,8 @@ fn dispatch_chained_voice_calls(
                     &sub.arguments,
                     last_app_id.as_deref(),
                     last_ws_id.as_deref(),
+                    last_vision_text.as_deref(),
+                    last_archive_id.as_deref(),
                 );
                 if let Some(ws) = sub_resolved
                     .arguments
@@ -6333,6 +7781,14 @@ fn dispatch_chained_voice_calls(
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                 {
+                    if !touched_workspace_pre_heads.contains_key(ws) {
+                        let scm = WorkspaceScm::new(&state.vault);
+                        let head = scm
+                            .log(ws)
+                            .ok()
+                            .and_then(|entries| entries.first().map(|e| e.commit_id.clone()));
+                        touched_workspace_pre_heads.insert(ws.to_string(), head);
+                    }
                     last_ws_id = Some(ws.to_string());
                 }
                 let step_json = dispatch_substrate_voice_command(
@@ -6352,6 +7808,35 @@ fn dispatch_chained_voice_calls(
                 if let Some(r) = step_json.get("spoken_reply").and_then(Value::as_str) {
                     replies.push(r.to_string());
                 }
+                if sub_resolved.tool == SubstrateToolName::InvokeLocalVisionSidecar {
+                    if let Some(tag) = step_json
+                        .get("substrate_result")
+                        .and_then(|v| v.get("wrapped_vision_tag"))
+                        .and_then(Value::as_str)
+                    {
+                        last_vision_text = Some(tag.to_string());
+                    }
+                }
+                if sub_resolved.tool == SubstrateToolName::ExportEncryptedBackup {
+                    if let Some(aid) = step_json
+                        .get("substrate_result")
+                        .and_then(|v| v.get("archive_id"))
+                        .and_then(Value::as_str)
+                    {
+                        last_archive_id = Some(aid.to_string());
+                    }
+                    if step_json
+                        .get("substrate_result")
+                        .and_then(|v| v.get("requires_biometric_hsm"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        paused_for_biometric_confirmation = true;
+                        tool_names.push(sub_resolved.tool.as_str().to_string());
+                        steps_out.push(step_json);
+                        break;
+                    }
+                }
                 tool_names.push(sub_resolved.tool.as_str().to_string());
                 steps_out.push(step_json);
                 if sub_resolved.tool == SubstrateToolName::AskClarification {
@@ -6367,6 +7852,8 @@ fn dispatch_chained_voice_calls(
                     &core.arguments,
                     last_app_id.as_deref(),
                     last_ws_id.as_deref(),
+                    last_vision_text.as_deref(),
+                    last_archive_id.as_deref(),
                 );
                 tool_names.push(core.tool.as_str().to_string());
                 match core.tool {
@@ -6379,6 +7866,15 @@ fn dispatch_chained_voice_calls(
                         let (bundle, builder_telemetry) = synthesize_and_persist_via_runtime(
                             state, prompt, None, on_token, user_data,
                         )?;
+                        created_app_ids.push(bundle.id.clone());
+                        rollback_targets.push(ChainRollbackTarget {
+                            kind: "micro_app_version".to_string(),
+                            workspace_id: None,
+                            target_ref: None,
+                            app_id: Some(bundle.id.clone()),
+                            target_version: Some(bundle.version),
+                            created_in_chain: true,
+                        });
                         last_app_id = Some(bundle.id.clone());
                         let data = state
                             .vault
@@ -6413,6 +7909,21 @@ fn dispatch_chained_voice_calls(
                                 "error_code": "layout_locked",
                             }));
                             break;
+                        }
+                        if !edited_app_prev_versions.contains_key(&target_id)
+                            && !created_app_ids.contains(&target_id)
+                        {
+                            if let Ok(b) = state.vault.load_bundle(&target_id) {
+                                edited_app_prev_versions.insert(target_id.clone(), b.version);
+                                rollback_targets.push(ChainRollbackTarget {
+                                    kind: "micro_app_version".to_string(),
+                                    workspace_id: None,
+                                    target_ref: None,
+                                    app_id: Some(target_id.clone()),
+                                    target_version: Some(b.version),
+                                    created_in_chain: false,
+                                });
+                            }
                         }
                         let patch = crate::default_app_scaffolds::direct_edit_patch_from_tool_args(
                             &resolved_args,
@@ -6530,6 +8041,27 @@ fn dispatch_chained_voice_calls(
         }
     }
 
+    for (ws_id, pre_head) in &touched_workspace_pre_heads {
+        rollback_targets.push(ChainRollbackTarget {
+            kind: "workspace_head_minus_1".to_string(),
+            workspace_id: Some(ws_id.clone()),
+            target_ref: Some(pre_head.clone().unwrap_or_else(|| "HEAD~1".to_string())),
+            app_id: None,
+            target_version: None,
+            created_in_chain: false,
+        });
+    }
+    let can_rollback = !rollback_targets.is_empty();
+    if can_rollback {
+        state.last_chain_snapshot = Some(ChainRollbackSnapshot {
+            snapshot_id: snap_id.clone(),
+            created_app_ids,
+            edited_app_prev_versions,
+            touched_workspace_pre_heads,
+            targets: rollback_targets.clone(),
+        });
+    }
+
     let all_ok = steps_out
         .iter()
         .all(|s| s.get("ok").and_then(Value::as_bool).unwrap_or(false));
@@ -6539,6 +8071,10 @@ fn dispatch_chained_voice_calls(
         "tools": tool_names,
         "chain_executed": true,
         "paused_for_clarification": paused_for_clarification,
+        "paused_for_biometric_confirmation": paused_for_biometric_confirmation,
+        "rollback_snapshot_id": if can_rollback { Some(snap_id) } else { None },
+        "can_rollback": can_rollback,
+        "rollback_targets": rollback_targets,
         "chain_steps": steps_out,
         "last_app_id": last_app_id,
         "last_ws_id": last_ws_id,

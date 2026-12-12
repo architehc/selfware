@@ -555,6 +555,20 @@ impl EncryptedVault {
             dirs_removed = dirs_removed.saturating_add(d);
         }
 
+        let triggers_dir = self.root_dir.join("triggers");
+        if triggers_dir.exists() || triggers_dir.symlink_metadata().is_ok() {
+            let (f, d) = wipe_tree_recursive(&triggers_dir)?;
+            files_wiped = files_wiped.saturating_add(f);
+            dirs_removed = dirs_removed.saturating_add(d);
+        }
+
+        let prefs_dir = self.root_dir.join("prefs");
+        if prefs_dir.exists() || prefs_dir.symlink_metadata().is_ok() {
+            let (f, d) = wipe_tree_recursive(&prefs_dir)?;
+            files_wiped = files_wiped.saturating_add(f);
+            dirs_removed = dirs_removed.saturating_add(d);
+        }
+
         if self.root_dir.exists() {
             let entries = fs::read_dir(&self.root_dir).map_err(|e| VaultError::Io {
                 path: self.root_dir.display().to_string(),

@@ -478,6 +478,66 @@ object SelfwareCoreJni {
         numTokens: Int
     ): String?
 
+    /** Maps to `sw_mobile_run_verified_device_probe_json(handle, host_sensor_json_or_null)`. */
+    @JvmStatic
+    external fun nativeRunVerifiedDeviceProbeJson(
+        handle: Long,
+        hostSensorJsonOrNull: String?
+    ): String?
+
+    /** Maps to `sw_mobile_query_vault_records_json`. */
+    @JvmStatic
+    external fun nativeQueryVaultRecordsJson(handle: Long, requestJson: String): String?
+
+    /** Maps to `sw_mobile_local_triggers_json`. */
+    @JvmStatic
+    external fun nativeLocalTriggersJson(handle: Long, requestJson: String): String?
+
+    /** Maps to `sw_mobile_confirm_export_encrypted_backup_json`. */
+    @JvmStatic
+    external fun nativeConfirmExportEncryptedBackupJson(
+        handle: Long,
+        requestJson: String,
+        proofJson: String
+    ): String?
+
+    /** Maps to `sw_mobile_user_prefs_json`. */
+    @JvmStatic
+    external fun nativeUserPrefsJson(handle: Long, requestJson: String): String?
+
+    /** Maps to `sw_mobile_pq_split_shamir_json`. */
+    @JvmStatic
+    external fun nativePqSplitShamirJson(handle: Long, thresholdM: Int, totalN: Int): String?
+
+    /** Maps to `sw_mobile_pq_decode_shamir_share_json`. */
+    @JvmStatic
+    external fun nativePqDecodeShamirShareJson(shareUtf8: String): String?
+
+    /** Maps to `sw_mobile_pq_reconstruct_shamir_json`. */
+    @JvmStatic
+    external fun nativePqReconstructShamirJson(
+        handle: Long,
+        sharesJsonArray: String,
+        persistToVault: Boolean
+    ): String?
+
+    /** Maps to `sw_mobile_workspace_verify_pq_chain_json`. */
+    @JvmStatic
+    external fun nativeWorkspaceVerifyPqChainJson(handle: Long, workspaceId: String): String?
+
+    /** Maps to `sw_mobile_confirm_biometric_intent_json`. */
+    @JvmStatic
+    external fun nativeConfirmBiometricIntentJson(
+        handle: Long,
+        nonceUtf8: String,
+        selectedOptionUtf8: String?,
+        proofJsonUtf8: String
+    ): String?
+
+    /** Maps to `sw_mobile_rollback_chain_snapshot_json`. */
+    @JvmStatic
+    external fun nativeRollbackChainSnapshotJson(handle: Long, snapshotIdUtf8: String): String?
+
     /** Live OpenCL 1024f vector-add GPU compute smoke via dlopen (`libOpenCL.so` / `libOpenCL-pixel.so`). */
     @JvmStatic
     external fun nativeRunOpenClComputeSmokeJson(): String?
@@ -1563,6 +1623,80 @@ class SelfwareSubstrateClient(
     ): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeBenchmarkLiveInferenceJson(h, kvPrecision, numTokens)
             ?: error("sw_mobile_benchmark_live_inference_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Execute the complete `selfware-device-probe-v2` verification suite (`0 B` cloud egress). */
+    fun runVerifiedDeviceProbeJson(hostSensorJson: String? = null): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeRunVerifiedDeviceProbeJson(h, hostSensorJson)
+            ?: error("sw_mobile_run_verified_device_probe_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Query local encrypted vault records read-only across installed apps (`0 B` egress). */
+    fun queryVaultRecordsJson(requestJson: String): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeQueryVaultRecordsJson(h, requestJson)
+            ?: error("sw_mobile_query_vault_records_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Manage or evaluate offline local trigger rules (`0 B` egress). */
+    fun localTriggersJson(requestJson: String): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeLocalTriggersJson(h, requestJson)
+            ?: error("sw_mobile_local_triggers_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Confirm and seal a biometric-gated PQ-wrapped `swbk1` offline backup (`0 B` egress). */
+    fun confirmExportEncryptedBackupJson(requestJson: String, proofJson: String): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeConfirmExportEncryptedBackupJson(h, requestJson, proofJson)
+            ?: error("sw_mobile_confirm_export_encrypted_backup_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Read or update local encrypted user preferences (`0 B` egress). */
+    fun userPrefsJson(requestJson: String): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeUserPrefsJson(h, requestJson)
+            ?: error("sw_mobile_user_prefs_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Split the device's `R_pq` sovereign identity into `M`-of-`N` `swpqs1...` Shamir shares (`0 B` egress). */
+    fun pqSplitShamirJson(thresholdM: Int, totalN: Int): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativePqSplitShamirJson(h, thresholdM, totalN)
+            ?: error("sw_mobile_pq_split_shamir_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Reconstruct sovereign PQ identity from `>= M` `swpqs1...` Shamir shares (`0 B` egress). */
+    fun pqReconstructShamirJson(sharesJsonArray: String, persistToVault: Boolean): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativePqReconstructShamirJson(h, sharesJsonArray, persistToVault)
+            ?: error("sw_mobile_pq_reconstruct_shamir_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Verify a local workspace's `ML-DSA-65` post-quantum commit chain (`0 B` egress). */
+    fun verifyWorkspacePqChainJson(workspaceId: String): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeWorkspaceVerifyPqChainJson(h, workspaceId)
+            ?: error("sw_mobile_workspace_verify_pq_chain_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Approve a pending biometric-gated critical intent (`0 B` egress). */
+    fun confirmBiometricIntentJson(
+        nonce: String,
+        selectedOption: String?,
+        proofJson: String
+    ): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeConfirmBiometricIntentJson(h, nonce, selectedOption, proofJson)
+            ?: error("sw_mobile_confirm_biometric_intent_json returned null")
+        JSONObject(raw)
+    }
+
+    /** Atomically roll back a multi-step voice chain execution (`0 B` egress). */
+    fun rollbackChainSnapshotJson(snapshotId: String): JSONObject = withHandle { h ->
+        val raw = SelfwareCoreJni.nativeRollbackChainSnapshotJson(h, snapshotId)
+            ?: error("sw_mobile_rollback_chain_snapshot_json returned null")
         JSONObject(raw)
     }
 

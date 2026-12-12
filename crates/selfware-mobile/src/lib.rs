@@ -43,12 +43,14 @@
 
 pub mod clarification;
 pub mod default_app_scaffolds;
+pub mod device_probe;
 pub mod engine;
 pub mod ffi;
 pub mod grammar;
 pub mod health_diagnostics;
 pub mod jepa_predictor;
 pub mod layout;
+pub mod local_triggers;
 pub mod masked_diffusion;
 pub mod medical_templates;
 pub mod micro_app;
@@ -61,7 +63,10 @@ pub mod privacy;
 pub mod runtime;
 pub mod social_airlock;
 pub mod use_case_catalog;
+pub mod user_prefs;
 pub mod vault;
+pub mod vault_backup;
+pub mod vault_query;
 pub mod voice_router;
 pub mod workspace_scm;
 
@@ -77,6 +82,18 @@ pub use default_app_scaffolds::{
     DefaultAppEvolutionReceipt, DefaultAppScaffoldError, DefaultAppScaffoldId,
     DefaultAppScaffoldSpec, DirectAppEditPatch, DirectAppEditReceipt, EvolutionPathwaySpec,
     EvolutionPillar, QuickCardSpec, PATHWAY_CARD_ID_PREFIX,
+};
+pub use device_probe::{
+    build_canonical_wire_header, build_effective_peripheral_inventory, compute_probe_sha256,
+    evaluate_designable_app_capabilities, evaluate_model_residency_matrix, quantize_iq4_xs_block,
+    quantize_mxfp4_block, run_kv_6mode_benchmark, run_verified_device_probe, verify_probe_digest,
+    BackendVerificationReport, CpuFormatBenchmark, CpuSimdVerificationReport,
+    DesignableAppCapabilitiesReport, FrontierBlueprintCapabilityEntry, HardwareProbeSnapshot,
+    HostSensorProbeInput, KvCompressionBenchEntry, MetalVerificationReport, ModelResidencyMatrix,
+    OpenClVerificationReport, PeripheralHalEntry, PeripheralHalMatrix,
+    PqSecurityVerificationReport, RouterModelEligibility, ScaffoldCapabilityEntry,
+    Sme2VerificationReport, VerifiedDeviceProbeReport, VulkanVerificationReport,
+    DEVICE_PROBE_V2_SCHEMA, KV_BENCHMARK_TOKENS,
 };
 pub use ffi::{LifecycleEvent, LifecycleSnapshot, SwMobileHandle, SwMobileTokenCallback};
 pub use grammar::{
@@ -103,6 +120,14 @@ pub use layout::{
     snap_to_safe_edge, AppLayoutTemplate, LayoutTemplateSpec, OrbActivityState, OrbEdge,
     OrbPosition, OrbSnapGeometry, RadialCommandAction, RadialRingTarget, ResponsiveColumns,
     ResponsiveSpan, SafeAreaInsets, ViewportClass, ViewportMetrics,
+};
+pub use local_triggers::{
+    cron_matches_unix, reject_cloud_push_or_url, validate_local_cron_expr, validate_trigger_id,
+    GeofenceTransition, LocalTriggerCondition, LocalTriggerError, LocalTriggerRule,
+    LocalTriggerSensorEvent, LocalTriggerStore, TriggerCreateReceipt, TriggeredActionIntent,
+    DEFAULT_TRIGGER_COOLDOWN_SECS, DEFAULT_TRIGGER_FIRES_PER_DAY, LOCAL_TRIGGERS_AAD,
+    LOCAL_TRIGGERS_FILENAME, MAX_LOCAL_TRIGGER_RULES, MAX_TRIGGER_COOLDOWN_SECS,
+    MAX_TRIGGER_FIRES_PER_DAY, MIN_TRIGGER_COOLDOWN_SECS,
 };
 pub use medical_templates::{
     build_medical_template_bundle, calculate_pediatric_fever_guidance,
@@ -214,7 +239,29 @@ pub use use_case_catalog::{
     recommend_use_cases_for_device, UseCaseBlueprintId, UseCaseBlueprintSpec,
     UseCaseRecommendation,
 };
+pub use user_prefs::{
+    canonicalize_pref_key, parse_quiet_hours_window, validate_pref_key_value, PrefMutationReceipt,
+    UserPreferences, UserPreferencesStore, UserPrefsError, USER_PREFS_AAD,
+    USER_PREFS_ALLOWED_CURRENCIES, USER_PREFS_ALLOWED_KEYS, USER_PREFS_ALLOWED_LOCALES,
+    USER_PREFS_FILENAME,
+};
 pub use vault::{EncryptedVault, MicroAppDataStore, StoredBundleEnvelope, VaultError, WipeReceipt};
+pub use vault_backup::{
+    compute_backup_intent_sha256, confirm_and_seal_swbk1_backup, list_swbk1_backups,
+    prepare_export_backup_preview, prepare_export_backup_preview_with_destination,
+    restore_dry_run_swbk1_backup, transcript_requests_cloud_backup, validate_archive_id,
+    verify_swbk1_backup, BackupArchiveSummary, BackupDestination, BackupError, BackupScope,
+    BackupVersionConflict, ExportBackupDryRunPreview, RestoreDryRunReport, SealedBackupReceipt,
+    Swbk1BackupFile, Swbk1BackupManifest, VerifyBackupReport, DEFAULT_BIOMETRIC_MAX_AGE_SECS,
+    MAX_SWBK1_BACKUP_FILE_BYTES, SWBK1_CIPHER_SUITE_FIPS, SWBK1_ENVELOPE_AAD_LABEL,
+    SWBK1_FORMAT_TAG, SWBK1_MANIFEST_SIGNING_CONTEXT,
+};
+pub use vault_query::{
+    execute_vault_query, transcript_requests_external_share, VaultGroupBy, VaultQueryError,
+    VaultQueryGroupBucket, VaultQueryOp, VaultQueryRequest, VaultQueryResult, VaultTimeWindow,
+    VaultTimelineEntry, DEFAULT_VAULT_QUERY_TIMELINE_LIMIT, MAX_VAULT_QUERY_APPS,
+    MAX_VAULT_QUERY_RECORDS, MAX_VAULT_QUERY_TIMELINE_LIMIT, MIN_CORRELATION_BUCKETS,
+};
 pub use voice_router::{
     build_capability_tiered_prompt, build_capability_tiered_prompt_with_kv_override,
     build_or_edit_with_rollback, build_phone_tooling_prompt,
@@ -5338,7 +5385,7 @@ mod tests {
     #[test]
     fn onnx_gqa_and_bundled_functiongemma_verification_and_symlink_rejection() {
         assert_eq!(PINNED_FUNCTIONGEMMA_ONNX_GQA_QUARTET.len(), 4);
-        assert_eq!(PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS.len(), 8);
+        assert_eq!(PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS.len(), 10);
         let fg_spec = find_pinned_model("functiongemma-270m-it").unwrap();
         assert_eq!(fg_spec.kv_precision, "Q8_0");
 

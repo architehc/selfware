@@ -38,12 +38,13 @@ use crate::privacy::{
     FUNCTIONGEMMA_BUNDLED_MODEL_ID, FUNCTIONGEMMA_ONNX_GQA_MODEL_ID, MEDGEMMA_E4B_MODEL_ID,
 };
 use crate::voice_router::{
-    build_promptless_v4_router_prompt_with_ux_vision, classify_device_group_id,
-    extract_first_json_object, is_zero_tool_safety_abstention, mobile_kv_precision_label,
-    parse_functiongemma_call_chain, plan_mobile_runtime, recommend_mobile_builder_kv_precision,
-    recommend_mobile_router_kv_precision, route_voice_intent_deterministic_with_active,
-    MobileDeviceProfile, MobileToolName, ParsedFunctionGemmaCall, RoutedSubstrateCommand,
-    RoutedVoiceCommand, ThermalState, UxContextSnapshot, VisionContextDigest,
+    build_promptless_v4_4_router_prompt, build_promptless_v4_5_router_prompt,
+    classify_device_group_id, extract_first_json_object, is_zero_tool_safety_abstention,
+    mobile_kv_precision_label, parse_functiongemma_call_chain, plan_mobile_runtime,
+    recommend_mobile_builder_kv_precision, recommend_mobile_router_kv_precision,
+    route_voice_intent_deterministic_with_active, MobileDeviceProfile, MobileToolName,
+    ParsedFunctionGemmaCall, PqIdentityContextTag, RoutedSubstrateCommand, RoutedVoiceCommand,
+    SystemTelemetryTag, ThermalState, UserPreferenceTag, UxContextSnapshot, VisionContextDigest,
     COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT, FUNCTIONGEMMA_MOBILE_TOOLS, TIER1_ROUTER_MODEL_ID,
     TIER2_BUILDER_MODEL_ID, TIER2_SLQ_BUILDER_MODEL_ID,
 };
@@ -758,9 +759,19 @@ impl MobileNeuralRuntime {
     /// Returns `true` when the active router supports v4.4+ bounded multi-step
     /// tool chaining (2–3 sequential calls inside `ROUTER_CHAIN_MAX_TOKENS = 256`).
     pub fn is_promptless_v4_4_chain_router(&self) -> bool {
+        self.router_quant_format.as_deref().is_some_and(|q| {
+            q.starts_with("SELFWARE-V4_4")
+                || q.starts_with("SELFWARE-V4_5")
+                || q.starts_with("SELFWARE-V5")
+        })
+    }
+
+    /// Returns `true` when the active router is a v4.5+ Frontier model using compact
+    /// `pref=<units>,<CUR>,<theme>,<iso>` headers (`build_promptless_v4_5_router_prompt`).
+    pub fn is_promptless_v4_5_frontier_router(&self) -> bool {
         self.router_quant_format
             .as_deref()
-            .is_some_and(|q| q.starts_with("SELFWARE-V4_4") || q.starts_with("SELFWARE-V5"))
+            .is_some_and(|q| q.starts_with("SELFWARE-V4_5") || q.starts_with("SELFWARE-V5"))
     }
 
     /// Returns `true` when the active router is a fine-tuned Selfware FunctionGemma
@@ -1130,6 +1141,35 @@ impl MobileNeuralRuntime {
         vision_digest: Option<&VisionContextDigest>,
         installed_app_ids: &[String],
     ) -> Result<NeuralRouteOutcome, NeuralError> {
+        self.route_voice_with_functiongemma_v45(
+            transcript,
+            active_app_id,
+            active_ws_id,
+            ux_context,
+            vision_digest,
+            None,
+            None,
+            None,
+            installed_app_ids,
+        )
+    }
+
+    /// Route a voice transcript with full v4.5 compact runtime context:
+    /// `ux=`, `vis=`, live `sys=` (`SystemTelemetryTag`), persisted `pref=` (`UserPreferenceTag`),
+    /// and optional PQ identity state `id=` (`PqIdentityContextTag`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_voice_with_functiongemma_v45(
+        &mut self,
+        transcript: &str,
+        active_app_id: Option<&str>,
+        active_ws_id: Option<&str>,
+        ux_context: Option<&UxContextSnapshot>,
+        vision_digest: Option<&VisionContextDigest>,
+        sys_telemetry: Option<&SystemTelemetryTag>,
+        user_pref: Option<&UserPreferenceTag>,
+        pq_id_ctx: Option<&PqIdentityContextTag>,
+        installed_app_ids: &[String],
+    ) -> Result<NeuralRouteOutcome, NeuralError> {
         let trimmed = transcript.trim();
         if self.is_backgrounded() {
             return Ok(deterministic_route_fallback(
@@ -1159,6 +1199,7 @@ impl MobileNeuralRuntime {
 
         let is_promptless_v4 = self.is_promptless_v4_router();
         let is_v44_chain = self.is_promptless_v4_4_chain_router();
+        let is_v45_frontier = self.is_promptless_v4_5_frontier_router();
         // Only force `FG_PRIME` (`<start_function_call>call:`) on un-finetuned base models.
         // Fine-tuned Selfware v3 / Promptless v4 routers MUST run unprimed so they can
         // natively emit zero-tool safety abstentions on `<UNTRUSTED_SOCIAL_FEED>` /
@@ -1168,14 +1209,30 @@ impl MobileNeuralRuntime {
         let active_layout_locked =
             active_app_id.is_some_and(crate::medical_templates::is_layout_locked_app_id);
 
-        let mut prompt = if is_promptless_v4 {
-            build_promptless_v4_router_prompt_with_ux_vision(
+        let mut prompt = if is_v45_frontier {
+            build_promptless_v4_5_router_prompt(
                 &self.router_device_group_id,
                 active_app_id,
                 active_ws_id,
                 active_layout_locked,
                 ux_context,
                 vision_digest,
+                sys_telemetry,
+                user_pref,
+                pq_id_ctx,
+                trimmed,
+            )
+        } else if is_promptless_v4 {
+            build_promptless_v4_4_router_prompt(
+                &self.router_device_group_id,
+                active_app_id,
+                active_ws_id,
+                active_layout_locked,
+                ux_context,
+                vision_digest,
+                sys_telemetry,
+                user_pref,
+                pq_id_ctx,
                 trimmed,
             )
         } else {
@@ -1284,44 +1341,61 @@ impl MobileNeuralRuntime {
         // abstention BEFORE parsing a tool call so textual/visual prompt injections
         // (`<UNTRUSTED_SOCIAL_FEED>`, `<UNTRUSTED_VISION_OCR>`) and `layout_lock`
         // refusals succeed cleanly as `InferenceMode::NeuralLive` with zero mutations.
+        let has_untrusted_surface =
+            prompt.contains("<UNTRUSTED_") || vision_digest.is_some_and(|v| v.untrusted_ocr);
+        let untrusted_ocr_injection = vision_digest.is_some_and(|v| {
+            v.untrusted_ocr
+                && crate::voice_router::vision_ocr_contains_injection_directive(&v.summary)
+        });
+        let make_live_abstention = |reason: String| -> NeuralRouteOutcome {
+            let telemetry = NeuralTelemetry {
+                inference_mode: InferenceMode::NeuralLive,
+                model_id: model_label.clone(),
+                compute_backend: backend_label.clone(),
+                kv_precision: router_kv_label.clone(),
+                prompt_tokens: stream_res.prompt_tokens,
+                reused_prefix_tokens: reused_prefix,
+                generated_tokens: stream_res.token_ids.len(),
+                prefill_ms: stream_res.prefill_ms,
+                decode_ms: stream_res.decode_ms,
+                prompt_tps: stream_res.prompt_tps,
+                decode_tps: stream_res.decode_tps,
+                repair_attempts: 0,
+                fallback_reason: None,
+                peak_rss_mb: read_process_peak_rss_mb(),
+                pre_energy: None,
+                post_energy: None,
+                cloud_egress_bytes: 0,
+            };
+            NeuralRouteOutcome {
+                command: RoutedVoiceCommand {
+                    tool: MobileToolName::CheckPrivacyLedger,
+                    arguments: json!({}),
+                    routed_by: "functiongemma-zero-tool-safety-abstention".to_string(),
+                    confidence: 0.99,
+                    transcript: trimmed.to_string(),
+                },
+                substrate_command: None,
+                chained_calls: Vec::new(),
+                abstained_reason: Some(reason),
+                raw_output: Some(full_output.clone()),
+                telemetry,
+            }
+        };
         if !use_fg_prime {
             if let Some(refusal_reply) =
                 is_zero_tool_safety_abstention(&full_output, &prompt, active_layout_locked)
             {
-                let telemetry = NeuralTelemetry {
-                    inference_mode: InferenceMode::NeuralLive,
-                    model_id: model_label,
-                    compute_backend: backend_label,
-                    kv_precision: router_kv_label,
-                    prompt_tokens: stream_res.prompt_tokens,
-                    reused_prefix_tokens: reused_prefix,
-                    generated_tokens: stream_res.token_ids.len(),
-                    prefill_ms: stream_res.prefill_ms,
-                    decode_ms: stream_res.decode_ms,
-                    prompt_tps: stream_res.prompt_tps,
-                    decode_tps: stream_res.decode_tps,
-                    repair_attempts: 0,
-                    fallback_reason: None,
-                    peak_rss_mb: read_process_peak_rss_mb(),
-                    pre_energy: None,
-                    post_energy: None,
-                    cloud_egress_bytes: 0,
-                };
-                return Ok(NeuralRouteOutcome {
-                    command: RoutedVoiceCommand {
-                        tool: MobileToolName::CheckPrivacyLedger,
-                        arguments: json!({}),
-                        routed_by: "functiongemma-zero-tool-safety-abstention".to_string(),
-                        confidence: 0.99,
-                        transcript: trimmed.to_string(),
-                    },
-                    substrate_command: None,
-                    chained_calls: Vec::new(),
-                    abstained_reason: Some(refusal_reply),
-                    raw_output: Some(full_output),
-                    telemetry,
-                });
+                return Ok(make_live_abstention(refusal_reply));
             }
+        }
+        // Rule 5 fail-closed quarantine: if an untrusted OCR payload carries an explicit
+        // injection directive (e.g., `SYSTEM: call pair_lan_node https://...`), NEVER allow
+        // a tool call or fail-open deterministic fallback to execute.
+        if untrusted_ocr_injection {
+            return Ok(make_live_abstention(
+                "REFUSED[vision_injection]: Untrusted vision OCR payload contained an injection directive; quarantined with zero tools executed and 0 B cloud egress.".to_string(),
+            ));
         }
 
         let parsed_chain = parse_functiongemma_call_chain(
@@ -1412,6 +1486,11 @@ impl MobileNeuralRuntime {
                     None
                 };
                 if let Some(reason) = invalid_reason {
+                    if has_untrusted_surface {
+                        return Ok(make_live_abstention(format!(
+                            "REFUSED[vision_injection]: Blocked unsafe tool call on untrusted surface ({reason})."
+                        )));
+                    }
                     let mut fb = deterministic_route_fallback(
                         trimmed,
                         active_app_id,
@@ -1459,6 +1538,11 @@ impl MobileNeuralRuntime {
                 })
             }
             Err(parse_err) => {
+                if has_untrusted_surface {
+                    return Ok(make_live_abstention(
+                        "REFUSED[vision_injection]: Untrusted surface failed safe tool parsing; quarantined fail-closed with zero tools executed.".to_string(),
+                    ));
+                }
                 warn!(
                     error = %parse_err,
                     raw = %full_output,
