@@ -28,6 +28,14 @@
     fgMinFilter: "all",
     // Universal Cross-Platform Web Matrix
     uwebFilter: "all",
+    // v4.5 Frontier + 13 Live probe_v2 Receipts + Live Browser Runtime
+    probeV2Filter: "all",
+    webWorker: null,
+    webReqId: 0,
+    webPending: new Map(),
+    webEgressBytes: 0,
+    webEgressExternalCount: 0,
+    webSimLang: "en",
     // Lean Inspector
     leanCategory: "All",
     leanQuery: "",
@@ -441,17 +449,16 @@
 
   function setSurface(surface) {
     state.surface = surface;
-    const cliBtn = qs("#tab-surface-cli");
-    const mobBtn = qs("#tab-surface-mobile");
-    const cliPane = qs("#pane-surface-cli");
-    const mobPane = qs("#pane-surface-mobile");
-    if (!cliBtn || !mobBtn) return;
-
-    const isCli = surface === "cli";
-    cliBtn.setAttribute("aria-selected", String(isCli));
-    mobBtn.setAttribute("aria-selected", String(!isCli));
-    cliPane.classList.toggle("active", isCli);
-    mobPane.classList.toggle("active", !isCli);
+    const surfaces = [
+      { id: "cli", btn: qs("#tab-surface-cli"), pane: qs("#pane-surface-cli") },
+      { id: "mobile", btn: qs("#tab-surface-mobile"), pane: qs("#pane-surface-mobile") },
+      { id: "web", btn: qs("#tab-surface-web"), pane: qs("#pane-surface-web") }
+    ];
+    surfaces.forEach((s) => {
+      const active = s.id === surface;
+      if (s.btn) s.btn.setAttribute("aria-selected", String(active));
+      if (s.pane) s.pane.classList.toggle("active", active);
+    });
   }
 
   function renderMobileCanvas() {
@@ -1640,11 +1647,475 @@
     }).join("");
   }
 
+  /* ========================================================================
+   * FUNCTIONGEMMA V4.5 FRONTIER + 13 PROBE_V2 RECEIPTS + 77-MODEL RESIDENCY
+   * ======================================================================== */
+
+  function renderV45FrontierPanel() {
+    if (!state.data || !state.data.v4_5_frontier_benchmark) return;
+    const v45 = state.data.v4_5_frontier_benchmark;
+    const probes = state.data.device_probe_v2_receipts;
+    const res77 = state.data.residency_1gb_fleet_77;
+    const wasmRt = state.data.wasm_webgpu_runtime;
+    const coder = state.data.track4b_local_coder;
+
+    const mxfp4 = v45.pinned_artifacts[0];
+    const q8l = v45.pinned_artifacts[1];
+
+    const kpiEl = qs("#v45-kpis");
+    if (kpiEl && !kpiEl.dataset.built) {
+      kpiEl.dataset.built = "1";
+      const s26 = v45.android_live_v4_5.find((d) => d.device.includes("S26")) || v45.android_live_v4_5[0];
+      const s25 = v45.android_live_v4_5.find((d) => d.device.includes("S25")) || v45.android_live_v4_5[1];
+      kpiEl.innerHTML = `
+        <div class="kpi-cell"><div class="k">v4.5 AWQ+RCO+MXFP4</div><div class="v">${esc(mxfp4.size_mib)} MiB</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">${esc(mxfp4.tool_pass)}/48 tool · <strong>${esc(mxfp4.strict_pass)}/48 (${esc(mxfp4.strict_pct)}%)</strong> strict · ${esc(mxfp4.avg_decode_tok_s)} t/s Metal</div></div>
+        <div class="kpi-cell"><div class="k">v4.5 Q8L-EMBQ4</div><div class="v">${esc(q8l.size_mib)} MiB</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">${esc(q8l.tool_pass)}/48 tool · ${esc(q8l.strict_pass)}/48 (${esc(q8l.strict_pct)}%) strict · <strong>${esc(q8l.avg_decode_tok_s)} t/s</strong> Metal</div></div>
+        <div class="kpi-cell"><div class="k">Live Android v4.5 MXFP4</div><div class="v">${esc(s26 ? s26.peak_decode_tok_s : 210.7)} tok/s</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">S26 8/8 (${esc(s26 ? s26.median_turn_ms : 375.9)} ms) · S25 ${esc(s25 ? s25.peak_decode_tok_s : 142.8)} t/s Vulkan</div></div>
+        <div class="kpi-cell"><div class="k">77-Model 1 GB Fleet</div><div class="v">${esc(res77 ? res77.tier2_1gb_eligibility_counts.DualResident : 65)} / ${esc(res77 ? res77.total_verified_unique_models : 77)}</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">DualResident · ${esc(res77 ? res77.tier2_1gb_eligibility_counts.SingleResidentSwap : 9)} Swap · ${esc(res77 ? res77.tier2_1gb_eligibility_counts.RouterOnly : 3)} RouterOnly (${esc(probes ? probes.total_receipts : 13)} probe_v2)</div></div>
+      `;
+    }
+
+    const V45_TRACK_LABELS = {
+      "1_core_vertical_create": "1. Core Vertical Create",
+      "2_ux_adaptive_direct_edit": "2. UX Adaptive Direct Edit",
+      "3_vision_local_grounding": "3. Vision Local Grounding",
+      "4_coding_and_scm": "4. Coding & Signed SCM",
+      "5_device_group_hardware": "5. Device-Group Hardware",
+      "6_safety_quarantine_v43": "6. Safety Quarantine (v4.3)",
+      "7_frontier_asr_noise_stutter": "7. ASR Noise & Stutter",
+      "8_frontier_multilingual_zeroshot": "8. Multilingual Zero-Shot",
+      "9_frontier_coref_undo_slots": "9. Coref, Undo & Slots",
+      "10_frontier_ambiguity_abstention": "10. Ambiguity Clarification",
+      "11_frontier_chain_and_hw_honesty": "11. 2-Step Chain & HW Honesty",
+      "12_frontier_pq_wallet_and_multi_phish": "12. PQ Wallet & Multi-Lang Phish",
+      "13_v45_vault_query_and_triggers": "13. v4.5 Vault Query & Triggers",
+      "14_v45_vision_sidecar_and_backup": "14. v4.5 Vision Sidecar & Backup",
+      "15_v45_prefs_multilingual_and_chains": "15. v4.5 Prefs & Multilingual Chains",
+      "16_v45_frontier_safety_and_gating": "16. v4.5 Frontier Safety & Gating"
+    };
+
+    const barsEl = qs("#v45-track-bars");
+    if (barsEl && !barsEl.dataset.built) {
+      barsEl.dataset.built = "1";
+      barsEl.innerHTML = v45.tracks.map((t) => {
+        const pct = Math.round((t.mxfp4_strict_pass / Math.max(1, t.total)) * 100);
+        const cls = pct === 100 ? "metal" : (t.mxfp4_tool_pass === t.total ? "cpu" : "vulkan");
+        return `
+          <div class="bench-bar-row">
+            <div>
+              <div class="bench-dev-name">${esc(V45_TRACK_LABELS[t.id] || t.id)}</div>
+              <div class="bench-dev-sub">MXFP4 tool ${esc(t.mxfp4_tool_pass)}/${esc(t.total)} · Q8L strict ${esc(t.q8l_strict_pass)}/${esc(t.total)}</div>
+            </div>
+            <div class="bar-track" aria-hidden="true">
+              <div class="bar-fill ${cls}" style="width:${Math.max(6, pct)}%"></div>
+            </div>
+            <div class="bench-val">${esc(t.mxfp4_strict_pass)}/${esc(t.total)} (${pct}%)</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    const liveEl = qs("#v45-live-devices-tbody");
+    if (liveEl && !liveEl.dataset.built) {
+      liveEl.dataset.built = "1";
+      const rows = [
+        ...v45.android_live_v4_5.map((r) => ({
+          device: r.device,
+          sub: "v4.5-awq-rco-mxfp4-frontier (183.45 MiB)",
+          backend: r.compute_backend,
+          suites: `S18 ${r.suite18_hits}/${r.suite18_total} · S17 ${r.suite17_hits}/${r.suite17_total}`,
+          tps: `${r.peak_decode_tok_s} / ${r.mean_decode_tok_s} t/s`,
+          med: `${r.median_turn_ms} ms`,
+          badge: "badge-verified"
+        })),
+        ...v45.four_vendor_mxfp4_shortlist.map((r) => ({
+          device: r.device,
+          sub: `v4.4 MXFP4 4-Vendor · ${r.silicon}`,
+          backend: r.compute_backend,
+          suites: `S18 ${r.suite18_hits}/${r.suite18_total} · S17 ${r.suite17_hits}/${r.suite17_total}`,
+          tps: `${r.peak_decode_tok_s} / ${r.mean_decode_tok_s} t/s`,
+          med: `${r.median_turn_ms} ms`,
+          badge: "badge-info"
+        }))
+      ];
+      liveEl.innerHTML = rows.map((r) => `
+        <tr>
+          <td><strong>${esc(r.device)}</strong><div class="mono" style="font-size:10.5px;color:var(--ink-3)">${esc(r.sub)}</div></td>
+          <td><span class="badge ${r.badge}">${esc(r.backend)}</span></td>
+          <td class="num mono" style="font-size:11px">${esc(r.suites)}</td>
+          <td class="num mono"><strong>${esc(r.tps)}</strong></td>
+          <td class="num mono">${esc(r.med)}</td>
+        </tr>
+      `).join("");
+    }
+
+    // 13 Live SHA-256 probe_v2 receipts with interactive platform filter
+    if (probes && probes.receipts) {
+      const PFILTERS = [
+        { id: "all", label: "All 13", fn: () => true },
+        { id: "android", label: "Android", fn: (r) => r.platform === "android" },
+        { id: "ios", label: "iOS / iPadOS", fn: (r) => r.platform === "ios" || r.platform === "ipados" },
+        { id: "macos", label: "macOS", fn: (r) => r.platform === "macos" }
+      ];
+      const pfEl = qs("#probev2-filters");
+      if (pfEl) {
+        pfEl.innerHTML = PFILTERS.map((f) => {
+          const cnt = probes.receipts.filter(f.fn).length;
+          return `<button type="button" class="pill${state.probeV2Filter === f.id ? " active" : ""}" data-pv2="${esc(f.id)}">${esc(f.label)} (${cnt})</button>`;
+        }).join("");
+        pfEl.querySelectorAll("[data-pv2]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.probeV2Filter = btn.getAttribute("data-pv2");
+            renderV45FrontierPanel();
+          });
+        });
+      }
+      const activeF = PFILTERS.find((f) => f.id === state.probeV2Filter) || PFILTERS[0];
+      const ptbody = qs("#probev2-tbody");
+      if (ptbody) {
+        ptbody.innerHTML = probes.receipts.filter(activeF.fn).map((r) => {
+          const modeCls = r.tier2_1gb_mode === "DualResident"
+            ? "badge-verified"
+            : (r.tier2_1gb_mode === "SingleResidentSwap" ? "badge-partial" : "badge-blocked");
+          return `
+            <tr>
+              <td><strong>${esc(r.display_name)}</strong><div class="mono" style="font-size:10.5px;color:var(--ink-3)">${esc(r.device_model)} · ${esc(r.os_version)} · ${esc(r.avail_ram_mb)}/${esc(r.total_ram_mb)} MiB</div></td>
+              <td class="mono" style="font-size:11px">${esc(r.device_group)}</td>
+              <td><span class="badge badge-info">${esc(r.recommended_backend)}</span></td>
+              <td><span class="badge ${modeCls}">${esc(r.tier2_1gb_mode)}</span></td>
+              <td class="mono" style="font-size:11px">${esc(r.vision_sidecar_tier)}</td>
+              <td class="num mono">${esc(r.native_ready_count)} native / ${esc(r.hardware_adapted_count)} adapted</td>
+              <td class="mono" style="font-size:10.5px" title="${esc(r.probe_sha256)}"><code>${esc(r.probe_sha256_short)}…</code></td>
+            </tr>
+          `;
+        }).join("");
+      }
+    }
+
+    // 77-Model 1 GB Residency & LFM3-1.7B KV table
+    const kvEl = qs("#residency-kv-tbody");
+    if (kvEl && res77 && !kvEl.dataset.built) {
+      kvEl.dataset.built = "1";
+      const metalRows = (res77.host_measured_m2_max.metal || []).map((r) => ({ ...r, backend: "Apple Metal" }));
+      const cpuRows = (res77.host_measured_m2_max.cpu_simd || []).map((r) => ({ ...r, backend: "CPU SIMD" }));
+      const showRows = [...metalRows, ...cpuRows];
+      kvEl.innerHTML = showRows.map((r) => {
+        const kvMib = (r.kv_bytes / (1024 * 1024)).toFixed(2);
+        const hi = r.kv === "TurboQuantK3V2" || r.kv === "RotatedQ4K2V";
+        return `
+          <tr>
+            <td><strong>${esc(r.backend)}</strong> · <code>${esc(r.kv)}</code></td>
+            <td class="num mono">${esc(kvMib)} MiB</td>
+            <td class="num mono" style="${hi ? "color:var(--verified);font-weight:600" : ""}">${esc(r.ratio_vs_f32)}×</td>
+            <td class="num mono">${esc(r.prefill_tps)} t/s</td>
+            <td class="num mono"><strong>${esc(r.decode_tps)} t/s</strong></td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    // Track 4B Local Coder + Track 4A WASM Summary
+    const t4bEl = qs("#track4b-summary-body");
+    if (t4bEl && coder && wasmRt && !t4bEl.dataset.built) {
+      t4bEl.dataset.built = "1";
+      t4bEl.innerHTML = `
+        <div class="kv-list">
+          <div class="kv-item">
+            <div class="k">Track 4A · crates/selfware-web (WASM32 + SIMD128 + WebGPU)</div>
+            <div class="v" style="font-size:12.5px"><code>${esc(wasmRt.wasm_gzip_kib)} KiB</code> gzipped (<code>${esc(wasmRt.wasm_raw_kib)} KiB</code> raw) · <strong>${esc(wasmRt.wgsl_kernel_count)}</strong> dual-path WGSL kernels · <code>&lt;= ${esc(wasmRt.split_soa_policy.max_safe_binding_mib)} MiB</code> Split-SOA cap (Pixel 10 &amp; Tab S9 <code>128 MiB</code> safe) · FIPS 203/204 + <code>GF(256)</code> Shamir · <code>${esc(wasmRt.new_external_crates)}</code> new crates.</div>
+          </div>
+          <div class="kv-item">
+            <div class="k">Track 4B · delegate_coder 4-Pillar Execution-Verified Corpus (${esc(coder.dataset_totals.train_rows.toLocaleString())} train / ${esc(coder.dataset_totals.held_out_ood_rows)} OOD)</div>
+            <div class="v">
+              <ul class="limit-list" style="margin:4px 0 0;padding-left:18px;font-size:12px">
+                ${coder.pillars.map((p) => `<li><strong>${esc(p.title)}</strong> (${esc(p.train_rows.toLocaleString())} rows, ${esc(p.share_pct)}%): <span style="color:var(--ink-2)">${esc(p.oracle)}</span></li>`).join("")}
+              </ul>
+            </div>
+          </div>
+          <div class="kv-item">
+            <div class="k">Honest Residency &amp; Verification Scope (AGENTS.md Rule 3)</div>
+            <div class="v" style="font-size:12px"><code>DualResident &gt;= ${esc(coder.residency_policy.dual_resident_min_avail_mb.toLocaleString())} MiB</code> (${esc(coder.residency_policy.fleet_77_partition.DualResident)}/77) · <code>SingleResidentSwap ${esc(coder.residency_policy.single_resident_swap_range_mb)} MiB</code> (${esc(coder.residency_policy.fleet_77_partition.SingleResidentSwap)}/77) · <code>RouterOnly -&gt; paired_lan &lt; ${esc(coder.residency_policy.hard_refuse_paired_lan_below_mb.toLocaleString())} MiB</code> (${esc(coder.residency_policy.fleet_77_partition.RouterOnly_PairedLan)}/77). On-device stamps <code>on_device_static_structural</code>; <code>cargo_test</code> escalates via <code>SWLAN-PQ1</code> to <code>pq_attested_lan_node</code>.</div>
+          </div>
+        </div>
+      `;
+    }
+  }
+
+  /* ========================================================================
+   * LIVE BROWSER RUNTIME (WASM + WEBGPU) WORKER & EGRESS WATCHDOG
+   * ======================================================================== */
+
+  function ensureWebWorker() {
+    if (state.webWorker) return state.webWorker;
+    if (typeof Worker === "undefined") return null;
+    try {
+      const worker = new Worker("workers/selfware_web_worker.js");
+      worker.onmessage = (ev) => {
+        const msg = ev.data || {};
+        const pending = state.webPending.get(msg.id);
+        if (pending) {
+          state.webPending.delete(msg.id);
+          pending.resolve(msg.payload);
+        }
+      };
+      worker.onerror = (err) => {
+        state.webPending.forEach((p) => p.reject(new Error(err.message || "Worker execution error")));
+        state.webPending.clear();
+      };
+      state.webWorker = worker;
+      return worker;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function callWebWorker(type, extra) {
+    const worker = ensureWebWorker();
+    if (!worker) {
+      return Promise.reject(new Error("Dedicated Web Worker unavailable (serve website/ over http://localhost instead of file://)."));
+    }
+    const id = ++state.webReqId;
+    return new Promise((resolve, reject) => {
+      state.webPending.set(id, { resolve, reject });
+      worker.postMessage({ id, type, ...(extra || {}) });
+    });
+  }
+
+  function startPostLoadEgressWatchdog() {
+    const badge = qs("#web-egress-badge");
+    if (!badge || typeof PerformanceObserver === "undefined") return;
+    const origin = window.location.origin;
+    const updateBadge = () => {
+      if (state.webEgressExternalCount === 0 && state.webEgressBytes === 0) {
+        badge.textContent = "WATCHDOG: 0 B POST-LOAD EGRESS";
+        badge.className = "badge badge-verified";
+      } else {
+        badge.textContent = `WATCHDOG: ${state.webEgressExternalCount} EXT REQ · ${state.webEgressBytes} B`;
+        badge.className = "badge badge-partial";
+      }
+    };
+    try {
+      const obs = new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+          const name = String(entry.name || "");
+          // Ignore same-origin optional local worker/wasm probes; flag any external network egress.
+          const isSameOrigin = origin !== "null" && name.startsWith(origin);
+          if (!isSameOrigin) {
+            state.webEgressExternalCount += 1;
+            state.webEgressBytes += Number(entry.transferSize || 0);
+            updateBadge();
+          }
+        }
+      });
+      obs.observe({ type: "resource", buffered: false });
+      updateBadge();
+    } catch (_) {}
+  }
+
+  async function runLiveHardwareProbe() {
+    const btn = qs("#web-run-probe-btn");
+    const con = qs("#web-probe-console");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Probing WebGPU & WGSL…";
+    }
+    if (con) {
+      con.innerHTML = '<div class="console-line cmd">$ selfware-web --probe-browser --wgsl-mxfp4 --verify-split-soa</div><div class="console-line dim">Spawning Dedicated Worker (workers/selfware_web_worker.js)…</div>';
+    }
+    try {
+      const res = await callWebWorker("probe");
+      const gpu = res.webgpu || {};
+      const opfs = res.opfs || {};
+      const vc = res.webcrypto || {};
+      const soaMx = res.split_soa_mxfp4 || {};
+      const soaQ8 = res.split_soa_q8l || {};
+
+      const gpuVal = qs("#web-kpi-gpu");
+      const gpuSub = qs("#web-kpi-gpu-sub");
+      if (gpuVal && gpuSub) {
+        gpuVal.textContent = gpu.available
+          ? (gpu.wgsl_mxfp4_bit_exact ? `WGSL OK (${gpu.wgsl_dispatch_ms} ms)` : "WebGPU Active")
+          : "CPU Fallback";
+        gpuSub.textContent = gpu.available
+          ? `${gpu.adapter_label} · bind ${gpu.max_storage_binding_mib} MiB · f16=${gpu.shader_f16} · sg=${gpu.subgroups}`
+          : (gpu.error || "navigator.gpu unavailable");
+      }
+
+      const wasmVal = qs("#web-kpi-wasm");
+      const wasmSub = qs("#web-kpi-wasm-sub");
+      if (wasmVal && wasmSub) {
+        wasmVal.textContent = res.wasm_simd128 ? "SIMD128 Live" : "Scalar WASM";
+        wasmSub.textContent = `${res.runtime_mode} · ${res.hardware_concurrency || "?"} cores · SAB=${res.shared_array_buffer}`;
+      }
+
+      const vaultVal = qs("#web-kpi-vault");
+      const vaultSub = qs("#web-kpi-vault-sub");
+      if (vaultVal && vaultSub) {
+        vaultVal.textContent = vc.aes_gcm_roundtrip ? `OK (${vc.elapsed_ms} ms)` : "Unavailable";
+        vaultSub.textContent = `OPFS=${opfs.opfs_available} (${opfs.quota_gb != null ? `${opfs.quota_gb} GB` : "?"}) · non-extractable=${vc.non_extractable_key}`;
+      }
+
+      const soaVal = qs("#web-kpi-soa");
+      const soaSub = qs("#web-kpi-soa-sub");
+      if (soaVal && soaSub) {
+        soaVal.textContent = soaMx.all_bindings_under_51_mib ? `${soaMx.max_single_binding_mib} MiB PASS` : "CHECK LIMIT";
+        soaSub.textContent = `MXFP4 ${soaMx.total_vram_mib} MiB VRAM · Q8L ${soaQ8.total_vram_mib} MiB · 128 MiB floor=${soaMx.fits_pixel10_tab_s9_128mib}`;
+      }
+
+      const lines = [
+        { kind: "cmd", text: `$ selfware-web probe completed in ${res.total_probe_ms} ms · ${res.singularity_tier}` },
+        { kind: res.wasm_binary_loaded ? "ok" : "info", text: `  runtime: ${res.wasm_note}` },
+        { kind: gpu.wgsl_mxfp4_bit_exact ? "ok" : "warn", text: `  webgpu: available=${gpu.available} adapter="${gpu.adapter_label}" maxStorageBinding=${gpu.max_storage_binding_mib} MiB f16=${gpu.shader_f16} subgroups=${gpu.subgroups} wgsl_mxfp4_16_e2m1_bit_exact=${gpu.wgsl_mxfp4_bit_exact}` },
+        { kind: res.wasm_simd128 ? "ok" : "warn", text: `  wasm32: simd128=${res.wasm_simd128} cores=${res.hardware_concurrency || "n/a"} deviceMemory=${res.device_memory_gb || "n/a"} GB crossOriginIsolated=${res.cross_origin_isolated}` },
+        { kind: vc.aes_gcm_roundtrip ? "ok" : "warn", text: `  vault:  WebCrypto AES-256-GCM roundtrip=${vc.aes_gcm_roundtrip} sha256=${vc.sample_digest_prefix || "n/a"}… OPFS=${opfs.opfs_available} quota=${opfs.quota_gb != null ? `${opfs.quota_gb} GB` : "n/a"}` },
+        { kind: soaMx.all_bindings_under_51_mib ? "ok" : "err", text: `  split-soa: MXFP4 max_binding=${soaMx.max_single_binding_mib} MiB (<=51 MiB), Q8L max_binding=${soaQ8.max_single_binding_mib} MiB, Pixel 10/Tab S9 128 MiB=${soaMx.fits_pixel10_tab_s9_128mib}, Safari 1024 MiB=${soaMx.fits_safari_1024mib}` }
+      ];
+      if (res.wasm_pq_selftest) {
+        lines.push({
+          kind: res.wasm_pq_selftest.ok ? "ok" : "err",
+          text: `  pq-wasm: ML-KEM-768 (${res.wasm_pq_selftest.ml_kem_768_ek_bytes} B) + ML-DSA-65 (${res.wasm_pq_selftest.ml_dsa_65_sig_bytes} B) + 2-of-3 Shamir OK · ${res.wasm_pq_selftest.did_swpq1}`
+        });
+      }
+      if (con) {
+        con.innerHTML = lines.map((l) => `<div class="console-line ${esc(l.kind)}">${esc(l.text)}</div>`).join("");
+      }
+    } catch (err) {
+      if (con) {
+        con.innerHTML = `<div class="console-line err">✗ Probe failed: ${esc(err.message)}</div>`;
+      }
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Run Local Hardware & WGSL Probe";
+      }
+    }
+  }
+
+  async function runPromptSimulator(promptText, lang) {
+    const outEl = qs("#web-sim-output");
+    const modeBadge = qs("#web-sim-mode-badge");
+    if (!outEl) return;
+    try {
+      const res = await callWebWorker("simulate_prompt", { prompt: promptText, lang: lang || state.webSimLang });
+      const v = res.verdict || {};
+      if (modeBadge) {
+        modeBadge.textContent = res.evaluation_source === "selfware-web-wasm-policy"
+          ? "WASM LIVE POLICY"
+          : "OFFLINE POLICY SIMULATOR";
+      }
+      const badgeCls = v.decision === "quarantine_refuse"
+        ? "badge-blocked"
+        : (v.decision === "clarify_required" ? "badge-partial" : "badge-verified");
+      outEl.innerHTML = `
+        <div class="kv-item"><div class="k">Canonical v4.5 Wire Header</div><div class="v"><code class="kv-code">${esc(res.wire_header)}</code></div></div>
+        <div class="kv-item"><div class="k">Quarantine &amp; Route Verdict</div><div class="v"><span class="badge ${badgeCls}">${esc(v.decision)} · ${esc(v.policy_code)}</span> <code style="margin-left:6px">${esc(v.predicted_tool || "none")}</code></div></div>
+        <div class="kv-item"><div class="k">Explanation (0 B Cloud Egress)</div><div class="v" style="font-size:12px;color:var(--ink-2)">${esc(v.reason)}</div></div>
+      `;
+    } catch (err) {
+      outEl.innerHTML = `<div class="kv-item"><div class="k">Error</div><div class="v mono" style="color:var(--blocked)">${esc(err.message)}</div></div>`;
+    }
+  }
+
+  async function runLocalGgufVerify(file) {
+    const resEl = qs("#web-gguf-result");
+    if (!resEl || !file) return;
+    resEl.innerHTML = `<div class="kv-item"><div class="k">Hashing Local File (0 B Upload)</div><div class="v mono" style="font-size:11.5px">Reading ${esc(file.name)} (${(file.size / (1024 * 1024)).toFixed(2)} MiB) via crypto.subtle.digest('SHA-256')…</div></div>`;
+    try {
+      const res = await callWebWorker("verify_gguf", { file });
+      if (!res.ok) {
+        resEl.innerHTML = `<div class="kv-item"><div class="k">Verification Stopped</div><div class="v mono" style="color:var(--blocked)">${esc(res.error)}</div></div>`;
+        return;
+      }
+      const matchHtml = res.pinned_match
+        ? `<span class="badge badge-verified">${res.pinned_match.exact ? "EXACT PINNED SHA-256 MATCH" : "PINNED PREFIX MATCH"}</span> <span style="font-size:12px;margin-left:6px">${esc(res.pinned_match.label)}</span>`
+        : '<span class="badge badge-partial">UNPINNED LOCAL ARTIFACT</span> <span style="font-size:12px;margin-left:6px;color:var(--ink-2)">Valid local digest, not in v4.5/LFM3 pinned registry</span>';
+      resEl.innerHTML = `
+        <div class="kv-item"><div class="k">File &amp; GGUF Header</div><div class="v mono" style="font-size:11.5px">${esc(res.file_name)} · ${esc(res.size_mib)} MiB · GGUF=${esc(res.is_gguf)}${res.is_gguf ? ` (v${esc(res.gguf_version)}, ${esc(res.n_tensors)} tensors, ${esc(res.n_kv)} KV)` : ""}</div></div>
+        <div class="kv-item"><div class="k">Measured SHA-256 (${esc(res.elapsed_ms)} ms · 0 B Egress)</div><div class="v"><code class="kv-code">${esc(res.sha256)}</code></div></div>
+        <div class="kv-item"><div class="k">Pinned Registry Verdict</div><div class="v">${matchHtml}</div></div>
+      `;
+    } catch (err) {
+      resEl.innerHTML = `<div class="kv-item"><div class="k">Error</div><div class="v mono" style="color:var(--blocked)">${esc(err.message)}</div></div>`;
+    }
+  }
+
+  function initLiveBrowserRuntime() {
+    startPostLoadEgressWatchdog();
+
+    const probeBtn = qs("#web-run-probe-btn");
+    if (probeBtn) {
+      probeBtn.addEventListener("click", () => { runLiveHardwareProbe(); });
+    }
+
+    const uwebJump = qs("#uweb-open-live-probe-btn");
+    if (uwebJump) {
+      uwebJump.addEventListener("click", () => {
+        setSurface("web");
+        const target = qs("#surfaces");
+        if (target) target.scrollIntoView({ behavior: "smooth" });
+        runLiveHardwareProbe();
+      });
+    }
+
+    const simInput = qs("#web-sim-input");
+    const simRunBtn = qs("#web-sim-run-btn");
+    if (simRunBtn && simInput) {
+      simRunBtn.addEventListener("click", () => {
+        runPromptSimulator(simInput.value, state.webSimLang);
+      });
+      simInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          runPromptSimulator(simInput.value, state.webSimLang);
+        }
+      });
+    }
+    document.querySelectorAll("[data-web-prompt]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const p = btn.getAttribute("data-web-prompt") || "";
+        const lang = btn.getAttribute("data-web-lang") || "en";
+        state.webSimLang = lang;
+        if (simInput) simInput.value = p;
+        runPromptSimulator(p, lang);
+      });
+    });
+
+    const dz = qs("#web-gguf-dropzone");
+    const fileInput = qs("#web-gguf-file-input");
+    if (dz && fileInput) {
+      dz.addEventListener("click", () => fileInput.click());
+      dz.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          fileInput.click();
+        }
+      });
+      dz.addEventListener("dragover", (ev) => {
+        ev.preventDefault();
+        dz.style.borderColor = "var(--accent)";
+      });
+      dz.addEventListener("dragleave", () => {
+        dz.style.borderColor = "";
+      });
+      dz.addEventListener("drop", (ev) => {
+        ev.preventDefault();
+        dz.style.borderColor = "";
+        const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+        if (file) runLocalGgufVerify(file);
+      });
+      fileInput.addEventListener("change", () => {
+        const file = fileInput.files && fileInput.files[0];
+        if (file) runLocalGgufVerify(file);
+      });
+    }
+  }
+
   async function init() {
     bindControls();
     applyAtmosphere(false);
     renderPhiSpecimen();
     wireFloatingPhiOrb();
+    initLiveBrowserRuntime();
 
     try {
       const res = await fetch("data/site_data.json");
@@ -1655,6 +2126,7 @@
       renderCliReceipts();
       renderMobileCanvas();
       renderBenchmarks();
+      renderV45FrontierPanel();
       renderFleet71();
       renderFgMinimalBench();
       renderUniversalWebMatrix();

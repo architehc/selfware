@@ -1,0 +1,24 @@
+[package]
+name = "selfware-web"
+version = "0.10.0-alpha.1"
+edition = "2021"
+license = "MIT"
+description = "Universal WASM32/WebGPU browser runtime for Selfware: Split-SOA GGUF layout, 9 WGSL FunctionGemma-270M shaders, WASM SIMD128 quantized kernels, and FIPS 203/204 post-quantum vault"
+repository = "https://github.com/architehc/selfware"
+homepage = "https://selfware.design"
+rust-version = "1.95"
+
+[lib]
+name = "selfware_web"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+hex = "0.4"
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "zeroize"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+zeroize = "1.8.2"

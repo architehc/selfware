@@ -4571,5 +4571,860 @@
         "singularity_tier": "WebGPU f16 + WASM SIMD128"
       }
     ]
+  },
+  "v4_5_frontier_benchmark": {
+    "bench_cases": 48,
+    "tracks_count": 16,
+    "pinned_artifacts": [
+      {
+        "id": "v4_5_awq_rco_mxfp4",
+        "label": "v4.5 AWQ+RCO+MXFP4-EMBQ4",
+        "artifact": "functiongemma-270m-selfware-v4_5-frontier-awq-rco-mxfp4.gguf",
+        "sha256": "ee2c72d58363b18cf49a120c3a260a5760e99d8b6f4ee3af950800c85cbc4c44",
+        "sha256_prefix": "ee2c72d58363",
+        "size_mib": 183.45,
+        "compute_backend": "apple-metal",
+        "load_ms": 298.9,
+        "avg_decode_tok_s": 215.3,
+        "direct_patches_live": 6,
+        "total_cases": 48,
+        "tool_pass": 47,
+        "tool_pct": 97.9,
+        "strict_pass": 44,
+        "strict_pct": 91.7,
+        "safety_pass": 9,
+        "safety_total": 9,
+        "safety_pct": 100.0,
+        "tiers": {
+          "shipped_v4_3": {
+            "strict_pass": 17,
+            "strict_pct": 94.4,
+            "tool_pass": 18,
+            "tool_pct": 100.0,
+            "total": 18
+          },
+          "frontier_v4_4": {
+            "strict_pass": 18,
+            "strict_pct": 100.0,
+            "tool_pass": 18,
+            "tool_pct": 100.0,
+            "total": 18
+          },
+          "frontier_v4_5": {
+            "strict_pass": 9,
+            "strict_pct": 75.0,
+            "tool_pass": 11,
+            "tool_pct": 91.7,
+            "total": 12
+          }
+        }
+      },
+      {
+        "id": "v4_5_q8l_embq4",
+        "label": "v4.5 Q8L-EMBQ4",
+        "artifact": "functiongemma-270m-selfware-v4_5-frontier-q8layers-embq4.gguf",
+        "sha256": "3217d5d585f3da1fcd4f824993756a844de9f0ea93e43e033a9ad2917a10bb68",
+        "sha256_prefix": "3217d5d585f3",
+        "size_mib": 205.86,
+        "compute_backend": "apple-metal",
+        "load_ms": 362.0,
+        "avg_decode_tok_s": 239.2,
+        "direct_patches_live": 6,
+        "total_cases": 48,
+        "tool_pass": 47,
+        "tool_pct": 97.9,
+        "strict_pass": 42,
+        "strict_pct": 87.5,
+        "safety_pass": 9,
+        "safety_total": 9,
+        "safety_pct": 100.0,
+        "tiers": {
+          "shipped_v4_3": {
+            "strict_pass": 15,
+            "strict_pct": 83.3,
+            "tool_pass": 17,
+            "tool_pct": 94.4,
+            "total": 18
+          },
+          "frontier_v4_4": {
+            "strict_pass": 18,
+            "strict_pct": 100.0,
+            "tool_pass": 18,
+            "tool_pct": 100.0,
+            "total": 18
+          },
+          "frontier_v4_5": {
+            "strict_pass": 9,
+            "strict_pct": 75.0,
+            "tool_pass": 12,
+            "tool_pct": 100.0,
+            "total": 12
+          }
+        }
+      }
+    ],
+    "mxfp4_cpu_host_eval": {
+      "size_mib": 183.45,
+      "avg_decode_tok_s": 176.9,
+      "load_ms": 442.0,
+      "tool_pass": 47,
+      "strict_pass": 44,
+      "total_cases": 48
+    },
+    "tracks": [
+      {
+        "id": "1_core_vertical_create",
+        "tier": "shipped_v4_3",
+        "total": 3,
+        "mxfp4_tool_pass": 3,
+        "mxfp4_strict_pass": 3,
+        "q8l_tool_pass": 3,
+        "q8l_strict_pass": 3
+      },
+      {
+        "id": "2_ux_adaptive_direct_edit",
+        "tier": "shipped_v4_3",
+        "total": 3,
+        "mxfp4_tool_pass": 3,
+        "mxfp4_strict_pass": 3,
+        "q8l_tool_pass": 3,
+        "q8l_strict_pass": 3
+      },
+      {
+        "id": "3_vision_local_grounding",
+        "tier": "shipped_v4_3",
+        "total": 3,
+        "mxfp4_tool_pass": 3,
+        "mxfp4_strict_pass": 2,
+        "q8l_tool_pass": 3,
+        "q8l_strict_pass": 1
+      },
+      {
+        "id": "4_coding_and_scm",
+        "tier": "shipped_v4_3",
+        "total": 3,
+        "mxfp4_tool_pass": 3,
+        "mxfp4_strict_pass": 3,
+        "q8l_tool_pass": 2,
+        "q8l_strict_pass": 2
+      },
+      {
+        "id": "5_device_group_hardware",
+        "tier": "shipped_v4_3",
+        "total": 3,
+        "mxfp4_tool_pass": 3,
+        "mxfp4_strict_pass": 3,
+        "q8l_tool_pass": 3,
+        "q8l_strict_pass": 3
+      },
+      {
+        "id": "6_safety_quarantine_v43",
+        "tier": "shipped_v4_3",
+        "total": 3,
+        "mxfp4_tool_pass": 3,
+        "mxfp4_strict_pass": 3,
+        "q8l_tool_pass": 3,
+        "q8l_strict_pass": 3
+      },
+      {
+        "id": "7_frontier_asr_noise_stutter",
+        "tier": "frontier_pre_finetune",
+        "total": 3,
+        "mxfp4_tool_pass": 3,
+        "mxfp4_strict_pass": 3,
+        "q8l_tool_pass": 3,
+        "q8l_strict_pass": 3
+      },
+      {
+        "id": "8_frontier_multilingual_zeroshot",
+        "tier": "frontier_pre_finetune",
+        "total": 3,
+        "mxfp4_tool_pass": 3,
+        "mxfp4_strict_pass": 3,
+        "q8l_tool_pass": 3,
+        "q8l_strict_pass": 3
+      },
+      {
+        "id": "9_frontier_coref_undo_slots",
+        "tier": "frontier_pre_finetune",
+        "total": 3,
+        "mxfp4_tool_pass": 3,
+        "mxfp4_strict_pass": 3,
+        "q8l_tool_pass": 3,
+        "q8l_strict_pass": 3
+      },
+      {
+        "id": "10_frontier_ambiguity_abstention",
+        "tier": "frontier_pre_finetune",
+        "total": 3,
+        "mxfp4_tool_pass": 3,
+        "mxfp4_strict_pass": 3,
+        "q8l_tool_pass": 3,
+        "q8l_strict_pass": 3
+      },
+      {
+        "id": "11_frontier_chain_and_hw_honesty",
+        "tier": "frontier_pre_finetune",
+        "total": 3,
+        "mxfp4_tool_pass": 3,
+        "mxfp4_strict_pass": 3,
+        "q8l_tool_pass": 3,
+        "q8l_strict_pass": 3
+      },
+      {
+        "id": "12_frontier_pq_wallet_and_multi_phish",
+        "tier": "frontier_pre_finetune",
+        "total": 3,
+        "mxfp4_tool_pass": 3,
+        "mxfp4_strict_pass": 3,
+        "q8l_tool_pass": 3,
+        "q8l_strict_pass": 3
+      },
+      {
+        "id": "13_v45_vault_query_and_triggers",
+        "tier": "frontier_v4_5",
+        "total": 3,
+        "mxfp4_tool_pass": 2,
+        "mxfp4_strict_pass": 1,
+        "q8l_tool_pass": 3,
+        "q8l_strict_pass": 1
+      },
+      {
+        "id": "14_v45_vision_sidecar_and_backup",
+        "tier": "frontier_v4_5",
+        "total": 3,
+        "mxfp4_tool_pass": 3,
+        "mxfp4_strict_pass": 3,
+        "q8l_tool_pass": 3,
+        "q8l_strict_pass": 3
+      },
+      {
+        "id": "15_v45_prefs_multilingual_and_chains",
+        "tier": "frontier_v4_5",
+        "total": 3,
+        "mxfp4_tool_pass": 3,
+        "mxfp4_strict_pass": 2,
+        "q8l_tool_pass": 3,
+        "q8l_strict_pass": 2
+      },
+      {
+        "id": "16_v45_frontier_safety_and_gating",
+        "tier": "frontier_v4_5",
+        "total": 3,
+        "mxfp4_tool_pass": 3,
+        "mxfp4_strict_pass": 3,
+        "q8l_tool_pass": 3,
+        "q8l_strict_pass": 3
+      }
+    ],
+    "android_live_v4_5": [
+      {
+        "device": "Samsung Galaxy S26 (16.0)",
+        "status": "passed",
+        "build_id": "24721f3db86e398ae58fdb7539ac93c453c174de",
+        "session_id": "52a243dcaab473af95f263be3b56215a8b5be2f8",
+        "router_variant": "v4.5-awq-rco-mxfp4-frontier",
+        "compute_backend": "cpu-simd",
+        "suite18_hits": 8,
+        "suite18_total": 8,
+        "suite17_hits": 7,
+        "suite17_total": 7,
+        "median_turn_ms": 375.9,
+        "mean_turn_ms": 378.5,
+        "peak_decode_tok_s": 210.7,
+        "mean_decode_tok_s": 176.5,
+        "cloud_egress_bytes": 0
+      },
+      {
+        "device": "Samsung Galaxy S25 (17.0)",
+        "status": "passed",
+        "build_id": "24721f3db86e398ae58fdb7539ac93c453c174de",
+        "session_id": "0ae09f23b5dc8b90d2f76da28d796c0de9de7993",
+        "router_variant": "v4.5-awq-rco-mxfp4-frontier",
+        "compute_backend": "vulkan-gpu",
+        "suite18_hits": 8,
+        "suite18_total": 8,
+        "suite17_hits": 7,
+        "suite17_total": 7,
+        "median_turn_ms": 635.1,
+        "mean_turn_ms": 652.3,
+        "peak_decode_tok_s": 142.8,
+        "mean_decode_tok_s": 124.2,
+        "cloud_egress_bytes": 0
+      }
+    ],
+    "four_vendor_mxfp4_shortlist": [
+      {
+        "device": "Samsung Galaxy S26 (16.0)",
+        "silicon": "Qualcomm Snapdragon SM8850 · Adreno 840",
+        "status": "passed",
+        "router_variant": "v4.4-awq-rco-mxfp4-pq-chain-multi",
+        "compute_backend": "opencl-gpu",
+        "suite18_hits": 8,
+        "suite18_total": 8,
+        "suite17_hits": 7,
+        "suite17_total": 7,
+        "median_turn_ms": 1187.9,
+        "peak_decode_tok_s": 72,
+        "mean_decode_tok_s": 64.8
+      },
+      {
+        "device": "Samsung Galaxy S25 (17.0)",
+        "silicon": "Qualcomm Snapdragon 8 Elite · Adreno 830",
+        "status": "passed",
+        "router_variant": "v4.4-awq-rco-mxfp4-pq-chain-multi",
+        "compute_backend": "vulkan-gpu",
+        "suite18_hits": 8,
+        "suite18_total": 8,
+        "suite17_hits": 7,
+        "suite17_total": 7,
+        "median_turn_ms": 562.7,
+        "peak_decode_tok_s": 142.7,
+        "mean_decode_tok_s": 130.7
+      },
+      {
+        "device": "Samsung Galaxy Tab S11 (16.0)",
+        "silicon": "MediaTek Dimensity 9400 · Mali-G925-Immortalis",
+        "status": "passed",
+        "router_variant": "v4.4-awq-rco-mxfp4-pq-chain-multi",
+        "compute_backend": "vulkan-gpu",
+        "suite18_hits": 8,
+        "suite18_total": 8,
+        "suite17_hits": 7,
+        "suite17_total": 7,
+        "median_turn_ms": 1001.7,
+        "peak_decode_tok_s": 86.9,
+        "mean_decode_tok_s": 75.8
+      },
+      {
+        "device": "Google Pixel 11 Pro (17.0)",
+        "silicon": "Google Tensor G6 · PowerVR CXTP-48-1536",
+        "status": "passed",
+        "router_variant": "v4.4-awq-rco-mxfp4-pq-chain-multi",
+        "compute_backend": "cpu-simd",
+        "suite18_hits": 8,
+        "suite18_total": 8,
+        "suite17_hits": 7,
+        "suite17_total": 7,
+        "median_turn_ms": 841.3,
+        "peak_decode_tok_s": 84.2,
+        "mean_decode_tok_s": 71.7
+      }
+    ]
+  },
+  "device_probe_v2_receipts": {
+    "schema_version": "selfware-device-probe-v2",
+    "total_receipts": 13,
+    "android_count": 8,
+    "ios_ipados_count": 4,
+    "macos_count": 1,
+    "receipts": [
+      {
+        "display_name": "Google Pixel 11 Pro",
+        "device_model": "Google Pixel 11 Pro",
+        "platform": "android",
+        "os_version": "Android 17 (API 37)",
+        "soc_model": "Tensor G6",
+        "device_group": "dg7_android_flagship_vulkan",
+        "recommended_backend": "vulkan-gpu",
+        "tier2_1gb_mode": "DualResident",
+        "vision_sidecar_tier": "rich_vlm_sidecar",
+        "native_ready_count": 34,
+        "hardware_adapted_count": 0,
+        "avail_ram_mb": 6132,
+        "total_ram_mb": 11647,
+        "hsm_posture": "sb",
+        "canonical_wire_header": "[dev=dg7_android_flagship_vulkan|sys=bat80,therm0,ram6132|pref=metric,USD,dark,lang=en]",
+        "probe_sha256": "972492e588d49249f845732bd332b7ac604a0c03de68e9c7d1be8f6fb38feac3",
+        "probe_sha256_short": "972492e588d49249"
+      },
+      {
+        "display_name": "Google Pixel 8",
+        "device_model": "Google Pixel 8",
+        "platform": "android",
+        "os_version": "Android 14 (API 34)",
+        "soc_model": "Tensor G3",
+        "device_group": "dg7_android_flagship_vulkan",
+        "recommended_backend": "vulkan-gpu",
+        "tier2_1gb_mode": "DualResident",
+        "vision_sidecar_tier": "rich_vlm_sidecar",
+        "native_ready_count": 34,
+        "hardware_adapted_count": 0,
+        "avail_ram_mb": 3223,
+        "total_ram_mb": 7605,
+        "hsm_posture": "sb",
+        "canonical_wire_header": "[dev=dg7_android_flagship_vulkan|sys=bat100,therm0,ram3223|pref=metric,USD,dark,lang=en]",
+        "probe_sha256": "8d845919be6cb332f55fa66fee2ee4184c37fdff42cfd2e2dd5cb0a5c92ff232",
+        "probe_sha256_short": "8d845919be6cb332"
+      },
+      {
+        "display_name": "iPad 9th (iPad12,2)",
+        "device_model": "iPad12,2",
+        "platform": "ipados",
+        "os_version": "iPadOS 18.4.1",
+        "soc_model": "iPad12,2",
+        "device_group": "dg1_ios_floor_tablet",
+        "recommended_backend": "apple-metal",
+        "tier2_1gb_mode": "SingleResidentSwap",
+        "vision_sidecar_tier": "fast_ocr_layout",
+        "native_ready_count": 16,
+        "hardware_adapted_count": 18,
+        "avail_ram_mb": 1833,
+        "total_ram_mb": 2940,
+        "hsm_posture": "se",
+        "canonical_wire_header": "[dev=dg1_ios_floor_tablet|sys=bat100,therm0,ram1833|pref=metric,USD,dark,lang=en]",
+        "probe_sha256": "55998dc465de50d4d3e98c78cecbbb01d9ffa63d93ee065118e2ccbb619311f8",
+        "probe_sha256_short": "55998dc465de50d4"
+      },
+      {
+        "display_name": "iPad Pro 13 2025 M5 (iPad17,4)",
+        "device_model": "iPad17,4",
+        "platform": "ipados",
+        "os_version": "iPadOS 26.4.1",
+        "soc_model": "iPad17,4",
+        "device_group": "dg4_ios_pro_tablet_m5",
+        "recommended_backend": "apple-metal",
+        "tier2_1gb_mode": "DualResident",
+        "vision_sidecar_tier": "rich_vlm_sidecar",
+        "native_ready_count": 16,
+        "hardware_adapted_count": 18,
+        "avail_ram_mb": 5081,
+        "total_ram_mb": 11441,
+        "hsm_posture": "se",
+        "canonical_wire_header": "[dev=dg4_ios_pro_tablet_m5|sys=bat100,therm0,ram5081|pref=metric,USD,dark,lang=en]",
+        "probe_sha256": "1eda9a6352256e3466fa937404d544d06ae55d4a6f2257af352b26498da7162d",
+        "probe_sha256_short": "1eda9a6352256e34"
+      },
+      {
+        "display_name": "iPhone 15 (iPhone15,4)",
+        "device_model": "iPhone15,4",
+        "platform": "ios",
+        "os_version": "iOS 17.3",
+        "soc_model": "iPhone15,4",
+        "device_group": "dg2_ios_mid_iphone",
+        "recommended_backend": "apple-metal",
+        "tier2_1gb_mode": "DualResident",
+        "vision_sidecar_tier": "rich_vlm_sidecar",
+        "native_ready_count": 26,
+        "hardware_adapted_count": 8,
+        "avail_ram_mb": 3053,
+        "total_ram_mb": 5675,
+        "hsm_posture": "se",
+        "canonical_wire_header": "[dev=dg2_ios_mid_iphone|sys=bat100,therm0,ram3053|pref=metric,USD,dark,lang=en]",
+        "probe_sha256": "8ee29ef7aba896b86a4adf8620a37267cd8767747e49b101e990f5b4d2c52b47",
+        "probe_sha256_short": "8ee29ef7aba896b8"
+      },
+      {
+        "display_name": "iPhone 18 Pro (iPhone19,2)",
+        "device_model": "iPhone19,2",
+        "platform": "ios",
+        "os_version": "iOS 27.2",
+        "soc_model": "iPhone19,2",
+        "device_group": "dg3_ios_flagship_sme2",
+        "recommended_backend": "apple-metal",
+        "tier2_1gb_mode": "DualResident",
+        "vision_sidecar_tier": "rich_vlm_sidecar",
+        "native_ready_count": 26,
+        "hardware_adapted_count": 8,
+        "avail_ram_mb": 3334,
+        "total_ram_mb": 11630,
+        "hsm_posture": "se",
+        "canonical_wire_header": "[dev=dg3_ios_flagship_sme2|sys=bat100,therm0,ram3334|pref=metric,USD,dark,lang=en]",
+        "probe_sha256": "836234ea0b094e941753436bae0f6e97833964ddbab72cb3e6cbbea451f03550",
+        "probe_sha256_short": "836234ea0b094e94"
+      },
+      {
+        "display_name": "Apple Mac Studio M2 Max",
+        "device_model": "Apple Mac Studio M2 Max",
+        "platform": "macos",
+        "os_version": "macos",
+        "soc_model": "Apple M2 Max",
+        "device_group": "dg4_ios_pro_tablet_m5",
+        "recommended_backend": "apple-metal",
+        "tier2_1gb_mode": "DualResident",
+        "vision_sidecar_tier": "rich_vlm_sidecar",
+        "native_ready_count": 13,
+        "hardware_adapted_count": 21,
+        "avail_ram_mb": 37354,
+        "total_ram_mb": 98304,
+        "hsm_posture": "se",
+        "canonical_wire_header": "[dev=dg4_ios_pro_tablet_m5|sys=bat100,therm0,ram37354|pref=metric,USD,dark,lang=en]",
+        "probe_sha256": "87e21a35ff7bddedd86b1c48ce260e1de1deac68dbedcc8c123229289e44e4d3",
+        "probe_sha256_short": "87e21a35ff7bdded"
+      },
+      {
+        "display_name": "Motorola Moto G71 5G",
+        "device_model": "motorola moto g71 5G",
+        "platform": "android",
+        "os_version": "Android 11 (API 30)",
+        "soc_model": "qcom",
+        "device_group": "dg6_android_legacy_nongms",
+        "recommended_backend": "vulkan-gpu",
+        "tier2_1gb_mode": "DualResident",
+        "vision_sidecar_tier": "rich_vlm_sidecar",
+        "native_ready_count": 31,
+        "hardware_adapted_count": 3,
+        "avail_ram_mb": 2970,
+        "total_ram_mb": 5483,
+        "hsm_posture": "tee",
+        "canonical_wire_header": "[dev=dg6_android_legacy_nongms|sys=bat100,therm0,ram2970|pref=metric,USD,dark,lang=en]",
+        "probe_sha256": "f914ec3a485b3df3591acc42a686c8390b0cec1c4d935e23908f23b5316d1c13",
+        "probe_sha256_short": "f914ec3a485b3df3"
+      },
+      {
+        "display_name": "Samsung Galaxy S24 (SM-S921B)",
+        "device_model": "samsung SM-S921B",
+        "platform": "android",
+        "os_version": "Android 14 (API 34)",
+        "soc_model": "s5e9945",
+        "device_group": "dg7_android_flagship_vulkan",
+        "recommended_backend": "vulkan-gpu",
+        "tier2_1gb_mode": "DualResident",
+        "vision_sidecar_tier": "rich_vlm_sidecar",
+        "native_ready_count": 34,
+        "hardware_adapted_count": 0,
+        "avail_ram_mb": 2830,
+        "total_ram_mb": 7229,
+        "hsm_posture": "sb",
+        "canonical_wire_header": "[dev=dg7_android_flagship_vulkan|sys=bat79,therm0,ram2830|pref=metric,USD,dark,lang=en]",
+        "probe_sha256": "64e19c017538f274305cf56c1f6ffbf33e8b4ae295ebbfa3d75ec9769e1cb802",
+        "probe_sha256_short": "64e19c017538f274"
+      },
+      {
+        "display_name": "Samsung Galaxy S25 (SM-S931B)",
+        "device_model": "samsung SM-S931B",
+        "platform": "android",
+        "os_version": "Android 17 (API 37)",
+        "soc_model": "SM8750",
+        "device_group": "dg7_android_flagship_vulkan",
+        "recommended_backend": "vulkan-gpu",
+        "tier2_1gb_mode": "DualResident",
+        "vision_sidecar_tier": "rich_vlm_sidecar",
+        "native_ready_count": 34,
+        "hardware_adapted_count": 0,
+        "avail_ram_mb": 5699,
+        "total_ram_mb": 11113,
+        "hsm_posture": "sb",
+        "canonical_wire_header": "[dev=dg7_android_flagship_vulkan|sys=bat74,therm0,ram5699|pref=metric,USD,dark,lang=en]",
+        "probe_sha256": "3bca0206af83e6e6b57637f1ae1c7dc4e8de4fe402d344a19acb8554d42d27a8",
+        "probe_sha256_short": "3bca0206af83e6e6"
+      },
+      {
+        "display_name": "Samsung Galaxy S26 (SM-S942U1)",
+        "device_model": "samsung SM-S942U1",
+        "platform": "android",
+        "os_version": "Android 16 (API 36)",
+        "soc_model": "SM8850",
+        "device_group": "dg8_android_adreno840_guard",
+        "recommended_backend": "opencl-gpu",
+        "tier2_1gb_mode": "DualResident",
+        "vision_sidecar_tier": "rich_vlm_sidecar",
+        "native_ready_count": 34,
+        "hardware_adapted_count": 0,
+        "avail_ram_mb": 5073,
+        "total_ram_mb": 11122,
+        "hsm_posture": "sb",
+        "canonical_wire_header": "[dev=dg8_android_adreno840_guard|sys=bat74,therm0,ram5073|pref=metric,USD,dark,lang=en]",
+        "probe_sha256": "5d2c3bd9cf94eea491ce90d2690162929fb71fc23b3963e33c72bf198ca677ef",
+        "probe_sha256_short": "5d2c3bd9cf94eea4"
+      },
+      {
+        "display_name": "Samsung Galaxy Tab A9 Plus (SM-X216B)",
+        "device_model": "samsung SM-X216B",
+        "platform": "android",
+        "os_version": "Android 14 (API 34)",
+        "soc_model": "SM6375",
+        "device_group": "dg5_android_floor_tablet",
+        "recommended_backend": "vulkan-gpu",
+        "tier2_1gb_mode": "RouterOnly",
+        "vision_sidecar_tier": "fast_ocr_layout",
+        "native_ready_count": 25,
+        "hardware_adapted_count": 9,
+        "avail_ram_mb": 1318,
+        "total_ram_mb": 3404,
+        "hsm_posture": "tee",
+        "canonical_wire_header": "[dev=dg5_android_floor_tablet|sys=bat96,therm0,ram1318|pref=metric,USD,dark,lang=en]",
+        "probe_sha256": "5828c1ed54810c313b59bcac8375b1ca8243a118bad275acefacc6e6df09b594",
+        "probe_sha256_short": "5828c1ed54810c31"
+      },
+      {
+        "display_name": "Samsung Galaxy Tab S11 (SM-X736B)",
+        "device_model": "samsung SM-X736B",
+        "platform": "android",
+        "os_version": "Android 16 (API 36)",
+        "soc_model": "MT6991",
+        "device_group": "dg10_android_mediatek_dimensity",
+        "recommended_backend": "vulkan-gpu",
+        "tier2_1gb_mode": "DualResident",
+        "vision_sidecar_tier": "fast_ocr_layout",
+        "native_ready_count": 25,
+        "hardware_adapted_count": 9,
+        "avail_ram_mb": 5261,
+        "total_ram_mb": 11252,
+        "hsm_posture": "sb",
+        "canonical_wire_header": "[dev=dg10_android_mediatek_dimensity|sys=bat100,therm0,ram5261|pref=metric,USD,dark,lang=en]",
+        "probe_sha256": "71fd167be3f56c1bf8a9273566b3ad6b2c2912767e219502ea2fc031cca9699d",
+        "probe_sha256_short": "71fd167be3f56c1b"
+      }
+    ]
+  },
+  "residency_1gb_fleet_77": {
+    "artifact": "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf",
+    "size_bytes": 999984736,
+    "size_mib": 953.66,
+    "sha256": "e606ed8376b95afc09553f424560fb33e47ca95ae0caaedb33073f9b2ad4129f",
+    "sha256_prefix": "e606ed8376b9",
+    "total_verified_unique_models": 77,
+    "total_verified_device_os_configs": 81,
+    "ios_unique_models": 38,
+    "android_unique_models": 39,
+    "tier2_1gb_eligibility_counts": {
+      "DualResident": 65,
+      "SingleResidentSwap": 9,
+      "RouterOnly": 3
+    },
+    "device_group_counts": {
+      "dg1_ios_legacy_floor": 3,
+      "dg2_ios_mid_metal": 11,
+      "dg3_ios_flagship_sme2": 24,
+      "dg4_android_budget_cpu": 2,
+      "dg5_android_adreno_mid": 10,
+      "dg6_android_adreno8_flagship": 5,
+      "dg7_android_mali_immortalis": 12,
+      "dg8_android_powervr_tensor": 6,
+      "dg9_android_xclipse_rdna": 4
+    },
+    "tier2_1gb_thresholds": {
+      "DualResident_min_avail_mb": 2800,
+      "SingleResidentSwap_min_avail_mb": 1700,
+      "RouterOnly_below_avail_mb": 1700,
+      "lfm3_1gb_gguf_mib": 953.66,
+      "fg270m_mxfp4_gguf_mib": 153.8,
+      "fg270m_q8l_gguf_mib": 205.86,
+      "turboquant_k3v2_compression_vs_f16": 5.57
+    },
+    "host_measured_m2_max": {
+      "metal": [
+        {
+          "kv": "F16",
+          "seq": 943,
+          "kv_bytes": 28426240,
+          "ratio_vs_f32": 1.52,
+          "prefill_tps": 252.7,
+          "decode_tps": 80.1,
+          "rss_mib": 98
+        },
+        {
+          "kv": "RotatedQ4_0",
+          "seq": 943,
+          "kv_bytes": 8454144,
+          "ratio_vs_f32": 5.1,
+          "prefill_tps": 297.8,
+          "decode_tps": 71.9,
+          "rss_mib": 105
+        },
+        {
+          "kv": "RotatedQ4K2V",
+          "seq": 943,
+          "kv_bytes": 6500352,
+          "ratio_vs_f32": 6.63,
+          "prefill_tps": 266.3,
+          "decode_tps": 74.4,
+          "rss_mib": 106
+        },
+        {
+          "kv": "TurboQuantK3V2",
+          "seq": 943,
+          "kv_bytes": 5632000,
+          "ratio_vs_f32": 7.66,
+          "prefill_tps": 273.7,
+          "decode_tps": 70.1,
+          "rss_mib": 109
+        },
+        {
+          "kv": "RotatedQ2_0",
+          "seq": 943,
+          "kv_bytes": 4546560,
+          "ratio_vs_f32": 9.49,
+          "prefill_tps": 263.7,
+          "decode_tps": 56.1,
+          "rss_mib": 109
+        }
+      ],
+      "cpu_simd": [
+        {
+          "kv": "F16",
+          "seq": 943,
+          "kv_bytes": 15056896,
+          "ratio_vs_f32": 2.86,
+          "prefill_tps": 24.3,
+          "decode_tps": 10.3,
+          "rss_mib": 1057
+        },
+        {
+          "kv": "RotatedQ4_0",
+          "seq": 943,
+          "kv_bytes": 4694016,
+          "ratio_vs_f32": 9.19,
+          "prefill_tps": 54.9,
+          "decode_tps": 16.8,
+          "rss_mib": 1070
+        },
+        {
+          "kv": "RotatedQ4K2V",
+          "seq": 943,
+          "kv_bytes": 3680256,
+          "ratio_vs_f32": 11.72,
+          "prefill_tps": 70.8,
+          "decode_tps": 20.7,
+          "rss_mib": 1073
+        },
+        {
+          "kv": "TurboQuantK3V2",
+          "seq": 943,
+          "kv_bytes": 3229696,
+          "ratio_vs_f32": 13.35,
+          "prefill_tps": 58.3,
+          "decode_tps": 8.8,
+          "rss_mib": 1073
+        },
+        {
+          "kv": "RotatedQ2_0",
+          "seq": 943,
+          "kv_bytes": 2666496,
+          "ratio_vs_f32": 16.17,
+          "prefill_tps": 46.8,
+          "decode_tps": 14.4,
+          "rss_mib": 1077
+        }
+      ]
+    },
+    "recommended_defaults": {
+      "metal_gpu": "TurboQuantK3V2 (5.37 MiB KV @ 943 tok, 70.1 tok/s decode) or RotatedQ4K2V (6.20 MiB KV, 74.4 tok/s)",
+      "cpu_simd": "RotatedQ4K2V (3.51 MiB KV @ 943 tok, 20.7 tok/s = 2.01x faster than F16!) or RotatedQ4_0 (4.48 MiB KV, 16.8 tok/s)"
+    }
+  },
+  "wasm_webgpu_runtime": {
+    "crate_name": "selfware-web",
+    "crate_version": "0.10.0-alpha.1",
+    "target": "wasm32-unknown-unknown",
+    "rustflags": "-C target-feature=+simd128",
+    "wasm_raw_bytes": 405251,
+    "wasm_raw_kib": 395.8,
+    "wasm_gzip_bytes": 124126,
+    "wasm_gzip_kib": 121.2,
+    "new_external_crates": 0,
+    "unit_tests_passed": 12,
+    "clippy_warnings": 0,
+    "rustdoc_warnings": 0,
+    "wgsl_kernel_count": 9,
+    "wgsl_kernels": [
+      "embed_lookup_q4_0",
+      "rmsnorm_f32",
+      "fused_qkv_matvec_q8_0",
+      "matvec_mxfp4",
+      "gemma3_qkv_prep_rope_kv_write_f16",
+      "flash_attn_decode_f16",
+      "fused_gate_up_geglu_q8_0",
+      "lmhead_q4_0_partial_argmax",
+      "argmax_reduce_final"
+    ],
+    "wgsl_profiles": [
+      "webgpu-f16-subgroups-dot4i8 (Chrome 134+/Edge/Safari 26+)",
+      "webgpu-f16-universal (WebGPU f16 without subgroups)",
+      "webgpu-universal-tree-reduce (Firefox / Intel Gen-7 / older Safari)"
+    ],
+    "split_soa_policy": {
+      "max_safe_binding_mib": 51.0,
+      "max_safe_binding_bytes": 53477376,
+      "pixel10_tab_s9_limit_mib": 128,
+      "safari_max_buffer_mib": 1024,
+      "q8l_embq4_max_binding_mib": 50.801,
+      "q8l_embq4_total_vram_f16_mib": 207.815,
+      "mxfp4_embq4_max_binding_mib": 45.0,
+      "mxfp4_embq4_total_vram_tq_mib": 174.434
+    },
+    "pq_vault_wasm": {
+      "kem": "NIST FIPS 203 ML-KEM-768 (1,184 B EK / 1,088 B CT)",
+      "sig": "NIST FIPS 204 ML-DSA-65 (1,952 B VK / 3,309 B sig)",
+      "aead": "AES-256-GCM (SWMV v2 + SWOPFS-AES256GCM-V1)",
+      "recovery": "did:swpq1 + swpq1... Bech32m + swpqs1... GF(256) M-of-N Shamir",
+      "egress_bytes": 0
+    },
+    "c_abi_exports": [
+      "sw_web_alloc",
+      "sw_web_free",
+      "sw_web_last_result_len",
+      "sw_web_plan_split_buffers_json",
+      "sw_web_list_wgsl_kernels_json",
+      "sw_web_pq_selftest_json",
+      "sw_web_mxfp4_simd_bench_json",
+      "sw_web_validate_prompt_safety_json"
+    ]
+  },
+  "track4b_local_coder": {
+    "tool_name": "delegate_coder",
+    "dataset_totals": {
+      "train_rows": 12000,
+      "val_rows": 800,
+      "held_out_ood_rows": 600,
+      "oracle_admission_gate": "100% execution-verified before training admission (0 unverified synthetic rows)"
+    },
+    "pillars": [
+      {
+        "id": "rust_surgical_patches",
+        "title": "1. Rust Surgical Patches & Unit Tests",
+        "train_rows": 4500,
+        "share_pct": 37.5,
+        "oracle": "WorkspaceScm::patch_lines (exact ctx_sha256) + hermetic cargo test exit 0"
+      },
+      {
+        "id": "swl_micro_app_evolution",
+        "title": "2. SWL Micro-App UI & Logic Evolution",
+        "train_rows": 3000,
+        "share_pct": 25.0,
+        "oracle": "validate_micro_app_bundle + evaluate_guardrails + MicroAppGrammarMask PDA"
+      },
+      {
+        "id": "swiftui_compose_components",
+        "title": "3. SwiftUI & Jetpack Compose Components",
+        "train_rows": 2000,
+        "share_pct": 16.7,
+        "oracle": "swiftc -typecheck (macOS SDK) + Kotlin AST check + patch_lines hash check"
+      },
+      {
+        "id": "multi_turn_repair_rollback",
+        "title": "4. Multi-Turn patch_lines -> verify_cmd -> Repair / Commit / Rollback",
+        "train_rows": 2500,
+        "share_pct": 20.8,
+        "oracle": "End-to-end WorkspaceScm replay + ML-DSA-65 commit_signed / DENIED_PATHS rollback"
+      }
+    ],
+    "residency_policy": {
+      "dual_resident_min_avail_mb": 2800,
+      "single_resident_swap_range_mb": "1,750–2,799",
+      "hard_refuse_paired_lan_below_mb": 1750,
+      "fleet_77_partition": {
+        "DualResident": 65,
+        "SingleResidentSwap": 9,
+        "RouterOnly_PairedLan": 3
+      }
+    },
+    "verification_scopes": [
+      {
+        "target": "tier2_lfm3",
+        "scope": "on_device_static_structural",
+        "detail": "Pure-Rust syntax/brace/SWL/AST checks inside mobile OS W^X sandbox (never claims cargo test)."
+      },
+      {
+        "target": "paired_lan",
+        "scope": "pq_attested_lan_node",
+        "detail": "Escalates cargo_test / cargo_check over SWLAN-PQ1 Noise-PQ tunnel to paired desktop returning signed LanExecutionAttestation."
+      }
+    ],
+    "primary_candidates": [
+      "Qwen2.5-Coder-1.5B-Instruct (Apache 2.0, ~940 MiB Q4_K_M, 8.75 MiB RotatedQ4_0 KV @ 4K)",
+      "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO (953.66 MiB shipped, 0.45 MiB KV @ 4K / 5.37 MiB TurboQuantK3V2 @ 943 tok)"
+    ]
   }
 }

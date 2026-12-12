@@ -366,6 +366,6 @@ lto = false
 codegen-units = 16
 
 [workspace]
-members = [".", "crates/selfware-mobile"]
+members = [".", "crates/selfware-mobile", "crates/selfware-web"]
 default-members = ["."]
 resolver = "2"

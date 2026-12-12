@@ -119,16 +119,69 @@ pub const ROUTER_KV_PRECISION: KvPrecision = KvPrecision::Q8_0;
 /// 1.7B on-device model consistently matches exact `MicroAppBundle` field names.
 const COMPACT_BUILDER_EXAMPLE_JSON: &str = r##"{"id":"water_log","title":"Water Tracker","version":1,"description":"Private daily water tracker","accent_hex":"#0284C7","swl_workflow":{"name":"water_workflow","triggers":[{"type":"ButtonTap","button_id":"btn_save","action_id":"append_entry"}],"actions":[{"type":"AppendRecord","id":"append_entry","collection":"logs","fields":["date","ml","note"]},{"type":"ComputeSummary","id":"compute_summary","source_collection":"logs","target_metric":"total_ml","operation":"sum"},{"type":"SpeakText","id":"speak_ok","template":"Logged {{ml}} ml. Total {{total_ml}} ml."}],"guardrails":[{"id":"gr_airgap","description":"No egress","check":{"type":"ForbidNetworkEgress"}},{"id":"gr_local","description":"Local only","check":{"type":"RequireLocalStorageOnly"}}]},"ui_tree":{"type":"VStack","id":"root","spacing":12,"children":[{"type":"Metric","id":"m_total","label":"Today","value_key":"total_ml","unit":"ml"},{"type":"ProgressBar","id":"p_goal","label":"Daily Goal","value_key":"total_ml","goal":2000.0,"unit":"ml","accent_hex":"#0284C7"},{"type":"Form","id":"f_log","title":"Add Water","submit_action_id":"append_entry","children":[{"type":"Slider","id":"s_ml","label":"Amount","field":"ml","min":50.0,"max":1000.0,"step":50.0,"value":250.0,"unit":"ml"},{"type":"Button","id":"btn_save","label":"Save","action_id":"append_entry","style":"primary"}]}]},"created_by_model":"lfm3-1.7b-gsq-1gb","kv_precision":"RotatedQ4_0"}"##;
 
+/// Minimum live available RAM / Jetsam ceiling (MiB) required for Track 4B `DualResident`
+/// co-residency (FunctionGemma 270M pinned alongside the Tier 2 local coder).
+pub const TRACK4B_DUAL_RESIDENT_MIN_RAM_MB: u64 = 2_800;
+
+/// Minimum live available RAM / Jetsam ceiling (MiB) required to run the Track 4B local
+/// coder in `SingleResidentSwap` mode (after evicting FunctionGemma 270M).
+pub const TRACK4B_SWAP_MIN_RAM_MB: u64 = 1_750;
+
+/// Minimum live available RAM / Jetsam ceiling (MiB) required to select the `1.59 GB`
+/// `Q6_K_SLQ` builder artifact over the `954 MiB` `IQ4_XS_RCO` artifact.
+pub const TRACK4B_SLQ_MIN_RAM_MB: u64 = 3_800;
+
+/// Minimum unplugged battery percentage permitted for local Track 4B coder execution.
+pub const TRACK4B_MIN_UNPLUGGED_BATTERY_PCT: u8 = 15;
+
 /// Memory residency strategy chosen from the host device's RAM profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResidencyPolicy {
-    /// <= 4 GB RAM devices: keep verified paths on disk and swap router/builder
-    /// engines cleanly with `advise_release_weight_pages()` between phases.
+    /// `< 2,800 MiB` live headroom (or `<= 4 GB` total RAM / serious thermal / low-power):
+    /// keep verified paths on disk and swap router/builder engines cleanly with
+    /// `advise_release_weight_pages()` between phases.
     SingleResidentSwap,
-    /// Devices with 6 GB or more RAM: keep FunctionGemma 270M loaded (`4096` ctx, `Q8_0` KV)
-    /// and lazily load/retain LFM3-1.7B GSQ-RCO (`RotatedQ4_0` KV).
+    /// `>= 2,800 MiB` live available RAM / Jetsam ceiling (`> 4 GB` total RAM, nominal/fair
+    /// thermals): keep FunctionGemma 270M loaded (`4096` ctx, `Q8_0` KV) and lazily
+    /// load/retain Tier 2 builder/coder weights (`RotatedQ4_0` KV).
     DualResident,
+}
+
+/// Residency tier decision emitted by [`MobileNeuralRuntime::classify_track4b_coder_residency`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Track4bResidencyTier {
+    /// `>= 2,800 MiB` available RAM, `ThermalState <= Fair`, and adequate power:
+    /// hold FunctionGemma 270M and the Track 4B local coder co-resident (`0 ms` swap).
+    DualResident,
+    /// `1,750..=2,799 MiB` available RAM (or `ThermalState::Serious` with `>= 1,750 MiB`):
+    /// evict FunctionGemma 270M via [`MobileNeuralRuntime::evict_router_for_coder_swap`]
+    /// before executing the bounded Track 4B local coder loop.
+    SingleResidentSwap,
+    /// `< 1,750 MiB` available RAM, `ThermalState::Critical`, or unplugged battery `< 15%`:
+    /// refuse local Track 4B execution and remain router-only (offer `paired_lan`).
+    RouterOnly,
+}
+
+/// Typed Track 4B residency gate decision with recommended context/KV budget and rationale.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Track4bResidencyDecision {
+    /// Selected residency tier (`dual_resident`, `single_resident_swap`, or `router_only`).
+    pub tier: Track4bResidencyTier,
+    /// `true` iff local on-device Track 4B execution is permitted under current headroom.
+    pub allow_local_coder: bool,
+    /// `true` iff the Tier 1 FunctionGemma router must be evicted before running Track 4B.
+    pub requires_router_eviction: bool,
+    /// Recommended maximum KV context length for Track 4B (`0` when refused).
+    pub recommended_context_tokens: usize,
+    /// Recommended KV-cache precision label (`"RotatedQ4_0"`, `"TurboQuantK3V2"`, or `"none"`).
+    pub recommended_kv_precision: String,
+    /// Machine-readable refusal reason when `allow_local_coder` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_reason: Option<String>,
+    /// Measured rationale explaining why this residency tier was chosen.
+    pub rationale: String,
 }
 
 /// Honest classification of how a voice route or Micro-App synthesis executed (`AGENTS.md` Rule 3).
@@ -934,6 +987,136 @@ impl MobileNeuralRuntime {
         self.residency_policy
     }
 
+    /// Evict the resident Tier 1 FunctionGemma router cleanly for a Track 4B
+    /// `SingleResidentSwap` coder handoff.
+    ///
+    /// Calls `advise_release_weight_pages()` (`madvise(MADV_DONTNEED)`) and drops
+    /// `self.router_engine` so `~250–350 MiB` of weight/KV/Metal scratch memory is
+    /// reclaimed before loading the Track 4B coder. Returns `true` if a resident
+    /// router engine was evicted, or `false` if none was currently loaded.
+    pub fn evict_router_for_coder_swap(&mut self) -> bool {
+        if let Some(router) = self.router_engine.take() {
+            let _ = router.advise_release_weight_pages();
+            drop(router);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Symmetric Track 4B post-swap teardown: evict any resident Tier 2 builder/coder
+    /// engine cleanly via `advise_release_weight_pages()` and clear its cached grammar vocab.
+    ///
+    /// Returns `true` if a resident builder engine was evicted, or `false` otherwise.
+    pub fn evict_builder_after_coder_swap(&mut self) -> bool {
+        self.builder_grammar_vocab = None;
+        if let Some(builder) = self.builder_engine.take() {
+            let _ = builder.advise_release_weight_pages();
+            drop(builder);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Classify Track 4B on-device coder residency from live available RAM / Jetsam
+    /// headroom, thermal state, battery level, and external charging status.
+    ///
+    /// Exact hardened thresholds (71-device fleet verified):
+    /// - `available_ram_mb >= 2_800` & `ThermalState <= Fair` & `(plugged_in || battery_pct >= 15)`
+    ///   -> [`Track4bResidencyTier::DualResident`]
+    /// - `1_750..=2_799 MiB` (or `ThermalState::Serious` with `>= 1_750 MiB`) & adequate battery
+    ///   -> [`Track4bResidencyTier::SingleResidentSwap`] (requires router eviction)
+    /// - `< 1_750 MiB`, `ThermalState::Critical`, or unplugged `battery_pct < 15`
+    ///   -> [`Track4bResidencyTier::RouterOnly`] (hard refusal; offer `paired_lan`)
+    pub fn classify_track4b_coder_residency(
+        &self,
+        available_ram_mb: u64,
+        thermal: ThermalState,
+        battery_pct: u8,
+        plugged_in: bool,
+    ) -> Track4bResidencyDecision {
+        if thermal == ThermalState::Critical {
+            return Track4bResidencyDecision {
+                tier: Track4bResidencyTier::RouterOnly,
+                allow_local_coder: false,
+                requires_router_eviction: false,
+                recommended_context_tokens: 0,
+                recommended_kv_precision: "none".to_string(),
+                refusal_reason: Some("thermal_critical".to_string()),
+                rationale: format!(
+                    "ThermalState::Critical refuses local Track 4B coder (avail={available_ram_mb} MiB); escalate to paired_lan"
+                ),
+            };
+        }
+
+        if !plugged_in && battery_pct < TRACK4B_MIN_UNPLUGGED_BATTERY_PCT {
+            return Track4bResidencyDecision {
+                tier: Track4bResidencyTier::RouterOnly,
+                allow_local_coder: false,
+                requires_router_eviction: false,
+                recommended_context_tokens: 0,
+                recommended_kv_precision: "none".to_string(),
+                refusal_reason: Some("unplugged_low_battery".to_string()),
+                rationale: format!(
+                    "Unplugged battery {battery_pct}% is below {TRACK4B_MIN_UNPLUGGED_BATTERY_PCT}% floor for local Track 4B coder; connect power or escalate to paired_lan"
+                ),
+            };
+        }
+
+        if available_ram_mb < TRACK4B_SWAP_MIN_RAM_MB {
+            return Track4bResidencyDecision {
+                tier: Track4bResidencyTier::RouterOnly,
+                allow_local_coder: false,
+                requires_router_eviction: false,
+                recommended_context_tokens: 0,
+                recommended_kv_precision: "none".to_string(),
+                refusal_reason: Some("insufficient_ram_headroom".to_string()),
+                rationale: format!(
+                    "Available RAM {available_ram_mb} MiB is below {TRACK4B_SWAP_MIN_RAM_MB} MiB SingleResidentSwap floor; keep router-only and offer paired_lan"
+                ),
+            };
+        }
+
+        if available_ram_mb < TRACK4B_DUAL_RESIDENT_MIN_RAM_MB || thermal == ThermalState::Serious {
+            let ctx = if available_ram_mb < 1_900 {
+                2_048
+            } else {
+                4_096
+            };
+            return Track4bResidencyDecision {
+                tier: Track4bResidencyTier::SingleResidentSwap,
+                allow_local_coder: true,
+                requires_router_eviction: true,
+                recommended_context_tokens: ctx,
+                recommended_kv_precision: "TurboQuantK3V2".to_string(),
+                refusal_reason: None,
+                rationale: format!(
+                    "SingleResidentSwap active (avail={available_ram_mb} MiB, thermal={thermal:?}, ctx={ctx}, kv=TurboQuantK3V2): evict router before Track 4B load"
+                ),
+            };
+        }
+
+        let ctx = if available_ram_mb >= 4_400 {
+            16_384
+        } else if available_ram_mb >= 3_400 {
+            8_192
+        } else {
+            4_096
+        };
+        Track4bResidencyDecision {
+            tier: Track4bResidencyTier::DualResident,
+            allow_local_coder: true,
+            requires_router_eviction: false,
+            recommended_context_tokens: ctx,
+            recommended_kv_precision: "RotatedQ4_0".to_string(),
+            refusal_reason: None,
+            rationale: format!(
+                "DualResident active (avail={available_ram_mb} MiB >= {TRACK4B_DUAL_RESIDENT_MIN_RAM_MB} MiB, thermal={thermal:?}, ctx={ctx}, kv=RotatedQ4_0)"
+            ),
+        }
+    }
+
     /// Grammar constraint telemetry recorded on the most recent LFM3 synthesis turn.
     pub const fn last_grammar_stats(&self) -> GrammarMaskStats {
         self.last_grammar_stats
@@ -963,9 +1146,10 @@ impl MobileNeuralRuntime {
         let plan = plan_mobile_runtime(device);
         // Gate residency off live `available_ram_mb` (Darwin `os_proc_available_memory()` Jetsam
         // ceiling on iOS, `/proc/meminfo` `MemAvailable` on Android) + thermal/low-power posture
-        // instead of raw `total_ram_mb` so un-entitled iPhones (2.08-3.35 GiB Jetsam) stay safe.
+        // instead of raw `total_ram_mb` so mid-tier 2.5-2.7 GiB phones stay in SingleResidentSwap
+        // and never breach Jetsam/LMKD limits.
         self.residency_policy = if device.total_ram_mb <= 4_096
-            || device.available_ram_mb < 2_200
+            || device.available_ram_mb < TRACK4B_DUAL_RESIDENT_MIN_RAM_MB
             || matches!(
                 device.thermal_state,
                 ThermalState::Serious | ThermalState::Critical
@@ -1028,12 +1212,12 @@ impl MobileNeuralRuntime {
         }
 
         // 2. Discover & SHA-256-verify Tier 2 Builder (prefer Q6_K_SLQ only when live
-        //    available RAM / Jetsam ceiling >= 3,600 MiB and thermals are nominal/fair).
+        //    available RAM / Jetsam ceiling >= 3,800 MiB and thermals are nominal/fair).
         let slq_candidate = models_dir.join(BUILDER_SLQ_GGUF_FILENAME);
         let gsq_1gb_candidate = models_dir.join(BUILDER_1GB_GGUF_FILENAME);
 
         let chosen_builder = if device.total_ram_mb >= 8_192
-            && device.available_ram_mb >= 3_600
+            && device.available_ram_mb >= TRACK4B_SLQ_MIN_RAM_MB
             && !matches!(
                 device.thermal_state,
                 ThermalState::Serious | ThermalState::Critical
@@ -1978,7 +2162,7 @@ impl MobileNeuralRuntime {
 
         self.residency_policy = if cap.tier == MedGemmaE4bResidencyTier::SingleResidentSwap
             || device.total_ram_mb <= 4_096
-            || device.available_ram_mb < 2_200
+            || device.available_ram_mb < TRACK4B_DUAL_RESIDENT_MIN_RAM_MB
             || matches!(
                 device.thermal_state,
                 ThermalState::Serious | ThermalState::Critical
@@ -3350,6 +3534,117 @@ mod tests {
         let preview = compact_raw_preview(&long_utf8, 24);
         assert!(preview.ends_with("..."));
         assert_eq!(preview.chars().count(), 27);
+    }
+
+    #[test]
+    fn track4b_residency_hardening_boundaries_and_power_thermal_gates() {
+        let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
+
+        // No router loaded -> evict_router_for_coder_swap returns false cleanly.
+        assert!(!rt.evict_router_for_coder_swap());
+        assert!(!rt.evict_builder_after_coder_swap());
+
+        // < 1,750 MiB -> RouterOnly hard refusal (e.g. Galaxy Tab A9 Plus 1,075 MiB or boundary 1,749 MiB).
+        let d_refuse = rt.classify_track4b_coder_residency(1_749, ThermalState::Nominal, 80, false);
+        assert_eq!(d_refuse.tier, Track4bResidencyTier::RouterOnly);
+        assert!(!d_refuse.allow_local_coder);
+        assert!(!d_refuse.requires_router_eviction);
+        assert_eq!(
+            d_refuse.refusal_reason.as_deref(),
+            Some("insufficient_ram_headroom")
+        );
+
+        // 1,750..=2,799 MiB -> SingleResidentSwap (covers iPad 9th 1,833 MiB, Pixel 8 2,531 MiB, iPad 10th 2,732 MiB).
+        let d_swap_lo =
+            rt.classify_track4b_coder_residency(1_750, ThermalState::Nominal, 80, false);
+        assert_eq!(d_swap_lo.tier, Track4bResidencyTier::SingleResidentSwap);
+        assert!(d_swap_lo.allow_local_coder);
+        assert!(d_swap_lo.requires_router_eviction);
+        assert_eq!(d_swap_lo.recommended_context_tokens, 2_048);
+        assert_eq!(d_swap_lo.recommended_kv_precision, "TurboQuantK3V2");
+
+        let d_swap_hi = rt.classify_track4b_coder_residency(2_799, ThermalState::Fair, 50, false);
+        assert_eq!(d_swap_hi.tier, Track4bResidencyTier::SingleResidentSwap);
+        assert!(d_swap_hi.allow_local_coder);
+        assert!(d_swap_hi.requires_router_eviction);
+        assert_eq!(d_swap_hi.recommended_context_tokens, 4_096);
+
+        // >= 2,800 MiB & Nominal/Fair -> DualResident.
+        let d_dual_edge =
+            rt.classify_track4b_coder_residency(2_800, ThermalState::Nominal, 50, false);
+        assert_eq!(d_dual_edge.tier, Track4bResidencyTier::DualResident);
+        assert!(d_dual_edge.allow_local_coder);
+        assert!(!d_dual_edge.requires_router_eviction);
+        assert_eq!(d_dual_edge.recommended_context_tokens, 4_096);
+        assert_eq!(d_dual_edge.recommended_kv_precision, "RotatedQ4_0");
+
+        let d_dual_flagship =
+            rt.classify_track4b_coder_residency(4_800, ThermalState::Nominal, 90, false);
+        assert_eq!(d_dual_flagship.tier, Track4bResidencyTier::DualResident);
+        assert_eq!(d_dual_flagship.recommended_context_tokens, 16_384);
+
+        // ThermalState::Serious with >= 2,800 MiB steps down to SingleResidentSwap.
+        let d_serious =
+            rt.classify_track4b_coder_residency(4_800, ThermalState::Serious, 90, false);
+        assert_eq!(d_serious.tier, Track4bResidencyTier::SingleResidentSwap);
+        assert!(d_serious.requires_router_eviction);
+
+        // ThermalState::Critical -> hard refusal regardless of RAM or charging.
+        let d_crit = rt.classify_track4b_coder_residency(8_000, ThermalState::Critical, 100, true);
+        assert_eq!(d_crit.tier, Track4bResidencyTier::RouterOnly);
+        assert!(!d_crit.allow_local_coder);
+        assert_eq!(d_crit.refusal_reason.as_deref(), Some("thermal_critical"));
+
+        // Unplugged battery < 15% -> hard refusal; plugged in at 10% -> permitted.
+        let d_low_bat =
+            rt.classify_track4b_coder_residency(4_800, ThermalState::Nominal, 14, false);
+        assert_eq!(d_low_bat.tier, Track4bResidencyTier::RouterOnly);
+        assert!(!d_low_bat.allow_local_coder);
+        assert_eq!(
+            d_low_bat.refusal_reason.as_deref(),
+            Some("unplugged_low_battery")
+        );
+
+        let d_plugged = rt.classify_track4b_coder_residency(4_800, ThermalState::Nominal, 10, true);
+        assert_eq!(d_plugged.tier, Track4bResidencyTier::DualResident);
+        assert!(d_plugged.allow_local_coder);
+
+        // Also verify load_models_from_dir enforces the tightened 2,800 MiB DualResident gate.
+        let tmp = std::env::temp_dir().join(format!(
+            "selfware_neural_track4b_gate_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let mut ledger = PrivacyLedger::default();
+        let profile_2732 = MobileDeviceProfile {
+            platform: crate::voice_router::MobilePlatform::Ios,
+            total_ram_mb: 6_144,
+            available_ram_mb: 2_732, // iPad 10th: previously DualResident under 2,200, now SingleResidentSwap!
+            performance_cores: 2,
+            efficiency_cores: 4,
+            has_metal: true,
+            has_vulkan: false,
+            thermal_state: ThermalState::Nominal,
+            low_power_mode: false,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+        let rep_swap = rt
+            .load_models_from_dir(&tmp, &mut ledger, &profile_2732)
+            .expect("empty dir load at 2732 MiB");
+        assert_eq!(
+            rep_swap.residency_policy,
+            ResidencyPolicy::SingleResidentSwap
+        );
+
+        let profile_2800 = MobileDeviceProfile {
+            available_ram_mb: 2_800,
+            ..profile_2732
+        };
+        let rep_dual = rt
+            .load_models_from_dir(&tmp, &mut ledger, &profile_2800)
+            .expect("empty dir load at 2800 MiB");
+        assert_eq!(rep_dual.residency_policy, ResidencyPolicy::DualResident);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

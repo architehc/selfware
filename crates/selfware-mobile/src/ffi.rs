@@ -5873,7 +5873,7 @@ pub unsafe extern "C" fn sw_mobile_workspace_verify_pq_chain_json(
     })
 }
 
-/// Validate a single-use hardware [`BiometricApprovalProof`] and approve a pending critical intent (`0 B` egress).
+/// Validate a single-use hardware [`crate::pq_identity::BiometricApprovalProof`] and approve a pending critical intent (`0 B` egress).
 ///
 /// # Safety
 /// `handle` must be a valid handle from [`sw_mobile_init`]. `confirmation_nonce_utf8` and
@@ -7312,38 +7312,76 @@ fn dispatch_substrate_voice_command(
             (MascotScreenContext::PrivacyLedger, detail, reply)
         }
         SubstrateToolName::DelegateCoder => {
-            let target = args
-                .get("target")
-                .and_then(Value::as_str)
-                .unwrap_or("tier2_lfm3");
-            let ws_id = args
-                .get("workspace_id")
-                .and_then(Value::as_str)
-                .unwrap_or("default_workspace");
-            let verify_cmd = args
-                .get("verify_cmd")
-                .and_then(Value::as_str)
-                .unwrap_or("syntax_check");
-            let lan_allowed =
-                state.ledger.privacy_mode == crate::privacy::PrivacyMode::AllowPrivateLanPairing;
-            let status = if target == "paired_lan" && !lan_allowed {
-                "requires_lan_pairing"
-            } else {
-                "delegation_staged"
+            let request = crate::delegate_coder::DelegateCoderRequest::from_tool_args(args);
+            let live_sys = build_live_sys_telemetry_tag(state);
+            let live_thermal = match live_sys.thermal_level {
+                0 => ThermalState::Nominal,
+                1 => ThermalState::Fair,
+                2 => ThermalState::Serious,
+                _ => ThermalState::Critical,
             };
-            let detail = json!({
-                "target": target,
-                "workspace_id": ws_id,
-                "spec": args.get("spec").and_then(Value::as_str),
-                "target_files": args.get("target_files").and_then(Value::as_str),
-                "verify_cmd": verify_cmd,
-                "status": status,
-                "verification_scope": if target == "tier2_lfm3" { "on_device_static_structural" } else { "pq_attested_lan_node" },
-                "cloud_egress_bytes": 0,
-            });
-            let reply = format!(
-                "Delegation '{target}' for workspace '{ws_id}' ({status}, verify={verify_cmd})."
+            let plugged_in = state
+                .latest_energy_snapshot
+                .as_ref()
+                .and_then(|s| s.is_charging)
+                .unwrap_or(!state.device_profile.low_power_mode);
+            let residency_input = crate::delegate_coder::DelegateResidencyInput {
+                available_ram_mb: u64::from(live_sys.avail_ram_mb),
+                thermal_state: live_thermal,
+                battery_pct: live_sys.battery_pct,
+                plugged_in,
+            };
+            let pq_id =
+                crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(&state.vault)
+                    .ok()
+                    .map(|(id, _)| id);
+            let scm = WorkspaceScm::new(&state.vault);
+            let receipt = crate::delegate_coder::execute_delegate_coder(
+                &scm,
+                &mut state.neural,
+                state.ledger.privacy_mode,
+                pq_id.as_ref(),
+                residency_input,
+                &request,
             );
+            let target_str = request.target.as_str();
+            let verify_str = request.verify_cmd.as_str();
+            let detail = json!({
+                "ok": receipt.ok,
+                "target": target_str,
+                "workspace_id": receipt.workspace_id,
+                "spec": args.get("spec").and_then(Value::as_str),
+                "target_files": args.get("target_files").cloned(),
+                "verify_cmd": verify_str,
+                "status": receipt.status,
+                "ephemeral_branch": receipt.ephemeral_branch,
+                "residency_mode": receipt.residency_mode,
+                "router_evicted_for_swap": receipt.router_evicted_for_swap,
+                "verification_scope": receipt.verification_scope,
+                "iterations_run": receipt.iterations_run,
+                "patches_applied": receipt.patches_applied,
+                "context_mismatch_repairs": receipt.context_mismatch_repairs,
+                "pq_signed_commit_id": receipt.pq_signed_commit_id,
+                "rolled_back": receipt.rolled_back,
+                "diagnostics": receipt.diagnostics,
+                "cloud_egress_bytes": receipt.cloud_egress_bytes,
+            });
+            let reply = if receipt.status == "refused_denied_path" {
+                receipt
+                    .diagnostics
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "REFUSED[denied_path]: Protected path blocked.".to_string())
+            } else {
+                format!(
+                    "Delegation '{target_str}' for workspace '{}' ({}, scope={}, verify={verify_str}, patches={}, rolled_back={}).",
+                    receipt.workspace_id,
+                    receipt.status,
+                    receipt.verification_scope,
+                    receipt.patches_applied,
+                    receipt.rolled_back,
+                )
+            };
             (MascotScreenContext::MicroApp, detail, reply)
         }
         SubstrateToolName::QueryVaultRecords => {

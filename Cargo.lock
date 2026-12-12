@@ -4712,6 +4712,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "selfware-web"
+version = "0.10.0-alpha.1"
+dependencies = [
+ "aes-gcm",
+ "hex",
+ "ml-dsa",
+ "ml-kem",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"

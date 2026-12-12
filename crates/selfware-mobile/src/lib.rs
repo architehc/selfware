@@ -14,6 +14,9 @@
 //! - [`workspace_scm`]: Pure-Rust AES-256-GCM encrypted virtual workspace filesystem and
 //!   lightweight SCM (named isolated workspaces, content-addressed blobs, commits, branches,
 //!   and atomic Micro-App checkpoint rollback without `git2`).
+//! - [`delegate_coder`]: Track 4B bounded (`1..=3` iteration) on-device `delegate_coder`
+//!   execution engine backed by [`workspace_scm`], FIPS 204 `ML-DSA-65` commit signing,
+//!   hardened `DualResident >= 2,800 MiB` residency gating, and pure-Rust static verifiers.
 //! - [`micro_app`]: App Store Guideline 2.5.2 & Google Play compliant declarative UI (25 native
 //!   120 Hz widgets) + SWL workflow bundle schema (10 local-only actions) and security guardrails.
 //! - [`layout`]: Pure-Rust responsive breakpoints, safe-area geometry, grid column/span resolution,
@@ -43,6 +46,7 @@
 
 pub mod clarification;
 pub mod default_app_scaffolds;
+pub mod delegate_coder;
 pub mod device_probe;
 pub mod engine;
 pub mod ffi;
@@ -82,6 +86,13 @@ pub use default_app_scaffolds::{
     DefaultAppEvolutionReceipt, DefaultAppScaffoldError, DefaultAppScaffoldId,
     DefaultAppScaffoldSpec, DirectAppEditPatch, DirectAppEditReceipt, EvolutionPathwaySpec,
     EvolutionPillar, QuickCardSpec, PATHWAY_CARD_ID_PREFIX,
+};
+pub use delegate_coder::{
+    check_denied_path, execute_delegate_coder, verify_mobile_ui_static, verify_rust_syntax_static,
+    verify_swl_bundle_static, CoderResidencyMode, DelegateCoderReceipt, DelegateCoderRequest,
+    DelegateCoderTarget, DelegatePatchProposal, DelegateResidencyInput, DelegateStaticCheckResult,
+    DelegateVerifyCmd, DENIED_PATHS, VERIFICATION_SCOPE_ON_DEVICE_STATIC,
+    VERIFICATION_SCOPE_PAIRED_LAN,
 };
 pub use device_probe::{
     build_canonical_wire_header, build_effective_peripheral_inventory, compute_probe_sha256,
@@ -166,8 +177,10 @@ pub use model_compatibility::{
 pub use neural::{
     neural_runtime_status_json, InferenceMode, LoadedModelsReport, MobileNeuralRuntime,
     NeuralBuildOutcome, NeuralError, NeuralLifecycleReport, NeuralRouteOutcome, NeuralTelemetry,
-    ResidencyPolicy, BUILDER_1GB_GGUF_FILENAME, BUILDER_SLQ_GGUF_FILENAME,
-    ROUTER_BUNDLED_GGUF_FILENAME, ROUTER_GGUF_FILENAME, ROUTER_ONNX_GQA_FILENAME,
+    ResidencyPolicy, Track4bResidencyDecision, Track4bResidencyTier, BUILDER_1GB_GGUF_FILENAME,
+    BUILDER_SLQ_GGUF_FILENAME, ROUTER_BUNDLED_GGUF_FILENAME, ROUTER_GGUF_FILENAME,
+    ROUTER_ONNX_GQA_FILENAME, TRACK4B_DUAL_RESIDENT_MIN_RAM_MB, TRACK4B_MIN_UNPLUGGED_BATTERY_PCT,
+    TRACK4B_SLQ_MIN_RAM_MB, TRACK4B_SWAP_MIN_RAM_MB,
 };
 pub use peripherals::{
     classify_usb_device, decode_ble_battery_2a19, decode_ble_characteristic_json,
