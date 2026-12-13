@@ -1,0 +1,25 @@
+# Selfware static deployment headers (Cloudflare Pages / Netlify)
+# Unlocks crossOriginIsolated (SharedArrayBuffer + wasm32-simd128 + WebGPU worker pool)
+# for selfware-web (crates/selfware-web) across Chrome, Safari, and Firefox.
+
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+  Cross-Origin-Resource-Policy: same-origin
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+
+/workers/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+  Cross-Origin-Resource-Policy: same-origin
+  Cache-Control: public, max-age=3600
+
+/*.wasm
+  Content-Type: application/wasm
+  Cross-Origin-Resource-Policy: same-origin
+  Cache-Control: public, max-age=31536000, immutable
+
+/data/*
+  Cross-Origin-Resource-Policy: same-origin
+  Cache-Control: public, max-age=300

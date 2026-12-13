@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import SelfwareCoreBridge
 import SwiftUI
@@ -102,6 +103,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public var requestedModalSheet: SubstrateModalSheet? = nil
     /// Non-nil when the most recent turn safely abstained (`safety_abstained == true`, `0 B` cloud).
     @Published public var lastSafetyAbstentionReason: String? = nil
+    /// Most recent strictly local Apple Vision OCR digest (`fast_ocr_layout`, `0 B` cloud).
+    @Published public private(set) var lastVisionDigest: VisionContextDigest? = nil
+    /// Serialized JSON of the most recent local Vision OCR digest forwarded into `voiceCommandWithContext`.
+    @Published public private(set) var lastVisionDigestJson: String? = nil
+    /// Live partial/final transcript emitted by fail-closed offline `AppleOfflineSpeechService`.
+    @Published public private(set) var liveOfflineTranscript: String = ""
     #if DEBUG
     /// Optional debug-only expression state override for deterministic iOS Simulator captures.
     @Published public var debugPreviewExpressionOverride: MascotExpressionState? = nil
@@ -110,6 +117,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
     #endif
 
     public let voiceEngine: VoiceGuideEngine
+    public let localVisionEngine: AppleLocalVisionOcrEngine
+    public let offlineSpeechService: AppleOfflineSpeechService
     public let modelInstaller: LocalModelInstaller
     public let modelsDirectory: URL
     public let vaultDirectory: URL
@@ -118,6 +127,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
     public var healthCoreClient: SelfwareCoreClient? { client as? SelfwareCoreClient }
     private let clientFactory: ((PrivacyMode) -> Result<any SelfwareSubstrateManaging, Error>)?
     private var lastUserInstruction: String = ""
+    private var pendingVisionDigestJson: String? = nil
     private var successRelaxTask: Task<Void, Never>?
     private var kvReuseRelaxTask: Task<Void, Never>?
     private var peripheralRelaxTask: Task<Void, Never>?
@@ -139,6 +149,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
         Self.stageBundledModelsIfPresent(into: resolvedModels)
         self.clientFactory = clientFactory
         self.voiceEngine = VoiceGuideEngine()
+        self.localVisionEngine = AppleLocalVisionOcrEngine()
+        self.offlineSpeechService = AppleOfflineSpeechService()
         self.modelInstaller = LocalModelInstaller(modelsDirectory: resolvedModels)
         self.ledger = PrivacyLedger(
             privacyMode: .sovereignDeviceOnly,
@@ -169,6 +181,14 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
 
         self.voiceEngine.onTranscriptFinalized = { [weak self] transcript in
+            self?.handleUserInstruction(transcript)
+        }
+
+        self.offlineSpeechService.onLiveTranscriptUpdate = { [weak self] partial in
+            self?.liveOfflineTranscript = partial
+        }
+        self.offlineSpeechService.onFinalTranscript = { [weak self] transcript in
+            self?.liveOfflineTranscript = transcript
             self?.handleUserInstruction(transcript)
         }
 
@@ -885,10 +905,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
         case .inactive:
             // Pause Metal GPU command submission while keeping transient sheet state intact.
             voiceEngine.cancel()
+            offlineSpeechService.cancel()
             client?.onLifecycleEvent(.background, thermalLevel: currentThermal)
         case .background:
             // Pause Metal GPU command submission and cryptographically burn any active burnable confidant.
             voiceEngine.cancel()
+            offlineSpeechService.cancel()
             client?.onLifecycleEvent(.background, thermalLevel: currentThermal)
             burnConfidantOnLifecycleEvent()
             morphPrompt = ""
@@ -1004,10 +1026,93 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
     }
 
+    /// Executes strictly local Apple Vision OCR (`fast_ocr_layout`, `< 50 ms`, `0 B` egress),
+    /// records the untrusted `VisionContextDigest`, and routes `visionDigestJson` into
+    /// `client.voiceCommandWithContext(...)` via `handleUserInstruction`.
+    @discardableResult
+    public func runLocalVisionFastOcr(
+        image: CGImage,
+        captureKind: String = "receipt",
+        instruction: String? = nil,
+        accuracy: LocalVisionRecognitionAccuracy? = nil,
+        autoDispatch: Bool = true
+    ) throws -> VisionContextDigest {
+        let outcome = try localVisionEngine.recognizeFastOcrLayout(
+            cgImage: image,
+            captureKind: captureKind,
+            accuracy: accuracy
+        )
+        return finalizeLocalVisionOcrOutcome(
+            outcome,
+            captureKind: captureKind,
+            instruction: instruction,
+            autoDispatch: autoDispatch
+        )
+    }
+
+    /// Decodes raw image bytes strictly in-process and executes `runLocalVisionFastOcr` (`0 B` egress).
+    @discardableResult
+    public func runLocalVisionFastOcr(
+        imageData: Data,
+        captureKind: String = "receipt",
+        instruction: String? = nil,
+        accuracy: LocalVisionRecognitionAccuracy? = nil,
+        autoDispatch: Bool = true
+    ) throws -> VisionContextDigest {
+        let outcome = try localVisionEngine.recognizeFastOcrLayout(
+            imageData: imageData,
+            captureKind: captureKind,
+            accuracy: accuracy
+        )
+        return finalizeLocalVisionOcrOutcome(
+            outcome,
+            captureKind: captureKind,
+            instruction: instruction,
+            autoDispatch: autoDispatch
+        )
+    }
+
+    private func finalizeLocalVisionOcrOutcome(
+        _ outcome: LocalVisionOcrOutcome,
+        captureKind: String,
+        instruction: String?,
+        autoDispatch: Bool
+    ) -> VisionContextDigest {
+        lastVisionDigest = outcome.digest
+        lastVisionDigestJson = outcome.digestJson
+        if autoDispatch {
+            let trimmedPrompt = instruction?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let effectivePrompt = trimmedPrompt.isEmpty
+                ? "Analyze local \(captureKind) capture"
+                : trimmedPrompt
+            handleUserInstruction(effectivePrompt, visionDigestJson: outcome.digestJson)
+        } else {
+            pendingVisionDigestJson = outcome.digestJson
+        }
+        return outcome.digest
+    }
+
+    /// Starts fail-closed offline on-device STT (`SFSpeechRecognizer`, `requiresOnDeviceRecognition = true`)
+    /// so the voice orb drives `handleUserInstruction` completely offline (`0 B` egress).
+    @discardableResult
+    public func startOfflineSpeechOrbCapture() -> Result<Void, OfflineSpeechError> {
+        let result = offlineSpeechService.startOfflineListening()
+        if case .failure(let err) = result {
+            lastOperationError = err.localizedDescription
+            statusMessage = err.localizedDescription
+        }
+        return result
+    }
+
+    /// Stops offline on-device STT and commits any transcribed text into `handleUserInstruction`.
+    public func stopOfflineSpeechOrbCapture() {
+        offlineSpeechService.stopAndCommit()
+    }
+
     /// Runs the full on-device Voice Morph loop via `sw_mobile_voice_command_with_context`, streaming
     /// tokens into the morph banner and routing v4.4 safety abstentions, multi-step chains,
     /// `ask_clarification` pills / biometric gates, and PQ wallet / vault security sheets.
-    public func handleUserInstruction(_ instruction: String) {
+    public func handleUserInstruction(_ instruction: String, visionDigestJson: String? = nil) {
         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard let client else {
@@ -1036,6 +1141,11 @@ public final class SubstrateAppCoordinator: ObservableObject {
         let currentAppId = activeApp?.appId
         let currentWorkspaceId = activeWorkspaceId
         let currentUxContextJson = buildUxContextSnapshotJson()
+        let resolvedVisionDigestJson = visionDigestJson ?? pendingVisionDigestJson
+        pendingVisionDigestJson = nil
+        if let resolvedVisionDigestJson {
+            lastVisionDigestJson = resolvedVisionDigestJson
+        }
 
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
@@ -1045,7 +1155,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     activeAppId: currentAppId,
                     activeWorkspaceId: currentWorkspaceId,
                     uxContextJson: currentUxContextJson,
-                    visionDigestJson: nil
+                    visionDigestJson: resolvedVisionDigestJson
                 ) { token in
                     let update = tokenAccumulator.append(token)
                     Task { @MainActor [weak self] in

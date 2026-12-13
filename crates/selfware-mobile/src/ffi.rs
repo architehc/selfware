@@ -7312,7 +7312,23 @@ fn dispatch_substrate_voice_command(
             (MascotScreenContext::PrivacyLedger, detail, reply)
         }
         SubstrateToolName::DelegateCoder => {
-            let request = crate::delegate_coder::DelegateCoderRequest::from_tool_args(args);
+            let mut request = crate::delegate_coder::DelegateCoderRequest::from_tool_args(args);
+            let scm = WorkspaceScm::new(&state.vault);
+            let explicit_ws = args
+                .get("workspace_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if !explicit_ws {
+                if let Ok(snap) = scm.list_workspaces() {
+                    if let Some(active_ws) = snap.active_workspace_id {
+                        request.workspace_id = active_ws;
+                    }
+                }
+            }
+            if request.spec.is_empty() && !transcript.trim().is_empty() {
+                request.spec = transcript.trim().to_string();
+            }
             let live_sys = build_live_sys_telemetry_tag(state);
             let live_thermal = match live_sys.thermal_level {
                 0 => ThermalState::Nominal,
@@ -7335,7 +7351,6 @@ fn dispatch_substrate_voice_command(
                 crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(&state.vault)
                     .ok()
                     .map(|(id, _)| id);
-            let scm = WorkspaceScm::new(&state.vault);
             let receipt = crate::delegate_coder::execute_delegate_coder(
                 &scm,
                 &mut state.neural,
@@ -7350,7 +7365,7 @@ fn dispatch_substrate_voice_command(
                 "ok": receipt.ok,
                 "target": target_str,
                 "workspace_id": receipt.workspace_id,
-                "spec": args.get("spec").and_then(Value::as_str),
+                "spec": args.get("spec").and_then(Value::as_str).or(if request.spec.is_empty() { None } else { Some(request.spec.as_str()) }),
                 "target_files": args.get("target_files").cloned(),
                 "verify_cmd": verify_str,
                 "status": receipt.status,
@@ -7364,6 +7379,10 @@ fn dispatch_substrate_voice_command(
                 "pq_signed_commit_id": receipt.pq_signed_commit_id,
                 "rolled_back": receipt.rolled_back,
                 "diagnostics": receipt.diagnostics,
+                "neural_model_id": receipt.neural_model_id,
+                "neural_backend": receipt.neural_backend,
+                "neural_decode_tps": receipt.neural_decode_tps,
+                "neural_generated_tokens": receipt.neural_generated_tokens,
                 "cloud_egress_bytes": receipt.cloud_egress_bytes,
             });
             let reply = if receipt.status == "refused_denied_path" {
@@ -7372,6 +7391,16 @@ fn dispatch_substrate_voice_command(
                     .first()
                     .cloned()
                     .unwrap_or_else(|| "REFUSED[denied_path]: Protected path blocked.".to_string())
+            } else if let Some(ref model_id) = receipt.neural_model_id {
+                format!(
+                    "Delegation '{target_str}' ({model_id}) for workspace '{}' ({}, scope={}, verify={verify_str}, iters={}, patches={}, rolled_back={}).",
+                    receipt.workspace_id,
+                    receipt.status,
+                    receipt.verification_scope,
+                    receipt.iterations_run,
+                    receipt.patches_applied,
+                    receipt.rolled_back,
+                )
             } else {
                 format!(
                     "Delegation '{target_str}' for workspace '{}' ({}, scope={}, verify={verify_str}, patches={}, rolled_back={}).",

@@ -81,6 +81,7 @@ targets:
         embed: false
       - sdk: Metal.framework
       - sdk: Speech.framework
+      - sdk: Vision.framework
       - sdk: AVFoundation.framework
       - sdk: Security.framework
       - sdk: Foundation.framework

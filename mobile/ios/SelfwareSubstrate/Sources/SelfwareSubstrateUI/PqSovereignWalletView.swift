@@ -59,6 +59,7 @@ public struct PqSovereignWalletView: View {
     public let initialIdentity: PqDeviceIdentityPublicModel?
     public let pendingWalletIntent: PqIdentityWalletPayload?
     public let initialVaultSecurity: VaultSecurityPayload?
+    public let scrollable: Bool
     public let onScanOfflineQr: ((@escaping (String) -> Void) -> Void)?
     public let onClose: (() -> Void)?
 
@@ -120,6 +121,7 @@ public struct PqSovereignWalletView: View {
         initialIdentity: PqDeviceIdentityPublicModel? = nil,
         pendingWalletIntent: PqIdentityWalletPayload? = nil,
         initialVaultSecurity: VaultSecurityPayload? = nil,
+        scrollable: Bool = true,
         onScanOfflineQr: ((@escaping (String) -> Void) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
@@ -128,6 +130,7 @@ public struct PqSovereignWalletView: View {
         self.initialIdentity = initialIdentity
         self.pendingWalletIntent = pendingWalletIntent
         self.initialVaultSecurity = initialVaultSecurity
+        self.scrollable = scrollable
         self.onScanOfflineQr = onScanOfflineQr
         self.onClose = onClose
         self._identity = State(initialValue: initialIdentity ?? pendingWalletIntent?.pqIdentity ?? initialVaultSecurity?.pqIdentity)
@@ -141,28 +144,12 @@ public struct PqSovereignWalletView: View {
             headerBar
             Divider().background(SelfwarePalette.hairline)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if let status = statusBanner {
-                        bannerView(status, isError: false)
-                            .accessibilityIdentifier("pq_wallet_status_banner")
-                    }
-                    if let error = errorBanner {
-                        bannerView(error, isError: true)
-                            .accessibilityIdentifier("pq_wallet_error_banner")
-                    }
-
-                    if let intent = activeWalletIntent, intent.isPrepareOperation {
-                        preparedIntentReviewCard(intent)
-                    }
-
-                    identityCard
-                    recoveryKeyCard
-                    shamirSplitAndReconstructCard
-                    burnableSessionCard
-                    shredDangerZoneCard
+            if scrollable {
+                ScrollView {
+                    walletCardsStack
                 }
-                .padding(16)
+            } else {
+                walletCardsStack
             }
         }
         .background(SelfwarePalette.canvas.ignoresSafeArea())
@@ -195,6 +182,30 @@ public struct PqSovereignWalletView: View {
         .accessibilityIdentifier("pq_sovereign_wallet_view")
     }
 
+    private var walletCardsStack: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if let status = statusBanner {
+                bannerView(status, isError: false)
+                    .accessibilityIdentifier("pq_wallet_status_banner")
+            }
+            if let error = errorBanner {
+                bannerView(error, isError: true)
+                    .accessibilityIdentifier("pq_wallet_error_banner")
+            }
+
+            if let intent = activeWalletIntent, intent.isPrepareOperation {
+                preparedIntentReviewCard(intent)
+            }
+
+            identityCard
+            recoveryKeyCard
+            shamirSplitAndReconstructCard
+            burnableSessionCard
+            shredDangerZoneCard
+        }
+        .padding(16)
+    }
+
     // MARK: - Header
 
     private var headerBar: some View {
@@ -208,6 +219,7 @@ public struct PqSovereignWalletView: View {
                     .font(.caption.monospaced())
                     .foregroundStyle(SelfwarePalette.textMuted)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
             Spacer(minLength: 4)
             HonestStatusBadge(
@@ -960,7 +972,7 @@ public struct PqSovereignWalletView: View {
                         .foregroundStyle(SelfwarePalette.textSecondary)
                 }
             }
-            .tint(SelfwarePalette.chromeAccent)
+            .toggleStyle(SelfwareCapsuleSwitchToggleStyle(activeTint: SelfwarePalette.chromeAccent))
             .frame(minHeight: 44)
             .accessibilityIdentifier("pq_wallet_burnable_toggle")
 
@@ -1343,5 +1355,38 @@ public struct PqSovereignWalletView: View {
                     )
             )
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+/// Pure-SwiftUI capsule switch style rendering identically across iOS 16+ and macOS `ImageRenderer`.
+private struct SelfwareCapsuleSwitchToggleStyle: ToggleStyle {
+    let activeTint: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            configuration.label
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    configuration.isOn.toggle()
+                }
+            } label: {
+                ZStack(alignment: configuration.isOn ? .trailing : .leading) {
+                    Capsule()
+                        .fill(configuration.isOn ? activeTint : SelfwarePalette.hairline)
+                        .frame(width: 48, height: 28)
+                    Circle()
+                        .fill(Color.white)
+                        .shadow(color: Color.black.opacity(0.14), radius: 2, y: 1)
+                        .frame(width: 24, height: 24)
+                        .padding(2)
+                }
+                .frame(minWidth: 48, minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityValue(configuration.isOn ? "On" : "Off")
+        }
     }
 }

@@ -1665,13 +1665,14 @@
     const kpiEl = qs("#v45-kpis");
     if (kpiEl && !kpiEl.dataset.built) {
       kpiEl.dataset.built = "1";
-      const s26 = v45.android_live_v4_5.find((d) => d.device.includes("S26")) || v45.android_live_v4_5[0];
-      const s25 = v45.android_live_v4_5.find((d) => d.device.includes("S25")) || v45.android_live_v4_5[1];
+      const live6 = v45.live_6device_v4_5_1_sweep || [];
+      const ip18 = live6.find((d) => d.device.includes("iPhone 18")) || live6[0];
+      const s26 = live6.find((d) => d.device.includes("S26")) || v45.android_live_v4_5[0];
       kpiEl.innerHTML = `
-        <div class="kpi-cell"><div class="k">v4.5 AWQ+RCO+MXFP4</div><div class="v">${esc(mxfp4.size_mib)} MiB</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">${esc(mxfp4.tool_pass)}/48 tool · <strong>${esc(mxfp4.strict_pass)}/48 (${esc(mxfp4.strict_pct)}%)</strong> strict · ${esc(mxfp4.avg_decode_tok_s)} t/s Metal</div></div>
-        <div class="kpi-cell"><div class="k">v4.5 Q8L-EMBQ4</div><div class="v">${esc(q8l.size_mib)} MiB</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">${esc(q8l.tool_pass)}/48 tool · ${esc(q8l.strict_pass)}/48 (${esc(q8l.strict_pct)}%) strict · <strong>${esc(q8l.avg_decode_tok_s)} t/s</strong> Metal</div></div>
-        <div class="kpi-cell"><div class="k">Live Android v4.5 MXFP4</div><div class="v">${esc(s26 ? s26.peak_decode_tok_s : 210.7)} tok/s</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">S26 8/8 (${esc(s26 ? s26.median_turn_ms : 375.9)} ms) · S25 ${esc(s25 ? s25.peak_decode_tok_s : 142.8)} t/s Vulkan</div></div>
-        <div class="kpi-cell"><div class="k">77-Model 1 GB Fleet</div><div class="v">${esc(res77 ? res77.tier2_1gb_eligibility_counts.DualResident : 65)} / ${esc(res77 ? res77.total_verified_unique_models : 77)}</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">DualResident · ${esc(res77 ? res77.tier2_1gb_eligibility_counts.SingleResidentSwap : 9)} Swap · ${esc(res77 ? res77.tier2_1gb_eligibility_counts.RouterOnly : 3)} RouterOnly (${esc(probes ? probes.total_receipts : 13)} probe_v2)</div></div>
+        <div class="kpi-cell"><div class="k">${esc(mxfp4.label)}</div><div class="v">${esc(mxfp4.size_mib)} MiB</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">${esc(mxfp4.tool_pass)}/48 tool · <strong>${esc(mxfp4.strict_pass)}/48 (${esc(mxfp4.strict_pct)}%)</strong> strict · ${esc(mxfp4.safety_pass)}/${esc(mxfp4.safety_total)} safety · ${esc(mxfp4.avg_decode_tok_s)} t/s</div></div>
+        <div class="kpi-cell"><div class="k">${esc(q8l.label)}</div><div class="v">${esc(q8l.strict_pass)}/48 (${esc(q8l.strict_pct)}%)</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">${esc(q8l.size_mib)} MiB · ${esc(q8l.tool_pass)}/48 tool · ${esc(q8l.safety_pass)}/${esc(q8l.safety_total)} safety · <strong>${esc(q8l.avg_decode_tok_s)} t/s</strong> Metal</div></div>
+        <div class="kpi-cell"><div class="k">Live 6-Device v4.5.1 Sweep</div><div class="v">204 / 204 turns</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">iPhone 18 Pro ${esc(ip18 ? ip18.median_turn_ms : 164.9)} ms · S26 ${esc(s26 ? s26.peak_decode_tok_s : 192.6)} t/s · 0 fallbacks</div></div>
+        <div class="kpi-cell"><div class="k">77-Model 1 GB Fleet</div><div class="v">${esc(res77 ? res77.tier2_1gb_eligibility_counts.DualResident : 65)} / ${esc(res77 ? res77.total_verified_unique_models : 77)}</div><div style="font-size:11px;color:var(--ink-3);margin-top:4px">DualResident · ${esc(res77 ? res77.tier2_1gb_eligibility_counts.SingleResidentSwap : 9)} Swap · ${esc(res77 ? res77.tier2_1gb_eligibility_counts.RouterOnly : 3)} RouterOnly (${esc(probes ? probes.total_receipts : 15)} probe_v2)</div></div>
       `;
     }
 
@@ -1718,19 +1719,20 @@
     const liveEl = qs("#v45-live-devices-tbody");
     if (liveEl && !liveEl.dataset.built) {
       liveEl.dataset.built = "1";
+      const live6 = v45.live_6device_v4_5_1_sweep || [];
       const rows = [
-        ...v45.android_live_v4_5.map((r) => ({
+        ...live6.map((r) => ({
           device: r.device,
-          sub: "v4.5-awq-rco-mxfp4-frontier (183.45 MiB)",
+          sub: `${r.artifact} · ${r.silicon}`,
           backend: r.compute_backend,
-          suites: `S18 ${r.suite18_hits}/${r.suite18_total} · S17 ${r.suite17_hits}/${r.suite17_total}`,
-          tps: `${r.peak_decode_tok_s} / ${r.mean_decode_tok_s} t/s`,
+          suites: `34/34 live (S18 ${r.suite18_hits}/${r.suite18_total} · S17 ${r.suite17_hits}/${r.suite17_total})`,
+          tps: `${r.peak_decode_tok_s} / ${r.median_decode_tok_s} t/s`,
           med: `${r.median_turn_ms} ms`,
           badge: "badge-verified"
         })),
-        ...v45.four_vendor_mxfp4_shortlist.map((r) => ({
+        ...v45.android_live_v4_5.map((r) => ({
           device: r.device,
-          sub: `v4.4 MXFP4 4-Vendor · ${r.silicon}`,
+          sub: "v4.5-awq-rco-mxfp4-frontier (183.45 MiB)",
           backend: r.compute_backend,
           suites: `S18 ${r.suite18_hits}/${r.suite18_total} · S17 ${r.suite17_hits}/${r.suite17_total}`,
           tps: `${r.peak_decode_tok_s} / ${r.mean_decode_tok_s} t/s`,
@@ -1749,10 +1751,10 @@
       `).join("");
     }
 
-    // 13 Live SHA-256 probe_v2 receipts with interactive platform filter
+    // Live SHA-256 probe_v2 receipts with interactive platform filter
     if (probes && probes.receipts) {
       const PFILTERS = [
-        { id: "all", label: "All 13", fn: () => true },
+        { id: "all", label: `All ${probes.total_receipts}`, fn: () => true },
         { id: "android", label: "Android", fn: (r) => r.platform === "android" },
         { id: "ios", label: "iOS / iPadOS", fn: (r) => r.platform === "ios" || r.platform === "ipados" },
         { id: "macos", label: "macOS", fn: (r) => r.platform === "macos" }
@@ -1818,12 +1820,19 @@
     const t4bEl = qs("#track4b-summary-body");
     if (t4bEl && coder && wasmRt && !t4bEl.dataset.built) {
       t4bEl.dataset.built = "1";
+      const bs6 = wasmRt.live_browserstack_6browser_matrix;
+      const gsq = coder.live_gsq_liquid_lfm3_benchmark;
       t4bEl.innerHTML = `
         <div class="kv-list">
           <div class="kv-item">
-            <div class="k">Track 4A · crates/selfware-web (WASM32 + SIMD128 + WebGPU)</div>
-            <div class="v" style="font-size:12.5px"><code>${esc(wasmRt.wasm_gzip_kib)} KiB</code> gzipped (<code>${esc(wasmRt.wasm_raw_kib)} KiB</code> raw) · <strong>${esc(wasmRt.wgsl_kernel_count)}</strong> dual-path WGSL kernels · <code>&lt;= ${esc(wasmRt.split_soa_policy.max_safe_binding_mib)} MiB</code> Split-SOA cap (Pixel 10 &amp; Tab S9 <code>128 MiB</code> safe) · FIPS 203/204 + <code>GF(256)</code> Shamir · <code>${esc(wasmRt.new_external_crates)}</code> new crates.</div>
+            <div class="k">Track 4A · crates/selfware-web (WASM32 + SIMD128 + WebGPU${bs6 ? ` · ${esc(bs6.browsers_passed)}/${esc(bs6.browsers_tested)} Live Browsers` : ""})</div>
+            <div class="v" style="font-size:12.5px"><code>${esc(wasmRt.wasm_gzip_kib)} KiB</code> gzipped (<code>${esc(wasmRt.wasm_raw_kib)} KiB</code> raw) · <strong>${esc(wasmRt.wgsl_kernel_count)}</strong> dual-path WGSL kernels · <code>&lt;= ${esc(wasmRt.split_soa_policy.max_safe_binding_mib)} MiB</code> Split-SOA cap (Pixel 10 &amp; Tab S9 <code>128 MiB</code> verified live) · ${bs6 ? `<strong>${esc(bs6.webgpu_mxfp4_compute_verified)}/5</strong> GPU browsers ran live WGSL <code>matvec_mxfp4</code> + Win11 <code>SIMD128</code> fallback · ` : ""}<code>COOP/COEP</code> ready (<code>_headers</code>, <code>vercel.json</code>) · FIPS 203/204 + <code>GF(256)</code> Shamir · <code>0 B</code> post-load egress.</div>
           </div>
+          ${gsq ? `
+          <div class="kv-item">
+            <div class="k">Live GSQ Liquid Neural Coder · ${esc(gsq.artifact)} (${esc(gsq.size_mib)} MiB · ${esc(gsq.kv_precision)})</div>
+            <div class="v" style="font-size:12.5px"><strong>${esc(gsq.avg_decode_tps)} tok/s</strong> avg (<code>${esc(gsq.peak_decode_tps)} tok/s</code> peak) · <strong>${esc(gsq.peak_rss_mb)} MiB</strong> peak RSS · <code>rustc --test</code> <strong>${esc(gsq.rustc_compiled_and_tests_passed)}</strong> · SWL bundles <strong>${esc(gsq.swl_validated)}</strong> · Safety/LAN policy <strong>${esc(gsq.policy_safety_passed)}</strong> · <strong>${esc(gsq.ml_dsa_65_signed_commits)}</strong> FIPS 204 <code>ML-DSA-65</code> signed commits · <code>${esc(gsq.cloud_egress_bytes)} B</code> egress.</div>
+          </div>` : ""}
           <div class="kv-item">
             <div class="k">Track 4B · delegate_coder 4-Pillar Execution-Verified Corpus (${esc(coder.dataset_totals.train_rows.toLocaleString())} train / ${esc(coder.dataset_totals.held_out_ood_rows)} OOD)</div>
             <div class="v">

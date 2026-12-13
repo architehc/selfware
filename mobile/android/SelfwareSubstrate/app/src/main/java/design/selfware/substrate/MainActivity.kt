@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.os.PowerManager
@@ -101,6 +103,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import design.selfware.substrate.bridge.AndroidLocalVisionFastOcr
+import design.selfware.substrate.bridge.AndroidOfflineSpeechRecognizer
 import design.selfware.substrate.bridge.BiometricApprovalProofModel
 import design.selfware.substrate.bridge.ChainRollbackState
 import design.selfware.substrate.bridge.ChainedVoiceDispatchResult
@@ -111,6 +115,7 @@ import design.selfware.substrate.bridge.InterfaceToggleEntry
 import design.selfware.substrate.bridge.ClarificationOptionModel
 import design.selfware.substrate.bridge.ClarificationPromptModel
 import design.selfware.substrate.bridge.KvPrecision
+import design.selfware.substrate.bridge.LocalVisionFastOcrReport
 import design.selfware.substrate.bridge.LoadedModelsReport
 import design.selfware.substrate.bridge.MascotExpressionState
 import design.selfware.substrate.bridge.MascotScreenContext
@@ -119,6 +124,7 @@ import design.selfware.substrate.bridge.MicroAppBundle
 import design.selfware.substrate.bridge.MobileLifecycleEvent
 import design.selfware.substrate.bridge.MobileThermalLevel
 import design.selfware.substrate.bridge.ModelCompatibilityReport
+import design.selfware.substrate.bridge.OfflineSpeechState
 import design.selfware.substrate.bridge.PersonaCopyContext
 import design.selfware.substrate.bridge.PersonaCopyOutput
 import design.selfware.substrate.bridge.PersonaId
@@ -133,6 +139,7 @@ import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
 import design.selfware.substrate.bridge.VaultSecurityPayload
 import design.selfware.substrate.bridge.ViewportClass
+import design.selfware.substrate.bridge.VisionContextDigest
 import design.selfware.substrate.bridge.VoiceClarificationPayload
 import design.selfware.substrate.peripherals.AndroidPeripheralBridge
 import design.selfware.substrate.ui.AmbientCurveBackdrop
@@ -195,6 +202,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private lateinit var keystoreManager: StrongBoxKeystoreManager
     private lateinit var biometricGateManager: AndroidBiometricGateManager
     private lateinit var voiceGuide: VoiceGuideManager
+    private lateinit var offlineSpeechRecognizer: AndroidOfflineSpeechRecognizer
     private var powerManager: PowerManager? = null
     private var client by mutableStateOf<SelfwareSubstrateClient?>(null)
 
@@ -246,10 +254,15 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private var activeVaultSecurityPayload by mutableStateOf<VaultSecurityPayload?>(null)
     private var showPqWalletSheet by mutableStateOf(false)
     private var lastVoiceTranscript by mutableStateOf<String?>(null)
+    private var offlineDictationActive by mutableStateOf(false)
+    private var offlineDictationStatus by mutableStateOf<String?>(null)
+    private var pendingVisionDigest by mutableStateOf<VisionContextDigest?>(null)
+    private var lastVisionAnalysis by mutableStateOf<LocalVisionFastOcrReport?>(null)
     private var heroHasInteracted by mutableStateOf(false)
     private var heroIdleMillis by mutableStateOf(0L)
 
     private var pendingVoiceSeedPrompt: String? = null
+    private var pendingOfflineDictationAfterPermission: Boolean = false
     private var kvReuseRelaxJob: Job? = null
 
     private val isThermalThrottled: Boolean
@@ -266,6 +279,18 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     ) { granted ->
         val seed = pendingVoiceSeedPrompt
         pendingVoiceSeedPrompt = null
+        val forOfflineDictation = pendingOfflineDictationAfterPermission
+        pendingOfflineDictationAfterPermission = false
+        if (forOfflineDictation) {
+            if (granted) {
+                startOfflineVoiceDictation()
+            } else {
+                offlineDictationActive = false
+                offlineDictationStatus = AndroidOfflineSpeechRecognizer.MIC_PERMISSION_REQUIRED_MESSAGE
+                statusMessage = AndroidOfflineSpeechRecognizer.MIC_PERMISSION_REQUIRED_MESSAGE
+            }
+            return@registerForActivityResult
+        }
         if (granted) {
             voiceGuide.startListening(seedPrompt = seed)
         } else {
@@ -300,6 +325,44 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         voiceGuide = VoiceGuideManager(this) { transcript ->
             handleInstruction(transcript)
         }
+
+        offlineSpeechRecognizer = AndroidOfflineSpeechRecognizer(
+            context = this,
+            onPartialTranscript = { partial ->
+                typedInstruction = partial
+                offlineDictationStatus = "On-device offline STT (0 B egress): $partial"
+            },
+            onFinalTranscript = { transcript ->
+                offlineDictationActive = false
+                typedInstruction = transcript
+                offlineDictationStatus = "Transcribed offline (0 B egress)"
+                handleInstruction(transcript)
+            },
+            onStateChanged = { nextState ->
+                when (nextState) {
+                    is OfflineSpeechState.Listening -> {
+                        offlineDictationActive = true
+                        offlineDictationStatus = nextState.partialTranscript.ifBlank {
+                            "Listening strictly on-device (0 B egress)..."
+                        }
+                    }
+                    is OfflineSpeechState.BlockedOfflineUnavailable -> {
+                        offlineDictationActive = false
+                        offlineDictationStatus = nextState.reason
+                        statusMessage = nextState.reason
+                    }
+                    is OfflineSpeechState.Error -> {
+                        offlineDictationActive = false
+                        offlineDictationStatus = nextState.message
+                        statusMessage = nextState.message
+                    }
+                    OfflineSpeechState.Idle,
+                    is OfflineSpeechState.FinalResult -> {
+                        offlineDictationActive = false
+                    }
+                }
+            }
+        )
 
         powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
         powerManager?.let { pm ->
@@ -450,6 +513,8 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     override fun onStop() {
         super.onStop()
         voiceGuide.cancel()
+        offlineSpeechRecognizer.cancel()
+        offlineDictationActive = false
         client?.onLifecycleEvent(MobileLifecycleEvent.BACKGROUND, thermalLevel)
         clearBurnableConfidantUiStateIfActive()
     }
@@ -467,6 +532,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     override fun onDestroy() {
         kvReuseRelaxJob?.cancel()
         powerManager?.removeThermalStatusListener(thermalListener)
+        offlineSpeechRecognizer.destroy()
         voiceGuide.shutdown()
         client?.close()
         client = null
@@ -972,15 +1038,97 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                 accentColor = accentColor,
                                 examplePrompts = VOICE_EXAMPLE_CHIPS,
                                 voiceStatusBanner = {
-                                    VoiceStateBanner(
-                                        voiceState = voiceState,
-                                        captureMode = captureMode,
-                                        accentColor = accentColor,
-                                        audioBands = audioBands,
-                                        isLocalPcmOnly = isLocalPcmOnly,
-                                        localPcmStatusHint = localPcmStatusHint,
-                                        calmMode = calmMode
-                                    )
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        VoiceStateBanner(
+                                            voiceState = voiceState,
+                                            captureMode = captureMode,
+                                            accentColor = accentColor,
+                                            audioBands = audioBands,
+                                            isLocalPcmOnly = isLocalPcmOnly,
+                                            localPcmStatusHint = localPcmStatusHint,
+                                            calmMode = calmMode
+                                        )
+                                        FlowRow(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            FilterChip(
+                                                selected = offlineDictationActive,
+                                                onClick = { toggleOfflineVoiceDictation() },
+                                                label = {
+                                                    Text(
+                                                        text = if (offlineDictationActive) {
+                                                            "Stop Offline STT"
+                                                        } else {
+                                                            "Offline Dictation (0 B)"
+                                                        },
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 11.sp
+                                                    )
+                                                },
+                                                modifier = Modifier.testTag("morph_offline_stt_toggle")
+                                            )
+                                            FilterChip(
+                                                selected = pendingVisionDigest != null,
+                                                onClick = {
+                                                    if (pendingVisionDigest != null) {
+                                                        pendingVisionDigest = null
+                                                        lastVisionAnalysis = null
+                                                    } else {
+                                                        captureLocalScreenVisionDigest()
+                                                    }
+                                                },
+                                                label = {
+                                                    Text(
+                                                        text = if (pendingVisionDigest != null) {
+                                                            "Vision OCR Attached ×"
+                                                        } else {
+                                                            "Local Vision OCR (0 B)"
+                                                        },
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 11.sp
+                                                    )
+                                                },
+                                                modifier = Modifier.testTag("morph_local_vision_attach")
+                                            )
+                                        }
+                                        offlineDictationStatus?.let { sttNote ->
+                                            Text(
+                                                text = sttNote,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 11.sp,
+                                                color = if (sttNote.contains("blocked", ignoreCase = true)) {
+                                                    HonestStatusLevel.BLOCKED.textColor()
+                                                } else {
+                                                    SelfwareColors.TextSecondary
+                                                },
+                                                modifier = Modifier.testTag("morph_offline_stt_status")
+                                            )
+                                        }
+                                        pendingVisionDigest?.let { vis ->
+                                            val report = lastVisionAnalysis
+                                            val warn = if (report?.injectionDetected == true) {
+                                                " · QUARANTINED INJECTION"
+                                            } else {
+                                                ""
+                                            }
+                                            Text(
+                                                text = "vis[${vis.source} · untrusted_ocr=${vis.untrustedOcr}$warn · 0 B]: ${vis.summary}",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.sp,
+                                                color = if (report?.injectionDetected == true) {
+                                                    HonestStatusLevel.BLOCKED.textColor()
+                                                } else {
+                                                    HonestStatusLevel.INFO.textColor()
+                                                },
+                                                modifier = Modifier.testTag("morph_local_vision_status")
+                                            )
+                                        }
+                                    }
                                 },
                                 quickChipsBar = if (isListening) {
                                     { QuickVoiceMorphChipBar() }
@@ -1753,6 +1901,85 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
     }
 
+    private fun toggleOfflineVoiceDictation() {
+        if (offlineDictationActive) {
+            offlineSpeechRecognizer.stopListening()
+            offlineDictationActive = false
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            startOfflineVoiceDictation()
+        } else {
+            pendingOfflineDictationAfterPermission = true
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun startOfflineVoiceDictation() {
+        val started = offlineSpeechRecognizer.startListening()
+        if (!started) {
+            offlineDictationActive = false
+            val blocked = (offlineSpeechRecognizer.state.value as? OfflineSpeechState.BlockedOfflineUnavailable)?.reason
+                ?: AndroidOfflineSpeechRecognizer.OFFLINE_SPEECH_UNAVAILABLE_MESSAGE
+            offlineDictationStatus = blocked
+            statusMessage = blocked
+        }
+    }
+
+    internal fun attachLocalVisionBitmap(
+        bitmap: Bitmap,
+        captureKind: String = "screenshot_ui",
+        extractedOcrText: String? = null
+    ): LocalVisionFastOcrReport {
+        val report = AndroidLocalVisionFastOcr.analyzeBitmap(
+            bitmap = bitmap,
+            captureKind = captureKind,
+            extractedOcrText = extractedOcrText
+        )
+        lastVisionAnalysis = report
+        pendingVisionDigest = report.digest
+        statusMessage = if (report.injectionDetected) {
+            "Local Vision OCR flagged untrusted injection pattern; quarantined in <UNTRUSTED_VISION_OCR> (0 B cloud)."
+        } else {
+            "Attached local Vision fast_ocr_layout digest (${report.metrics.widthPx}x${report.metrics.heightPx}, contrast=${String.format(Locale.US, "%.1f", report.metrics.contrastRatio)}, overflow=${report.metrics.overflowEdge}, 0 B cloud)."
+        }
+        return report
+    }
+
+    internal fun attachLocalVisionDigest(digest: VisionContextDigest?) {
+        pendingVisionDigest = digest
+        if (digest == null) {
+            lastVisionAnalysis = null
+        }
+    }
+
+    private fun captureLocalScreenVisionDigest() {
+        val rootView = window?.decorView?.rootView ?: return
+        val w = rootView.width
+        val h = rootView.height
+        if (w <= 0 || h <= 0) {
+            statusMessage = "Local Vision OCR skipped: window surface not yet laid out (0 B cloud)."
+            return
+        }
+        var bitmap: Bitmap? = null
+        try {
+            val scale = minOf(1f, 360f / maxOf(w, h).toFloat())
+            val bw = (w * scale).toInt().coerceAtLeast(1)
+            val bh = (h * scale).toInt().coerceAtLeast(1)
+            bitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+            val canvas = AndroidCanvas(bitmap)
+            canvas.scale(scale, scale)
+            rootView.draw(canvas)
+            attachLocalVisionBitmap(bitmap = bitmap, captureKind = "screenshot_ui")
+        } catch (err: Throwable) {
+            statusMessage = "Local Vision OCR capture unavailable: ${err.message ?: err.javaClass.simpleName} (0 B cloud)."
+        } finally {
+            bitmap?.recycle()
+        }
+    }
+
     private fun initializeClient(mode: PrivacyMode) {
         airGapHardLock = (mode == PrivacyMode.SOVEREIGN_DEVICE_ONLY)
         sovereignLanPairingEnabled = (mode == PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING)
@@ -2386,7 +2613,10 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         }
     }
 
-    private fun handleInstruction(instruction: String) {
+    private fun handleInstruction(
+        instruction: String,
+        visionDigestOverride: VisionContextDigest? = null
+    ) {
         val trimmed = instruction.trim()
         if (trimmed.isEmpty()) return
         val activeClient = client ?: run {
@@ -2417,6 +2647,11 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         val currentAppId = activeApp?.appId
         val currentWsId = activeWorkspaceId
         val uxContextJson = buildUxContextJson()
+        val resolvedVisionDigest = visionDigestOverride ?: pendingVisionDigest
+        val visionDigestJson = resolvedVisionDigest?.toJsonString()
+        if (visionDigestOverride == null && pendingVisionDigest != null) {
+            pendingVisionDigest = null
+        }
         val wasPendingReinit = healthWipePendingReinit
 
         lifecycleScope.launch(Dispatchers.IO) {
@@ -2428,7 +2663,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     activeAppId = currentAppId,
                     activeWorkspaceId = currentWsId,
                     uxContextJson = uxContextJson,
-                    visionDigestJson = null
+                    visionDigestJson = visionDigestJson
                 ) { token ->
                     acc.append(token)
                     val snapshot = acc.toString()

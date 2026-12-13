@@ -88,11 +88,11 @@ pub use default_app_scaffolds::{
     EvolutionPillar, QuickCardSpec, PATHWAY_CARD_ID_PREFIX,
 };
 pub use delegate_coder::{
-    check_denied_path, execute_delegate_coder, verify_mobile_ui_static, verify_rust_syntax_static,
-    verify_swl_bundle_static, CoderResidencyMode, DelegateCoderReceipt, DelegateCoderRequest,
-    DelegateCoderTarget, DelegatePatchProposal, DelegateResidencyInput, DelegateStaticCheckResult,
-    DelegateVerifyCmd, DENIED_PATHS, VERIFICATION_SCOPE_ON_DEVICE_STATIC,
-    VERIFICATION_SCOPE_PAIRED_LAN,
+    build_lfm3_coder_prompt, check_denied_path, execute_delegate_coder, parse_lfm3_patch_proposal,
+    verify_mobile_ui_static, verify_rust_syntax_static, verify_swl_bundle_static,
+    CoderResidencyMode, DelegateCoderReceipt, DelegateCoderRequest, DelegateCoderTarget,
+    DelegatePatchProposal, DelegateResidencyInput, DelegateStaticCheckResult, DelegateVerifyCmd,
+    DENIED_PATHS, VERIFICATION_SCOPE_ON_DEVICE_STATIC, VERIFICATION_SCOPE_PAIRED_LAN,
 };
 pub use device_probe::{
     build_canonical_wire_header, build_effective_peripheral_inventory, compute_probe_sha256,
@@ -176,11 +176,12 @@ pub use model_compatibility::{
 };
 pub use neural::{
     neural_runtime_status_json, InferenceMode, LoadedModelsReport, MobileNeuralRuntime,
-    NeuralBuildOutcome, NeuralError, NeuralLifecycleReport, NeuralRouteOutcome, NeuralTelemetry,
-    ResidencyPolicy, Track4bResidencyDecision, Track4bResidencyTier, BUILDER_1GB_GGUF_FILENAME,
-    BUILDER_SLQ_GGUF_FILENAME, ROUTER_BUNDLED_GGUF_FILENAME, ROUTER_GGUF_FILENAME,
-    ROUTER_ONNX_GQA_FILENAME, TRACK4B_DUAL_RESIDENT_MIN_RAM_MB, TRACK4B_MIN_UNPLUGGED_BATTERY_PCT,
-    TRACK4B_SLQ_MIN_RAM_MB, TRACK4B_SWAP_MIN_RAM_MB,
+    NeuralBuildOutcome, NeuralCodePatchOutput, NeuralError, NeuralLifecycleReport,
+    NeuralRouteOutcome, NeuralTelemetry, ResidencyPolicy, Track4bResidencyDecision,
+    Track4bResidencyTier, BUILDER_1GB_GGUF_FILENAME, BUILDER_SLQ_GGUF_FILENAME,
+    ROUTER_BUNDLED_GGUF_FILENAME, ROUTER_GGUF_FILENAME, ROUTER_ONNX_GQA_FILENAME,
+    TRACK4B_DUAL_RESIDENT_MIN_RAM_MB, TRACK4B_MIN_UNPLUGGED_BATTERY_PCT, TRACK4B_SLQ_MIN_RAM_MB,
+    TRACK4B_SWAP_MIN_RAM_MB,
 };
 pub use peripherals::{
     classify_usb_device, decode_ble_battery_2a19, decode_ble_characteristic_json,
@@ -5398,7 +5399,7 @@ mod tests {
     #[test]
     fn onnx_gqa_and_bundled_functiongemma_verification_and_symlink_rejection() {
         assert_eq!(PINNED_FUNCTIONGEMMA_ONNX_GQA_QUARTET.len(), 4);
-        assert_eq!(PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS.len(), 10);
+        assert_eq!(PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS.len(), 12);
         let fg_spec = find_pinned_model("functiongemma-270m-it").unwrap();
         assert_eq!(fg_spec.kv_precision, "Q8_0");
 

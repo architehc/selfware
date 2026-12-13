@@ -40,6 +40,7 @@ let macRustLinkerSettings: [LinkerSetting] = linkedRustLibDir.map { rustLibDir i
         .linkedFramework("Foundation", .when(platforms: [.macOS])),
         .linkedFramework("Security", .when(platforms: [.macOS])),
         .linkedFramework("Speech", .when(platforms: [.macOS])),
+        .linkedFramework("Vision", .when(platforms: [.macOS])),
         .linkedFramework("AVFoundation", .when(platforms: [.macOS])),
         .linkedFramework("AppKit", .when(platforms: [.macOS])),
     ]
@@ -86,6 +87,7 @@ var targets: [Target] = [
         linkerSettings: [
             .linkedFramework("SwiftUI"),
             .linkedFramework("Speech"),
+            .linkedFramework("Vision"),
             .linkedFramework("AVFoundation"),
             .linkedFramework("CryptoKit"),
             .linkedFramework("Metal"),

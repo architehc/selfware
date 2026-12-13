@@ -102,6 +102,7 @@ public struct ClarificationSheetView: View {
     public let payload: VoiceClarificationPayload
     public let accentColor: Color
     public let biometricService: any BiometricAuthenticating
+    public let scrollable: Bool
     public let onSelectOption: (String, BiometricApprovalProofModel?) -> Void
     public let onCancel: () -> Void
 
@@ -115,12 +116,14 @@ public struct ClarificationSheetView: View {
         payload: VoiceClarificationPayload,
         accentColor: Color = SelfwarePalette.chromeAccent,
         biometricService: any BiometricAuthenticating = AppleBiometricGateService(),
+        scrollable: Bool = true,
         onSelectOption: @escaping (String, BiometricApprovalProofModel?) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.payload = payload
         self.accentColor = accentColor
         self.biometricService = biometricService
+        self.scrollable = scrollable
         self.onSelectOption = onSelectOption
         self.onCancel = onCancel
         self._selectedCriticalOption = State(initialValue: payload.options.first)
@@ -142,33 +145,43 @@ public struct ClarificationSheetView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                headerRow
-
-                Text(payload.question)
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(SelfwarePalette.textPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("v44_clarify_question")
-
-                if payload.pendingTool != nil || payload.pendingTarget != nil || payload.isBiometricGated {
-                    contextSummaryCard
+        Group {
+            if scrollable {
+                ScrollView {
+                    sheetContentStack
                 }
-
-                if payload.isBiometricGated {
-                    criticalBiometricSection
-                } else {
-                    standardOptionPillsSection
-                }
+            } else {
+                sheetContentStack
             }
-            .padding(18)
         }
         .background(SelfwarePalette.panel.ignoresSafeArea())
         .interactiveDismissDisabled(payload.isBiometricGated || !payload.dismissible)
         .accessibilityIdentifier(
             payload.isBiometricGated ? "v44_biometric_clarification_sheet" : "v44_clarification_sheet"
         )
+    }
+
+    private var sheetContentStack: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            headerRow
+
+            Text(payload.question)
+                .font(.headline.weight(.semibold))
+                .foregroundStyle(SelfwarePalette.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("v44_clarify_question")
+
+            if payload.pendingTool != nil || payload.pendingTarget != nil || payload.isBiometricGated {
+                contextSummaryCard
+            }
+
+            if payload.isBiometricGated {
+                criticalBiometricSection
+            } else {
+                standardOptionPillsSection
+            }
+        }
+        .padding(18)
     }
 
     // MARK: - Header

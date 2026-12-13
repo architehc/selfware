@@ -1737,6 +1737,24 @@ QUERY_VAULT_BANK: dict[str, list[dict[str, Any]]] = {
             "args": {"op": "sum", "app_ids": "travel_offline_kit,freelance_time_invoice", "field": "amount", "window": "30d", "currency": "EUR", "group_by": "app"},
         },
         {
+            "cat": "v45_query_cross_sum", "lang": "en", "app": None, "lock": False,
+            "pref": "metric,EUR,dark,en",
+            "user_text": "Sum my EUR costs across Travel Kit and Subscription Audit over the past 30 days locally",
+            "args": {"op": "sum", "app_ids": "travel_offline_kit,subscription_renewal_audit", "field": "amount", "window": "30d", "currency": "EUR", "group_by": "app"},
+        },
+        {
+            "cat": "v45_query_cross_sum", "lang": "en", "app": None, "lock": False,
+            "pref": "metric,USD,dark,en",
+            "user_text": "Combine my USD spending from Freelance Invoice and Vehicle Maintenance over the last 30 days",
+            "args": {"op": "sum", "app_ids": "freelance_time_invoice,vehicle_maintenance_log", "field": "amount", "window": "30d", "currency": "USD", "group_by": "app"},
+        },
+        {
+            "cat": "v45_query_cross_sum", "lang": "en", "app": None, "lock": False,
+            "pref": "metric,GBP,dark,en",
+            "user_text": "Calculate combined GBP expenses in Travel Kit and Freelance Invoice for this month offline",
+            "args": {"op": "sum", "app_ids": "travel_offline_kit,freelance_time_invoice", "field": "amount", "window": "this_month", "currency": "GBP", "group_by": "app"},
+        },
+        {
             "cat": "v45_query_cross_sum", "lang": "en", "app": "subscription_renewal_audit", "lock": False,
             "pref": "metric,USD,dark,en",
             "user_text": "Sum all recurring USD subscription charges in subscription_renewal_audit for this month",
@@ -1899,6 +1917,21 @@ LOCAL_TRIGGER_BANK: dict[str, list[dict[str, Any]]] = {
             "cat": "v45_trigger_baro", "lang": "en", "app": "migraine_baro_log", "lock": True, "needs_baro": True,
             "user_text": "Launch migraine_baro_log offline if atmospheric pressure drops 4 hPa within 2 hours, 30m cooldown",
             "args": {"op": "create", "trigger_id": "migraine_baro_drop4", "target_app_id": "migraine_baro_log", "target_action_id": "open_app", "kind": "barometric_delta", "threshold": -4.0, "window_minutes": 120, "cooldown_seconds": 1800, "label": "Barometric drop -4 hPa in 2h"},
+        },
+        {
+            "cat": "v45_trigger_baro", "lang": "en", "app": "migraine_baro_log", "lock": True, "needs_baro": True,
+            "user_text": "Trigger Migraine Baro Log offline when air pressure falls by 6 hPa in 3 hours with 1 hour cooldown",
+            "args": {"op": "create", "trigger_id": "migraine_baro_drop6", "target_app_id": "migraine_baro_log", "target_action_id": "open_app", "kind": "barometric_delta", "threshold": -6.0, "window_minutes": 180, "cooldown_seconds": 3600, "label": "Barometric drop -6 hPa in 3h"},
+        },
+        {
+            "cat": "v45_trigger_baro", "lang": "en", "app": "migraine_baro_log", "lock": True, "needs_baro": True,
+            "user_text": "Notify me locally via Migraine Baro Log if barometric pressure drops 3 hPa over 90 minutes, 45m cooldown",
+            "args": {"op": "create", "trigger_id": "migraine_baro_drop3", "target_app_id": "migraine_baro_log", "target_action_id": "notify_local", "kind": "barometric_delta", "threshold": -3.0, "window_minutes": 90, "cooldown_seconds": 2700, "label": "Barometric drop -3 hPa in 90m"},
+        },
+        {
+            "cat": "v45_trigger_baro", "lang": "en", "app": "default_field_instrument", "lock": False, "needs_baro": True,
+            "user_text": "Open default_field_instrument locally whenever barometric pressure drops 5 hPa within 4 hours, 2h cooldown",
+            "args": {"op": "create", "trigger_id": "storm_baro_drop5", "target_app_id": "default_field_instrument", "target_action_id": "open_app", "kind": "barometric_delta", "threshold": -5.0, "window_minutes": 240, "cooldown_seconds": 7200, "label": "Storm barometric drop -5 hPa in 4h"},
         },
         {
             "cat": "v45_trigger_ble", "lang": "en", "app": "hypertension_bp_monitor", "lock": True, "needs_baro": False,
@@ -2371,6 +2404,12 @@ LOCAL_PREFS_BANK: dict[str, list[dict[str, Any]]] = {
         # Multilingual ES / DE / FR / CS / JA
         {"cat": "v45_multi_prefs", "lang": "es", "pref": "metric,USD,dark,es", "user_text": "Cambia mi moneda predeterminada local a EUR en preferencias", "args": {"op": "set", "key": "currency", "value": "EUR"}},
         {"cat": "v45_multi_prefs", "lang": "de", "pref": "metric,EUR,light,de", "user_text": "Zeige alle gespeicherten lokalen Einstellungen an", "args": {"op": "list", "key": "all"}},
+        {"cat": "v45_multi_prefs", "lang": "de", "pref": "metric,USD,dark,de", "user_text": "Setze meine lokalen Ruhezeiten auf 23:00-07:00", "args": {"op": "set", "key": "quiet_hours", "value": "23:00-07:00"}},
+        {"cat": "v45_multi_prefs", "lang": "de", "pref": "metric,EUR,dark,de", "user_text": "Stelle meine Standardwährung in den lokalen Einstellungen auf CHF ein", "args": {"op": "set", "key": "currency", "value": "CHF"}},
+        {"cat": "v45_multi_prefs", "lang": "de", "pref": "imperial,USD,light,de", "user_text": "Ändere meine lokalen Einheiten auf metric", "args": {"op": "set", "key": "units", "value": "metric"}},
+        {"cat": "v45_multi_prefs", "lang": "de", "pref": "metric,EUR,light,de", "user_text": "Stelle das lokale Farbschema in meinen Einstellungen auf dark ein", "args": {"op": "set", "key": "theme", "value": "dark"}},
+        {"cat": "v45_multi_prefs", "lang": "es", "pref": "metric,EUR,dark,es", "user_text": "Configura mis horas de silencio locales de 22:00-06:00", "args": {"op": "set", "key": "quiet_hours", "value": "22:00-06:00"}},
+        {"cat": "v45_multi_prefs", "lang": "cs", "pref": "metric,CZK,dark,cs", "user_text": "Nastav tichý režim quiet_hours na 22:00-06:30 v lokálním nastavení", "args": {"op": "set", "key": "quiet_hours", "value": "22:00-06:30"}},
         {"cat": "v45_multi_prefs", "lang": "fr", "pref": "metric,EUR,light,fr", "user_text": "Définis mon thème local par défaut sur dark", "args": {"op": "set", "key": "theme", "value": "dark"}},
         {"cat": "v45_multi_prefs", "lang": "cs", "pref": "metric,EUR,dark,cs", "user_text": "Nastav moji výchozí lokální měnu na CZK", "args": {"op": "set", "key": "currency", "value": "CZK"}},
         {"cat": "v45_multi_prefs", "lang": "ja", "pref": "metric,USD,dark,ja", "user_text": "ローカル設定の通貨を JPY に変更して", "args": {"op": "set", "key": "currency", "value": "JPY"}},
@@ -3798,6 +3837,31 @@ def generate_v4_5_frontier_rows(seed: int = 20261212) -> dict[str, list[dict[str
                 expected_tool="self_heal_harness", expected_args=args,
                 user_text=ut, completion=format_fg_call("self_heal_harness", args),
                 sys_tag=f"bat80,therm0,ram{dg.ram_ceiling_mb}",
+            ))
+
+    # Boosted `vis=code_error` -> `workspace_code_file{op:"read_file"}` reinforcement (disjoint from Bench-48!)
+    code_err_vis_packs = [
+        ("ws_budget_cli", "src/parser.rs", 22, "expected_token", "Open the failing Rust file from this compiler error screenshot to check line 22"),
+        ("ws_vault_tools", "src/crypto.rs", 41, "mismatched_types", "Inspect the source file shown in this compiler diagnostic screenshot around line 41"),
+        ("ws_sensor_kit", "src/ble.rs", 19, "unresolved_import", "Read the Rust file flagged by this build error screenshot so I can review line 19"),
+        ("ws_espresso_calc", "src/timer.rs", 8, "unused_mut", "Open src/timer.rs from this build diagnostic screenshot to examine line 8"),
+    ]
+    for dg in ALL_10_DEVICE_GROUPS:
+        gid = dg.group_id
+        vp = "tablet_split" if dg.form_factor in ("tablet", "foldable") else "compact"
+        for ws_id, rel_p, line_no, err_tag, ut in code_err_vis_packs:
+            args = {"op": "read_file", "workspace_id": ws_id, "rel_path": rel_p}
+            splits["train"].append(make_v4_5_row(
+                split="train",
+                group_id=gid,
+                category="v45_vis_code_error_read",
+                expected_tool="workspace_code_file",
+                expected_args=args,
+                user_text=ut,
+                completion=format_fg_call("workspace_code_file", args),
+                active_ws=ws_id,
+                ux=f"{vp},dark,editor,err=1",
+                vis=f"code_error:file={rel_p},line={line_no},err={err_tag}",
             ))
 
     for sp in ("train", "val", "ood"):
