@@ -14,6 +14,7 @@ public struct ChainExecutionTimelineCard: View {
     public let onAtomicRollback: (ChainedVoiceDispatchResult) -> Void
     public let onDismiss: () -> Void
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var isExpanded: Bool = true
 
     public init(
@@ -94,17 +95,18 @@ public struct ChainExecutionTimelineCard: View {
     // MARK: - Header Row
 
     private var headerRow: some View {
-        HStack(spacing: 6) {
-            HonestStatusBadge(headerBadge.label, level: headerBadge.level)
-                .accessibilityIdentifier("chain_status_badge")
+        HStack(alignment: .center, spacing: 6) {
+            V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 4) {
+                HonestStatusBadge(headerBadge.label, level: headerBadge.level)
+                    .accessibilityIdentifier("chain_status_badge")
 
-            HonestStatusBadge(
-                "\(chain.cloudEgressBytes) B CLOUD",
-                level: chain.cloudEgressBytes == 0 ? .verified : .blocked
-            )
-            .accessibilityIdentifier("chain_egress_badge")
-
-            Spacer(minLength: 4)
+                HonestStatusBadge(
+                    "\(chain.cloudEgressBytes) B CLOUD",
+                    level: chain.cloudEgressBytes == 0 ? .verified : .blocked
+                )
+                .accessibilityIdentifier("chain_egress_badge")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Button {
                 withAnimation(.easeInOut(duration: 0.2)) {
@@ -118,6 +120,7 @@ public struct ChainExecutionTimelineCard: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .reportHigTouchTarget(id: "chain_expand_toggle")
             .accessibilityIdentifier("chain_expand_toggle")
             .accessibilityLabel(isExpanded ? "Collapse chain timeline" : "Expand chain timeline")
 
@@ -129,6 +132,7 @@ public struct ChainExecutionTimelineCard: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .reportHigTouchTarget(id: "chain_dismiss_btn")
             .accessibilityIdentifier("chain_dismiss_btn")
             .accessibilityLabel("Dismiss chain execution summary")
         }
@@ -278,19 +282,37 @@ public struct ChainExecutionTimelineCard: View {
             Button {
                 onAtomicRollback(chain)
             } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.uturn.backward.circle.fill")
-                        .font(.callout.weight(.semibold))
-                    Text(rollbackButtonLabel)
-                        .font(.subheadline.weight(.bold))
-                    Spacer(minLength: 4)
-                    Text("Pre-chain snapshot")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(SelfwarePalette.statusPartialInk.opacity(0.9))
+                Group {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "arrow.uturn.backward.circle.fill")
+                                    .font(.callout.weight(.semibold))
+                                Text(rollbackButtonLabel)
+                                    .font(.subheadline.weight(.bold))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Text("Pre-chain snapshot")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(SelfwarePalette.statusPartialInk.opacity(0.9))
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.uturn.backward.circle.fill")
+                                .font(.callout.weight(.semibold))
+                            Text(rollbackButtonLabel)
+                                .font(.subheadline.weight(.bold))
+                            Spacer(minLength: 4)
+                            Text("Pre-chain snapshot")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(SelfwarePalette.statusPartialInk.opacity(0.9))
+                        }
+                    }
                 }
                 .foregroundStyle(SelfwarePalette.statusPartialInk)
                 .padding(.horizontal, 12)
-                .frame(maxWidth: .infinity, minHeight: 44)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .background(SelfwarePalette.statusPartial.opacity(0.14))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -300,6 +322,7 @@ public struct ChainExecutionTimelineCard: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .reportHigTouchTarget(id: "chain_atomic_rollback_btn")
             .accessibilityIdentifier("chain_atomic_rollback_btn")
             .accessibilityLabel("Atomically roll back chained changes to pre-chain snapshot")
             .accessibilityHint("Restores every workspace and micro-app modified by this chain")

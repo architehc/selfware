@@ -42,10 +42,9 @@ use crate::model_compatibility::{
     NormalizedPlatform,
 };
 use crate::neural::{
-    benchmark_local_model, evaluate_catalog_feasibility, is_runtime_ios_simulator,
-    neural_runtime_status_json, read_host_available_ram_mb, read_process_peak_rss_mb,
-    EnergyThermalSnapshot, InferenceMode, MobileNeuralRuntime, ModelBenchmarkRecord, NeuralError,
-    NeuralRouteOutcome, NeuralTelemetry,
+    evaluate_catalog_feasibility, is_runtime_ios_simulator, neural_runtime_status_json,
+    read_host_available_ram_mb, read_process_peak_rss_mb, EnergyThermalSnapshot, InferenceMode,
+    MobileNeuralRuntime, ModelBenchmarkRecord, NeuralError, NeuralRouteOutcome, NeuralTelemetry,
 };
 use crate::peripherals::{
     decode_ble_characteristic_json, decode_bounded_hex, decode_ndef_message,
@@ -484,6 +483,8 @@ struct BenchmarkModelRequest {
     pre_energy: Option<EnergyThermalSnapshot>,
     #[serde(default)]
     post_energy: Option<EnergyThermalSnapshot>,
+    #[serde(default)]
+    kv_precision: Option<String>,
 }
 
 fn resolve_effective_platform(
@@ -646,7 +647,20 @@ pub unsafe extern "C" fn sw_mobile_benchmark_model_json(
             .filter(|s| !s.trim().is_empty())
             .map(Path::new);
 
-        let record = benchmark_local_model(
+        let kv_override = match req
+            .kv_precision
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_kv) => Some(
+                crate::neural::parse_mobile_kv_precision(raw_kv)
+                    .ok_or_else(|| format!("unsupported kv_precision '{raw_kv}'"))?,
+            ),
+            None => None,
+        };
+
+        let record = crate::neural::benchmark_local_model_with_kv(
             &req.model_id,
             model_path,
             device_model,
@@ -661,6 +675,7 @@ pub unsafe extern "C" fn sw_mobile_benchmark_model_json(
             req.max_tokens.unwrap_or(24),
             pre_energy,
             post_energy,
+            kv_override,
         );
         if let Some(post) = record.post_energy.clone() {
             state.latest_energy_snapshot = Some(post);
@@ -8221,6 +8236,346 @@ fn dispatch_chained_voice_calls(
         "router_telemetry": route_outcome.telemetry,
         "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
     }))
+}
+
+/// Package a local `WorkspaceScm` workspace into a DLP-scrubbed, `DENIED_PATHS`-excluded,
+/// optionally `ML-DSA-65` signed `.zip` archive under `<vault_dir>/exports/` (`0 B` egress).
+///
+/// Request JSON fields:
+/// - `workspace_id` (required)
+/// - `redact_secrets` (optional bool, default `false` — strict fail-closed DLP blocking)
+/// - `sign_ml_dsa_65` (optional bool, default `true`)
+/// - `export_filename` (optional safe basename ending in `.zip`)
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_package_workspace_zip_json(
+    handle: *mut SwMobileHandle,
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let raw = read_c_str(request_json_utf8)?;
+        let req: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid package_workspace_zip request JSON: {e}"))?;
+        let ws_id = req
+            .get("workspace_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing required 'workspace_id'".to_string())?;
+        crate::workspace_scm::validate_workspace_id(ws_id).map_err(|e| e.to_string())?;
+
+        let redact = req
+            .get("redact_secrets")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let sign_pq = req
+            .get("sign_ml_dsa_65")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let options = if redact {
+            crate::workspace_bundle::BundlePackageOptions::with_redaction()
+        } else {
+            crate::workspace_bundle::BundlePackageOptions::strict()
+        };
+
+        let pq_signer = if sign_pq {
+            Some(
+                PqIdentityMaterial::load_or_create_in_vault(&state.vault)
+                    .map_err(|e| e.to_string())?
+                    .0,
+            )
+        } else {
+            None
+        };
+
+        let scm = WorkspaceScm::new(&state.vault);
+        let packaged = crate::workspace_bundle::package_workspace_zip(
+            &scm,
+            ws_id,
+            &options,
+            pq_signer.as_ref(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let default_name = format!("{ws_id}.zip");
+        let filename = req
+            .get("export_filename")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_name);
+        if filename.contains('/')
+            || filename.contains('\\')
+            || filename.contains("..")
+            || !filename.ends_with(".zip")
+        {
+            return Err(format!(
+                "invalid export_filename '{filename}': must be a flat safe .zip basename"
+            ));
+        }
+
+        let exports_dir = state.vault.root_dir().join("exports");
+        std::fs::create_dir_all(&exports_dir)
+            .map_err(|e| format!("failed to prepare exports directory: {e}"))?;
+        let out_path = exports_dir.join(filename);
+        std::fs::write(&out_path, &packaged.zip_bytes)
+            .map_err(|e| format!("failed to write packaged zip '{}': {e}", out_path.display()))?;
+
+        Ok(json!({
+            "ok": true,
+            "export_path": out_path.to_string_lossy(),
+            "virtual_path": format!("/exports/{filename}"),
+            "zip_bytes_len": packaged.zip_bytes.len(),
+            "receipt": packaged.receipt,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Safely inspect a `.zip` workspace archive Central Directory WITHOUT extracting
+/// (enforcing zip-bomb, path-traversal, symlink, and executable-extension blocking plus
+/// optional `SELFWARE_MANIFEST.sig.json` `ML-DSA-65` verification; `0 B` egress).
+///
+/// # Safety
+/// - `zip_path_utf8` must be a valid NUL-terminated UTF-8 file path string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_inspect_workspace_zip_json(
+    zip_path_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw_path = read_c_str(zip_path_utf8)?;
+        if raw_path.trim().is_empty() {
+            return Err("zip_path_utf8 must not be empty".to_string());
+        }
+        let path = Path::new(raw_path);
+        let sym = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("cannot stat zip '{}': {e}", path.display()))?;
+        if !sym.file_type().is_file() {
+            return Err("refusing to inspect symlinked or non-regular zip path".to_string());
+        }
+        if sym.len() > crate::workspace_bundle::MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES {
+            return Err(format!(
+                "zip file exceeds max safe inspection size ({} > {} bytes)",
+                sym.len(),
+                crate::workspace_bundle::MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES
+            ));
+        }
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("failed to read zip '{}': {e}", path.display()))?;
+        let report =
+            crate::workspace_bundle::inspect_workspace_zip(&bytes).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "inspection": report,
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Execute Sovereign VFS safe viewer classification, deterministic BM25 + exact-field
+/// grounded retrieval across the encrypted vault & workspaces, or post-generation
+/// citation/numeric verification (`0 B` egress).
+///
+/// Supported `op` values:
+/// - `"classify_viewer"`: `{ "op": "classify_viewer", "virtual_path": "/vault/docs/a.pdf", "is_symlink": false }`
+/// - `"search_grounded"`: `{ "op": "search_grounded", "query": "...", "top_k": 5, "workspace_ids": [...] }`
+/// - `"verify_answer"`: `{ "op": "verify_answer", "answer_text": "...", "bundle": <GroundedRetrievalBundle> }`
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_vfs_retrieve_and_verify_json(
+    handle: *mut SwMobileHandle,
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let raw = read_c_str(request_json_utf8)?;
+        let req: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid vfs_retrieve_and_verify request JSON: {e}"))?;
+        let op = req
+            .get("op")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        match op {
+            "classify_viewer" => {
+                let vpath = req
+                    .get("virtual_path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing 'virtual_path'".to_string())?;
+                let is_symlink = req
+                    .get("is_symlink")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let untrusted = req
+                    .get("is_untrusted_ingress")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let trust_override = if untrusted {
+                    Some(crate::sovereign_vfs::VfsTrustTier::UntrustedIngress)
+                } else {
+                    None
+                };
+                let decision = crate::sovereign_vfs::evaluate_vfs_file_policy(
+                    vpath,
+                    trust_override,
+                    None,
+                    is_symlink,
+                );
+                Ok(json!({
+                    "ok": true,
+                    "op": op,
+                    "decision": decision,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }))
+            }
+            "search_grounded" => {
+                let query_text = req
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing non-empty 'query'".to_string())?;
+                let top_k = req
+                    .get("top_k")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(1, 25) as usize)
+                    .unwrap_or(5);
+                let mut retriever = crate::sovereign_vfs::GroundedRetriever::new();
+                retriever
+                    .index_encrypted_vault(&state.vault)
+                    .map_err(|e| e.to_string())?;
+                if let Some(ws_arr) = req.get("workspace_ids").and_then(Value::as_array) {
+                    let scm = WorkspaceScm::new(&state.vault);
+                    for ws in ws_arr.iter().filter_map(Value::as_str) {
+                        let _ = retriever.index_workspace_scm(&scm, ws);
+                    }
+                }
+                let q = crate::sovereign_vfs::RetrievalQuery {
+                    query: query_text.to_string(),
+                    top_k,
+                    mount_filter: None,
+                    source_kind_filter: None,
+                    field_filters: std::collections::BTreeMap::new(),
+                    include_untrusted: req
+                        .get("include_untrusted")
+                        .or_else(|| req.get("include_untrusted_ingress"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                };
+                let bundle = retriever.retrieve(&q);
+                Ok(json!({
+                    "ok": true,
+                    "op": op,
+                    "bundle": bundle,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }))
+            }
+            "verify_answer" => {
+                let answer_text = req
+                    .get("answer_text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing 'answer_text'".to_string())?;
+                let bundle_val = req
+                    .get("bundle")
+                    .cloned()
+                    .ok_or_else(|| "missing 'bundle'".to_string())?;
+                let bundle: crate::sovereign_vfs::GroundedRetrievalBundle =
+                    serde_json::from_value(bundle_val)
+                        .map_err(|e| format!("invalid GroundedRetrievalBundle: {e}"))?;
+                let verification =
+                    crate::sovereign_vfs::verify_grounded_answer(answer_text, &bundle);
+                Ok(json!({
+                    "ok": true,
+                    "op": op,
+                    "verification": verification,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }))
+            }
+            other => Err(format!(
+                "unsupported vfs op '{other}': expected classify_viewer | search_grounded | verify_answer"
+            )),
+        }
+    })
+}
+
+/// Audit a declarative `MicroAppBundle` or live rendered viewport geometry snapshot against
+/// WCAG 2.1 AA/AAA contrast, Apple HIG (`>= 44pt`), Material 3 (`>= 48dp`), safe-area insets,
+/// non-overlap, destructive spacing, and text-overflow guidelines (`0 B` egress).
+///
+/// Supported `op` values:
+/// - `"audit_bundle"`: `{ "op": "audit_bundle", "theme": "dark|light|night_recovery|hc_a11y", "bundle": <MicroAppBundle> }`
+/// - `"audit_viewport"`: `{ "op": "audit_viewport", "snapshot": <ViewportLayoutSnapshot> }`
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_audit_layout_guidelines_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        let req: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid audit_layout_guidelines request JSON: {e}"))?;
+        let op = req
+            .get("op")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        match op {
+            "audit_bundle" => {
+                let theme = req.get("theme").and_then(Value::as_str).unwrap_or("dark");
+                let bundle_val = req
+                    .get("bundle")
+                    .cloned()
+                    .ok_or_else(|| "missing 'bundle'".to_string())?;
+                let bundle: crate::micro_app::MicroAppBundle =
+                    serde_json::from_value(bundle_val)
+                        .map_err(|e| format!("invalid MicroAppBundle: {e}"))?;
+                let report =
+                    crate::layout_validator::audit_micro_app_layout_guidelines_for_theme_name(
+                        &bundle, theme,
+                    );
+                Ok(json!({
+                    "ok": true,
+                    "op": op,
+                    "report": report,
+                    "cloud_egress_bytes": 0,
+                }))
+            }
+            "audit_viewport" => {
+                let snap_val = req
+                    .get("snapshot")
+                    .cloned()
+                    .ok_or_else(|| "missing 'snapshot'".to_string())?;
+                let snap: crate::layout_validator::ViewportLayoutSnapshot =
+                    serde_json::from_value(snap_val)
+                        .map_err(|e| format!("invalid ViewportLayoutSnapshot: {e}"))?;
+                let report = crate::layout_validator::audit_rendered_viewport_geometry(&snap);
+                Ok(json!({
+                    "ok": true,
+                    "op": op,
+                    "report": report,
+                    "cloud_egress_bytes": 0,
+                }))
+            }
+            other => Err(format!(
+                "unsupported layout audit op '{other}': expected audit_bundle | audit_viewport"
+            )),
+        }
+    })
 }
 
 fn into_c_json(value: Value) -> *mut c_char {

@@ -5,6 +5,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,6 +63,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -307,49 +309,64 @@ fun PqSovereignWalletScreen(
             .testTag("pq_sovereign_wallet_screen"),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Header Bar
-        Row(
+        // Header Bar: keeps 48.dp close target uncompressed at fontScale = 2.0f
+        val isLargeFont = LocalDensity.current.fontScale >= 1.5f
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "PQ Identity & Wallet",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = SelfwareColors.TextPrimary,
-                    modifier = Modifier.semantics { heading() }
-                )
-                Text(
-                    text = "ML-DSA-65 · ML-KEM-768 · Offline Sovereign",
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    color = SelfwareColors.TextMuted
-                )
-            }
-            HonestStatusBadge(
-                label = "$cloudEgressBytes B CLOUD",
-                level = if (cloudEgressBytes == 0L) HonestStatusLevel.VERIFIED else HonestStatusLevel.BLOCKED,
-                modifier = Modifier.testTag("pq_wallet_egress_badge")
-            )
-            if (onClose != null) {
-                IconButton(
-                    onClick = {
-                        wipeAllSecrets()
-                        onClose()
-                    },
-                    modifier = Modifier
-                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                        .testTag("pq_wallet_close_button")
-                        .semantics { contentDescription = "Close Post-Quantum Wallet" }
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = null,
-                        tint = SelfwareColors.TextSecondary
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "PQ Identity & Wallet",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = SelfwareColors.TextPrimary,
+                        modifier = Modifier.semantics { heading() }
+                    )
+                    Text(
+                        text = "ML-DSA-65 · ML-KEM-768 · Offline Sovereign",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = SelfwareColors.TextMuted
                     )
                 }
+                if (!isLargeFont) {
+                    HonestStatusBadge(
+                        label = "$cloudEgressBytes B CLOUD",
+                        level = if (cloudEgressBytes == 0L) HonestStatusLevel.VERIFIED else HonestStatusLevel.BLOCKED,
+                        modifier = Modifier.testTag("pq_wallet_egress_badge")
+                    )
+                }
+                if (onClose != null) {
+                    IconButton(
+                        onClick = {
+                            wipeAllSecrets()
+                            onClose()
+                        },
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("pq_wallet_close_button")
+                            .semantics { contentDescription = "Close Post-Quantum Wallet" }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = null,
+                            tint = SelfwareColors.TextSecondary
+                        )
+                    }
+                }
+            }
+            if (isLargeFont) {
+                HonestStatusBadge(
+                    label = "$cloudEgressBytes B CLOUD",
+                    level = if (cloudEgressBytes == 0L) HonestStatusLevel.VERIFIED else HonestStatusLevel.BLOCKED,
+                    modifier = Modifier.testTag("pq_wallet_egress_badge")
+                )
             }
         }
 
@@ -806,9 +823,10 @@ fun PqSovereignWalletScreen(
                     )
                 }
 
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     ShamirStepper(
                         title = "Need (M)",
@@ -818,8 +836,7 @@ fun PqSovereignWalletScreen(
                         decTag = "pq_shamir_m_dec",
                         incTag = "pq_shamir_m_inc",
                         onDec = { thresholdM = (thresholdM - 1).coerceAtLeast(2) },
-                        onInc = { thresholdM = (thresholdM + 1).coerceAtMost(totalN) },
-                        modifier = Modifier.weight(1f)
+                        onInc = { thresholdM = (thresholdM + 1).coerceAtMost(totalN) }
                     )
                     ShamirStepper(
                         title = "Total (N)",
@@ -832,8 +849,7 @@ fun PqSovereignWalletScreen(
                             totalN = (totalN - 1).coerceAtLeast(2)
                             thresholdM = thresholdM.coerceAtMost(totalN)
                         },
-                        onInc = { totalN = (totalN + 1).coerceAtMost(7) },
-                        modifier = Modifier.weight(1f)
+                        onInc = { totalN = (totalN + 1).coerceAtMost(7) }
                     )
                 }
 
@@ -1185,9 +1201,10 @@ fun PqSovereignWalletScreen(
 
         // 4. Burnable Ephemeral Session Card
         WalletSectionCard {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
                     text = "BURNABLE EPHEMERAL SESSION",
@@ -1196,7 +1213,7 @@ fun PqSovereignWalletScreen(
                     fontWeight = FontWeight.SemiBold,
                     color = SelfwareColors.TextMuted,
                     modifier = Modifier
-                        .weight(1f)
+                        .align(Alignment.CenterVertically)
                         .semantics { heading() }
                 )
                 HonestStatusBadge(
@@ -1226,29 +1243,40 @@ fun PqSovereignWalletScreen(
                         color = SelfwareColors.TextSecondary
                     )
                 }
-                Switch(
-                    checked = burnableActive,
-                    onCheckedChange = { enabled ->
-                        errorText = null
-                        scope.launch {
-                            runCatching {
-                                withContext(Dispatchers.IO) { callbacks.onToggleBurnableSession(enabled) }
-                            }.onSuccess { res ->
-                                burnableActive = res.burnableActive ?: (res.status == "burnable_session_active")
-                                vaultSecurityStatus = res.status
-                                cloudEgressBytes = maxOf(cloudEgressBytes, res.cloudEgressBytes)
-                                statusText = if (burnableActive) {
-                                    "Burnable ephemeral session armed (0 B cloud)."
-                                } else {
-                                    "Returned to encrypted persistent vault mode."
-                                }
-                            }.onFailure { errorText = it.message }
-                        }
-                    },
+                Box(
+                    contentAlignment = Alignment.Center,
                     modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .toggleable(
+                            value = burnableActive,
+                            role = Role.Switch,
+                            onValueChange = { enabled ->
+                                errorText = null
+                                scope.launch {
+                                    runCatching {
+                                        withContext(Dispatchers.IO) { callbacks.onToggleBurnableSession(enabled) }
+                                    }.onSuccess { res ->
+                                        burnableActive = res.burnableActive ?: (res.status == "burnable_session_active")
+                                        vaultSecurityStatus = res.status
+                                        cloudEgressBytes = maxOf(cloudEgressBytes, res.cloudEgressBytes)
+                                        statusText = if (burnableActive) {
+                                            "Burnable ephemeral session armed (0 B cloud)."
+                                        } else {
+                                            "Returned to encrypted persistent vault mode."
+                                        }
+                                    }.onFailure { errorText = it.message }
+                                }
+                            }
+                        )
                         .testTag("pq_wallet_burnable_switch")
                         .semantics { contentDescription = "Toggle burnable ephemeral session" }
-                )
+                ) {
+                    Switch(
+                        checked = burnableActive,
+                        onCheckedChange = null
+                    )
+                }
             }
 
             vaultSecurityStatus?.let { st ->
@@ -1294,9 +1322,10 @@ fun PqSovereignWalletScreen(
 
         // 5. 1-Tap Cryptographic Shred (Danger Zone)
         WalletSectionCard(borderColor = SelfwareColors.StatusBlocked.copy(alpha = 0.45f)) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
                     text = "DANGER ZONE · CRYPTOGRAPHIC SHRED",
@@ -1305,7 +1334,7 @@ fun PqSovereignWalletScreen(
                     fontWeight = FontWeight.SemiBold,
                     color = HonestStatusLevel.BLOCKED.textColor(),
                     modifier = Modifier
-                        .weight(1f)
+                        .align(Alignment.CenterVertically)
                         .semantics { heading() }
                 )
                 HonestStatusBadge("IRREVERSIBLE", HonestStatusLevel.BLOCKED)
@@ -1387,24 +1416,44 @@ private fun WalletSectionCard(
 
 @Composable
 private fun WalletKeyValueRow(label: String, value: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodySmall,
-            color = SelfwareColors.TextSecondary,
-            modifier = Modifier.weight(1f)
-        )
-        Text(
-            text = value,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = SelfwareColors.TextPrimary
-        )
+    if (LocalDensity.current.fontScale >= 1.5f) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodySmall,
+                color = SelfwareColors.TextSecondary
+            )
+            Text(
+                text = value,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SelfwareColors.TextPrimary
+            )
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodySmall,
+                color = SelfwareColors.TextSecondary,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = value,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SelfwareColors.TextPrimary
+            )
+        }
     }
 }
 
@@ -1484,7 +1533,7 @@ private fun ShamirPresetChip(
         shape = RoundedCornerShape(999.dp),
         border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, if (isSelected) palette.accent else palette.hairline),
         modifier = Modifier
-            .heightIn(min = 48.dp)
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .clip(RoundedCornerShape(999.dp))
             .clickable(onClick = onClick)
             .testTag(tag)

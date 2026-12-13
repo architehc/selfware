@@ -40,11 +40,12 @@ use crate::privacy::{
 use crate::voice_router::{
     build_promptless_v4_4_router_prompt, build_promptless_v4_5_router_prompt,
     classify_device_group_id, extract_first_json_object, is_zero_tool_safety_abstention,
-    mobile_kv_precision_label, parse_functiongemma_call_chain, plan_mobile_runtime,
-    recommend_mobile_builder_kv_precision, recommend_mobile_router_kv_precision,
-    route_voice_intent_deterministic_with_active, MobileDeviceProfile, MobileToolName,
-    ParsedFunctionGemmaCall, PqIdentityContextTag, RoutedSubstrateCommand, RoutedVoiceCommand,
-    SystemTelemetryTag, ThermalState, UserPreferenceTag, UxContextSnapshot, VisionContextDigest,
+    mobile_kv_precision_label as canonical_kv_precision_label, parse_functiongemma_call_chain,
+    plan_mobile_runtime, recommend_mobile_builder_kv_precision,
+    recommend_mobile_router_kv_precision, route_voice_intent_deterministic_with_active,
+    MobileDeviceProfile, MobileToolName, ParsedFunctionGemmaCall, PqIdentityContextTag,
+    RoutedSubstrateCommand, RoutedVoiceCommand, SystemTelemetryTag, ThermalState,
+    UserPreferenceTag, UxContextSnapshot, VisionContextDigest,
     COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT, FUNCTIONGEMMA_MOBILE_TOOLS, TIER1_ROUTER_MODEL_ID,
     TIER2_BUILDER_MODEL_ID, TIER2_SLQ_BUILDER_MODEL_ID,
 };
@@ -111,9 +112,57 @@ pub const MAX_CHAIN_STEPS: usize = 3;
 /// at `ROUTER_MAX_CONTEXT` is only ~11 MiB (5.2 MiB at 2K context, 3.76x smaller
 /// than F32) and maps cleanly to `F16` on Apple Metal Single-CB. Using 8-bit `Q8_0`
 /// avoids the 10-18 logit 4-bit MQA quantization drift observed with `RotatedQ4_0`
-/// on 270M single-head attention while keeping the 1.7B builder (`n_head_kv = 8`,
-/// up to 32K context) on `RotatedQ4_0`.
+/// on 270M single-head attention while keeping the 1.7B LFM3 builder (`n_head_kv = 8`,
+/// up to 32K context) on GSQ 4-bit (`GsqQ4_0`) or `TurboQuantK3V2`.
 pub const ROUTER_KV_PRECISION: KvPrecision = KvPrecision::Q8_0;
+
+/// Format a [`KvPrecision`] as its canonical lowercase CLI/wire label (`"gsq_q4_0"`,
+/// `"turboquant_k3v2"`, `"rotated_q4_0"`, `"rotated_q4k2v"`, `"rotated_q2_0"`, `"q8_0"`,
+/// `"f16"`, `"f32"`).
+pub const fn mobile_kv_precision_label(precision: KvPrecision) -> &'static str {
+    match precision {
+        KvPrecision::F32 => "f32",
+        KvPrecision::F16 => "f16",
+        KvPrecision::Q8_0 => "q8_0",
+        KvPrecision::GsqQ4_0 => "gsq_q4_0",
+        KvPrecision::RotatedQ4_0 => "rotated_q4_0",
+        KvPrecision::RotatedQ4K2V => "rotated_q4k2v",
+        KvPrecision::TurboQuantK3V2 => "turboquant_k3v2",
+        KvPrecision::RotatedQ2_0 => "rotated_q2_0",
+    }
+}
+
+/// Parse a user- or wire-supplied mobile KV-cache precision string into a [`KvPrecision`].
+///
+/// Accepts GSQ 4-bit aliases (`"gsq"`, `"gsq_q4_0"`, `"gsq4"`, `"gsqq4_0"`, `"gsq-q4-0"`,
+/// `"gsq_q4"`, `"q4_gsq"`, `"q4_salient"`), TurboQuant (`"turboquant_k3v2"`,
+/// `"turboquantk3v2"`, `"turboquant"`), FWHT 4-bit (`"rotated_q4_0"`, `"rotatedq4_0"`),
+/// and all standard [`KvPrecision::from_cli_str`] forms (case-insensitive).
+pub fn parse_mobile_kv_precision(raw: &str) -> Option<KvPrecision> {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "gsq" | "gsq_q4_0" | "gsq4" | "gsqq4_0" | "gsq-q4-0" | "gsq_q4" | "gsq-q4" | "q4_gsq"
+        | "q4_salient" => Some(KvPrecision::GsqQ4_0),
+        "turboquant_k3v2" | "turboquantk3v2" | "turboquant" => Some(KvPrecision::TurboQuantK3V2),
+        "rotated_q4_0" | "rotatedq4_0" => Some(KvPrecision::RotatedQ4_0),
+        "rotated_q4k2v" | "rotatedq4k2v" => Some(KvPrecision::RotatedQ4K2V),
+        "rotated_q2_0" | "rotatedq2_0" => Some(KvPrecision::RotatedQ2_0),
+        "q8_0" | "q8" => Some(KvPrecision::Q8_0),
+        "f16" | "fp16" => Some(KvPrecision::F16),
+        "f32" | "fp32" => Some(KvPrecision::F32),
+        _ => KvPrecision::from_cli_str(&norm),
+    }
+}
+
+/// Enforce that LFM3 auto/default KV-cache paths never fall back to slow `Q8_0`
+/// (or uncompressed `F16`/`F32`), coercing them to [`KvPrecision::GsqQ4_0`]
+/// (top-2 FP16 salient channels + FWHT 4-bit: `64.1 tok/s` Metal / `17.18 MiB` at 4K).
+pub const fn sanitize_lfm3_auto_kv_precision(precision: KvPrecision) -> KvPrecision {
+    match precision {
+        KvPrecision::Q8_0 | KvPrecision::F16 | KvPrecision::F32 => KvPrecision::GsqQ4_0,
+        compressed => compressed,
+    }
+}
 
 /// Compact schema-valid JSON example appended to the builder system prompt so a
 /// 1.7B on-device model consistently matches exact `MicroAppBundle` field names.
@@ -723,7 +772,7 @@ impl MobileNeuralRuntime {
             builder_model_id: None,
             builder_max_context: 8_192,
             router_kv_precision: KvPrecision::RotatedQ4_0,
-            builder_kv_precision: KvPrecision::RotatedQ4_0,
+            builder_kv_precision: KvPrecision::GsqQ4_0,
             builder_kv_precision_override: None,
             router_engine: None,
             builder_engine: None,
@@ -784,7 +833,7 @@ impl MobileNeuralRuntime {
             builder_kv_precision: builder_engine
                 .as_ref()
                 .map(|e| NativeCausalModel::kv_stats(e).precision)
-                .unwrap_or(KvPrecision::RotatedQ4_0),
+                .unwrap_or(KvPrecision::GsqQ4_0),
             builder_kv_precision_override: None,
             router_engine,
             builder_engine,
@@ -935,12 +984,13 @@ impl MobileNeuralRuntime {
         }
     }
 
-    /// Active builder KV-cache precision (`builder_kv_precision_override` if explicitly set,
-    /// otherwise the RAM/thermal-adaptive precision computed from the host profile).
+    /// Active builder (LFM3-1.7B) KV-cache precision (`builder_kv_precision_override` if
+    /// explicitly set, otherwise the RAM/thermal-adaptive compressed KV precision with a
+    /// hard guard preventing auto/default paths from ever falling back to slow `Q8_0`).
     pub const fn active_builder_kv_precision(&self) -> KvPrecision {
         match self.builder_kv_precision_override {
             Some(prec) => prec,
-            None => self.builder_kv_precision,
+            None => sanitize_lfm3_auto_kv_precision(self.builder_kv_precision),
         }
     }
 
@@ -953,7 +1003,8 @@ impl MobileNeuralRuntime {
     /// without clobbering an explicit caller override.
     pub fn sync_default_builder_kv_precision(&mut self, device: &MobileDeviceProfile) {
         self.router_kv_precision = recommend_mobile_router_kv_precision(device);
-        self.builder_kv_precision = recommend_mobile_builder_kv_precision(device);
+        self.builder_kv_precision =
+            sanitize_lfm3_auto_kv_precision(recommend_mobile_builder_kv_precision(device));
     }
 
     /// Set or clear an explicit mobile KV-cache precision override (`None` = Auto)
@@ -980,7 +1031,7 @@ impl MobileNeuralRuntime {
                 let _ = router.advise_release_weight_pages();
             }
         }
-        mobile_kv_precision_label(next_builder)
+        canonical_kv_precision_label(next_builder)
     }
 
     /// Update active privacy policy used during Micro-App validation.
@@ -1141,10 +1192,10 @@ impl MobileNeuralRuntime {
             allow_local_coder: true,
             requires_router_eviction: false,
             recommended_context_tokens: ctx,
-            recommended_kv_precision: "RotatedQ4_0".to_string(),
+            recommended_kv_precision: "GsqQ4_0".to_string(),
             refusal_reason: None,
             rationale: format!(
-                "DualResident active (avail={available_ram_mb} MiB >= {TRACK4B_DUAL_RESIDENT_MIN_RAM_MB} MiB, thermal={thermal:?}, ctx={ctx}, kv=RotatedQ4_0)"
+                "DualResident active (avail={available_ram_mb} MiB >= {TRACK4B_DUAL_RESIDENT_MIN_RAM_MB} MiB, thermal={thermal:?}, ctx={ctx}, kv=GsqQ4_0)"
             ),
         }
     }
@@ -1194,7 +1245,8 @@ impl MobileNeuralRuntime {
         };
         self.builder_max_context = plan.max_context_tokens.clamp(4_096, 32_768);
         self.router_kv_precision = recommend_mobile_router_kv_precision(device);
-        self.builder_kv_precision = recommend_mobile_builder_kv_precision(device);
+        self.builder_kv_precision =
+            sanitize_lfm3_auto_kv_precision(recommend_mobile_builder_kv_precision(device));
         self.privacy_mode = ledger.privacy_mode;
         self.router_device_group_id = classify_device_group_id(device).to_string();
 
@@ -1307,7 +1359,8 @@ impl MobileNeuralRuntime {
             builder_loaded: self.builder_engine.is_some(),
             builder_model_id: self.builder_model_id.clone(),
             builder_backend,
-            kv_precision: mobile_kv_precision_label(self.active_builder_kv_precision()).to_string(),
+            kv_precision: canonical_kv_precision_label(self.active_builder_kv_precision())
+                .to_string(),
             builder_max_context: self.builder_max_context,
             verified_badges,
             warnings,
@@ -1885,7 +1938,7 @@ impl MobileNeuralRuntime {
         let system_content = format!(
             "{COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT}\n\nCompact valid example:\n{COMPACT_BUILDER_EXAMPLE_JSON}"
         );
-        let active_kv_label = mobile_kv_precision_label(self.active_builder_kv_precision());
+        let active_kv_label = canonical_kv_precision_label(self.active_builder_kv_precision());
         let user_content = if let Some(prev) = existing_bundle {
             let next_ver = prev.version.saturating_add(1);
             let prev_json = serde_json::to_string(prev).unwrap_or_else(|_| "{}".to_string());
@@ -2133,7 +2186,7 @@ impl MobileNeuralRuntime {
             .as_str()
             .to_string();
         let kv_precision =
-            mobile_kv_precision_label(NativeCausalModel::kv_stats(engine).precision).to_string();
+            canonical_kv_precision_label(NativeCausalModel::kv_stats(engine).precision).to_string();
 
         Ok(NeuralCodePatchOutput {
             raw_text: stream_res.text,
@@ -2918,7 +2971,7 @@ fn resolve_benchmark_model_spec(model_id: &str) -> Option<BenchmarkModelSpec> {
                 filename: BUILDER_1GB_GGUF_FILENAME,
                 size_bytes: 999_984_736,
                 sha256: "e606ed8376b95afc09553f424560fb33e47ca95ae0caaedb33073f9b2ad4129f",
-                kv_precision: KvPrecision::RotatedQ4_0,
+                kv_precision: KvPrecision::GsqQ4_0,
                 kv_cache_dtype: KvCacheDtype::Q4_0,
                 catalog_overhead_mb: 296,
                 pinned_in_privacy: true,
@@ -2931,7 +2984,7 @@ fn resolve_benchmark_model_spec(model_id: &str) -> Option<BenchmarkModelSpec> {
                 filename: BUILDER_SLQ_GGUF_FILENAME,
                 size_bytes: 1_587_721_664,
                 sha256: "9541a534e5b88e0b9bd180b885b16bb1fd3e252e40a0c6aef95f858c1b2e9506",
-                kv_precision: KvPrecision::RotatedQ4_0,
+                kv_precision: KvPrecision::GsqQ4_0,
                 kv_cache_dtype: KvCacheDtype::Q4_0,
                 catalog_overhead_mb: 305,
                 pinned_in_privacy: true,
@@ -2976,6 +3029,31 @@ pub const BENCHMARK_CATALOG_MODEL_IDS: &[&str] = &[
     INKLING_2_MINI_MODEL_ID,
 ];
 
+const fn kv_cache_dtype_for_precision(precision: KvPrecision) -> KvCacheDtype {
+    match precision {
+        KvPrecision::F32 | KvPrecision::F16 => KvCacheDtype::F16,
+        KvPrecision::Q8_0 => KvCacheDtype::Q8_0,
+        KvPrecision::GsqQ4_0
+        | KvPrecision::RotatedQ4_0
+        | KvPrecision::RotatedQ4K2V
+        | KvPrecision::TurboQuantK3V2
+        | KvPrecision::RotatedQ2_0 => KvCacheDtype::Q4_0,
+    }
+}
+
+const fn resolve_effective_benchmark_kv_precision(
+    spec: &BenchmarkModelSpec,
+    kv_precision_override: Option<KvPrecision>,
+) -> KvPrecision {
+    match (spec.kind, kv_precision_override) {
+        (_, Some(override_kv)) => override_kv,
+        (BenchmarkModelKind::Lfm3_1Gb | BenchmarkModelKind::Lfm3Slq, None) => {
+            sanitize_lfm3_auto_kv_precision(spec.kv_precision)
+        }
+        (_, None) => spec.kv_precision,
+    }
+}
+
 /// Evaluate whether `model_id` fits within device memory/Jetsam/LMK headroom.
 ///
 /// - When `model_path` points to an existing GGUF file, inspects the header via
@@ -2985,6 +3063,7 @@ pub const BENCHMARK_CATALOG_MODEL_IDS: &[&str] = &[
 /// - **CRITICAL**: Strictly gates iOS Jetsam feasibility on `platform != "ios_simulator"`.
 ///   An `ios_simulator` target ALWAYS returns [`ModelFeasibilityStatus::Unsupported`]
 ///   because simulator processes report host macOS RAM and lack physical iPhone Jetsam limits.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_model_feasibility(
     model_id: &str,
     model_path: Option<&Path>,
@@ -2994,6 +3073,33 @@ pub fn evaluate_model_feasibility(
     available_ram_mb: Option<u64>,
     jetsam_available_ram_mb: Option<u64>,
     context_len: usize,
+) -> ModelFeasibilityReport {
+    evaluate_model_feasibility_with_kv(
+        model_id,
+        model_path,
+        device_model,
+        platform,
+        total_ram_mb,
+        available_ram_mb,
+        jetsam_available_ram_mb,
+        context_len,
+        None,
+    )
+}
+
+/// Variant of [`evaluate_model_feasibility`] accepting an explicit `kv_precision_override`
+/// so callers can preflight `GsqQ4_0` vs `TurboQuantK3V2` vs `RotatedQ4_0` on LFM3.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_model_feasibility_with_kv(
+    model_id: &str,
+    model_path: Option<&Path>,
+    device_model: &str,
+    platform: &str,
+    total_ram_mb: u64,
+    available_ram_mb: Option<u64>,
+    jetsam_available_ram_mb: Option<u64>,
+    context_len: usize,
+    kv_precision_override: Option<KvPrecision>,
 ) -> ModelFeasibilityReport {
     let Some(spec) = resolve_benchmark_model_spec(model_id) else {
         return ModelFeasibilityReport {
@@ -3014,7 +3120,13 @@ pub fn evaluate_model_feasibility(
         };
     };
 
-    let kv_label = format!("{:?}", spec.kv_precision);
+    let effective_kv = resolve_effective_benchmark_kv_precision(&spec, kv_precision_override);
+    let effective_kv_dtype = if kv_precision_override.is_some() {
+        kv_cache_dtype_for_precision(effective_kv)
+    } else {
+        spec.kv_cache_dtype
+    };
+    let kv_label = format!("{effective_kv:?}");
     let normalized_platform = platform.trim().to_ascii_lowercase();
 
     // Critical simulator gate: never use host macOS RAM on `ios_simulator` to claim Jetsam fit.
@@ -3047,7 +3159,7 @@ pub fn evaluate_model_feasibility(
                 gguf_inspected = true;
                 let budget = preflight.estimate_memory_budget(
                     effective_ctx,
-                    spec.kv_cache_dtype,
+                    effective_kv_dtype,
                     1,
                     false,
                     512,
@@ -3307,7 +3419,7 @@ pub fn benchmark_local_model(
     pre_energy: Option<EnergyThermalSnapshot>,
     post_energy: Option<EnergyThermalSnapshot>,
 ) -> ModelBenchmarkRecord {
-    let feasibility = evaluate_model_feasibility(
+    benchmark_local_model_with_kv(
         model_id,
         model_path,
         device_model,
@@ -3316,6 +3428,44 @@ pub fn benchmark_local_model(
         available_ram_mb,
         jetsam_available_ram_mb,
         context_len,
+        prompt,
+        max_tokens,
+        pre_energy,
+        post_energy,
+        None,
+    )
+}
+
+/// Variant of [`benchmark_local_model`] accepting an explicit `kv_precision_override`
+/// so callers can directly benchmark `GsqQ4_0` vs `TurboQuantK3V2` vs `RotatedQ4_0`
+/// on LFM3 while keeping LFM3 auto/default paths strictly on GSQ 4-bit KV (`GsqQ4_0`)
+/// and never falling back to slow `Q8_0`.
+#[allow(clippy::too_many_arguments)]
+pub fn benchmark_local_model_with_kv(
+    model_id: &str,
+    model_path: Option<&Path>,
+    device_model: &str,
+    platform: &str,
+    total_ram_mb: u64,
+    available_ram_mb: Option<u64>,
+    jetsam_available_ram_mb: Option<u64>,
+    context_len: usize,
+    prompt: &str,
+    max_tokens: usize,
+    pre_energy: Option<EnergyThermalSnapshot>,
+    post_energy: Option<EnergyThermalSnapshot>,
+    kv_precision_override: Option<KvPrecision>,
+) -> ModelBenchmarkRecord {
+    let feasibility = evaluate_model_feasibility_with_kv(
+        model_id,
+        model_path,
+        device_model,
+        platform,
+        total_ram_mb,
+        available_ram_mb,
+        jetsam_available_ram_mb,
+        context_len,
+        kv_precision_override,
     );
     let effective_pre = pre_energy.or_else(|| Some(EnergyThermalSnapshot::host_baseline(platform)));
 
@@ -3370,6 +3520,8 @@ pub fn benchmark_local_model(
         .sanitized();
     };
 
+    let effective_kv = resolve_effective_benchmark_kv_precision(&spec, kv_precision_override);
+
     let Some(path) = model_path.filter(|p| p.exists()) else {
         return ModelBenchmarkRecord {
             model_id: spec.model_id.to_string(),
@@ -3390,7 +3542,7 @@ pub fn benchmark_local_model(
             required_ram_mb: feasibility.required_ram_mb,
             available_ram_mb: feasibility.available_ram_mb,
             compute_backend: None,
-            kv_precision: Some(feasibility.kv_precision),
+            kv_precision: Some(format!("{effective_kv:?}")),
         }
         .sanitized();
     };
@@ -3412,7 +3564,7 @@ pub fn benchmark_local_model(
             required_ram_mb: feasibility.required_ram_mb,
             available_ram_mb: feasibility.available_ram_mb,
             compute_backend: None,
-            kv_precision: Some(feasibility.kv_precision),
+            kv_precision: Some(format!("{effective_kv:?}")),
         }
         .sanitized();
     }
@@ -3428,7 +3580,7 @@ pub fn benchmark_local_model(
 
     let exec_res: Result<(f64, f64, String, String), String> = match spec.kind {
         BenchmarkModelKind::FunctionGemma270M => {
-            NativeGemma3Engine::load_with_kv(path, ctx, Some(spec.kv_precision))
+            NativeGemma3Engine::load_with_kv(path, ctx, Some(effective_kv))
                 .map_err(|e| format!("FunctionGemma load failed: {e}"))
                 .and_then(|mut engine| {
                     let formatted = format_chat_prompt_for_arch("gemma3", &messages, None);
@@ -3452,7 +3604,7 @@ pub fn benchmark_local_model(
                 })
         }
         BenchmarkModelKind::Lfm3_1Gb | BenchmarkModelKind::Lfm3Slq => {
-            NativeLfm3Engine::load_with_kv(path, ctx, Some(spec.kv_precision))
+            NativeLfm3Engine::load_with_kv(path, ctx, Some(effective_kv))
                 .map_err(|e| format!("LFM3 load failed: {e}"))
                 .and_then(|mut engine| {
                     let formatted = format_chat_prompt_for_arch("lfm3", &messages, None);
@@ -3478,7 +3630,7 @@ pub fn benchmark_local_model(
                 })
         }
         BenchmarkModelKind::Bonsai27B => {
-            NativeBonsaiEngine::load_with_kv(path, ctx, Some(spec.kv_precision))
+            NativeBonsaiEngine::load_with_kv(path, ctx, Some(effective_kv))
                 .map_err(|e| format!("Ternary-Bonsai load failed: {e}"))
                 .and_then(|mut engine| {
                     let formatted = format_chat_prompt_for_arch("qwen35", &messages, None);
@@ -3504,7 +3656,7 @@ pub fn benchmark_local_model(
                 })
         }
         BenchmarkModelKind::Inkling2Mini => {
-            NativeInkling2Engine::load_with_kv(path, ctx, Some(spec.kv_precision))
+            NativeInkling2Engine::load_with_kv(path, ctx, Some(effective_kv))
                 .map_err(|e| format!("Inkling-2-Mini load failed: {e}"))
                 .and_then(|mut engine| {
                     let formatted = NativeCausalModel::format_chat_prompt(&engine, &messages, None);
@@ -3611,7 +3763,7 @@ pub fn neural_runtime_status_json(rt: &MobileNeuralRuntime) -> Value {
         "grammar_vocab_cached": rt.builder_grammar_vocab.is_some(),
         "last_grammar_stats": rt.last_grammar_stats(),
         "cumulative_grammar_stats": rt.cumulative_grammar_stats(),
-        "kv_precision": mobile_kv_precision_label(rt.active_builder_kv_precision()),
+        "kv_precision": canonical_kv_precision_label(rt.active_builder_kv_precision()),
         "gpu_backgrounded": rt.is_backgrounded(),
     })
 }
@@ -3818,7 +3970,7 @@ mod tests {
         assert!(d_dual_edge.allow_local_coder);
         assert!(!d_dual_edge.requires_router_eviction);
         assert_eq!(d_dual_edge.recommended_context_tokens, 4_096);
-        assert_eq!(d_dual_edge.recommended_kv_precision, "RotatedQ4_0");
+        assert_eq!(d_dual_edge.recommended_kv_precision, "GsqQ4_0");
 
         let d_dual_flagship =
             rt.classify_track4b_coder_residency(4_800, ThermalState::Nominal, 90, false);
@@ -3919,6 +4071,200 @@ mod tests {
         assert!(has_complete_coder_json_object(
             "Replacing { a - b }:\n{\"rel_path\":\"src/calc.rs\",\"start_line\":2,\"end_line\":2,\"expected_ctx_sha256\":\"a1b2c3d4\",\"replacement\":\"    a + b\"}"
         ));
+    }
+
+    #[test]
+    fn lfm3_gsq_q4_0_defaults_and_functiongemma_q8_0_benchmark_specs() {
+        let fg =
+            resolve_benchmark_model_spec("functiongemma-270m-it").expect("FunctionGemma-270M spec");
+        assert_eq!(fg.kv_precision, KvPrecision::Q8_0);
+        assert_eq!(fg.kv_cache_dtype, KvCacheDtype::Q8_0);
+
+        let lfm3_1gb =
+            resolve_benchmark_model_spec("lfm3-1.7b-gsq-1gb").expect("LFM3-1.7B-GSQ-1GB spec");
+        assert_eq!(lfm3_1gb.kv_precision, KvPrecision::GsqQ4_0);
+        assert_eq!(lfm3_1gb.kv_cache_dtype, KvCacheDtype::Q4_0);
+
+        let lfm3_slq =
+            resolve_benchmark_model_spec("lfm3-1.7b-gsq-slq").expect("LFM3-1.7B-GSQ-SLQ spec");
+        assert_eq!(lfm3_slq.kv_precision, KvPrecision::GsqQ4_0);
+        assert_eq!(lfm3_slq.kv_cache_dtype, KvCacheDtype::Q4_0);
+
+        // Feasibility reports propagate GSQ 4-bit KV for LFM3 and Q8_0 for FunctionGemma.
+        let feas_lfm3 = evaluate_model_feasibility(
+            "lfm3-1.7b-gsq-1gb",
+            None,
+            "Pixel 10 Pro",
+            "android",
+            12_288,
+            Some(5_400),
+            None,
+            4_096,
+        );
+        assert!(feas_lfm3.fits);
+        assert_eq!(feas_lfm3.kv_precision, "GsqQ4_0");
+
+        let feas_fg = evaluate_model_feasibility(
+            "functiongemma-270m-it",
+            None,
+            "Pixel 10 Pro",
+            "android",
+            12_288,
+            Some(5_400),
+            None,
+            2_048,
+        );
+        assert!(feas_fg.fits);
+        assert_eq!(feas_fg.kv_precision, "Q8_0");
+    }
+
+    #[test]
+    fn mobile_kv_precision_label_and_parser_cover_gsq_and_turboquant() {
+        assert_eq!(mobile_kv_precision_label(KvPrecision::GsqQ4_0), "gsq_q4_0");
+        assert_eq!(
+            mobile_kv_precision_label(KvPrecision::TurboQuantK3V2),
+            "turboquant_k3v2"
+        );
+        assert_eq!(
+            mobile_kv_precision_label(KvPrecision::RotatedQ4_0),
+            "rotated_q4_0"
+        );
+        assert_eq!(mobile_kv_precision_label(KvPrecision::Q8_0), "q8_0");
+        assert_eq!(mobile_kv_precision_label(KvPrecision::F16), "f16");
+        assert_eq!(mobile_kv_precision_label(KvPrecision::F32), "f32");
+
+        for raw in ["gsq", "gsq_q4_0", "gsq4", "GSQ_Q4_0", "  gsq4  ", "GsqQ4_0"] {
+            assert_eq!(
+                parse_mobile_kv_precision(raw),
+                Some(KvPrecision::GsqQ4_0),
+                "expected GsqQ4_0 for '{raw}'"
+            );
+        }
+        for raw in ["turboquant_k3v2", "TurboQuantK3V2", "turboquant"] {
+            assert_eq!(
+                parse_mobile_kv_precision(raw),
+                Some(KvPrecision::TurboQuantK3V2),
+                "expected TurboQuantK3V2 for '{raw}'"
+            );
+        }
+        for raw in ["rotated_q4_0", "RotatedQ4_0", "q4_0"] {
+            assert_eq!(
+                parse_mobile_kv_precision(raw),
+                Some(KvPrecision::RotatedQ4_0),
+                "expected RotatedQ4_0 for '{raw}'"
+            );
+        }
+        assert_eq!(parse_mobile_kv_precision("q8_0"), Some(KvPrecision::Q8_0));
+        assert_eq!(parse_mobile_kv_precision("not_a_kv_mode"), None);
+    }
+
+    #[test]
+    fn active_builder_kv_precision_prevents_slow_q8_0_on_auto_path() {
+        let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
+        // Fresh runtime defaults LFM3 builder directly to GSQ 4-bit KV.
+        assert_eq!(rt.active_builder_kv_precision(), KvPrecision::GsqQ4_0);
+
+        // Guard prevents auto/default path from ever selecting slow Q8_0 / F16 / F32.
+        rt.builder_kv_precision = KvPrecision::Q8_0;
+        assert_eq!(rt.active_builder_kv_precision(), KvPrecision::GsqQ4_0);
+        rt.builder_kv_precision = KvPrecision::F16;
+        assert_eq!(rt.active_builder_kv_precision(), KvPrecision::GsqQ4_0);
+        rt.builder_kv_precision = KvPrecision::F32;
+        assert_eq!(rt.active_builder_kv_precision(), KvPrecision::GsqQ4_0);
+
+        // Constrained RAM / Serious thermal sync picks TurboQuantK3V2 on auto path.
+        let constrained = MobileDeviceProfile {
+            platform: crate::voice_router::MobilePlatform::Android,
+            total_ram_mb: 6_144,
+            available_ram_mb: 2_200,
+            performance_cores: 2,
+            efficiency_cores: 6,
+            has_metal: false,
+            has_vulkan: true,
+            thermal_state: ThermalState::Serious,
+            low_power_mode: false,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+        rt.sync_default_builder_kv_precision(&constrained);
+        assert_eq!(
+            rt.active_builder_kv_precision(),
+            KvPrecision::TurboQuantK3V2
+        );
+
+        // Explicit override works cleanly and reverts cleanly on None.
+        let label = rt.set_kv_precision_override(Some(KvPrecision::GsqQ4_0));
+        assert_eq!(label, "GsqQ4_0");
+        assert_eq!(rt.active_builder_kv_precision(), KvPrecision::GsqQ4_0);
+        let reverted = rt.set_kv_precision_override(None);
+        assert_eq!(reverted, "TurboQuantK3V2");
+        assert_eq!(
+            rt.active_builder_kv_precision(),
+            KvPrecision::TurboQuantK3V2
+        );
+    }
+
+    #[test]
+    fn benchmark_local_model_with_kv_supports_explicit_kv_comparison() {
+        // Default benchmark_local_model uses GsqQ4_0 for LFM3 (backwards-compatible signature).
+        let default_rec = benchmark_local_model(
+            "lfm3-1.7b-gsq-1gb",
+            None,
+            "Pixel 10 Pro",
+            "android",
+            12_288,
+            Some(5_400),
+            None,
+            4_096,
+            "Local ready.",
+            16,
+            None,
+            None,
+        );
+        assert_eq!(default_rec.status, ModelBenchmarkStatus::Unsupported);
+        assert_eq!(default_rec.kv_precision.as_deref(), Some("GsqQ4_0"));
+        assert_eq!(default_rec.cloud_egress_bytes, 0);
+
+        // Explicit KV overrides allow direct GsqQ4_0 vs TurboQuantK3V2 vs RotatedQ4_0 benchmarking.
+        for (override_kv, expected_label) in [
+            (KvPrecision::GsqQ4_0, "GsqQ4_0"),
+            (KvPrecision::TurboQuantK3V2, "TurboQuantK3V2"),
+            (KvPrecision::RotatedQ4_0, "RotatedQ4_0"),
+        ] {
+            let rec = benchmark_local_model_with_kv(
+                "lfm3-1.7b-gsq-1gb",
+                None,
+                "Pixel 10 Pro",
+                "android",
+                12_288,
+                Some(5_400),
+                None,
+                4_096,
+                "Local ready.",
+                16,
+                None,
+                None,
+                Some(override_kv),
+            );
+            assert_eq!(rec.kv_precision.as_deref(), Some(expected_label));
+            assert_eq!(rec.cloud_egress_bytes, 0);
+        }
+
+        // FunctionGemma-270M keeps Q8_0 by default (single-head MQA).
+        let fg_rec = benchmark_local_model(
+            "functiongemma-270m-it",
+            None,
+            "Pixel 10 Pro",
+            "android",
+            12_288,
+            Some(5_400),
+            None,
+            2_048,
+            "Local ready.",
+            16,
+            None,
+            None,
+        );
+        assert_eq!(fg_rec.kv_precision.as_deref(), Some("Q8_0"));
     }
 
     #[test]

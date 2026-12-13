@@ -106,6 +106,7 @@ public struct ClarificationSheetView: View {
     public let onSelectOption: (String, BiometricApprovalProofModel?) -> Void
     public let onCancel: () -> Void
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var selectedCriticalOption: String?
     @State private var isAuthenticating: Bool = false
     @State private var biometricErrorMessage: String?
@@ -214,6 +215,7 @@ public struct ClarificationSheetView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .reportHigTouchTarget(id: "v44_clarify_dismiss")
                 .accessibilityIdentifier("v44_clarify_dismiss")
                 .accessibilityLabel("Dismiss clarification")
                 .accessibilityHint("Closes the clarification prompt without changes")
@@ -258,16 +260,30 @@ public struct ClarificationSheetView: View {
     }
 
     private func metadataLine(label: String, value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(SelfwarePalette.textSecondary)
-            Spacer(minLength: 4)
-            Text(value)
-                .font(.caption.monospaced().weight(.semibold))
-                .foregroundStyle(SelfwarePalette.textPrimary)
-                .lineLimit(2)
-                .multilineTextAlignment(.trailing)
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(label)
+                        .font(.caption)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                    Text(value)
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(label)
+                        .font(.caption)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                    Spacer(minLength: 4)
+                    Text(value)
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.trailing)
+                }
+            }
         }
     }
 
@@ -323,6 +339,7 @@ public struct ClarificationSheetView: View {
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
+                        .reportHigTouchTarget(id: "v44_clarify_pill_\(idx)")
                         .accessibilityIdentifier("v44_clarify_pill_\(idx)")
                         .accessibilityLabel("Option \(idx + 1): \(option)")
                         .accessibilityHint("Double-tap to apply \(option)")
@@ -389,6 +406,7 @@ public struct ClarificationSheetView: View {
                             .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
+                        .reportHigTouchTarget(id: "v44_clarify_pill_\(idx)")
                         .accessibilityIdentifier("v44_clarify_pill_\(idx)")
                         .accessibilityLabel(option)
                         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
@@ -424,55 +442,74 @@ public struct ClarificationSheetView: View {
             .foregroundStyle(SelfwarePalette.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: 10) {
-                Button(action: onCancel) {
-                    Text("Cancel")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(SelfwarePalette.textPrimary)
-                        .frame(maxWidth: .infinity, minHeight: 48)
-                        .background(SelfwarePalette.panelAlt)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(isAuthenticating)
-                .accessibilityIdentifier("v44_biometric_cancel")
-                .accessibilityLabel("Cancel critical action")
-
-                Button {
-                    triggerBiometricConfirmation()
-                } label: {
-                    HStack(spacing: 8) {
-                        if isAuthenticating {
-                            ProgressView()
-                                .tint(Color.white)
-                        } else {
-                            Image(systemName: biometricService.availableModality.systemImageName)
-                                .font(.callout.weight(.bold))
-                        }
-                        Text("Confirm with \(biometricService.availableModality.displayName)")
-                            .font(.subheadline.weight(.bold))
-                            .lineLimit(2)
-                            .multilineTextAlignment(.center)
+            Group {
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(spacing: 10) {
+                        biometricCancelButton
+                        biometricConfirmButton
                     }
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: 48)
-                    .background(Self.criticalButtonFill)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .contentShape(Rectangle())
+                } else {
+                    HStack(spacing: 10) {
+                        biometricCancelButton
+                        biometricConfirmButton
+                    }
                 }
-                .buttonStyle(.plain)
-                .disabled(isAuthenticating)
-                .accessibilityIdentifier("v44_biometric_confirm")
-                .accessibilityLabel("Confirm critical action with \(biometricService.availableModality.displayName)")
-                .accessibilityHint("Requires hardware biometric verification to proceed")
             }
         }
+    }
+
+    private var biometricCancelButton: some View {
+        Button(action: onCancel) {
+            Text("Cancel")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(SelfwarePalette.textPrimary)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .background(SelfwarePalette.panelAlt)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isAuthenticating)
+        .reportHigTouchTarget(id: "v44_biometric_cancel")
+        .accessibilityIdentifier("v44_biometric_cancel")
+        .accessibilityLabel("Cancel critical action")
+    }
+
+    private var biometricConfirmButton: some View {
+        Button {
+            triggerBiometricConfirmation()
+        } label: {
+            HStack(spacing: 8) {
+                if isAuthenticating {
+                    ProgressView()
+                        .tint(Color.white)
+                } else {
+                    Image(systemName: biometricService.availableModality.systemImageName)
+                        .font(.callout.weight(.bold))
+                }
+                Text("Confirm with \(biometricService.availableModality.displayName)")
+                    .font(.subheadline.weight(.bold))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.center)
+            }
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .background(Self.criticalButtonFill)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isAuthenticating)
+        .reportHigTouchTarget(id: "v44_biometric_confirm")
+        .accessibilityIdentifier("v44_biometric_confirm")
+        .accessibilityLabel("Confirm critical action with \(biometricService.availableModality.displayName)")
+        .accessibilityHint("Requires hardware biometric verification to proceed")
     }
 
     private func triggerBiometricConfirmation() {

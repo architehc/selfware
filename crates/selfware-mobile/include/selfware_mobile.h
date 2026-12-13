@@ -1078,6 +1078,45 @@ char *sw_mobile_rollback_chain_snapshot_json(
     const char *rollback_snapshot_id_utf8
 );
 
+/**
+ * Package a local `WorkspaceScm` workspace into a DLP-scrubbed, `DENIED_PATHS`-excluded,
+ * optionally FIPS 204 `ML-DSA-65` signed `.zip` archive under `<vault_dir>/exports/` (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_package_workspace_zip_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
+ * Safely inspect a `.zip` workspace archive Central Directory WITHOUT extracting
+ * (zip-bomb, traversal, symlink, executable guard + `ML-DSA-65` manifest verification; `0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_inspect_workspace_zip_json(
+    const char *zip_path_utf8
+);
+
+/**
+ * Execute Sovereign VFS safe viewer classification, BM25 + exact-field grounded retrieval,
+ * or post-generation citation/numeric verification (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_vfs_retrieve_and_verify_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
+ * Audit a declarative `MicroAppBundle` or live rendered viewport geometry snapshot against
+ * WCAG 2.1 contrast, Apple HIG (`>= 44pt`), Material 3 (`>= 48dp`), safe areas, non-overlap,
+ * destructive spacing, and text overflow guidelines (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_audit_layout_guidelines_json(
+    const char *request_json_utf8
+);
+
 #ifdef __cplusplus
 }
 #endif

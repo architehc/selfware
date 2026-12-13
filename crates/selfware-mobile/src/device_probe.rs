@@ -49,7 +49,10 @@ use crate::engine::quant_kernels::{
     BYTES_Q4_0, BYTES_Q8_0, QK_Q4_0, QK_Q8_0,
 };
 use crate::medical_templates::{build_medical_template_bundle, MedicalTemplateId};
-use crate::micro_app::validate_micro_app_bundle;
+use crate::micro_app::{
+    validate_micro_app_bundle, CANONICAL_MICRO_APP_ROOT_KEYS, CANONICAL_SWL_ACTION_TYPES,
+    CANONICAL_UI_NODE_TYPES,
+};
 use crate::model_compatibility::probe_soc_name;
 use crate::neural::{read_host_available_ram_mb, read_process_peak_rss_mb};
 use crate::peripherals::{
@@ -597,6 +600,155 @@ pub struct PqSecurityVerificationReport {
     pub cloud_egress_bytes: u64,
 }
 
+/// Honest verification status for an individual on-device Selfware substrate API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubstrateApiStatus {
+    /// API is natively available and verified on this device/OS.
+    Available,
+    /// API is operational through a verified fallback, driver guard, or sensor adaptation.
+    #[default]
+    DegradedAdapted,
+    /// API is unavailable because the host OS version or hardware floor does not support it.
+    UnavailableOsFloor,
+    /// Hardware/OS capability exists, but explicit interactive OS permission is required.
+    PermissionRequired,
+}
+
+impl SubstrateApiStatus {
+    /// Return the canonical `snake_case` wire label for this status.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::DegradedAdapted => "degraded_adapted",
+            Self::UnavailableOsFloor => "unavailable_os_floor",
+            Self::PermissionRequired => "permission_required",
+        }
+    }
+}
+
+/// Live verification outcome and platform implementation details for one substrate API surface.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SubstrateApiEntry {
+    /// Canonical `snake_case` substrate API identifier (e.g., `"kv_gsq_q4_0"`, `"offline_stt_voice"`).
+    pub api_id: String,
+    /// Honest verification status (`available`, `degraded_adapted`, `unavailable_os_floor`, `permission_required`).
+    pub status: SubstrateApiStatus,
+    /// Native OS / engine implementation backing this API on the probed platform.
+    pub implementation: String,
+    /// Whether a live in-process self-test or parity check executed during this probe.
+    pub verified_live: bool,
+    /// Optional maximum absolute parity error measured during live kernel verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parity_max_abs_err: Option<f32>,
+    /// Concise diagnostic note, driver quirk, or OS-floor explanation.
+    pub detail: String,
+}
+
+/// Per-device verification matrix covering all 11 core Selfware substrate APIs.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SubstrateApiMatrix {
+    /// C-FFI / JNI / Swift / WASM ABI and schema contract self-check.
+    #[serde(default)]
+    pub ffi_abi_contract: SubstrateApiEntry,
+    /// Live `KvPrecision::GsqQ4_0` encode/decode/dot-product parity verification.
+    #[serde(default)]
+    pub kv_gsq_q4_0: SubstrateApiEntry,
+    /// Live `KvPrecision::TurboQuantK3V2` encode/decode/dot-product parity verification.
+    #[serde(default)]
+    pub kv_turboquant_k3v2: SubstrateApiEntry,
+    /// Verified GPU/CPU compute backend (`apple-metal`, `vulkan-gpu`, `opencl-gpu`, `webgpu`, or `cpu-simd`).
+    #[serde(default)]
+    pub gpu_compute_backend: SubstrateApiEntry,
+    /// Local on-device OCR / vision text recognition pipeline (`Apple Vision` / `AndroidLocalVisionFastOcr` / `WASM-OCR`).
+    #[serde(default)]
+    pub local_vision_ocr: SubstrateApiEntry,
+    /// Offline on-device speech-to-text (`SFSpeechRecognizer` / Android API 31+ `createOnDeviceSpeechRecognizer`).
+    #[serde(default)]
+    pub offline_stt_voice: SubstrateApiEntry,
+    /// Hardware biometric / HSM vault backing (Secure Enclave / StrongBox / TEE / WebCrypto).
+    #[serde(default)]
+    pub biometric_hsm: SubstrateApiEntry,
+    /// Local workspace ZIP archive & OS share sheet (`Share Sheet` / `FileProvider` / `OPFS Blob`).
+    #[serde(default)]
+    pub workspace_zip_share: SubstrateApiEntry,
+    /// Persistent sovereign VFS bookmarks (`Security-Scoped Bookmarks` / `Android SAF` / `OPFS`).
+    #[serde(default)]
+    pub sovereign_vfs_bookmarks: SubstrateApiEntry,
+    /// Post-Quantum identity & LAN mesh (FIPS 203 `ML-KEM-768` + FIPS 204 `ML-DSA-65` + `SWLAN-PQ1`).
+    #[serde(default)]
+    pub pq_identity_and_mesh: SubstrateApiEntry,
+    /// Summary of verified peripheral HAL sensors (available vs adapted/absent).
+    #[serde(default)]
+    pub peripheral_hal: SubstrateApiEntry,
+    /// Compact FunctionGemma prompt-grounding wire tag (e.g., `"api=gsq4,ocr,stt,bio,share"`).
+    #[serde(default)]
+    pub wire_tag: String,
+}
+
+impl SubstrateApiMatrix {
+    /// Return all 11 substrate API entries in canonical deterministic order.
+    pub fn entries(&self) -> [&SubstrateApiEntry; 11] {
+        [
+            &self.ffi_abi_contract,
+            &self.kv_gsq_q4_0,
+            &self.kv_turboquant_k3v2,
+            &self.gpu_compute_backend,
+            &self.local_vision_ocr,
+            &self.offline_stt_voice,
+            &self.biometric_hsm,
+            &self.workspace_zip_share,
+            &self.sovereign_vfs_bookmarks,
+            &self.pq_identity_and_mesh,
+            &self.peripheral_hal,
+        ]
+    }
+
+    /// Format a compact FunctionGemma prompt-grounding wire tag summarizing verified
+    /// device APIs (e.g., `"api=gsq4,ocr,stt,bio,share"` or `"api=gsq4,ocr,no_stt,share"`).
+    pub fn api_summary_wire_tag(&self) -> String {
+        let mut tokens: Vec<&'static str> = Vec::with_capacity(5);
+
+        if self.kv_gsq_q4_0.status == SubstrateApiStatus::Available {
+            tokens.push("gsq4");
+        } else if self.kv_turboquant_k3v2.status == SubstrateApiStatus::Available {
+            tokens.push("tq32");
+        } else {
+            tokens.push("no_kv4");
+        }
+
+        if matches!(
+            self.local_vision_ocr.status,
+            SubstrateApiStatus::Available | SubstrateApiStatus::DegradedAdapted
+        ) {
+            tokens.push("ocr");
+        } else {
+            tokens.push("no_ocr");
+        }
+
+        if self.offline_stt_voice.status == SubstrateApiStatus::Available {
+            tokens.push("stt");
+        } else {
+            tokens.push("no_stt");
+        }
+
+        if self.biometric_hsm.status == SubstrateApiStatus::Available {
+            tokens.push("bio");
+        }
+
+        if matches!(
+            self.workspace_zip_share.status,
+            SubstrateApiStatus::Available | SubstrateApiStatus::DegradedAdapted
+        ) {
+            tokens.push("share");
+        } else {
+            tokens.push("no_share");
+        }
+
+        format!("api={}", tokens.join(","))
+    }
+}
+
 /// Complete, tamper-evident cross-platform device verification report (`selfware-device-probe-v2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerifiedDeviceProbeReport {
@@ -632,6 +784,10 @@ pub struct VerifiedDeviceProbeReport {
     pub designable_app_capabilities: DesignableAppCapabilitiesReport,
     /// Live NIST FIPS 203 `ML-KEM-768` + FIPS 204 `ML-DSA-65` roundtrip verification (`0 B` egress).
     pub pq_security_verification: PqSecurityVerificationReport,
+    /// Per-device verification matrix covering all 11 core Selfware substrate APIs
+    /// (additive `#[serde(default)]` for 100% backwards compatibility with earlier `probe_v2` JSONs).
+    #[serde(default)]
+    pub substrate_api_matrix: SubstrateApiMatrix,
     /// Canonical lowercase hex SHA-256 digest of this report serialized with `probe_sha256 = ""`.
     pub probe_sha256: String,
 }
@@ -647,6 +803,12 @@ impl VerifiedDeviceProbeReport {
             Ok(expected) => expected == self.probe_sha256,
             Err(_) => false,
         }
+    }
+
+    /// Return the compact FunctionGemma prompt-grounding wire tag for this device's
+    /// verified substrate API matrix (e.g., `"api=gsq4,ocr,stt,bio,share"`).
+    pub fn api_summary_wire_tag(&self) -> String {
+        self.substrate_api_matrix.api_summary_wire_tag()
     }
 }
 
@@ -913,6 +1075,22 @@ pub fn run_verified_device_probe(
     // 8. Live FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65 PQ Roundtrip Verification
     let pq_security_verification = run_pq_roundtrip_verification(cloud_egress_bytes)?;
 
+    // 9. Per-Device Substrate API Verification Matrix (live GSQ4 + TurboQuantK3V2 parity,
+    //    ABI contract, GPU backend quirk honesty, OCR, Android API 31+ offline STT floor,
+    //    HSM, ZIP share, sovereign VFS bookmarks, PQ mesh, and peripheral HAL summary).
+    let substrate_api_matrix = build_substrate_api_matrix(
+        &platform,
+        &os_version,
+        cpu_isa,
+        &hardware,
+        &backend_verification,
+        &model_residency_matrix,
+        &inventory,
+        &peripheral_hal_matrix,
+        &designable_app_capabilities,
+        &pq_security_verification,
+    );
+
     let captured_at_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -934,6 +1112,7 @@ pub fn run_verified_device_probe(
         peripheral_hal_matrix,
         designable_app_capabilities,
         pq_security_verification,
+        substrate_api_matrix,
         probe_sha256: String::new(),
     };
 
@@ -2402,6 +2581,843 @@ fn run_pq_roundtrip_verification(cloud_egress_bytes: u64) -> Result<PqSecurityVe
     })
 }
 
+/// Parse an Android API level from an OS version label such as `"Android 16 (API 36)"`,
+/// `"Android 11 (API 30)"`, `"API 29"`, `"SDK 31"`, or `"Android 10"`.
+pub fn parse_android_api_level(os_version: &str) -> Option<u32> {
+    let lower = os_version.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+
+    // 1. Prefer explicit `api <N>` / `sdk <N>` markers when present.
+    for prefix in ["api ", "api:", "api=", "api", "sdk ", "sdk:", "sdk="] {
+        if let Some(pos) = lower.find(prefix) {
+            let rest = &lower[pos + prefix.len()..];
+            let digits: String = rest
+                .trim_start_matches(|c: char| !c.is_ascii_digit())
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if let Ok(api) = digits.parse::<u32>() {
+                if (16..=64).contains(&api) {
+                    return Some(api);
+                }
+            }
+        }
+    }
+
+    // 2. Fall back to Android marketing release numbers (`"Android 10"` -> API 29, etc.).
+    if let Some(pos) = lower.find("android") {
+        let rest = lower[pos + "android".len()..].trim_start();
+        let token: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '.')
+            .collect();
+        let mapped = match token.as_str() {
+            "8" | "8.0" => Some(26),
+            "8.1" => Some(27),
+            "9" | "9.0" => Some(28),
+            "10" | "10.0" => Some(29),
+            "11" | "11.0" => Some(30),
+            "12" | "12.0" => Some(31),
+            "12l" | "12.1" => Some(32),
+            "13" | "13.0" => Some(33),
+            "14" | "14.0" => Some(34),
+            "15" | "15.0" => Some(35),
+            "16" | "16.0" => Some(36),
+            _ => {
+                let major = token.split('.').next().and_then(|m| m.parse::<u32>().ok());
+                major.and_then(|m| if m >= 12 { Some(m + 19) } else { None })
+            }
+        };
+        if mapped.is_some() {
+            return mapped;
+        }
+    }
+
+    None
+}
+
+fn parse_apple_os_major_minor(os_version: &str) -> Option<(u32, u32)> {
+    let lower = os_version.trim().to_ascii_lowercase();
+    for marker in ["ipados", "ios", "macos"] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = lower[pos + marker.len()..].trim_start();
+            let mut parts = rest
+                .trim_start_matches(|c: char| !c.is_ascii_digit())
+                .split(|c: char| !c.is_ascii_digit() && c != '.')
+                .next()
+                .unwrap_or("")
+                .split('.');
+            let major = parts.next()?.parse::<u32>().ok()?;
+            let minor = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            return Some((major, minor));
+        }
+    }
+    None
+}
+
+/// Live-verify encode/decode and fused `dot_q_k_head` SIMD-vs-Scalar and fused-vs-decoded
+/// parity for a quantized [`KvPrecision`] (specifically [`KvPrecision::GsqQ4_0`] and
+/// [`KvPrecision::TurboQuantK3V2`]) across `head_dim = 128` vectors containing salient outliers.
+pub fn verify_kv_precision_encode_dot_parity(
+    precision: KvPrecision,
+    cpu_isa: CpuIsa,
+) -> Result<(bool, f32)> {
+    const HEAD_DIM: usize = 128;
+    const TOKENS: usize = 4;
+
+    let specs = vec![KvLayerSpec::full_attention(0, 1, HEAD_DIM)];
+    let mut cache = KvCache::new(specs, 16, precision)
+        .map_err(|e| anyhow!("KvCache::new({precision:?}) parity init failed: {e}"))?;
+
+    let mut q = vec![0.0f32; HEAD_DIM];
+    let mut k = vec![0.0f32; HEAD_DIM];
+    let mut v = vec![0.0f32; HEAD_DIM];
+    let mut decoded_k = vec![0.0f32; HEAD_DIM];
+    let mut scratch = vec![0.0f32; cache.required_scratch_len().max(HEAD_DIM * 2)];
+
+    for pos in 0..TOKENS {
+        for i in 0..HEAD_DIM {
+            let fi = i as f32;
+            let fp = (pos + 1) as f32;
+            k[i] = (fi * 0.13 + fp * 0.7).sin() * 0.65;
+            v[i] = (fi * 0.19 - fp * 0.5).cos() * 0.55;
+            q[i] = (fi * 0.11 + fp * 0.3).cos() * 0.75;
+        }
+        // Inject explicit top-2 salient channel spikes per 64-elem group to exercise GSQ FP16 trailers.
+        k[3] = 7.5 - (pos as f32) * 0.4;
+        k[41] = -6.25 + (pos as f32) * 0.2;
+        k[67] = -8.0 + (pos as f32) * 0.5;
+        k[109] = 6.75 - (pos as f32) * 0.3;
+
+        cache
+            .append_kv(0, pos, &k, &v)
+            .map_err(|e| anyhow!("append_kv({precision:?}, pos={pos}) parity failed: {e}"))?;
+    }
+
+    let mut max_abs_err = 0.0f32;
+    let mut all_finite = true;
+    for pos in 0..TOKENS {
+        for (i, slot) in q.iter_mut().enumerate().take(HEAD_DIM) {
+            *slot = ((i as f32) * 0.17 + (pos as f32) * 0.41).cos() * 0.8;
+        }
+        cache
+            .read_k_head(0, pos, 0, &mut decoded_k)
+            .map_err(|e| anyhow!("read_k_head({precision:?}, pos={pos}) parity failed: {e}"))?;
+        let decoded_dot: f32 = q.iter().zip(decoded_k.iter()).map(|(a, b)| a * b).sum();
+        let fused_simd_dot = cache
+            .dot_q_k_head(0, pos, 0, &q, &mut scratch, cpu_isa)
+            .map_err(|e| {
+                anyhow!("dot_q_k_head({precision:?}, simd, pos={pos}) parity failed: {e}")
+            })?;
+        let fused_scalar_dot = cache
+            .dot_q_k_head(0, pos, 0, &q, &mut scratch, CpuIsa::Scalar)
+            .map_err(|e| {
+                anyhow!("dot_q_k_head({precision:?}, scalar, pos={pos}) parity failed: {e}")
+            })?;
+
+        if !decoded_dot.is_finite() || !fused_simd_dot.is_finite() || !fused_scalar_dot.is_finite()
+        {
+            all_finite = false;
+        }
+        let err_simd = (fused_simd_dot - fused_scalar_dot).abs();
+        let err_decoded = (fused_simd_dot - decoded_dot).abs();
+        max_abs_err = max_abs_err.max(err_simd).max(err_decoded);
+    }
+
+    let passed = all_finite && max_abs_err <= 2e-2;
+    Ok((passed, max_abs_err))
+}
+
+fn find_inventory_status(
+    inventory: &DevicePeripheralInventory,
+    iface: PeripheralInterface,
+) -> Option<&InterfaceStatus> {
+    inventory.interfaces.iter().find(|s| s.interface == iface)
+}
+
+/// Build the complete 11-entry per-device [`SubstrateApiMatrix`] with live kernel parity
+/// checks (`GsqQ4_0`, `TurboQuantK3V2`, ABI schema, PQ FIPS 203/204) and honest OS-floor
+/// / driver-quirk / permission reporting.
+#[allow(clippy::too_many_arguments)]
+pub fn build_substrate_api_matrix(
+    platform: &str,
+    os_version: &str,
+    cpu_isa: CpuIsa,
+    hardware: &HardwareProbeSnapshot,
+    backend_verification: &BackendVerificationReport,
+    model_residency_matrix: &ModelResidencyMatrix,
+    inventory: &DevicePeripheralInventory,
+    peripheral_hal_matrix: &PeripheralHalMatrix,
+    designable_app_capabilities: &DesignableAppCapabilitiesReport,
+    pq_security_verification: &PqSecurityVerificationReport,
+) -> SubstrateApiMatrix {
+    let plat = platform.trim().to_ascii_lowercase();
+
+    // 1. FFI / JNI / Swift / WASM ABI schema self-check.
+    let abi_impl = match plat.as_str() {
+        "ios" | "ipados" | "macos" => "C-FFI / Swift XCFramework (selfware_mobile.h)",
+        "android" => "C-FFI / Android JNI (libselfware_mobile.so)",
+        "web" => "WASM JSON-ABI Bridge",
+        _ => "C-FFI / Native rlib-cdylib ABI",
+    };
+    let privacy_roundtrip_ok = serde_json::to_string(&PrivacyMode::SovereignDeviceOnly)
+        .ok()
+        .and_then(|s| serde_json::from_str::<PrivacyMode>(&s).ok())
+        == Some(PrivacyMode::SovereignDeviceOnly);
+    let schema_contract_ok = DEVICE_PROBE_V2_SCHEMA == "selfware-device-probe-v2"
+        && CANONICAL_MICRO_APP_ROOT_KEYS.len() == 11
+        && CANONICAL_UI_NODE_TYPES.len() == 25
+        && CANONICAL_SWL_ACTION_TYPES.len() == 10
+        && PeripheralInterface::ALL.len() == 12
+        && privacy_roundtrip_ok;
+    let ffi_abi_contract = SubstrateApiEntry {
+        api_id: "ffi_abi_contract".to_string(),
+        status: if schema_contract_ok {
+            SubstrateApiStatus::Available
+        } else {
+            SubstrateApiStatus::DegradedAdapted
+        },
+        implementation: abi_impl.to_string(),
+        verified_live: true,
+        parity_max_abs_err: None,
+        detail: format!(
+            "schema={DEVICE_PROBE_V2_SCHEMA}, root_keys={}, ui_nodes={}, swl_actions={}, hal_ifaces={}",
+            CANONICAL_MICRO_APP_ROOT_KEYS.len(),
+            CANONICAL_UI_NODE_TYPES.len(),
+            CANONICAL_SWL_ACTION_TYPES.len(),
+            PeripheralInterface::ALL.len()
+        ),
+    };
+
+    // 2. Live GSQ 4-bit KV (`GsqQ4_0`) encode/dot parity check.
+    let kv_gsq_q4_0 = match verify_kv_precision_encode_dot_parity(KvPrecision::GsqQ4_0, cpu_isa) {
+        Ok((passed, max_err)) => SubstrateApiEntry {
+            api_id: "kv_gsq_q4_0".to_string(),
+            status: if passed {
+                SubstrateApiStatus::Available
+            } else {
+                SubstrateApiStatus::DegradedAdapted
+            },
+            implementation: if backend_verification.metal.available {
+                "Metal Single-CB + CPU SIMD GsqQ4_0 (top-2 FP16 salient + FWHT 4-bit)".to_string()
+            } else {
+                format!(
+                    "CPU {} GsqQ4_0 (top-2 FP16 salient + FWHT 4-bit)",
+                    cpu_isa.label()
+                )
+            },
+            verified_live: true,
+            parity_max_abs_err: Some(max_err),
+            detail: format!(
+                "live 128-dim salient encode/read/dot parity passed={passed} (max_abs_err={max_err:.5})"
+            ),
+        },
+        Err(err) => SubstrateApiEntry {
+            api_id: "kv_gsq_q4_0".to_string(),
+            status: SubstrateApiStatus::DegradedAdapted,
+            implementation: "GsqQ4_0 KV Codec".to_string(),
+            verified_live: true,
+            parity_max_abs_err: None,
+            detail: format!("live parity check failed: {err}"),
+        },
+    };
+
+    // 3. Live TurboQuant+QJL (`TurboQuantK3V2`) encode/dot parity check.
+    let kv_turboquant_k3v2 =
+        match verify_kv_precision_encode_dot_parity(KvPrecision::TurboQuantK3V2, cpu_isa) {
+            Ok((passed, max_err)) => SubstrateApiEntry {
+                api_id: "kv_turboquant_k3v2".to_string(),
+                status: if passed {
+                    SubstrateApiStatus::Available
+                } else {
+                    SubstrateApiStatus::DegradedAdapted
+                },
+                implementation: if backend_verification.metal.available
+                    && backend_verification.metal.turboquant_k3v2_supported
+                {
+                    "Metal Single-CB + CPU SIMD TurboQuant+QJL K3V2".to_string()
+                } else {
+                    format!(
+                        "CPU {} TurboQuant+QJL K3V2 (3.5b QJL K + 2.25b V)",
+                        cpu_isa.label()
+                    )
+                },
+                verified_live: true,
+                parity_max_abs_err: Some(max_err),
+                detail: format!(
+                    "live 128-dim QJL encode/read/dot parity passed={passed} (max_abs_err={max_err:.5})"
+                ),
+            },
+            Err(err) => SubstrateApiEntry {
+                api_id: "kv_turboquant_k3v2".to_string(),
+                status: SubstrateApiStatus::DegradedAdapted,
+                implementation: "TurboQuantK3V2 KV Codec".to_string(),
+                verified_live: true,
+                parity_max_abs_err: None,
+                detail: format!("live parity check failed: {err}"),
+            },
+        };
+
+    // 4. GPU / CPU compute backend with driver-quirk honesty.
+    let gpu_compute_backend = if plat == "web" {
+        SubstrateApiEntry {
+            api_id: "gpu_compute_backend".to_string(),
+            status: SubstrateApiStatus::DegradedAdapted,
+            implementation: "webgpu".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail:
+                "WebGPU compute requires browser host verification; WASM/CPU SIMD fallback ready"
+                    .to_string(),
+        }
+    } else if backend_verification.metal.available {
+        let dev = backend_verification
+            .metal
+            .device_name
+            .as_deref()
+            .unwrap_or("Apple Metal GPU");
+        let fam = backend_verification
+            .metal
+            .family
+            .as_deref()
+            .unwrap_or("Apple");
+        SubstrateApiEntry {
+            api_id: "gpu_compute_backend".to_string(),
+            status: SubstrateApiStatus::Available,
+            implementation: "apple-metal".to_string(),
+            verified_live: true,
+            parity_max_abs_err: None,
+            detail: format!(
+                "{dev} ({fam}, unified={}, mxfp4={}, tq_k3v2={})",
+                backend_verification.metal.unified_memory,
+                backend_verification.metal.mxfp4_supported,
+                backend_verification.metal.turboquant_k3v2_supported
+            ),
+        }
+    } else if backend_verification.vulkan.available && backend_verification.vulkan.passed {
+        let has_quirks = !backend_verification.vulkan.guarded_qtypes.is_empty()
+            || backend_verification.vulkan.subgroup_fallback;
+        let dev = backend_verification
+            .vulkan
+            .device_name
+            .as_deref()
+            .unwrap_or("Vulkan GPU");
+        SubstrateApiEntry {
+            api_id: "gpu_compute_backend".to_string(),
+            status: if has_quirks {
+                SubstrateApiStatus::DegradedAdapted
+            } else {
+                SubstrateApiStatus::Available
+            },
+            implementation: "vulkan-gpu".to_string(),
+            verified_live: true,
+            parity_max_abs_err: None,
+            detail: if has_quirks {
+                format!(
+                    "{dev} verified ({} kernels) with driver guards={:?}, subgroup_fallback={}",
+                    backend_verification.vulkan.kernels_verified,
+                    backend_verification.vulkan.guarded_qtypes,
+                    backend_verification.vulkan.subgroup_fallback
+                )
+            } else {
+                format!(
+                    "{dev} verified ({} kernels, zero driver guards)",
+                    backend_verification.vulkan.kernels_verified
+                )
+            },
+        }
+    } else if backend_verification.opencl.available {
+        let dev = backend_verification
+            .opencl
+            .device_name
+            .as_deref()
+            .unwrap_or("OpenCL GPU");
+        SubstrateApiEntry {
+            api_id: "gpu_compute_backend".to_string(),
+            status: if backend_verification.opencl.mxfp4_kernel_available {
+                SubstrateApiStatus::Available
+            } else {
+                SubstrateApiStatus::DegradedAdapted
+            },
+            implementation: "opencl-gpu".to_string(),
+            verified_live: true,
+            parity_max_abs_err: None,
+            detail: format!(
+                "{dev} (image2d={}, mxfp4={})",
+                backend_verification.opencl.image2d_supported,
+                backend_verification.opencl.mxfp4_kernel_available
+            ),
+        }
+    } else {
+        SubstrateApiEntry {
+            api_id: "gpu_compute_backend".to_string(),
+            status: if backend_verification.cpu_simd.all_formats_parity_passed {
+                SubstrateApiStatus::DegradedAdapted
+            } else {
+                SubstrateApiStatus::UnavailableOsFloor
+            },
+            implementation: "cpu-simd".to_string(),
+            verified_live: true,
+            parity_max_abs_err: None,
+            detail: format!(
+                "No native GPU compute active; verified CPU SIMD {} (sme2={}, 4-format parity={})",
+                backend_verification.cpu_simd.isa,
+                backend_verification.sme2.available && backend_verification.sme2.passed,
+                backend_verification.cpu_simd.all_formats_parity_passed
+            ),
+        }
+    };
+
+    // 5. Local Vision OCR (`Apple Vision VNRecognizeTextRequest` / `AndroidLocalVisionFastOcr` / `WASM-OCR`).
+    let cam_status = find_inventory_status(inventory, PeripheralInterface::CameraOptical);
+    let cam_absent =
+        cam_status.is_some_and(|s| s.availability == InterfaceAvailability::HardwareAbsent);
+    let cam_denied = cam_status.is_some_and(|s| {
+        matches!(
+            s.permission,
+            OsPermissionStatus::Denied | OsPermissionStatus::Restricted
+        )
+    });
+    let local_vision_ocr = match plat.as_str() {
+        "ios" | "ipados" | "macos" => {
+            let floor_unsupported =
+                parse_apple_os_major_minor(os_version).is_some_and(|(maj, min)| {
+                    if plat == "macos" {
+                        maj < 10 || (maj == 10 && min < 15)
+                    } else {
+                        maj < 13
+                    }
+                });
+            let (status, detail) = if floor_unsupported {
+                (
+                    SubstrateApiStatus::UnavailableOsFloor,
+                    format!("{os_version} is below Apple Vision VNRecognizeTextRequest OS floor"),
+                )
+            } else if cam_absent {
+                (
+                    SubstrateApiStatus::DegradedAdapted,
+                    format!(
+                        "Apple Vision OCR available for imported documents/photos (camera absent; tier={})",
+                        model_residency_matrix.vision_sidecar_tier
+                    ),
+                )
+            } else if cam_denied {
+                (
+                    SubstrateApiStatus::PermissionRequired,
+                    "Camera permission denied; Vision OCR works on imported images once authorized"
+                        .to_string(),
+                )
+            } else {
+                (
+                    SubstrateApiStatus::Available,
+                    format!(
+                        "On-device VNRecognizeTextRequest ready (0 B egress; tier={})",
+                        model_residency_matrix.vision_sidecar_tier
+                    ),
+                )
+            };
+            SubstrateApiEntry {
+                api_id: "local_vision_ocr".to_string(),
+                status,
+                implementation: "Apple Vision VNRecognizeTextRequest".to_string(),
+                verified_live: false,
+                parity_max_abs_err: None,
+                detail,
+            }
+        }
+        "android" => {
+            let api_level = parse_android_api_level(os_version);
+            let (status, detail) = if api_level.is_some_and(|api| api < 24) {
+                (
+                    SubstrateApiStatus::UnavailableOsFloor,
+                    format!(
+                        "Android API {} is below API 24 floor for AndroidLocalVisionFastOcr",
+                        api_level.unwrap_or(0)
+                    ),
+                )
+            } else if cam_absent {
+                (
+                    SubstrateApiStatus::DegradedAdapted,
+                    format!(
+                        "AndroidLocalVisionFastOcr ready for imported images (camera absent; tier={})",
+                        model_residency_matrix.vision_sidecar_tier
+                    ),
+                )
+            } else if cam_denied {
+                (
+                    SubstrateApiStatus::PermissionRequired,
+                    "Camera permission denied; grant CAMERA for live OCR capture".to_string(),
+                )
+            } else {
+                (
+                    SubstrateApiStatus::Available,
+                    format!(
+                        "AndroidLocalVisionFastOcr ready (0 B egress; tier={})",
+                        model_residency_matrix.vision_sidecar_tier
+                    ),
+                )
+            };
+            SubstrateApiEntry {
+                api_id: "local_vision_ocr".to_string(),
+                status,
+                implementation: "AndroidLocalVisionFastOcr".to_string(),
+                verified_live: false,
+                parity_max_abs_err: None,
+                detail,
+            }
+        }
+        "web" => SubstrateApiEntry {
+            api_id: "local_vision_ocr".to_string(),
+            status: SubstrateApiStatus::DegradedAdapted,
+            implementation: "WASM-OCR".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: "Client-side WASM-OCR fallback active (0 B cloud egress)".to_string(),
+        },
+        _ => SubstrateApiEntry {
+            api_id: "local_vision_ocr".to_string(),
+            status: SubstrateApiStatus::DegradedAdapted,
+            implementation: "Host LocalFastOcr".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: format!(
+                "Host local OCR fallback active (tier={})",
+                model_residency_matrix.vision_sidecar_tier
+            ),
+        },
+    };
+
+    // 6. Offline STT Voice (`SFSpeechRecognizer` / Android API 31+ `createOnDeviceSpeechRecognizer`).
+    let mic_status = find_inventory_status(inventory, PeripheralInterface::AudioMic);
+    let mic_absent =
+        mic_status.is_some_and(|s| s.availability == InterfaceAvailability::HardwareAbsent);
+    let mic_perm_req = mic_status.is_some_and(|s| {
+        s.availability == InterfaceAvailability::PermissionRequired
+            || matches!(
+                s.permission,
+                OsPermissionStatus::Denied | OsPermissionStatus::Restricted
+            )
+    });
+    let offline_stt_voice = match plat.as_str() {
+        "ios" | "ipados" | "macos" => {
+            let floor_unsupported =
+                parse_apple_os_major_minor(os_version).is_some_and(|(maj, min)| {
+                    if plat == "macos" {
+                        maj < 10 || (maj == 10 && min < 15)
+                    } else {
+                        maj < 13
+                    }
+                });
+            let (status, detail) = if floor_unsupported {
+                (
+                    SubstrateApiStatus::UnavailableOsFloor,
+                    format!("{os_version} is below iOS 13 / macOS 10.15 floor for on-device SFSpeechRecognizer"),
+                )
+            } else if mic_absent {
+                (
+                    SubstrateApiStatus::UnavailableOsFloor,
+                    "Microphone hardware absent; offline STT unavailable".to_string(),
+                )
+            } else if mic_perm_req {
+                (
+                    SubstrateApiStatus::PermissionRequired,
+                    "Microphone / Speech Recognition permission required for on-device SFSpeechRecognizer"
+                        .to_string(),
+                )
+            } else {
+                (
+                    SubstrateApiStatus::Available,
+                    "Apple SFSpeechRecognizer (requiresOnDeviceRecognition=true, 0 B cloud audio)"
+                        .to_string(),
+                )
+            };
+            SubstrateApiEntry {
+                api_id: "offline_stt_voice".to_string(),
+                status,
+                implementation: "Apple SFSpeechRecognizer (on-device)".to_string(),
+                verified_live: false,
+                parity_max_abs_err: None,
+                detail,
+            }
+        }
+        "android" => {
+            let api_level = parse_android_api_level(os_version);
+            let (status, detail) = if let Some(api) = api_level.filter(|&a| a < 31) {
+                (
+                    SubstrateApiStatus::UnavailableOsFloor,
+                    format!(
+                        "Android API {api} is below API 31 floor required for SpeechRecognizer.createOnDeviceSpeechRecognizer; offline STT unavailable (zero cloud fallback)"
+                    ),
+                )
+            } else if mic_absent {
+                (
+                    SubstrateApiStatus::UnavailableOsFloor,
+                    "Microphone hardware absent; offline STT unavailable".to_string(),
+                )
+            } else if mic_perm_req {
+                (
+                    SubstrateApiStatus::PermissionRequired,
+                    "RECORD_AUDIO permission required for createOnDeviceSpeechRecognizer"
+                        .to_string(),
+                )
+            } else {
+                (
+                    SubstrateApiStatus::Available,
+                    match api_level {
+                        Some(api) => format!(
+                            "Android API {api} >= 31 supports SpeechRecognizer.createOnDeviceSpeechRecognizer (0 B cloud audio)"
+                        ),
+                        None => "Android SpeechRecognizer.createOnDeviceSpeechRecognizer (API 31+ required)".to_string(),
+                    },
+                )
+            };
+            SubstrateApiEntry {
+                api_id: "offline_stt_voice".to_string(),
+                status,
+                implementation: "Android SpeechRecognizer.createOnDeviceSpeechRecognizer (API 31+)"
+                    .to_string(),
+                verified_live: false,
+                parity_max_abs_err: None,
+                detail,
+            }
+        }
+        "web" => SubstrateApiEntry {
+            api_id: "offline_stt_voice".to_string(),
+            status: SubstrateApiStatus::DegradedAdapted,
+            implementation: "Web WASM Local ASR".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: "Browser lacks guaranteed OS offline STT; local WASM ASR adapter required"
+                .to_string(),
+        },
+        _ => SubstrateApiEntry {
+            api_id: "offline_stt_voice".to_string(),
+            status: if mic_absent {
+                SubstrateApiStatus::UnavailableOsFloor
+            } else {
+                SubstrateApiStatus::DegradedAdapted
+            },
+            implementation: "Host Local ASR".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: if mic_absent {
+                "Microphone hardware absent on host".to_string()
+            } else {
+                "Desktop/Linux host uses local offline ASR bridge".to_string()
+            },
+        },
+    };
+
+    // 7. Biometric HSM (`Secure Enclave` / `StrongBox` / `TEE` / `WebCrypto`).
+    let bio_iface = find_inventory_status(inventory, PeripheralInterface::BiometricHsm);
+    let biometric_hsm = match (plat.as_str(), hardware.hsm_posture.as_str()) {
+        ("web", _) => SubstrateApiEntry {
+            api_id: "biometric_hsm".to_string(),
+            status: SubstrateApiStatus::DegradedAdapted,
+            implementation: "WebCrypto SubtleCrypto (non-extractable key)".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: "Browser WebCrypto non-extractable key storage (no discrete hardware enclave)"
+                .to_string(),
+        },
+        (_, "se") => SubstrateApiEntry {
+            api_id: "biometric_hsm".to_string(),
+            status: SubstrateApiStatus::Available,
+            implementation: "Apple Secure Enclave".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: "Hardware Secure Enclave key wrapping + biometric gate active".to_string(),
+        },
+        (_, "sb") => SubstrateApiEntry {
+            api_id: "biometric_hsm".to_string(),
+            status: SubstrateApiStatus::Available,
+            implementation: "Android StrongBox Keymaster".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: "Discrete StrongBox hardware security module active".to_string(),
+        },
+        (_, "tee") => SubstrateApiEntry {
+            api_id: "biometric_hsm".to_string(),
+            status: SubstrateApiStatus::DegradedAdapted,
+            implementation: "Android Keystore TEE (TrustZone)".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: "Hardware-backed TEE active; dedicated StrongBox chip absent".to_string(),
+        },
+        _ => {
+            let hw_absent =
+                bio_iface.is_some_and(|s| s.availability == InterfaceAvailability::HardwareAbsent);
+            SubstrateApiEntry {
+                api_id: "biometric_hsm".to_string(),
+                status: if hw_absent {
+                    SubstrateApiStatus::UnavailableOsFloor
+                } else {
+                    SubstrateApiStatus::DegradedAdapted
+                },
+                implementation: "Software AES-256-GCM Vault Keystore".to_string(),
+                verified_live: false,
+                parity_max_abs_err: None,
+                detail:
+                    "No Secure Enclave/StrongBox detected; software AES-256-GCM keystore active"
+                        .to_string(),
+            }
+        }
+    };
+
+    // 8. Workspace ZIP Share (`Share Sheet` / `FileProvider` / `OPFS Blob`).
+    let workspace_zip_share = match plat.as_str() {
+        "ios" | "ipados" => SubstrateApiEntry {
+            api_id: "workspace_zip_share".to_string(),
+            status: SubstrateApiStatus::Available,
+            implementation: "Apple UIActivityViewController Share Sheet".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: "Local ZIP archive export via native iOS/iPadOS Share Sheet (0 B cloud)"
+                .to_string(),
+        },
+        "macos" => SubstrateApiEntry {
+            api_id: "workspace_zip_share".to_string(),
+            status: SubstrateApiStatus::Available,
+            implementation: "macOS NSSharingServicePicker / Local ZIP".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: "Local workspace ZIP archive export via macOS Share Sheet".to_string(),
+        },
+        "android" => SubstrateApiEntry {
+            api_id: "workspace_zip_share".to_string(),
+            status: SubstrateApiStatus::Available,
+            implementation: "Android FileProvider + Intent.ACTION_SEND".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: "Local ZIP archive export via scoped FileProvider content URI".to_string(),
+        },
+        "web" => SubstrateApiEntry {
+            api_id: "workspace_zip_share".to_string(),
+            status: SubstrateApiStatus::DegradedAdapted,
+            implementation: "OPFS Blob Download / Web Share API".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: "Client-side Blob download from OPFS workspace".to_string(),
+        },
+        _ => SubstrateApiEntry {
+            api_id: "workspace_zip_share".to_string(),
+            status: SubstrateApiStatus::Available,
+            implementation: "Local ZIP Archive Export".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: "Local filesystem ZIP workspace export".to_string(),
+        },
+    };
+
+    // 9. Sovereign VFS Bookmarks (`Security-Scoped Bookmarks` / `Android SAF` / `OPFS`).
+    let sovereign_vfs_bookmarks = match plat.as_str() {
+        "ios" | "ipados" | "macos" => SubstrateApiEntry {
+            api_id: "sovereign_vfs_bookmarks".to_string(),
+            status: SubstrateApiStatus::Available,
+            implementation: "Apple Security-Scoped Bookmarks".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: "Persistent user-granted sandbox folder bookmarks via NSURL security scope"
+                .to_string(),
+        },
+        "android" => SubstrateApiEntry {
+            api_id: "sovereign_vfs_bookmarks".to_string(),
+            status: SubstrateApiStatus::Available,
+            implementation: "Android Storage Access Framework (SAF Persistable URI)".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: "Persistent DocumentFile tree URI permissions via takePersistableUriPermission"
+                .to_string(),
+        },
+        "web" => SubstrateApiEntry {
+            api_id: "sovereign_vfs_bookmarks".to_string(),
+            status: SubstrateApiStatus::DegradedAdapted,
+            implementation: "Origin Private File System (OPFS)".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: "Origin-scoped browser OPFS workspace storage".to_string(),
+        },
+        _ => SubstrateApiEntry {
+            api_id: "sovereign_vfs_bookmarks".to_string(),
+            status: SubstrateApiStatus::Available,
+            implementation: "Confined Sovereign VFS Directory Bookmarks".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: "Local O_NOFOLLOW-confined workspace root bookmarks".to_string(),
+        },
+    };
+
+    // 10. Post-Quantum Identity & LAN Mesh (`ML-KEM-768` + `ML-DSA-65` + `SWLAN-PQ1`).
+    let pq_identity_and_mesh = SubstrateApiEntry {
+        api_id: "pq_identity_and_mesh".to_string(),
+        status: if pq_security_verification.passed {
+            SubstrateApiStatus::Available
+        } else {
+            SubstrateApiStatus::DegradedAdapted
+        },
+        implementation: "FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65 + SWLAN-PQ1".to_string(),
+        verified_live: true,
+        parity_max_abs_err: None,
+        detail: format!(
+            "live roundtrip passed={} (kem_ek={}B, kem_ct={}B, dsa_vk={}B, dsa_sig={}B, egress={}B)",
+            pq_security_verification.passed,
+            pq_security_verification.kem_public_key_bytes,
+            pq_security_verification.kem_ciphertext_bytes,
+            pq_security_verification.dsa_public_key_bytes,
+            pq_security_verification.dsa_signature_bytes,
+            pq_security_verification.cloud_egress_bytes
+        ),
+    };
+
+    // 11. Peripheral HAL sensor availability & hardware-adaptation summary.
+    let total_ifaces = peripheral_hal_matrix.interfaces.len();
+    let hal_status = if peripheral_hal_matrix.absent_count == 0
+        && peripheral_hal_matrix.available_count == total_ifaces
+    {
+        SubstrateApiStatus::Available
+    } else if peripheral_hal_matrix.available_count > 0 {
+        SubstrateApiStatus::DegradedAdapted
+    } else {
+        SubstrateApiStatus::UnavailableOsFloor
+    };
+    let peripheral_hal = SubstrateApiEntry {
+        api_id: "peripheral_hal".to_string(),
+        status: hal_status,
+        implementation: "Zero-Trust 12-Interface Peripheral HAL".to_string(),
+        verified_live: true,
+        parity_max_abs_err: None,
+        detail: format!(
+            "{}/{} interfaces available, {} absent, {} catalog apps hardware-adapted",
+            peripheral_hal_matrix.available_count,
+            total_ifaces,
+            peripheral_hal_matrix.absent_count,
+            designable_app_capabilities.hardware_adapted_count
+        ),
+    };
+
+    let mut matrix = SubstrateApiMatrix {
+        ffi_abi_contract,
+        kv_gsq_q4_0,
+        kv_turboquant_k3v2,
+        gpu_compute_backend,
+        local_vision_ocr,
+        offline_stt_voice,
+        biometric_hsm,
+        workspace_zip_share,
+        sovereign_vfs_bookmarks,
+        pq_identity_and_mesh,
+        peripheral_hal,
+        wire_tag: String::new(),
+    };
+    matrix.wire_tag = matrix.api_summary_wire_tag();
+    matrix
+}
+
 fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2913,5 +3929,231 @@ mod tests {
         // Truncated/corrupted hash string -> rejected.
         report.probe_sha256.pop();
         assert!(!report.verify_probe_digest());
+    }
+
+    #[test]
+    fn substrate_api_matrix_live_parity_wire_tag_and_legacy_json_compat() {
+        let report = run_verified_device_probe(None, None, 0).expect("live probe");
+        let matrix = &report.substrate_api_matrix;
+
+        // All 11 core substrate APIs are populated.
+        assert_eq!(matrix.entries().len(), 11);
+        assert_eq!(
+            matrix.ffi_abi_contract.status,
+            SubstrateApiStatus::Available
+        );
+        assert!(matrix.ffi_abi_contract.verified_live);
+
+        // Live GsqQ4_0 and TurboQuantK3V2 encode/dot parity passed with measured error.
+        assert_eq!(matrix.kv_gsq_q4_0.status, SubstrateApiStatus::Available);
+        assert!(matrix.kv_gsq_q4_0.verified_live);
+        assert!(matrix
+            .kv_gsq_q4_0
+            .parity_max_abs_err
+            .is_some_and(|e| e <= 2e-2));
+        assert_eq!(
+            matrix.kv_turboquant_k3v2.status,
+            SubstrateApiStatus::Available
+        );
+        assert!(matrix.kv_turboquant_k3v2.verified_live);
+        assert!(matrix
+            .kv_turboquant_k3v2
+            .parity_max_abs_err
+            .is_some_and(|e| e <= 2e-2));
+
+        // Live PQ identity + mesh roundtrip passed.
+        assert_eq!(
+            matrix.pq_identity_and_mesh.status,
+            SubstrateApiStatus::Available
+        );
+        assert!(matrix.pq_identity_and_mesh.verified_live);
+        assert!(matrix
+            .pq_identity_and_mesh
+            .implementation
+            .contains("SWLAN-PQ1"));
+
+        // Wire tag matches matrix helper and starts with `api=gsq4,`.
+        let wire = report.api_summary_wire_tag();
+        assert_eq!(wire, matrix.wire_tag);
+        assert!(wire.starts_with("api=gsq4,"), "unexpected wire tag: {wire}");
+
+        // Backwards compatibility: probe_v2 JSON lacking `substrate_api_matrix` deserializes cleanly.
+        let mut json_val = serde_json::to_value(&report).expect("serialize report");
+        let obj = json_val.as_object_mut().expect("report object");
+        obj.remove("substrate_api_matrix");
+        let legacy_decoded: VerifiedDeviceProbeReport =
+            serde_json::from_value(json_val).expect("legacy probe_v2 JSON must deserialize");
+        assert_eq!(legacy_decoded.schema_version, DEVICE_PROBE_V2_SCHEMA);
+
+        // Tampering any field in substrate_api_matrix invalidates probe_sha256.
+        let mut tampered = report;
+        tampered.substrate_api_matrix.offline_stt_voice.status =
+            SubstrateApiStatus::UnavailableOsFloor;
+        assert!(
+            !tampered.verify_probe_digest(),
+            "SHA-256 digest MUST detect tampering inside substrate_api_matrix"
+        );
+    }
+
+    #[test]
+    fn substrate_api_matrix_honestly_flags_android_api_floor_driver_quirks_and_web() {
+        assert_eq!(parse_android_api_level("Android 16 (API 36)"), Some(36));
+        assert_eq!(parse_android_api_level("Android 11 (API 30)"), Some(30));
+        assert_eq!(parse_android_api_level("Android 10"), Some(29));
+        assert_eq!(parse_android_api_level("Android 12"), Some(31));
+        assert_eq!(parse_android_api_level("API 28"), Some(28));
+
+        let base = run_verified_device_probe(None, None, 0).expect("base probe");
+        let cpu_isa = detect_cpu_isa();
+
+        // 1. Legacy Android API 29 (Android 10) with TEE -> offline_stt_voice = UnavailableOsFloor,
+        //    wire tag = "api=gsq4,ocr,no_stt,share".
+        let mut hw_legacy = base.hardware.clone();
+        hw_legacy.hsm_posture = "tee".to_string();
+        let inv_android_29 =
+            build_effective_peripheral_inventory("android", "Android 10 (API 29)", None, None);
+        let hal_android_29 = build_peripheral_hal_matrix(&inv_android_29, None);
+        let mut backend_vulkan_quirk = base.backend_verification.clone();
+        backend_vulkan_quirk.metal.available = false;
+        backend_vulkan_quirk.vulkan.available = true;
+        backend_vulkan_quirk.vulkan.passed = true;
+        backend_vulkan_quirk.vulkan.device_name = Some("Adreno (TM) 840".to_string());
+        backend_vulkan_quirk.vulkan.guarded_qtypes = vec!["Q4_0".to_string()];
+
+        let mat_legacy = build_substrate_api_matrix(
+            "android",
+            "Android 10 (API 29)",
+            cpu_isa,
+            &hw_legacy,
+            &backend_vulkan_quirk,
+            &base.model_residency_matrix,
+            &inv_android_29,
+            &hal_android_29,
+            &base.designable_app_capabilities,
+            &base.pq_security_verification,
+        );
+        assert_eq!(
+            mat_legacy.offline_stt_voice.status,
+            SubstrateApiStatus::UnavailableOsFloor
+        );
+        assert_eq!(
+            mat_legacy.gpu_compute_backend.status,
+            SubstrateApiStatus::DegradedAdapted
+        );
+        assert_eq!(mat_legacy.gpu_compute_backend.implementation, "vulkan-gpu");
+        assert_eq!(
+            mat_legacy.biometric_hsm.status,
+            SubstrateApiStatus::DegradedAdapted
+        );
+        assert_eq!(
+            mat_legacy.local_vision_ocr.status,
+            SubstrateApiStatus::Available
+        );
+        assert_eq!(
+            mat_legacy.workspace_zip_share.implementation,
+            "Android FileProvider + Intent.ACTION_SEND"
+        );
+        assert_eq!(
+            mat_legacy.api_summary_wire_tag(),
+            "api=gsq4,ocr,no_stt,share"
+        );
+
+        // 2. Modern Android API 36 flagship with StrongBox -> Available offline STT & bio,
+        //    wire tag = "api=gsq4,ocr,stt,bio,share".
+        let mut hw_flagship = base.hardware.clone();
+        hw_flagship.hsm_posture = "sb".to_string();
+        let inv_android_36 =
+            build_effective_peripheral_inventory("android", "Android 16 (API 36)", None, None);
+        let hal_android_36 = build_peripheral_hal_matrix(&inv_android_36, None);
+        let mat_flagship = build_substrate_api_matrix(
+            "android",
+            "Android 16 (API 36)",
+            cpu_isa,
+            &hw_flagship,
+            &base.backend_verification,
+            &base.model_residency_matrix,
+            &inv_android_36,
+            &hal_android_36,
+            &base.designable_app_capabilities,
+            &base.pq_security_verification,
+        );
+        assert_eq!(
+            mat_flagship.offline_stt_voice.status,
+            SubstrateApiStatus::Available
+        );
+        assert_eq!(
+            mat_flagship.biometric_hsm.status,
+            SubstrateApiStatus::Available
+        );
+        assert_eq!(
+            mat_flagship.api_summary_wire_tag(),
+            "api=gsq4,ocr,stt,bio,share"
+        );
+
+        // 3. iOS 18 with Secure Enclave & denied mic permission -> PermissionRequired on STT.
+        let mut hw_ios = base.hardware.clone();
+        hw_ios.hsm_posture = "se".to_string();
+        let mut inv_ios_denied =
+            build_effective_peripheral_inventory("ios", "iOS 18.4", None, None);
+        if let Some(mic) = inv_ios_denied
+            .interfaces
+            .iter_mut()
+            .find(|s| s.interface == PeripheralInterface::AudioMic)
+        {
+            mic.permission = OsPermissionStatus::Denied;
+        }
+        let hal_ios = build_peripheral_hal_matrix(&inv_ios_denied, None);
+        let mat_ios_denied = build_substrate_api_matrix(
+            "ios",
+            "iOS 18.4",
+            cpu_isa,
+            &hw_ios,
+            &base.backend_verification,
+            &base.model_residency_matrix,
+            &inv_ios_denied,
+            &hal_ios,
+            &base.designable_app_capabilities,
+            &base.pq_security_verification,
+        );
+        assert_eq!(
+            mat_ios_denied.offline_stt_voice.status,
+            SubstrateApiStatus::PermissionRequired
+        );
+        assert_eq!(
+            mat_ios_denied.local_vision_ocr.implementation,
+            "Apple Vision VNRecognizeTextRequest"
+        );
+        assert_eq!(
+            mat_ios_denied.sovereign_vfs_bookmarks.implementation,
+            "Apple Security-Scoped Bookmarks"
+        );
+        assert_eq!(
+            mat_ios_denied.api_summary_wire_tag(),
+            "api=gsq4,ocr,no_stt,bio,share"
+        );
+
+        // 4. Web / WASM platform reports WebGPU / WASM-OCR / WebCrypto / OPFS honestly.
+        let inv_web = build_effective_peripheral_inventory("web", "WebAssembly", None, None);
+        let hal_web = build_peripheral_hal_matrix(&inv_web, None);
+        let mat_web = build_substrate_api_matrix(
+            "web",
+            "WebAssembly",
+            cpu_isa,
+            &hw_legacy,
+            &base.backend_verification,
+            &base.model_residency_matrix,
+            &inv_web,
+            &hal_web,
+            &base.designable_app_capabilities,
+            &base.pq_security_verification,
+        );
+        assert_eq!(mat_web.gpu_compute_backend.implementation, "webgpu");
+        assert_eq!(mat_web.local_vision_ocr.implementation, "WASM-OCR");
+        assert!(mat_web.biometric_hsm.implementation.contains("WebCrypto"));
+        assert!(mat_web
+            .sovereign_vfs_bookmarks
+            .implementation
+            .contains("OPFS"));
+        assert!(mat_web.workspace_zip_share.implementation.contains("OPFS"));
     }
 }

@@ -74,6 +74,7 @@ public struct PqSovereignWalletView: View {
         let metadata: ShamirShareMetadataModel
     }
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var identity: PqDeviceIdentityPublicModel?
     @State private var hardwarePosture: AppleHardwareRootPosture = SelfwareKeychainVaultKey.probeHardwareRootPosture()
     @State private var cloudEgressBytes: UInt64 = 0
@@ -209,39 +210,50 @@ public struct PqSovereignWalletView: View {
     // MARK: - Header
 
     private var headerBar: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("PQ Identity & Wallet")
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(SelfwarePalette.textPrimary)
-                    .lineLimit(1)
-                Text("ML-DSA-65 · ML-KEM-768 · Offline Sovereign")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(SelfwarePalette.textMuted)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-            }
-            Spacer(minLength: 4)
-            HonestStatusBadge(
-                "\(cloudEgressBytes) B CLOUD",
-                level: cloudEgressBytes == 0 ? .verified : .blocked
-            )
-            .accessibilityIdentifier("pq_wallet_egress_badge")
-
-            if let onClose {
-                Button(action: {
-                    wipeAllVisibleSecrets()
-                    onClose()
-                }) {
-                    Text("Done")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("PQ Identity & Wallet")
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("ML-DSA-65 · ML-KEM-768 · Offline Sovereign")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(SelfwarePalette.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("pq_wallet_close_btn")
-                .accessibilityLabel("Close Post-Quantum Wallet")
+                Spacer(minLength: 4)
+                if !dynamicTypeSize.isAccessibilitySize {
+                    HonestStatusBadge(
+                        "\(cloudEgressBytes) B CLOUD",
+                        level: cloudEgressBytes == 0 ? .verified : .blocked
+                    )
+                    .accessibilityIdentifier("pq_wallet_egress_badge")
+                }
+
+                if let onClose {
+                    Button(action: {
+                        wipeAllVisibleSecrets()
+                        onClose()
+                    }) {
+                        Text("Done")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .reportHigTouchTarget(id: "pq_wallet_close_btn")
+                    .accessibilityIdentifier("pq_wallet_close_btn")
+                    .accessibilityLabel("Close Post-Quantum Wallet")
+                }
+            }
+            if dynamicTypeSize.isAccessibilitySize {
+                HonestStatusBadge(
+                    "\(cloudEgressBytes) B CLOUD",
+                    level: cloudEgressBytes == 0 ? .verified : .blocked
+                )
+                .accessibilityIdentifier("pq_wallet_egress_badge")
             }
         }
         .padding(.horizontal, 16)
@@ -314,20 +326,18 @@ public struct PqSovereignWalletView: View {
 
     private var identityCard: some View {
         cardContainer {
-            HStack(spacing: 8) {
+            V44PillFlowLayout(horizontalSpacing: 8, verticalSpacing: 6) {
                 Text("SOVEREIGN PQ IDENTITY")
                     .font(.caption.monospaced().weight(.semibold))
                     .foregroundStyle(SelfwarePalette.textMuted)
                     .accessibilityAddTraits(.isHeader)
-                Spacer()
                 HonestStatusBadge("ML-DSA-65 + ML-KEM-768", level: .verified)
                     .accessibilityIdentifier("pq_wallet_alg_badge")
             }
 
-            HStack(spacing: 8) {
+            V44PillFlowLayout(horizontalSpacing: 8, verticalSpacing: 6) {
                 HonestStatusBadge(hardwarePostureBadgeLabel, level: hardwarePostureBadgeLevel)
                     .accessibilityIdentifier("pq_wallet_hardware_posture_badge")
-                Spacer()
                 HonestStatusBadge("0 B ESCROW", level: .verified)
             }
 
@@ -377,6 +387,7 @@ public struct PqSovereignWalletView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .reportHigTouchTarget(id: "pq_wallet_copy_did_btn")
                 .accessibilityIdentifier("pq_wallet_copy_did_btn")
                 .accessibilityLabel("Copy public post-quantum decentralized identifier")
             } else {
@@ -520,6 +531,7 @@ public struct PqSovereignWalletView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isBusy)
+                .reportHigTouchTarget(id: "pq_wallet_reveal_swpq1_btn")
                 .accessibilityIdentifier("pq_wallet_reveal_swpq1_btn")
             }
         }
@@ -572,6 +584,7 @@ public struct PqSovereignWalletView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
+        .reportHigTouchTarget(id: id)
         .accessibilityIdentifier(id)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
@@ -583,7 +596,7 @@ public struct PqSovereignWalletView: View {
                 presetChip(label: "3-of-5 Vault", m: 3, n: 5, id: "pq_shamir_preset_3of5")
             }
 
-            HStack(spacing: 12) {
+            V44PillFlowLayout(horizontalSpacing: 12, verticalSpacing: 8) {
                 thresholdStepper(
                     title: "Need (M)",
                     value: thresholdM,
@@ -615,15 +628,19 @@ public struct PqSovereignWalletView: View {
                 HStack(spacing: 8) {
                     Image(systemName: biometricService.availableModality.systemImageName)
                     Text("Split into \(thresholdM)-of-\(totalN) swpqs1 Shares")
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(Color.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
                 .frame(maxWidth: .infinity, minHeight: 48)
                 .background(Self.primaryCobaltFill)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .buttonStyle(.plain)
             .disabled(isBusy)
+            .reportHigTouchTarget(id: "pq_shamir_split_btn")
             .accessibilityIdentifier("pq_shamir_split_btn")
 
             if let kit = activeShamirKit, !kit.sharesBech32m.isEmpty {
@@ -766,6 +783,7 @@ public struct PqSovereignWalletView: View {
                 .clipShape(Capsule())
         }
         .buttonStyle(.plain)
+        .reportHigTouchTarget(id: id)
         .accessibilityIdentifier(id)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
@@ -795,6 +813,7 @@ public struct PqSovereignWalletView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!canDecrement)
+                .reportHigTouchTarget(id: decrementId)
                 .accessibilityIdentifier(decrementId)
                 .accessibilityLabel("Decrease \(title)")
 
@@ -813,6 +832,7 @@ public struct PqSovereignWalletView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!canIncrement)
+                .reportHigTouchTarget(id: incrementId)
                 .accessibilityIdentifier(incrementId)
                 .accessibilityLabel("Increase \(title)")
             }
@@ -974,6 +994,7 @@ public struct PqSovereignWalletView: View {
             }
             .toggleStyle(SelfwareCapsuleSwitchToggleStyle(activeTint: SelfwarePalette.chromeAccent))
             .frame(minHeight: 44)
+            .reportHigTouchTarget(id: "pq_wallet_burnable_toggle")
             .accessibilityIdentifier("pq_wallet_burnable_toggle")
 
             if let vaultSecurityStatus {
@@ -1058,6 +1079,7 @@ public struct PqSovereignWalletView: View {
             }
             .buttonStyle(.plain)
             .disabled(isBusy)
+            .reportHigTouchTarget(id: "pq_wallet_shred_btn")
             .accessibilityIdentifier("pq_wallet_shred_btn")
         }
     }
@@ -1327,15 +1349,29 @@ public struct PqSovereignWalletView: View {
     }
 
     private func telemetryLine(_ label: String, value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(SelfwarePalette.textSecondary)
-            Spacer(minLength: 4)
-            Text(value)
-                .font(.caption.monospaced().weight(.semibold))
-                .foregroundStyle(SelfwarePalette.textPrimary)
-                .lineLimit(1)
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(label)
+                        .font(.caption)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                    Text(value)
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(label)
+                        .font(.caption)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                    Spacer(minLength: 4)
+                    Text(value)
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .lineLimit(1)
+                }
+            }
         }
     }
 

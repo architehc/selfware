@@ -54,6 +54,7 @@ pub mod grammar;
 pub mod health_diagnostics;
 pub mod jepa_predictor;
 pub mod layout;
+pub mod layout_validator;
 pub mod local_triggers;
 pub mod masked_diffusion;
 pub mod medical_templates;
@@ -66,12 +67,14 @@ pub mod pq_identity;
 pub mod privacy;
 pub mod runtime;
 pub mod social_airlock;
+pub mod sovereign_vfs;
 pub mod use_case_catalog;
 pub mod user_prefs;
 pub mod vault;
 pub mod vault_backup;
 pub mod vault_query;
 pub mod voice_router;
+pub mod workspace_bundle;
 pub mod workspace_scm;
 
 pub use clarification::{
@@ -96,15 +99,17 @@ pub use delegate_coder::{
 };
 pub use device_probe::{
     build_canonical_wire_header, build_effective_peripheral_inventory, compute_probe_sha256,
-    evaluate_designable_app_capabilities, evaluate_model_residency_matrix, quantize_iq4_xs_block,
-    quantize_mxfp4_block, run_kv_6mode_benchmark, run_verified_device_probe, verify_probe_digest,
-    BackendVerificationReport, CpuFormatBenchmark, CpuSimdVerificationReport,
-    DesignableAppCapabilitiesReport, FrontierBlueprintCapabilityEntry, HardwareProbeSnapshot,
-    HostSensorProbeInput, KvCompressionBenchEntry, MetalVerificationReport, ModelResidencyMatrix,
+    evaluate_designable_app_capabilities, evaluate_model_residency_matrix, parse_android_api_level,
+    quantize_iq4_xs_block, quantize_mxfp4_block, run_kv_6mode_benchmark, run_verified_device_probe,
+    verify_kv_precision_encode_dot_parity, verify_probe_digest, BackendVerificationReport,
+    CpuFormatBenchmark, CpuSimdVerificationReport, DesignableAppCapabilitiesReport,
+    FrontierBlueprintCapabilityEntry, HardwareProbeSnapshot, HostSensorProbeInput,
+    KvCompressionBenchEntry, MetalVerificationReport, ModelResidencyMatrix,
     OpenClVerificationReport, PeripheralHalEntry, PeripheralHalMatrix,
     PqSecurityVerificationReport, RouterModelEligibility, ScaffoldCapabilityEntry,
-    Sme2VerificationReport, VerifiedDeviceProbeReport, VulkanVerificationReport,
-    DEVICE_PROBE_V2_SCHEMA, KV_BENCHMARK_TOKENS,
+    Sme2VerificationReport, SubstrateApiEntry, SubstrateApiMatrix, SubstrateApiStatus,
+    VerifiedDeviceProbeReport, VulkanVerificationReport, DEVICE_PROBE_V2_SCHEMA,
+    KV_BENCHMARK_TOKENS,
 };
 pub use ffi::{LifecycleEvent, LifecycleSnapshot, SwMobileHandle, SwMobileTokenCallback};
 pub use grammar::{
@@ -131,6 +136,13 @@ pub use layout::{
     snap_to_safe_edge, AppLayoutTemplate, LayoutTemplateSpec, OrbActivityState, OrbEdge,
     OrbPosition, OrbSnapGeometry, RadialCommandAction, RadialRingTarget, ResponsiveColumns,
     ResponsiveSpan, SafeAreaInsets, ViewportClass, ViewportMetrics,
+};
+pub use layout_validator::{
+    audit_micro_app_all_themes, audit_micro_app_layout_guidelines,
+    audit_micro_app_layout_guidelines_for_theme_name, audit_rendered_viewport_geometry,
+    contrast_ratio_hex, parse_hex_rgb, relative_luminance_hex, LayoutAuditReport, LayoutAuditTheme,
+    LayoutViolation, LayoutViolationKind, RenderedLayoutNode, ThemeSurfacePalette,
+    ViewportLayoutSnapshot, ViewportPlatform,
 };
 pub use local_triggers::{
     cron_matches_unix, reject_cloud_push_or_url, validate_local_cron_expr, validate_trigger_id,
@@ -175,13 +187,14 @@ pub use model_compatibility::{
     STORAGE_SAFETY_RESERVE_MB, STORAGE_TIGHT_MARGIN_MB,
 };
 pub use neural::{
-    neural_runtime_status_json, InferenceMode, LoadedModelsReport, MobileNeuralRuntime,
-    NeuralBuildOutcome, NeuralCodePatchOutput, NeuralError, NeuralLifecycleReport,
-    NeuralRouteOutcome, NeuralTelemetry, ResidencyPolicy, Track4bResidencyDecision,
-    Track4bResidencyTier, BUILDER_1GB_GGUF_FILENAME, BUILDER_SLQ_GGUF_FILENAME,
-    ROUTER_BUNDLED_GGUF_FILENAME, ROUTER_GGUF_FILENAME, ROUTER_ONNX_GQA_FILENAME,
-    TRACK4B_DUAL_RESIDENT_MIN_RAM_MB, TRACK4B_MIN_UNPLUGGED_BATTERY_PCT, TRACK4B_SLQ_MIN_RAM_MB,
-    TRACK4B_SWAP_MIN_RAM_MB,
+    benchmark_local_model_with_kv, evaluate_model_feasibility_with_kv, neural_runtime_status_json,
+    parse_mobile_kv_precision, sanitize_lfm3_auto_kv_precision, InferenceMode, LoadedModelsReport,
+    MobileNeuralRuntime, NeuralBuildOutcome, NeuralCodePatchOutput, NeuralError,
+    NeuralLifecycleReport, NeuralRouteOutcome, NeuralTelemetry, ResidencyPolicy,
+    Track4bResidencyDecision, Track4bResidencyTier, BUILDER_1GB_GGUF_FILENAME,
+    BUILDER_SLQ_GGUF_FILENAME, ROUTER_BUNDLED_GGUF_FILENAME, ROUTER_GGUF_FILENAME,
+    ROUTER_ONNX_GQA_FILENAME, TRACK4B_DUAL_RESIDENT_MIN_RAM_MB, TRACK4B_MIN_UNPLUGGED_BATTERY_PCT,
+    TRACK4B_SLQ_MIN_RAM_MB, TRACK4B_SWAP_MIN_RAM_MB,
 };
 pub use peripherals::{
     classify_usb_device, decode_ble_battery_2a19, decode_ble_characteristic_json,
@@ -247,6 +260,16 @@ pub use social_airlock::{
     MAX_NORMALIZED_ITEM_CHARS, MAX_SCRUB_IMAGE_BYTES, UNTRUSTED_FEED_CLOSE_TAG,
     UNTRUSTED_FEED_OPEN_TAG,
 };
+pub use sovereign_vfs::{
+    check_vfs_write_allowed, classify_file_for_viewer, evaluate_vfs_file_policy, resolve_vfs_path,
+    svg_contains_active_scripts, verify_grounded_answer, wrap_untrusted_vfs_content,
+    GroundedAnswerVerification, GroundedCitation, GroundedRetrievalBundle, GroundedRetriever,
+    IngestOutcome, NativeViewerKind, ResolvedVfsPath, RetrievalQuery, SovereignVfsError,
+    UntrustedVfsPromptEnvelope, VfsDocument, VfsFilePolicyDecision, VfsMountKind, VfsSourceKind,
+    VfsTrustTier, ViewerAction, MOUNT_EXPORTS, MOUNT_EXTERNAL, MOUNT_VAULT_APPS, MOUNT_VAULT_DOCS,
+    MOUNT_VAULT_WORKSPACES, TRUST_BADGE_NO_EVIDENCE_FOUND, TRUST_BADGE_PARTIAL_UNVERIFIED,
+    TRUST_BADGE_VERIFIED_GROUNDED, UNTRUSTED_VFS_CLOSE_TAG, UNTRUSTED_VFS_OPEN_TAG,
+};
 pub use use_case_catalog::{
     adapt_blueprint_for_inventory, build_use_case_bundle, list_use_case_blueprints,
     match_and_build_use_case_blueprint, match_use_case_blueprint_id,
@@ -297,6 +320,21 @@ pub use voice_router::{
     VoiceRouterError, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT, FUNCTIONGEMMA_MOBILE_TOOLS,
     MAX_COMPACT_BUILDER_PROMPT_TOKENS, MOBILE_KV_PRECISION, TIER1_ROUTER_MODEL_ID,
     TIER2_BUILDER_MODEL_ID,
+};
+pub use workspace_bundle::{
+    classify_bundle_path_exclusion, crc32_ieee, inspect_workspace_zip,
+    inspect_workspace_zip_with_limits, is_blocked_executable_extension, open_workspace_swzip,
+    package_bundle_entries, package_entries_swzip, package_entries_zip, package_workspace_swzip,
+    package_workspace_zip, read_stored_zip_entry, scan_text_for_secrets, scrub_secrets_in_text,
+    seal_zip_to_swzip, verify_workspace_zip_manifest, BundleInputEntry, BundlePackageOptions,
+    BundlePackageReceipt, ExcludedPathRecord, ManifestFileEntry, ManifestPqSignature,
+    ManifestVerificationReport, OpenedSwzipArchive, PackagedEncryptedBundle,
+    PackagedWorkspaceBundle, SecretScanViolation, WorkspaceBundleError, WorkspaceBundleManifest,
+    ZipEntrySummary, ZipInspectionLimits, ZipInspectionReport, BLOCKED_EXECUTABLE_EXTENSIONS,
+    BUNDLE_DENIED_PATHS, MANIFEST_FILENAME, MANIFEST_SCHEMA_VERSION, MANIFEST_SIGNING_CONTEXT,
+    MAX_ZIP_COMPRESSION_RATIO, MAX_ZIP_ENTRIES, MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES, SWZIP_MAGIC,
+    TRUST_STATE_HASH_VERIFIED_UNSIGNED, TRUST_STATE_PQ_VERIFIED_MANIFEST,
+    TRUST_STATE_UNVERIFIED_PLAIN_ZIP,
 };
 pub use workspace_scm::{
     normalize_virtual_path, validate_branch_name, validate_workspace_id, BranchOrRollbackOutcome,

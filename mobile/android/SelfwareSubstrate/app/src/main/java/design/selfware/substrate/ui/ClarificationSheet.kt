@@ -56,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -174,28 +175,36 @@ fun ClarificationSheetContent(
             .testTag(if (isCritical) "v44_biometric_clarification_sheet" else "v44_clarification_sheet"),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Header row
+        // Header row: weight the leading icon+badge group so the 48.dp dismiss button is NEVER
+        // compressed below Material 3 touch-target bounds at fontScale = 2.0f.
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Icon(
-                imageVector = if (isCritical) Icons.Default.GppMaybe else Icons.AutoMirrored.Filled.HelpOutline,
-                contentDescription = null,
-                tint = if (isCritical) {
-                    HonestStatusLevel.BLOCKED.textColor()
-                } else {
-                    HonestStatusLevel.INFO.textColor()
-                },
-                modifier = Modifier.size(22.dp)
-            )
-            HonestStatusBadge(
-                label = riskLabel,
-                level = riskLevelBadge,
-                modifier = Modifier.testTag("v44_clarify_risk_badge")
-            )
-            Spacer(modifier = Modifier.weight(1f))
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = if (isCritical) Icons.Default.GppMaybe else Icons.AutoMirrored.Filled.HelpOutline,
+                    contentDescription = null,
+                    tint = if (isCritical) {
+                        HonestStatusLevel.BLOCKED.textColor()
+                    } else {
+                        HonestStatusLevel.INFO.textColor()
+                    },
+                    modifier = Modifier.size(22.dp)
+                )
+                HonestStatusBadge(
+                    label = riskLabel,
+                    level = riskLevelBadge,
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .testTag("v44_clarify_risk_badge")
+                )
+            }
             if (payload.dismissible && !isCritical) {
                 IconButton(
                     onClick = onCancel,
@@ -306,7 +315,7 @@ fun ClarificationSheetContent(
                                 color = if (isPrimary) accentColor.copy(alpha = 0.75f) else palette.hairline
                             ),
                             modifier = Modifier
-                                .heightIn(min = 48.dp)
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .clip(RoundedCornerShape(999.dp))
                                 .clickable { onSelectOption(option, null) }
                                 .testTag("v44_clarify_pill_$idx")
@@ -380,7 +389,7 @@ fun ClarificationSheetContent(
                                 color = if (isSelected) palette.statusBlocked else palette.hairline
                             ),
                             modifier = Modifier
-                                .heightIn(min = 48.dp)
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .clip(RoundedCornerShape(999.dp))
                                 .clickable {
                                     selectedCriticalOption = option
@@ -461,87 +470,145 @@ fun ClarificationSheetContent(
                 color = SelfwareColors.TextSecondary
             )
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedButton(
-                    onClick = onCancel,
-                    enabled = !isAuthenticating,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .testTag("v44_biometric_cancel")
-                        .semantics { contentDescription = "Cancel critical action" }
-                ) {
-                    Text(
-                        text = "Cancel",
-                        color = SelfwareColors.TextPrimary,
-                        fontWeight = FontWeight.SemiBold
+            val useStackedCriticalCtas = LocalDensity.current.fontScale >= 1.5f
+            val onTriggerBiometric: () -> Unit = {
+                val chosenOption = selectedCriticalOption ?: options.firstOrNull() ?: "confirm"
+                val intentSummary = listOf(
+                    payload.domain,
+                    payload.pendingTool ?: "clarification",
+                    payload.pendingTarget ?: "none",
+                    chosenOption
+                ).joinToString("|")
+
+                isAuthenticating = true
+                biometricError = null
+                scope.launch {
+                    val result = biometricGate.authenticate(
+                        nonce = payload.confirmationNonce,
+                        intentSummary = intentSummary,
+                        title = "Confirm Critical Action",
+                        subtitle = payload.question
                     )
-                }
-
-                Button(
-                    onClick = {
-                        val chosenOption = selectedCriticalOption ?: options.firstOrNull() ?: "confirm"
-                        val intentSummary = listOf(
-                            payload.domain,
-                            payload.pendingTool ?: "clarification",
-                            payload.pendingTarget ?: "none",
-                            chosenOption
-                        ).joinToString("|")
-
-                        isAuthenticating = true
-                        biometricError = null
-                        scope.launch {
-                            val result = biometricGate.authenticate(
-                                nonce = payload.confirmationNonce,
-                                intentSummary = intentSummary,
-                                title = "Confirm Critical Action",
-                                subtitle = payload.question
-                            )
-                            isAuthenticating = false
-                            when (result) {
-                                is BiometricGateResult.Approved -> {
-                                    onSelectOption(chosenOption, result.proof)
-                                }
-                                is BiometricGateResult.Cancelled -> {
-                                    biometricError = result.reason
-                                }
-                                is BiometricGateResult.Failed -> {
-                                    biometricError = result.message
-                                }
-                            }
+                    isAuthenticating = false
+                    when (result) {
+                        is BiometricGateResult.Approved -> {
+                            onSelectOption(chosenOption, result.proof)
                         }
-                    },
-                    enabled = !isAuthenticating,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = CriticalActionRoseFill,
-                        contentColor = Color.White
-                    ),
-                    modifier = Modifier
-                        .weight(1.4f)
-                        .heightIn(min = 48.dp)
-                        .testTag("v44_biometric_confirm")
-                        .semantics { contentDescription = "Confirm critical action with hardware biometrics" }
+                        is BiometricGateResult.Cancelled -> {
+                            biometricError = result.reason
+                        }
+                        is BiometricGateResult.Failed -> {
+                            biometricError = result.message
+                        }
+                    }
+                }
+            }
+
+            if (useStackedCriticalCtas) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    if (isAuthenticating) {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Default.Fingerprint,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.size(6.dp))
+                    Button(
+                        onClick = onTriggerBiometric,
+                        enabled = !isAuthenticating,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CriticalActionRoseFill,
+                            contentColor = Color.White
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("v44_biometric_confirm")
+                            .semantics { contentDescription = "Confirm critical action with hardware biometrics" }
+                    ) {
+                        if (isAuthenticating) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Fingerprint,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text(
+                                text = "Confirm with Biometrics",
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onCancel,
+                        enabled = !isAuthenticating,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("v44_biometric_cancel")
+                            .semantics { contentDescription = "Cancel critical action" }
+                    ) {
                         Text(
-                            text = "Confirm with Biometrics",
-                            fontWeight = FontWeight.Bold
+                            text = "Cancel",
+                            color = SelfwareColors.TextPrimary,
+                            fontWeight = FontWeight.SemiBold
                         )
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onCancel,
+                        enabled = !isAuthenticating,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("v44_biometric_cancel")
+                            .semantics { contentDescription = "Cancel critical action" }
+                    ) {
+                        Text(
+                            text = "Cancel",
+                            color = SelfwareColors.TextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    Button(
+                        onClick = onTriggerBiometric,
+                        enabled = !isAuthenticating,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CriticalActionRoseFill,
+                            contentColor = Color.White
+                        ),
+                        modifier = Modifier
+                            .weight(1.4f)
+                            .heightIn(min = 48.dp)
+                            .testTag("v44_biometric_confirm")
+                            .semantics { contentDescription = "Confirm critical action with hardware biometrics" }
+                    ) {
+                        if (isAuthenticating) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Fingerprint,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text(
+                                text = "Confirm with Biometrics",
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }
@@ -551,23 +618,43 @@ fun ClarificationSheetContent(
 
 @Composable
 private fun ClarificationMetaRow(label: String, value: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodySmall,
-            color = SelfwareColors.TextSecondary,
-            modifier = Modifier.weight(1f)
-        )
-        Text(
-            text = value,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = SelfwareColors.TextPrimary
-        )
+    if (LocalDensity.current.fontScale >= 1.5f) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodySmall,
+                color = SelfwareColors.TextSecondary
+            )
+            Text(
+                text = value,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SelfwareColors.TextPrimary
+            )
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodySmall,
+                color = SelfwareColors.TextSecondary,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = value,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SelfwareColors.TextPrimary
+            )
+        }
     }
 }
