@@ -1,9 +1,12 @@
 //! Lean 4 Formal Conformance Bridge, Canonical Semantic Compressor, Cross-App Gene-Splicer,
-//! and 4-Gear Builder Self-Evolution FSM for `selfware-mobile`.
+//! 4-Gear Builder Self-Evolution FSM, PQ Wallet & Percolator Safety Gate, and Hardware
+//! Introspection / `swpoh1` Proof-of-Human / Monotonic Setup FSM for `selfware-mobile`.
 //!
-//! This module implements the production Rust counterparts to all four core Lean 4 formal
+//! This module implements the production Rust counterparts to the core mobile Lean 4 formal
 //! specifications under `formal/` and locks `crates/selfware-mobile` row-for-row against all
-//! `770` Lean-proved conformance rows (`28 + 415 + 252 + 75`):
+//! `857` Lean-proved conformance rows in this module (`28 + 415 + 252 + 75 + 45 + 42`, bringing
+//! total locked mobile Lean conformance rows to `887` together with the `30` `MC1`–`MC4` rows in
+//! [`crate::markdown_context`]):
 //!
 //! 1. **Semantic Compression & Canonical Normalizer (`SC1`–`SC4`)**
 //!    — mirrors `formal/SemanticCompressionBounds.lean` (`28` rows):
@@ -39,6 +42,16 @@
 //!    - [`BuilderEvolutionState`], [`BuilderEvolutionEvent`], [`builder_evolution_step`],
 //!      [`BuilderEvolutionRuntime`], [`decide_oracle_transition`], [`bounded_repair_loop`],
 //!      and [`NextStepChipRail`].
+//! 6. **Post-Quantum Sovereign Wallet, Percolator Conservation, Zero Blind Signing & Store Gate (`PQW1`, `PQW2`, `PERC1`–`PERC3`, `PUB1`)**
+//!    — mirrors `formal/PqWalletAndPercolatorSafetyBounds.lean` (`45` rows):
+//!    - [`PqEntropy`], [`PqMnemonicPhrase`], [`PqSeedSink`], [`PercolatorDomain`],
+//!      [`PercolatorLedger`], [`PercolatorTransferOp`], [`HiddenManipulationFlags`],
+//!      [`MlDsa65PreflightDecision`], [`StorePublishChecklist`], and [`StorePublishDecision`].
+//! 7. **Hardware Introspection, `swpoh1` Proof-of-Human & Monotonic Guided Setup FSM (`HWI1`, `POH1`, `SETUP1`)**
+//!    — mirrors `formal/HardwareSetupAndHumanPqAttestationBounds.lean` (`42` rows):
+//!    - [`HardwareIntrospectionProfile`], [`RunnableModelTier`], [`OptimalKvSelection`],
+//!      [`ExecutionSubstrateTier`], [`SwPoh1Challenge`], [`SwPoh1EnclaveProof`],
+//!      [`SwPoh1Decision`], [`SetupStage`], and [`SetupFsmState`].
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -2987,7 +3000,1816 @@ const fn max_u64(a: u64, b: u64) -> u64 {
 }
 
 // ============================================================================
-// 6. Embedded 770-Row Lean 4 Conformance Test Suite + Live Gene-Splice E2E
+// 6. Post-Quantum Wallet, Percolator Conservation, Zero Blind Signing & Store
+//    Publish Gate (`PQW1`, `PQW2`, `PERC1`–`PERC3`, `PUB1`)
+// ============================================================================
+
+/// Written paper recovery phrase word count (`24` × `11` bits = `264` bits = `256` entropy + `8` checksum).
+pub const PQ_MNEMONIC_WORD_COUNT: usize = 24;
+
+/// BIP-39 11-bit word dictionary cardinality (`2^11 = 2048`).
+pub const PQ_MNEMONIC_WORD_RADIX: u16 = 2048;
+
+/// Exact 8-bit checksum ceiling (`2^8 = 256`).
+pub const PQ_MNEMONIC_CHECKSUM_BOUND: u16 = 256;
+
+/// Mersenne prime modulus `2^61 - 1` matching `mixSeedMod` in `formal/PqWalletAndPercolatorSafetyBounds.lean`.
+pub const PQ_MIX_SEED_MOD: u128 = (1u128 << 61) - 1;
+
+/// Basis-point denominator (`10_000 bps = 100%`) matching `bpsDenom` in Lean.
+pub const PERCOLATOR_BPS_DENOM: u64 = 10_000;
+
+/// Exact number of Lean 4 conformance rows in `formal/pq_wallet_percolator_safety_table.json`.
+pub const LEAN_PQ_WALLET_PERCOLATOR_CONFORMANCE_ROWS: usize = 45;
+
+/// Exact 256-bit post-quantum master entropy represented as four 64-bit unsigned limbs (`PqEntropy` in Lean).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct PqEntropy {
+    /// Least-significant 64-bit entropy limb (`w0`).
+    pub w0: u64,
+    /// Second 64-bit entropy limb (`w1`).
+    pub w1: u64,
+    /// Third 64-bit entropy limb (`w2`).
+    pub w2: u64,
+    /// Most-significant 64-bit entropy limb (`w3`).
+    pub w3: u64,
+}
+
+/// Written 24-word recovery phrase (`MnemonicPhrase` in Lean, `PQW1`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PqMnemonicPhrase {
+    /// Little-endian 11-bit word indices (`0..2047`) encoding `CS || ENT`.
+    pub words: Vec<u16>,
+    /// Explicit 8-bit checksum value (`0..255` when valid).
+    pub checksum: u16,
+}
+
+/// Optional user passphrase tag for deterministic domain-separated PQ key derivation (`PassphraseTag` in Lean).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct PqPassphraseTag {
+    /// Human-chosen optional passphrase label.
+    pub label: String,
+    /// Domain-separation numeric salt.
+    pub salt: u64,
+}
+
+/// Deterministically derived post-quantum wallet public keys and primary address (`PqWalletKeys` in Lean).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PqWalletKeys {
+    /// Derived `ML-DSA-65` signing public key tag (`≡ 1 mod 8`).
+    pub mldsa65_pub: u64,
+    /// Derived `ML-KEM-768` key-encapsulation public key tag (`≡ 2 mod 8`).
+    pub mlkem768_pub: u64,
+    /// Derived primary sovereign address tag (`≡ 3 mod 8`).
+    pub primary_addr: u64,
+}
+
+impl PqWalletKeys {
+    /// Returns `true` iff all three derived cryptographic key materials are pairwise distinct (`PQW1h`).
+    pub const fn is_domain_separated(&self) -> bool {
+        self.mldsa65_pub != self.mlkem768_pub
+            && self.mldsa65_pub != self.primary_addr
+            && self.mlkem768_pub != self.primary_addr
+    }
+}
+
+/// Deterministic 8-bit integrity checksum over all four 64-bit entropy limbs (`checksumByte` in Lean).
+pub const fn pq_entropy_checksum_byte(entropy: PqEntropy) -> u8 {
+    let sum = (entropy.w0 as u128) * 17
+        + (entropy.w1 as u128) * 31
+        + (entropy.w2 as u128) * 73
+        + (entropy.w3 as u128) * 137
+        + 97;
+    (sum % 256) as u8
+}
+
+/// Pack `(checksum, PqEntropy)` into exact 264-bit little-endian codeword bytes (`cs + 256 * entropyToNat`).
+fn pack_pq_bits264(checksum: u8, entropy: PqEntropy) -> [u8; 33] {
+    let mut bytes = [0u8; 33];
+    bytes[0] = checksum;
+    bytes[1..9].copy_from_slice(&entropy.w0.to_le_bytes());
+    bytes[9..17].copy_from_slice(&entropy.w1.to_le_bytes());
+    bytes[17..25].copy_from_slice(&entropy.w2.to_le_bytes());
+    bytes[25..33].copy_from_slice(&entropy.w3.to_le_bytes());
+    bytes
+}
+
+/// Decode 24 little-endian 11-bit words (`0..2047`) into `(embedded_checksum, PqEntropy)`.
+fn unpack_pq_words24(words: &[u16]) -> (u8, PqEntropy) {
+    let mut bytes = [0u8; 33];
+    for (idx, &word) in words.iter().enumerate() {
+        let bit_start = idx * 11;
+        let byte_idx = bit_start / 8;
+        let bit_shift = bit_start % 8;
+        let shifted = u32::from(word) << bit_shift;
+        bytes[byte_idx] |= (shifted & 0xFF) as u8;
+        if byte_idx + 1 < 33 {
+            bytes[byte_idx + 1] |= ((shifted >> 8) & 0xFF) as u8;
+        }
+        if byte_idx + 2 < 33 {
+            bytes[byte_idx + 2] |= ((shifted >> 16) & 0xFF) as u8;
+        }
+    }
+    let embedded_cs = bytes[0];
+    let w0 = u64::from_le_bytes([
+        bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
+    ]);
+    let w1 = u64::from_le_bytes([
+        bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15], bytes[16],
+    ]);
+    let w2 = u64::from_le_bytes([
+        bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23], bytes[24],
+    ]);
+    let w3 = u64::from_le_bytes([
+        bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31], bytes[32],
+    ]);
+    (embedded_cs, PqEntropy { w0, w1, w2, w3 })
+}
+
+/// Encode a 256-bit [`PqEntropy`] into a written 24-word [`PqMnemonicPhrase`] with its 8-bit checksum
+/// embedded in the 264-bit codeword (`encodeMnemonic` in Lean, `PQW1`).
+pub fn encode_pq_mnemonic(entropy: PqEntropy) -> PqMnemonicPhrase {
+    let cs = pq_entropy_checksum_byte(entropy);
+    let bytes = pack_pq_bits264(cs, entropy);
+    let mut words = Vec::with_capacity(PQ_MNEMONIC_WORD_COUNT);
+    for idx in 0..PQ_MNEMONIC_WORD_COUNT {
+        let bit_start = idx * 11;
+        let byte_idx = bit_start / 8;
+        let bit_shift = bit_start % 8;
+        let b0 = u32::from(bytes[byte_idx]);
+        let b1 = u32::from(bytes.get(byte_idx + 1).copied().unwrap_or(0));
+        let b2 = u32::from(bytes.get(byte_idx + 2).copied().unwrap_or(0));
+        let combined = b0 | (b1 << 8) | (b2 << 16);
+        words.push(((combined >> bit_shift) & 0x7FF) as u16);
+    }
+    PqMnemonicPhrase {
+        words,
+        checksum: u16::from(cs),
+    }
+}
+
+/// Fail-closed integrity check verifying exact word count (`24`), every word index `< 2048`,
+/// 8-bit checksum range (`< 256`), and exact match between embedded, explicit, and recomputed
+/// checksums (`verifyChecksum` in Lean, `PQW1`).
+pub fn verify_pq_mnemonic_checksum(phrase: &PqMnemonicPhrase) -> bool {
+    if phrase.words.len() != PQ_MNEMONIC_WORD_COUNT {
+        return false;
+    }
+    if !phrase.words.iter().all(|&w| w < PQ_MNEMONIC_WORD_RADIX) {
+        return false;
+    }
+    if phrase.checksum >= PQ_MNEMONIC_CHECKSUM_BOUND {
+        return false;
+    }
+    let (embedded_cs, entropy) = unpack_pq_words24(&phrase.words);
+    embedded_cs == pq_entropy_checksum_byte(entropy) && phrase.checksum == u16::from(embedded_cs)
+}
+
+/// Decode a written 24-word mnemonic back to [`PqEntropy`], failing closed (`None`) whenever
+/// [`verify_pq_mnemonic_checksum`] fails (`decodeMnemonic` in Lean, `PQW1`).
+pub fn decode_pq_mnemonic(phrase: &PqMnemonicPhrase) -> Option<PqEntropy> {
+    if !verify_pq_mnemonic_checksum(phrase) {
+        return None;
+    }
+    let (_, entropy) = unpack_pq_words24(&phrase.words);
+    Some(entropy)
+}
+
+/// Deterministic entropy + passphrase mixing function (`mixSeed` in Lean, `PQW1`).
+pub fn mix_pq_seed(entropy: PqEntropy, passphrase: &PqPassphraseTag) -> u64 {
+    let label_len = passphrase.label.chars().count() as u128;
+    let linear = u128::from(entropy.w0)
+        + 3 * u128::from(entropy.w1)
+        + 5 * u128::from(entropy.w2)
+        + 7 * u128::from(entropy.w3)
+        + 11 * u128::from(passphrase.salt)
+        + 13 * label_len;
+    let mixed =
+        ((linear % PQ_MIX_SEED_MOD) * 2_654_435_761u128 + 1_013_904_223u128) % PQ_MIX_SEED_MOD;
+    mixed as u64
+}
+
+/// Deterministic domain-separated `ML-DSA-65` + `ML-KEM-768` + primary-address key derivation
+/// (`derivePqWallet` in Lean, `PQW1h`).
+pub fn derive_pq_wallet(entropy: PqEntropy, passphrase: &PqPassphraseTag) -> PqWalletKeys {
+    let base = u128::from(mix_pq_seed(entropy, passphrase));
+    let mldsa65_pub = (1 + 8 * ((base * 3 + 17) % PQ_MIX_SEED_MOD)) as u64;
+    let mlkem768_pub = (2 + 8 * ((base * 5 + 29) % PQ_MIX_SEED_MOD)) as u64;
+    let primary_addr = (3 + 8 * ((base * 7 + 43) % PQ_MIX_SEED_MOD)) as u64;
+    PqWalletKeys {
+        mldsa65_pub,
+        mlkem768_pub,
+        primary_addr,
+    }
+}
+
+/// Restore a post-quantum wallet from a written 24-word paper mnemonic and passphrase tag;
+/// fails closed (`None`) on any transcription or checksum error (`restoreFromWrittenWords` in Lean).
+pub fn restore_pq_wallet_from_written_words(
+    phrase: &PqMnemonicPhrase,
+    passphrase: &PqPassphraseTag,
+) -> Option<PqWalletKeys> {
+    decode_pq_mnemonic(phrase).map(|entropy| derive_pq_wallet(entropy, passphrase))
+}
+
+/// All possible output boundaries in the mobile runtime where wallet seed/mnemonic material
+/// could attempt to flow (`WalletBoundarySink` in `formal/PqWalletAndPercolatorSafetyBounds.lean`, `PQW2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PqSeedSink {
+    /// Hardware-backed secure storage (Secure Enclave / StrongBox / Keychain).
+    HsmSecureStorage,
+    /// Air-gapped offline paper backup display screen.
+    PaperOfflineDisplay,
+    /// Application diagnostic log sink (strictly forbidden).
+    AppLog,
+    /// On-device or remote LLM prompt context sink (strictly forbidden).
+    LlmContext,
+    /// Exportable `.swzip` workspace bundle archive (strictly forbidden).
+    SwzipExport,
+    /// External cloud/network egress sink (strictly forbidden).
+    CloudNetwork,
+}
+
+impl PqSeedSink {
+    /// All 6 wallet boundary sinks in canonical Lean order.
+    pub const ALL: [Self; 6] = [
+        Self::HsmSecureStorage,
+        Self::PaperOfflineDisplay,
+        Self::AppLog,
+        Self::LlmContext,
+        Self::SwzipExport,
+        Self::CloudNetwork,
+    ];
+
+    /// Canonical `snake_case` wire identifier matching `WalletBoundarySink.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HsmSecureStorage => "hsm_secure_storage",
+            Self::PaperOfflineDisplay => "paper_offline_display",
+            Self::AppLog => "app_log",
+            Self::LlmContext => "llm_context",
+            Self::SwzipExport => "swzip_export",
+            Self::CloudNetwork => "cloud_network",
+        }
+    }
+
+    /// Parse a canonical seed sink wire identifier.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "hsm_secure_storage" => Some(Self::HsmSecureStorage),
+            "paper_offline_display" => Some(Self::PaperOfflineDisplay),
+            "app_log" => Some(Self::AppLog),
+            "llm_context" => Some(Self::LlmContext),
+            "swzip_export" => Some(Self::SwzipExport),
+            "cloud_network" => Some(Self::CloudNetwork),
+            _ => None,
+        }
+    }
+}
+
+/// Strict allowlist gate permitting seed/mnemonic output ONLY to hardware secure storage or an
+/// offline paper-backup display (`allowSeedOutput` in Lean, `PQW2`).
+pub const fn allow_pq_seed_output(sink: PqSeedSink) -> bool {
+    matches!(
+        sink,
+        PqSeedSink::HsmSecureStorage | PqSeedSink::PaperOfflineDisplay
+    )
+}
+
+/// Guarded seed emitter enforcing [`allow_pq_seed_output`] (`emitSeedToSink` in Lean, `PQW2c`).
+pub const fn emit_pq_seed_to_sink(entropy: PqEntropy, sink: PqSeedSink) -> Option<PqEntropy> {
+    if allow_pq_seed_output(sink) {
+        Some(entropy)
+    } else {
+        None
+    }
+}
+
+/// Guarded 24-word mnemonic emitter enforcing [`allow_pq_seed_output`] (`emitMnemonicToSink` in Lean, `PQW2d`).
+pub fn emit_pq_mnemonic_to_sink(
+    phrase: &PqMnemonicPhrase,
+    sink: PqSeedSink,
+) -> Option<PqMnemonicPhrase> {
+    if allow_pq_seed_output(sink) {
+        Some(phrase.clone())
+    } else {
+        None
+    }
+}
+
+/// In-memory and on-device state of an active or ephemeral sovereign PQ wallet (`WalletVaultState` in Lean).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PqWalletVaultState {
+    /// Active 256-bit master seed if present.
+    pub seed: Option<PqEntropy>,
+    /// Active 24-word recovery phrase if cached for offline backup display.
+    pub mnemonic: Option<PqMnemonicPhrase>,
+    /// Active derived public wallet keys if unlocked.
+    pub active_keys: Option<PqWalletKeys>,
+    /// Ambient cloud network egress counter in bytes.
+    pub ambient_egress_bytes: u64,
+    /// Whether this wallet state has been zeroized via [`burn_pq_wallet`].
+    pub burned: bool,
+}
+
+/// Zeroizing burn operation wiping ephemeral or destroyed wallet material with zero network egress
+/// (`burnWallet` in Lean, `PQW2e`–`PQW2g`).
+pub fn burn_pq_wallet(_state: PqWalletVaultState) -> PqWalletVaultState {
+    PqWalletVaultState {
+        seed: None,
+        mnemonic: None,
+        active_keys: None,
+        ambient_egress_bytes: 0,
+        burned: true,
+    }
+}
+
+/// `.swzip` bundle sanitizer stripping all secret seed/mnemonic material while retaining only
+/// public keys and zero ambient egress (`sanitizeForSwzipExport` in Lean, `PQW2h`).
+pub fn sanitize_pq_wallet_for_swzip(state: &PqWalletVaultState) -> PqWalletVaultState {
+    PqWalletVaultState {
+        seed: None,
+        mnemonic: None,
+        active_keys: state.active_keys,
+        ambient_egress_bytes: 0,
+        burned: state.burned,
+    }
+}
+
+/// Floor basis-point fee calculation `(amount * fee_bps) / 10_000` (`checkedFeeAmount` in Lean, `PERC3`).
+pub const fn checked_fee_amount(amount: u64, fee_bps: u64) -> u64 {
+    let prod = (amount as u128) * (fee_bps as u128);
+    let fee = prod / (PERCOLATOR_BPS_DENOM as u128);
+    if fee > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        fee as u64
+    }
+}
+
+/// Net principal transferred after deducting [`checked_fee_amount`] (`checkedNetAmount` in Lean, `PERC3b`).
+pub const fn checked_net_amount(amount: u64, fee_bps: u64) -> u64 {
+    amount.saturating_sub(checked_fee_amount(amount, fee_bps))
+}
+
+/// Panic-free checked division returning `None` on zero divisor (`checkedDiv` in Lean, `PERC3c`).
+pub const fn checked_div_u64(numerator: u64, denominator: u64) -> Option<u64> {
+    numerator.checked_div(denominator)
+}
+
+/// Panic-free checked 64-bit multiplication rejecting `>= 2^64` overflow (`checkedMulU64` in Lean, `PERC3d`).
+pub const fn checked_mul_u64(a: u128, b: u128) -> Option<u64> {
+    match a.checked_mul(b) {
+        Some(prod) if prod <= u64::MAX as u128 => Some(prod as u64),
+        _ => None,
+    }
+}
+
+/// Panic-free checked margin ratio in basis points `(equity * 10_000) / notional`, returning `None`
+/// when `notional == 0` or scaling overflows `u64` (`checkedMarginBps` in Lean, `PERC3e`–`PERC3f`).
+pub const fn checked_margin_bps(equity: u64, notional: u64) -> Option<u64> {
+    match equity.checked_mul(PERCOLATOR_BPS_DENOM) {
+        Some(scaled) => scaled.checked_div(notional),
+        None => None,
+    }
+}
+
+/// Isolated accounting domains modelled after `percolator` & `percolator-lean` (`LedgerDomain` in Lean, `PERC1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PercolatorDomain {
+    /// Base collateral stock pool.
+    BaseStock,
+    /// Isolated trading/vault Domain A.
+    DomainA,
+    /// Isolated trading/vault Domain B.
+    DomainB,
+    /// Protocol insurance fee pool.
+    InsurancePool,
+}
+
+impl PercolatorDomain {
+    /// All 4 Percolator accounting domains in canonical Lean order.
+    pub const ALL: [Self; 4] = [
+        Self::BaseStock,
+        Self::DomainA,
+        Self::DomainB,
+        Self::InsurancePool,
+    ];
+
+    /// Canonical `snake_case` wire identifier matching `LedgerDomain.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BaseStock => "base_stock",
+            Self::DomainA => "domain_a",
+            Self::DomainB => "domain_b",
+            Self::InsurancePool => "insurance_pool",
+        }
+    }
+
+    /// Parse a canonical Percolator domain wire identifier.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "base_stock" => Some(Self::BaseStock),
+            "domain_a" => Some(Self::DomainA),
+            "domain_b" => Some(Self::DomainB),
+            "insurance_pool" => Some(Self::InsurancePool),
+            _ => None,
+        }
+    }
+}
+
+/// Four-bucket isolated collateral ledger (`DomainLedger` in Lean, `PERC1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct PercolatorLedger {
+    /// Balance held in [`PercolatorDomain::BaseStock`].
+    pub base_stock: u64,
+    /// Balance held in [`PercolatorDomain::DomainA`].
+    pub domain_a: u64,
+    /// Balance held in [`PercolatorDomain::DomainB`].
+    pub domain_b: u64,
+    /// Balance held in [`PercolatorDomain::InsurancePool`].
+    pub insurance_pool: u64,
+}
+
+impl PercolatorLedger {
+    /// Exact conserved total value across all four isolated domains (`totalBalance` in Lean).
+    pub const fn total_balance(&self) -> u128 {
+        (self.base_stock as u128)
+            + (self.domain_a as u128)
+            + (self.domain_b as u128)
+            + (self.insurance_pool as u128)
+    }
+
+    /// Read balance of a specific [`PercolatorDomain`] (`domainBalance` in Lean).
+    pub const fn domain_balance(&self, domain: PercolatorDomain) -> u64 {
+        match domain {
+            PercolatorDomain::BaseStock => self.base_stock,
+            PercolatorDomain::DomainA => self.domain_a,
+            PercolatorDomain::DomainB => self.domain_b,
+            PercolatorDomain::InsurancePool => self.insurance_pool,
+        }
+    }
+
+    /// Add `amount` to `domain`, returning `None` on `u64` overflow (`addDomain` in Lean).
+    pub const fn checked_add_domain(self, domain: PercolatorDomain, amount: u64) -> Option<Self> {
+        match domain {
+            PercolatorDomain::BaseStock => match self.base_stock.checked_add(amount) {
+                Some(v) => Some(Self {
+                    base_stock: v,
+                    ..self
+                }),
+                None => None,
+            },
+            PercolatorDomain::DomainA => match self.domain_a.checked_add(amount) {
+                Some(v) => Some(Self {
+                    domain_a: v,
+                    ..self
+                }),
+                None => None,
+            },
+            PercolatorDomain::DomainB => match self.domain_b.checked_add(amount) {
+                Some(v) => Some(Self {
+                    domain_b: v,
+                    ..self
+                }),
+                None => None,
+            },
+            PercolatorDomain::InsurancePool => match self.insurance_pool.checked_add(amount) {
+                Some(v) => Some(Self {
+                    insurance_pool: v,
+                    ..self
+                }),
+                None => None,
+            },
+        }
+    }
+
+    /// Subtract `amount` from `domain` using saturating arithmetic (`subDomain` in Lean).
+    pub const fn sub_domain(self, domain: PercolatorDomain, amount: u64) -> Self {
+        match domain {
+            PercolatorDomain::BaseStock => Self {
+                base_stock: self.base_stock.saturating_sub(amount),
+                ..self
+            },
+            PercolatorDomain::DomainA => Self {
+                domain_a: self.domain_a.saturating_sub(amount),
+                ..self
+            },
+            PercolatorDomain::DomainB => Self {
+                domain_b: self.domain_b.saturating_sub(amount),
+                ..self
+            },
+            PercolatorDomain::InsurancePool => Self {
+                insurance_pool: self.insurance_pool.saturating_sub(amount),
+                ..self
+            },
+        }
+    }
+}
+
+/// Percolator-style state transition operation (`ContractTransferOp` in Lean, `PERC1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PercolatorTransferOp {
+    /// Source collateral domain.
+    pub from_domain: PercolatorDomain,
+    /// Destination collateral domain.
+    pub to_domain: PercolatorDomain,
+    /// Gross principal amount debited from `from_domain`.
+    pub amount: u64,
+    /// Protocol fee rate in basis points (`0..=10_000`).
+    pub fee_bps: u64,
+    /// Whether the price oracle feed is stale.
+    pub oracle_stale: bool,
+    /// Observed oracle price move in basis points.
+    pub price_move_bps: u64,
+    /// Maximum allowed oracle price-clamp band in basis points.
+    pub max_price_clamp_bps: u64,
+    /// Post-trade account margin ratio in basis points.
+    pub post_margin_bps: u64,
+    /// Required maintenance margin floor in basis points.
+    pub maint_margin_bps: u64,
+    /// Explicit signed cross-domain transfer authorization flag.
+    pub explicit_cross_domain_auth: bool,
+}
+
+impl PercolatorTransferOp {
+    /// Returns `true` iff this transfer crosses distinct domains without explicit cross-domain
+    /// authorization (`unauthorizedCrossDomainDrain` in Lean, `PERC1b`).
+    pub const fn unauthorized_cross_domain_drain(&self) -> bool {
+        (self.from_domain as u8 != self.to_domain as u8) && !self.explicit_cross_domain_auth
+    }
+}
+
+/// Percolator-inspired guarded ledger transition enforcing all 7 conservation & isolation checks
+/// (`applyPercolatorStep` in Lean, `PERC1`).
+pub const fn apply_percolator_step(
+    ledger: PercolatorLedger,
+    op: &PercolatorTransferOp,
+) -> Option<PercolatorLedger> {
+    if op.unauthorized_cross_domain_drain() {
+        return None;
+    }
+    if op.oracle_stale {
+        return None;
+    }
+    if op.price_move_bps > op.max_price_clamp_bps {
+        return None;
+    }
+    if op.post_margin_bps < op.maint_margin_bps {
+        return None;
+    }
+    if op.fee_bps > PERCOLATOR_BPS_DENOM {
+        return None;
+    }
+    if op.amount > ledger.domain_balance(op.from_domain) {
+        return None;
+    }
+    let fee = checked_fee_amount(op.amount, op.fee_bps);
+    let net = checked_net_amount(op.amount, op.fee_bps);
+    let l1 = ledger.sub_domain(op.from_domain, op.amount);
+    let Some(l2) = l1.checked_add_domain(op.to_domain, net) else {
+        return None;
+    };
+    l2.checked_add_domain(PercolatorDomain::InsurancePool, fee)
+}
+
+/// Atomic step executor returning `(updated, true)` on a valid step or exact rollback `(ledger, false)`
+/// on any invariant rejection (`applyPercolatorStepOrRollback` in Lean, `PERC1i`–`PERC1j`).
+pub const fn apply_percolator_step_or_rollback(
+    ledger: PercolatorLedger,
+    op: &PercolatorTransferOp,
+) -> (PercolatorLedger, bool) {
+    match apply_percolator_step(ledger, op) {
+        Some(next) => (next, true),
+        None => (ledger, false),
+    }
+}
+
+/// Execute an arbitrary sequence of Percolator contract ops with atomic rollback on rejected steps
+/// (`applyPercolatorTrace` in Lean, `PERC1k`).
+pub fn apply_percolator_trace(
+    ledger: PercolatorLedger,
+    ops: &[PercolatorTransferOp],
+) -> PercolatorLedger {
+    ops.iter().fold(ledger, |acc, op| {
+        apply_percolator_step_or_rollback(acc, op).0
+    })
+}
+
+/// All 7 classes of hidden contract manipulation blocked prior to `ML-DSA-65` signing
+/// (`ManipulationReason` in Lean, `PERC2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HiddenManipulationReason {
+    /// Silent delegate/authority takeover hidden inside contract call data.
+    HiddenAuthorityTakeover,
+    /// Token approval exceeds the user-declared spend cap.
+    ApprovalExceedsUserCap,
+    /// Simulated recipient differs from the user-confirmed recipient.
+    RecipientMismatch,
+    /// Percolator ledger simulation detected a conservation or cross-domain drain violation.
+    ConservationViolation,
+    /// Stale oracle or out-of-clamp price/matcher toxicity detected.
+    ToxicOracleOrMatcher,
+    /// Post-trade margin falls below maintenance margin solvency threshold.
+    MarginInsolvency,
+    /// Transaction originated from untrusted external or OCR-tainted input.
+    UntrustedOriginTaint,
+}
+
+impl HiddenManipulationReason {
+    /// All 7 hidden manipulation reasons in canonical priority order.
+    pub const ALL: [Self; 7] = [
+        Self::HiddenAuthorityTakeover,
+        Self::ApprovalExceedsUserCap,
+        Self::RecipientMismatch,
+        Self::ConservationViolation,
+        Self::ToxicOracleOrMatcher,
+        Self::MarginInsolvency,
+        Self::UntrustedOriginTaint,
+    ];
+
+    /// Canonical `snake_case` wire identifier matching `ManipulationReason.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HiddenAuthorityTakeover => "hidden_authority_takeover",
+            Self::ApprovalExceedsUserCap => "approval_exceeds_user_cap",
+            Self::RecipientMismatch => "recipient_mismatch",
+            Self::ConservationViolation => "conservation_violation",
+            Self::ToxicOracleOrMatcher => "toxic_oracle_or_matcher",
+            Self::MarginInsolvency => "margin_insolvency",
+            Self::UntrustedOriginTaint => "untrusted_origin_taint",
+        }
+    }
+}
+
+/// Full pre-flight inspection report covering all 7 hidden contract manipulation vectors plus
+/// user biometric confirmation (`TxPreflightInspection` in Lean, `PERC2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct HiddenManipulationFlags {
+    /// Hidden authority/delegate takeover detected.
+    pub hidden_authority_takeover: bool,
+    /// Token approval exceeds user cap.
+    pub approval_exceeds_user_cap: bool,
+    /// Recipient address mismatch detected.
+    pub recipient_mismatch: bool,
+    /// Conservation or unauthorized cross-domain violation detected.
+    pub conservation_violation: bool,
+    /// Stale oracle or price-clamp breach detected.
+    pub toxic_oracle_or_matcher: bool,
+    /// Post-trade maintenance margin insolvency detected.
+    pub margin_insolvency: bool,
+    /// Untrusted external/OCR origin taint detected.
+    pub untrusted_origin_taint: bool,
+    /// Explicit local biometric confirmation granted by the user.
+    pub biometric_confirmed: bool,
+}
+
+impl HiddenManipulationFlags {
+    /// Disjunction over all 7 hidden contract manipulation detectors (`hasAnyHiddenManipulation` in Lean).
+    pub const fn has_any_hidden_manipulation(&self) -> bool {
+        self.hidden_authority_takeover
+            || self.approval_exceeds_user_cap
+            || self.recipient_mismatch
+            || self.conservation_violation
+            || self.toxic_oracle_or_matcher
+            || self.margin_insolvency
+            || self.untrusted_origin_taint
+    }
+}
+
+/// Decision emitted by the pre-flight contract guard prior to any `ML-DSA-65` hardware signing
+/// request (`SignDecision` in Lean, `PERC2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "decision", content = "reason", rename_all = "snake_case")]
+pub enum MlDsa65PreflightDecision {
+    /// All 7 manipulation checks are clean AND biometric confirmation was granted.
+    ApprovedMlDsa65,
+    /// Signing was unconditionally blocked by the first triggered hidden manipulation check.
+    BlockedHiddenManipulation(HiddenManipulationReason),
+    /// All 7 manipulation checks are clean, awaiting local biometric confirmation.
+    AwaitingBiometric,
+}
+
+impl MlDsa65PreflightDecision {
+    /// Canonical wire string matching `SignDecision.name` in Lean.
+    pub fn wire_name(self) -> String {
+        match self {
+            Self::ApprovedMlDsa65 => "approved_mldsa65".to_string(),
+            Self::BlockedHiddenManipulation(reason) => format!("blocked:{}", reason.as_str()),
+            Self::AwaitingBiometric => "awaiting_biometric".to_string(),
+        }
+    }
+
+    /// Returns `true` iff the decision authorizes `ML-DSA-65` signing.
+    pub const fn is_approved(self) -> bool {
+        matches!(self, Self::ApprovedMlDsa65)
+    }
+}
+
+/// Pre-flight gate evaluated BEFORE any `ML-DSA-65` signature can be emitted: every hidden
+/// manipulation check executes strictly ahead of `biometric_confirmed` (`preflightAndSignMlDsa65` in Lean).
+pub const fn preflight_and_sign_mldsa65(
+    flags: &HiddenManipulationFlags,
+) -> MlDsa65PreflightDecision {
+    if flags.hidden_authority_takeover {
+        MlDsa65PreflightDecision::BlockedHiddenManipulation(
+            HiddenManipulationReason::HiddenAuthorityTakeover,
+        )
+    } else if flags.approval_exceeds_user_cap {
+        MlDsa65PreflightDecision::BlockedHiddenManipulation(
+            HiddenManipulationReason::ApprovalExceedsUserCap,
+        )
+    } else if flags.recipient_mismatch {
+        MlDsa65PreflightDecision::BlockedHiddenManipulation(
+            HiddenManipulationReason::RecipientMismatch,
+        )
+    } else if flags.conservation_violation {
+        MlDsa65PreflightDecision::BlockedHiddenManipulation(
+            HiddenManipulationReason::ConservationViolation,
+        )
+    } else if flags.toxic_oracle_or_matcher {
+        MlDsa65PreflightDecision::BlockedHiddenManipulation(
+            HiddenManipulationReason::ToxicOracleOrMatcher,
+        )
+    } else if flags.margin_insolvency {
+        MlDsa65PreflightDecision::BlockedHiddenManipulation(
+            HiddenManipulationReason::MarginInsolvency,
+        )
+    } else if flags.untrusted_origin_taint {
+        MlDsa65PreflightDecision::BlockedHiddenManipulation(
+            HiddenManipulationReason::UntrustedOriginTaint,
+        )
+    } else if flags.biometric_confirmed {
+        MlDsa65PreflightDecision::ApprovedMlDsa65
+    } else {
+        MlDsa65PreflightDecision::AwaitingBiometric
+    }
+}
+
+/// Build a [`HiddenManipulationFlags`] report directly from a Percolator contract simulation plus
+/// authority, cap, recipient, origin-taint, and biometric checks (`inspectSimulatedTransfer` in Lean, `PERC2g`).
+pub const fn inspect_simulated_percolator_transfer(
+    ledger: PercolatorLedger,
+    op: &PercolatorTransferOp,
+    authority_takeover: bool,
+    approval_over_cap: bool,
+    recipient_diff: bool,
+    origin_taint: bool,
+    biometric: bool,
+) -> HiddenManipulationFlags {
+    let sim = apply_percolator_step(ledger, op);
+    let toxic = op.oracle_stale || (op.price_move_bps > op.max_price_clamp_bps);
+    let insolvent = op.post_margin_bps < op.maint_margin_bps;
+    let conservation_fail = op.unauthorized_cross_domain_drain()
+        || (op.fee_bps > PERCOLATOR_BPS_DENOM)
+        || (op.amount > ledger.domain_balance(op.from_domain))
+        || sim.is_none();
+    HiddenManipulationFlags {
+        hidden_authority_takeover: authority_takeover,
+        approval_exceeds_user_cap: approval_over_cap,
+        recipient_mismatch: recipient_diff,
+        conservation_violation: conservation_fail,
+        toxic_oracle_or_matcher: toxic,
+        margin_insolvency: insolvent,
+        untrusted_origin_taint: origin_taint,
+        biometric_confirmed: biometric,
+    }
+}
+
+/// Six mandatory App Store & Google Play compliance gates for user-built declarative mobile apps
+/// (`StorePublishCheck` in Lean, `PUB1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct StorePublishChecklist {
+    /// App Store Guideline 2.5.2 declarative-only bundle verification passed.
+    pub declarative_only_252: bool,
+    /// Zero-egress privacy nutrition label matches runtime airlock proofs.
+    pub zero_egress_privacy_label: bool,
+    /// All OS hardware/sensor permission rationale strings are complete.
+    pub permission_rationales_complete: bool,
+    /// WCAG 2.1 contrast and all 5 canonical viewports passed Stage 1–3 oracle.
+    pub wcag_and_5_viewports_pass: bool,
+    /// Android 16 KiB ELF page-alignment verified for native `.so` binaries.
+    pub android_16kb_elf_aligned: bool,
+    /// Post-quantum `ML-DSA-65` manifest signature verified.
+    pub pq_manifest_signed: bool,
+}
+
+impl StorePublishChecklist {
+    /// Boolean publication gate requiring every single store compliance check (`canPublishToStore` in Lean).
+    pub const fn can_publish(&self) -> bool {
+        self.declarative_only_252
+            && self.zero_egress_privacy_label
+            && self.permission_rationales_complete
+            && self.wcag_and_5_viewports_pass
+            && self.android_16kb_elf_aligned
+            && self.pq_manifest_signed
+    }
+}
+
+/// Specific failing store-compliance blocker for actionable release diagnostics (`PublishBlocker` in Lean).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorePublishBlocker {
+    /// App Store Guideline 2.5.2 declarative-only gate failed.
+    AppStore252DeclarativeOnly,
+    /// Zero-egress privacy label verification failed.
+    ZeroEgressPrivacyLabel,
+    /// Required permission rationale strings incomplete.
+    PermissionRationales,
+    /// WCAG 2.1 contrast or 5-viewport layout audit failed.
+    WcagAnd5Viewports,
+    /// Android 16 KiB ELF page alignment gate failed.
+    Android16KbElfAlignment,
+    /// Post-quantum manifest signature verification failed.
+    PqManifestSignature,
+}
+
+impl StorePublishBlocker {
+    /// Canonical `snake_case` wire identifier matching `PublishBlocker.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AppStore252DeclarativeOnly => "app_store_252_declarative_only",
+            Self::ZeroEgressPrivacyLabel => "zero_egress_privacy_label",
+            Self::PermissionRationales => "permission_rationales",
+            Self::WcagAnd5Viewports => "wcag_and_5_viewports",
+            Self::Android16KbElfAlignment => "android_16kb_elf_alignment",
+            Self::PqManifestSignature => "pq_manifest_signature",
+        }
+    }
+}
+
+/// Diagnostic App Store & Google Play publishing gate decision (`PublishGateOutcome` in Lean, `PUB1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "outcome", content = "blocker", rename_all = "snake_case")]
+pub enum StorePublishDecision {
+    /// All 6 mandatory store compliance checks passed.
+    ReadyForStoreSubmission,
+    /// Publishing blocked by the first failing store compliance gate.
+    BlockedCompliance(StorePublishBlocker),
+}
+
+impl StorePublishDecision {
+    /// Canonical wire string matching `PublishGateOutcome.name` in Lean.
+    pub fn wire_name(self) -> String {
+        match self {
+            Self::ReadyForStoreSubmission => "ready_for_store_submission".to_string(),
+            Self::BlockedCompliance(blocker) => format!("blocked:{}", blocker.as_str()),
+        }
+    }
+
+    /// Returns `true` iff the app passed all 6 store submission gates.
+    pub const fn is_ready(self) -> bool {
+        matches!(self, Self::ReadyForStoreSubmission)
+    }
+}
+
+/// Evaluate all 6 App Store & Google Play publishing compliance gates (`evaluateStorePublish` in Lean).
+pub const fn evaluate_store_publish(checklist: &StorePublishChecklist) -> StorePublishDecision {
+    if !checklist.declarative_only_252 {
+        StorePublishDecision::BlockedCompliance(StorePublishBlocker::AppStore252DeclarativeOnly)
+    } else if !checklist.zero_egress_privacy_label {
+        StorePublishDecision::BlockedCompliance(StorePublishBlocker::ZeroEgressPrivacyLabel)
+    } else if !checklist.permission_rationales_complete {
+        StorePublishDecision::BlockedCompliance(StorePublishBlocker::PermissionRationales)
+    } else if !checklist.wcag_and_5_viewports_pass {
+        StorePublishDecision::BlockedCompliance(StorePublishBlocker::WcagAnd5Viewports)
+    } else if !checklist.android_16kb_elf_aligned {
+        StorePublishDecision::BlockedCompliance(StorePublishBlocker::Android16KbElfAlignment)
+    } else if !checklist.pq_manifest_signed {
+        StorePublishDecision::BlockedCompliance(StorePublishBlocker::PqManifestSignature)
+    } else {
+        StorePublishDecision::ReadyForStoreSubmission
+    }
+}
+
+// ============================================================================
+// 7. Hardware Introspection, `swpoh1` Proof-of-Human & Monotonic Guided Setup
+//    FSM (`HWI1`, `POH1`, `SETUP1`)
+// ============================================================================
+
+/// Maximum challenge freshness window (`120` seconds) for `swpoh1` presence proofs (`maxPohChallengeTtlSec` in Lean).
+pub const MAX_POH_CHALLENGE_TTL_SEC: u64 = 120;
+
+/// Exact number of Lean 4 conformance rows in `formal/hardware_setup_human_pq_table.json`.
+pub const LEAN_HARDWARE_SETUP_HUMAN_PQ_CONFORMANCE_ROWS: usize = 42;
+
+/// Host operating system class (`OsKind` in `formal/HardwareSetupAndHumanPqAttestationBounds.lean`, `HWI1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HardwareOsKind {
+    /// Apple iOS / iPadOS mobile sandbox.
+    Ios,
+    /// Android mobile OS.
+    Android,
+    /// macOS / Linux / Windows desktop workstation.
+    Desktop,
+}
+
+impl HardwareOsKind {
+    /// Canonical `snake_case` wire identifier matching `OsKind.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ios => "ios",
+            Self::Android => "android",
+            Self::Desktop => "desktop",
+        }
+    }
+
+    /// Parse a canonical OS kind wire identifier.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "ios" => Some(Self::Ios),
+            "android" => Some(Self::Android),
+            "desktop" => Some(Self::Desktop),
+            _ => None,
+        }
+    }
+}
+
+/// Coarse GPU/accelerator hardware class (`GpuClass` in Lean, `HWI1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HardwareGpuClass {
+    /// CPU-only execution without usable mobile GPU offload.
+    CpuOnly,
+    /// Entry-level mobile GPU.
+    MobileEntry,
+    /// Mid-range mobile GPU.
+    MobileMid,
+    /// Flagship mobile GPU (e.g., A18 Pro, Snapdragon 8 Elite, Tensor G5).
+    MobileFlagship,
+    /// Apple Silicon unified-memory GPU (M-series).
+    AppleSilicon,
+    /// Discrete workstation GPU.
+    DesktopDiscrete,
+}
+
+impl HardwareGpuClass {
+    /// Canonical `snake_case` wire identifier matching `GpuClass.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CpuOnly => "cpu_only",
+            Self::MobileEntry => "mobile_entry",
+            Self::MobileMid => "mobile_mid",
+            Self::MobileFlagship => "mobile_flagship",
+            Self::AppleSilicon => "apple_silicon",
+            Self::DesktopDiscrete => "desktop_discrete",
+        }
+    }
+}
+
+/// Probed hardware & power snapshot reported by the device introspector (`HardwareProfile` in Lean, `HWI1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HardwareIntrospectionProfile {
+    /// Total physical RAM in MiB.
+    pub ram_mb: u32,
+    /// Currently available working RAM headroom in MiB.
+    pub avail_ram_mb: u32,
+    /// iOS Jetsam per-process memory ceiling in MiB (`0` on non-iOS).
+    pub jetsam_mb: u32,
+    /// Performance CPU core count.
+    pub p_cores: u16,
+    /// Efficiency CPU core count.
+    pub e_cores: u16,
+    /// Coarse GPU/accelerator class.
+    pub gpu_class: HardwareGpuClass,
+    /// On-device NPU throughput in TOPS.
+    pub npu_tops: u16,
+    /// OS thermal pressure (`0` Nominal, `1` Fair, `2` Warm, `3` Serious, `4` Critical).
+    pub thermal_state: u8,
+    /// Battery charge percentage (`0..=100`).
+    pub battery_pct: u8,
+    /// Whether the device is connected to external power.
+    pub plugged_in: bool,
+    /// Host operating system class.
+    pub os_kind: HardwareOsKind,
+    /// Android API level (e.g., `34`, `35`, `36`) or iOS/Desktop major version.
+    pub os_api_level: u16,
+    /// Whether Android Virtualization Framework protected KVM is enabled on-device.
+    pub avf_pkvm: bool,
+    /// Paired trusted LAN companion node RAM in GiB (`0` when unpaired).
+    pub lan_paired_ram_gb: u16,
+}
+
+/// Runnable on-device model tier selected from a [`HardwareIntrospectionProfile`] (`ModelTier` in Lean, `HWI1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnableModelTier {
+    /// Below the 700 MiB minimum safe RAM floor; local inference blocked honestly.
+    BlockedInsufficientRam,
+    /// Tier 1 lightweight 270M router floor (safe thermal/battery downshift target).
+    Tier1Router270M,
+    /// Tier 2 LFM3 GSQ-RCO on-device coder/builder model.
+    Tier2CoderLfm3Gsq,
+    /// Tier 3 flagship multimodal vision sidecar + coder residency.
+    Tier3VisionSidecar,
+}
+
+impl RunnableModelTier {
+    /// Canonical `snake_case` wire identifier matching `ModelTier.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BlockedInsufficientRam => "blocked_insufficient_ram",
+            Self::Tier1Router270M => "tier1_router_270m",
+            Self::Tier2CoderLfm3Gsq => "tier2_coder_lfm3_gsq",
+            Self::Tier3VisionSidecar => "tier3_vision_sidecar",
+        }
+    }
+
+    /// Parse a canonical model tier wire identifier.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "blocked_insufficient_ram" => Some(Self::BlockedInsufficientRam),
+            "tier1_router_270m" => Some(Self::Tier1Router270M),
+            "tier2_coder_lfm3_gsq" => Some(Self::Tier2CoderLfm3Gsq),
+            "tier3_vision_sidecar" => Some(Self::Tier3VisionSidecar),
+            _ => None,
+        }
+    }
+}
+
+/// KV-cache precision / quantization selection matching Model #7 `KvPrecision` in Lean (`HWI1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimalKvSelection {
+    /// Uncompressed FP16 KV cache (never selected on mobile or LFM3).
+    F16,
+    /// 8-bit Q8_0 KV cache (desktop high-RAM only; never selected on mobile or LFM3).
+    Q8_0,
+    /// 4-bit GSQ Q4_0 compressed KV cache.
+    GsqQ4_0,
+    /// 4-bit Hadamard-rotated Q4_0 compressed KV cache.
+    RotatedQ4_0,
+    /// Extreme memory/thermal-pressure TurboQuant K3/V2 compressed KV cache.
+    TurboQuantK3V2,
+    /// Inference blocked due to insufficient RAM (`< 700 MiB`).
+    NoneBlocked,
+}
+
+impl OptimalKvSelection {
+    /// Canonical `snake_case` wire identifier matching Lean Model #7 `KvPrecision.name`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Q8_0 => "q8_0",
+            Self::GsqQ4_0 => "gsq_q4_0",
+            Self::RotatedQ4_0 => "rotated_q4_0",
+            Self::TurboQuantK3V2 => "turboquant_k3v2",
+            Self::NoneBlocked => "none_blocked",
+        }
+    }
+
+    /// Returns `true` iff this KV mode is uncompressed (`f16` or `q8_0`), which is strictly
+    /// forbidden on all mobile devices and all LFM3 configurations (`HWI1`).
+    pub const fn is_uncompressed(self) -> bool {
+        matches!(self, Self::F16 | Self::Q8_0)
+    }
+}
+
+/// Four-tier OS-honest execution sandbox substrate (`ExecutionSubstrate` in Lean, `HWI1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionSubstrateTier {
+    /// Universal zero-privilege in-process WASI sandbox.
+    InProcessWasi,
+    /// Android 15+ (API `>= 35`) AVF protected-KVM rootless Podman micro-VM.
+    AndroidAvfPkvmPodman,
+    /// Paired trusted LAN companion micro-VM (`>= 8 GiB` companion RAM).
+    PairedLanMicroVm,
+    /// Local desktop Docker daemon (desktop workstations only; never claimed on iOS/Android).
+    DesktopLocalDockerd,
+}
+
+impl ExecutionSubstrateTier {
+    /// Canonical `snake_case` wire identifier matching `ExecutionSubstrate.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InProcessWasi => "in_process_wasi",
+            Self::AndroidAvfPkvmPodman => "android_avf_pkvm_podman",
+            Self::PairedLanMicroVm => "paired_lan_micro_vm",
+            Self::DesktopLocalDockerd => "desktop_local_dockerd",
+        }
+    }
+
+    /// Parse a canonical execution substrate wire identifier.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "in_process_wasi" => Some(Self::InProcessWasi),
+            "android_avf_pkvm_podman" => Some(Self::AndroidAvfPkvmPodman),
+            "paired_lan_micro_vm" => Some(Self::PairedLanMicroVm),
+            "desktop_local_dockerd" => Some(Self::DesktopLocalDockerd),
+            _ => None,
+        }
+    }
+}
+
+/// Deterministic hardware-honest model tier selector (`selectRunnableModelTier` in Lean, `HWI1`).
+pub const fn select_runnable_model_tier(
+    profile: &HardwareIntrospectionProfile,
+) -> RunnableModelTier {
+    if profile.avail_ram_mb < 700 {
+        RunnableModelTier::BlockedInsufficientRam
+    } else if profile.avail_ram_mb >= 4200
+        && profile.thermal_state <= 1
+        && (profile.plugged_in || profile.battery_pct >= 25)
+    {
+        RunnableModelTier::Tier3VisionSidecar
+    } else if profile.avail_ram_mb >= 1800
+        && profile.thermal_state <= 2
+        && (profile.plugged_in || profile.battery_pct >= 15)
+    {
+        RunnableModelTier::Tier2CoderLfm3Gsq
+    } else {
+        RunnableModelTier::Tier1Router270M
+    }
+}
+
+/// Memory, Jetsam, thermal, or unplugged-battery pressure predicate for Tier-2 LFM3 KV
+/// (`isLfm3UnderPressure` in Lean, `HWI1`).
+pub const fn is_lfm3_under_pressure(profile: &HardwareIntrospectionProfile) -> bool {
+    profile.avail_ram_mb < 3200
+        || profile.thermal_state >= 2
+        || (matches!(profile.os_kind, HardwareOsKind::Ios) && profile.jetsam_mb <= 3600)
+        || (!profile.plugged_in && profile.battery_pct < 30)
+}
+
+/// Deterministic KV-cache precision selector (`selectOptimalKvPrecision` in Lean, `HWI1`).
+///
+/// Guarantees LFM3 and all mobile devices (`Ios`/`Android`) never select uncompressed `F16` or `Q8_0`.
+pub const fn select_optimal_kv_precision(
+    profile: &HardwareIntrospectionProfile,
+    tier: RunnableModelTier,
+) -> OptimalKvSelection {
+    match tier {
+        RunnableModelTier::BlockedInsufficientRam => OptimalKvSelection::NoneBlocked,
+        RunnableModelTier::Tier1Router270M => {
+            if profile.avail_ram_mb < 1800
+                || profile.thermal_state >= 2
+                || (matches!(profile.os_kind, HardwareOsKind::Ios) && profile.jetsam_mb < 2500)
+            {
+                OptimalKvSelection::TurboQuantK3V2
+            } else if matches!(profile.os_kind, HardwareOsKind::Desktop)
+                && profile.avail_ram_mb >= 8192
+            {
+                OptimalKvSelection::Q8_0
+            } else {
+                OptimalKvSelection::GsqQ4_0
+            }
+        }
+        RunnableModelTier::Tier2CoderLfm3Gsq => {
+            if is_lfm3_under_pressure(profile) {
+                OptimalKvSelection::TurboQuantK3V2
+            } else if profile.avail_ram_mb >= 5600 && profile.thermal_state == 0 {
+                OptimalKvSelection::RotatedQ4_0
+            } else {
+                OptimalKvSelection::GsqQ4_0
+            }
+        }
+        RunnableModelTier::Tier3VisionSidecar => {
+            if matches!(profile.os_kind, HardwareOsKind::Desktop)
+                && profile.avail_ram_mb >= 16384
+                && profile.thermal_state == 0
+            {
+                OptimalKvSelection::Q8_0
+            } else if profile.avail_ram_mb < 6144
+                || profile.thermal_state >= 1
+                || (matches!(profile.os_kind, HardwareOsKind::Ios) && profile.jetsam_mb <= 5500)
+            {
+                OptimalKvSelection::TurboQuantK3V2
+            } else {
+                OptimalKvSelection::RotatedQ4_0
+            }
+        }
+    }
+}
+
+/// Exact per-tier availability predicate for the 4-tier execution sandbox matrix
+/// (`substrateAvailable` in Lean, `HWI1`).
+pub const fn execution_substrate_available(
+    profile: &HardwareIntrospectionProfile,
+    substrate: ExecutionSubstrateTier,
+) -> bool {
+    match substrate {
+        ExecutionSubstrateTier::InProcessWasi => true,
+        ExecutionSubstrateTier::AndroidAvfPkvmPodman => {
+            matches!(profile.os_kind, HardwareOsKind::Android)
+                && profile.os_api_level >= 35
+                && profile.avf_pkvm
+        }
+        ExecutionSubstrateTier::PairedLanMicroVm => profile.lan_paired_ram_gb >= 8,
+        ExecutionSubstrateTier::DesktopLocalDockerd => {
+            matches!(profile.os_kind, HardwareOsKind::Desktop)
+        }
+    }
+}
+
+/// Deterministic highest-capability OS-honest execution sandbox selector
+/// (`selectExecutionSubstrate` in Lean, `HWI1`).
+pub const fn select_execution_substrate(
+    profile: &HardwareIntrospectionProfile,
+) -> ExecutionSubstrateTier {
+    if matches!(profile.os_kind, HardwareOsKind::Desktop) {
+        ExecutionSubstrateTier::DesktopLocalDockerd
+    } else if profile.lan_paired_ram_gb >= 8 {
+        ExecutionSubstrateTier::PairedLanMicroVm
+    } else if matches!(profile.os_kind, HardwareOsKind::Android)
+        && profile.os_api_level >= 35
+        && profile.avf_pkvm
+    {
+        ExecutionSubstrateTier::AndroidAvfPkvmPodman
+    } else {
+        ExecutionSubstrateTier::InProcessWasi
+    }
+}
+
+/// Deterministic domain-separated 64-bit tag mixer (`mixTag` in Lean, `POH1`).
+pub const fn swpoh1_mix_tag(domain: u64, a: u64, b: u64, c: u64) -> u64 {
+    domain
+        .wrapping_mul(2_654_435_761)
+        .wrapping_add(a.wrapping_mul(2_246_822_519))
+        .wrapping_add(b.wrapping_mul(3_266_489_917))
+        .wrapping_add(c.wrapping_mul(668_265_263))
+}
+
+/// Freshness + monotonic anti-replay challenge issued to a user's PQ identity
+/// (`HumanPresenceChallenge` in Lean, `POH1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SwPoh1Challenge {
+    /// Single-use cryptographic challenge nonce.
+    pub nonce: u64,
+    /// Challenge issue UNIX timestamp in seconds.
+    pub issued_at_sec: u64,
+    /// Requested challenge time-to-live in seconds (capped at [`MAX_POH_CHALLENGE_TTL_SEC`]).
+    pub ttl_sec: u64,
+    /// Previous verified hardware monotonic counter.
+    pub prev_counter: u64,
+    /// New monotonic hardware counter presented by the enclave.
+    pub new_counter: u64,
+}
+
+/// Local hardware enclave (Apple Secure Enclave / Android StrongBox) presence evidence tied to
+/// a Post-Quantum (`ML-DSA-65`) root DID (`EnclavePresenceProof` in Lean, `POH1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SwPoh1EnclaveProof {
+    /// Post-quantum root decentralized identifier.
+    pub pq_did: u64,
+    /// Bound hardware enclave key identifier.
+    pub enclave_id: u64,
+    /// Whether the `ML-DSA-65` root signature over the enclave binding verified.
+    pub pq_root_valid: bool,
+    /// Whether the enclave is hardware-backed (Secure Enclave / StrongBox, not emulated).
+    pub enclave_hardware_backed: bool,
+    /// Whether local biometric verification unlocked the enclave key.
+    pub local_biometric_unlocked: bool,
+    /// Whether the local human liveness gesture passed.
+    pub liveness_gesture_passed: bool,
+    /// Whether this device enclave binding is currently active (not revoked).
+    pub enclave_binding_active: bool,
+    /// Biometric template bytes leaked outside the hardware enclave (always `0` on capture).
+    pub biometric_bytes_leaked: u64,
+}
+
+/// Emitted `swpoh1` Proof-of-Human attestation wire payload (`SwPoh1Attestation` in Lean, `POH1`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SwPoh1Attestation {
+    /// Protocol version tag (`"swpoh1"`).
+    pub protocol_tag: String,
+    /// Attested post-quantum root DID.
+    pub pq_did: u64,
+    /// Attested hardware enclave identifier.
+    pub enclave_id: u64,
+    /// Echoed challenge nonce.
+    pub nonce: u64,
+    /// Verified advancing monotonic enclave counter.
+    pub counter: u64,
+    /// Attestation UNIX timestamp in seconds.
+    pub attested_at_sec: u64,
+    /// Domain-separated `ML-DSA-65` signature tag.
+    pub mldsa65_sig_tag: u64,
+    /// Domain-separated hardware enclave quote tag.
+    pub enclave_quote_tag: u64,
+    /// Biometric template bytes included in the payload (strictly `0`).
+    pub biometric_bytes_in_payload: u64,
+    /// Raw seed bytes included in the payload (strictly `0`).
+    pub raw_seed_bytes_in_payload: u64,
+    /// Ambient cloud egress bytes incurred (strictly `0`).
+    pub ambient_cloud_egress_bytes: u64,
+}
+
+/// Typed fail-closed rejection causes for `swpoh1` verification (`PohRejectionReason` in Lean, `POH1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwPoh1RejectionReason {
+    /// Post-quantum `ML-DSA-65` root verification failed.
+    InvalidPqRoot,
+    /// Enclave is software-emulated rather than hardware-backed.
+    EnclaveNotHardwareBacked,
+    /// Device enclave binding was revoked (e.g., lost/stolen phone recovered onto new device).
+    EnclaveBindingRevoked,
+    /// Local biometric presence unlock missing (blocks automated bots).
+    MissingLocalBiometric,
+    /// Local liveness gesture check missing.
+    MissingLivenessGesture,
+    /// Monotonic anti-replay counter did not strictly advance (`new_counter <= prev_counter`).
+    ReplayCounterNotAdvancing,
+    /// Evaluation timestamp precedes challenge issue timestamp (`now_sec < issued_at_sec`).
+    ChallengeClockBeforeIssue,
+    /// Challenge TTL exceeds [`MAX_POH_CHALLENGE_TTL_SEC`] (`120` s).
+    ChallengeTtlExceedsCap,
+    /// Challenge age exceeds `ttl_sec`.
+    ChallengeExpired,
+}
+
+impl SwPoh1RejectionReason {
+    /// Canonical `snake_case` wire identifier matching `PohRejectionReason.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidPqRoot => "invalid_pq_root",
+            Self::EnclaveNotHardwareBacked => "enclave_not_hardware_backed",
+            Self::EnclaveBindingRevoked => "enclave_binding_revoked",
+            Self::MissingLocalBiometric => "missing_local_biometric",
+            Self::MissingLivenessGesture => "missing_liveness_gesture",
+            Self::ReplayCounterNotAdvancing => "replay_counter_not_advancing",
+            Self::ChallengeClockBeforeIssue => "challenge_clock_before_issue",
+            Self::ChallengeTtlExceedsCap => "challenge_ttl_exceeds_cap",
+            Self::ChallengeExpired => "challenge_expired",
+        }
+    }
+}
+
+/// Decision produced by [`verify_and_emit_swpoh1`] (`PohDecision` in Lean, `POH1`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum SwPoh1Decision {
+    /// All 7 cryptographic, hardware enclave, biometric, liveness, anti-replay, and freshness
+    /// conditions passed; zero-egress `swpoh1` attestation emitted.
+    Accepted(SwPoh1Attestation),
+    /// Verification failed closed with the first violated guard reason.
+    Rejected(SwPoh1RejectionReason),
+}
+
+impl SwPoh1Decision {
+    /// Canonical wire string matching `PohDecision.name` in Lean.
+    pub fn wire_name(&self) -> String {
+        match self {
+            Self::Accepted(_) => "accepted_swpoh1".to_string(),
+            Self::Rejected(reason) => format!("rejected:{}", reason.as_str()),
+        }
+    }
+
+    /// Returns `true` iff `swpoh1` verification accepted and emitted an attestation (`isPohAccepted` in Lean).
+    pub const fn is_accepted(&self) -> bool {
+        matches!(self, Self::Accepted(_))
+    }
+}
+
+/// Capture an enclave presence proof locally inside Secure Enclave / StrongBox with strictly `0`
+/// leaked biometric template bytes (`captureEnclavePresence` in Lean, `POH1`).
+pub const fn capture_swpoh1_enclave_presence(
+    pq_did: u64,
+    enclave_id: u64,
+    pq_root_valid: bool,
+    enclave_hardware_backed: bool,
+    enclave_binding_active: bool,
+    local_biometric_unlocked: bool,
+    liveness_gesture_passed: bool,
+) -> SwPoh1EnclaveProof {
+    SwPoh1EnclaveProof {
+        pq_did,
+        enclave_id,
+        pq_root_valid,
+        enclave_hardware_backed,
+        local_biometric_unlocked,
+        liveness_gesture_passed,
+        enclave_binding_active,
+        biometric_bytes_leaked: 0,
+    }
+}
+
+/// Verify ALL 7 `swpoh1` Proof-of-Human conditions and emit a zero-egress attestation iff all 7 hold
+/// (`verifyAndEmitSwPoh1` in Lean, `POH1`).
+pub fn verify_and_emit_swpoh1(
+    challenge: &SwPoh1Challenge,
+    proof: &SwPoh1EnclaveProof,
+    now_sec: u64,
+) -> SwPoh1Decision {
+    if !proof.pq_root_valid {
+        SwPoh1Decision::Rejected(SwPoh1RejectionReason::InvalidPqRoot)
+    } else if !proof.enclave_hardware_backed {
+        SwPoh1Decision::Rejected(SwPoh1RejectionReason::EnclaveNotHardwareBacked)
+    } else if !proof.enclave_binding_active {
+        SwPoh1Decision::Rejected(SwPoh1RejectionReason::EnclaveBindingRevoked)
+    } else if !proof.local_biometric_unlocked {
+        SwPoh1Decision::Rejected(SwPoh1RejectionReason::MissingLocalBiometric)
+    } else if !proof.liveness_gesture_passed {
+        SwPoh1Decision::Rejected(SwPoh1RejectionReason::MissingLivenessGesture)
+    } else if challenge.new_counter <= challenge.prev_counter {
+        SwPoh1Decision::Rejected(SwPoh1RejectionReason::ReplayCounterNotAdvancing)
+    } else if now_sec < challenge.issued_at_sec {
+        SwPoh1Decision::Rejected(SwPoh1RejectionReason::ChallengeClockBeforeIssue)
+    } else if challenge.ttl_sec > MAX_POH_CHALLENGE_TTL_SEC {
+        SwPoh1Decision::Rejected(SwPoh1RejectionReason::ChallengeTtlExceedsCap)
+    } else if now_sec - challenge.issued_at_sec > challenge.ttl_sec {
+        SwPoh1Decision::Rejected(SwPoh1RejectionReason::ChallengeExpired)
+    } else {
+        SwPoh1Decision::Accepted(SwPoh1Attestation {
+            protocol_tag: "swpoh1".to_string(),
+            pq_did: proof.pq_did,
+            enclave_id: proof.enclave_id,
+            nonce: challenge.nonce,
+            counter: challenge.new_counter,
+            attested_at_sec: now_sec,
+            mldsa65_sig_tag: swpoh1_mix_tag(
+                0x504F_4831,
+                proof.pq_did,
+                challenge.nonce,
+                challenge.new_counter,
+            ),
+            enclave_quote_tag: swpoh1_mix_tag(
+                0x454E_434C,
+                proof.enclave_id,
+                challenge.nonce,
+                now_sec,
+            ),
+            biometric_bytes_in_payload: 0,
+            raw_seed_bytes_in_payload: 0,
+            ambient_cloud_egress_bytes: 0,
+        })
+    }
+}
+
+/// Result of recovering a 24-word PQ wallet onto a replacement device enclave (`DeviceEnclaveRebind` in Lean).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SwPoh1DeviceEnclaveRebind {
+    /// Preserved post-quantum root DID.
+    pub pq_did: u64,
+    /// Revoked proof state of the old/lost device enclave.
+    pub old_enclave: SwPoh1EnclaveProof,
+    /// Newly bound replacement device enclave (initialized locked until fresh biometric presence).
+    pub new_enclave: SwPoh1EnclaveProof,
+    /// Whether recovery occurred via the 24-word paper backup flow.
+    pub recovered_via_24_words: bool,
+}
+
+/// Recover a 24-word PQ wallet onto a new device enclave: preserves `pq_did`, revokes the old
+/// enclave binding, and requires fresh biometric + liveness unlock on the replacement enclave
+/// (`rebindWalletToNewDevice` in Lean, `POH1`).
+pub const fn rebind_wallet_to_new_device(
+    old_proof: &SwPoh1EnclaveProof,
+    new_enclave_id: u64,
+    new_hardware_backed: bool,
+) -> SwPoh1DeviceEnclaveRebind {
+    let revoked_old = SwPoh1EnclaveProof {
+        enclave_binding_active: false,
+        ..*old_proof
+    };
+    let fresh_new = SwPoh1EnclaveProof {
+        pq_did: old_proof.pq_did,
+        enclave_id: new_enclave_id,
+        pq_root_valid: old_proof.pq_root_valid,
+        enclave_hardware_backed: new_hardware_backed,
+        local_biometric_unlocked: false,
+        liveness_gesture_passed: false,
+        enclave_binding_active: true,
+        biometric_bytes_leaked: 0,
+    };
+    SwPoh1DeviceEnclaveRebind {
+        pq_did: old_proof.pq_did,
+        old_enclave: revoked_old,
+        new_enclave: fresh_new,
+        recovered_via_24_words: true,
+    }
+}
+
+/// Present fresh local biometric + liveness gesture on the newly bound enclave without leaking any
+/// biometric template bytes (`unlockReboundEnclaveWithBiometric` in Lean, `POH1`).
+pub const fn unlock_rebound_enclave_with_biometric(
+    proof: &SwPoh1EnclaveProof,
+) -> SwPoh1EnclaveProof {
+    SwPoh1EnclaveProof {
+        local_biometric_unlocked: true,
+        liveness_gesture_passed: true,
+        biometric_bytes_leaked: 0,
+        ..*proof
+    }
+}
+
+/// Six-stage monotonic guided setup lifecycle (`0..=6`) (`SetupStage` in Lean, `SETUP1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupStage {
+    /// Stage 0: fresh uninitialized device before hardware introspection.
+    Step0Uninitialized,
+    /// Stage 1: device hardware & thermal/power snapshot probed locally.
+    Step1HardwareProbed,
+    /// Stage 2: runnable model tier, compressed KV precision, and execution substrate planned.
+    Step2ModelsAndKvPlanned,
+    /// Stage 3: sovereign zero-egress privacy bubble locked.
+    Step3PrivacyBubbleLocked,
+    /// Stage 4: post-quantum `ML-DSA-65` + `ML-KEM-768` wallet secured with 24-word recovery.
+    Step4PqWalletSecured,
+    /// Stage 5: local hardware enclave + human biometric presence bound (`swpoh1` enabled).
+    Step5HumanEnclaveBound,
+    /// Stage 6: fully provisioned, sovereign ready state.
+    Step6SovereignReady,
+}
+
+impl SetupStage {
+    /// All 7 setup stages in canonical monotonic order.
+    pub const ALL: [Self; 7] = [
+        Self::Step0Uninitialized,
+        Self::Step1HardwareProbed,
+        Self::Step2ModelsAndKvPlanned,
+        Self::Step3PrivacyBubbleLocked,
+        Self::Step4PqWalletSecured,
+        Self::Step5HumanEnclaveBound,
+        Self::Step6SovereignReady,
+    ];
+
+    /// Monotonic numeric stage rank (`0..=6`, `SetupStage.rank` in Lean).
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Step0Uninitialized => 0,
+            Self::Step1HardwareProbed => 1,
+            Self::Step2ModelsAndKvPlanned => 2,
+            Self::Step3PrivacyBubbleLocked => 3,
+            Self::Step4PqWalletSecured => 4,
+            Self::Step5HumanEnclaveBound => 5,
+            Self::Step6SovereignReady => 6,
+        }
+    }
+
+    /// Canonical `snake_case` wire identifier matching `SetupStage.name` in Lean.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Step0Uninitialized => "step0_uninitialized",
+            Self::Step1HardwareProbed => "step1_hardware_probed",
+            Self::Step2ModelsAndKvPlanned => "step2_models_and_kv_planned",
+            Self::Step3PrivacyBubbleLocked => "step3_privacy_bubble_locked",
+            Self::Step4PqWalletSecured => "step4_pq_wallet_secured",
+            Self::Step5HumanEnclaveBound => "step5_human_enclave_bound",
+            Self::Step6SovereignReady => "step6_sovereign_ready",
+        }
+    }
+
+    /// Parse a canonical setup stage wire identifier.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "step0_uninitialized" => Some(Self::Step0Uninitialized),
+            "step1_hardware_probed" => Some(Self::Step1HardwareProbed),
+            "step2_models_and_kv_planned" => Some(Self::Step2ModelsAndKvPlanned),
+            "step3_privacy_bubble_locked" => Some(Self::Step3PrivacyBubbleLocked),
+            "step4_pq_wallet_secured" => Some(Self::Step4PqWalletSecured),
+            "step5_human_enclave_bound" => Some(Self::Step5HumanEnclaveBound),
+            "step6_sovereign_ready" => Some(Self::Step6SovereignReady),
+            _ => None,
+        }
+    }
+}
+
+/// Complete monotonic guided setup & introspection session state (`SetupSessionState` in Lean, `SETUP1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SetupFsmState {
+    /// Current monotonic setup lifecycle stage.
+    pub stage: SetupStage,
+    /// Most recent probed hardware snapshot (`Some` from Stage 1 onward).
+    pub hardware: Option<HardwareIntrospectionProfile>,
+    /// Selected runnable on-device model tier (`Some` from Stage 2 onward).
+    pub planned_tier: Option<RunnableModelTier>,
+    /// Selected compressed KV-cache precision (`Some` from Stage 2 onward).
+    pub planned_kv: Option<OptimalKvSelection>,
+    /// Selected OS-honest execution substrate (`Some` from Stage 2 onward).
+    pub planned_substrate: Option<ExecutionSubstrateTier>,
+    /// Whether the sovereign zero-egress privacy bubble is locked (`true` from Stage 3 onward).
+    pub privacy_bubble_locked: bool,
+    /// Provisioned post-quantum root DID (`Some` from Stage 4 onward).
+    pub pq_did: Option<u64>,
+    /// Bound hardware enclave identifier (`Some` from Stage 5 onward).
+    pub enclave_id: Option<u64>,
+    /// Whether local human biometric presence is bound to the enclave (`true` from Stage 5 onward).
+    pub human_enclave_bound: bool,
+    /// Total cloud network egress bytes incurred during setup (strictly `0`).
+    pub cloud_egress_bytes: u64,
+}
+
+impl Default for SetupFsmState {
+    fn default() -> Self {
+        Self {
+            stage: SetupStage::Step0Uninitialized,
+            hardware: None,
+            planned_tier: None,
+            planned_kv: None,
+            planned_substrate: None,
+            privacy_bubble_locked: false,
+            pq_did: None,
+            enclave_id: None,
+            human_enclave_bound: false,
+            cloud_egress_bytes: 0,
+        }
+    }
+}
+
+impl SetupFsmState {
+    /// High-risk PQ / `swpoh1` signing authorization gate: unconditionally blocked in stages `0..=4`,
+    /// enabled ONLY at `Step5HumanEnclaveBound` or `Step6SovereignReady` with locked bubble, secured
+    /// PQ DID, and bound human enclave (`canPerformHighRiskPqPohSigning` in Lean, `SETUP1`).
+    pub const fn can_perform_high_risk_pq_poh_signing(&self) -> bool {
+        match self.stage {
+            SetupStage::Step5HumanEnclaveBound | SetupStage::Step6SovereignReady => {
+                self.pq_did.is_some()
+                    && self.enclave_id.is_some()
+                    && self.human_enclave_bound
+                    && self.privacy_bubble_locked
+            }
+            _ => false,
+        }
+    }
+
+    /// Runtime checker for the Lean reachability invariant `SetupSessionState.wellFormed` (`SETUP1`).
+    pub const fn is_well_formed(&self) -> bool {
+        let rank = self.stage.rank();
+        let c1 = rank < 1 || self.hardware.is_some();
+        let c2 = rank < 2
+            || (self.planned_tier.is_some()
+                && self.planned_kv.is_some()
+                && self.planned_substrate.is_some());
+        let c3 = rank < 3 || self.privacy_bubble_locked;
+        let c4 = if rank >= 4 {
+            self.pq_did.is_some()
+        } else {
+            self.pq_did.is_none()
+        };
+        let c5 = if rank >= 5 {
+            self.enclave_id.is_some() && self.human_enclave_bound
+        } else {
+            self.enclave_id.is_none() && !self.human_enclave_bound
+        };
+        c1 && c2 && c3 && c4 && c5
+    }
+}
+
+/// Offline events driving the guided setup & runtime hardware re-introspection FSM
+/// (`SetupEvent` in Lean, `SETUP1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum SetupFsmEvent {
+    /// Stage 0 -> 1: probe device hardware, memory, thermal, power, and OS capabilities.
+    ProbeHardware(HardwareIntrospectionProfile),
+    /// Stage 1 -> 2: plan optimal runnable model tier, compressed KV mode, and execution substrate.
+    PlanModelsAndKv,
+    /// Stage 2 -> 3: lock the zero-egress sovereign privacy bubble.
+    LockPrivacyBubble,
+    /// Stage 3 -> 4: generate/restore post-quantum `ML-DSA-65` + `ML-KEM-768` wallet root DID.
+    SecurePqWallet {
+        /// Provisioned post-quantum root DID.
+        pq_did: u64,
+    },
+    /// Stage 4 -> 5: bind local hardware enclave with verified biometric + liveness presence.
+    BindHumanEnclave {
+        /// Bound hardware enclave identifier.
+        enclave_id: u64,
+        /// Local biometric unlock succeeded.
+        biometric_passed: bool,
+        /// Local human liveness gesture succeeded.
+        liveness_passed: bool,
+        /// Enclave is hardware-backed (Secure Enclave / StrongBox).
+        hardware_backed: bool,
+    },
+    /// Stage 5 -> 6: finalize setup into sovereign-ready state.
+    FinalizeSovereignReady,
+    /// Live runtime re-introspection on thermal/battery/LAN-pairing change without regressing stage
+    /// or losing PQ identity / human enclave binding.
+    RuntimeHardwareShift(HardwareIntrospectionProfile),
+}
+
+impl SetupFsmEvent {
+    /// Canonical `snake_case` wire identifier matching `SetupEvent.name` in Lean.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::ProbeHardware(_) => "probe_hardware",
+            Self::PlanModelsAndKv => "plan_models_and_kv",
+            Self::LockPrivacyBubble => "lock_privacy_bubble",
+            Self::SecurePqWallet { .. } => "secure_pq_wallet",
+            Self::BindHumanEnclave { .. } => "bind_human_enclave",
+            Self::FinalizeSovereignReady => "finalize_sovereign_ready",
+            Self::RuntimeHardwareShift(_) => "runtime_hardware_shift",
+        }
+    }
+
+    /// Returns `true` iff this event is [`Self::RuntimeHardwareShift`] (`SetupEvent.isRuntimeShift` in Lean).
+    pub const fn is_runtime_shift(&self) -> bool {
+        matches!(self, Self::RuntimeHardwareShift(_))
+    }
+}
+
+/// Single deterministic offline transition of the monotonic guided setup FSM (`stepSetup` in Lean, `SETUP1`).
+pub const fn step_setup_fsm(state: &SetupFsmState, event: &SetupFsmEvent) -> Option<SetupFsmState> {
+    match *event {
+        SetupFsmEvent::ProbeHardware(profile) => match state.stage {
+            SetupStage::Step0Uninitialized => Some(SetupFsmState {
+                stage: SetupStage::Step1HardwareProbed,
+                hardware: Some(profile),
+                ..*state
+            }),
+            _ => None,
+        },
+        SetupFsmEvent::PlanModelsAndKv => match (state.stage, state.hardware) {
+            (SetupStage::Step1HardwareProbed, Some(profile)) => {
+                let tier = select_runnable_model_tier(&profile);
+                let kv = select_optimal_kv_precision(&profile, tier);
+                let substrate = select_execution_substrate(&profile);
+                Some(SetupFsmState {
+                    stage: SetupStage::Step2ModelsAndKvPlanned,
+                    planned_tier: Some(tier),
+                    planned_kv: Some(kv),
+                    planned_substrate: Some(substrate),
+                    ..*state
+                })
+            }
+            _ => None,
+        },
+        SetupFsmEvent::LockPrivacyBubble => match state.stage {
+            SetupStage::Step2ModelsAndKvPlanned => Some(SetupFsmState {
+                stage: SetupStage::Step3PrivacyBubbleLocked,
+                privacy_bubble_locked: true,
+                ..*state
+            }),
+            _ => None,
+        },
+        SetupFsmEvent::SecurePqWallet { pq_did } => match (state.stage, state.pq_did) {
+            (SetupStage::Step3PrivacyBubbleLocked, None) => Some(SetupFsmState {
+                stage: SetupStage::Step4PqWalletSecured,
+                pq_did: Some(pq_did),
+                ..*state
+            }),
+            _ => None,
+        },
+        SetupFsmEvent::BindHumanEnclave {
+            enclave_id,
+            biometric_passed,
+            liveness_passed,
+            hardware_backed,
+        } => match (state.stage, state.enclave_id, state.human_enclave_bound) {
+            (SetupStage::Step4PqWalletSecured, None, false)
+                if biometric_passed && liveness_passed && hardware_backed =>
+            {
+                Some(SetupFsmState {
+                    stage: SetupStage::Step5HumanEnclaveBound,
+                    enclave_id: Some(enclave_id),
+                    human_enclave_bound: true,
+                    ..*state
+                })
+            }
+            _ => None,
+        },
+        SetupFsmEvent::FinalizeSovereignReady => match state.stage {
+            SetupStage::Step5HumanEnclaveBound => Some(SetupFsmState {
+                stage: SetupStage::Step6SovereignReady,
+                ..*state
+            }),
+            _ => None,
+        },
+        SetupFsmEvent::RuntimeHardwareShift(new_profile) => match state.stage {
+            SetupStage::Step0Uninitialized => None,
+            SetupStage::Step1HardwareProbed => Some(SetupFsmState {
+                hardware: Some(new_profile),
+                ..*state
+            }),
+            _ => {
+                let tier = select_runnable_model_tier(&new_profile);
+                let kv = select_optimal_kv_precision(&new_profile, tier);
+                let substrate = select_execution_substrate(&new_profile);
+                Some(SetupFsmState {
+                    hardware: Some(new_profile),
+                    planned_tier: Some(tier),
+                    planned_kv: Some(kv),
+                    planned_substrate: Some(substrate),
+                    ..*state
+                })
+            }
+        },
+    }
+}
+
+/// Execute a finite sequence of guided setup events, failing closed on the first rejected event
+/// (`runSetupTrace` in Lean, `SETUP1`).
+pub fn run_setup_fsm_trace(
+    state: &SetupFsmState,
+    events: &[SetupFsmEvent],
+) -> Option<SetupFsmState> {
+    let mut cur = *state;
+    for ev in events {
+        cur = step_setup_fsm(&cur, ev)?;
+    }
+    Some(cur)
+}
+
+// ============================================================================
+// 8. Embedded 857-Row Lean 4 Conformance Test Suite + Live Gene-Splice E2E
+//    (`857 + 30 markdown_context = 887` Total Locked Mobile Lean Rows)
 // ============================================================================
 
 #[cfg(test)]
@@ -3991,5 +5813,1310 @@ mod tests {
         let gate_next =
             decide_oracle_transition(OracleStageOutcome::from_oracle_report(&oracle), 2);
         assert_eq!(gate_next, BuilderEvolutionState::LiveCanvas);
+    }
+
+    /// Test 6: Exhaustively locks all 45 rows of `formal/pq_wallet_percolator_safety_table.json`
+    /// (`8` PQW1 mnemonic round-trip + `7` PQW2 seed-sink & burn/swzip isolation + `9` PERC1
+    /// Percolator conservation & rollback + `4` PERC3 checked arithmetic + `10` PERC2 pre-flight
+    /// `ML-DSA-65` guard + `7` PUB1 store publish gate rows) plus exhaustive `2^8` & `2^6` theorem
+    /// checks.
+    #[test]
+    fn conformance_pq_wallet_percolator_safety_table_45_rows() {
+        let raw = include_str!("../../../formal/pq_wallet_percolator_safety_table.json");
+        let rows: Vec<[String; 4]> = serde_json::from_str(raw)
+            .expect("formal/pq_wallet_percolator_safety_table.json must parse as 4-col rows");
+        assert_eq!(
+            rows.len(),
+            LEAN_PQ_WALLET_PERCOLATOR_CONFORMANCE_ROWS,
+            "pq_wallet_percolator_safety_table.json must contain exactly 45 Lean-proved rows"
+        );
+
+        let sample_entropy_primary = PqEntropy {
+            w0: 0x0123_4567_89AB_CDEF,
+            w1: 0xFEDC_BA98_7654_3210,
+            w2: 0x1122_3344_5566_7788,
+            w3: 0x8877_6655_4433_2211,
+        };
+        let sample_entropy_zero = PqEntropy::default();
+        let sample_entropy_max = PqEntropy {
+            w0: u64::MAX,
+            w1: u64::MAX,
+            w2: u64::MAX,
+            w3: u64::MAX,
+        };
+        let empty_pp = PqPassphraseTag {
+            label: String::new(),
+            salt: 0,
+        };
+        let hardened_pp = PqPassphraseTag {
+            label: "sovereign_vault_2026".to_string(),
+            salt: 9001,
+        };
+
+        let m_primary = encode_pq_mnemonic(sample_entropy_primary);
+        let m_zero = encode_pq_mnemonic(sample_entropy_zero);
+        let m_max = encode_pq_mnemonic(sample_entropy_max);
+
+        let corrupt_first_word = |m: &PqMnemonicPhrase| -> PqMnemonicPhrase {
+            let mut out = m.clone();
+            if let Some(first) = out.words.first_mut() {
+                *first = (*first + 1) % PQ_MNEMONIC_WORD_RADIX;
+            }
+            out
+        };
+        let corrupt_checksum_only = |m: &PqMnemonicPhrase| -> PqMnemonicPhrase {
+            let mut out = m.clone();
+            out.checksum = (out.checksum + 1) % PQ_MNEMONIC_CHECKSUM_BOUND;
+            out
+        };
+        let truncate_phrase = |m: &PqMnemonicPhrase| -> PqMnemonicPhrase {
+            PqMnemonicPhrase {
+                words: m.words.iter().skip(1).copied().collect(),
+                checksum: m.checksum,
+            }
+        };
+        let inject_out_of_range_word = |m: &PqMnemonicPhrase| -> PqMnemonicPhrase {
+            let mut out = m.clone();
+            if let Some(first) = out.words.first_mut() {
+                *first = PQ_MNEMONIC_WORD_RADIX;
+            }
+            out
+        };
+
+        let sample_ledger = PercolatorLedger {
+            base_stock: 100_000,
+            domain_a: 50_000,
+            domain_b: 40_000,
+            insurance_pool: 10_000,
+        };
+        let op_same_domain_settle = PercolatorTransferOp {
+            from_domain: PercolatorDomain::DomainA,
+            to_domain: PercolatorDomain::DomainA,
+            amount: 10_000,
+            fee_bps: 25,
+            oracle_stale: false,
+            price_move_bps: 120,
+            max_price_clamp_bps: 500,
+            post_margin_bps: 1200,
+            maint_margin_bps: 500,
+            explicit_cross_domain_auth: false,
+        };
+        let op_authorized_cross_domain = PercolatorTransferOp {
+            from_domain: PercolatorDomain::DomainA,
+            to_domain: PercolatorDomain::BaseStock,
+            amount: 20_000,
+            fee_bps: 50,
+            oracle_stale: false,
+            price_move_bps: 200,
+            max_price_clamp_bps: 500,
+            post_margin_bps: 900,
+            maint_margin_bps: 500,
+            explicit_cross_domain_auth: true,
+        };
+        let op_unauthorized_drain = PercolatorTransferOp {
+            from_domain: PercolatorDomain::DomainB,
+            to_domain: PercolatorDomain::DomainA,
+            amount: 15_000,
+            fee_bps: 10,
+            oracle_stale: false,
+            price_move_bps: 50,
+            max_price_clamp_bps: 500,
+            post_margin_bps: 1500,
+            maint_margin_bps: 500,
+            explicit_cross_domain_auth: false,
+        };
+        let op_stale_oracle = PercolatorTransferOp {
+            oracle_stale: true,
+            ..op_authorized_cross_domain
+        };
+        let op_clamped_price_breach = PercolatorTransferOp {
+            price_move_bps: 650,
+            max_price_clamp_bps: 500,
+            ..op_authorized_cross_domain
+        };
+        let op_insolvent_margin = PercolatorTransferOp {
+            post_margin_bps: 450,
+            maint_margin_bps: 500,
+            ..op_authorized_cross_domain
+        };
+        let op_source_overdraw = PercolatorTransferOp {
+            amount: 99_999,
+            ..op_authorized_cross_domain
+        };
+        let op_excessive_fee = PercolatorTransferOp {
+            fee_bps: 10_001,
+            ..op_authorized_cross_domain
+        };
+
+        let clean_tx_bio = HiddenManipulationFlags {
+            biometric_confirmed: true,
+            ..Default::default()
+        };
+
+        let mut pq_mnemonic_checked = 0usize;
+        let mut pq_sink_checked = 0usize;
+        let mut percolator_checked = 0usize;
+        let mut checked_arith_checked = 0usize;
+        let mut preflight_checked = 0usize;
+        let mut store_publish_checked = 0usize;
+
+        for [kind, case_id, input, expected] in &rows {
+            match kind.as_str() {
+                "pq_mnemonic_roundtrip" => {
+                    let (phrase, pp, expected_ent) = match case_id.as_str() {
+                        "primary_seed_empty_passphrase" => {
+                            (m_primary.clone(), &empty_pp, Some(sample_entropy_primary))
+                        }
+                        "primary_seed_hardened_passphrase" => (
+                            m_primary.clone(),
+                            &hardened_pp,
+                            Some(sample_entropy_primary),
+                        ),
+                        "zero_entropy_boundary" => {
+                            (m_zero.clone(), &empty_pp, Some(sample_entropy_zero))
+                        }
+                        "max_u64_limbs_boundary" => {
+                            (m_max.clone(), &hardened_pp, Some(sample_entropy_max))
+                        }
+                        "paper_typo_word0_rejected" => {
+                            (corrupt_first_word(&m_primary), &empty_pp, None)
+                        }
+                        "corrupted_checksum_rejected" => {
+                            (corrupt_checksum_only(&m_primary), &empty_pp, None)
+                        }
+                        "truncated_23_words_rejected" => {
+                            (truncate_phrase(&m_primary), &empty_pp, None)
+                        }
+                        "out_of_range_word_2048_rejected" => {
+                            (inject_out_of_range_word(&m_primary), &empty_pp, None)
+                        }
+                        other => panic!("unexpected pq_mnemonic_roundtrip case_id '{other}'"),
+                    };
+                    let actual_input = format!(
+                        "words={}|cs={}|pp_salt={}",
+                        phrase.words.len(),
+                        phrase.checksum,
+                        pp.salt
+                    );
+                    assert_eq!(
+                        actual_input, *input,
+                        "Lean PQW1 input mismatch on '{case_id}'"
+                    );
+
+                    let chk_ok = verify_pq_mnemonic_checksum(&phrase);
+                    let decoded = decode_pq_mnemonic(&phrase);
+                    let restored = restore_pq_wallet_from_written_words(&phrase, pp);
+                    let decode_match = decoded == expected_ent;
+                    let wallet_match = match expected_ent {
+                        Some(ent) => restored == Some(derive_pq_wallet(ent, pp)),
+                        None => restored.is_none(),
+                    };
+                    let domain_sep = match restored {
+                        Some(keys) => keys.is_domain_separated().to_string(),
+                        None => "na".to_string(),
+                    };
+                    let actual_expected = format!(
+                        "checksum_ok={chk_ok}|restored_some={}|decode_match={decode_match}|wallet_match={wallet_match}|domain_sep={domain_sep}",
+                        restored.is_some()
+                    );
+                    assert_eq!(
+                        actual_expected, *expected,
+                        "Lean PQW1 output mismatch on '{case_id}'"
+                    );
+                    assert!(decode_match && wallet_match);
+                    if let Some(keys) = restored {
+                        assert!(keys.is_domain_separated());
+                    }
+                    pq_mnemonic_checked += 1;
+                }
+                "pq_seed_sink_isolation" => {
+                    if case_id == "burn_wallet_and_swzip_sanitize" {
+                        let active_vault = PqWalletVaultState {
+                            seed: Some(sample_entropy_primary),
+                            mnemonic: Some(m_primary.clone()),
+                            active_keys: Some(derive_pq_wallet(
+                                sample_entropy_primary,
+                                &hardened_pp,
+                            )),
+                            ambient_egress_bytes: 42,
+                            burned: false,
+                        };
+                        let actual_input = format!(
+                            "pre_seed={}|pre_mnemonic={}|pre_egress={}",
+                            active_vault.seed.is_some(),
+                            active_vault.mnemonic.is_some(),
+                            active_vault.ambient_egress_bytes
+                        );
+                        assert_eq!(actual_input, *input);
+
+                        let burned = burn_pq_wallet(active_vault.clone());
+                        let swzip = sanitize_pq_wallet_for_swzip(&active_vault);
+                        let actual_expected = format!(
+                            "burn_seed_none={}|burn_mnem_none={}|burn_keys_none={}|burn_egress={}|swzip_seed_none={}|swzip_mnem_none={}|swzip_egress={}",
+                            burned.seed.is_none(),
+                            burned.mnemonic.is_none(),
+                            burned.active_keys.is_none(),
+                            burned.ambient_egress_bytes,
+                            swzip.seed.is_none(),
+                            swzip.mnemonic.is_none(),
+                            swzip.ambient_egress_bytes
+                        );
+                        assert_eq!(
+                            actual_expected, *expected,
+                            "Lean PQW2 burn/swzip mismatch on '{case_id}'"
+                        );
+                        assert!(burned.burned);
+                        assert_eq!(burn_pq_wallet(burned.clone()), burned);
+                        assert_eq!(swzip.active_keys, active_vault.active_keys);
+                    } else {
+                        let sink = PqSeedSink::parse(case_id)
+                            .unwrap_or_else(|| panic!("unknown PqSeedSink '{case_id}'"));
+                        assert_eq!(format!("sink={}", sink.as_str()), *input);
+                        let allowed = allow_pq_seed_output(sink);
+                        let emit_seed =
+                            emit_pq_seed_to_sink(sample_entropy_primary, sink).is_some();
+                        let emit_mnem = emit_pq_mnemonic_to_sink(&m_primary, sink).is_some();
+                        let actual_expected = format!(
+                            "allow_seed={allowed}|emit_seed={emit_seed}|emit_mnemonic={emit_mnem}"
+                        );
+                        assert_eq!(
+                            actual_expected, *expected,
+                            "Lean PQW2 sink mismatch on '{case_id}'"
+                        );
+                        if allowed {
+                            assert!(matches!(
+                                sink,
+                                PqSeedSink::HsmSecureStorage | PqSeedSink::PaperOfflineDisplay
+                            ));
+                        } else {
+                            assert!(!emit_seed && !emit_mnem);
+                        }
+                    }
+                    pq_sink_checked += 1;
+                }
+                "percolator_conservation" => {
+                    if case_id == "mixed_6op_trace_conservation" {
+                        let trace_ops = [
+                            op_same_domain_settle,
+                            op_unauthorized_drain,
+                            op_authorized_cross_domain,
+                            op_stale_oracle,
+                            op_insolvent_margin,
+                            op_source_overdraw,
+                        ];
+                        let actual_input = format!(
+                            "ops={}|start_total={}",
+                            trace_ops.len(),
+                            sample_ledger.total_balance()
+                        );
+                        assert_eq!(actual_input, *input);
+                        let trace_final = apply_percolator_trace(sample_ledger, &trace_ops);
+                        let conserved =
+                            trace_final.total_balance() == sample_ledger.total_balance();
+                        let actual_expected = format!(
+                            "end_total={}|conserved={conserved}|domain_b={}|insurance={}",
+                            trace_final.total_balance(),
+                            trace_final.domain_b,
+                            trace_final.insurance_pool
+                        );
+                        assert_eq!(
+                            actual_expected, *expected,
+                            "Lean PERC1 trace mismatch on '{case_id}'"
+                        );
+                        assert!(conserved);
+                    } else {
+                        let op = match case_id.as_str() {
+                            "same_domain_a_fee_settlement" => op_same_domain_settle,
+                            "authorized_cross_domain_a_to_base" => op_authorized_cross_domain,
+                            "unauthorized_domain_b_drain_blocked" => op_unauthorized_drain,
+                            "stale_oracle_blocked" => op_stale_oracle,
+                            "price_clamp_breach_blocked" => op_clamped_price_breach,
+                            "insolvent_margin_blocked" => op_insolvent_margin,
+                            "source_overdraw_blocked" => op_source_overdraw,
+                            "excessive_fee_bps_blocked" => op_excessive_fee,
+                            other => panic!("unexpected percolator_conservation case_id '{other}'"),
+                        };
+                        let actual_input = format!(
+                            "from={}|to={}|amt={}|fee_bps={}",
+                            op.from_domain.as_str(),
+                            op.to_domain.as_str(),
+                            op.amount,
+                            op.fee_bps
+                        );
+                        assert_eq!(
+                            actual_input, *input,
+                            "Lean PERC1 input mismatch on '{case_id}'"
+                        );
+                        let (after_ledger, accepted) =
+                            apply_percolator_step_or_rollback(sample_ledger, &op);
+                        let conserved =
+                            after_ledger.total_balance() == sample_ledger.total_balance();
+                        let domain_b_isolated = after_ledger.domain_b == sample_ledger.domain_b;
+                        let outcome = if accepted {
+                            "committed"
+                        } else if after_ledger == sample_ledger {
+                            "rolled_back_exact"
+                        } else {
+                            "rollback_mismatch"
+                        };
+                        let actual_expected = format!(
+                            "accepted={accepted}|outcome={outcome}|conserved={conserved}|domain_b_isolated={domain_b_isolated}|total={}",
+                            after_ledger.total_balance()
+                        );
+                        assert_eq!(
+                            actual_expected, *expected,
+                            "Lean PERC1 output mismatch on '{case_id}'"
+                        );
+                        assert!(conserved && domain_b_isolated);
+                    }
+                    percolator_checked += 1;
+                }
+                "checked_arithmetic" => {
+                    let kv = parse_pipe_kv(input);
+                    let actual_expected = match case_id.as_str() {
+                        "fee_25bps_on_10000" | "fee_10000bps_full_cap" => {
+                            let amt: u64 = kv["amt"].parse().expect("u64 amt");
+                            let bps: u64 = kv["bps"].parse().expect("u64 bps");
+                            let fee = checked_fee_amount(amt, bps);
+                            let net = checked_net_amount(amt, bps);
+                            let le_principal = fee <= amt;
+                            assert!(le_principal);
+                            assert_eq!(net + fee, amt);
+                            format!("fee={fee}|net={net}|le_principal={le_principal}")
+                        }
+                        "margin_zero_notional_guarded" => {
+                            let equity: u64 = kv["equity"].parse().expect("u64 equity");
+                            let notional: u64 = kv["notional"].parse().expect("u64 notional");
+                            let margin_none = checked_margin_bps(equity, notional).is_none();
+                            let div_zero_none = checked_div_u64(equity, notional).is_none();
+                            assert!(margin_none && div_zero_none);
+                            format!("margin_none={margin_none}|div_zero_none={div_zero_none}")
+                        }
+                        "margin_valid_and_u64_overflow" => {
+                            let equity: u64 = kv["equity"].parse().expect("u64 equity");
+                            let notional: u64 = kv["notional"].parse().expect("u64 notional");
+                            let margin_bps = checked_margin_bps(equity, notional).unwrap_or(0);
+                            let mul_overflow_none = checked_mul_u64(1u128 << 64, 2).is_none();
+                            assert!(mul_overflow_none);
+                            format!("margin_bps={margin_bps}|mul_overflow_none={mul_overflow_none}")
+                        }
+                        other => panic!("unexpected checked_arithmetic case_id '{other}'"),
+                    };
+                    assert_eq!(
+                        actual_expected, *expected,
+                        "Lean PERC3 arithmetic mismatch on '{case_id}'"
+                    );
+                    checked_arith_checked += 1;
+                }
+                "preflight_mldsa65_guard" => {
+                    let tx = match case_id.as_str() {
+                        "clean_biometric_approved" => clean_tx_bio,
+                        "clean_without_biometric_awaits" => HiddenManipulationFlags {
+                            biometric_confirmed: false,
+                            ..clean_tx_bio
+                        },
+                        "block_1_hidden_authority_takeover" => HiddenManipulationFlags {
+                            hidden_authority_takeover: true,
+                            ..clean_tx_bio
+                        },
+                        "block_2_approval_exceeds_user_cap" => HiddenManipulationFlags {
+                            approval_exceeds_user_cap: true,
+                            ..clean_tx_bio
+                        },
+                        "block_3_recipient_mismatch" => HiddenManipulationFlags {
+                            recipient_mismatch: true,
+                            ..clean_tx_bio
+                        },
+                        "block_4_conservation_violation" => HiddenManipulationFlags {
+                            conservation_violation: true,
+                            ..clean_tx_bio
+                        },
+                        "block_5_toxic_oracle_or_matcher" => HiddenManipulationFlags {
+                            toxic_oracle_or_matcher: true,
+                            ..clean_tx_bio
+                        },
+                        "block_6_margin_insolvency" => HiddenManipulationFlags {
+                            margin_insolvency: true,
+                            ..clean_tx_bio
+                        },
+                        "block_7_untrusted_origin_taint" => HiddenManipulationFlags {
+                            untrusted_origin_taint: true,
+                            ..clean_tx_bio
+                        },
+                        "sim_bridge_unauthorized_drain_blocked" => {
+                            inspect_simulated_percolator_transfer(
+                                sample_ledger,
+                                &op_unauthorized_drain,
+                                false,
+                                false,
+                                false,
+                                false,
+                                true,
+                            )
+                        }
+                        other => panic!("unexpected preflight_mldsa65_guard case_id '{other}'"),
+                    };
+                    let actual_input = format!(
+                        "has_manip={}|bio={}",
+                        tx.has_any_hidden_manipulation(),
+                        tx.biometric_confirmed
+                    );
+                    assert_eq!(
+                        actual_input, *input,
+                        "Lean PERC2 input mismatch on '{case_id}'"
+                    );
+                    let dec = preflight_and_sign_mldsa65(&tx);
+                    let actual_expected = format!(
+                        "decision={}|approved={}",
+                        dec.wire_name(),
+                        dec.is_approved()
+                    );
+                    assert_eq!(
+                        actual_expected, *expected,
+                        "Lean PERC2 output mismatch on '{case_id}'"
+                    );
+                    preflight_checked += 1;
+                }
+                "store_publish_gate" => {
+                    let kv = parse_pipe_kv(input);
+                    let checklist = StorePublishChecklist {
+                        declarative_only_252: kv["d252"].parse().expect("bool d252"),
+                        zero_egress_privacy_label: kv["priv"].parse().expect("bool priv"),
+                        permission_rationales_complete: kv["perm"].parse().expect("bool perm"),
+                        wcag_and_5_viewports_pass: kv["wcag"].parse().expect("bool wcag"),
+                        android_16kb_elf_aligned: kv["elf16k"].parse().expect("bool elf16k"),
+                        pq_manifest_signed: kv["pqsig"].parse().expect("bool pqsig"),
+                    };
+                    let can_pub = checklist.can_publish();
+                    let decision = evaluate_store_publish(&checklist);
+                    let actual_expected =
+                        format!("can_publish={can_pub}|outcome={}", decision.wire_name());
+                    assert_eq!(
+                        actual_expected, *expected,
+                        "Lean PUB1 store publish gate mismatch on '{case_id}'"
+                    );
+                    assert_eq!(decision.is_ready(), can_pub);
+                    store_publish_checked += 1;
+                }
+                other => panic!(
+                    "unexpected row kind '{other}' in formal/pq_wallet_percolator_safety_table.json"
+                ),
+            }
+        }
+
+        // Exhaustive PERC2d biconditional verification over all 2^8 = 256 flag combinations.
+        for mask in 0u16..256 {
+            let flags = HiddenManipulationFlags {
+                hidden_authority_takeover: (mask & 1) != 0,
+                approval_exceeds_user_cap: (mask & 2) != 0,
+                recipient_mismatch: (mask & 4) != 0,
+                conservation_violation: (mask & 8) != 0,
+                toxic_oracle_or_matcher: (mask & 16) != 0,
+                margin_insolvency: (mask & 32) != 0,
+                untrusted_origin_taint: (mask & 64) != 0,
+                biometric_confirmed: (mask & 128) != 0,
+            };
+            let dec = preflight_and_sign_mldsa65(&flags);
+            let should_approve = !flags.has_any_hidden_manipulation() && flags.biometric_confirmed;
+            assert_eq!(dec.is_approved(), should_approve);
+            if flags.has_any_hidden_manipulation() {
+                assert!(matches!(
+                    dec,
+                    MlDsa65PreflightDecision::BlockedHiddenManipulation(_)
+                ));
+            } else if !flags.biometric_confirmed {
+                assert_eq!(dec, MlDsa65PreflightDecision::AwaitingBiometric);
+            }
+        }
+
+        // Exhaustive PUB1a–c verification over all 2^6 = 64 checklist combinations.
+        for mask in 0u8..64 {
+            let checklist = StorePublishChecklist {
+                declarative_only_252: (mask & 1) != 0,
+                zero_egress_privacy_label: (mask & 2) != 0,
+                permission_rationales_complete: (mask & 4) != 0,
+                wcag_and_5_viewports_pass: (mask & 8) != 0,
+                android_16kb_elf_aligned: (mask & 16) != 0,
+                pq_manifest_signed: (mask & 32) != 0,
+            };
+            let dec = evaluate_store_publish(&checklist);
+            assert_eq!(checklist.can_publish(), mask == 63);
+            assert_eq!(dec.is_ready(), checklist.can_publish());
+        }
+
+        assert_eq!(pq_mnemonic_checked, 8);
+        assert_eq!(pq_sink_checked, 7);
+        assert_eq!(percolator_checked, 9);
+        assert_eq!(checked_arith_checked, 4);
+        assert_eq!(preflight_checked, 10);
+        assert_eq!(store_publish_checked, 7);
+        assert_eq!(
+            pq_mnemonic_checked
+                + pq_sink_checked
+                + percolator_checked
+                + checked_arith_checked
+                + preflight_checked
+                + store_publish_checked,
+            45
+        );
+    }
+
+    /// Test 7: Exhaustively locks all 42 rows of `formal/hardware_setup_human_pq_table.json`
+    /// (`17` HWI1 hardware introspection & KV/substrate + `13` POH1 `swpoh1` attestation &
+    /// 24-word recovery rebind + `12` SETUP1 monotonic guided setup FSM rows) plus full theorem
+    /// parity checks (`HWI1`, `POH1`, `SETUP1`).
+    #[test]
+    fn conformance_hardware_setup_human_pq_table_42_rows() {
+        let raw = include_str!("../../../formal/hardware_setup_human_pq_table.json");
+        let rows: Vec<[String; 4]> = serde_json::from_str(raw)
+            .expect("formal/hardware_setup_human_pq_table.json must parse as 4-col rows");
+        assert_eq!(
+            rows.len(),
+            LEAN_HARDWARE_SETUP_HUMAN_PQ_CONFORMANCE_ROWS,
+            "hardware_setup_human_pq_table.json must contain exactly 42 Lean-proved rows"
+        );
+
+        let hw_android_go_2gb_blocked = HardwareIntrospectionProfile {
+            ram_mb: 2048,
+            avail_ram_mb: 520,
+            jetsam_mb: 0,
+            p_cores: 0,
+            e_cores: 4,
+            gpu_class: HardwareGpuClass::CpuOnly,
+            npu_tops: 0,
+            thermal_state: 0,
+            battery_pct: 70,
+            plugged_in: false,
+            os_kind: HardwareOsKind::Android,
+            os_api_level: 33,
+            avf_pkvm: false,
+            lan_paired_ram_gb: 0,
+        };
+        let hw_android_go_2gb_router_floor = HardwareIntrospectionProfile {
+            avail_ram_mb: 780,
+            ..hw_android_go_2gb_blocked
+        };
+        let hw_iphone_se_4gb = HardwareIntrospectionProfile {
+            ram_mb: 4096,
+            avail_ram_mb: 2100,
+            jetsam_mb: 2400,
+            p_cores: 2,
+            e_cores: 4,
+            gpu_class: HardwareGpuClass::MobileMid,
+            npu_tops: 15,
+            thermal_state: 0,
+            battery_pct: 80,
+            plugged_in: false,
+            os_kind: HardwareOsKind::Ios,
+            os_api_level: 18,
+            avf_pkvm: false,
+            lan_paired_ram_gb: 0,
+        };
+        let hw_iphone_13_6gb = HardwareIntrospectionProfile {
+            ram_mb: 6144,
+            avail_ram_mb: 3400,
+            jetsam_mb: 3400,
+            p_cores: 2,
+            e_cores: 4,
+            gpu_class: HardwareGpuClass::MobileMid,
+            npu_tops: 15,
+            thermal_state: 1,
+            battery_pct: 55,
+            plugged_in: false,
+            os_kind: HardwareOsKind::Ios,
+            os_api_level: 18,
+            avf_pkvm: false,
+            lan_paired_ram_gb: 0,
+        };
+        let hw_iphone_16_pro_8gb = HardwareIntrospectionProfile {
+            ram_mb: 8192,
+            avail_ram_mb: 3900,
+            jetsam_mb: 4600,
+            p_cores: 2,
+            e_cores: 4,
+            gpu_class: HardwareGpuClass::MobileFlagship,
+            npu_tops: 35,
+            thermal_state: 0,
+            battery_pct: 90,
+            plugged_in: false,
+            os_kind: HardwareOsKind::Ios,
+            os_api_level: 18,
+            avf_pkvm: false,
+            lan_paired_ram_gb: 0,
+        };
+        let hw_galaxy_s25_s26_ultra_12gb = HardwareIntrospectionProfile {
+            ram_mb: 12288,
+            avail_ram_mb: 6400,
+            jetsam_mb: 0,
+            p_cores: 2,
+            e_cores: 6,
+            gpu_class: HardwareGpuClass::MobileFlagship,
+            npu_tops: 45,
+            thermal_state: 0,
+            battery_pct: 85,
+            plugged_in: false,
+            os_kind: HardwareOsKind::Android,
+            os_api_level: 35,
+            avf_pkvm: true,
+            lan_paired_ram_gb: 0,
+        };
+        let hw_pixel_10_pro_android16_avf = HardwareIntrospectionProfile {
+            ram_mb: 16384,
+            avail_ram_mb: 7200,
+            jetsam_mb: 0,
+            p_cores: 2,
+            e_cores: 6,
+            gpu_class: HardwareGpuClass::MobileFlagship,
+            npu_tops: 50,
+            thermal_state: 0,
+            battery_pct: 78,
+            plugged_in: false,
+            os_kind: HardwareOsKind::Android,
+            os_api_level: 36,
+            avf_pkvm: true,
+            lan_paired_ram_gb: 0,
+        };
+        let hw_ipad_pro_13_16gb = HardwareIntrospectionProfile {
+            ram_mb: 16384,
+            avail_ram_mb: 8400,
+            jetsam_mb: 10240,
+            p_cores: 4,
+            e_cores: 6,
+            gpu_class: HardwareGpuClass::AppleSilicon,
+            npu_tops: 38,
+            thermal_state: 0,
+            battery_pct: 92,
+            plugged_in: false,
+            os_kind: HardwareOsKind::Ios,
+            os_api_level: 18,
+            avf_pkvm: false,
+            lan_paired_ram_gb: 0,
+        };
+        let hw_ipad_pro_13_paired_lan = HardwareIntrospectionProfile {
+            lan_paired_ram_gb: 32,
+            ..hw_ipad_pro_13_16gb
+        };
+        let hw_iphone_13_paired_lan = HardwareIntrospectionProfile {
+            lan_paired_ram_gb: 16,
+            ..hw_iphone_13_6gb
+        };
+        let hw_legacy_android_api34 = HardwareIntrospectionProfile {
+            ram_mb: 8192,
+            avail_ram_mb: 3600,
+            jetsam_mb: 0,
+            p_cores: 2,
+            e_cores: 6,
+            gpu_class: HardwareGpuClass::MobileMid,
+            npu_tops: 20,
+            thermal_state: 0,
+            battery_pct: 75,
+            plugged_in: false,
+            os_kind: HardwareOsKind::Android,
+            os_api_level: 34,
+            avf_pkvm: true,
+            lan_paired_ram_gb: 0,
+        };
+        let hw_android15_no_pkvm = HardwareIntrospectionProfile {
+            os_api_level: 35,
+            avf_pkvm: false,
+            ..hw_legacy_android_api34
+        };
+        let hw_thermal_serious_3 = HardwareIntrospectionProfile {
+            thermal_state: 3,
+            ..hw_galaxy_s25_s26_ultra_12gb
+        };
+        let hw_thermal_warm_2 = HardwareIntrospectionProfile {
+            thermal_state: 2,
+            ..hw_pixel_10_pro_android16_avf
+        };
+        let hw_low_battery_unplugged = HardwareIntrospectionProfile {
+            plugged_in: false,
+            battery_pct: 10,
+            ..hw_pixel_10_pro_android16_avf
+        };
+        let hw_low_battery_plugged_in = HardwareIntrospectionProfile {
+            plugged_in: true,
+            battery_pct: 10,
+            ..hw_pixel_10_pro_android16_avf
+        };
+        let hw_desktop_workstation = HardwareIntrospectionProfile {
+            ram_mb: 65536,
+            avail_ram_mb: 32768,
+            jetsam_mb: 0,
+            p_cores: 12,
+            e_cores: 4,
+            gpu_class: HardwareGpuClass::AppleSilicon,
+            npu_tops: 38,
+            thermal_state: 0,
+            battery_pct: 100,
+            plugged_in: true,
+            os_kind: HardwareOsKind::Desktop,
+            os_api_level: 15,
+            avf_pkvm: false,
+            lan_paired_ram_gb: 0,
+        };
+
+        let base_challenge = SwPoh1Challenge {
+            nonce: 0x9F12_A401,
+            issued_at_sec: 1_770_000_000,
+            ttl_sec: 120,
+            prev_counter: 41,
+            new_counter: 42,
+        };
+        let valid_enclave_proof =
+            capture_swpoh1_enclave_presence(0x51A0_9C01, 101, true, true, true, true, true);
+        assert_eq!(valid_enclave_proof.biometric_bytes_leaked, 0);
+
+        let setup_at_stage =
+            |profile: HardwareIntrospectionProfile, did: u64, eid: u64, stage_idx: u8| {
+                let events: Vec<SetupFsmEvent> = match stage_idx {
+                    0 => vec![],
+                    1 => vec![SetupFsmEvent::ProbeHardware(profile)],
+                    2 => vec![
+                        SetupFsmEvent::ProbeHardware(profile),
+                        SetupFsmEvent::PlanModelsAndKv,
+                    ],
+                    3 => vec![
+                        SetupFsmEvent::ProbeHardware(profile),
+                        SetupFsmEvent::PlanModelsAndKv,
+                        SetupFsmEvent::LockPrivacyBubble,
+                    ],
+                    4 => vec![
+                        SetupFsmEvent::ProbeHardware(profile),
+                        SetupFsmEvent::PlanModelsAndKv,
+                        SetupFsmEvent::LockPrivacyBubble,
+                        SetupFsmEvent::SecurePqWallet { pq_did: did },
+                    ],
+                    5 => vec![
+                        SetupFsmEvent::ProbeHardware(profile),
+                        SetupFsmEvent::PlanModelsAndKv,
+                        SetupFsmEvent::LockPrivacyBubble,
+                        SetupFsmEvent::SecurePqWallet { pq_did: did },
+                        SetupFsmEvent::BindHumanEnclave {
+                            enclave_id: eid,
+                            biometric_passed: true,
+                            liveness_passed: true,
+                            hardware_backed: true,
+                        },
+                    ],
+                    _ => vec![
+                        SetupFsmEvent::ProbeHardware(profile),
+                        SetupFsmEvent::PlanModelsAndKv,
+                        SetupFsmEvent::LockPrivacyBubble,
+                        SetupFsmEvent::SecurePqWallet { pq_did: did },
+                        SetupFsmEvent::BindHumanEnclave {
+                            enclave_id: eid,
+                            biometric_passed: true,
+                            liveness_passed: true,
+                            hardware_backed: true,
+                        },
+                        SetupFsmEvent::FinalizeSovereignReady,
+                    ],
+                };
+                let st = run_setup_fsm_trace(&SetupFsmState::default(), &events)
+                    .expect("canonical setup trace must succeed");
+                assert!(st.is_well_formed());
+                st
+            };
+
+        let did = 0x51A0_9C01u64;
+        let eid = 101u64;
+
+        let mut hwi_checked = 0usize;
+        let mut poh_checked = 0usize;
+        let mut setup_checked = 0usize;
+
+        for [kind, case_id, input, expected] in &rows {
+            match kind.as_str() {
+                "hwi_hardware_introspection" => {
+                    let profile = match case_id.as_str() {
+                        "android_go_2gb_blocked_ram" => hw_android_go_2gb_blocked,
+                        "android_go_2gb_router_floor" => hw_android_go_2gb_router_floor,
+                        "iphone_se_4gb_lfm3_gsq" => hw_iphone_se_4gb,
+                        "iphone_13_6gb_lfm3_gsq" => hw_iphone_13_6gb,
+                        "iphone_16_pro_8gb_lfm3_gsq" => hw_iphone_16_pro_8gb,
+                        "galaxy_s25_s26_ultra_12gb_vision" => hw_galaxy_s25_s26_ultra_12gb,
+                        "pixel_10_pro_android16_avf" => hw_pixel_10_pro_android16_avf,
+                        "ipad_pro_13_16gb_m4_vision" => hw_ipad_pro_13_16gb,
+                        "ipad_pro_13_paired_lan_microvm" => hw_ipad_pro_13_paired_lan,
+                        "iphone_13_paired_lan_microvm" => hw_iphone_13_paired_lan,
+                        "legacy_android_api34_no_avf" => hw_legacy_android_api34,
+                        "android15_avf_disabled_no_pkvm" => hw_android15_no_pkvm,
+                        "thermal_serious_3_downshift" => hw_thermal_serious_3,
+                        "thermal_warm_2_caps_vision_to_lfm3" => hw_thermal_warm_2,
+                        "low_battery_10pct_unplugged_downshift" => hw_low_battery_unplugged,
+                        "low_battery_10pct_plugged_in_allowed" => hw_low_battery_plugged_in,
+                        "desktop_workstation_local_dockerd" => hw_desktop_workstation,
+                        other => panic!("unexpected hwi_hardware_introspection case_id '{other}'"),
+                    };
+                    let actual_input = format!(
+                        "os={}|api={}|avail_mb={}|th={}|bat={}|plug={}|avf={}|lan_gb={}",
+                        profile.os_kind.as_str(),
+                        profile.os_api_level,
+                        profile.avail_ram_mb,
+                        profile.thermal_state,
+                        profile.battery_pct,
+                        profile.plugged_in,
+                        profile.avf_pkvm,
+                        profile.lan_paired_ram_gb
+                    );
+                    assert_eq!(
+                        actual_input, *input,
+                        "Lean HWI1 input mismatch on '{case_id}'"
+                    );
+
+                    let tier = select_runnable_model_tier(&profile);
+                    let kv = select_optimal_kv_precision(&profile, tier);
+                    let lfm3_kv =
+                        select_optimal_kv_precision(&profile, RunnableModelTier::Tier2CoderLfm3Gsq);
+                    let sub = select_execution_substrate(&profile);
+                    let docker_avail = execution_substrate_available(
+                        &profile,
+                        ExecutionSubstrateTier::DesktopLocalDockerd,
+                    );
+                    let avf_avail = execution_substrate_available(
+                        &profile,
+                        ExecutionSubstrateTier::AndroidAvfPkvmPodman,
+                    );
+                    let actual_expected = format!(
+                        "tier={}|kv={}|lfm3_kv={}|substrate={}|dockerd_avail={docker_avail}|avf_avail={avf_avail}",
+                        tier.as_str(),
+                        kv.as_str(),
+                        lfm3_kv.as_str(),
+                        sub.as_str()
+                    );
+                    assert_eq!(
+                        actual_expected, *expected,
+                        "Lean HWI1 output mismatch on '{case_id}'"
+                    );
+
+                    // Enforce HWI1 proved invariants on every device profile.
+                    assert!(execution_substrate_available(&profile, sub));
+                    assert!(!lfm3_kv.is_uncompressed());
+                    if profile.os_kind != HardwareOsKind::Desktop {
+                        assert!(!kv.is_uncompressed());
+                        assert!(!docker_avail);
+                        assert_ne!(sub, ExecutionSubstrateTier::DesktopLocalDockerd);
+                    }
+                    if profile.os_kind == HardwareOsKind::Ios {
+                        assert!(!avf_avail);
+                        assert_ne!(sub, ExecutionSubstrateTier::AndroidAvfPkvmPodman);
+                    }
+                    hwi_checked += 1;
+                }
+                "poh_swpoh1_attestation" => {
+                    if case_id == "recovery_24word_rebind_and_fresh_unlock" {
+                        let rb = rebind_wallet_to_new_device(&valid_enclave_proof, 202, true);
+                        let actual_input = format!(
+                            "old_enclave={}|new_enclave={}|recovered_24w={}",
+                            rb.old_enclave.enclave_id,
+                            rb.new_enclave.enclave_id,
+                            rb.recovered_via_24_words
+                        );
+                        assert_eq!(actual_input, *input);
+
+                        let old_after =
+                            verify_and_emit_swpoh1(&base_challenge, &rb.old_enclave, 1_770_000_045);
+                        let new_locked =
+                            verify_and_emit_swpoh1(&base_challenge, &rb.new_enclave, 1_770_000_045);
+                        let new_unlocked = unlock_rebound_enclave_with_biometric(&rb.new_enclave);
+                        let new_after_bio =
+                            verify_and_emit_swpoh1(&base_challenge, &new_unlocked, 1_770_000_045);
+                        let zero_egress_post_bio = matches!(
+                            &new_after_bio,
+                            SwPoh1Decision::Accepted(att)
+                                if att.protocol_tag == "swpoh1"
+                                    && att.biometric_bytes_in_payload == 0
+                                    && att.raw_seed_bytes_in_payload == 0
+                                    && att.ambient_cloud_egress_bytes == 0
+                                    && att.pq_did == valid_enclave_proof.pq_did
+                                    && att.enclave_id == 202
+                        );
+                        let actual_expected = format!(
+                            "pq_did_preserved={}|old_revoked={}|old_rejected={}|new_pre_bio_rejected={}|new_post_bio_accepted={}|zero_egress_and_did_match={zero_egress_post_bio}",
+                            rb.pq_did == valid_enclave_proof.pq_did,
+                            !rb.old_enclave.enclave_binding_active,
+                            !old_after.is_accepted(),
+                            !new_locked.is_accepted(),
+                            new_after_bio.is_accepted()
+                        );
+                        assert_eq!(
+                            actual_expected, *expected,
+                            "Lean POH1 rebind mismatch on '{case_id}'"
+                        );
+                        assert!(zero_egress_post_bio);
+                    } else {
+                        let (challenge, proof, now_sec) = match case_id.as_str() {
+                            "valid_swpoh1_human_presence_fresh" => {
+                                (base_challenge, valid_enclave_proof, 1_770_000_045u64)
+                            }
+                            "valid_swpoh1_ttl_boundary_120s" => {
+                                (base_challenge, valid_enclave_proof, 1_770_000_120u64)
+                            }
+                            "bot_attack_no_biometric_rejected" => (
+                                base_challenge,
+                                SwPoh1EnclaveProof {
+                                    local_biometric_unlocked: false,
+                                    ..valid_enclave_proof
+                                },
+                                1_770_000_045u64,
+                            ),
+                            "bot_attack_no_liveness_rejected" => (
+                                base_challenge,
+                                SwPoh1EnclaveProof {
+                                    liveness_gesture_passed: false,
+                                    ..valid_enclave_proof
+                                },
+                                1_770_000_045u64,
+                            ),
+                            "replay_attack_equal_counter_rejected" => (
+                                SwPoh1Challenge {
+                                    prev_counter: 42,
+                                    new_counter: 42,
+                                    ..base_challenge
+                                },
+                                valid_enclave_proof,
+                                1_770_000_045u64,
+                            ),
+                            "replay_attack_rollback_counter_rejected" => (
+                                SwPoh1Challenge {
+                                    prev_counter: 42,
+                                    new_counter: 41,
+                                    ..base_challenge
+                                },
+                                valid_enclave_proof,
+                                1_770_000_045u64,
+                            ),
+                            "expired_challenge_121s_rejected" => {
+                                (base_challenge, valid_enclave_proof, 1_770_000_121u64)
+                            }
+                            "excessive_ttl_121s_rejected" => (
+                                SwPoh1Challenge {
+                                    ttl_sec: 121,
+                                    ..base_challenge
+                                },
+                                valid_enclave_proof,
+                                1_770_000_000u64,
+                            ),
+                            "clock_skew_before_issue_rejected" => {
+                                (base_challenge, valid_enclave_proof, 1_769_999_999u64)
+                            }
+                            "revoked_lost_phone_enclave_rejected" => (
+                                base_challenge,
+                                SwPoh1EnclaveProof {
+                                    enclave_binding_active: false,
+                                    ..valid_enclave_proof
+                                },
+                                1_770_000_045u64,
+                            ),
+                            "software_emulated_enclave_rejected" => (
+                                base_challenge,
+                                SwPoh1EnclaveProof {
+                                    enclave_hardware_backed: false,
+                                    ..valid_enclave_proof
+                                },
+                                1_770_000_045u64,
+                            ),
+                            "invalid_pq_root_sig_rejected" => (
+                                base_challenge,
+                                SwPoh1EnclaveProof {
+                                    pq_root_valid: false,
+                                    ..valid_enclave_proof
+                                },
+                                1_770_000_045u64,
+                            ),
+                            other => panic!("unexpected poh_swpoh1_attestation case_id '{other}'"),
+                        };
+                        let actual_input = format!(
+                            "pq={}|hw={}|act={}|bio={}|live={}|ctr={}->{}|skew={}|age={}|ttl={}",
+                            proof.pq_root_valid,
+                            proof.enclave_hardware_backed,
+                            proof.enclave_binding_active,
+                            proof.local_biometric_unlocked,
+                            proof.liveness_gesture_passed,
+                            challenge.prev_counter,
+                            challenge.new_counter,
+                            now_sec < challenge.issued_at_sec,
+                            now_sec.saturating_sub(challenge.issued_at_sec),
+                            challenge.ttl_sec
+                        );
+                        assert_eq!(
+                            actual_input, *input,
+                            "Lean POH1 input mismatch on '{case_id}'"
+                        );
+                        let dec = verify_and_emit_swpoh1(&challenge, &proof, now_sec);
+                        let (bio_bytes, seed_bytes, egress) = match &dec {
+                            SwPoh1Decision::Accepted(att) => {
+                                assert_eq!(att.protocol_tag, "swpoh1");
+                                (
+                                    att.biometric_bytes_in_payload,
+                                    att.raw_seed_bytes_in_payload,
+                                    att.ambient_cloud_egress_bytes,
+                                )
+                            }
+                            SwPoh1Decision::Rejected(_) => (0, 0, 0),
+                        };
+                        let actual_expected = format!(
+                            "accepted={}|decision={}|bio_bytes={bio_bytes}|seed_bytes={seed_bytes}|egress={egress}",
+                            dec.is_accepted(),
+                            dec.wire_name()
+                        );
+                        assert_eq!(
+                            actual_expected, *expected,
+                            "Lean POH1 output mismatch on '{case_id}'"
+                        );
+                        assert_eq!((bio_bytes, seed_bytes, egress), (0, 0, 0));
+                    }
+                    poh_checked += 1;
+                }
+                "setup_monotonic_fsm" => {
+                    let (state, event) = match case_id.as_str() {
+                        "step0_to_step1_probe_hardware" => (
+                            setup_at_stage(hw_iphone_13_6gb, did, eid, 0),
+                            SetupFsmEvent::ProbeHardware(hw_iphone_13_6gb),
+                        ),
+                        "step1_to_step2_plan_models_kv" => (
+                            setup_at_stage(hw_iphone_13_6gb, did, eid, 1),
+                            SetupFsmEvent::PlanModelsAndKv,
+                        ),
+                        "step2_to_step3_lock_privacy_bubble" => (
+                            setup_at_stage(hw_iphone_13_6gb, did, eid, 2),
+                            SetupFsmEvent::LockPrivacyBubble,
+                        ),
+                        "step3_to_step4_secure_pq_wallet" => (
+                            setup_at_stage(hw_iphone_13_6gb, did, eid, 3),
+                            SetupFsmEvent::SecurePqWallet { pq_did: did },
+                        ),
+                        "step4_bind_bot_without_biometric_blocked" => (
+                            setup_at_stage(hw_iphone_13_6gb, did, eid, 4),
+                            SetupFsmEvent::BindHumanEnclave {
+                                enclave_id: eid,
+                                biometric_passed: false,
+                                liveness_passed: true,
+                                hardware_backed: true,
+                            },
+                        ),
+                        "step4_to_step5_bind_human_enclave" => (
+                            setup_at_stage(hw_iphone_13_6gb, did, eid, 4),
+                            SetupFsmEvent::BindHumanEnclave {
+                                enclave_id: eid,
+                                biometric_passed: true,
+                                liveness_passed: true,
+                                hardware_backed: true,
+                            },
+                        ),
+                        "step5_to_step6_finalize_ready" => (
+                            setup_at_stage(hw_iphone_13_6gb, did, eid, 5),
+                            SetupFsmEvent::FinalizeSovereignReady,
+                        ),
+                        "skip_step_step0_to_step4_rejected" => (
+                            setup_at_stage(hw_iphone_13_6gb, did, eid, 0),
+                            SetupFsmEvent::SecurePqWallet { pq_did: did },
+                        ),
+                        "runtime_shift_thermal3_step4_preserves_pq" => (
+                            setup_at_stage(hw_galaxy_s25_s26_ultra_12gb, did, eid, 4),
+                            SetupFsmEvent::RuntimeHardwareShift(hw_thermal_serious_3),
+                        ),
+                        "runtime_shift_thermal3_step6_preserves_identity" => (
+                            setup_at_stage(hw_galaxy_s25_s26_ultra_12gb, did, eid, 6),
+                            SetupFsmEvent::RuntimeHardwareShift(hw_thermal_serious_3),
+                        ),
+                        "runtime_shift_unplug_low_battery_step5" => (
+                            setup_at_stage(hw_pixel_10_pro_android16_avf, did, eid, 5),
+                            SetupFsmEvent::RuntimeHardwareShift(hw_low_battery_unplugged),
+                        ),
+                        "runtime_shift_pair_lan_node_step6_upgrades_substrate" => (
+                            setup_at_stage(hw_iphone_13_6gb, did, eid, 6),
+                            SetupFsmEvent::RuntimeHardwareShift(hw_iphone_13_paired_lan),
+                        ),
+                        other => panic!("unexpected setup_monotonic_fsm case_id '{other}'"),
+                    };
+                    let actual_input =
+                        format!("from={}|ev={}", state.stage.as_str(), event.as_str());
+                    assert_eq!(
+                        actual_input, *input,
+                        "Lean SETUP1 input mismatch on '{case_id}'"
+                    );
+
+                    let actual_expected = match step_setup_fsm(&state, &event) {
+                        None => format!(
+                            "accepted=false|to={}|signing={}|egress={}",
+                            state.stage.as_str(),
+                            state.can_perform_high_risk_pq_poh_signing(),
+                            state.cloud_egress_bytes
+                        ),
+                        Some(next) => {
+                            assert!(next.is_well_formed());
+                            assert!(next.stage.rank() >= state.stage.rank());
+                            assert_eq!(next.cloud_egress_bytes, state.cloud_egress_bytes);
+                            if !event.is_runtime_shift() {
+                                assert_eq!(next.stage.rank(), state.stage.rank() + 1);
+                            } else {
+                                assert_eq!(next.stage, state.stage);
+                                assert_eq!(next.pq_did, state.pq_did);
+                                assert_eq!(next.enclave_id, state.enclave_id);
+                                assert_eq!(next.human_enclave_bound, state.human_enclave_bound);
+                            }
+                            let tier_str =
+                                next.planned_tier.map_or("none", RunnableModelTier::as_str);
+                            let kv_str = next.planned_kv.map_or("none", OptimalKvSelection::as_str);
+                            let sub_str = next
+                                .planned_substrate
+                                .map_or("none", ExecutionSubstrateTier::as_str);
+                            let pq_kept = state.pq_did.is_none() || next.pq_did == state.pq_did;
+                            format!(
+                                "accepted=true|to={}|tier={tier_str}|kv={kv_str}|substrate={sub_str}|pq_kept={pq_kept}|human_bound={}|signing={}|egress={}",
+                                next.stage.as_str(),
+                                next.human_enclave_bound,
+                                next.can_perform_high_risk_pq_poh_signing(),
+                                next.cloud_egress_bytes
+                            )
+                        }
+                    };
+                    assert_eq!(
+                        actual_expected, *expected,
+                        "Lean SETUP1 output mismatch on '{case_id}'"
+                    );
+                    setup_checked += 1;
+                }
+                other => panic!(
+                    "unexpected row kind '{other}' in formal/hardware_setup_human_pq_table.json"
+                ),
+            }
+        }
+
+        // SETUP1 signing gate & deadlock-freedom sweep across all stages 0..=6.
+        for stage_idx in 0u8..=6 {
+            let st = setup_at_stage(hw_iphone_13_6gb, did, eid, stage_idx);
+            assert!(st.is_well_formed());
+            assert_eq!(st.cloud_egress_bytes, 0);
+            if stage_idx <= 4 {
+                assert!(!st.can_perform_high_risk_pq_poh_signing());
+            } else {
+                assert!(st.can_perform_high_risk_pq_poh_signing());
+            }
+            if stage_idx <= 5 {
+                let remaining = match stage_idx {
+                    0 => vec![
+                        SetupFsmEvent::ProbeHardware(hw_iphone_13_6gb),
+                        SetupFsmEvent::PlanModelsAndKv,
+                        SetupFsmEvent::LockPrivacyBubble,
+                        SetupFsmEvent::SecurePqWallet { pq_did: did },
+                        SetupFsmEvent::BindHumanEnclave {
+                            enclave_id: eid,
+                            biometric_passed: true,
+                            liveness_passed: true,
+                            hardware_backed: true,
+                        },
+                        SetupFsmEvent::FinalizeSovereignReady,
+                    ],
+                    1 => vec![
+                        SetupFsmEvent::PlanModelsAndKv,
+                        SetupFsmEvent::LockPrivacyBubble,
+                        SetupFsmEvent::SecurePqWallet { pq_did: did },
+                        SetupFsmEvent::BindHumanEnclave {
+                            enclave_id: eid,
+                            biometric_passed: true,
+                            liveness_passed: true,
+                            hardware_backed: true,
+                        },
+                        SetupFsmEvent::FinalizeSovereignReady,
+                    ],
+                    2 => vec![
+                        SetupFsmEvent::LockPrivacyBubble,
+                        SetupFsmEvent::SecurePqWallet { pq_did: did },
+                        SetupFsmEvent::BindHumanEnclave {
+                            enclave_id: eid,
+                            biometric_passed: true,
+                            liveness_passed: true,
+                            hardware_backed: true,
+                        },
+                        SetupFsmEvent::FinalizeSovereignReady,
+                    ],
+                    3 => vec![
+                        SetupFsmEvent::SecurePqWallet { pq_did: did },
+                        SetupFsmEvent::BindHumanEnclave {
+                            enclave_id: eid,
+                            biometric_passed: true,
+                            liveness_passed: true,
+                            hardware_backed: true,
+                        },
+                        SetupFsmEvent::FinalizeSovereignReady,
+                    ],
+                    4 => vec![
+                        SetupFsmEvent::BindHumanEnclave {
+                            enclave_id: eid,
+                            biometric_passed: true,
+                            liveness_passed: true,
+                            hardware_backed: true,
+                        },
+                        SetupFsmEvent::FinalizeSovereignReady,
+                    ],
+                    _ => vec![SetupFsmEvent::FinalizeSovereignReady],
+                };
+                let finished =
+                    run_setup_fsm_trace(&st, &remaining).expect("setup_never_deadlocks violated");
+                assert_eq!(finished.stage, SetupStage::Step6SovereignReady);
+                assert_eq!(finished.cloud_egress_bytes, 0);
+                assert!(finished.can_perform_high_risk_pq_poh_signing());
+            }
+        }
+
+        assert_eq!(hwi_checked, 17);
+        assert_eq!(poh_checked, 13);
+        assert_eq!(setup_checked, 12);
+        assert_eq!(hwi_checked + poh_checked + setup_checked, 42);
+    }
+
+    /// Test 8: Locks the exact aggregate row total (`887` rows = `28 + 415 + 252 + 75 + 30 + 45 + 42`)
+    /// across all seven mobile Lean 4 formal conformance tables.
+    #[test]
+    fn conformance_total_mobile_lean_rows_887_locked() {
+        let t1: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../formal/semantic_compression_table.json"
+        ))
+        .expect("semantic_compression_table.json");
+        let t2: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../formal/ui_layout_contrast_table.json"
+        ))
+        .expect("ui_layout_contrast_table.json");
+        let t3: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../formal/device_capability_honesty_table.json"
+        ))
+        .expect("device_capability_honesty_table.json");
+        let t4: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../formal/builder_self_evolution_table.json"
+        ))
+        .expect("builder_self_evolution_table.json");
+        let t5: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../formal/markdown_canonical_context_table.json"
+        ))
+        .expect("markdown_canonical_context_table.json");
+        let t6: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../formal/pq_wallet_percolator_safety_table.json"
+        ))
+        .expect("pq_wallet_percolator_safety_table.json");
+        let t7: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../formal/hardware_setup_human_pq_table.json"
+        ))
+        .expect("hardware_setup_human_pq_table.json");
+
+        assert_eq!(t1.len(), 28);
+        assert_eq!(t2.len(), 415);
+        assert_eq!(t3.len(), 252);
+        assert_eq!(t4.len(), 75);
+        assert_eq!(
+            t5.len(),
+            crate::markdown_context::LEAN_MARKDOWN_CONTEXT_CONFORMANCE_ROWS
+        );
+        assert_eq!(t5.len(), 30);
+        assert_eq!(t6.len(), LEAN_PQ_WALLET_PERCOLATOR_CONFORMANCE_ROWS);
+        assert_eq!(t6.len(), 45);
+        assert_eq!(t7.len(), LEAN_HARDWARE_SETUP_HUMAN_PQ_CONFORMANCE_ROWS);
+        assert_eq!(t7.len(), 42);
+        assert_eq!(
+            t1.len() + t2.len() + t3.len() + t4.len() + t5.len() + t6.len() + t7.len(),
+            887
+        );
     }
 }

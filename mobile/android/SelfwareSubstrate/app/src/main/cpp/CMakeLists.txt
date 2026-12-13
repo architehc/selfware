@@ -28,6 +28,7 @@ target_compile_options(selfware_mobile_jni PRIVATE
 )
 target_link_options(selfware_mobile_jni PRIVATE
     -Wl,-z,max-page-size=16384
+    -Wl,-z,common-page-size=16384
 )
 target_link_libraries(selfware_mobile_jni
     selfware_mobile

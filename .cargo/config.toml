@@ -12,3 +12,17 @@ debug = "line-tables-only"
 
 [profile.test]
 debug = "line-tables-only"
+
+[target.aarch64-linux-android]
+# Android 15/16 & Google Play mandatory 16 KB ELF PT_LOAD and GNU_RELRO page alignment.
+rustflags = [
+    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+    "-C", "link-arg=-Wl,-z,common-page-size=16384",
+]
+
+[target.x86_64-linux-android]
+# Android 15/16 & Google Play mandatory 16 KB ELF PT_LOAD and GNU_RELRO page alignment.
+rustflags = [
+    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+    "-C", "link-arg=-Wl,-z,common-page-size=16384",
+]

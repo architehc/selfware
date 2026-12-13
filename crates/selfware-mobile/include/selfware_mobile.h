@@ -1192,6 +1192,68 @@ char *sw_mobile_export_sanitized_blueprint_json(
     const char *request_json_utf8
 );
 
+/**
+ * Return the structured plain-language `SacredSpaceDisclaimerPayload` JSON (`0 B` egress).
+ * Safe to call before `sw_mobile_init` during First Launch welcome onboarding.
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_sacred_space_disclaimer_json(void);
+
+/**
+ * Build a plain-language `PlainLanguagePermissionGuide` JSON for `task_utf8` using the
+ * runtime's effective device capabilities, user toggles, and active `PrivacyMode` (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_permission_guide_json(
+    SwMobileHandle *handle,
+    const char *task_utf8
+);
+
+/**
+ * Return plain-language `PlainLanguagePermissionCard` JSON entries for all 12 peripheral
+ * interfaces on this device under the active `PrivacyMode` (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_permission_cards_json(SwMobileHandle *handle);
+
+/**
+ * Return the runtime's startup `VaultMigrationReport`, live `VaultHealthStatus`, and any
+ * quarantined unreadable store receipts (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_vault_migration_status_json(SwMobileHandle *handle);
+
+/**
+ * Execute one grounded, policy-gated Deep Assistant turn (`AssistantTurnRequest` JSON)
+ * with measured context budgeting, best-intentions alignment, VFS citations, and
+ * encrypted or RAM-only burnable thread state (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_assistant_turn_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
+ * List, inspect, create, or delete Deep Assistant threads (`op`: `"list"`, `"get"`,
+ * `"create"`, `"delete"`, `0 B` egress). `Burnable` threads stay strictly in RAM.
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_assistant_thread_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
+ * Cryptographically burn and zeroize a Deep Assistant thread (or pass `NULL`/empty
+ * `thread_id_utf8` to zeroize all active ephemeral/burnable threads; `0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_assistant_burn_thread_json(
+    SwMobileHandle *handle,
+    const char *thread_id_utf8
+);
+
 #ifdef __cplusplus
 }
 #endif

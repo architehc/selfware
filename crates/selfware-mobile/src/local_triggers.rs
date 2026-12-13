@@ -49,6 +49,23 @@ pub const LOCAL_TRIGGERS_AAD: &str = "selfware-mobile:v1:local-triggers:rules";
 /// Encrypted trigger rules filename persisted under `<vault_root>/triggers/`.
 pub const LOCAL_TRIGGERS_FILENAME: &str = "rules_v1.enc";
 
+/// Schema version of [`LocalTriggerFileEnvelope`] persisted inside `rules_v1.enc`.
+pub const LOCAL_TRIGGERS_SCHEMA_VERSION: u32 = 1;
+
+const fn default_schema_v1() -> u32 {
+    LOCAL_TRIGGERS_SCHEMA_VERSION
+}
+
+/// Versioned on-disk envelope for `<vault_root>/triggers/rules_v1.enc`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalTriggerFileEnvelope {
+    /// Envelope schema version (`1`).
+    #[serde(default = "default_schema_v1")]
+    pub schema_version: u32,
+    /// Persisted local trigger automation rules.
+    pub rules: Vec<LocalTriggerRule>,
+}
+
 /// Maximum number of local automation rules persisted in [`LocalTriggerStore`].
 pub const MAX_LOCAL_TRIGGER_RULES: usize = 64;
 
@@ -615,7 +632,40 @@ impl LocalTriggerStore {
             &raw,
             LOCAL_TRIGGERS_FILENAME,
         )?);
-        let rules: Vec<LocalTriggerRule> = serde_json::from_slice(&plaintext)?;
+        let value: serde_json::Value = serde_json::from_slice(&plaintext)?;
+        let rules: Vec<LocalTriggerRule> = match value {
+            serde_json::Value::Array(_) => serde_json::from_value(value)?,
+            serde_json::Value::Object(ref map) => {
+                if let Some(ver_val) = map.get("schema_version") {
+                    let Some(ver_u64) = ver_val.as_u64() else {
+                        return Err(VaultError::TamperDetected {
+                            artifact: LOCAL_TRIGGERS_FILENAME.to_string(),
+                            reason: "invalid non-integer schema_version field".to_string(),
+                        }
+                        .into());
+                    };
+                    if ver_u64 == 0 {
+                        return Err(VaultError::TamperDetected {
+                            artifact: LOCAL_TRIGGERS_FILENAME.to_string(),
+                            reason: "local trigger envelope schema_version must be >= 1"
+                                .to_string(),
+                        }
+                        .into());
+                    }
+                    if ver_u64 > u64::from(LOCAL_TRIGGERS_SCHEMA_VERSION) {
+                        return Err(VaultError::DowngradeUnsupported {
+                            artifact: LOCAL_TRIGGERS_FILENAME.to_string(),
+                            found_version: u32::try_from(ver_u64).unwrap_or(u32::MAX),
+                            max_supported: LOCAL_TRIGGERS_SCHEMA_VERSION,
+                        }
+                        .into());
+                    }
+                }
+                let env: LocalTriggerFileEnvelope = serde_json::from_value(value)?;
+                env.rules
+            }
+            other => serde_json::from_value::<LocalTriggerFileEnvelope>(other)?.rules,
+        };
         if rules.len() > MAX_LOCAL_TRIGGER_RULES {
             return Err(LocalTriggerError::MaxRulesExceeded {
                 max: MAX_LOCAL_TRIGGER_RULES,
@@ -1356,7 +1406,11 @@ fn persist_rules(
 ) -> Result<(), LocalTriggerError> {
     let dir = vault.root_dir().join("triggers");
     ensure_private_dir_confined(vault.root_dir(), &dir)?;
-    let plaintext = Zeroizing::new(serde_json::to_vec(rules)?);
+    let envelope = LocalTriggerFileEnvelope {
+        schema_version: LOCAL_TRIGGERS_SCHEMA_VERSION,
+        rules: rules.to_vec(),
+    };
+    let plaintext = Zeroizing::new(serde_json::to_vec(&envelope)?);
     let ciphertext = vault.encrypt_scoped_bytes(LOCAL_TRIGGERS_AAD, &plaintext)?;
     atomic_write_file_confined(vault.root_dir(), &triggers_file_path(vault), &ciphertext)?;
     Ok(())
@@ -1664,5 +1718,79 @@ mod tests {
         let thu_0830 = 8 * 3_600 + 30 * 60;
         assert!(cron_matches_unix("30 8 * * 1-5", thu_0830));
         assert!(!cron_matches_unix("31 8 * * 1-5", thu_0830));
+    }
+
+    #[test]
+    fn triggers_legacy_bare_array_read_envelope_write_and_downgrade_rejection() {
+        let dir = TriggersTempDir::new("schema_envelope");
+        let vault =
+            EncryptedVault::open_with_zeroizing_key(&dir.0, EncryptedVault::generate_device_key())
+                .expect("open vault");
+
+        let legacy_rule = LocalTriggerRule {
+            trigger_id: "legacy_cron".to_string(),
+            target_app_id: "symptom_tracker".to_string(),
+            target_action_id: "open_app".to_string(),
+            condition: LocalTriggerCondition::TimeCron {
+                cron_expr: "0 8 * * *".to_string(),
+            },
+            required_interface: None,
+            cooldown_seconds: 1800,
+            max_fires_per_day: 6,
+            respect_quiet_hours: true,
+            paused: false,
+            last_fired_unix: None,
+            fires_today: 0,
+            fires_day_index: 0,
+            label: "Legacy rule".to_string(),
+            created_at_unix: 1_700_000_000,
+            clinical_lock_downgraded: false,
+        };
+
+        // Write legacy bare JSON array directly.
+        vault
+            .write_scoped_encrypted_bytes(
+                &std::path::Path::new("triggers").join(LOCAL_TRIGGERS_FILENAME),
+                LOCAL_TRIGGERS_AAD,
+                &serde_json::to_vec(&vec![legacy_rule]).unwrap(),
+            )
+            .unwrap();
+
+        let mut loaded = LocalTriggerStore::load_or_default(&vault).expect("read legacy array");
+        assert_eq!(loaded.list().len(), 1);
+        assert_eq!(loaded.list()[0].trigger_id, "legacy_cron");
+
+        // Writing via store emits LocalTriggerFileEnvelope with schema_version = 1.
+        loaded
+            .pause_rule(&vault, "legacy_cron")
+            .expect("pause persists envelope");
+        let plain = vault
+            .read_scoped_encrypted_bytes(
+                &std::path::Path::new("triggers").join(LOCAL_TRIGGERS_FILENAME),
+                LOCAL_TRIGGERS_AAD,
+            )
+            .unwrap()
+            .unwrap();
+        let env: LocalTriggerFileEnvelope = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(env.schema_version, LOCAL_TRIGGERS_SCHEMA_VERSION);
+        assert_eq!(env.rules.len(), 1);
+        assert!(env.rules[0].paused);
+
+        // Future envelope schema_version -> DowngradeUnsupported before rule deserialization.
+        vault
+            .write_scoped_encrypted_bytes(
+                &std::path::Path::new("triggers").join(LOCAL_TRIGGERS_FILENAME),
+                LOCAL_TRIGGERS_AAD,
+                br#"{"schema_version": 99, "rules": [{"future": true}]}"#,
+            )
+            .unwrap();
+        assert!(matches!(
+            LocalTriggerStore::load_or_default(&vault),
+            Err(LocalTriggerError::Vault(VaultError::DowngradeUnsupported {
+                found_version: 99,
+                max_supported: LOCAL_TRIGGERS_SCHEMA_VERSION,
+                ..
+            }))
+        ));
     }
 }

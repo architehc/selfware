@@ -1704,8 +1704,10 @@ public struct MarkdownContextWorkspaceView: View {
     @State private var state: MarkdownContextWorkspaceState
     @State private var selectedRecordUlid: String? = nil
     public let scrollable: Bool
+    public let hardwareIdentity: DeviceHardwareIdentity
     public let onBlueprintExported: ((SanitizedBlueprintPreview) -> Void)?
     public let onCanonicalReverted: ((EvolutionLogEntry) -> Void)?
+    public let onClose: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -1713,13 +1715,17 @@ public struct MarkdownContextWorkspaceView: View {
     public init(
         initialState: MarkdownContextWorkspaceState = .sampleSovereignWorkspace(),
         scrollable: Bool = true,
+        hardwareIdentity: DeviceHardwareIdentity = .current,
         onBlueprintExported: ((SanitizedBlueprintPreview) -> Void)? = nil,
-        onCanonicalReverted: ((EvolutionLogEntry) -> Void)? = nil
+        onCanonicalReverted: ((EvolutionLogEntry) -> Void)? = nil,
+        onClose: (() -> Void)? = nil
     ) {
         self._state = State(initialValue: initialState)
         self.scrollable = scrollable
+        self.hardwareIdentity = hardwareIdentity
         self.onBlueprintExported = onBlueprintExported
         self.onCanonicalReverted = onCanonicalReverted
+        self.onClose = onClose
     }
 
     private var tokens: PaletteGenomeTokens {
@@ -1737,6 +1743,9 @@ public struct MarkdownContextWorkspaceView: View {
             }
         }
         .background(tokens.canvasHex.swiftUIColor.ignoresSafeArea())
+        .overlay(alignment: .top) {
+            TopStatusBarScrollScrim(backgroundColor: tokens.canvasHex.swiftUIColor)
+        }
         .environment(\.colorScheme, tokens.isDark ? .dark : .light)
         .accessibilityIdentifier("markdown_context_workspace_root")
     }
@@ -1749,7 +1758,8 @@ public struct MarkdownContextWorkspaceView: View {
             blueprintAirlockSection
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 16)
+        .padding(.top, 18)
+        .padding(.bottom, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -1761,11 +1771,11 @@ public struct MarkdownContextWorkspaceView: View {
                 HStack(alignment: .center, spacing: 8) {
                     headerTitles
                     Spacer(minLength: 6)
-                    versionPill
+                    headerTrailingControls
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     headerTitles
-                    versionPill
+                    headerTrailingControls
                 }
             }
 
@@ -1785,10 +1795,44 @@ public struct MarkdownContextWorkspaceView: View {
                 .accessibilityIdentifier("workspace_bijection_header_badge")
 
                 HonestStatusBadge(
-                    "0 B EGRESS",
+                    "0\u{00A0}B EGRESS",
                     level: .verified
                 )
                 .accessibilityIdentifier("workspace_zero_egress_badge")
+
+                HonestStatusBadge(
+                    hardwareIdentity.marketingName.uppercased(),
+                    level: .info
+                )
+                .accessibilityIdentifier("workspace_hardware_identity_badge")
+            }
+        }
+    }
+
+    private var headerTrailingControls: some View {
+        HStack(spacing: 6) {
+            versionPill
+            if let onClose {
+                Button {
+                    performTapHaptic()
+                    onClose()
+                } label: {
+                    Text("Done")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(tokens.textPrimaryHex.swiftUIColor)
+                        .padding(.horizontal, 12)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(tokens.panelHex.swiftUIColor)
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(tokens.hairlineHex.swiftUIColor, lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .reportHigTouchTarget(id: "workspace_close_btn")
+                .accessibilityIdentifier("workspace_close_btn")
+                .accessibilityLabel("Close Markdown Context Workspace")
             }
         }
     }
@@ -2394,7 +2438,10 @@ public struct MarkdownContextWorkspaceView: View {
                                 .foregroundStyle(tokens.textSecondaryHex.swiftUIColor)
                                 .fixedSize(horizontal: false, vertical: true)
 
-                            HonestStatusBadge(entry.oracleVerdict.badgeLabel, level: entry.oracleVerdict.badgeLevel)
+                            HonestStatusBadge(
+                                DeviceHardwareIdentity.withNonBreakingZeroBytes(entry.oracleVerdict.badgeLabel),
+                                level: entry.oracleVerdict.badgeLevel
+                            )
                                 .accessibilityIdentifier("evolution_oracle_badge_v\(entry.version)")
                         }
                         .padding(12)
@@ -2484,7 +2531,7 @@ public struct MarkdownContextWorkspaceView: View {
             }
 
             if let receipt = state.lastExportReceipt {
-                HonestStatusBadge(receipt, level: .verified)
+                HonestStatusBadge(DeviceHardwareIdentity.withNonBreakingZeroBytes(receipt), level: .verified)
                     .accessibilityIdentifier("blueprint_export_receipt_badge")
             }
 
@@ -2505,7 +2552,7 @@ public struct MarkdownContextWorkspaceView: View {
                         airlockRow(item: item)
                     }
 
-                    Text("STRIPPED (BLOCKED AT AIRLOCK · 0 B EXPORTED)")
+                    Text("STRIPPED (BLOCKED AT AIRLOCK · 0\u{00A0}B EXPORTED)")
                         .font(.caption2.monospaced().weight(.bold))
                         .foregroundStyle(SelfwarePalette.statusBlockedInk)
                         .padding(.top, 2)
@@ -2621,7 +2668,7 @@ public struct MarkdownContextWorkspaceView: View {
                     .font(.caption.weight(.bold))
                     .foregroundStyle(tokens.textPrimaryHex.swiftUIColor)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(SelfwareBiDi.isolateTechnicalTokens(in: item.detail))
+                Text(SelfwareBiDi.isolateTechnicalTokens(in: DeviceHardwareIdentity.withNonBreakingZeroBytes(item.detail)))
                     .font(.caption2.monospaced())
                     .foregroundStyle(tokens.textSecondaryHex.swiftUIColor)
                     .fixedSize(horizontal: false, vertical: true)

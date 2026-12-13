@@ -242,21 +242,53 @@ final class LocalVisionAndV44VisualTests: XCTestCase {
         XCTAssertTrue(dataOutcome.digest.untrustedOcr)
         XCTAssertEqual(dataOutcome.cloudEgressBytes, 0)
 
-        // Verify the exact JSON digest feeds cleanly into Rust `sw_mobile_voice_command_with_context` with 0 B cloud egress.
+        // Verify the exact JSON digest feeds into Rust `sw_mobile_voice_command_with_context` with 0 B cloud egress:
+        // (1) Raw `untrusted_ocr: true` digest MUST be quarantined fail-closed by the Rust privacy gate (M3/M4 hardening).
+        // (2) After human review (`untrusted_ocr: false`), the confirmed local receipt routes cleanly with 0 B egress.
         let (rustClient, dir, kc) = try makeIsolatedClient(label: "rust-ocr")
         defer {
             rustClient.destroy()
             _ = kc.deleteAllHardwareKeys()
             try? FileManager.default.removeItem(at: dir)
         }
-        let cmdResult = try rustClient.voiceCommandWithContext(
+        var caughtQuarantineError: Error?
+        do {
+            let quarantinedResult = try rustClient.voiceCommandWithContext(
+                transcript: "Log this coffee expense locally",
+                activeAppId: nil,
+                activeWorkspaceId: nil,
+                uxContextJson: nil,
+                visionDigestJson: warmOutcome.digestJson
+            )
+            XCTAssertFalse(
+                quarantinedResult.ok,
+                "Raw untrusted_ocr=true digest must be quarantined fail-closed before tool routing"
+            )
+            XCTAssertTrue(quarantinedResult.safetyAbstained)
+        } catch {
+            caughtQuarantineError = error
+        }
+        if let err = caughtQuarantineError {
+            let desc = String(describing: err).lowercased()
+            XCTAssertTrue(
+                desc.contains("quarantined") && desc.contains("0 b cloud egress"),
+                "Expected fail-closed untrusted OCR quarantine error with 0 B egress, got: \(err)"
+            )
+        }
+
+        let confirmedDigestJson = warmOutcome.digestJson.replacingOccurrences(
+            of: "\"untrusted_ocr\":true",
+            with: "\"untrusted_ocr\":false"
+        )
+        XCTAssertTrue(confirmedDigestJson.contains("\"untrusted_ocr\":false"))
+        let confirmedResult = try rustClient.voiceCommandWithContext(
             transcript: "Log this coffee expense locally",
             activeAppId: nil,
             activeWorkspaceId: nil,
             uxContextJson: nil,
-            visionDigestJson: warmOutcome.digestJson
+            visionDigestJson: confirmedDigestJson
         )
-        XCTAssertTrue(cmdResult.ok)
+        XCTAssertTrue(confirmedResult.ok)
         let ledger = try rustClient.privacyLedger()
         XCTAssertEqual(ledger.cloudBytesSent, 0)
     }

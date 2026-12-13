@@ -21,6 +21,12 @@ android {
         ndk {
             abiFilters += "arm64-v8a"
         }
+
+        externalNativeBuild {
+            cmake {
+                arguments += "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
+            }
+        }
     }
 
     signingConfigs {
@@ -97,6 +103,11 @@ android {
     }
 
     packaging {
+        jniLibs {
+            // Android 15/16 16 KB page-size compliance: keep native .so libraries uncompressed
+            // and 16 KB ZIP-aligned inside APK/AAB so bionic can mmap() them directly.
+            useLegacyPackaging = false
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
@@ -112,6 +123,9 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+
+    // Pin NDK r27+ 16 KB-aligned graphics-path (overrides 1.0.1 LLD 14 build from Compose BOM 2024.10.01).
+    implementation("androidx.graphics:graphics-path:1.1.0")
 
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")

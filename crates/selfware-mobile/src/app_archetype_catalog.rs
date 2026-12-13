@@ -89,6 +89,18 @@ pub enum AppArchetypeError {
         /// Unknown radius token.
         radius: String,
     },
+    /// Unknown full-pixel spatial canvas mode token.
+    #[error("unknown spatial_mode '{spatial_mode}'")]
+    UnknownSpatialMode {
+        /// Unknown spatial canvas mode token.
+        spatial_mode: String,
+    },
+    /// Unknown polymorphic data view lens token.
+    #[error("unknown view_lens '{view_lens}'")]
+    UnknownViewLens {
+        /// Unknown polymorphic view lens token.
+        view_lens: String,
+    },
     /// Unknown or unsupported semantic `object_action` token.
     #[error("unknown object_action '{action}'")]
     UnknownObjectAction {
@@ -1335,6 +1347,437 @@ impl CornerRadiusPreset {
     }
 }
 
+/// Minimum usable content area ratio (`92%` of safe viewport area) proven when the floating
+/// Thumb Capsule chrome is collapsed (`chrome_collapsed = true`).
+pub const FULL_PIXEL_MIN_USABLE_AREA_RATIO: f32 = 0.92;
+
+/// Minimum logical viewport width (`700pt`) at which multi-column Bento (`2–4` columns) and
+/// dual-pane split modes activate cleanly on foldables, tablets, and desktop canvases.
+pub const SPATIAL_BENTO_MULTICOL_MIN_WIDTH_PT: f32 = 700.0;
+
+/// First-class full-pixel spatial canvas modes supporting edge-to-edge screen utilization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpatialCanvasMode {
+    /// Edge-to-edge adaptive multi-column Bento grid (`2–4` columns on `>= 700pt`).
+    #[default]
+    FullBento,
+    /// Single-column distraction-free ergonomic stack for compact phones and AX4 accessibility.
+    CompactStack,
+    /// Resizable dual-pane master/detail cockpit activating on `>= 700pt` foldables/tablets/desktop.
+    SplitCockpit,
+    /// Zero-chrome focal canvas keeping only a collapsed floating Thumb Capsule orb (`>= 95%` usable).
+    ImmersiveFocus,
+    /// Ordered multi-stage pipeline studio canvas (`Ingest -> Verify -> Output`).
+    PipelineFlow,
+}
+
+impl SpatialCanvasMode {
+    /// All 5 canonical full-pixel spatial canvas modes in deterministic order.
+    pub const ALL: [Self; 5] = [
+        Self::FullBento,
+        Self::CompactStack,
+        Self::SplitCockpit,
+        Self::ImmersiveFocus,
+        Self::PipelineFlow,
+    ];
+
+    /// Deterministic `snake_case` wire identifier for this spatial canvas mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FullBento => "full_bento",
+            Self::CompactStack => "compact_stack",
+            Self::SplitCockpit => "split_cockpit",
+            Self::ImmersiveFocus => "immersive_focus",
+            Self::PipelineFlow => "pipeline_flow",
+        }
+    }
+
+    /// Concise human-readable label for UI chrome and receipts.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::FullBento => "Full Bento",
+            Self::CompactStack => "Compact Stack",
+            Self::SplitCockpit => "Split Cockpit",
+            Self::ImmersiveFocus => "Immersive Focus",
+            Self::PipelineFlow => "Pipeline Flow",
+        }
+    }
+
+    /// Strictly parse a canonical spatial canvas mode wire token (case-insensitive, hyphen-tolerant).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "full_bento" => Some(Self::FullBento),
+            "compact_stack" => Some(Self::CompactStack),
+            "split_cockpit" => Some(Self::SplitCockpit),
+            "immersive_focus" => Some(Self::ImmersiveFocus),
+            "pipeline_flow" => Some(Self::PipelineFlow),
+            _ => None,
+        }
+    }
+
+    /// Stage 2 compliant [`ResponsiveColumns`] preset associated with this spatial canvas mode.
+    pub const fn responsive_grid_columns(self) -> ResponsiveColumns {
+        match self {
+            Self::FullBento => ResponsiveColumns {
+                compact: 1,
+                flagship: 2,
+                foldable: 3,
+                tablet: 4,
+            },
+            Self::CompactStack => ResponsiveColumns {
+                compact: 1,
+                flagship: 1,
+                foldable: 1,
+                tablet: 2,
+            },
+            Self::SplitCockpit => ResponsiveColumns {
+                compact: 1,
+                flagship: 2,
+                foldable: 2,
+                tablet: 2,
+            },
+            Self::ImmersiveFocus => ResponsiveColumns {
+                compact: 1,
+                flagship: 1,
+                foldable: 2,
+                tablet: 2,
+            },
+            Self::PipelineFlow => ResponsiveColumns {
+                compact: 1,
+                flagship: 2,
+                foldable: 2,
+                tablet: 3,
+            },
+        }
+    }
+
+    /// Minimum ergonomic item width (`>= 120pt`) paired with this spatial canvas mode.
+    pub const fn min_item_width_pt(self) -> f32 {
+        match self {
+            Self::FullBento => 140.0,
+            Self::CompactStack | Self::ImmersiveFocus => 180.0,
+            Self::SplitCockpit | Self::PipelineFlow => 150.0,
+        }
+    }
+}
+
+/// First-class 7 polymorphic data view lenses projecting the same local encrypted collection
+/// across distinct Stage 1–3 verified native widgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PolymorphicViewLens {
+    /// Multi-metric KPI Bento summary grid (`"kpi_bento"`).
+    #[default]
+    #[serde(rename = "kpi_bento")]
+    KpiBento,
+    /// Sortable structured data table lens (`"table"`).
+    #[serde(rename = "table")]
+    StructuredTable,
+    /// Multi-stage Kanban workflow board lens (`"kanban"`).
+    #[serde(rename = "kanban")]
+    KanbanBoard,
+    /// Chronological calendar / timeblock timeline lens (`"timeline"`).
+    #[serde(rename = "timeline")]
+    CalendarTimeline,
+    /// Interactive 120 Hz local trend chart lens (`"chart"`).
+    #[serde(rename = "chart")]
+    InteractiveChart,
+    /// 1-tap interactive action checklist lens (`"checklist"`).
+    #[serde(rename = "checklist")]
+    QuickChecklist,
+    /// Verifiable local `CANONICAL.md` markdown source lens (`"canonical_md"`).
+    #[serde(rename = "canonical_md")]
+    CanonicalMarkdown,
+}
+
+impl PolymorphicViewLens {
+    /// All 7 canonical polymorphic data view lenses in deterministic order.
+    pub const ALL: [Self; 7] = [
+        Self::KpiBento,
+        Self::StructuredTable,
+        Self::KanbanBoard,
+        Self::CalendarTimeline,
+        Self::InteractiveChart,
+        Self::QuickChecklist,
+        Self::CanonicalMarkdown,
+    ];
+
+    /// Deterministic wire identifier (`kpi_bento`, `table`, `kanban`, `timeline`, `chart`,
+    /// `checklist`, `canonical_md`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::KpiBento => "kpi_bento",
+            Self::StructuredTable => "table",
+            Self::KanbanBoard => "kanban",
+            Self::CalendarTimeline => "timeline",
+            Self::InteractiveChart => "chart",
+            Self::QuickChecklist => "checklist",
+            Self::CanonicalMarkdown => "canonical_md",
+        }
+    }
+
+    /// Concise human-readable lens label for UI chrome and receipts.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::KpiBento => "KPI Bento",
+            Self::StructuredTable => "Structured Table",
+            Self::KanbanBoard => "Kanban Board",
+            Self::CalendarTimeline => "Calendar Timeline",
+            Self::InteractiveChart => "Interactive Chart",
+            Self::QuickChecklist => "Quick Checklist",
+            Self::CanonicalMarkdown => "Canonical Markdown",
+        }
+    }
+
+    /// Strictly parse a canonical polymorphic view lens wire token (case-insensitive, hyphen-tolerant).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "kpi_bento" => Some(Self::KpiBento),
+            "table" => Some(Self::StructuredTable),
+            "kanban" => Some(Self::KanbanBoard),
+            "timeline" => Some(Self::CalendarTimeline),
+            "chart" => Some(Self::InteractiveChart),
+            "checklist" => Some(Self::QuickChecklist),
+            "canonical_md" => Some(Self::CanonicalMarkdown),
+            _ => None,
+        }
+    }
+}
+
+/// Deterministic full-pixel viewport area and multi-column Bento budget returned by
+/// [`resolve_spatial_canvas_budget`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpatialCanvasBudget {
+    /// Active [`SpatialCanvasMode`].
+    pub mode: SpatialCanvasMode,
+    /// `true` when the floating Thumb Capsule chrome is collapsed (zero header/tab bloat).
+    pub chrome_collapsed: bool,
+    /// Sanitized logical viewport width in `pt`/`dp`/`px`.
+    pub viewport_width_pt: f32,
+    /// Sanitized logical viewport height in `pt`/`dp`/`px`.
+    pub viewport_height_pt: f32,
+    /// Edge-to-edge safe screen width after OS insets in `pt`.
+    pub safe_width_pt: f32,
+    /// Edge-to-edge safe screen height after OS status/home-indicator safe areas in `pt`.
+    pub safe_height_pt: f32,
+    /// Total safe screen area (`safe_width_pt * safe_height_pt`) in `pt^2`.
+    pub safe_area_pt2: f32,
+    /// Measured chrome + gutter area reserved by the floating Thumb Capsule and canvas margins in `pt^2`.
+    pub chrome_area_pt2: f32,
+    /// Usable edge-to-edge content area (`safe_area_pt2 - chrome_area_pt2`) in `pt^2`.
+    pub usable_content_area_pt2: f32,
+    /// Ratio of usable content area to total safe screen area (`0.0..=1.0`).
+    /// Strictly `>= 0.92` (`>= 92%`) whenever `chrome_collapsed == true` on phones, foldables, and tablets.
+    pub usable_content_ratio: f32,
+    /// Active multi-column Bento track count (`1..=4`; `2..=4` on `>= 700pt` Bento/split/pipeline canvases).
+    pub bento_columns: u8,
+    /// Active top-level pane count (`1` single canvas or `2` split cockpit on `>= 700pt`).
+    pub pane_count: u8,
+    /// Logical width of the primary content pane in `pt`.
+    pub primary_pane_width_pt: f32,
+    /// Logical width of the secondary content pane in `pt` (`0.0` when `pane_count == 1`).
+    pub secondary_pane_width_pt: f32,
+    /// Edge-to-edge outer horizontal margin in `pt`.
+    pub outer_margin_pt: f32,
+    /// Floating Thumb Capsule width in `pt`.
+    pub thumb_capsule_width_pt: f32,
+    /// Floating Thumb Capsule height in `pt`.
+    pub thumb_capsule_height_pt: f32,
+    /// `true` iff `usable_content_ratio >= FULL_PIXEL_MIN_USABLE_AREA_RATIO` (`>= 92%`).
+    pub meets_full_pixel_target: bool,
+}
+
+/// Pure-Rust deterministic full-pixel spatial viewport budget solver.
+///
+/// Proves mathematically that when the floating Thumb Capsule is collapsed
+/// (`chrome_collapsed = true`), usable content viewport area is **`>= 92%`** of safe screen area
+/// across phones (`320pt`–`430pt`), foldables (`680pt`–`840pt`), tablets (`1024pt`+), and desktop
+/// canvases (zero top-bar or bottom-tab chrome bloat), while multi-column Bento (`2–4` columns)
+/// activates cleanly at `>= 700pt`.
+pub fn resolve_spatial_canvas_budget(
+    viewport_width_pt: f32,
+    viewport_height_pt: f32,
+    mode: SpatialCanvasMode,
+    chrome_collapsed: bool,
+) -> SpatialCanvasBudget {
+    let w = if viewport_width_pt.is_finite() {
+        viewport_width_pt.clamp(320.0, 4096.0)
+    } else {
+        360.0
+    };
+    let h = if viewport_height_pt.is_finite() {
+        viewport_height_pt.clamp(320.0, 4096.0)
+    } else {
+        800.0
+    };
+
+    // Conservative OS safe-area allowance matching `CanonicalViewportProfile`.
+    let (top_inset, bottom_inset) = if w < 600.0 {
+        if h >= 800.0 {
+            (48.0_f32, 34.0_f32)
+        } else if h >= 600.0 {
+            (24.0_f32, 16.0_f32)
+        } else {
+            (20.0_f32, 16.0_f32)
+        }
+    } else if h < 480.0 {
+        (20.0_f32, 16.0_f32)
+    } else {
+        (28.0_f32, 20.0_f32)
+    };
+
+    let safe_width_pt = w;
+    let safe_height_pt = (h - top_inset - bottom_inset).max(200.0);
+    let safe_area_pt2 = safe_width_pt * safe_height_pt;
+
+    let is_wide_bento = safe_width_pt >= SPATIAL_BENTO_MULTICOL_MIN_WIDTH_PT;
+    let outer_margin_pt = match mode {
+        SpatialCanvasMode::ImmersiveFocus => 4.0,
+        _ if is_wide_bento => 8.0,
+        _ => 6.0,
+    };
+
+    let (pane_count, bento_columns): (u8, u8) = match mode {
+        SpatialCanvasMode::FullBento => {
+            let cols = if safe_width_pt >= 1024.0 {
+                4
+            } else if safe_width_pt >= 840.0 {
+                3
+            } else if safe_width_pt >= 390.0 {
+                2
+            } else {
+                1
+            };
+            (1, cols)
+        }
+        SpatialCanvasMode::CompactStack => (1, 1),
+        SpatialCanvasMode::SplitCockpit => {
+            if is_wide_bento {
+                (2, 2)
+            } else {
+                (1, 1)
+            }
+        }
+        SpatialCanvasMode::ImmersiveFocus => (1, 1),
+        SpatialCanvasMode::PipelineFlow => {
+            let cols = if safe_width_pt >= 1024.0 {
+                3
+            } else if is_wide_bento {
+                2
+            } else {
+                1
+            };
+            (1, cols)
+        }
+    };
+
+    let split_divider_pt = if pane_count == 2 { 8.0_f32 } else { 0.0_f32 };
+    let usable_span_w = (safe_width_pt - outer_margin_pt * 2.0 - split_divider_pt).max(64.0);
+    let (primary_pane_width_pt, secondary_pane_width_pt) = if pane_count == 2 {
+        let half = usable_span_w * 0.5;
+        (half, half)
+    } else {
+        (usable_span_w, 0.0)
+    };
+
+    // Measure floating Thumb Capsule & optional expanded command shelf chrome area honestly.
+    let (thumb_capsule_width_pt, thumb_capsule_height_pt, top_ribbon_h) = if chrome_collapsed {
+        match mode {
+            SpatialCanvasMode::ImmersiveFocus => (48.0_f32, 48.0_f32, 0.0_f32),
+            _ => (108.0_f32, 48.0_f32, 0.0_f32),
+        }
+    } else {
+        let expanded_w = (safe_width_pt - 24.0).clamp(240.0, 380.0);
+        let top_bar = if mode == SpatialCanvasMode::ImmersiveFocus {
+            0.0_f32
+        } else {
+            44.0_f32
+        };
+        (expanded_w, 112.0_f32, top_bar)
+    };
+
+    let capsule_area_pt2 = thumb_capsule_width_pt * thumb_capsule_height_pt;
+    let top_ribbon_area_pt2 = safe_width_pt * top_ribbon_h;
+    let gutter_height = (safe_height_pt - top_ribbon_h).max(0.0);
+    let gutter_area_pt2 = (outer_margin_pt * 2.0 + split_divider_pt) * gutter_height;
+
+    let chrome_area_pt2 = (capsule_area_pt2 + top_ribbon_area_pt2 + gutter_area_pt2)
+        .min(safe_area_pt2)
+        .max(0.0);
+    let usable_content_area_pt2 = (safe_area_pt2 - chrome_area_pt2).max(0.0);
+    let usable_content_ratio = if safe_area_pt2 > 0.0 {
+        (usable_content_area_pt2 / safe_area_pt2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let meets_full_pixel_target = usable_content_ratio + 1e-6 >= FULL_PIXEL_MIN_USABLE_AREA_RATIO;
+
+    SpatialCanvasBudget {
+        mode,
+        chrome_collapsed,
+        viewport_width_pt: w,
+        viewport_height_pt: h,
+        safe_width_pt,
+        safe_height_pt,
+        safe_area_pt2,
+        chrome_area_pt2,
+        usable_content_area_pt2,
+        usable_content_ratio,
+        bento_columns,
+        pane_count,
+        primary_pane_width_pt,
+        secondary_pane_width_pt,
+        outer_margin_pt,
+        thumb_capsule_width_pt,
+        thumb_capsule_height_pt,
+        meets_full_pixel_target,
+    }
+}
+
+fn ui_tree_any(node: &UiNode, pred: &dyn Fn(&UiNode) -> bool) -> bool {
+    if pred(node) {
+        return true;
+    }
+    match node {
+        UiNode::VStack { children, .. }
+        | UiNode::HStack { children, .. }
+        | UiNode::Grid { children, .. }
+        | UiNode::Card { children, .. }
+        | UiNode::Form { children, .. } => children.iter().any(|c| ui_tree_any(c, pred)),
+        UiNode::List { item_template, .. } => ui_tree_any(item_template, pred),
+        UiNode::TabGroup { tabs, .. } => tabs.iter().any(|t| ui_tree_any(&t.content, pred)),
+        _ => false,
+    }
+}
+
+/// Verify whether `bundle.ui_tree` genuinely contains a declarative widget matching `lens`.
+pub fn bundle_supports_view_lens(bundle: &MicroAppBundle, lens: PolymorphicViewLens) -> bool {
+    match lens {
+        PolymorphicViewLens::KpiBento => ui_tree_any(&bundle.ui_tree, &|n| {
+            matches!(n, UiNode::Grid { .. } | UiNode::Metric { .. })
+        }),
+        PolymorphicViewLens::StructuredTable => {
+            ui_tree_any(&bundle.ui_tree, &|n| matches!(n, UiNode::Table { .. }))
+        }
+        PolymorphicViewLens::KanbanBoard => ui_tree_any(
+            &bundle.ui_tree,
+            &|n| matches!(n, UiNode::Grid { children, .. } if children.len() >= 2),
+        ),
+        PolymorphicViewLens::CalendarTimeline => ui_tree_any(&bundle.ui_tree, &|n| {
+            matches!(n, UiNode::Timer { .. } | UiNode::DatePicker { .. })
+        }),
+        PolymorphicViewLens::InteractiveChart => ui_tree_any(&bundle.ui_tree, &|n| {
+            matches!(n, UiNode::LineChart { .. } | UiNode::BarChart { .. })
+        }),
+        PolymorphicViewLens::QuickChecklist => {
+            ui_tree_any(&bundle.ui_tree, &|n| matches!(n, UiNode::Checklist { .. }))
+        }
+        PolymorphicViewLens::CanonicalMarkdown => {
+            ui_tree_any(&bundle.ui_tree, &|n| matches!(n, UiNode::Markdown { .. }))
+        }
+    }
+}
+
 /// Complete mutable aesthetic & ergonomic genome attached to an active micro-app surface.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StyleGenome {
@@ -1363,6 +1806,12 @@ pub struct StyleGenome {
     /// Ordered audit trail of applied `color_tune` operations.
     #[serde(default)]
     pub color_tune_history: Vec<String>,
+    /// Optional active full-pixel spatial canvas mode (`None` preserves default adaptive layout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial_mode: Option<SpatialCanvasMode>,
+    /// Optional active polymorphic data view lens (`None` preserves archetype default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_lens: Option<PolymorphicViewLens>,
 }
 
 impl StyleGenome {
@@ -1387,6 +1836,8 @@ impl StyleGenome {
             wcag_aaa: palette.requires_aaa_default(),
             seed_oklch: palette.seed_oklch(),
             color_tune_history: Vec::new(),
+            spatial_mode: None,
+            view_lens: None,
         }
     }
 
@@ -6724,6 +7175,14 @@ pub struct UiSculptRequest {
     /// Optional corner radius preset (`"sharp"`, `"soft"`, `"pill_soft"`).
     #[serde(default)]
     pub radius: Option<String>,
+    /// Optional full-pixel spatial canvas mode (`"full_bento"`, `"compact_stack"`,
+    /// `"split_cockpit"`, `"immersive_focus"`, `"pipeline_flow"`).
+    #[serde(default)]
+    pub spatial_mode: Option<String>,
+    /// Optional polymorphic data view lens (`"kpi_bento"`, `"table"`, `"kanban"`,
+    /// `"timeline"`, `"chart"`, `"checklist"`, `"canonical_md"`).
+    #[serde(default)]
+    pub view_lens: Option<String>,
     /// Optional structural semantic `object_action`.
     #[serde(default)]
     pub object_action: Option<String>,
@@ -7451,6 +7910,330 @@ fn relabel_node_title(node: &mut UiNode, new_label: &str) -> bool {
     }
 }
 
+fn apply_spatial_mode_to_grids(
+    node: &mut UiNode,
+    cols: ResponsiveColumns,
+    min_item_width: f32,
+    full_span: bool,
+) {
+    match node {
+        UiNode::Grid {
+            columns,
+            min_item_width: min_w,
+            spans,
+            children,
+            ..
+        } => {
+            *columns = Some(cols);
+            *min_w = Some(min_item_width.max(120.0));
+            *spans = if full_span {
+                Some(vec![
+                    ResponsiveSpan {
+                        compact: 1,
+                        flagship: cols.flagship,
+                        foldable: cols.foldable,
+                        tablet: cols.tablet,
+                    };
+                    children.len()
+                ])
+            } else {
+                None
+            };
+            for child in children {
+                apply_spatial_mode_to_grids(child, cols, min_item_width, full_span);
+            }
+        }
+        UiNode::VStack { children, .. }
+        | UiNode::HStack { children, .. }
+        | UiNode::Card { children, .. }
+        | UiNode::Form { children, .. } => {
+            for child in children {
+                apply_spatial_mode_to_grids(child, cols, min_item_width, full_span);
+            }
+        }
+        UiNode::TabGroup { tabs, .. } => {
+            for tab in tabs {
+                apply_spatial_mode_to_grids(&mut tab.content, cols, min_item_width, full_span);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ensure_root_vstack(bundle: &mut MicroAppBundle, spacing: u16) {
+    if !matches!(bundle.ui_tree, UiNode::VStack { .. }) {
+        let existing_root = bundle.ui_tree.clone();
+        let mut ids = HashSet::new();
+        collect_all_node_ids(&existing_root, &mut ids);
+        let root_id = next_unique_id("root_vstack", &mut ids);
+        bundle.ui_tree = UiNode::VStack {
+            id: root_id,
+            spacing: Some(spacing),
+            children: vec![existing_root],
+        };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_view_lens_to_bundle(
+    bundle: &mut MicroAppBundle,
+    style: &StyleGenome,
+    accent_hex: &str,
+    lens: PolymorphicViewLens,
+    target: &UiSculptTarget,
+    selected_slot: Option<&str>,
+    new_label: Option<&str>,
+) -> Result<(), AppArchetypeError> {
+    ensure_root_vstack(bundle, style.density.stack_spacing());
+    let (collection, label_field, num_field, metric_key) = primary_collection_and_metric(bundle);
+    let mut existing_ids = HashSet::new();
+    collect_all_node_ids(&bundle.ui_tree, &mut existing_ids);
+
+    let custom_title = new_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let lens_node = match lens {
+        PolymorphicViewLens::KpiBento => {
+            let grid_id = next_unique_id("lens_kpi_grid", &mut existing_ids);
+            let m1_id = next_unique_id("lens_kpi_metric", &mut existing_ids);
+            let p1_id = next_unique_id("lens_kpi_progress", &mut existing_ids);
+            UiNode::Grid {
+                id: grid_id,
+                columns: Some(ResponsiveColumns {
+                    compact: 2,
+                    flagship: 2,
+                    foldable: 3,
+                    tablet: 4,
+                }),
+                min_item_width: Some(140.0),
+                spacing: Some(f32::from(style.density.stack_spacing())),
+                spans: None,
+                children: vec![
+                    UiNode::Metric {
+                        id: m1_id,
+                        label: custom_title
+                            .clone()
+                            .unwrap_or_else(|| "Primary KPI".to_string()),
+                        value_key: metric_key.clone(),
+                        unit: None,
+                        trend_key: None,
+                    },
+                    UiNode::ProgressBar {
+                        id: p1_id,
+                        label: "Goal Progress".to_string(),
+                        value_key: metric_key,
+                        goal: 100.0,
+                        unit: Some("%".to_string()),
+                        accent_hex: Some(accent_hex.to_string()),
+                    },
+                ],
+            }
+        }
+        PolymorphicViewLens::StructuredTable => {
+            let tbl_id = next_unique_id("lens_table", &mut existing_ids);
+            let second_key = if num_field == label_field {
+                "status".to_string()
+            } else {
+                num_field
+            };
+            UiNode::Table {
+                id: tbl_id,
+                title: Some(
+                    custom_title
+                        .clone()
+                        .unwrap_or_else(|| "Structured Records".to_string()),
+                ),
+                collection_key: collection,
+                columns: vec![
+                    TableColumn {
+                        key: label_field,
+                        label: "Item".to_string(),
+                    },
+                    TableColumn {
+                        key: second_key,
+                        label: "Value".to_string(),
+                    },
+                ],
+            }
+        }
+        PolymorphicViewLens::KanbanBoard => {
+            let grid_id = next_unique_id("lens_kanban_grid", &mut existing_ids);
+            let lane1_id = next_unique_id("lens_kanban_todo", &mut existing_ids);
+            let lane2_id = next_unique_id("lens_kanban_active", &mut existing_ids);
+            let lane3_id = next_unique_id("lens_kanban_done", &mut existing_ids);
+            UiNode::Grid {
+                id: grid_id,
+                columns: Some(ResponsiveColumns {
+                    compact: 1,
+                    flagship: 2,
+                    foldable: 3,
+                    tablet: 3,
+                }),
+                min_item_width: Some(140.0),
+                spacing: Some(f32::from(style.density.stack_spacing())),
+                spans: None,
+                children: vec![
+                    UiNode::ProgressBar {
+                        id: lane1_id,
+                        label: "Backlog".to_string(),
+                        value_key: metric_key.clone(),
+                        goal: 100.0,
+                        unit: Some("%".to_string()),
+                        accent_hex: Some(accent_hex.to_string()),
+                    },
+                    UiNode::ProgressBar {
+                        id: lane2_id,
+                        label: "In Progress".to_string(),
+                        value_key: metric_key.clone(),
+                        goal: 100.0,
+                        unit: Some("%".to_string()),
+                        accent_hex: Some(accent_hex.to_string()),
+                    },
+                    UiNode::ProgressBar {
+                        id: lane3_id,
+                        label: "Completed".to_string(),
+                        value_key: metric_key,
+                        goal: 100.0,
+                        unit: Some("%".to_string()),
+                        accent_hex: Some(accent_hex.to_string()),
+                    },
+                ],
+            }
+        }
+        PolymorphicViewLens::CalendarTimeline => {
+            let speak_id = ensure_action_exists(
+                bundle,
+                SwlAction::SpeakText {
+                    id: "act_timeline_block_speak".to_string(),
+                    template: format!("{} timeline block complete.", bundle.title),
+                },
+            );
+            let timer_id = next_unique_id("lens_timeline_timer", &mut existing_ids);
+            UiNode::Timer {
+                id: timer_id,
+                label: custom_title
+                    .clone()
+                    .unwrap_or_else(|| "Scheduled Timeblock".to_string()),
+                duration_seconds: 1_500,
+                on_complete_action_id: Some(speak_id),
+            }
+        }
+        PolymorphicViewLens::InteractiveChart => {
+            let chart_id = next_unique_id("lens_chart", &mut existing_ids);
+            UiNode::LineChart {
+                id: chart_id,
+                title: custom_title
+                    .clone()
+                    .unwrap_or_else(|| "Interactive Trend Chart".to_string()),
+                series_key: collection,
+                x_field: label_field,
+                y_field: num_field,
+                max_points: Some(14),
+            }
+        }
+        PolymorphicViewLens::QuickChecklist => {
+            let toggle_id = ensure_action_exists(
+                bundle,
+                SwlAction::ToggleRecordField {
+                    id: "act_toggle_done".to_string(),
+                    collection: collection.clone(),
+                    key_field: label_field.clone(),
+                    field: "done".to_string(),
+                },
+            );
+            let chk_id = next_unique_id("lens_checklist", &mut existing_ids);
+            UiNode::Checklist {
+                id: chk_id,
+                title: custom_title
+                    .clone()
+                    .unwrap_or_else(|| "Quick Action Checklist".to_string()),
+                collection,
+                label_field,
+                checked_field: "done".to_string(),
+                toggle_action_id: toggle_id,
+                add_action_id: None,
+            }
+        }
+        PolymorphicViewLens::CanonicalMarkdown => {
+            let md_id = next_unique_id("lens_canonical_md", &mut existing_ids);
+            UiNode::Markdown {
+                id: md_id,
+                content: format!(
+                    "# CANONICAL.md — {}\n- Collection: {}\n- Privacy: sovereign_device_only (0 B egress)",
+                    bundle.title, collection
+                ),
+            }
+        }
+    };
+
+    let current_total_nodes = count_ui_nodes(&bundle.ui_tree);
+    let new_widget_nodes = count_ui_nodes(&lens_node);
+    let card_title = custom_title.unwrap_or_else(|| lens.display_name().to_string());
+
+    if let UiNode::VStack { children, .. } = &mut bundle.ui_tree {
+        let target_idx = if matches!(target, UiSculptTarget::Global) && selected_slot.is_none() {
+            match lens {
+                PolymorphicViewLens::KpiBento => find_slot_index(children, "hero_kpi")
+                    .or_else(|| find_slot_index(children, "main_list"))
+                    .or(Some(0)),
+                PolymorphicViewLens::InteractiveChart => find_slot_index(children, "primary_chart")
+                    .or_else(|| find_slot_index(children, "main_list"))
+                    .or(Some(0)),
+                _ => find_slot_index(children, "main_list")
+                    .or_else(|| find_slot_index(children, "primary_chart"))
+                    .or(Some(0)),
+            }
+        } else {
+            resolve_target_root_index(children, target, selected_slot)
+        };
+
+        if let Some(idx) = target_idx {
+            let replaced_nodes = match &children[idx] {
+                UiNode::Card {
+                    children: card_kids,
+                    ..
+                } => card_kids.iter().map(count_ui_nodes).sum::<usize>(),
+                other => count_ui_nodes(other),
+            };
+            let wrapper_extra = usize::from(!matches!(children[idx], UiNode::Card { .. }));
+            let projected_nodes = current_total_nodes.saturating_sub(replaced_nodes)
+                + new_widget_nodes
+                + wrapper_extra;
+            if projected_nodes > MAX_UI_NODE_COUNT {
+                return Err(AppArchetypeError::SculptRejected {
+                    reason: format!(
+                        "applying view_lens '{}' would exceed MAX_UI_NODE_COUNT ({MAX_UI_NODE_COUNT})",
+                        lens.as_str()
+                    ),
+                });
+            }
+
+            match &mut children[idx] {
+                UiNode::Card {
+                    children: card_kids,
+                    ..
+                } => {
+                    *card_kids = vec![lens_node];
+                }
+                other => {
+                    let card_id = next_unique_id("slot_view_lens", &mut existing_ids);
+                    *other = UiNode::Card {
+                        id: card_id,
+                        title: card_title,
+                        subtitle: None,
+                        children: vec![lens_node],
+                    };
+                }
+            }
+        }
+    }
+
+    prune_dangling_button_triggers(bundle);
+    Ok(())
+}
+
 /// Apply live semantic aesthetic and structural sculpting onto a [`MicroAppBundle`] without
 /// invoking an LLM (`< 2 ms`, strictly deterministic, Stage 1–3 safe).
 pub fn sculpt_ui_surface_on_bundle(
@@ -7487,7 +8270,8 @@ pub fn sculpt_ui_surface_on_bundle(
     let mut next_bundle = bundle.clone();
     let mut applied_changes = Vec::new();
 
-    // Parse object action early so `undo` short-circuits cleanly.
+    // Parse object action, spatial_mode, and view_lens early so invalid tokens fail closed
+    // before any mutation or `undo` short-circuit.
     let parsed_action = match req
         .object_action
         .as_deref()
@@ -7497,6 +8281,34 @@ pub fn sculpt_ui_surface_on_bundle(
         Some(raw) => Some(UiObjectAction::parse(raw).ok_or_else(|| {
             AppArchetypeError::UnknownObjectAction {
                 action: raw.to_string(),
+            }
+        })?),
+        None => None,
+    };
+
+    let parsed_spatial_mode = match req
+        .spatial_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(SpatialCanvasMode::parse(raw).ok_or_else(|| {
+            AppArchetypeError::UnknownSpatialMode {
+                spatial_mode: raw.to_string(),
+            }
+        })?),
+        None => None,
+    };
+
+    let parsed_view_lens = match req
+        .view_lens
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(PolymorphicViewLens::parse(raw).ok_or_else(|| {
+            AppArchetypeError::UnknownViewLens {
+                view_lens: raw.to_string(),
             }
         })?),
         None => None,
@@ -7600,6 +8412,37 @@ pub fn sculpt_ui_surface_on_bundle(
     next_bundle.accent_hex = Some(resolved_theme.accent_hex.clone());
     rewrite_progress_bar_accents(&mut next_bundle.ui_tree, &resolved_theme.accent_hex);
 
+    // 1b. Polymorphic data view lens & full-pixel spatial canvas mode transitions.
+    if let Some(lens) = parsed_view_lens {
+        let target = UiSculptTarget::parse(req.target.as_deref());
+        apply_view_lens_to_bundle(
+            &mut next_bundle,
+            &next_style,
+            &resolved_theme.accent_hex,
+            lens,
+            &target,
+            req.selected_slot.as_deref(),
+            req.new_label.as_deref(),
+        )?;
+        next_style.view_lens = Some(lens);
+        applied_changes.push(format!("view_lens={}", lens.as_str()));
+    }
+
+    if let Some(mode) = parsed_spatial_mode {
+        let full_span = matches!(
+            mode,
+            SpatialCanvasMode::CompactStack | SpatialCanvasMode::ImmersiveFocus
+        );
+        apply_spatial_mode_to_grids(
+            &mut next_bundle.ui_tree,
+            mode.responsive_grid_columns(),
+            mode.min_item_width_pt(),
+            full_span,
+        );
+        next_style.spatial_mode = Some(mode);
+        applied_changes.push(format!("spatial_mode={}", mode.as_str()));
+    }
+
     // 2. Semantic object actions targeting `global`, `selected`, `slot:<name>`, or `type:<kind>`.
     if let Some(action) = parsed_action {
         let target = UiSculptTarget::parse(req.target.as_deref());
@@ -7607,17 +8450,7 @@ pub fn sculpt_ui_surface_on_bundle(
             primary_collection_and_metric(&next_bundle);
 
         // Ensure root is VStack so slot ordering & additions are clean.
-        if !matches!(next_bundle.ui_tree, UiNode::VStack { .. }) {
-            let existing_root = next_bundle.ui_tree.clone();
-            let mut ids = HashSet::new();
-            collect_all_node_ids(&existing_root, &mut ids);
-            let root_id = next_unique_id("root_vstack", &mut ids);
-            next_bundle.ui_tree = UiNode::VStack {
-                id: root_id,
-                spacing: Some(next_style.density.stack_spacing()),
-                children: vec![existing_root],
-            };
-        }
+        ensure_root_vstack(&mut next_bundle, next_style.density.stack_spacing());
 
         let mut existing_ids = HashSet::new();
         collect_all_node_ids(&next_bundle.ui_tree, &mut existing_ids);
@@ -8312,8 +9145,18 @@ pub fn sculpt_ui_surface_on_bundle(
             }
             UiObjectAction::Undo => unreachable!("handled above"),
         }
+        // Keep active view_lens metadata honest if an explicit object_action replaced or hid
+        // the lens widget without requesting a new view_lens in the same turn.
+        if parsed_view_lens.is_none() {
+            if let Some(active_lens) = next_style.view_lens {
+                if !bundle_supports_view_lens(&next_bundle, active_lens) {
+                    next_style.view_lens = None;
+                }
+            }
+        }
     }
 
+    rewrite_progress_bar_accents(&mut next_bundle.ui_tree, &resolved_theme.accent_hex);
     next_bundle.version = next_bundle.version.saturating_add(1);
     validate_micro_app_bundle(&next_bundle, PrivacyMode::SovereignDeviceOnly)?;
 
@@ -8425,18 +9268,14 @@ impl SculptSession {
             == Some(UiObjectAction::Undo);
 
         if is_undo {
-            let prev = self
-                .history
-                .pop()
-                .ok_or_else(|| AppArchetypeError::SculptRejected {
-                    reason: "undo stack is empty".to_string(),
-                })?;
+            let prev_ref = self.history.last().map(|(b, s)| (b, s));
             let receipt = sculpt_ui_surface_on_bundle(
                 &self.bundle,
                 Some(&self.style_genome),
-                Some((&prev.0, &prev.1)),
+                prev_ref,
                 &eff_req,
             )?;
+            let _ = self.history.pop();
             self.bundle = receipt.bundle.clone();
             self.style_genome = receipt.style_genome.clone();
             self.latest_suggestions = receipt.next_step_suggestions.clone();
@@ -8611,14 +9450,64 @@ impl ProjectorEnv {
         let density = style.map_or(LayoutDensity::Cozy, |s| s.density);
         let scale_offset = style.map_or(0.0, |s| s.font_scale_offset);
         let effective_font_scale = (profile.font_scale + scale_offset).clamp(0.85, 2.5);
+        let outer_margin = style.and_then(|s| s.spatial_mode).map_or(12.0, |mode| {
+            resolve_spatial_canvas_budget(profile.width, profile.height, mode, true).outer_margin_pt
+        });
         Self {
             profile,
             min_touch: profile.platform.min_touch_target(),
             effective_font_scale,
-            outer_margin: 12.0,
+            outer_margin,
             card_pad: density.card_padding(),
             default_gap: f32::from(density.stack_spacing()).max(8.0),
         }
+    }
+
+    /// Resolve responsive grid columns and breakpoint class strictly from the **local container**
+    /// width (`RUST-LAYOUT-001` fix) rather than the root viewport width.
+    ///
+    /// Nested panes inside `840dp` Foldable or `1024px` Web dual-pane splits already have
+    /// safe-area insets, outer margins, and parent card padding removed from `container_width`,
+    /// so passing `container_width` with zero extra padding guarantees zero over-packed columns
+    /// while preserving full `3–4` column Bento grids on wide single-pane canvases.
+    fn resolve_local_grid_layout(
+        &self,
+        columns: Option<&ResponsiveColumns>,
+        min_item_width: Option<f32>,
+        spacing: f32,
+        container_width: f32,
+    ) -> (u8, ViewportClass) {
+        let local_w = container_width.max(1.0);
+        let local_vp = ViewportMetrics {
+            width: local_w,
+            height: self.profile.height,
+            safe_area: SafeAreaInsets::default(),
+        };
+        let mut resolved_cols =
+            resolve_grid_columns(columns, min_item_width, spacing, &local_vp, 0.0);
+        // Dynamic Type accessibility stacking: compact phones or narrow split panes at
+        // fontScale >= 1.5 collapse grids to 1 column so labels and touch targets never clip.
+        if local_w < 390.0 && self.effective_font_scale >= 1.5 {
+            resolved_cols = 1;
+        }
+        (resolved_cols.max(1), local_vp.viewport_class())
+    }
+
+    fn should_stack_hstack(
+        &self,
+        wrap_on_compact: Option<bool>,
+        child_count: usize,
+        container_width: f32,
+    ) -> bool {
+        if wrap_on_compact != Some(true) {
+            return false;
+        }
+        let compact_pane = self.profile.width < 390.0
+            || container_width < 336.0
+            || self.effective_font_scale >= 1.5;
+        let narrow_multi =
+            child_count > 2 && (self.profile.width < 430.0 || container_width < 380.0);
+        compact_pane || narrow_multi
     }
 
     fn text_height(&self, text: &str, avail_width: f32, base_pt: f32) -> f32 {
@@ -8656,11 +9545,8 @@ impl ProjectorEnv {
                     return 24.0;
                 }
                 let sp = spacing.map_or(gap, f32::from).max(8.0);
-                let should_stack = (*wrap_on_compact == Some(true)
-                    && (self.profile.width < 390.0 || self.effective_font_scale >= 1.5))
-                    || (*wrap_on_compact == Some(true)
-                        && children.len() > 2
-                        && self.profile.width < 430.0);
+                let should_stack =
+                    self.should_stack_hstack(*wrap_on_compact, children.len(), avail_width);
                 if should_stack {
                     let mut total = 0.0;
                     for (i, c) in children.iter().enumerate() {
@@ -8691,24 +9577,13 @@ impl ProjectorEnv {
                     return 24.0;
                 }
                 let sp = spacing.unwrap_or(gap).max(8.0);
-                let vp_metrics = ViewportMetrics {
-                    width: self.profile.width,
-                    height: self.profile.height,
-                    safe_area: self.profile.safe_area,
-                };
-                let mut resolved_cols = resolve_grid_columns(
+                let (resolved_cols, class) = self.resolve_local_grid_layout(
                     columns.as_ref(),
                     *min_item_width,
                     sp,
-                    &vp_metrics,
-                    self.outer_margin * 2.0 + self.card_pad * 2.0,
+                    avail_width,
                 );
-                // Dynamic Type accessibility stacking: compact phones at fontScale >= 1.5 wrap grids to 1 col.
-                if self.profile.width < 390.0 && self.effective_font_scale >= 1.5 {
-                    resolved_cols = 1;
-                }
-                let cols_usize = usize::from(resolved_cols.max(1));
-                let class = vp_metrics.viewport_class();
+                let cols_usize = usize::from(resolved_cols);
                 let mut total_h = 0.0;
                 let mut row_col = 0usize;
                 let mut row_max_h = 0.0f32;
@@ -8843,11 +9718,8 @@ impl ProjectorEnv {
                     return 24.0;
                 }
                 let sp = spacing.map_or(gap, f32::from).max(8.0);
-                let should_stack = (*wrap_on_compact == Some(true)
-                    && (self.profile.width < 390.0 || self.effective_font_scale >= 1.5))
-                    || (*wrap_on_compact == Some(true)
-                        && children.len() > 2
-                        && self.profile.width < 430.0);
+                let should_stack =
+                    self.should_stack_hstack(*wrap_on_compact, children.len(), width);
                 if should_stack {
                     let mut cur_y = y;
                     for (i, child) in children.iter().enumerate() {
@@ -8882,23 +9754,9 @@ impl ProjectorEnv {
                     return 24.0;
                 }
                 let sp = spacing.unwrap_or(gap).max(8.0);
-                let vp_metrics = ViewportMetrics {
-                    width: self.profile.width,
-                    height: self.profile.height,
-                    safe_area: self.profile.safe_area,
-                };
-                let mut resolved_cols = resolve_grid_columns(
-                    columns.as_ref(),
-                    *min_item_width,
-                    sp,
-                    &vp_metrics,
-                    self.outer_margin * 2.0 + self.card_pad * 2.0,
-                );
-                if self.profile.width < 390.0 && self.effective_font_scale >= 1.5 {
-                    resolved_cols = 1;
-                }
-                let cols_usize = usize::from(resolved_cols.max(1));
-                let class = vp_metrics.viewport_class();
+                let (resolved_cols, class) =
+                    self.resolve_local_grid_layout(columns.as_ref(), *min_item_width, sp, width);
+                let cols_usize = usize::from(resolved_cols);
                 let track_w =
                     (width - sp * (cols_usize.saturating_sub(1) as f32)) / (cols_usize as f32);
                 let mut cur_y = y;
@@ -9011,7 +9869,7 @@ impl ProjectorEnv {
                     interactive: true,
                     destructive: false,
                     parent_id: parent_id.map(ToString::to_string),
-                    has_text_overflow: tabs.len() > 5 && self.profile.width < 390.0,
+                    has_text_overflow: tabs.len() > 5 && width < 390.0,
                     label: tabs
                         .iter()
                         .map(|t| t.title.as_str())
@@ -9200,9 +10058,20 @@ pub fn project_bundle_to_viewport_pages(
     };
     push_backdrop(&mut cur_nodes);
 
-    // Tablet/foldable multi-column flow: place 2 top-level slots side-by-side on wide screens.
-    let wide_two_col =
-        ViewportClass::from_width(profile.width) == ViewportClass::Tablet && top_slots.len() >= 2;
+    // Tablet/foldable multi-column flow: respect explicit `SpatialCanvasMode` when set,
+    // otherwise preserve canonical Tablet dual-pane flow on wide screens.
+    let wide_two_col = match style.and_then(|s| s.spatial_mode) {
+        Some(SpatialCanvasMode::CompactStack | SpatialCanvasMode::ImmersiveFocus) => false,
+        Some(
+            SpatialCanvasMode::SplitCockpit
+            | SpatialCanvasMode::FullBento
+            | SpatialCanvasMode::PipelineFlow,
+        ) => profile.width >= SPATIAL_BENTO_MULTICOL_MIN_WIDTH_PT && top_slots.len() >= 2,
+        None => {
+            ViewportClass::from_width(profile.width) == ViewportClass::Tablet
+                && top_slots.len() >= 2
+        }
+    };
     let gap = env.default_gap;
 
     if wide_two_col {
@@ -9406,15 +10275,24 @@ pub fn run_full_ui_validation_oracle(
 ) -> FullUiValidationOracleReport {
     let mut errors = Vec::new();
 
-    // Stage 1: Schema, references, bounds, and Air-Gap security validation.
-    let stage1_schema_ok = match validate_micro_app_bundle(bundle, PrivacyMode::SovereignDeviceOnly)
-    {
-        Ok(()) => true,
-        Err(e) => {
-            errors.push(format!("stage1: {e}"));
-            false
+    // Stage 1: Schema, references, bounds, Air-Gap security, and active view_lens validation.
+    let mut stage1_schema_ok =
+        match validate_micro_app_bundle(bundle, PrivacyMode::SovereignDeviceOnly) {
+            Ok(()) => true,
+            Err(e) => {
+                errors.push(format!("stage1: {e}"));
+                false
+            }
+        };
+    if let Some(lens) = style.and_then(|s| s.view_lens) {
+        if !bundle_supports_view_lens(bundle, lens) {
+            errors.push(format!(
+                "stage1: active view_lens '{}' has no matching declarative widget in bundle ui_tree",
+                lens.as_str()
+            ));
+            stage1_schema_ok = false;
         }
-    };
+    }
 
     // Stage 2: 4-theme WCAG 2.1 + static HIG/M3 guideline audit.
     let mut min_contrast: Option<f64> = None;
@@ -9538,7 +10416,46 @@ pub fn run_full_ui_validation_oracle(
                 all_violations.push(v);
             }
         }
-        let passed = all_violations.is_empty();
+        let mut spatial_budget_ok = true;
+        if let Some(mode) = style.and_then(|s| s.spatial_mode) {
+            let budget = resolve_spatial_canvas_budget(profile.width, profile.height, mode, true);
+            if !budget.meets_full_pixel_target {
+                errors.push(format!(
+                    "stage3[{}]: spatial_mode '{}' collapsed usable area {:.1}% < {:.0}% full-pixel floor",
+                    profile.name,
+                    mode.as_str(),
+                    budget.usable_content_ratio * 100.0,
+                    FULL_PIXEL_MIN_USABLE_AREA_RATIO * 100.0,
+                ));
+                spatial_budget_ok = false;
+            }
+            if mode == SpatialCanvasMode::FullBento
+                && profile.width >= SPATIAL_BENTO_MULTICOL_MIN_WIDTH_PT
+                && !(2..=4).contains(&budget.bento_columns)
+            {
+                errors.push(format!(
+                    "stage3[{}]: spatial_mode 'full_bento' resolved {} columns on {}pt viewport (expected 2..=4)",
+                    profile.name, budget.bento_columns, profile.width
+                ));
+                spatial_budget_ok = false;
+            }
+            if mode == SpatialCanvasMode::SplitCockpit
+                && profile.width >= SPATIAL_BENTO_MULTICOL_MIN_WIDTH_PT
+                && (budget.pane_count != 2
+                    || budget.primary_pane_width_pt < 300.0
+                    || budget.secondary_pane_width_pt < 300.0)
+            {
+                errors.push(format!(
+                    "stage3[{}]: spatial_mode 'split_cockpit' failed dual-pane invariant (panes={}, primary={}pt, secondary={}pt)",
+                    profile.name,
+                    budget.pane_count,
+                    budget.primary_pane_width_pt,
+                    budget.secondary_pane_width_pt
+                ));
+                spatial_budget_ok = false;
+            }
+        }
+        let passed = all_violations.is_empty() && spatial_budget_ok;
         viewport_reports.push(ViewportValidationResult {
             viewport_name: profile.name.to_string(),
             platform: profile.platform,
@@ -10307,6 +11224,575 @@ mod tests {
         assert_eq!(
             resolve_archetype_id_fuzzy("Tiimo visual timeline"),
             Some("tiimo_visual_timeline")
+        );
+    }
+
+    #[test]
+    fn rust_layout_001_nested_pane_grid_uses_local_width_on_840dp_foldable_and_1024px_web() {
+        let base_bundle = recall_app_archetype_bundle(&RecallArchetypeRequest {
+            archetype_id: "hubspot_crm_deal_pipeline".to_string(),
+            ..Default::default()
+        })
+        .expect("recall base bundle")
+        .bundle;
+
+        let make_4_metric_grid = |cols: ResponsiveColumns| UiNode::Grid {
+            id: "nested_kpi_grid".to_string(),
+            columns: Some(cols),
+            min_item_width: Some(140.0),
+            spacing: Some(12.0),
+            spans: None,
+            children: (0..4)
+                .map(|i| UiNode::Metric {
+                    id: format!("grid_tile_{i}"),
+                    label: format!("KPI {i}"),
+                    value_key: "pipeline_total".to_string(),
+                    unit: Some("USD".to_string()),
+                    trend_key: None,
+                })
+                .collect(),
+        };
+
+        // Dual-pane bundle (2 top-level slots -> wide_two_col on >= 840dp/px).
+        let mut dual_pane_default = base_bundle.clone();
+        dual_pane_default.ui_tree = UiNode::VStack {
+            id: "root_dual".to_string(),
+            spacing: Some(12),
+            children: vec![
+                UiNode::Card {
+                    id: "left_pane".to_string(),
+                    title: "Left Pane".to_string(),
+                    subtitle: None,
+                    children: vec![make_4_metric_grid(ResponsiveColumns {
+                        compact: 1,
+                        flagship: 2,
+                        foldable: 3,
+                        tablet: 4,
+                    })],
+                },
+                UiNode::Card {
+                    id: "right_pane".to_string(),
+                    title: "Right Pane".to_string(),
+                    subtitle: None,
+                    children: vec![UiNode::Text {
+                        id: "right_summary".to_string(),
+                        content: "Detail cockpit summary".to_string(),
+                        style: None,
+                    }],
+                },
+            ],
+        };
+
+        let mut dual_pane_2col_compact = dual_pane_default.clone();
+        dual_pane_2col_compact.ui_tree = UiNode::VStack {
+            id: "root_dual_2c".to_string(),
+            spacing: Some(12),
+            children: vec![
+                UiNode::Card {
+                    id: "left_pane".to_string(),
+                    title: "Left Pane".to_string(),
+                    subtitle: None,
+                    children: vec![make_4_metric_grid(ResponsiveColumns {
+                        compact: 2,
+                        flagship: 2,
+                        foldable: 3,
+                        tablet: 4,
+                    })],
+                },
+                UiNode::Card {
+                    id: "right_pane".to_string(),
+                    title: "Right Pane".to_string(),
+                    subtitle: None,
+                    children: vec![UiNode::Text {
+                        id: "right_summary".to_string(),
+                        content: "Detail cockpit summary".to_string(),
+                        style: None,
+                    }],
+                },
+            ],
+        };
+
+        // 1) 840dp Foldable dual-pane split (`col_w = 386dp`, Card `inner_w = 358dp` < 390dp).
+        //    Before RUST-LAYOUT-001 fix: passed root 840dp -> 4 cramped ~80.5dp columns!
+        //    After fix: resolves strictly from local container width (`1` col or `2` cols, >= 140dp).
+        let foldable_840 = CanonicalViewportProfile {
+            name: "foldable_840dp_dual_pane",
+            platform: ViewportPlatform::Android,
+            width: 840.0,
+            height: 840.0,
+            safe_area: SafeAreaInsets {
+                top: 28.0,
+                bottom: 20.0,
+                leading: 16.0,
+                trailing: 16.0,
+            },
+            font_scale: 1.0,
+            is_rtl: false,
+        };
+        let pages_840 = project_bundle_to_viewport_pages(&dual_pane_default, &foldable_840, None);
+        assert!(!pages_840.is_empty());
+        for page in &pages_840 {
+            let audit = audit_rendered_viewport_geometry(page);
+            assert!(
+                audit.passed,
+                "840dp foldable dual-pane failed geometry audit: {:?}",
+                audit.violations
+            );
+        }
+        let tiles_840: Vec<&RenderedLayoutNode> = pages_840
+            .iter()
+            .flat_map(|p| p.nodes.iter())
+            .filter(|n| n.id.starts_with("grid_tile_"))
+            .collect();
+        assert_eq!(tiles_840.len(), 4);
+        let distinct_x_840: BTreeSet<i32> = tiles_840.iter().map(|t| t.x.round() as i32).collect();
+        assert_eq!(
+            distinct_x_840.len(),
+            1,
+            "840dp dual-pane card (358dp inner_w) with compact=1 must stack to 1 col, got xs={distinct_x_840:?}"
+        );
+        for t in &tiles_840 {
+            assert!(
+                t.width >= 140.0,
+                "tile '{}' squeezed below min_item_width (got {}dp)",
+                t.id,
+                t.width
+            );
+        }
+
+        let pages_840_2c =
+            project_bundle_to_viewport_pages(&dual_pane_2col_compact, &foldable_840, None);
+        let tiles_840_2c: Vec<&RenderedLayoutNode> = pages_840_2c
+            .iter()
+            .flat_map(|p| p.nodes.iter())
+            .filter(|n| n.id.starts_with("grid_tile_"))
+            .collect();
+        let distinct_x_840_2c: BTreeSet<i32> =
+            tiles_840_2c.iter().map(|t| t.x.round() as i32).collect();
+        assert_eq!(
+            distinct_x_840_2c.len(),
+            2,
+            "840dp dual-pane card (358dp inner_w) with compact=2 must resolve to 2 cols (never 4), got xs={distinct_x_840_2c:?}"
+        );
+        for t in &tiles_840_2c {
+            assert!(
+                t.width >= 140.0,
+                "840dp 2-col tile '{}' below 140dp floor (got {}dp)",
+                t.id,
+                t.width
+            );
+        }
+
+        // 2) 1024px Web dual-pane split (`col_w = 494px`, Card `inner_w = 466px` -> Flagship 2 cols).
+        //    Before RUST-LAYOUT-001 fix: passed root 1024px -> 4 cramped ~107.5px columns!
+        //    After fix: cleanly resolves 2 columns × 2 rows with ~227px per tile (>= 140px).
+        let web_1024 = CanonicalViewportProfile {
+            name: "web_1024px_dual_pane",
+            platform: ViewportPlatform::Web,
+            width: 1024.0,
+            height: 768.0,
+            safe_area: SafeAreaInsets::default(),
+            font_scale: 1.0,
+            is_rtl: false,
+        };
+        let pages_1024 = project_bundle_to_viewport_pages(&dual_pane_default, &web_1024, None);
+        for page in &pages_1024 {
+            let audit = audit_rendered_viewport_geometry(page);
+            assert!(
+                audit.passed,
+                "1024px web dual-pane failed geometry audit: {:?}",
+                audit.violations
+            );
+        }
+        let tiles_1024: Vec<&RenderedLayoutNode> = pages_1024
+            .iter()
+            .flat_map(|p| p.nodes.iter())
+            .filter(|n| n.id.starts_with("grid_tile_"))
+            .collect();
+        assert_eq!(tiles_1024.len(), 4);
+        let distinct_x_1024: BTreeSet<i32> =
+            tiles_1024.iter().map(|t| t.x.round() as i32).collect();
+        let distinct_y_1024: BTreeSet<i32> =
+            tiles_1024.iter().map(|t| t.y.round() as i32).collect();
+        assert_eq!(
+            distinct_x_1024.len(),
+            2,
+            "1024px web dual-pane card (466px inner_w) must resolve to 2 cols (never 4), got xs={distinct_x_1024:?}"
+        );
+        assert_eq!(
+            distinct_y_1024.len(),
+            2,
+            "4 tiles in 2 cols must form 2 rows"
+        );
+        for t in &tiles_1024 {
+            assert!(
+                t.width >= 200.0,
+                "1024px web dual-pane tile '{}' should be ~227px, got {}px",
+                t.id,
+                t.width
+            );
+        }
+
+        // 3) Wide single-pane Bento canvases MUST still preserve full 3-column (840dp) and
+        //    4-column (1024px) Bento grids when the Grid owns the full wide canvas!
+        let mut wide_bento = base_bundle;
+        wide_bento.ui_tree = make_4_metric_grid(ResponsiveColumns {
+            compact: 1,
+            flagship: 2,
+            foldable: 3,
+            tablet: 4,
+        });
+
+        let foldable_840_full = CanonicalViewportProfile {
+            name: "foldable_840dp_full_bento",
+            platform: ViewportPlatform::Android,
+            width: 840.0,
+            height: 840.0,
+            safe_area: SafeAreaInsets::default(),
+            font_scale: 1.0,
+            is_rtl: false,
+        };
+        let pages_wide_840 =
+            project_bundle_to_viewport_pages(&wide_bento, &foldable_840_full, None);
+        let tiles_wide_840: Vec<&RenderedLayoutNode> = pages_wide_840
+            .iter()
+            .flat_map(|p| p.nodes.iter())
+            .filter(|n| n.id.starts_with("grid_tile_"))
+            .collect();
+        let distinct_x_wide_840: BTreeSet<i32> =
+            tiles_wide_840.iter().map(|t| t.x.round() as i32).collect();
+        assert_eq!(
+            distinct_x_wide_840.len(),
+            3,
+            "840dp full-width Bento canvas must preserve 3 columns, got xs={distinct_x_wide_840:?}"
+        );
+
+        let pages_wide_1024 = project_bundle_to_viewport_pages(&wide_bento, &web_1024, None);
+        let tiles_wide_1024: Vec<&RenderedLayoutNode> = pages_wide_1024
+            .iter()
+            .flat_map(|p| p.nodes.iter())
+            .filter(|n| n.id.starts_with("grid_tile_"))
+            .collect();
+        let distinct_x_wide_1024: BTreeSet<i32> =
+            tiles_wide_1024.iter().map(|t| t.x.round() as i32).collect();
+        assert_eq!(
+            distinct_x_wide_1024.len(),
+            4,
+            "1024px full-width Bento canvas must preserve all 4 columns, got xs={distinct_x_wide_1024:?}"
+        );
+        for t in &tiles_wide_1024 {
+            assert!(t.width >= 220.0);
+        }
+    }
+
+    #[test]
+    fn spatial_canvas_modes_serde_full_pixel_92pct_budget_and_wide_bento_columns() {
+        let expected_wires = [
+            (SpatialCanvasMode::FullBento, "full_bento"),
+            (SpatialCanvasMode::CompactStack, "compact_stack"),
+            (SpatialCanvasMode::SplitCockpit, "split_cockpit"),
+            (SpatialCanvasMode::ImmersiveFocus, "immersive_focus"),
+            (SpatialCanvasMode::PipelineFlow, "pipeline_flow"),
+        ];
+        assert_eq!(SpatialCanvasMode::ALL.len(), 5);
+        for (mode, wire) in expected_wires {
+            assert_eq!(mode.as_str(), wire);
+            assert_eq!(SpatialCanvasMode::parse(wire), Some(mode));
+            let serialized = serde_json::to_string(&mode).expect("serialize spatial mode");
+            assert_eq!(serialized, format!("\"{wire}\""));
+            let roundtrip: SpatialCanvasMode =
+                serde_json::from_str(&serialized).expect("deserialize spatial mode");
+            assert_eq!(roundtrip, mode);
+        }
+
+        // Phones, foldables, tablets, and desktop viewports.
+        let viewports = [
+            ("mini_320x480", 320.0_f32, 480.0_f32),
+            ("compact_android_360x800", 360.0, 800.0),
+            ("iphone_se_375x667", 375.0, 667.0),
+            ("flagship_ios_393x852", 393.0, 852.0),
+            ("pro_max_430x932", 430.0, 932.0),
+            ("foldable_700x840", 700.0, 840.0),
+            ("foldable_840x840", 840.0, 840.0),
+            ("tablet_1024x768", 1024.0, 768.0),
+            ("desktop_1280x800", 1280.0, 800.0),
+        ];
+
+        for &(vp_name, w, h) in &viewports {
+            for mode in SpatialCanvasMode::ALL {
+                let collapsed = resolve_spatial_canvas_budget(w, h, mode, true);
+                let expanded = resolve_spatial_canvas_budget(w, h, mode, false);
+
+                assert!(
+                    collapsed.meets_full_pixel_target,
+                    "{vp_name} mode {:?} collapsed ratio {:.4} failed >= 92% target",
+                    mode, collapsed.usable_content_ratio
+                );
+                assert!(
+                    collapsed.usable_content_ratio >= FULL_PIXEL_MIN_USABLE_AREA_RATIO,
+                    "{vp_name} mode {:?} collapsed ratio {:.4} < 0.92",
+                    mode,
+                    collapsed.usable_content_ratio
+                );
+                assert!(
+                    collapsed.usable_content_ratio > expanded.usable_content_ratio,
+                    "{vp_name} mode {:?} collapsed ({:.4}) must reclaim area over expanded ({:.4})",
+                    mode,
+                    collapsed.usable_content_ratio,
+                    expanded.usable_content_ratio
+                );
+
+                if mode == SpatialCanvasMode::ImmersiveFocus {
+                    assert!(
+                        collapsed.usable_content_ratio >= 0.95,
+                        "{vp_name} immersive_focus collapsed ratio {:.4} < 0.95",
+                        collapsed.usable_content_ratio
+                    );
+                    assert_eq!(collapsed.bento_columns, 1);
+                    assert_eq!(collapsed.pane_count, 1);
+                }
+                if mode == SpatialCanvasMode::CompactStack {
+                    assert_eq!(collapsed.bento_columns, 1);
+                    assert_eq!(collapsed.pane_count, 1);
+                }
+                if w >= SPATIAL_BENTO_MULTICOL_MIN_WIDTH_PT {
+                    match mode {
+                        SpatialCanvasMode::FullBento => {
+                            assert!(
+                                (2..=4).contains(&collapsed.bento_columns),
+                                "{vp_name} full_bento cols={} not in 2..=4",
+                                collapsed.bento_columns
+                            );
+                        }
+                        SpatialCanvasMode::SplitCockpit => {
+                            assert_eq!(collapsed.pane_count, 2);
+                            assert_eq!(collapsed.bento_columns, 2);
+                            assert!(collapsed.primary_pane_width_pt >= 300.0);
+                            assert!(collapsed.secondary_pane_width_pt >= 300.0);
+                        }
+                        SpatialCanvasMode::PipelineFlow => {
+                            assert!((2..=3).contains(&collapsed.bento_columns));
+                        }
+                        SpatialCanvasMode::CompactStack | SpatialCanvasMode::ImmersiveFocus => {}
+                    }
+                } else if mode == SpatialCanvasMode::SplitCockpit {
+                    assert_eq!(collapsed.pane_count, 1);
+                    assert_eq!(collapsed.secondary_pane_width_pt, 0.0);
+                }
+            }
+        }
+
+        // Verify exact multi-column progression on >= 700pt FullBento canvases.
+        assert_eq!(
+            resolve_spatial_canvas_budget(700.0, 840.0, SpatialCanvasMode::FullBento, true)
+                .bento_columns,
+            2
+        );
+        assert_eq!(
+            resolve_spatial_canvas_budget(840.0, 840.0, SpatialCanvasMode::FullBento, true)
+                .bento_columns,
+            3
+        );
+        assert_eq!(
+            resolve_spatial_canvas_budget(1024.0, 768.0, SpatialCanvasMode::FullBento, true)
+                .bento_columns,
+            4
+        );
+        assert_eq!(
+            resolve_spatial_canvas_budget(1280.0, 800.0, SpatialCanvasMode::FullBento, true)
+                .bento_columns,
+            4
+        );
+    }
+
+    #[test]
+    fn polymorphic_view_lenses_serde_and_sculpt_stage1_to_3_validation() {
+        let expected_lenses = [
+            (PolymorphicViewLens::KpiBento, "kpi_bento"),
+            (PolymorphicViewLens::StructuredTable, "table"),
+            (PolymorphicViewLens::KanbanBoard, "kanban"),
+            (PolymorphicViewLens::CalendarTimeline, "timeline"),
+            (PolymorphicViewLens::InteractiveChart, "chart"),
+            (PolymorphicViewLens::QuickChecklist, "checklist"),
+            (PolymorphicViewLens::CanonicalMarkdown, "canonical_md"),
+        ];
+        assert_eq!(PolymorphicViewLens::ALL.len(), 7);
+        for (lens, wire) in expected_lenses {
+            assert_eq!(lens.as_str(), wire);
+            assert_eq!(PolymorphicViewLens::parse(wire), Some(lens));
+            let serialized = serde_json::to_string(&lens).expect("serialize view lens");
+            assert_eq!(serialized, format!("\"{wire}\""));
+            let roundtrip: PolymorphicViewLens =
+                serde_json::from_str(&serialized).expect("deserialize view lens");
+            assert_eq!(roundtrip, lens);
+        }
+
+        // Backward compatibility: legacy `selfware_ui_oracle` JSONL payload without spatial_mode/view_lens.
+        let legacy_req: UiSculptRequest =
+            serde_json::from_str(r#"{"target":"selected","color_tune":"warmer"}"#)
+                .expect("legacy UiSculptRequest JSON must deserialize");
+        assert_eq!(legacy_req.spatial_mode, None);
+        assert_eq!(legacy_req.view_lens, None);
+
+        // New JSON payload including both optional fields.
+        let spatial_req: UiSculptRequest = serde_json::from_str(
+            r#"{"spatial_mode":"split_cockpit","view_lens":"canonical_md","density":"compact"}"#,
+        )
+        .expect("spatial UiSculptRequest JSON must deserialize");
+        assert_eq!(spatial_req.spatial_mode.as_deref(), Some("split_cockpit"));
+        assert_eq!(spatial_req.view_lens.as_deref(), Some("canonical_md"));
+
+        let (mut session, _) = SculptSession::from_archetype(&RecallArchetypeRequest {
+            archetype_id: "receipt_ocr_expense_vault".to_string(),
+            device_group: Some("dg4_android_flagship_qcom".to_string()),
+            ..Default::default()
+        })
+        .expect("init sculpt session");
+        let initial_bundle = session.bundle.clone();
+        let initial_style = session.style_genome.clone();
+
+        let mut total_steps = 0usize;
+
+        // Exercise all 5 spatial modes through live sculpting + full Stage 1-3 UI oracle.
+        for mode in SpatialCanvasMode::ALL {
+            let receipt = session
+                .sculpt(&UiSculptRequest {
+                    spatial_mode: Some(mode.as_str().to_string()),
+                    ..Default::default()
+                })
+                .unwrap_or_else(|e| panic!("spatial_mode '{}' failed: {e}", mode.as_str()));
+            total_steps += 1;
+            assert_eq!(receipt.style_genome.spatial_mode, Some(mode));
+            let oracle = run_full_ui_validation_oracle(
+                &receipt.bundle,
+                Some(&receipt.resolved_theme),
+                Some(&receipt.style_genome),
+            );
+            assert!(
+                oracle.ok,
+                "spatial_mode '{}' failed Stage 1-3 oracle: {:?}",
+                mode.as_str(),
+                oracle.errors
+            );
+            assert_eq!(oracle.viewports_passed, 5);
+        }
+
+        // Exercise all 7 polymorphic data view lenses + combined mode/lens transitions.
+        for (idx, lens) in PolymorphicViewLens::ALL.iter().copied().enumerate() {
+            let mode = SpatialCanvasMode::ALL[idx % SpatialCanvasMode::ALL.len()];
+            let receipt = session
+                .sculpt(&UiSculptRequest {
+                    spatial_mode: Some(mode.as_str().to_string()),
+                    view_lens: Some(lens.as_str().to_string()),
+                    ..Default::default()
+                })
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "spatial_mode '{}' + view_lens '{}' failed: {e}",
+                        mode.as_str(),
+                        lens.as_str()
+                    )
+                });
+            total_steps += 1;
+            assert_eq!(receipt.style_genome.spatial_mode, Some(mode));
+            assert_eq!(receipt.style_genome.view_lens, Some(lens));
+            assert!(
+                bundle_supports_view_lens(&receipt.bundle, lens),
+                "bundle must structurally match active view_lens '{}'",
+                lens.as_str()
+            );
+            let oracle = run_full_ui_validation_oracle(
+                &receipt.bundle,
+                Some(&receipt.resolved_theme),
+                Some(&receipt.style_genome),
+            );
+            assert!(
+                oracle.ok,
+                "mode '{}' + lens '{}' failed Stage 1-3 oracle: {:?}",
+                mode.as_str(),
+                lens.as_str(),
+                oracle.errors
+            );
+            assert!(oracle.stage1_schema_ok);
+            assert!(oracle.stage2_wcag_ok);
+            assert!(oracle.stage3_geometry_ok);
+            assert_eq!(oracle.viewports_passed, 5);
+        }
+
+        // Undo every single step cleanly back to initial bundle and StyleGenome.
+        for _ in 0..total_steps {
+            let undone = session
+                .sculpt(&UiSculptRequest {
+                    object_action: Some("undo".to_string()),
+                    ..Default::default()
+                })
+                .expect("undo spatial/lens step");
+            assert!(undone.undone);
+        }
+        assert_eq!(session.bundle, initial_bundle);
+        assert_eq!(session.style_genome, initial_style);
+    }
+
+    #[test]
+    fn spatial_mode_and_view_lens_fail_closed_in_sculpt_and_stage1_oracle() {
+        let (mut session, receipt) = SculptSession::from_archetype(&RecallArchetypeRequest {
+            archetype_id: "tiimo_visual_timeline".to_string(),
+            ..Default::default()
+        })
+        .expect("init session");
+
+        let bad_mode_err = session
+            .sculpt(&UiSculptRequest {
+                spatial_mode: Some("hologram_3d".to_string()),
+                ..Default::default()
+            })
+            .expect_err("unknown spatial_mode must fail closed");
+        assert!(matches!(
+            bad_mode_err,
+            AppArchetypeError::UnknownSpatialMode { .. }
+        ));
+
+        let bad_lens_err = session
+            .sculpt(&UiSculptRequest {
+                view_lens: Some("mindmap_99".to_string()),
+                ..Default::default()
+            })
+            .expect_err("unknown view_lens must fail closed");
+        assert!(matches!(
+            bad_lens_err,
+            AppArchetypeError::UnknownViewLens { .. }
+        ));
+
+        // Even combined with `undo`, invalid spatial_mode must be rejected cleanly.
+        let bad_undo_err = session
+            .sculpt(&UiSculptRequest {
+                object_action: Some("undo".to_string()),
+                spatial_mode: Some("bogus_mode".to_string()),
+                ..Default::default()
+            })
+            .expect_err("invalid spatial_mode paired with undo must fail closed");
+        assert!(matches!(
+            bad_undo_err,
+            AppArchetypeError::UnknownSpatialMode { .. }
+        ));
+
+        // Stage 1 oracle must honestly reject a StyleGenome claiming `canonical_md` on a bundle
+        // that contains no `UiNode::Markdown` node.
+        let mut mismatched_style = receipt.style_genome.clone();
+        mismatched_style.view_lens = Some(PolymorphicViewLens::CanonicalMarkdown);
+        assert!(!bundle_supports_view_lens(
+            &receipt.bundle,
+            PolymorphicViewLens::CanonicalMarkdown
+        ));
+        let oracle = run_full_ui_validation_oracle(
+            &receipt.bundle,
+            Some(&receipt.resolved_theme),
+            Some(&mismatched_style),
+        );
+        assert!(!oracle.ok);
+        assert!(
+            !oracle.stage1_schema_ok,
+            "Stage 1 oracle must catch mismatched view_lens without matching widget"
         );
     }
 }

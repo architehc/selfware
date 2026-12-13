@@ -3048,9 +3048,19 @@ impl EphemeralHealthSession {
     }
 }
 
+/// Schema version of [`HealthTimelineRecord`] persisted inside `medgemma_health_timeline/data.enc`.
+pub const HEALTH_TIMELINE_RECORD_SCHEMA_VERSION: u32 = 1;
+
+const fn default_timeline_record_schema_v1() -> u32 {
+    HEALTH_TIMELINE_RECORD_SCHEMA_VERSION
+}
+
 /// Compact deterministic record persisted in `medgemma_health_timeline/data.enc` (`F4.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthTimelineRecord {
+    /// Record schema version (`1`).
+    #[serde(default = "default_timeline_record_schema_v1")]
+    pub schema_version: u32,
     /// Unique deterministic record identifier (`rec_<seq:06>_<sha8>`).
     pub record_id: String,
     /// Monotonically increasing sequence index persisted in `data.enc`.
@@ -3199,6 +3209,7 @@ impl EncryptedTimelineStore {
         let record_id = format!("rec_{seq:06}_{}", &input_sha256[..8]);
 
         let record = HealthTimelineRecord {
+            schema_version: HEALTH_TIMELINE_RECORD_SCHEMA_VERSION,
             record_id,
             seq,
             canonical_header: canonical_header.to_string(),
@@ -3306,11 +3317,32 @@ impl EncryptedTimelineStore {
     ) -> Result<Value, HealthDiagnosticsError> {
         let sealed = extract_sealed_snapshot_str(snapshot_raw)?;
         let plaintext = provider.open_snapshot(recovery_key_hex, &sealed)?;
+        let raw_items: Vec<Value> = serde_json::from_slice(&plaintext).map_err(|e| {
+            HealthDiagnosticsError::Recovery(format!("corrupt decrypted snapshot JSON: {e}"))
+        })?;
+        for item in &raw_items {
+            validate_timeline_record_value_version(item, "timeline_snapshot")?;
+        }
         let mut incoming: Vec<HealthTimelineRecord> =
-            serde_json::from_slice(&plaintext).map_err(|e| {
+            serde_json::from_value(Value::Array(raw_items)).map_err(|e| {
                 HealthDiagnosticsError::Recovery(format!("corrupt decrypted snapshot JSON: {e}"))
             })?;
         for rec in &mut incoming {
+            if rec.schema_version == 0 {
+                return Err(HealthDiagnosticsError::Vault(VaultError::TamperDetected {
+                    artifact: "timeline_snapshot".to_string(),
+                    reason: "health timeline record schema_version must be >= 1".to_string(),
+                }));
+            }
+            if rec.schema_version > HEALTH_TIMELINE_RECORD_SCHEMA_VERSION {
+                return Err(HealthDiagnosticsError::Vault(
+                    VaultError::DowngradeUnsupported {
+                        artifact: "timeline_snapshot".to_string(),
+                        found_version: rec.schema_version,
+                        max_supported: HEALTH_TIMELINE_RECORD_SCHEMA_VERSION,
+                    },
+                ));
+            }
             rec.prompt_summary = sanitize_gemma4_delimiters(&rec.prompt_summary);
             rec.response_summary = sanitize_gemma4_delimiters(&rec.response_summary);
             for ev in &rec.evidence_items {
@@ -3880,20 +3912,69 @@ fn build_health_timeline_bundle(
     Ok(bundle)
 }
 
-fn extract_sorted_records(
+pub(crate) fn validate_timeline_record_value_version(
+    item: &Value,
+    artifact: &str,
+) -> Result<(), HealthDiagnosticsError> {
+    if let Some(map) = item.as_object() {
+        if let Some(ver_val) = map.get("schema_version") {
+            let Some(ver_u64) = ver_val.as_u64() else {
+                return Err(HealthDiagnosticsError::Vault(VaultError::TamperDetected {
+                    artifact: artifact.to_string(),
+                    reason: "invalid non-integer health timeline record schema_version".to_string(),
+                }));
+            };
+            if ver_u64 == 0 {
+                return Err(HealthDiagnosticsError::Vault(VaultError::TamperDetected {
+                    artifact: artifact.to_string(),
+                    reason: "health timeline record schema_version must be >= 1".to_string(),
+                }));
+            }
+            if ver_u64 > u64::from(HEALTH_TIMELINE_RECORD_SCHEMA_VERSION) {
+                return Err(HealthDiagnosticsError::Vault(
+                    VaultError::DowngradeUnsupported {
+                        artifact: artifact.to_string(),
+                        found_version: u32::try_from(ver_u64).unwrap_or(u32::MAX),
+                        max_supported: HEALTH_TIMELINE_RECORD_SCHEMA_VERSION,
+                    },
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn extract_sorted_records(
     store: &MicroAppDataStore,
 ) -> Result<Vec<HealthTimelineRecord>, HealthDiagnosticsError> {
     let Some(raw_list) = store.records.get(HEALTH_TIMELINE_COLLECTION) else {
         return Ok(Vec::new());
     };
+    let artifact = format!("{HEALTH_APP_ID}/data.enc");
     let mut records = Vec::with_capacity(raw_list.len());
     for item in raw_list {
+        validate_timeline_record_value_version(item, &artifact)?;
         let mut rec: HealthTimelineRecord = serde_json::from_value(item.clone()).map_err(|e| {
             HealthDiagnosticsError::Vault(VaultError::TamperDetected {
-                artifact: format!("{HEALTH_APP_ID}/data.enc"),
+                artifact: artifact.clone(),
                 reason: format!("corrupt health timeline record: {e}"),
             })
         })?;
+        if rec.schema_version == 0 {
+            return Err(HealthDiagnosticsError::Vault(VaultError::TamperDetected {
+                artifact,
+                reason: "health timeline record schema_version must be >= 1".to_string(),
+            }));
+        }
+        if rec.schema_version > HEALTH_TIMELINE_RECORD_SCHEMA_VERSION {
+            return Err(HealthDiagnosticsError::Vault(
+                VaultError::DowngradeUnsupported {
+                    artifact,
+                    found_version: rec.schema_version,
+                    max_supported: HEALTH_TIMELINE_RECORD_SCHEMA_VERSION,
+                },
+            ));
+        }
         rec.prompt_summary = sanitize_gemma4_delimiters(&rec.prompt_summary);
         rec.response_summary = sanitize_gemma4_delimiters(&rec.response_summary);
         records.push(rec);
@@ -7916,5 +7997,85 @@ mod tests {
         let depth70_turn = format!("{}{} Hello.", "<|".repeat(70), "turn|>".repeat(70));
         assert_eq!(clean_response_output(&depth70_turn, true), "Hello.");
         assert_eq!(clean_response_output(&depth70_turn, false), "Hello.");
+    }
+
+    #[test]
+    fn health_timeline_record_legacy_read_versioned_write_and_downgrade_rejection() {
+        let mut dir_bytes = [0u8; 8];
+        rand::rng().fill_bytes(&mut dir_bytes);
+        let root = std::env::temp_dir().join(format!(
+            "selfware_health_schema_{}_{}",
+            std::process::id(),
+            hex::encode(dir_bytes)
+        ));
+        let key = EncryptedVault::generate_device_key();
+        let vault = EncryptedVault::open_with_zeroizing_key(&root, key).expect("open vault");
+
+        let rec = EncryptedTimelineStore::append_record(
+            &vault,
+            PrivacyMode::SovereignDeviceOnly,
+            "CALIBRATION[v1]|demo",
+            "Headache since morning",
+            "Track hydration and rest.",
+            false,
+            &[],
+        )
+        .expect("append versioned record");
+        assert_eq!(rec.schema_version, HEALTH_TIMELINE_RECORD_SCHEMA_VERSION);
+
+        // Inject legacy unversioned record (omitting schema_version) + verify read as v1.
+        let mut store = vault.load_data(HEALTH_APP_ID).unwrap();
+        let legacy_val = json!({
+            "record_id": "rec_000002_deadbeef",
+            "seq": 2,
+            "canonical_header": "CALIBRATION[v1]|demo",
+            "prompt_summary": "Legacy prompt",
+            "response_summary": "Legacy response",
+            "urgent_triggered": false,
+            "evidence_items": [],
+            "input_sha256": "deadbeef"
+        });
+        store
+            .records
+            .get_mut(HEALTH_TIMELINE_COLLECTION)
+            .unwrap()
+            .push(legacy_val);
+        vault.save_data(HEALTH_APP_ID, &store).unwrap();
+
+        let listed = EncryptedTimelineStore::list_records(&vault).expect("list legacy + v1");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(
+            listed[1].schema_version,
+            HEALTH_TIMELINE_RECORD_SCHEMA_VERSION
+        );
+
+        // Inject record with future schema_version = 99 -> DowngradeUnsupported.
+        store
+            .records
+            .get_mut(HEALTH_TIMELINE_COLLECTION)
+            .unwrap()
+            .push(json!({
+                "schema_version": 99,
+                "record_id": "rec_000003_future00",
+                "seq": 3,
+                "canonical_header": "CALIBRATION[v1]|demo",
+                "prompt_summary": "Future",
+                "response_summary": "Future",
+                "urgent_triggered": false,
+                "input_sha256": "future00"
+            }));
+        vault.save_data(HEALTH_APP_ID, &store).unwrap();
+        assert!(matches!(
+            EncryptedTimelineStore::list_records(&vault),
+            Err(HealthDiagnosticsError::Vault(
+                VaultError::DowngradeUnsupported {
+                    found_version: 99,
+                    max_supported: HEALTH_TIMELINE_RECORD_SCHEMA_VERSION,
+                    ..
+                }
+            ))
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -14,6 +14,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -41,8 +42,10 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
@@ -99,6 +102,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -149,13 +153,18 @@ import design.selfware.substrate.ui.ClarificationSheet
 import design.selfware.substrate.ui.CustomizeAppSheet
 import design.selfware.substrate.ui.FloatingPhiOrbController
 import design.selfware.substrate.ui.FloatingPhiOrbOverlay
+import design.selfware.substrate.ui.FullPixelSpatialLayout
+import design.selfware.substrate.ui.HardwareSetupAndHumanPqScreen
+import design.selfware.substrate.ui.HardwareSetupAndHumanPqState
 import design.selfware.substrate.ui.HealthDiagnosticsScreen
 import design.selfware.substrate.ui.HeroStallGuideLogic
 import design.selfware.substrate.ui.HeroStallGuideStage
 import design.selfware.substrate.ui.HonestStatusBadge
 import design.selfware.substrate.ui.HonestStatusLevel
 import design.selfware.substrate.ui.LiquidSubstrateMotion
+import design.selfware.substrate.ui.LiveUiSculptorSheet
 import design.selfware.substrate.ui.LocalViewportMetrics
+import design.selfware.substrate.ui.MarkdownContextWorkspaceScreen
 import design.selfware.substrate.ui.ModelManagerScreen
 import design.selfware.substrate.ui.MorphTypeSheetContent
 import design.selfware.substrate.ui.OrbSheet
@@ -168,6 +177,7 @@ import design.selfware.substrate.ui.PhiStatusPill
 import design.selfware.substrate.ui.PhiViseme
 import design.selfware.substrate.ui.PqSovereignWalletCallbacks
 import design.selfware.substrate.ui.PqSovereignWalletScreen
+import design.selfware.substrate.ui.PqWalletPercolatorAndPublishScreen
 import design.selfware.substrate.ui.PrivacyLedgerScreen
 import design.selfware.substrate.ui.SafeAreaInsets
 import design.selfware.substrate.ui.SelfwareColors
@@ -175,8 +185,11 @@ import design.selfware.substrate.ui.SelfwareSubstrateTheme
 import design.selfware.substrate.ui.ShiningPrimarySpeakButton
 import design.selfware.substrate.ui.SmartClarificationOrbPill
 import design.selfware.substrate.ui.SubstrateRenderer
+import design.selfware.substrate.ui.UnifiedStudioRoute
+import design.selfware.substrate.ui.UnifiedStudioSwitcherSection
 import design.selfware.substrate.ui.ViewportMetrics
 import design.selfware.substrate.ui.WorkspaceScmSheet
+import design.selfware.substrate.ui.ZERO_BYTES_NBSP
 import design.selfware.substrate.ui.accessibleAccentInk
 import design.selfware.substrate.ui.compositeColorOver
 import design.selfware.substrate.ui.parseHexColorOrAccent
@@ -253,6 +266,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
     private var pendingPqWalletIntent by mutableStateOf<PqIdentityWalletPayload?>(null)
     private var activeVaultSecurityPayload by mutableStateOf<VaultSecurityPayload?>(null)
     private var showPqWalletSheet by mutableStateOf(false)
+    private var activeStudioRoute by mutableStateOf<UnifiedStudioRoute?>(null)
     private var lastVoiceTranscript by mutableStateOf<String?>(null)
     private var offlineDictationActive by mutableStateOf(false)
     private var offlineDictationStatus by mutableStateOf<String?>(null)
@@ -374,6 +388,9 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         if (intent?.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false) == true) {
             showHealthDiagnosticsSheet = true
         }
+        UnifiedStudioRoute.fromWireId(intent?.getStringExtra(EXTRA_OPEN_STUDIO_ROUTE))?.let { route ->
+            activeStudioRoute = route
+        }
 
         setContent {
             val dynamicHex = activeRenderedState?.accentHex ?: activeApp?.accentHex
@@ -454,7 +471,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .widthIn(max = 720.dp)
-                                    .windowInsetsPadding(WindowInsets.systemBars)
+                                    .safeDrawingPadding()
                                     .clickable(enabled = false) {}
                                     .testTag("sheet_pq_wallet")
                             ) {
@@ -471,6 +488,52 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                 )
                             }
                         }
+                    }
+
+                    // Unified 1-Tap Sovereign Studio Overlays (100-App Sculptor, 24-Word PQ Wallet + Percolator + Publish, Hardware & swpoh1 Setup, 4-File Markdown Context)
+                    BackHandler(enabled = activeStudioRoute != null) {
+                        activeStudioRoute = null
+                    }
+                    when (activeStudioRoute) {
+                        UnifiedStudioRoute.LIVE_UI_SCULPTOR -> {
+                            LiveUiSculptorSheet(
+                                isDualPane = false,
+                                onDismiss = { activeStudioRoute = null },
+                                modifier = Modifier.testTag(UnifiedStudioRoute.LIVE_UI_SCULPTOR.modalTestTag)
+                            )
+                        }
+                        UnifiedStudioRoute.PQ_WALLET_PERCOLATOR_PUBLISH -> {
+                            PqWalletPercolatorAndPublishScreen(
+                                onClose = { activeStudioRoute = null },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag(UnifiedStudioRoute.PQ_WALLET_PERCOLATOR_PUBLISH.modalTestTag)
+                            )
+                        }
+                        UnifiedStudioRoute.HARDWARE_SETUP_HUMAN_PQ -> {
+                            val liveHardwareState = remember {
+                                HardwareSetupAndHumanPqState.forLiveAndroidHost(this@MainActivity)
+                            }
+                            HardwareSetupAndHumanPqScreen(
+                                initialState = liveHardwareState,
+                                onClose = { activeStudioRoute = null },
+                                onNextStepAction = { action ->
+                                    activeStudioRoute = UnifiedStudioRoute.fromSetupNextStep(action)
+                                },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag(UnifiedStudioRoute.HARDWARE_SETUP_HUMAN_PQ.modalTestTag)
+                            )
+                        }
+                        UnifiedStudioRoute.MARKDOWN_CONTEXT_WORKSPACE -> {
+                            MarkdownContextWorkspaceScreen(
+                                onClose = { activeStudioRoute = null },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag(UnifiedStudioRoute.MARKDOWN_CONTEXT_WORKSPACE.modalTestTag)
+                            )
+                        }
+                        null -> Unit
                     }
 
                     // v4.4 Voice Clarification & Fail-Closed Biometric Confirmation Sheet
@@ -501,6 +564,9 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         setIntent(intent)
         if (intent.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false)) {
             showHealthDiagnosticsSheet = true
+        }
+        UnifiedStudioRoute.fromWireId(intent.getStringExtra(EXTRA_OPEN_STUDIO_ROUTE))?.let { route ->
+            activeStudioRoute = route
         }
     }
 
@@ -738,13 +804,19 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                         val isBurnableConfidant = currentBundle.appId == "burnable_confidant" ||
                             activeTemplate?.ephemeralBurnSupported == true
 
+                        val bannerSafeArea = viewportMetrics.safeArea.sanitized()
                         Column(modifier = Modifier.fillMaxSize()) {
                             if (isElderHalShield) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .background(SelfwareColors.PanelAlt)
-                                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                                        .padding(
+                                            start = (bannerSafeArea.leading + 14f).dp,
+                                            end = (bannerSafeArea.trailing + 14f).dp,
+                                            top = (bannerSafeArea.top + 8f).dp,
+                                            bottom = 8.dp
+                                        )
                                         .testTag("elder_hal_firewall_banner"),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically
@@ -760,7 +832,10 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                         fontFamily = FontFamily.Monospace,
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = HonestStatusLevel.VERIFIED.textColor()
+                                        color = HonestStatusLevel.VERIFIED.textColor(),
+                                        maxLines = 2,
+                                        softWrap = true,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -769,7 +844,12 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .background(SelfwareColors.PanelAlt)
-                                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                                        .padding(
+                                            start = (bannerSafeArea.leading + 14f).dp,
+                                            end = (bannerSafeArea.trailing + 14f).dp,
+                                            top = (if (isElderHalShield) 6f else bannerSafeArea.top + 6f).dp,
+                                            bottom = 6.dp
+                                        )
                                         .testTag("burnable_confidant_bar"),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
@@ -779,6 +859,9 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                         fontFamily = FontFamily.Monospace,
                                         fontSize = 10.sp,
                                         color = SelfwareColors.TextSecondary,
+                                        maxLines = 2,
+                                        softWrap = true,
+                                        overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f)
                                     )
                                     Button(
@@ -787,14 +870,22 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                             containerColor = SelfwareColors.StatusBlocked,
                                             contentColor = SelfwareColors.Panel
                                         ),
-                                        modifier = Modifier.testTag("burnable_confidant_burn_button")
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("burnable_confidant_burn_button")
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.LocalFireDepartment,
                                             contentDescription = null,
                                             modifier = Modifier.size(14.dp)
                                         )
-                                        Text(" 1-Tap Burn", fontSize = 11.sp)
+                                        Text(
+                                            text = " 1-Tap Burn",
+                                            fontSize = 11.sp,
+                                            maxLines = 2,
+                                            softWrap = true,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
                                 }
                             }
@@ -847,6 +938,10 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                             onOpenWorkspaceScm = {
                                 heroHasInteracted = true
                                 orbController.openSheet(OrbSheet.WORKSPACE_SCM)
+                            },
+                            onOpenStudioRoute = { route ->
+                                heroHasInteracted = true
+                                activeStudioRoute = route
                             },
                             modifier = Modifier.fillMaxSize()
                         )
@@ -941,7 +1036,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                                         fontSize = 10.sp,
                                                         color = tokenPillInk,
                                                         modifier = Modifier
-                                                            .background(accentColor.copy(alpha = 0.14f), RoundedCornerShape(999.dp))
+                                                            .background(accentColor.copy(alpha = 0.14f), RoundedCornerShape(12.dp))
                                                             .padding(horizontal = 6.dp, vertical = 2.dp)
                                                     )
                                                 }
@@ -1209,6 +1304,10 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                 modifier = Modifier.fillMaxSize()
                             )
                         },
+                        onOpenStudioRoute = { route ->
+                            heroHasInteracted = true
+                            activeStudioRoute = route
+                        },
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -1278,14 +1377,14 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
             modifier = Modifier
                 .background(
                     emerald.copy(alpha = if (pulseActive) 0.24f else 0.14f),
-                    RoundedCornerShape(999.dp)
+                    RoundedCornerShape(12.dp)
                 )
                 .border(
                     BorderStroke(
                         if (pulseActive) 1.4.dp else 1.dp,
                         emerald.copy(alpha = if (pulseActive) 0.92f else 0.48f)
                     ),
-                    RoundedCornerShape(999.dp)
+                    RoundedCornerShape(12.dp)
                 )
                 .padding(horizontal = 7.dp, vertical = 2.dp)
                 .semantics { contentDescription = "KV prefix reuse: $reusedPrefixTokens tokens" }
@@ -1382,6 +1481,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
         calmMode: Boolean,
         onUserInteracted: () -> Unit,
         onOpenWorkspaceScm: () -> Unit,
+        onOpenStudioRoute: (UnifiedStudioRoute) -> Unit,
         modifier: Modifier = Modifier
     ) {
         val phiWhisperText = when (voiceState) {
@@ -1436,16 +1536,20 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 // Single calm top privacy indicator + live Phi status (engine details live in Model Manager)
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     HonestStatusBadge(
                         if (airGapHardLock) "AIR-GAP · 0 B CLOUD" else "LOCAL LAN ENABLED",
-                        if (airGapHardLock) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO
+                        if (airGapHardLock) HonestStatusLevel.VERIFIED else HonestStatusLevel.INFO,
+                        modifier = Modifier.align(Alignment.CenterVertically)
                     )
-                    PhiStatusPill(mood = phiMood)
+                    PhiStatusPill(
+                        mood = phiMood,
+                        modifier = Modifier.align(Alignment.CenterVertically)
+                    )
                 }
 
                 // Unboxed, breathing Phi centerpiece floating seamlessly over AmbientCurveBackdrop
@@ -1538,9 +1642,11 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     color = SelfwareColors.TextMuted
                 )
 
-                val chipCols = if (viewportMetrics.viewportClass == ViewportClass.FOLDABLE ||
-                    viewportMetrics.viewportClass == ViewportClass.TABLET
-                ) 2 else 1
+                val chipCols = FullPixelSpatialLayout.resolveBentoColumns(
+                    availableWidthDp = viewportMetrics.safeContentWidthDp(),
+                    fontScale = LocalDensity.current.fontScale,
+                    maxColumns = 2
+                )
                 VOICE_EXAMPLE_CHIPS.chunked(chipCols).forEach { rowItems ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1550,9 +1656,10 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                             Card(
                                 colors = CardDefaults.cardColors(containerColor = SelfwareColors.PanelAlt.copy(alpha = 0.92f)),
                                 border = BorderStroke(1.dp, SelfwareColors.Hairline),
-                                shape = RoundedCornerShape(14.dp),
+                                shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
                                     .weight(1f)
+                                    .heightIn(min = 48.dp)
                                     .clickable {
                                         onUserInteracted()
                                         handleInstruction(example)
@@ -1568,6 +1675,9 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                                         text = "\"$example\"",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = SelfwareColors.TextPrimary,
+                                        maxLines = 2,
+                                        softWrap = true,
+                                        overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
@@ -1576,46 +1686,63 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     }
                 }
 
+                val stackHomeCardBadges = LocalDensity.current.fontScale >= 1.5f
                 Card(
                     colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.95f)),
                     border = BorderStroke(1.dp, accentColor.copy(alpha = 0.40f)),
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 48.dp)
                         .testTag("health_diagnostics_entry_card")
                         .clickable {
                             onUserInteracted()
                             showHealthDiagnosticsSheet = true
                         }
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.MedicalServices,
-                            contentDescription = null,
-                            tint = accentColor,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text(
-                                text = "Private Health & Self-Diagnostics",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = SelfwareColors.TextPrimary
+                            Icon(
+                                imageVector = Icons.Default.MedicalServices,
+                                contentDescription = null,
+                                tint = accentColor,
+                                modifier = Modifier.size(22.dp)
                             )
-                            Text(
-                                text = "MedGemma 2 E4B · 0 B Cloud · Burn or Encrypted Timeline",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SelfwareColors.TextSecondary
-                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Private Health & Self-Diagnostics",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = SelfwareColors.TextPrimary,
+                                    maxLines = if (stackHomeCardBadges) 3 else 2,
+                                    softWrap = true,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "MedGemma 2 E4B · 0 B Cloud · Burn or Encrypted Timeline",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = SelfwareColors.TextSecondary,
+                                    maxLines = if (stackHomeCardBadges) 3 else 2,
+                                    softWrap = true,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (!stackHomeCardBadges) {
+                                HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                            }
                         }
-                        HonestStatusBadge("0 B", HonestStatusLevel.VERIFIED)
+                        if (stackHomeCardBadges) {
+                            HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                        }
                     }
                 }
 
@@ -1623,42 +1750,65 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
                     border = BorderStroke(1.dp, SelfwareColors.Hairline),
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 48.dp)
                         .testTag("workspace_scm_entry_card")
                         .clickable(onClick = onOpenWorkspaceScm)
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Folder,
-                            contentDescription = null,
-                            tint = accentColor,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text(
-                                text = "Encrypted Workspaces & SCM",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = SelfwareColors.TextPrimary
+                            Icon(
+                                imageVector = Icons.Default.Folder,
+                                contentDescription = null,
+                                tint = accentColor,
+                                modifier = Modifier.size(22.dp)
                             )
-                            Text(
-                                text = "AES-256-GCM Virtual Filesystem · Commits · Branches · Rollback",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SelfwareColors.TextSecondary
-                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Encrypted Workspaces & SCM",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = SelfwareColors.TextPrimary,
+                                    maxLines = if (stackHomeCardBadges) 3 else 2,
+                                    softWrap = true,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "AES-256-GCM Virtual Filesystem · Commits · Branches · Rollback",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = SelfwareColors.TextSecondary,
+                                    maxLines = if (stackHomeCardBadges) 3 else 2,
+                                    softWrap = true,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (!stackHomeCardBadges) {
+                                HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                            }
                         }
-                        HonestStatusBadge("0 B", HonestStatusLevel.VERIFIED)
+                        if (stackHomeCardBadges) {
+                            HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
+                        }
                     }
                 }
+
+                // 1-Tap Unified Studio Navigation Cards (all 4 newest studios wired into main shell)
+                UnifiedStudioSwitcherSection(
+                    availableWidthDp = viewportMetrics.safeContentWidthDp(),
+                    accentColor = accentColor,
+                    onSelectStudio = onOpenStudioRoute
+                )
 
                 // Sovereign Medical Mini-App Templates Section (all 6 templates + >= 8 GB MedGemma vs 4 GB fallback routing)
                 if (medicalTemplates.isNotEmpty()) {
@@ -2972,6 +3122,7 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
 
     companion object {
         const val EXTRA_OPEN_HEALTH_DIAGNOSTICS = "open_health_diagnostics"
+        const val EXTRA_OPEN_STUDIO_ROUTE = "open_studio_route"
         val VOICE_EXAMPLE_CHIPS = listOf(
             "Become a Pomodoro focus timer",
             "Become a private migraine tracker",

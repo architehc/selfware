@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -383,7 +384,8 @@ fun ShiningPrimarySpeakButton(
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = Color.White,
-                            maxLines = 1,
+                            maxLines = 2,
+                            softWrap = true,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
@@ -391,7 +393,8 @@ fun ShiningPrimarySpeakButton(
                             fontFamily = FontFamily.Monospace,
                             fontSize = 10.sp,
                             color = Color.White.copy(alpha = 0.90f),
-                            maxLines = 1,
+                            maxLines = 2,
+                            softWrap = true,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
@@ -415,9 +418,9 @@ fun ShiningPrimarySpeakButton(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
+                    .clip(RoundedCornerShape(12.dp))
                     .background(palette.panelAlt.copy(alpha = 0.96f))
-                    .border(BorderStroke(1.dp, accentColor.copy(alpha = 0.42f)), RoundedCornerShape(999.dp))
+                    .border(BorderStroke(1.dp, accentColor.copy(alpha = 0.42f)), RoundedCornerShape(12.dp))
                     .padding(horizontal = 12.dp, vertical = 6.dp)
                     .testTag("hero_stall_guide_hint")
             ) {
@@ -485,7 +488,7 @@ fun SmartClarificationOrbPill(
                 IconButton(
                     onClick = onDismiss,
                     modifier = Modifier
-                        .size(28.dp)
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         .testTag("smart_clarification_dismiss")
                 ) {
                     Icon(
@@ -504,24 +507,32 @@ fun SmartClarificationOrbPill(
                     val highlighted = opt.isLocaleDefault
                     Surface(
                         color = if (highlighted) accentColor.copy(alpha = 0.14f) else palette.panelAlt,
-                        shape = RoundedCornerShape(999.dp),
+                        shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(
                             1.dp,
                             if (highlighted) accentColor.copy(alpha = 0.72f) else palette.hairline
                         ),
                         modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
                             .clickable { onSelectOption(opt) }
                             .testTag("clarification_option_${opt.id}")
                     ) {
-                        Text(
-                            text = opt.label,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Medium,
-                            color = if (highlighted) accentColor else palette.textPrimary,
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
-                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Text(
+                                text = opt.label,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Medium,
+                                color = if (highlighted) accentColor else palette.textPrimary,
+                                maxLines = 2,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }

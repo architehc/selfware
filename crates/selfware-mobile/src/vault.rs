@@ -58,6 +58,13 @@ const MAX_VAULT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Schema version of the JSON payload stored inside `bundle.enc`.
 pub const BUNDLE_ENVELOPE_SCHEMA_VERSION: u32 = 1;
 
+/// Schema version of the JSON payload stored inside `data.enc`.
+pub const DATA_STORE_SCHEMA_VERSION: u32 = 1;
+
+const fn default_schema_v1() -> u32 {
+    DATA_STORE_SCHEMA_VERSION
+}
+
 /// Typed errors returned by [`EncryptedVault`].
 #[derive(Debug, Error)]
 pub enum VaultError {
@@ -96,6 +103,16 @@ pub enum VaultError {
         app_id: String,
         /// Missing snapshot version.
         version: u64,
+    },
+    /// Persisted vault artifact uses a schema or format version newer than this binary supports.
+    #[error("downgrade unsupported for '{artifact}': found version {found_version}, max supported {max_supported}")]
+    DowngradeUnsupported {
+        /// Path or artifact description.
+        artifact: String,
+        /// Version found in the persisted artifact.
+        found_version: u32,
+        /// Maximum version supported by this binary.
+        max_supported: u32,
     },
     /// AES-256-GCM authentication, envelope framing, or SHA-256 integrity check failed.
     #[error("tamper or corruption detected in vault artifact '{artifact}': {reason}")]
@@ -141,6 +158,9 @@ pub struct StoredBundleEnvelope {
 /// Decrypted private user data store persisted inside `data.enc`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MicroAppDataStore {
+    /// Data store schema version (`1`).
+    #[serde(default = "default_schema_v1")]
+    pub schema_version: u32,
     /// Owning Micro-App ID.
     pub app_id: String,
     /// Named collections of user records (tables, time series, logs).
@@ -158,12 +178,32 @@ impl MicroAppDataStore {
     /// Create a fresh empty data store for `app_id`.
     pub fn new(app_id: impl Into<String>) -> Self {
         Self {
+            schema_version: DATA_STORE_SCHEMA_VERSION,
             app_id: app_id.into(),
             records: BTreeMap::new(),
             kv: BTreeMap::new(),
             revision: 0,
         }
     }
+}
+
+/// Summary receipt returned by [`EncryptedVault::rotate_vault_key`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyRotationReceipt {
+    /// `true` when the vault key was rotated to a distinct key; `false` if key matched.
+    pub rotated: bool,
+    /// Vault key epoch prior to rotation.
+    pub previous_key_epoch: u64,
+    /// Vault key epoch active after rotation.
+    pub new_key_epoch: u64,
+    /// Total number of encrypted artifacts re-encrypted under the new key.
+    pub files_reencrypted: usize,
+    /// Per-area count of re-encrypted files (`apps`, `workspaces`, `prefs`, `triggers`, `identity`, `md_workspaces`, `assistant`, `manifest`).
+    pub area_counts: BTreeMap<String, usize>,
+    /// Confirms the previous in-memory 32-byte key was overwritten with zeros.
+    pub old_key_zeroized: bool,
+    /// Cloud network egress bytes transmitted during rotation (ALWAYS `0`).
+    pub cloud_egress_bytes: u64,
 }
 
 /// Summary receipt returned by [`EncryptedVault::cryptographic_wipe_all`].
@@ -250,6 +290,22 @@ impl EncryptedVault {
         self.key.iter().all(|&b| b == 0)
     }
 
+    pub(crate) fn vault_key_bytes(&self) -> &[u8; 32] {
+        &self.key
+    }
+
+    pub(crate) fn replace_vault_key_after_rotation(
+        &mut self,
+        new_key: Zeroizing<[u8; 32]>,
+    ) -> Result<(), VaultError> {
+        if new_key.iter().all(|&b| b == 0) {
+            return Err(VaultError::WeakKey);
+        }
+        (*self.key).zeroize();
+        self.key = new_key;
+        Ok(())
+    }
+
     /// Re-seed a wiped [`EncryptedVault`] with a fresh non-zero 32-byte device key
     /// and recreate its private `apps/` directory structure.
     ///
@@ -320,19 +376,31 @@ impl EncryptedVault {
     }
 
     /// Save a new Micro-App (version 1) or automatically bump `version = current + 1`
-    /// when upgrading an existing Micro-App, creating an immutable pre-mutation snapshot.
+    /// when upgrading an existing Micro-App, creating immutable pre-mutation snapshots of
+    /// both `bundle.enc` (`snapshots/v<N>.enc`) and `data.enc` (`snapshots/v<N>.data.enc`).
     pub fn put_or_upgrade_bundle(
         &self,
         mut bundle: MicroAppBundle,
         privacy_mode: PrivacyMode,
     ) -> Result<MicroAppBundle, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
         validate_app_id(&bundle.id)?;
         let bundle_path = self.app_dir(&bundle.id)?.join("bundle.enc");
-        if confined_path_exists(&self.root_dir, &bundle_path)? {
+        let prev_version = if confined_path_exists(&self.root_dir, &bundle_path)? {
             let prev = self.load_bundle_envelope(&bundle.id)?;
             bundle.version = prev.version.saturating_add(1);
-        } else if bundle.version == 0 {
-            bundle.version = 1;
+            Some(prev.version)
+        } else {
+            if bundle.version == 0 {
+                bundle.version = 1;
+            }
+            None
+        };
+        validate_micro_app_bundle(&bundle, privacy_mode)?;
+        if let Some(prev_ver) = prev_version {
+            self.write_immutable_data_snapshot(&bundle.id, prev_ver)?;
         }
         self.save_bundle(&bundle, privacy_mode)?;
         Ok(bundle)
@@ -349,9 +417,11 @@ impl EncryptedVault {
         }
         let raw = read_regular_file_confined(&self.root_dir, &bundle_path)?;
         let plaintext = Zeroizing::new(self.decrypt_bytes(app_id, "bundle", &raw, "bundle.enc")?);
+        let artifact = format!("{app_id}/bundle.enc");
+        check_json_schema_version(&plaintext, &artifact, BUNDLE_ENVELOPE_SCHEMA_VERSION)?;
         let env: StoredBundleEnvelope =
             serde_json::from_slice(&plaintext).map_err(|e| VaultError::TamperDetected {
-                artifact: format!("{app_id}/bundle.enc"),
+                artifact: artifact.clone(),
                 reason: format!("corrupt bundle JSON: {e}"),
             })?;
         verify_envelope_integrity(app_id, &env, "bundle.enc")?;
@@ -378,17 +448,14 @@ impl EncryptedVault {
         }
         let raw = read_regular_file_confined(&self.root_dir, &data_path)?;
         let plaintext = Zeroizing::new(self.decrypt_bytes(app_id, "data", &raw, "data.enc")?);
+        let artifact = format!("{app_id}/data.enc");
+        check_json_schema_version(&plaintext, &artifact, DATA_STORE_SCHEMA_VERSION)?;
         let store: MicroAppDataStore =
             serde_json::from_slice(&plaintext).map_err(|e| VaultError::TamperDetected {
-                artifact: format!("{app_id}/data.enc"),
+                artifact: artifact.clone(),
                 reason: format!("corrupt data JSON: {e}"),
             })?;
-        if store.app_id != app_id {
-            return Err(VaultError::TamperDetected {
-                artifact: format!("{app_id}/data.enc"),
-                reason: format!("mismatched app_id '{}'", store.app_id),
-            });
-        }
+        validate_data_store_integrity(app_id, &store, &artifact)?;
         Ok(store)
     }
 
@@ -407,6 +474,7 @@ impl EncryptedVault {
                 ),
             });
         }
+        validate_data_store_integrity(app_id, data, &format!("{app_id}/data.enc"))?;
         let app_dir = self.app_dir(app_id)?;
         if !confined_path_exists(&self.root_dir, &app_dir.join("bundle.enc"))? {
             return Err(VaultError::AppNotFound {
@@ -491,6 +559,7 @@ impl EncryptedVault {
             });
         }
         verify_envelope_integrity(app_id, envelope, "checkpoint/bundle")?;
+        validate_data_store_integrity(app_id, data, "checkpoint/data")?;
 
         let bundle_plain = Zeroizing::new(serde_json::to_vec(envelope)?);
         let bundle_cipher = self.encrypt_bytes(app_id, "bundle", &bundle_plain)?;
@@ -569,6 +638,34 @@ impl EncryptedVault {
             dirs_removed = dirs_removed.saturating_add(d);
         }
 
+        let md_workspaces_dir = self.root_dir.join("md_workspaces");
+        if md_workspaces_dir.exists() || md_workspaces_dir.symlink_metadata().is_ok() {
+            let (f, d) = wipe_tree_recursive(&md_workspaces_dir)?;
+            files_wiped = files_wiped.saturating_add(f);
+            dirs_removed = dirs_removed.saturating_add(d);
+        }
+
+        let assistant_dir = self.root_dir.join("assistant");
+        if assistant_dir.exists() || assistant_dir.symlink_metadata().is_ok() {
+            let (f, d) = wipe_tree_recursive(&assistant_dir)?;
+            files_wiped = files_wiped.saturating_add(f);
+            dirs_removed = dirs_removed.saturating_add(d);
+        }
+
+        let staging_dir = self.root_dir.join("migration_staging");
+        if staging_dir.exists() || staging_dir.symlink_metadata().is_ok() {
+            let (f, d) = wipe_tree_recursive(&staging_dir)?;
+            files_wiped = files_wiped.saturating_add(f);
+            dirs_removed = dirs_removed.saturating_add(d);
+        }
+
+        let quarantine_dir = self.root_dir.join("quarantine");
+        if quarantine_dir.exists() || quarantine_dir.symlink_metadata().is_ok() {
+            let (f, d) = wipe_tree_recursive(&quarantine_dir)?;
+            files_wiped = files_wiped.saturating_add(f);
+            dirs_removed = dirs_removed.saturating_add(d);
+        }
+
         if self.root_dir.exists() {
             let entries = fs::read_dir(&self.root_dir).map_err(|e| VaultError::Io {
                 path: self.root_dir.display().to_string(),
@@ -583,7 +680,8 @@ impl EncryptedVault {
                 let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if fname.ends_with(".enc") || fname.contains(".tmp.") {
+                if fname.ends_with(".enc") || fname.contains(".tmp.") || fname == ".migration.lock"
+                {
                     wipe_single_path(&path)?;
                     files_wiped = files_wiped.saturating_add(1);
                 }
@@ -773,6 +871,7 @@ impl EncryptedVault {
         let raw = read_regular_file_confined(&self.root_dir, &snap_path)?;
         let plaintext =
             Zeroizing::new(self.decrypt_bytes(app_id, "snapshot", &raw, &snap_artifact)?);
+        check_json_schema_version(&plaintext, &snap_artifact, BUNDLE_ENVELOPE_SCHEMA_VERSION)?;
         let env: StoredBundleEnvelope =
             serde_json::from_slice(&plaintext).map_err(|e| VaultError::TamperDetected {
                 artifact: snap_artifact.clone(),
@@ -789,11 +888,43 @@ impl EncryptedVault {
             });
         }
 
-        // Preserve current intact bundle as an immutable snapshot before rolling back,
-        // enabling non-destructive forward/backward navigation across versions.
+        // If a paired data snapshot exists (`snapshots/v<version>.data.enc`), decrypt and verify it
+        // BEFORE mutating live `bundle.enc` or `data.enc`.
+        let data_snap_path = app_dir
+            .join("snapshots")
+            .join(format!("v{version}.data.enc"));
+        let restored_data_cipher = if confined_path_exists(&self.root_dir, &data_snap_path)? {
+            let data_snap_artifact = format!("{app_id}/snapshots/v{version}.data.enc");
+            let raw_data = read_regular_file_confined(&self.root_dir, &data_snap_path)?;
+            let data_plain = Zeroizing::new(self.decrypt_bytes(
+                app_id,
+                "data_snapshot",
+                &raw_data,
+                &data_snap_artifact,
+            )?);
+            check_json_schema_version(&data_plain, &data_snap_artifact, DATA_STORE_SCHEMA_VERSION)?;
+            let restored_store: MicroAppDataStore =
+                serde_json::from_slice(&data_plain).map_err(|e| VaultError::TamperDetected {
+                    artifact: data_snap_artifact.clone(),
+                    reason: format!("corrupt data snapshot JSON: {e}"),
+                })?;
+            validate_data_store_integrity(app_id, &restored_store, &data_snap_artifact)?;
+            let reencoded = Zeroizing::new(serde_json::to_vec(&restored_store)?);
+            Some(self.encrypt_bytes(app_id, "data", &reencoded)?)
+        } else {
+            None
+        };
+
+        // Preserve current intact bundle (and data if paired rollback) as immutable snapshots
+        // before rolling back, enabling non-destructive forward/backward navigation.
         if let Ok(current) = self.load_bundle_envelope(app_id) {
             if current.version != version {
                 self.write_immutable_snapshot(app_id, &current)?;
+                if restored_data_cipher.is_some()
+                    && confined_path_exists(&self.root_dir, &app_dir.join("data.enc"))?
+                {
+                    let _ = self.write_immutable_data_snapshot(app_id, current.version);
+                }
             }
         }
 
@@ -805,6 +936,9 @@ impl EncryptedVault {
             &app_dir.join("bundle.enc"),
             &restored_cipher,
         )?;
+        if let Some(data_cipher) = restored_data_cipher {
+            atomic_write_file_confined(&self.root_dir, &app_dir.join("data.enc"), &data_cipher)?;
+        }
 
         Ok(env.bundle)
     }
@@ -844,6 +978,173 @@ impl EncryptedVault {
         let ciphertext = self.encrypt_bytes(app_id, "snapshot", &plaintext)?;
         atomic_write_file_confined(&self.root_dir, &snap_path, &ciphertext)?;
         Ok(())
+    }
+
+    fn write_immutable_data_snapshot(&self, app_id: &str, version: u64) -> Result<(), VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let app_dir = self.app_dir(app_id)?;
+        let data_path = app_dir.join("data.enc");
+        if !confined_path_exists(&self.root_dir, &data_path)? {
+            return Ok(());
+        }
+        let snap_dir = app_dir.join("snapshots");
+        ensure_private_dir_confined(&self.root_dir, &snap_dir)?;
+        let data_snap_path = snap_dir.join(format!("v{version}.data.enc"));
+        if confined_path_exists(&self.root_dir, &data_snap_path)? {
+            // Immutable: never overwrite an existing versioned data snapshot.
+            return Ok(());
+        }
+        let store = self.load_data(app_id)?;
+        let plaintext = Zeroizing::new(serde_json::to_vec(&store)?);
+        let ciphertext = self.encrypt_bytes(app_id, "data_snapshot", &plaintext)?;
+        atomic_write_file_confined(&self.root_dir, &data_snap_path, &ciphertext)?;
+        Ok(())
+    }
+
+    /// Encrypt and atomically write plaintext bytes at a relative vault path with `O_NOFOLLOW`
+    /// symlink confinement and domain-separated `aad`.
+    pub fn write_scoped_encrypted_bytes(
+        &self,
+        rel_path: &Path,
+        aad: &str,
+        plaintext: &[u8],
+    ) -> Result<(), VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        validate_relative_vault_path(rel_path)?;
+        let target = self.root_dir.join(rel_path);
+        let parent = target.parent().ok_or_else(|| VaultError::Io {
+            path: target.display().to_string(),
+            reason: "target relative path has no parent directory".to_string(),
+        })?;
+        ensure_private_dir_confined(&self.root_dir, parent)?;
+        let ciphertext = self.encrypt_scoped_bytes(aad, plaintext)?;
+        atomic_write_file_confined(&self.root_dir, &target, &ciphertext)?;
+        Ok(())
+    }
+
+    /// Read, `O_NOFOLLOW`-verify, and decrypt a scoped encrypted vault file, returning
+    /// `Ok(None)` when the file does not exist.
+    pub fn read_scoped_encrypted_bytes(
+        &self,
+        rel_path: &Path,
+        aad: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        validate_relative_vault_path(rel_path)?;
+        let target = self.root_dir.join(rel_path);
+        if !confined_path_exists(&self.root_dir, &target)? {
+            return Ok(None);
+        }
+        let raw = read_regular_file_confined(&self.root_dir, &target)?;
+        let artifact_label = rel_path.display().to_string();
+        let plain = Zeroizing::new(self.decrypt_scoped_bytes(aad, &raw, &artifact_label)?);
+        Ok(Some(plain))
+    }
+
+    /// Cryptographically overwrite and unlink a confined scoped file if it exists.
+    pub fn delete_scoped_encrypted_file(&self, rel_path: &Path) -> Result<bool, VaultError> {
+        validate_relative_vault_path(rel_path)?;
+        let target = self.root_dir.join(rel_path);
+        if !confined_path_exists(&self.root_dir, &target)? {
+            return Ok(false);
+        }
+        verify_confined_path_no_symlinks(&self.root_dir, &target, false)?;
+        wipe_single_path(&target)?;
+        Ok(true)
+    }
+
+    /// Persist an encrypted assistant thread payload at `assistant/threads/<thread_id>.enc`
+    /// using AAD `selfware-mobile:v1:assistant:thread:<thread_id>`.
+    pub fn save_assistant_thread_json<T: Serialize>(
+        &self,
+        thread_id: &str,
+        value: &T,
+    ) -> Result<(), VaultError> {
+        validate_scope_id("thread_id", thread_id)?;
+        if crate::assistant::is_ephemeral_thread_id(thread_id) {
+            return Err(VaultError::InvalidAppId(MicroAppError::InvalidField {
+                field: "thread_id".to_string(),
+                reason: "ephemeral-only identifiers cannot be persisted as assistant threads"
+                    .to_string(),
+            }));
+        }
+        let rel_path = assistant_thread_rel_path(thread_id);
+        let aad = assistant_thread_aad(thread_id);
+        let plaintext = Zeroizing::new(serde_json::to_vec(value)?);
+        self.write_scoped_encrypted_bytes(&rel_path, &aad, &plaintext)
+    }
+
+    /// Load and decrypt an assistant thread payload from `assistant/threads/<thread_id>.enc`,
+    /// returning `Ok(None)` when absent.
+    pub fn load_assistant_thread_json<T: serde::de::DeserializeOwned>(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<T>, VaultError> {
+        validate_scope_id("thread_id", thread_id)?;
+        if crate::assistant::is_ephemeral_thread_id(thread_id) {
+            return Err(VaultError::InvalidAppId(MicroAppError::InvalidField {
+                field: "thread_id".to_string(),
+                reason: "ephemeral-only identifiers cannot be persisted as assistant threads"
+                    .to_string(),
+            }));
+        }
+        let rel_path = assistant_thread_rel_path(thread_id);
+        let aad = assistant_thread_aad(thread_id);
+        let Some(plaintext) = self.read_scoped_encrypted_bytes(&rel_path, &aad)? else {
+            return Ok(None);
+        };
+        let parsed: T =
+            serde_json::from_slice(&plaintext).map_err(|e| VaultError::TamperDetected {
+                artifact: rel_path.display().to_string(),
+                reason: format!("corrupt assistant thread JSON: {e}"),
+            })?;
+        Ok(Some(parsed))
+    }
+
+    /// List sorted validated `thread_id`s persisted under `assistant/threads/`.
+    pub fn list_assistant_thread_ids(&self) -> Result<Vec<String>, VaultError> {
+        let threads_dir = self.root_dir.join("assistant").join("threads");
+        if !confined_path_exists(&self.root_dir, &threads_dir)? {
+            return Ok(Vec::new());
+        }
+        let entries = read_dir_confined(&self.root_dir, &threads_dir)?;
+        let mut ids = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| VaultError::Io {
+                path: threads_dir.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            if let Some(fname) = entry.file_name().to_str() {
+                if let Some(stem) = fname.strip_suffix(".enc") {
+                    if validate_scope_id("thread_id", stem).is_ok() {
+                        verify_confined_path_no_symlinks(&self.root_dir, &entry.path(), false)?;
+                        ids.push(stem.to_string());
+                    }
+                }
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// Cryptographically wipe and delete an assistant thread at `assistant/threads/<thread_id>.enc`.
+    pub fn delete_assistant_thread(&self, thread_id: &str) -> Result<bool, VaultError> {
+        validate_scope_id("thread_id", thread_id)?;
+        if crate::assistant::is_ephemeral_thread_id(thread_id) {
+            return Err(VaultError::InvalidAppId(MicroAppError::InvalidField {
+                field: "thread_id".to_string(),
+                reason: "ephemeral-only identifiers cannot be persisted or deleted as vault assistant threads"
+                    .to_string(),
+            }));
+        }
+        let rel_path = assistant_thread_rel_path(thread_id);
+        self.delete_scoped_encrypted_file(&rel_path)
     }
 
     pub(crate) fn encrypt_scoped_bytes(
@@ -898,10 +1199,17 @@ impl EncryptedVault {
                 reason: "invalid vault magic header".to_string(),
             });
         }
-        if blob[4] != VAULT_FORMAT_VERSION {
+        if blob[4] == 0 {
             return Err(VaultError::TamperDetected {
                 artifact: artifact_label.to_string(),
-                reason: format!("unsupported vault format version {}", blob[4]),
+                reason: "unsupported vault format version 0".to_string(),
+            });
+        }
+        if blob[4] > VAULT_FORMAT_VERSION {
+            return Err(VaultError::DowngradeUnsupported {
+                artifact: artifact_label.to_string(),
+                found_version: u32::from(blob[4]),
+                max_supported: u32::from(VAULT_FORMAT_VERSION),
             });
         }
 
@@ -943,6 +1251,115 @@ impl EncryptedVault {
     }
 }
 
+/// Validate a confined vault scope identifier (`1..=64` ASCII `[a-z0-9_-]`, zero traversal tokens).
+pub fn validate_scope_id(label: &str, id: &str) -> Result<(), VaultError> {
+    let valid = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'));
+    if !valid {
+        return Err(VaultError::InvalidAppId(MicroAppError::InvalidField {
+            field: label.to_string(),
+            reason: "identifier must be 1..=64 ASCII [a-z0-9_-] characters".to_string(),
+        }));
+    }
+    Ok(())
+}
+
+pub(crate) fn assistant_thread_aad(thread_id: &str) -> String {
+    format!("selfware-mobile:v1:assistant:thread:{thread_id}")
+}
+
+fn assistant_thread_rel_path(thread_id: &str) -> PathBuf {
+    PathBuf::from("assistant")
+        .join("threads")
+        .join(format!("{thread_id}.enc"))
+}
+
+fn validate_relative_vault_path(rel_path: &Path) -> Result<(), VaultError> {
+    let mut has_component = false;
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::Normal(_) => has_component = true,
+            _ => {
+                return Err(VaultError::Io {
+                    path: rel_path.display().to_string(),
+                    reason: "scoped vault path must contain only normal relative components"
+                        .to_string(),
+                });
+            }
+        }
+    }
+    if !has_component {
+        return Err(VaultError::Io {
+            path: rel_path.display().to_string(),
+            reason: "scoped vault path must be non-empty".to_string(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn check_json_schema_version(
+    plaintext: &[u8],
+    artifact: &str,
+    max_supported: u32,
+) -> Result<(), VaultError> {
+    if let Ok(serde_json::Value::Object(map)) =
+        serde_json::from_slice::<serde_json::Value>(plaintext)
+    {
+        if let Some(ver_val) = map.get("schema_version") {
+            let Some(ver_u64) = ver_val.as_u64() else {
+                return Err(VaultError::TamperDetected {
+                    artifact: artifact.to_string(),
+                    reason: "invalid non-integer schema_version field".to_string(),
+                });
+            };
+            if ver_u64 == 0 {
+                return Err(VaultError::TamperDetected {
+                    artifact: artifact.to_string(),
+                    reason: "schema_version 0 is invalid".to_string(),
+                });
+            }
+            if ver_u64 > u64::from(max_supported) {
+                return Err(VaultError::DowngradeUnsupported {
+                    artifact: artifact.to_string(),
+                    found_version: u32::try_from(ver_u64).unwrap_or(u32::MAX),
+                    max_supported,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_data_store_integrity(
+    expected_app_id: &str,
+    store: &MicroAppDataStore,
+    artifact: &str,
+) -> Result<(), VaultError> {
+    if store.schema_version == 0 {
+        return Err(VaultError::TamperDetected {
+            artifact: artifact.to_string(),
+            reason: "data store schema_version must be >= 1".to_string(),
+        });
+    }
+    if store.schema_version > DATA_STORE_SCHEMA_VERSION {
+        return Err(VaultError::DowngradeUnsupported {
+            artifact: artifact.to_string(),
+            found_version: store.schema_version,
+            max_supported: DATA_STORE_SCHEMA_VERSION,
+        });
+    }
+    if store.app_id != expected_app_id {
+        return Err(VaultError::TamperDetected {
+            artifact: artifact.to_string(),
+            reason: format!("mismatched app_id '{}'", store.app_id),
+        });
+    }
+    Ok(())
+}
+
 fn build_aad(app_id: &str, artifact_kind: &str) -> String {
     format!("selfware-mobile:v1:{app_id}:{artifact_kind}")
 }
@@ -967,6 +1384,19 @@ fn verify_envelope_integrity(
     env: &StoredBundleEnvelope,
     artifact: &str,
 ) -> Result<(), VaultError> {
+    if env.schema_version == 0 {
+        return Err(VaultError::TamperDetected {
+            artifact: artifact.to_string(),
+            reason: "bundle envelope schema_version must be >= 1".to_string(),
+        });
+    }
+    if env.schema_version > BUNDLE_ENVELOPE_SCHEMA_VERSION {
+        return Err(VaultError::DowngradeUnsupported {
+            artifact: artifact.to_string(),
+            found_version: env.schema_version,
+            max_supported: BUNDLE_ENVELOPE_SCHEMA_VERSION,
+        });
+    }
     if env.bundle.id != expected_app_id {
         return Err(VaultError::TamperDetected {
             artifact: artifact.to_string(),
@@ -1446,7 +1876,7 @@ fn validate_record_id(record_id: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
-fn wipe_single_path(path: &Path) -> Result<(), VaultError> {
+pub(crate) fn wipe_single_path(path: &Path) -> Result<(), VaultError> {
     let meta = fs::symlink_metadata(path).map_err(|e| VaultError::Io {
         path: path.display().to_string(),
         reason: e.to_string(),
@@ -1797,5 +2227,201 @@ mod tests {
             vault.save_bundle(&b3, PrivacyMode::SovereignDeviceOnly),
             Err(VaultError::Io { .. })
         ));
+    }
+
+    #[test]
+    fn paired_bundle_and_data_snapshots_restore_atomically_and_reject_tamper() {
+        let tmp = VaultTempDir::new("paired_snapshots");
+        let key = EncryptedVault::generate_device_key();
+        let vault = EncryptedVault::open_with_zeroizing_key(&tmp.0, key).expect("open vault");
+
+        let mut b1 = synthesize_micro_app("Build a symptom tracker", None, TIER2_BUILDER_MODEL_ID);
+        b1.id = "paired_app".to_string();
+        let saved1 = vault
+            .put_or_upgrade_bundle(b1, PrivacyMode::SovereignDeviceOnly)
+            .expect("install v1");
+        assert_eq!(saved1.version, 1);
+
+        let _ = vault
+            .append_record(
+                "paired_app",
+                "daily_logs",
+                json!({ "record_id": "r1", "medication": "Water", "severity": 4, "note": "v1_baseline" }),
+            )
+            .expect("append v1 record");
+
+        // Upgrade via put_or_upgrade_bundle -> must snapshot BOTH v1.enc and v1.data.enc.
+        let mut b2_in = saved1.clone();
+        b2_in.title = "Paired App v2".to_string();
+        let saved2 = vault
+            .put_or_upgrade_bundle(b2_in, PrivacyMode::SovereignDeviceOnly)
+            .expect("upgrade v1 -> v2");
+        assert_eq!(saved2.version, 2);
+
+        let snap_dir = vault.app_dir("paired_app").unwrap().join("snapshots");
+        assert!(snap_dir.join("v1.enc").exists());
+        assert!(snap_dir.join("v1.data.enc").exists());
+        assert_eq!(
+            vault.list_snapshot_versions("paired_app").unwrap(),
+            vec![1],
+            "list_snapshot_versions must ignore v1.data.enc"
+        );
+
+        let _ = vault
+            .append_record(
+                "paired_app",
+                "daily_logs",
+                json!({ "record_id": "r2", "medication": "Magnesium", "severity": 6, "note": "v2_only" }),
+            )
+            .expect("append v2 record");
+        assert_eq!(
+            vault.load_data("paired_app").unwrap().records["daily_logs"].len(),
+            2
+        );
+
+        // Tamper v1.data.enc -> rollback_to_version(1) MUST fail BEFORE touching bundle.enc or data.enc!
+        let data_snap_path = snap_dir.join("v1.data.enc");
+        let valid_snap_bytes = fs::read(&data_snap_path).unwrap();
+        let mut tampered_snap = valid_snap_bytes.clone();
+        let last = tampered_snap.len() - 1;
+        tampered_snap[last] ^= 0x01;
+        fs::write(&data_snap_path, &tampered_snap).unwrap();
+
+        assert!(matches!(
+            vault.rollback_to_version("paired_app", 1),
+            Err(VaultError::TamperDetected { .. })
+        ));
+        assert_eq!(vault.load_bundle("paired_app").unwrap().version, 2);
+        assert_eq!(
+            vault.load_data("paired_app").unwrap().records["daily_logs"].len(),
+            2
+        );
+
+        // Restore valid v1.data.enc and perform paired rollback v2 -> v1.
+        fs::write(&data_snap_path, &valid_snap_bytes).unwrap();
+        let rolled = vault.rollback_to_version("paired_app", 1).unwrap();
+        assert_eq!(rolled.version, 1);
+        let rolled_data = vault.load_data("paired_app").unwrap();
+        assert_eq!(rolled_data.records["daily_logs"].len(), 1);
+        assert_eq!(rolled_data.records["daily_logs"][0]["record_id"], "r1");
+        assert!(snap_dir.join("v2.enc").exists());
+        assert!(snap_dir.join("v2.data.enc").exists());
+
+        // Forward rollback v1 -> v2 restores the v2 bundle AND v2's 2 records.
+        let restored_v2 = vault.rollback_to_version("paired_app", 2).unwrap();
+        assert_eq!(restored_v2.version, 2);
+        assert_eq!(
+            vault.load_data("paired_app").unwrap().records["daily_logs"].len(),
+            2
+        );
+    }
+
+    #[test]
+    fn downgrade_unsupported_vs_tamper_detected_and_wipe_sweep_new_dirs() {
+        let tmp = VaultTempDir::new("downgrade_and_wipe");
+        let key = EncryptedVault::generate_device_key();
+        let mut vault = EncryptedVault::open_with_zeroizing_key(&tmp.0, key).expect("open vault");
+
+        let mut bundle =
+            synthesize_micro_app("Build a symptom tracker", None, TIER2_BUILDER_MODEL_ID);
+        bundle.id = "ver_app".to_string();
+        vault
+            .save_bundle(&bundle, PrivacyMode::SovereignDeviceOnly)
+            .unwrap();
+
+        // 1. Future SWMV binary header version (blob[4] = 9) -> DowngradeUnsupported.
+        let data_path = vault.app_dir("ver_app").unwrap().join("data.enc");
+        let mut future_blob = fs::read(&data_path).unwrap();
+        future_blob[4] = 9;
+        fs::write(&data_path, &future_blob).unwrap();
+        assert!(matches!(
+            vault.load_data("ver_app"),
+            Err(VaultError::DowngradeUnsupported {
+                found_version: 9,
+                max_supported: 1,
+                ..
+            })
+        ));
+
+        // 2. SWMV binary header version 0 -> TamperDetected.
+        future_blob[4] = 0;
+        fs::write(&data_path, &future_blob).unwrap();
+        assert!(matches!(
+            vault.load_data("ver_app"),
+            Err(VaultError::TamperDetected { .. })
+        ));
+
+        // 3. Future schema_version inside valid AEAD-encrypted JSON -> DowngradeUnsupported.
+        let future_json = serde_json::to_vec(&json!({
+            "schema_version": 99,
+            "app_id": "ver_app",
+            "future_only_field": true
+        }))
+        .unwrap();
+        vault
+            .write_scoped_encrypted_bytes(
+                &PathBuf::from("apps").join("ver_app").join("data.enc"),
+                "selfware-mobile:v1:ver_app:data",
+                &future_json,
+            )
+            .unwrap();
+        assert!(matches!(
+            vault.load_data("ver_app"),
+            Err(VaultError::DowngradeUnsupported {
+                found_version: 99,
+                max_supported: DATA_STORE_SCHEMA_VERSION,
+                ..
+            })
+        ));
+
+        // 4. Assistant thread helpers & ephemeral rejection (`burnable_confidant` + `burnable*`).
+        assert!(vault
+            .save_assistant_thread_json("burnable_confidant", &json!({ "secret": 1 }))
+            .is_err());
+        assert!(vault
+            .save_assistant_thread_json("burnable_room", &json!({ "secret": 2 }))
+            .is_err());
+        assert!(vault
+            .load_assistant_thread_json::<serde_json::Value>("BURNABLE_room")
+            .is_err());
+        assert!(vault.delete_assistant_thread("burnable_room").is_err());
+        assert!(!tmp.0.join("assistant").exists());
+        vault
+            .save_assistant_thread_json("thread_alpha", &json!({ "turn": 1, "text": "hello" }))
+            .unwrap();
+        assert_eq!(
+            vault.list_assistant_thread_ids().unwrap(),
+            vec!["thread_alpha"]
+        );
+        let loaded_t: serde_json::Value = vault
+            .load_assistant_thread_json("thread_alpha")
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded_t["text"], "hello");
+
+        // Populate new directories to confirm cryptographic_wipe_all sweeps all of them.
+        fs::create_dir_all(tmp.0.join("md_workspaces").join("s1")).unwrap();
+        fs::write(
+            tmp.0.join("md_workspaces").join("s1").join("workspace.enc"),
+            b"abc",
+        )
+        .unwrap();
+        fs::create_dir_all(tmp.0.join("migration_staging")).unwrap();
+        fs::write(
+            tmp.0.join("migration_staging").join("active_tx.enc"),
+            b"abc",
+        )
+        .unwrap();
+        fs::create_dir_all(tmp.0.join("quarantine")).unwrap();
+        fs::write(tmp.0.join("quarantine").join("q.corrupt"), b"abc").unwrap();
+        fs::write(tmp.0.join(".migration.lock"), b"pid=1").unwrap();
+
+        let wipe = vault.cryptographic_wipe_all().unwrap();
+        assert!(wipe.key_zeroized);
+        assert!(!tmp.0.join("md_workspaces").exists());
+        assert!(!tmp.0.join("assistant").exists());
+        assert!(!tmp.0.join("migration_staging").exists());
+        assert!(!tmp.0.join("quarantine").exists());
+        assert!(!tmp.0.join(".migration.lock").exists());
     }
 }

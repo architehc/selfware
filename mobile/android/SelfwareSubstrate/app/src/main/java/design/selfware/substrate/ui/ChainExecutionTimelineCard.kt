@@ -15,11 +15,10 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -113,8 +112,7 @@ fun ChainExecutionTimelineCard(
         border = BorderStroke(1.2.dp, accentColor.copy(alpha = 0.45f)),
         shadowElevation = 6.dp,
         modifier = modifier
-            .statusBarsPadding()
-            .navigationBarsPadding()
+            .safeDrawingPadding()
             .fillMaxWidth()
             .widthIn(max = 720.dp)
             .testTag("chain_execution_timeline_card")
@@ -370,11 +368,14 @@ private fun ChainStepRow(
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = chipInk,
+                            maxLines = 2,
+                            softWrap = true,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
-                                .background(chipBg, RoundedCornerShape(999.dp))
+                                .background(chipBg, RoundedCornerShape(12.dp))
                                 .border(
                                     BorderStroke(1.dp, palette.accent.copy(alpha = 0.45f)),
-                                    RoundedCornerShape(999.dp)
+                                    RoundedCornerShape(12.dp)
                                 )
                                 .padding(horizontal = 8.dp, vertical = 3.dp)
                                 .testTag("chain_step_placeholder_${step.stepIndex}_$badgeIdx")
@@ -445,7 +446,10 @@ private fun ChainRollbackFooter(
                             )
                             Text(
                                 text = ltrToken(rollbackButtonLabel),
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         Text(

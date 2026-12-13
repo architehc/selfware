@@ -1051,8 +1051,8 @@ fun PhiStatusPill(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         modifier = modifier
-            .background(accent.copy(alpha = bgAlpha), RoundedCornerShape(999.dp))
-            .border(BorderStroke(1.dp, accent.copy(alpha = 0.45f)), RoundedCornerShape(999.dp))
+            .background(accent.copy(alpha = bgAlpha), RoundedCornerShape(12.dp))
+            .border(BorderStroke(1.dp, accent.copy(alpha = 0.45f)), RoundedCornerShape(12.dp))
             .padding(horizontal = 10.dp, vertical = 4.dp)
     ) {
         Box(

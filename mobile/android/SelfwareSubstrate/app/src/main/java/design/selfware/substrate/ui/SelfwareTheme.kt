@@ -1,5 +1,8 @@
 package design.selfware.substrate.ui
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -14,6 +17,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -21,8 +25,11 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -311,7 +318,8 @@ fun scaledCircularBadgeSize(baseDiameter: Dp = 24.dp): Dp {
 fun HonestStatusBadge(
     label: String,
     level: HonestStatusLevel,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    maxLines: Int = 2
 ) {
     val badgeColor = level.color()
     val labelColor = level.textColor()
@@ -322,11 +330,39 @@ fun HonestStatusBadge(
         fontFamily = FontFamily.Monospace,
         fontWeight = FontWeight.SemiBold,
         fontSize = 11.sp,
+        maxLines = maxLines,
+        softWrap = true,
+        overflow = TextOverflow.Ellipsis,
         modifier = modifier
             .background(badgeColor.copy(alpha = bgAlpha), RoundedCornerShape(6.dp))
             .border(BorderStroke(1.dp, badgeColor.copy(alpha = 0.45f)), RoundedCornerShape(6.dp))
             .padding(horizontal = 8.dp, vertical = 4.dp)
     )
+}
+
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
+}
+
+/**
+ * Synchronizes Android system status-bar and navigation-bar icon polarity with the
+ * currently visible surface luminance (`isDarkSurface = false` -> dark status icons on light paper),
+ * preventing low-contrast white-on-white status text across EMUI, One UI, OxygenOS, and Pixel.
+ * Safely no-ops inside headless Compose tests or preview edit mode.
+ */
+@Composable
+fun SyncSystemBarAppearance(isDarkSurface: Boolean) {
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = view.context.findHostActivity()?.window ?: return@SideEffect
+            val controller = WindowCompat.getInsetsController(window, view)
+            controller.isAppearanceLightStatusBars = !isDarkSurface
+            controller.isAppearanceLightNavigationBars = !isDarkSurface
+        }
+    }
 }
 
 @Composable
@@ -339,6 +375,8 @@ fun SelfwareSubstrateTheme(
     val accentColor = Color(HexColor.parseArgb(accentHex, basePalette.accent.toArgb().toLong()))
     val effectivePalette = basePalette.copy(accent = accentColor)
     val onAccent = contrastContentColor(accentColor)
+
+    SyncSystemBarAppearance(isDarkSurface = darkTheme)
 
     val colorScheme = if (darkTheme) {
         darkColorScheme(

@@ -810,7 +810,15 @@ private fun MetricLine(
             color = SelfwareColors.TextSecondary,
             modifier = Modifier.weight(1f)
         )
-        Text(value, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = valueColor)
+        Text(
+            text = value,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 12.sp,
+            color = valueColor,
+            maxLines = 1,
+            softWrap = false
+        )
     }
 }
 

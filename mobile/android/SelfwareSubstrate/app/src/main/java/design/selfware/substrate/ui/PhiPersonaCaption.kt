@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -267,9 +268,10 @@ fun PhiPersonaCaption(
                         horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
                         modifier = Modifier
                             .weight(chipWeight)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(fillColor, RoundedCornerShape(999.dp))
-                            .border(borderStroke, RoundedCornerShape(999.dp))
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(fillColor, RoundedCornerShape(12.dp))
+                            .border(borderStroke, RoundedCornerShape(12.dp))
                             .clickable { onSelectPersona(profile.id) }
                             .padding(horizontal = 6.dp, vertical = 6.dp)
                             .testTag("persona_chip_${profile.id.wireValue}")
@@ -291,7 +293,8 @@ fun PhiPersonaCaption(
                             fontFamily = FontFamily.Monospace,
                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                             fontSize = 10.sp,
-                            maxLines = 1,
+                            maxLines = 2,
+                            softWrap = true,
                             overflow = TextOverflow.Ellipsis
                         )
                     }

@@ -1078,6 +1078,182 @@ char *sw_mobile_rollback_chain_snapshot_json(
     const char *rollback_snapshot_id_utf8
 );
 
+/**
+ * Package a local `WorkspaceScm` workspace into a DLP-scrubbed, `DENIED_PATHS`-excluded,
+ * optionally FIPS 204 `ML-DSA-65` signed `.zip` archive under `<vault_dir>/exports/` (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_package_workspace_zip_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
+ * Safely inspect a `.zip` workspace archive Central Directory WITHOUT extracting
+ * (zip-bomb, traversal, symlink, executable guard + `ML-DSA-65` manifest verification; `0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_inspect_workspace_zip_json(
+    const char *zip_path_utf8
+);
+
+/**
+ * Execute Sovereign VFS safe viewer classification, BM25 + exact-field grounded retrieval,
+ * or post-generation citation/numeric verification (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_vfs_retrieve_and_verify_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
+ * Audit a declarative `MicroAppBundle` or live rendered viewport geometry snapshot against
+ * WCAG 2.1 contrast, Apple HIG (`>= 44pt`), Material 3 (`>= 48dp`), safe areas, non-overlap,
+ * destructive spacing, and text overflow guidelines (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_audit_layout_guidelines_json(
+    const char *request_json_utf8
+);
+
+/**
+ * List all 100 canonical parametric app archetypes (or filter by one of the 10 families when
+ * `family_filter_or_null` is non-NULL) with default OKLCH palettes, semantic slots, honest
+ * device capability bindings, and 4 directly executable 1-click next-step chips (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_list_app_archetypes_json(
+    const char *family_filter_or_null
+);
+
+/**
+ * Instantiate one of the 100 canonical parametric app archetypes with OKLCH WCAG-verified
+ * tokens, honest device-specific capability activation/degradation, Stage 1-3 UI oracle report,
+ * and 4 directly executable 1-click next-step suggestions (`0 B` egress).
+ * `handle` may be NULL for stateless recall or non-NULL to persist into the encrypted vault.
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_recall_app_archetype_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
+ * Apply live `< 2 ms` deterministic semantic UI sculpting (`sculpt_ui_surface`) or direct
+ * 1-click suggestion execution (`suggestion` / `suggestion_index`: 1..=4) with closed-loop
+ * OKLCH WCAG solving, 1-tap Undo history, and 4 fresh contextual next-step chips (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_sculpt_ui_surface_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
+ * Execute a pre-compiled 1-click `OneClickNextStepSuggestion` chip in `< 2 ms` with zero LLM
+ * round-trip, returning the updated bundle, WCAG-verified OKLCH tokens, Stage 1-3 UI oracle
+ * report, and 4 fresh follow-up suggestions (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_apply_one_click_suggestion_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
+ * Run the headless 5-viewport Stage 1-3 UI Validation Oracle (schema/security + all 4 WCAG 2.1
+ * themes + all 5 viewports incl. `fontScale=2.0` & RTL) on a `MicroAppBundle` or `archetype_id`
+ * (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_validate_ui_oracle_json(
+    const char *request_json_utf8
+);
+
+/**
+ * Round-trip, verify, taint-partition, and canonicalize 4-File Sovereign Markdown Context
+ * documents (`INTENT.md`, `CANONICAL.md`, `CONTEXT.md`, `EVOLUTION_LOG.md`) and structured
+ * `CanonicalDataRecord` tables (`MC1`-`MC4`, `0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_markdown_context_roundtrip_json(
+    const char *request_json_utf8
+);
+
+/**
+ * Export a Bubble-Safe sanitized blueprint (DLP/PII-scrubbed `INTENT.md` + bijective zero-egress
+ * `CANONICAL.md` + canonicalized demo seed), strictly stripping `CONTEXT.md`, `records.enc`,
+ * `EVOLUTION_LOG.md`, and untrusted OCR blocks (`MC4`, requires `explicit_user_consent: true`,
+ * `0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_export_sanitized_blueprint_json(
+    const char *request_json_utf8
+);
+
+/**
+ * Return the structured plain-language `SacredSpaceDisclaimerPayload` JSON (`0 B` egress).
+ * Safe to call before `sw_mobile_init` during First Launch welcome onboarding.
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_sacred_space_disclaimer_json(void);
+
+/**
+ * Build a plain-language `PlainLanguagePermissionGuide` JSON for `task_utf8` using the
+ * runtime's effective device capabilities, user toggles, and active `PrivacyMode` (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_permission_guide_json(
+    SwMobileHandle *handle,
+    const char *task_utf8
+);
+
+/**
+ * Return plain-language `PlainLanguagePermissionCard` JSON entries for all 12 peripheral
+ * interfaces on this device under the active `PrivacyMode` (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_permission_cards_json(SwMobileHandle *handle);
+
+/**
+ * Return the runtime's startup `VaultMigrationReport`, live `VaultHealthStatus`, and any
+ * quarantined unreadable store receipts (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_vault_migration_status_json(SwMobileHandle *handle);
+
+/**
+ * Execute one grounded, policy-gated Deep Assistant turn (`AssistantTurnRequest` JSON)
+ * with measured context budgeting, best-intentions alignment, VFS citations, and
+ * encrypted or RAM-only burnable thread state (`0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_assistant_turn_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
+ * List, inspect, create, or delete Deep Assistant threads (`op`: `"list"`, `"get"`,
+ * `"create"`, `"delete"`, `0 B` egress). `Burnable` threads stay strictly in RAM.
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_assistant_thread_json(
+    SwMobileHandle *handle,
+    const char *request_json_utf8
+);
+
+/**
+ * Cryptographically burn and zeroize a Deep Assistant thread (or pass `NULL`/empty
+ * `thread_id_utf8` to zeroize all active ephemeral/burnable threads; `0 B` egress).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_assistant_burn_thread_json(
+    SwMobileHandle *handle,
+    const char *thread_id_utf8
+);
+
 #ifdef __cplusplus
 }
 #endif

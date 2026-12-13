@@ -12,8 +12,11 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -209,6 +212,7 @@ fun CustomizeAppSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .safeDrawingPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -241,7 +245,10 @@ fun CustomizeAppSheet(
                         color = SelfwareColors.StatusVerified
                     )
                 }
-                IconButton(onClick = onClose) {
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                ) {
                     Icon(Icons.Default.Close, contentDescription = "Close Customize Sheet")
                 }
             }
@@ -574,11 +581,18 @@ fun CustomizeAppSheet(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .testTag("customize_apply_button")
             ) {
                 Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Apply Directly (<2ms)", fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = "Apply Directly (<2ms)",
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    softWrap = true,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             if (bundle.canRollback) {
@@ -592,6 +606,7 @@ fun CustomizeAppSheet(
                     border = BorderStroke(1.dp, previewAccent.copy(alpha = 0.6f)),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 48.dp)
                         .testTag("customize_rollback_button")
                 ) {
                     Icon(
@@ -601,7 +616,13 @@ fun CustomizeAppSheet(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text("Undo / Rollback to v$prevVer", color = previewAccent)
+                    Text(
+                        text = "Undo / Rollback to v$prevVer",
+                        color = previewAccent,
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }

@@ -762,7 +762,7 @@ public enum IosDeviceFeatureBadge: String, CaseIterable, Codable, Identifiable, 
         case .appleVisionOcr: return "doc.text.viewfinder"
         case .barometer: return "barometer"
         case .applePencil: return "applepencil.tip"
-        case .secureEnclave: return "lock.hardware.fill"
+        case .secureEnclave: return "lock.shield.fill"
         }
     }
 }
@@ -787,18 +787,10 @@ public enum IosDeviceHardwareTier: String, CaseIterable, Codable, Identifiable, 
         }
     }
 
-    /// Detects the honest runtime tier on the current host (defaults cleanly to `.simulator` on macOS SPM / Simulator).
+    /// Detects the honest runtime tier via real `sysctlbyname("hw.machine")` (`DeviceHardwareIdentity.current`).
+    /// Never assumes `"iPhone Pro"` or `"iPad Pro"` from `UIDevice.userInterfaceIdiom`.
     public static var currentRuntimeTier: IosDeviceHardwareTier {
-        #if targetEnvironment(simulator) || os(macOS)
-        return .simulator
-        #elseif os(iOS) && canImport(UIKit)
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            return .ipadProPencil
-        }
-        return .iphonePro
-        #else
-        return .simulator
-        #endif
+        DeviceHardwareIdentity.current.hardwareTier
     }
 }
 
@@ -1057,6 +1049,7 @@ public struct JepaNextStepChip: Identifiable, Equatable, Hashable, Sendable {
         for archetype: ArchetypeQuickPreview,
         selectedSlot: SemanticObjectSlot,
         deviceTier: IosDeviceHardwareTier,
+        deviceDisplayName: String? = nil,
         currentPalette: PaletteGenomeOption = .calmTimeline,
         highContrastAaa: Bool = false,
         appliedSuggestionKeys: Set<String> = [],
@@ -1119,11 +1112,12 @@ public struct JepaNextStepChip: Identifiable, Equatable, Hashable, Sendable {
             return !appliedSuggestionKeys.contains(key) && !boundFeatures.contains(feature)
         } ?? deviceOrder[0]
         let featureEval = IosDeviceCapabilityGate.evaluate(feature: chosenFeature, for: deviceTier)
+        let resolvedDeviceLabel = deviceDisplayName ?? deviceTier.displayName
         let deviceTitle = featureEval.isHardwareVerified
             ? "Bind \(chosenFeature.title)"
             : "Local \(chosenFeature.title) Mode"
         let deviceSubtitle = featureEval.isHardwareVerified
-            ? "\(featureEval.statusLabel) · \(deviceTier.displayName)"
+            ? "\(featureEval.statusLabel) · \(resolvedDeviceLabel)"
             : "Fallback: \(featureEval.statusLabel)"
 
         // 4. Share / PQ Lock progression
@@ -1266,11 +1260,13 @@ public struct LiveUiSculptorState: Equatable, Sendable {
     public private(set) var current: StudioSculptSnapshot
     public private(set) var undoStack: [StudioSculptSnapshot]
     public let deviceTier: IosDeviceHardwareTier
+    public let hardwareIdentity: DeviceHardwareIdentity
 
     public init(
         archetypeId: String = "tiimo_visual_timeline",
         selectedSlot: SemanticObjectSlot = .heroKpi,
-        deviceTier: IosDeviceHardwareTier = .currentRuntimeTier
+        deviceTier: IosDeviceHardwareTier? = nil,
+        hardwareIdentity: DeviceHardwareIdentity? = nil
     ) {
         let archetype = ArchetypeQuickPreview.archetype(id: archetypeId) ?? ArchetypeQuickPreview.catalog100[0]
         self.current = StudioSculptSnapshot(
@@ -1284,7 +1280,22 @@ public struct LiveUiSculptorState: Equatable, Sendable {
             lastActionSummary: "Loaded \(archetype.referenceIconName)"
         )
         self.undoStack = []
-        self.deviceTier = deviceTier
+        if let explicitIdentity = hardwareIdentity {
+            self.hardwareIdentity = explicitIdentity
+            self.deviceTier = deviceTier ?? explicitIdentity.hardwareTier
+        } else if let explicitTier = deviceTier {
+            self.hardwareIdentity = DeviceHardwareIdentity.synthetic(for: explicitTier)
+            self.deviceTier = explicitTier
+        } else {
+            let liveIdentity = DeviceHardwareIdentity.current
+            self.hardwareIdentity = liveIdentity
+            self.deviceTier = liveIdentity.hardwareTier
+        }
+    }
+
+    /// Honest hardware marketing name derived from `sysctlbyname("hw.machine")` (never guesses `"Pro"`).
+    public var deviceDisplayName: String {
+        hardwareIdentity.marketingName
     }
 
     public var activeArchetype: ArchetypeQuickPreview {
@@ -1327,6 +1338,7 @@ public struct LiveUiSculptorState: Equatable, Sendable {
             for: activeArchetype,
             selectedSlot: current.selectedSlot,
             deviceTier: deviceTier,
+            deviceDisplayName: deviceDisplayName,
             currentPalette: effectivePalette,
             highContrastAaa: current.highContrastAaa,
             appliedSuggestionKeys: current.appliedSuggestionKeys,
@@ -1574,19 +1586,150 @@ public struct LiveUiSculptorState: Equatable, Sendable {
     }
 }
 
-// MARK: - 7. Native SwiftUI 120 Hz Live UI Sculptor Canvas View
+// MARK: - 7. Responsive 2-Column Bento Layout (>= 700pt iPad) & Chrome Budget Metrics
+
+/// Responsive SwiftUI `Layout` for the Live UI Sculptor canvas (zero `GeometryReader` height collapse):
+/// - Wide viewports (`>= 700pt`, non-accessibility Dynamic Type): 2-column balanced Bento masonry.
+/// - Compact viewports (`375pt` iPhone X / SE) or AX4/AX5 Dynamic Type: edge-to-edge 1-column stack.
+public struct SculptorBentoGridLayout: Layout {
+    public let wideThreshold: CGFloat
+    public let horizontalPadding: CGFloat
+    public let columnSpacing: CGFloat
+    public let rowSpacing: CGFloat
+    public let forceSingleColumn: Bool
+
+    public init(
+        wideThreshold: CGFloat = 700,
+        horizontalPadding: CGFloat = 16,
+        columnSpacing: CGFloat = 12,
+        rowSpacing: CGFloat = 12,
+        forceSingleColumn: Bool = false
+    ) {
+        self.wideThreshold = wideThreshold
+        self.horizontalPadding = horizontalPadding
+        self.columnSpacing = columnSpacing
+        self.rowSpacing = rowSpacing
+        self.forceSingleColumn = forceSingleColumn
+    }
+
+    public func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        let totalWidth = max(240, proposal.width ?? 375)
+        let innerWidth = max(200, totalWidth - horizontalPadding * 2)
+        guard !subviews.isEmpty else {
+            return CGSize(width: totalWidth, height: 0)
+        }
+
+        let useTwoColumns = !forceSingleColumn && totalWidth >= wideThreshold && subviews.count >= 2
+        if useTwoColumns {
+            let colWidth = floor((innerWidth - columnSpacing) / 2.0)
+            var colHeights: [CGFloat] = [0, 0]
+            var colCounts: [Int] = [0, 0]
+            for subview in subviews {
+                let col = colHeights[0] <= colHeights[1] ? 0 : 1
+                let size = subview.sizeThatFits(ProposedViewSize(width: colWidth, height: nil))
+                if colCounts[col] > 0 {
+                    colHeights[col] += rowSpacing
+                }
+                colHeights[col] += size.height.isFinite ? size.height : 0
+                colCounts[col] += 1
+            }
+            return CGSize(width: totalWidth, height: max(colHeights[0], colHeights[1]))
+        } else {
+            var y: CGFloat = 0
+            for (idx, subview) in subviews.enumerated() {
+                let size = subview.sizeThatFits(ProposedViewSize(width: innerWidth, height: nil))
+                if idx > 0 { y += rowSpacing }
+                y += size.height.isFinite ? size.height : 0
+            }
+            return CGSize(width: totalWidth, height: y)
+        }
+    }
+
+    public func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        let totalWidth = bounds.width > 0 ? bounds.width : max(240, proposal.width ?? 375)
+        let innerWidth = max(200, totalWidth - horizontalPadding * 2)
+        guard !subviews.isEmpty else { return }
+
+        let useTwoColumns = !forceSingleColumn && totalWidth >= wideThreshold && subviews.count >= 2
+        if useTwoColumns {
+            let colWidth = floor((innerWidth - columnSpacing) / 2.0)
+            var colHeights: [CGFloat] = [0, 0]
+            var colCounts: [Int] = [0, 0]
+            for subview in subviews {
+                let col = colHeights[0] <= colHeights[1] ? 0 : 1
+                let size = subview.sizeThatFits(ProposedViewSize(width: colWidth, height: nil))
+                if colCounts[col] > 0 {
+                    colHeights[col] += rowSpacing
+                }
+                let x = bounds.minX + horizontalPadding + CGFloat(col) * (colWidth + columnSpacing)
+                let y = bounds.minY + colHeights[col]
+                subview.place(
+                    at: CGPoint(x: x, y: y),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: colWidth, height: size.height)
+                )
+                colHeights[col] += size.height.isFinite ? size.height : 0
+                colCounts[col] += 1
+            }
+        } else {
+            var y = bounds.minY
+            for (idx, subview) in subviews.enumerated() {
+                let size = subview.sizeThatFits(ProposedViewSize(width: innerWidth, height: nil))
+                if idx > 0 { y += rowSpacing }
+                subview.place(
+                    at: CGPoint(x: bounds.minX + horizontalPadding, y: y),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: innerWidth, height: size.height)
+                )
+                y += size.height.isFinite ? size.height : 0
+            }
+        }
+    }
+}
+
+/// Deterministic vertical pixel-budget helper verifying that collapsed Thumb Capsule mode
+/// dedicates `> 92%` of compact iPhone X (`375x812pt`) vertical pixels to the sculpted app canvas.
+public enum LiveUiSculptorChromeMetrics {
+    /// Compact floating bottom Thumb Capsule height (Apple HIG `>= 44pt` hit target + subtle 4pt cushion).
+    public static let collapsedThumbCapsuleHeight: CGFloat = 48.0
+    /// Total bottom chrome footprint in collapsed mode including breathing inset.
+    public static let collapsedBottomChromeFootprint: CGFloat = 56.0
+
+    public static func canvasVerticalShare(
+        viewportHeight: CGFloat,
+        chromeHeight: CGFloat = collapsedBottomChromeFootprint
+    ) -> Double {
+        guard viewportHeight > 0 else { return 0.0 }
+        let canvasHeight = max(0, viewportHeight - max(0, chromeHeight))
+        return Double(canvasHeight / viewportHeight)
+    }
+}
+
+// MARK: - 8. Native SwiftUI 120 Hz Live UI Sculptor Canvas View
 
 /// Native iOS / macOS SwiftUI 100-App Voice Studio Canvas:
 /// - Tap-to-Sculpt semantic cards with animated focus ring emitting compact `sel=<slot>` wire context.
-/// - Honest iOS device capability badge strip (zero fake green across iPhone Pro / SE / iPad 9th / Simulator).
-/// - 4-Chip orthogonal JEPA next-step rail numbered `1`–`4` for tap or voice selection.
-/// - Compact bottom Live Tuner Strip (10 palettes, Warmer/Cooler/AAA contrast, 8 font genomes, S/M/L density, 1-tap Undo `vN -> vN-1`).
-/// - 100% Apple HIG compliant on `375pt` compact width and `AX4` Dynamic Type (`>= 44pt` hit targets, `0` clipping).
+/// - Collapsible floating bottom Thumb Capsule (`isChromeCollapsed`) freeing `> 92%` of compact iPhone screens.
+/// - Responsive 2-column Bento grid on `>= 700pt` iPads (zero narrow-column waste).
+/// - Top status-bar scroll scrim preventing scrolled cards from colliding transparently with the status bar.
+/// - Real `sysctlbyname("hw.machine")` hardware identity (`DeviceHardwareIdentity`) & honest capability gating.
+/// - 100% Apple HIG compliant on `375pt`, `760pt`/`1024pt` iPad Bento, `AX4` Dynamic Type, and `RTL`.
 public struct LiveUiSculptorCanvasView: View {
     @State private var state: LiveUiSculptorState
+    @State private var isChromeCollapsed: Bool
     public let scrollable: Bool
     public let onWireContextChanged: ((SelectedObjectWireContext) -> Void)?
     public let onJepaChipTriggered: ((JepaNextStepChip) -> Void)?
+    public let onClose: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -1595,13 +1738,17 @@ public struct LiveUiSculptorCanvasView: View {
     public init(
         initialState: LiveUiSculptorState = LiveUiSculptorState(),
         scrollable: Bool = true,
+        initialChromeCollapsed: Bool = false,
         onWireContextChanged: ((SelectedObjectWireContext) -> Void)? = nil,
-        onJepaChipTriggered: ((JepaNextStepChip) -> Void)? = nil
+        onJepaChipTriggered: ((JepaNextStepChip) -> Void)? = nil,
+        onClose: (() -> Void)? = nil
     ) {
         self._state = State(initialValue: initialState)
+        self._isChromeCollapsed = State(initialValue: initialChromeCollapsed)
         self.scrollable = scrollable
         self.onWireContextChanged = onWireContextChanged
         self.onJepaChipTriggered = onJepaChipTriggered
+        self.onClose = onClose
     }
 
     private var tokens: PaletteGenomeTokens {
@@ -1618,11 +1765,25 @@ public struct LiveUiSculptorCanvasView: View {
                 ScrollView {
                     studioStack
                 }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    sculptorThumbCapsule
+                        .padding(.horizontal, 12)
+                        .padding(.top, 4)
+                        .padding(.bottom, 6)
+                }
             } else {
-                studioStack
+                VStack(alignment: .leading, spacing: 0) {
+                    studioStack
+                    sculptorThumbCapsule
+                        .padding(.horizontal, isChromeCollapsed ? 12 : 16)
+                        .padding(.bottom, isChromeCollapsed ? 8 : 14)
+                }
             }
         }
         .background(tokens.canvasHex.swiftUIColor.ignoresSafeArea())
+        .overlay(alignment: .top) {
+            TopStatusBarScrollScrim(backgroundColor: tokens.canvasHex.swiftUIColor)
+        }
         .environment(\.colorScheme, tokens.isDark ? .dark : .light)
         .accessibilityIdentifier("live_ui_sculptor_canvas")
         .onChangeCompat(of: state.wireContext) { newWire in
@@ -1631,17 +1792,160 @@ public struct LiveUiSculptorCanvasView: View {
     }
 
     private var studioStack: some View {
-        VStack(alignment: .leading, spacing: state.current.density.sectionSpacing + 4) {
-            studioHeader
-            jepaNextStepRail
-            archetypeQuickSwitcher
-            semanticCanvasSection
-            deviceCapabilityStrip
-            liveTunerStrip
+        let horizontalPad: CGFloat = isChromeCollapsed ? 12 : 16
+        return VStack(alignment: .leading, spacing: isChromeCollapsed ? state.current.density.sectionSpacing : (state.current.density.sectionSpacing + 4)) {
+            if !isChromeCollapsed {
+                studioHeader
+                    .padding(.horizontal, horizontalPad)
+
+                SculptorBentoGridLayout(
+                    wideThreshold: 700,
+                    horizontalPadding: horizontalPad,
+                    columnSpacing: 12,
+                    rowSpacing: 12,
+                    forceSingleColumn: dynamicTypeSize.isAccessibilitySize
+                ) {
+                    jepaNextStepRail
+                    archetypeQuickSwitcher
+                }
+            }
+
+            semanticCanvasSection(horizontalPadding: horizontalPad)
+
+            if !isChromeCollapsed {
+                SculptorBentoGridLayout(
+                    wideThreshold: 700,
+                    horizontalPadding: horizontalPad,
+                    columnSpacing: 12,
+                    rowSpacing: 12,
+                    forceSingleColumn: dynamicTypeSize.isAccessibilitySize
+                ) {
+                    deviceCapabilityStrip
+                    liveTunerStrip
+                }
+            }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 16)
+        .padding(.top, isChromeCollapsed ? 10 : 18)
+        .padding(.bottom, isChromeCollapsed ? 8 : 16)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - Collapsible Floating Bottom Thumb Capsule (Frees >92% of Compact Screen)
+
+    private var sculptorThumbCapsule: some View {
+        let capsuleRadius: CGFloat = dynamicTypeSize.isAccessibilitySize ? 18 : 24
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                thumbCapsuleStatusCluster
+                Spacer(minLength: 4)
+                thumbCapsuleControlsRow
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                thumbCapsuleStatusCluster
+                thumbCapsuleControlsRow
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, minHeight: LiveUiSculptorChromeMetrics.collapsedThumbCapsuleHeight, alignment: .leading)
+        .background(tokens.panelHex.swiftUIColor.opacity(0.96))
+        .overlay(
+            RoundedRectangle(cornerRadius: capsuleRadius, style: .continuous)
+                .strokeBorder(tokens.hairlineHex.swiftUIColor, lineWidth: 1.2)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: capsuleRadius, style: .continuous))
+        .shadow(color: Color.black.opacity(tokens.isDark ? 0.35 : 0.10), radius: 8, y: 2)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sculptor_thumb_capsule")
+    }
+
+    private var thumbCapsuleStatusCluster: some View {
+        HStack(spacing: 7) {
+            Circle()
+                .fill(SelfwarePalette.statusVerified)
+                .frame(width: 8, height: 8)
+                .accessibilityHidden(true)
+
+            Text(activeArchetype.referenceIconName)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(tokens.textPrimaryHex.swiftUIColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+
+            Text(SelfwareBiDi.isolateLtr(state.wireContext.compactSelectionTag))
+                .font(.caption2.monospaced().weight(.semibold))
+                .foregroundStyle(tokens.accentInkHex.swiftUIColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+    }
+
+    private var thumbCapsuleControlsRow: some View {
+        HStack(spacing: 6) {
+            if isChromeCollapsed && state.canUndo {
+                Button {
+                    performTapHaptic()
+                    withStudioAnimation {
+                        _ = state.undo()
+                    }
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(tokens.textPrimaryHex.swiftUIColor)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(tokens.panelAltHex.swiftUIColor)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .reportHigTouchTarget(id: "sculptor_thumb_undo_btn")
+                .accessibilityIdentifier("sculptor_thumb_undo_btn")
+                .accessibilityLabel("Undo \(state.undoButtonLabel)")
+            }
+
+            Button {
+                performTapHaptic()
+                withStudioAnimation {
+                    isChromeCollapsed.toggle()
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: isChromeCollapsed ? "slider.horizontal.3" : "arrow.up.left.and.arrow.down.right")
+                        .font(.caption.weight(.bold))
+                        .accessibilityHidden(true)
+                    Text(isChromeCollapsed ? "Controls" : "Full Pixel")
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+                .foregroundStyle(tokens.onAccentHex.swiftUIColor)
+                .padding(.horizontal, 12)
+                .frame(minWidth: 44, minHeight: 44)
+                .background(tokens.accentHex.swiftUIColor)
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .reportHigTouchTarget(id: "sculptor_thumb_chrome_toggle")
+            .accessibilityIdentifier("sculptor_thumb_chrome_toggle")
+            .accessibilityLabel(isChromeCollapsed ? "Expand Studio Controls" : "Collapse Chrome to Full Pixel Canvas")
+
+            if let onClose {
+                Button {
+                    performTapHaptic()
+                    onClose()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(tokens.textPrimaryHex.swiftUIColor)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(tokens.panelAltHex.swiftUIColor)
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .reportHigTouchTarget(id: "sculptor_close_btn")
+                .accessibilityIdentifier("sculptor_close_btn")
+                .accessibilityLabel("Close Live UI Sculptor")
+            }
+        }
     }
 
     // MARK: - Studio Header (Adaptive ViewThatFits for 375pt + AX4)
@@ -1663,8 +1967,10 @@ public struct LiveUiSculptorCanvasView: View {
             V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                 HonestStatusBadge("100 ARCHETYPES · 10 FAMILIES", level: .info)
                     .accessibilityIdentifier("sculptor_catalog_badge")
-                HonestStatusBadge("0 B CLOUD", level: .verified)
+                HonestStatusBadge("0\u{00A0}B CLOUD", level: .verified)
                     .accessibilityIdentifier("sculptor_egress_badge")
+                HonestStatusBadge(state.deviceDisplayName.uppercased(), level: .info)
+                    .accessibilityIdentifier("sculptor_device_identity_badge")
                 if state.current.highContrastAaa {
                     HonestStatusBadge("WCAG AAA >= 7:1", level: .verified)
                         .accessibilityIdentifier("sculptor_aaa_badge")
@@ -1674,7 +1980,7 @@ public struct LiveUiSculptorCanvasView: View {
                         .accessibilityIdentifier("sculptor_added_objects_badge")
                 }
                 if let receipt = state.current.exportReceiptLabel {
-                    HonestStatusBadge(receipt, level: .verified)
+                    HonestStatusBadge(DeviceHardwareIdentity.withNonBreakingZeroBytes(receipt), level: .verified)
                         .accessibilityIdentifier("sculptor_export_receipt_badge")
                 }
             }
@@ -1768,133 +2074,146 @@ public struct LiveUiSculptorCanvasView: View {
         }
     }
 
-    // MARK: - Tap-to-Sculpt Semantic Canvas Cards
+    // MARK: - Tap-to-Sculpt Semantic Canvas Cards (2-Col Bento on >= 700pt iPad)
 
-    private var semanticCanvasSection: some View {
+    private func semanticCanvasSection(horizontalPadding: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: state.current.density.sectionSpacing) {
-            Text("TAP ANY OBJECT TO SCULPT (\(SelfwareBiDi.isolateLtr(state.wireContext.compactSelectionTag)))")
-                .font(.caption2.monospaced().weight(.bold))
-                .foregroundStyle(tokens.textSecondaryHex.swiftUIColor)
-                .fixedSize(horizontal: false, vertical: true)
-
-            semanticSlotCard(slot: .heroKpi) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(activeArchetype.heroMetricLabel)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(tokens.textSecondaryHex.swiftUIColor)
-                    Text(SelfwareBiDi.isolateTechnicalTokens(in: activeArchetype.heroMetricValue))
-                        .font(state.current.fontPair.metricFont())
-                        .foregroundStyle(tokens.textPrimaryHex.swiftUIColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+            if !isChromeCollapsed {
+                Text("TAP ANY OBJECT TO SCULPT (\(SelfwareBiDi.isolateLtr(state.wireContext.compactSelectionTag)))")
+                    .font(.caption2.monospaced().weight(.bold))
+                    .foregroundStyle(tokens.textSecondaryHex.swiftUIColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, horizontalPadding)
             }
 
-            semanticSlotCard(slot: .primaryChart) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(SelfwareBiDi.isolateTechnicalTokens(in: activeArchetype.chartSummary))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(tokens.textSecondaryHex.swiftUIColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack(alignment: .bottom, spacing: 6) {
-                        ForEach([0.42, 0.65, 0.54, 0.82, 0.71, 0.94, 0.87], id: \.self) { ratio in
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(tokens.accentHex.swiftUIColor)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: max(12, CGFloat(ratio) * 34))
+            SculptorBentoGridLayout(
+                wideThreshold: 700,
+                horizontalPadding: horizontalPadding,
+                columnSpacing: 12,
+                rowSpacing: state.current.density.sectionSpacing,
+                forceSingleColumn: dynamicTypeSize.isAccessibilitySize
+            ) {
+                semanticSlotCard(slot: .heroKpi) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(activeArchetype.heroMetricLabel)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(tokens.textSecondaryHex.swiftUIColor)
+                        Text(SelfwareBiDi.isolateTechnicalTokens(in: DeviceHardwareIdentity.withNonBreakingZeroBytes(activeArchetype.heroMetricValue)))
+                            .font(state.current.fontPair.metricFont())
+                            .foregroundStyle(tokens.textPrimaryHex.swiftUIColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                semanticSlotCard(slot: .primaryChart) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(SelfwareBiDi.isolateTechnicalTokens(in: DeviceHardwareIdentity.withNonBreakingZeroBytes(activeArchetype.chartSummary)))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(tokens.textSecondaryHex.swiftUIColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(alignment: .bottom, spacing: 6) {
+                            ForEach([0.42, 0.65, 0.54, 0.82, 0.71, 0.94, 0.87], id: \.self) { ratio in
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(tokens.accentHex.swiftUIColor)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: max(12, CGFloat(ratio) * 34))
+                            }
+                        }
+                        .frame(height: 36)
+                        .accessibilityHidden(true)
+                    }
+                }
+
+                semanticSlotCard(slot: .filterBar) {
+                    V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                        ForEach(["Today", "7D", "Verified", activeArchetype.family.displayName], id: \.self) { chip in
+                            Text(chip)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(tokens.accentInkHex.swiftUIColor)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(tokens.panelAltHex.swiftUIColor)
+                                .clipShape(Capsule())
                         }
                     }
-                    .frame(height: 36)
-                    .accessibilityHidden(true)
                 }
-            }
 
-            semanticSlotCard(slot: .filterBar) {
-                V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                    ForEach(["Today", "7D", "Verified", activeArchetype.family.displayName], id: \.self) { chip in
-                        Text(chip)
-                            .font(.caption2.weight(.semibold))
+                semanticSlotCard(slot: .quickAdd) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.title3)
                             .foregroundStyle(tokens.accentInkHex.swiftUIColor)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(tokens.panelAltHex.swiftUIColor)
-                            .clipShape(Capsule())
+                            .accessibilityHidden(true)
+                        Text(activeArchetype.quickAddLabel)
+                            .font(state.current.fontPair.bodyFont().weight(.semibold))
+                            .foregroundStyle(tokens.textPrimaryHex.swiftUIColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
                     }
                 }
-            }
 
-            semanticSlotCard(slot: .quickAdd) {
-                HStack(spacing: 8) {
-                    Image(systemName: "plus.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(tokens.accentInkHex.swiftUIColor)
-                        .accessibilityHidden(true)
-                    Text(activeArchetype.quickAddLabel)
-                        .font(state.current.fontPair.bodyFont().weight(.semibold))
-                        .foregroundStyle(tokens.textPrimaryHex.swiftUIColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                }
-            }
-
-            semanticSlotCard(slot: .mainList) {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(activeArchetype.sampleItems.enumerated()), id: \.offset) { idx, row in
-                        HStack(alignment: .top, spacing: 8) {
-                            Text("\(idx + 1).")
-                                .font(.caption.monospaced().weight(.bold))
-                                .foregroundStyle(tokens.accentInkHex.swiftUIColor)
-                            Text(row)
-                                .font(state.current.fontPair.bodyFont())
-                                .foregroundStyle(tokens.textPrimaryHex.swiftUIColor)
-                                .fixedSize(horizontal: false, vertical: true)
+                semanticSlotCard(slot: .mainList) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(activeArchetype.sampleItems.enumerated()), id: \.offset) { idx, row in
+                            HStack(alignment: .top, spacing: 8) {
+                                Text("\(idx + 1).")
+                                    .font(.caption.monospaced().weight(.bold))
+                                    .foregroundStyle(tokens.accentInkHex.swiftUIColor)
+                                Text(row)
+                                    .font(state.current.fontPair.bodyFont())
+                                    .foregroundStyle(tokens.textPrimaryHex.swiftUIColor)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
-                    }
-                    if !state.current.addedObjects.isEmpty {
-                        ForEach(Array(state.current.addedObjects.enumerated()), id: \.offset) { idx, added in
-                            Text("+ [\(idx + 1)] \(added) · Added locally")
-                                .font(.caption.monospaced().weight(.semibold))
-                                .foregroundStyle(tokens.accentInkHex.swiftUIColor)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .accessibilityIdentifier("sculptor_added_object_\(idx)")
+                        if !state.current.addedObjects.isEmpty {
+                            ForEach(Array(state.current.addedObjects.enumerated()), id: \.offset) { idx, added in
+                                Text("+ [\(idx + 1)] \(added) · Added locally")
+                                    .font(.caption.monospaced().weight(.semibold))
+                                    .foregroundStyle(tokens.accentInkHex.swiftUIColor)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityIdentifier("sculptor_added_object_\(idx)")
+                            }
                         }
                     }
                 }
-            }
 
-            semanticSlotCard(slot: .deviceHud) {
-                let eval = IosDeviceCapabilityGate.evaluate(
-                    feature: activeArchetype.highlightedBadge,
-                    for: state.deviceTier
-                )
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("\(eval.feature.title) · \(eval.tier.displayName)")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(tokens.textPrimaryHex.swiftUIColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text("\(eval.statusLabel) — \(eval.fallbackDetail)")
-                        .font(.caption)
-                        .foregroundStyle(tokens.textSecondaryHex.swiftUIColor)
-                        .fixedSize(horizontal: false, vertical: true)
+                semanticSlotCard(slot: .deviceHud) {
+                    let eval = IosDeviceCapabilityGate.evaluate(
+                        feature: activeArchetype.highlightedBadge,
+                        for: state.deviceTier
+                    )
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(eval.feature.title) · \(state.deviceDisplayName)")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(tokens.textPrimaryHex.swiftUIColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("\(eval.statusLabel) — \(DeviceHardwareIdentity.withNonBreakingZeroBytes(eval.fallbackDetail))")
+                            .font(.caption)
+                            .foregroundStyle(tokens.textSecondaryHex.swiftUIColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-            }
 
-            semanticSlotCard(slot: .bottomCta) {
-                HStack(spacing: 8) {
-                    Image(systemName: "bolt.fill")
-                        .foregroundStyle(tokens.onAccentHex.swiftUIColor)
-                        .accessibilityHidden(true)
-                    Text(activeArchetype.bottomCtaLabel)
-                        .font(state.current.fontPair.bodyFont().weight(.bold))
-                        .foregroundStyle(tokens.onAccentHex.swiftUIColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
+                semanticSlotCard(slot: .bottomCta) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "bolt.fill")
+                            .foregroundStyle(tokens.onAccentHex.swiftUIColor)
+                            .accessibilityHidden(true)
+                        Text(activeArchetype.bottomCtaLabel)
+                            .font(state.current.fontPair.bodyFont().weight(.bold))
+                            .foregroundStyle(tokens.onAccentHex.swiftUIColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(tokens.accentHex.swiftUIColor)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(tokens.accentHex.swiftUIColor)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sculptor_semantic_canvas_section")
     }
 
     private func semanticSlotCard<Content: View>(
@@ -1980,7 +2299,7 @@ public struct LiveUiSculptorCanvasView: View {
 
     private var deviceCapabilityStrip: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("DEVICE CAPABILITIES · \(state.deviceTier.displayName.uppercased())")
+            Text("DEVICE CAPABILITIES · \(state.deviceDisplayName.uppercased())")
                 .font(.caption2.monospaced().weight(.bold))
                 .foregroundStyle(tokens.textSecondaryHex.swiftUIColor)
                 .fixedSize(horizontal: false, vertical: true)
@@ -2076,7 +2395,7 @@ public struct LiveUiSculptorCanvasView: View {
                                         .foregroundStyle(tokens.textPrimaryHex.swiftUIColor)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
-                                Text(SelfwareBiDi.isolateTechnicalTokens(in: chip.impactSubtitle))
+                                Text(SelfwareBiDi.isolateTechnicalTokens(in: DeviceHardwareIdentity.withNonBreakingZeroBytes(chip.impactSubtitle)))
                                     .font(.caption2.weight(.medium))
                                     .foregroundStyle(tokens.textSecondaryHex.swiftUIColor)
                                     .fixedSize(horizontal: false, vertical: true)

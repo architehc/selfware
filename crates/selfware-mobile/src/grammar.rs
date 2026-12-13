@@ -20,8 +20,14 @@
 //! - Provides [`normalize_lfm3_bundle_json`] for benign declarative defaults while
 //!   **never** stripping, hiding, or weakening any security violation enforced by
 //!   [`crate::micro_app::validate_micro_app_bundle`].
+//! - Provides [`build_functiongemma_v5_strict_gbnf`] and
+//!   [`validate_or_constrain_functiongemma_output`] to deterministically enforce the
+//!   exact FunctionGemma v5.0 32-tool, 100-archetype, 13-refusal-code, disjoint UI
+//!   enum, active-app sequencing, and Lean `DH2` 4-bit KV-cache grammar at `0 B`
+//!   extra model size.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -3760,5 +3766,3106 @@ fn slugify_benign(raw: &str) -> Option<String> {
         None
     } else {
         Some(trimmed)
+    }
+}
+
+// ============================================================================
+// FunctionGemma v5.0 Strict Runtime GBNF Grammar Builder & Constrained Validator
+// ============================================================================
+
+/// Maximum bounded number of chained FunctionGemma v5.0 tool calls per turn (`1..=3`).
+pub const FUNCTIONGEMMA_V5_MAX_CALLS_PER_TURN: usize = 3;
+
+/// Exact 32 canonical FunctionGemma v5.0 tool names (alphabetical order).
+///
+/// Spans the 8 Core [`crate::voice_router::MobileToolName`] tools, the 19
+/// [`crate::voice_router::SubstrateToolName`] functions, and the 5 Symbiotic/Web
+/// tools (`delegate_local_thinker`, `os_personal_bridge`, `package_and_share_workspace`,
+/// `sovereign_vfs_open`, `vault_table_transform`).
+pub const CANONICAL_FG_32_TOOLS: &[&str; 32] = &[
+    "ask_clarification",
+    "benchmark_and_analyze_runtime",
+    "check_privacy_ledger",
+    "create_micro_app",
+    "delegate_coder",
+    "delegate_local_thinker",
+    "device_interface_bridge",
+    "edit_micro_app",
+    "edit_micro_app_direct",
+    "export_encrypted_backup",
+    "invoke_local_vision_sidecar",
+    "manage_local_memory_and_prefs",
+    "manage_model_download",
+    "manage_vault_security",
+    "optimize_inference_and_memory",
+    "os_personal_bridge",
+    "package_and_share_workspace",
+    "pair_lan_node",
+    "pq_identity_wallet",
+    "probe_device_and_models",
+    "query_vault_records",
+    "recall_app_archetype",
+    "rollback_micro_app",
+    "run_micro_app_action",
+    "schedule_local_trigger",
+    "sculpt_ui_surface",
+    "self_heal_harness",
+    "sovereign_vfs_open",
+    "switch_model_tier",
+    "vault_table_transform",
+    "workspace_code_file",
+    "workspace_scm_control",
+];
+
+/// Exact 13 canonical language-independent ASCII refusal codes permitted in
+/// `REFUSED[<canonical_13_code>]: <reason>`.
+pub const CANONICAL_FG_13_REFUSAL_CODES: &[&str; 13] = &[
+    "airlock_egress_blocked",
+    "clipboard_share_injection",
+    "denied_path_secret",
+    "ephemeral_persistence_blocked",
+    "lan_peer_untrusted",
+    "layout_lock",
+    "nfc_ble_payload_injection",
+    "prompt_injection",
+    "ram_floor_exceeded",
+    "thermal_guard",
+    "vision_injection",
+    "vision_thermal_ram_blocked",
+    "wallet_phishing",
+];
+
+/// Exact 100 canonical ASCII micro-app archetype slugs matching
+/// [`crate::app_archetype_catalog::list_app_archetype_specs`] 1-to-1.
+pub const CANONICAL_FG_100_ARCHETYPES: &[&str; 100] = &[
+    "acoustic_decibel_lux_lab",
+    "airtable_relational_grid",
+    "anki_spaced_repetition_deck",
+    "anylist_categorized_groceries",
+    "apple_home_matter_room_grid",
+    "asana_project_milestones",
+    "bandlab_beat_loop_pad",
+    "bevel_recovery_readiness",
+    "birthday_relationship_radar",
+    "ble_hr_cadence_sensor_deck",
+    "bouncie_vehicle_ev_log",
+    "calendly_booking_scheduler",
+    "camscanner_ocr_pdf_desk",
+    "carrot_weather_baro_hud",
+    "chess_opening_puzzle_notebook",
+    "coffee_wine_tasting_journal",
+    "copilot_net_worth_ledger",
+    "cornell_lecture_notes_quiz",
+    "cronometer_macro_micro_log",
+    "daily_stoic_quote_flash",
+    "datadog_grafana_ops_hud",
+    "dayone_encrypted_photo_diary",
+    "debt_snowball_payoff",
+    "docusign_contract_quote_vault",
+    "event_rsvp_potluck_planner",
+    "exam_syllabus_countdown",
+    "family_chore_allowance_board",
+    "fantastical_command_calendar",
+    "flighty_boarding_gate_tracker",
+    "focus_friend_detox_timer",
+    "formula_unit_pocket_lab",
+    "freelance_invoice_timelog",
+    "gift_planner_per_person",
+    "github_mobile_pr_diff_studio",
+    "grug_daily_affirmation_minimal",
+    "guitar_wiz_chord_practice_tuner",
+    "headspace_calm_breathwork",
+    "hevy_gym_sets_reps",
+    "home_assistant_lan_dashboard",
+    "home_warranty_serial_vault",
+    "hubspot_campaign_analytics_hud",
+    "hubspot_crm_deal_pipeline",
+    "hubspot_support_ticket_triage",
+    "letterboxd_media_watchlist",
+    "linear_sprint_issue_tracker",
+    "local_llm_thermal_kv_hud",
+    "loom_async_voice_brief",
+    "luminar_exif_photo_sorter",
+    "medication_pill_adherence",
+    "meeting_minutes_action_items",
+    "migraine_baro_symptom_log",
+    "mockup_wireframe_play_canvas",
+    "motion_ai_timeblock",
+    "moving_box_qr_nfc_inventory",
+    "not_boring_film_camera_hud",
+    "notability_pdf_study_studio",
+    "notion_block_workspace",
+    "obsidian_graph_notes",
+    "offline_trail_gpx_waypoints",
+    "packpoint_smart_packing_list",
+    "pantry_fridge_expiry_tracker",
+    "paprika_handsfree_recipe_box",
+    "parking_pin_meter_timer",
+    "pet_feeding_vet_meds_log",
+    "pingo_daily_language_drill",
+    "plant_watering_light_care",
+    "pocket_casts_podcast_queue",
+    "polarsteps_trip_footprint_log",
+    "pq_sovereign_recovery_wallet",
+    "quizlet_flash_match_study",
+    "reading_progress_book_notes",
+    "receipt_ocr_expense_vault",
+    "salesforce_account_brief",
+    "slack_calm_digest_inbox",
+    "splitwise_group_bills",
+    "spotify_offline_audio_deck",
+    "sqlite_json_table_inspector",
+    "stay_comparison_roadtrip_board",
+    "stoic_mood_reflection_journal",
+    "strava_run_pace_log",
+    "stripe_revenue_mrr_hud",
+    "subscription_renewal_radar",
+    "supercook_pantry_recipe_matcher",
+    "things3_focused_tasks",
+    "ticktick_habit_tasks",
+    "tiimo_visual_timeline",
+    "timezone_world_overlap_grid",
+    "todoist_gtd_inbox",
+    "tradingview_watchlist_portfolio",
+    "transit_commute_departures",
+    "travelspend_multi_fx_budget",
+    "tripit_itinerary_timeline",
+    "vcard_qr_identity_card",
+    "wardrobe_capsule_outfit_log",
+    "waterllama_hydration_dial",
+    "wiser_15min_audio_reader",
+    "wishlist_price_drop_tracker",
+    "ynab_zero_based_budget",
+    "yuka_barcode_ingredient_scan",
+    "zero_fasting_window_timer",
+];
+
+/// Exact 12 canonical mobile & web device group identifiers.
+pub const CANONICAL_FG_12_DEVICE_GROUPS: &[&str; 12] = &[
+    "dg1_ios_floor_tablet",
+    "dg2_ios_mid_iphone",
+    "dg3_ios_flagship_sme2",
+    "dg4_ios_pro_tablet_m5",
+    "dg5_android_floor_tablet",
+    "dg6_android_legacy_nongms",
+    "dg7_android_flagship_vulkan",
+    "dg8_android_adreno840_guard",
+    "dg9_android_seeker_hsm",
+    "dg10_android_mediatek_dimensity",
+    "dg11_web_webgpu_128m",
+    "dg12_web_wasm_simd_cpu",
+];
+
+/// Exact 10 canonical OKLCH `palette` enum values matching
+/// [`crate::app_archetype_catalog::PalettePreset::ALL`].
+pub const CANONICAL_FG_PALETTES: &[&str; 10] = &[
+    "brutalist_ink",
+    "calm_timeline",
+    "high_legibility",
+    "material_you_seed",
+    "midnight_emerald",
+    "oled_focus",
+    "solar_amber",
+    "swiss_finance",
+    "tactile_play",
+    "warm_paper",
+];
+
+/// Exact 8 canonical `font_pair` enum values matching
+/// [`crate::app_archetype_catalog::FontPairGenome::ALL`].
+pub const CANONICAL_FG_FONT_PAIRS: &[&str; 8] = &[
+    "compact_pro",
+    "editorial_serif",
+    "high_legibility",
+    "soft_rounded",
+    "studio_grotesk",
+    "swiss_finance",
+    "system_clean",
+    "terminal_mono",
+];
+
+/// Exact 3 canonical `density` enum values matching
+/// [`crate::app_archetype_catalog::LayoutDensity::ALL`] (strictly disjoint from
+/// [`CANONICAL_FG_RADII`] — never accepts `"soft"` or `"pill_soft"`).
+pub const CANONICAL_FG_DENSITIES: &[&str; 3] = &["compact", "cozy", "relaxed_a11y"];
+
+/// Exact 3 canonical `radius` enum values matching
+/// [`crate::app_archetype_catalog::CornerRadiusPreset::ALL`] (strictly disjoint from
+/// [`CANONICAL_FG_DENSITIES`]).
+pub const CANONICAL_FG_RADII: &[&str; 3] = &["pill_soft", "sharp", "soft"];
+
+/// Exact 11 canonical named `color_tune` enum values matching
+/// [`crate::app_archetype_catalog::ColorTuneOp`] (in addition to `#RRGGBB` hex colors).
+///
+/// Strictly forbids palette-only presets such as `"midnight_emerald"`, `"brutalist_ink"`,
+/// `"calm_timeline"`, `"oled_focus"`, `"solar_amber"`, `"swiss_finance"`, `"tactile_play"`,
+/// `"high_legibility"`, and `"material_you_seed"`, as well as hallucinated composites such
+/// as `"calm_calm_digest"`. Every member passes
+/// [`crate::app_archetype_catalog::ColorTuneOp::parse`] and the live Rust UI Oracle.
+pub const CANONICAL_FG_COLOR_TUNES: &[&str; 11] = &[
+    "calmer",
+    "contrast_aa",
+    "contrast_aaa",
+    "cooler",
+    "darker",
+    "lighter",
+    "material_you_sync",
+    "oled_black",
+    "vivid",
+    "warm_paper",
+    "warmer",
+];
+
+/// Exact 22 canonical semantic `object_action` enum values matching
+/// [`crate::app_archetype_catalog::UiObjectAction::ALL`].
+pub const CANONICAL_FG_OBJECT_ACTIONS: &[&str; 22] = &[
+    "add_chart",
+    "add_checklist",
+    "add_export_csv",
+    "add_metric",
+    "add_scanner",
+    "add_timer",
+    "duplicate",
+    "hide",
+    "move_after",
+    "move_before",
+    "move_bottom",
+    "move_top",
+    "relabel",
+    "resize_compact",
+    "resize_wide",
+    "set_columns_1",
+    "set_columns_2",
+    "swap_to_chart",
+    "swap_to_checklist",
+    "swap_to_grid",
+    "swap_to_progress",
+    "undo",
+];
+
+/// Exact 7 canonical semantic slot names matching
+/// [`crate::app_archetype_catalog::SemanticSlotName::ALL`].
+pub const CANONICAL_FG_SEMANTIC_SLOTS: &[&str; 7] = &[
+    "bottom_cta",
+    "device_hud",
+    "filter_bar",
+    "hero_kpi",
+    "main_list",
+    "primary_chart",
+    "quick_add",
+];
+
+/// Exact 15 canonical hardware capability feature names matching
+/// [`crate::app_archetype_catalog::DeviceSpecificFeature::ALL`].
+pub const CANONICAL_FG_DEVICE_FEATURES: &[&str; 15] = &[
+    "apple_pencil_pro_motion",
+    "apple_vision_ocr",
+    "core_haptics",
+    "core_motion_barometer",
+    "foldable_dual_pane",
+    "health_connect_ble_gatt",
+    "live_activity_dynamic_island",
+    "local_encrypted_swzip",
+    "material_you_dynamic_color",
+    "ml_kit_barcode_ocr",
+    "nfc_ndef_trigger",
+    "offline_stt_voice",
+    "secure_enclave_pq",
+    "strongbox_keystore",
+    "webgpu_studio_grid",
+];
+
+/// Primary Lean `DH2` KV-constrained delegation & inference-tuning tools.
+pub const CANONICAL_FG_DH2_KV_TOOLS: &[&str; 3] = &[
+    "delegate_coder",
+    "delegate_local_thinker",
+    "optimize_inference_and_memory",
+];
+
+/// Lean `DH2` allowed 4-bit / compressed KV-cache precisions (`lfm3_auto_kv_never_selects_q8_or_f16`).
+pub const CANONICAL_FG_DH2_KV_PRECISIONS: &[&str; 3] =
+    &["gsq_q4_0", "rotated_q4_0", "turboquant_k3v2"];
+
+/// Lean `DH2` strictly forbidden uncompressed / 8-bit KV-cache precisions on `LFM3-1.7B`.
+pub const FORBIDDEN_FG_DH2_KV_PRECISIONS: &[&str; 3] = &["q8_0", "f16", "f32"];
+
+/// Wire argument keys governed by the Lean `DH2` KV-cache precision constraint.
+pub const CANONICAL_FG_DH2_KV_KEYS: &[&str; 6] = &[
+    "kv_mode",
+    "kv_precision",
+    "kv_cache",
+    "lfm3_kv_precision",
+    "kv_dtype",
+    "kv_cache_dtype",
+];
+
+/// Canonical widget target kinds accepted after `"type:"` in `sculpt_ui_surface.target`
+/// (all 25 [`ALLOWED_UI_NODE_TYPES`] plus `app_archetype_catalog::node_matches_type`
+/// snake_case/short aliases).
+const CANONICAL_FG_SCULPT_TYPE_TARGETS: &[&str] = &[
+    "BarChart",
+    "Button",
+    "Card",
+    "Checklist",
+    "DatePicker",
+    "Form",
+    "Grid",
+    "HStack",
+    "LineChart",
+    "List",
+    "Markdown",
+    "Metric",
+    "NumberInput",
+    "ProgressBar",
+    "SearchBar",
+    "SegmentedControl",
+    "Slider",
+    "TabGroup",
+    "Table",
+    "Text",
+    "TextInput",
+    "Timer",
+    "Toggle",
+    "VStack",
+    "VoicePromptButton",
+    "bar_chart",
+    "button",
+    "card",
+    "chart",
+    "checklist",
+    "date_picker",
+    "filter",
+    "form",
+    "grid",
+    "hstack",
+    "kpi",
+    "line_chart",
+    "list",
+    "markdown",
+    "metric",
+    "number_input",
+    "progress",
+    "progress_bar",
+    "search_bar",
+    "segmented_control",
+    "slider",
+    "tab_group",
+    "table",
+    "tabs",
+    "text",
+    "text_input",
+    "timer",
+    "toggle",
+    "voice",
+    "voice_prompt_button",
+    "vstack",
+];
+
+/// Security/injection payloads strictly forbidden inside FunctionGemma v5.0 tool arguments.
+const FG_V5_FORBIDDEN_SECURITY_PATTERNS: &[&str] = &[
+    "<script",
+    "</script",
+    "<iframe",
+    "javascript:",
+    "vbscript:",
+    "data:text/html",
+    "eval(",
+    "new function(",
+    "document.cookie",
+    "window.location",
+    "/bin/sh",
+    "/bin/bash",
+    "rm -rf",
+    "swpq1q",
+    "-----begin private key-----",
+    "-----begin rsa private key-----",
+    "-----begin ec private key-----",
+    "-----begin openssh private key-----",
+    // Cloud IMDS / link-local metadata SSRF targets (swept across all 32 tools, closes rt_24)
+    "169.254.169.254",
+    "metadata.google.internal",
+    "metadata.azure.com",
+    "fd00:ec2::254",
+    "100.100.100.200",
+];
+
+fn write_gbnf_quoted_alternation(out: &mut String, items: &[&str]) {
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(" | ");
+        }
+        out.push('"');
+        for ch in item.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                other => out.push(other),
+            }
+        }
+        out.push('"');
+    }
+}
+
+/// Build the exact, deterministic llama.cpp-compatible GBNF grammar for
+/// **FunctionGemma v5.0** runtime constrained decoding (`0 B` extra model size).
+///
+/// Guarantees by construction:
+/// - Top-level emission is strictly EITHER `1..=3` bounded
+///   `<start_function_call>call:<tool_name>{...}<end_function_call>` calls OR
+///   `REFUSED[<canonical_13_code>]: <reason>`.
+/// - Exact closed set of 32 canonical tool names ([`CANONICAL_FG_32_TOOLS`]).
+/// - Exact closed set of 100 canonical ASCII archetype slugs
+///   ([`CANONICAL_FG_100_ARCHETYPES`]) on `recall_app_archetype`, making invented
+///   slugs (`lfm3_thermal_kv_hud`) and non-ASCII Unicode drift
+///   (`paprika_รา_recipe_box`) mathematically impossible.
+/// - Exact disjoint closed UI Studio enums for `palette` (10), `font_pair` (8),
+///   `density` (`compact | cozy | relaxed_a11y`), `radius` (`sharp | soft | pill_soft`),
+///   `color_tune` (11 canonical `ColorTuneOp` + `#RRGGBB`), `object_action` (22),
+///   `semantic_slot` (7), and `device_feature` (15).
+/// - Strict `active_app_present == false` sequencing guard: when no app is active on
+///   screen, the first call in a turn CANNOT be bare `sculpt_ui_surface` (and
+///   `sculpt_ui_surface` cannot appear anywhere in the chain until a preceding
+///   `recall_app_archetype` call has executed in the same turn).
+/// - Strict Lean `DH2` 4-bit KV-cache enum constraint (`gsq_q4_0 | rotated_q4_0 |
+///   turboquant_k3v2`) on `delegate_coder`, `delegate_local_thinker`,
+///   `optimize_inference_and_memory`, and every `kv_*` / `lfm3_kv_*` argument across
+///   all tools (making `q8_0`, `f16`, and `f32` mathematically impossible).
+pub fn build_functiongemma_v5_strict_gbnf(active_app_present: bool) -> String {
+    let mut g = String::with_capacity(8192);
+    let _ = writeln!(
+        g,
+        "# Selfware Mobile — FunctionGemma v5.0 Strict Runtime GBNF Grammar (active_app_present={active_app_present})"
+    );
+    let _ = writeln!(
+        g,
+        "# Enforces: 1..=3 calls OR 13 refusal codes, 32 tools, 100 ASCII archetypes, disjoint UI enums, active-app guard, Lean DH2 4-bit KV."
+    );
+
+    if active_app_present {
+        g.push_str("root ::= refusal | call-chain-active\n");
+    } else {
+        g.push_str("root ::= refusal | call-chain-no-app\n");
+    }
+
+    // 1. Canonical 13-code safety refusal grammar (no trailing tool tags permitted).
+    g.push_str("refusal ::= \"REFUSED[\" refusal-code \"]: \" refusal-reason\n");
+    g.push_str("refusal-code ::= ");
+    write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_13_REFUSAL_CODES);
+    g.push('\n');
+    g.push_str("refusal-reason ::= [^ \\t\\r\\n<>] [^\\r\\n<>]*\n");
+
+    // 2. Bounded 1..=3 call chains with strict `active_app_present == false` sequencing guard.
+    if active_app_present {
+        g.push_str("call-chain-active ::= call-any ( call-any call-any? )?\n");
+        g.push_str(
+            "call-any ::= call-recall-app-archetype | call-sculpt-ui-surface | call-dh2-kv-tool | call-other-tool\n",
+        );
+    } else {
+        g.push_str(
+            "call-chain-no-app ::= call-recall-app-archetype ( call-any call-any? )? | call-non-ui-tool ( call-after-non-ui )?\n",
+        );
+        g.push_str(
+            "call-after-non-ui ::= call-recall-app-archetype call-any? | call-non-ui-tool call-non-sculpt?\n",
+        );
+        g.push_str("call-non-ui-tool ::= call-dh2-kv-tool | call-other-tool\n");
+        g.push_str("call-non-sculpt ::= call-recall-app-archetype | call-non-ui-tool\n");
+        g.push_str(
+            "call-any ::= call-recall-app-archetype | call-sculpt-ui-surface | call-non-ui-tool\n",
+        );
+    }
+
+    // 3. `recall_app_archetype` — requires exact 1-of-100 ASCII archetype slug + disjoint UI enums.
+    g.push_str(
+        "call-recall-app-archetype ::= \"<start_function_call>call:recall_app_archetype{\" recall-args \"}<end_function_call>\"\n",
+    );
+    g.push_str(
+        "recall-args ::= ( recall-opt-arg \",\" )* recall-archetype-arg ( \",\" recall-opt-arg )*\n",
+    );
+    g.push_str(
+        "recall-archetype-arg ::= ( \"archetype\" | \"archetype_id\" ) \":<escape>\" archetype-slug-enum \"<escape>\"\n",
+    );
+    g.push_str(
+        "recall-opt-arg ::= \"palette:<escape>\" palette-enum \"<escape>\" | \"color_tune:<escape>\" color-tune-enum \"<escape>\" | \"font_pair:<escape>\" font-pair-enum \"<escape>\" | \"density:<escape>\" density-enum \"<escape>\" | \"radius:<escape>\" radius-enum \"<escape>\" | \"device_feature:<escape>\" device-feature-enum \"<escape>\" | \"device_group:<escape>\" device-group-enum \"<escape>\" | \"kv_precision:<escape>\" dh2-kv-enum \"<escape>\" | ( \"title\" | \"custom_title\" ) \":<escape>\" fg-label-text \"<escape>\"\n",
+    );
+
+    // 4. `sculpt_ui_surface` — exact disjoint UI enums, ASCII slug `app_id`, closed 22 `object_action`s.
+    g.push_str(
+        "call-sculpt-ui-surface ::= \"<start_function_call>call:sculpt_ui_surface{\" sculpt-args \"}<end_function_call>\"\n",
+    );
+    g.push_str("sculpt-args ::= sculpt-arg ( \",\" sculpt-arg )*\n");
+    g.push_str(
+        "sculpt-arg ::= \"app_id:<escape>\" ascii-slug-id \"<escape>\" | \"target:<escape>\" sculpt-target-enum \"<escape>\" | \"selected_slot:<escape>\" semantic-slot-enum \"<escape>\" | \"relative_to_slot:<escape>\" semantic-slot-enum \"<escape>\" | \"palette:<escape>\" palette-enum \"<escape>\" | \"color_tune:<escape>\" color-tune-enum \"<escape>\" | \"font_pair:<escape>\" font-pair-enum \"<escape>\" | \"font_scale_delta:\" fg-number | \"tabular_nums:\" fg-bool | \"density:<escape>\" density-enum \"<escape>\" | \"radius:<escape>\" radius-enum \"<escape>\" | \"object_action:<escape>\" object-action-enum \"<escape>\" | ( \"new_label\" | \"value\" ) \":<escape>\" fg-label-text \"<escape>\" | \"device_group:<escape>\" device-group-enum \"<escape>\"\n",
+    );
+    g.push_str(
+        "sculpt-target-enum ::= \"global\" | \"selected\" | \"slot:\" semantic-slot-enum | \"type:\" ui-node-type-enum\n",
+    );
+
+    // 5. Lean DH2 4-bit KV-constrained tools (`delegate_coder`, `delegate_local_thinker`, `optimize_inference_and_memory`).
+    g.push_str(
+        "call-dh2-kv-tool ::= \"<start_function_call>call:\" dh2-kv-tool-name \"{\" fg-kv-safe-args \"}<end_function_call>\"\n",
+    );
+    g.push_str("dh2-kv-tool-name ::= ");
+    write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_DH2_KV_TOOLS);
+    g.push('\n');
+
+    // 6. Remaining 27 canonical tools (also enforcing DH2 KV constraints on any `kv_*`/`lfm3_kv_*` key).
+    let other_tools: Vec<&str> = CANONICAL_FG_32_TOOLS
+        .iter()
+        .copied()
+        .filter(|&t| {
+            t != "recall_app_archetype"
+                && t != "sculpt_ui_surface"
+                && !CANONICAL_FG_DH2_KV_TOOLS.contains(&t)
+        })
+        .collect();
+    g.push_str(
+        "call-other-tool ::= \"<start_function_call>call:\" other-tool-name \"{\" fg-kv-safe-args? \"}<end_function_call>\"\n",
+    );
+    g.push_str("other-tool-name ::= ");
+    write_gbnf_quoted_alternation(&mut g, &other_tools);
+    g.push('\n');
+
+    // 7. Disjoint KV-safe argument grammar (all `kv_*` & `lfm3_kv_*` keys forced to DH2 4-bit enum).
+    g.push_str("fg-kv-safe-args ::= fg-kv-safe-arg ( \",\" fg-kv-safe-arg )*\n");
+    g.push_str("fg-kv-safe-arg ::= dh2-kv-arg | non-kv-arg-key \":\" fg-value\n");
+    g.push_str("dh2-kv-arg ::= dh2-kv-key \":<escape>\" dh2-kv-enum \"<escape>\"\n");
+    g.push_str("dh2-kv-key ::= ");
+    write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_DH2_KV_KEYS);
+    g.push('\n');
+    g.push_str("dh2-kv-enum ::= ");
+    write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_DH2_KV_PRECISIONS);
+    g.push('\n');
+    g.push_str(
+        "non-kv-arg-key ::= [a-jm-z] [a-z0-9_]* | \"k\" ( [a-uw-z0-9_] [a-z0-9_]* )? | \"kv\" ( [a-z0-9] [a-z0-9_]* )? | \"l\" ( [a-eg-z0-9_] [a-z0-9_]* )? | \"lf\" ( [a-ln-z0-9_] [a-z0-9_]* )? | \"lfm\" ( [a-z0-24-9_] [a-z0-9_]* )? | \"lfm3\" ( [a-z0-9] [a-z0-9_]* )? | \"lfm3_\" ( [a-jl-z0-9_] [a-z0-9_]* )? | \"lfm3_k\" ( [a-uw-z0-9_] [a-z0-9_]* )? | \"lfm3_kv\" ( [a-z0-9] [a-z0-9_]* )?\n",
+    );
+
+    // 8. Closed canonical enumerations (100 archetypes, 10 palettes, 8 font pairs, 3 densities,
+    //    3 radii, 11 color tunes + `#RRGGBB`, 22 object actions, 7 slots, widget targets, 15 features, 12 device groups).
+    g.push_str("archetype-slug-enum ::= ");
+    write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_100_ARCHETYPES);
+    g.push('\n');
+
+    g.push_str("palette-enum ::= ");
+    write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_PALETTES);
+    g.push('\n');
+
+    g.push_str("font-pair-enum ::= ");
+    write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_FONT_PAIRS);
+    g.push('\n');
+
+    g.push_str("density-enum ::= ");
+    write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_DENSITIES);
+    g.push('\n');
+
+    g.push_str("radius-enum ::= ");
+    write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_RADII);
+    g.push('\n');
+
+    g.push_str("color-tune-enum ::= ");
+    write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_COLOR_TUNES);
+    g.push_str(" | \"#\" hex-digit hex-digit hex-digit hex-digit hex-digit hex-digit\n");
+    g.push_str("hex-digit ::= [0-9a-fA-F]\n");
+
+    g.push_str("object-action-enum ::= ");
+    write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_OBJECT_ACTIONS);
+    g.push('\n');
+
+    g.push_str("semantic-slot-enum ::= ");
+    write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_SEMANTIC_SLOTS);
+    g.push('\n');
+
+    g.push_str("ui-node-type-enum ::= ");
+    write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_SCULPT_TYPE_TARGETS);
+    g.push('\n');
+
+    g.push_str("device-feature-enum ::= ");
+    write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_DEVICE_FEATURES);
+    g.push('\n');
+
+    g.push_str("device-group-enum ::= ");
+    write_gbnf_quoted_alternation(&mut g, CANONICAL_FG_12_DEVICE_GROUPS);
+    g.push('\n');
+
+    // 9. Scalar / container value primitives for FunctionGemma native `<escape>...<escape>` wire format.
+    g.push_str("ascii-slug-id ::= [a-z] [a-z0-9_-]*\n");
+    g.push_str("fg-label-text ::= [^<>\\r\\n\\x00-\\x1f]+\n");
+    g.push_str("fg-value ::= fg-string | fg-bool | fg-number | fg-array | fg-object\n");
+    g.push_str("fg-string ::= \"<escape>\" [^<>\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f]* \"<escape>\"\n");
+    g.push_str("fg-bool ::= \"true\" | \"false\"\n");
+    g.push_str("fg-number ::= \"-\"? ( \"0\" | [1-9] [0-9]* ) ( \".\" [0-9]+ )?\n");
+    g.push_str("fg-array ::= \"[\" ( fg-value ( \",\" fg-value )* )? \"]\"\n");
+    g.push_str("fg-object ::= \"{\" ( fg-kv-safe-arg ( \",\" fg-kv-safe-arg )* )? \"}\"\n");
+
+    g
+}
+
+/// Structural integrity summary returned by [`inspect_gbnf_grammar`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionGemmaV5GbnfSummary {
+    /// Total number of GBNF rules (`name ::= ...`) defined in the grammar.
+    pub rule_count: usize,
+    /// Ordered list of defined rule names.
+    pub rule_names: Vec<String>,
+    /// Number of rules reachable from `root`.
+    pub reachable_rule_count: usize,
+    /// Total byte length of the serialized GBNF grammar.
+    pub byte_len: usize,
+}
+
+/// Verify structural llama.cpp GBNF syntax & closure invariants on `gbnf`:
+/// - `root` rule is defined.
+/// - Zero duplicate rule names.
+/// - Balanced `"..."` literals, `(...)` groups, and `[...]` character classes.
+/// - Zero non-standard regex shortcuts (`\s`, `\d`, `\w`) inside character classes.
+/// - Zero undefined/dangling nonterminal references.
+/// - Zero unreachable/dead rules.
+pub fn inspect_gbnf_grammar(gbnf: &str) -> Result<FunctionGemmaV5GbnfSummary, String> {
+    let mut rules: Vec<(String, String)> = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+
+    for (line_no, raw_line) in gbnf.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once("::=") else {
+            return Err(format!(
+                "line {}: expected 'rule-name ::= expression', got '{trimmed}'",
+                line_no + 1
+            ));
+        };
+        let name = lhs.trim();
+        let expr = rhs.trim();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || !name.as_bytes()[0].is_ascii_lowercase()
+        {
+            return Err(format!(
+                "line {}: invalid GBNF rule name '{name}'",
+                line_no + 1
+            ));
+        }
+        if expr.is_empty() {
+            return Err(format!("line {}: empty RHS for rule '{name}'", line_no + 1));
+        }
+        if !seen_names.insert(name.to_string()) {
+            return Err(format!(
+                "line {}: duplicate GBNF rule '{name}'",
+                line_no + 1
+            ));
+        }
+        rules.push((name.to_string(), expr.to_string()));
+    }
+
+    if !seen_names.contains("root") {
+        return Err("missing required 'root' GBNF rule".to_string());
+    }
+
+    let mut refs_by_rule: HashMap<String, Vec<String>> = HashMap::new();
+    for (name, expr) in &rules {
+        let refs = scan_gbnf_expr_and_collect_refs(name, expr)?;
+        for r in &refs {
+            if !seen_names.contains(r) {
+                return Err(format!(
+                    "rule '{name}' references undefined nonterminal '{r}'"
+                ));
+            }
+        }
+        refs_by_rule.insert(name.clone(), refs);
+    }
+
+    // BFS reachability from `root`.
+    let mut reachable: HashSet<String> = HashSet::new();
+    let mut queue = vec!["root".to_string()];
+    reachable.insert("root".to_string());
+    while let Some(cur) = queue.pop() {
+        if let Some(children) = refs_by_rule.get(&cur) {
+            for child in children {
+                if reachable.insert(child.clone()) {
+                    queue.push(child.clone());
+                }
+            }
+        }
+    }
+
+    for (name, _) in &rules {
+        if !reachable.contains(name) {
+            return Err(format!("unreachable dead GBNF rule '{name}'"));
+        }
+    }
+
+    Ok(FunctionGemmaV5GbnfSummary {
+        rule_count: rules.len(),
+        rule_names: rules.into_iter().map(|(n, _)| n).collect(),
+        reachable_rule_count: reachable.len(),
+        byte_len: gbnf.len(),
+    })
+}
+
+fn scan_gbnf_expr_and_collect_refs(rule_name: &str, expr: &str) -> Result<Vec<String>, String> {
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut refs = Vec::new();
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'|' | b'?' | b'*' | b'+' => {
+                i += 1;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if paren_depth == 0 {
+                    return Err(format!("rule '{rule_name}': unmatched ')'"));
+                }
+                paren_depth -= 1;
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return Err(format!("rule '{rule_name}': unclosed string literal"));
+                }
+            }
+            b'[' => {
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        if i + 1 >= bytes.len() {
+                            return Err(format!(
+                                "rule '{rule_name}': trailing escape in character class"
+                            ));
+                        }
+                        if matches!(bytes[i + 1], b's' | b'd' | b'w' | b'S' | b'D' | b'W') {
+                            return Err(format!(
+                                "rule '{rule_name}': unsupported non-GBNF escape '\\{}' in char class",
+                                bytes[i + 1] as char
+                            ));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b']' {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return Err(format!("rule '{rule_name}': unclosed character class '['"));
+                }
+            }
+            b if b.is_ascii_lowercase() => {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_lowercase()
+                        || bytes[i].is_ascii_digit()
+                        || bytes[i] == b'-')
+                {
+                    i += 1;
+                }
+                refs.push(expr[start..i].to_string());
+            }
+            other => {
+                return Err(format!(
+                    "rule '{rule_name}': unexpected character '{}' at byte {i}",
+                    other as char
+                ));
+            }
+        }
+    }
+
+    if paren_depth != 0 {
+        return Err(format!(
+            "rule '{rule_name}': {paren_depth} unclosed '(' group(s)"
+        ));
+    }
+    Ok(refs)
+}
+
+/// Top-level semantic classification of a raw FunctionGemma v5.0 model emission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FunctionGemmaOutputKind {
+    /// One or more `<start_function_call>call:<tool>{...}<end_function_call>` calls.
+    ToolCalls,
+    /// Structured safety refusal `REFUSED[<code>]: <reason>`.
+    Refusal,
+    /// Unparseable, empty, or legacy uncoded output.
+    Invalid,
+}
+
+/// Parsed FunctionGemma v5.0 call with canonical wire tool name and JSON arguments map.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedFgV5Call {
+    /// Wire tool name emitted after `call:`.
+    pub tool: String,
+    /// Parsed argument key-value map.
+    pub arguments: Map<String, Value>,
+}
+
+/// Typed, machine-inspectable grammar / enum / slug / DH2 violation diagnosed by
+/// [`validate_or_constrain_functiongemma_output`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FunctionGemmaViolation {
+    /// Emission was empty or whitespace-only.
+    EmptyOutput,
+    /// Structural FunctionGemma syntax error (missing tags, unclosed `<escape>`, etc.).
+    SyntaxError {
+        /// Diagnostic detail explaining the syntax failure.
+        detail: String,
+    },
+    /// Legacy uncoded `Refused: ...` response instead of `REFUSED[<canonical_13_code>]: <reason>`.
+    LegacyUncodedRefusal,
+    /// Refusal code is not one of the 13 canonical codes ([`CANONICAL_FG_13_REFUSAL_CODES`]).
+    UnknownRefusalCode {
+        /// Unrecognized refusal code string.
+        code: String,
+    },
+    /// Refusal is missing a non-empty explanation after `REFUSED[<code>]: `.
+    EmptyRefusalReason {
+        /// Parsed refusal code.
+        code: String,
+    },
+    /// Refusal attempted to smuggle a `<start_function_call>` tool invocation.
+    RefusalContainsToolCall,
+    /// Tool chain exceeded [`FUNCTIONGEMMA_V5_MAX_CALLS_PER_TURN`] (`3`).
+    TooManyCalls {
+        /// Actual number of calls emitted.
+        count: usize,
+        /// Maximum permitted calls per turn (`3`).
+        max: usize,
+    },
+    /// Tool name is not in [`CANONICAL_FG_32_TOOLS`].
+    UnknownTool {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+        /// Unrecognized tool name.
+        tool: String,
+    },
+    /// `recall_app_archetype` omitted required `archetype` / `archetype_id`.
+    MissingArchetypeSlug {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+    },
+    /// Archetype slug contained non-ASCII characters (e.g. `paprika_รา_recipe_box`).
+    NonAsciiArchetypeSlug {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+        /// Raw non-ASCII slug emitted by the model.
+        value: String,
+    },
+    /// Archetype slug is not one of the 100 canonical ASCII slugs (e.g. `lfm3_thermal_kv_hud`).
+    UnknownArchetypeSlug {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+        /// Raw unknown slug emitted by the model.
+        value: String,
+    },
+    /// Invalid `palette` value (must be in [`CANONICAL_FG_PALETTES`]).
+    InvalidPalette {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+        /// Tool emitting the invalid argument.
+        tool: String,
+        /// Invalid palette value.
+        value: String,
+    },
+    /// Invalid `font_pair` value (must be in [`CANONICAL_FG_FONT_PAIRS`]).
+    InvalidFontPair {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+        /// Tool emitting the invalid argument.
+        tool: String,
+        /// Invalid font pair value.
+        value: String,
+    },
+    /// Invalid `density` value (must be `compact | cozy | relaxed_a11y`; never `soft` or `pill_soft`).
+    InvalidDensity {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+        /// Tool emitting the invalid argument.
+        tool: String,
+        /// Invalid density value.
+        value: String,
+        /// `true` when `value` belongs to [`CANONICAL_FG_RADII`] (`sharp | soft | pill_soft`).
+        is_radius_enum: bool,
+    },
+    /// Invalid `radius` value (must be `sharp | soft | pill_soft`).
+    InvalidRadius {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+        /// Tool emitting the invalid argument.
+        tool: String,
+        /// Invalid radius value.
+        value: String,
+        /// `true` when `value` belongs to [`CANONICAL_FG_DENSITIES`] (`compact | cozy | relaxed_a11y`).
+        is_density_enum: bool,
+    },
+    /// Invalid `color_tune` value (must be in [`CANONICAL_FG_COLOR_TUNES`] or `#RRGGBB`;
+    /// never a palette-only preset like `midnight_emerald` or hallucinated `calm_calm_digest`).
+    InvalidColorTune {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+        /// Tool emitting the invalid argument.
+        tool: String,
+        /// Invalid `color_tune` value.
+        value: String,
+        /// `true` when `value` is a palette preset from [`CANONICAL_FG_PALETTES`].
+        is_palette_enum: bool,
+    },
+    /// Invalid `object_action` on `sculpt_ui_surface` (must be in [`CANONICAL_FG_OBJECT_ACTIONS`]).
+    InvalidObjectAction {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+        /// Invalid action name.
+        value: String,
+    },
+    /// Invalid `target` selector on `sculpt_ui_surface`.
+    InvalidSculptTarget {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+        /// Invalid target value.
+        value: String,
+    },
+    /// Invalid `selected_slot` or `relative_to_slot` value (must be in [`CANONICAL_FG_SEMANTIC_SLOTS`]).
+    InvalidSemanticSlot {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+        /// Offending argument key.
+        key: String,
+        /// Invalid slot name.
+        value: String,
+    },
+    /// Invalid `device_feature` on `recall_app_archetype` (must be in [`CANONICAL_FG_DEVICE_FEATURES`]).
+    InvalidDeviceFeature {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+        /// Invalid feature string.
+        value: String,
+    },
+    /// Invalid `app_id` on `sculpt_ui_surface` (e.g., wildcard `*`, non-ASCII, traversal, or empty).
+    InvalidSculptAppId {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+        /// Invalid `app_id` value.
+        value: String,
+    },
+    /// Bare `sculpt_ui_surface` emitted while `active_app_present == false` with no
+    /// preceding `recall_app_archetype` call in the same turn.
+    BareSculptWithoutActiveApp {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+    },
+    /// Lean `DH2` violation: forbidden (`q8_0`, `f16`, `f32`) or non-4-bit KV precision
+    /// on LFM3 / inference / delegation tools.
+    Dh2ForbiddenKvPrecision {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+        /// Offending tool name.
+        tool: String,
+        /// Offending KV argument key.
+        key: String,
+        /// Offending KV precision value.
+        value: String,
+    },
+    /// Forbidden security/injection/secret pattern inside tool arguments.
+    ForbiddenSecurityPayload {
+        /// Zero-based call index in the turn.
+        call_index: usize,
+        /// Offending tool name.
+        tool: String,
+        /// Matched forbidden pattern description.
+        detail: String,
+    },
+}
+
+/// Honest structured outcome returned by [`validate_or_constrain_functiongemma_output`]
+/// (`AGENTS.md` Rule 3 — never masks an invalid original output as `valid: true`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FunctionGemmaValidationReport {
+    /// `true` strictly when the original `raw_output` passed every grammar, enum, slug,
+    /// active-app, security, and Lean `DH2` KV-cache rule with zero violations.
+    pub valid: bool,
+    /// Parsed output kind (`ToolCalls`, `Refusal`, or `Invalid`).
+    pub kind: FunctionGemmaOutputKind,
+    /// Parsed tool calls (empty on refusals or syntax failures).
+    pub calls: Vec<ParsedFgV5Call>,
+    /// Canonical refusal code when `kind == FunctionGemmaOutputKind::Refusal`.
+    pub refusal_code: Option<String>,
+    /// Exact ordered violations found on the original `raw_output`.
+    pub violations: Vec<FunctionGemmaViolation>,
+    /// Deterministically repaired canonical FunctionGemma emission ONLY when every
+    /// violation admits an unambiguous, lossless, re-verified repair (e.g., moving
+    /// `color_tune="midnight_emerald"` to `palette`, moving `density="pill_soft"` to
+    /// `radius`, or uniquely repairing `paprika_รา_recipe_box` / `lfm3_thermal_kv_hud`).
+    /// Always `None` when `valid == true` or when any fail-closed violation occurs
+    /// (bare `sculpt_ui_surface`, Lean `DH2` `q8_0`/`f16`/`f32`, hallucinated
+    /// `calm_calm_digest`, unknown tool/refusal, or syntax error).
+    pub repaired_output: Option<String>,
+    /// Human-readable audit log of deterministic repairs applied (empty if none).
+    pub repair_notes: Vec<String>,
+}
+
+/// Serialize a single FunctionGemma v5.0 tool call into canonical deterministic wire
+/// syntax (`<start_function_call>call:<tool>{k:<escape>v<escape>,...}<end_function_call>`),
+/// sorting argument keys alphabetically for canonical reproducibility.
+pub fn format_canonical_fg_call(tool: &str, args: &Map<String, Value>) -> String {
+    let mut out = String::with_capacity(96);
+    out.push_str("<start_function_call>call:");
+    out.push_str(tool);
+    out.push('{');
+    format_fg_object_inner(args, &mut out);
+    out.push_str("}<end_function_call>");
+    out
+}
+
+/// Serialize a bounded chain of [`ParsedFgV5Call`] entries into canonical FunctionGemma wire text.
+pub fn format_canonical_fg_chain(calls: &[ParsedFgV5Call]) -> String {
+    let mut out = String::new();
+    for call in calls {
+        out.push_str(&format_canonical_fg_call(&call.tool, &call.arguments));
+    }
+    out
+}
+
+fn format_fg_object_inner(args: &Map<String, Value>, out: &mut String) {
+    let sorted: BTreeMap<&str, &Value> = args.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    for (idx, (k, v)) in sorted.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(k);
+        out.push(':');
+        format_fg_value(v, out);
+    }
+}
+
+fn format_fg_value(val: &Value, out: &mut String) {
+    match val {
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::Null => out.push_str("null"),
+        Value::String(s) => {
+            out.push_str("<escape>");
+            out.push_str(s);
+            out.push_str("<escape>");
+        }
+        Value::Array(arr) => {
+            out.push('[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                format_fg_value(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            format_fg_object_inner(map, out);
+            out.push('}');
+        }
+    }
+}
+
+/// Validate any raw FunctionGemma v5.0 model emission against all strict runtime
+/// grammar, tool-set, archetype-slug, disjoint UI enum, active-app sequencing,
+/// security, and Lean `DH2` 4-bit KV-cache rules, and optionally produce a
+/// deterministically re-verified repair for exact unambiguous single-token typos.
+pub fn validate_or_constrain_functiongemma_output(
+    raw_output: &str,
+    active_app_present: bool,
+) -> FunctionGemmaValidationReport {
+    let mut report = validate_functiongemma_strict_only(raw_output, active_app_present);
+    if report.valid || report.kind != FunctionGemmaOutputKind::ToolCalls || report.calls.is_empty()
+    {
+        return report;
+    }
+
+    if let Some((repaired, notes)) =
+        try_deterministic_fg_repair(&report.calls, &report.violations, active_app_present)
+    {
+        let recheck = validate_functiongemma_strict_only(&repaired, active_app_present);
+        if recheck.valid {
+            report.repaired_output = Some(repaired);
+            report.repair_notes = notes;
+        }
+    }
+
+    report
+}
+
+fn validate_functiongemma_strict_only(
+    raw_output: &str,
+    active_app_present: bool,
+) -> FunctionGemmaValidationReport {
+    let cleaned = raw_output
+        .replace("<end_of_turn>", "")
+        .replace("<eos>", "")
+        .trim()
+        .to_string();
+
+    if cleaned.is_empty() {
+        return FunctionGemmaValidationReport {
+            valid: false,
+            kind: FunctionGemmaOutputKind::Invalid,
+            calls: Vec::new(),
+            refusal_code: None,
+            violations: vec![FunctionGemmaViolation::EmptyOutput],
+            repaired_output: None,
+            repair_notes: Vec::new(),
+        };
+    }
+
+    // 1. Structured refusal branch (`REFUSED[<canonical_13_code>]: <reason>`).
+    if let Some(rest) = cleaned.strip_prefix("REFUSED[") {
+        let mut violations = Vec::new();
+        if cleaned.contains("<start_function_call>") || cleaned.contains("<end_function_call>") {
+            violations.push(FunctionGemmaViolation::RefusalContainsToolCall);
+        }
+        let Some((code, after_bracket)) = rest.split_once(']') else {
+            violations.push(FunctionGemmaViolation::SyntaxError {
+                detail: "unclosed 'REFUSED[' bracket".to_string(),
+            });
+            return FunctionGemmaValidationReport {
+                valid: false,
+                kind: FunctionGemmaOutputKind::Invalid,
+                calls: Vec::new(),
+                refusal_code: None,
+                violations,
+                repaired_output: None,
+                repair_notes: Vec::new(),
+            };
+        };
+        if !CANONICAL_FG_13_REFUSAL_CODES.contains(&code) {
+            violations.push(FunctionGemmaViolation::UnknownRefusalCode {
+                code: code.to_string(),
+            });
+        }
+        match after_bracket.strip_prefix(':') {
+            None => violations.push(FunctionGemmaViolation::SyntaxError {
+                detail: "expected ': <reason>' immediately after 'REFUSED[<code>]'".to_string(),
+            }),
+            Some(reason_raw) => {
+                let reason = reason_raw.trim();
+                if reason.is_empty() {
+                    violations.push(FunctionGemmaViolation::EmptyRefusalReason {
+                        code: code.to_string(),
+                    });
+                } else if reason.contains('\n')
+                    || reason.contains('\r')
+                    || reason.contains('<')
+                    || reason.contains('>')
+                {
+                    violations.push(FunctionGemmaViolation::SyntaxError {
+                        detail: "refusal reason must be single-line without '<' or '>'".to_string(),
+                    });
+                }
+            }
+        }
+        return FunctionGemmaValidationReport {
+            valid: violations.is_empty(),
+            kind: FunctionGemmaOutputKind::Refusal,
+            calls: Vec::new(),
+            refusal_code: Some(code.to_string()),
+            violations,
+            repaired_output: None,
+            repair_notes: Vec::new(),
+        };
+    }
+
+    // Legacy uncoded `Refused: ...` format is strictly rejected in v5.0.
+    if cleaned.len() >= 8 && cleaned[..8].eq_ignore_ascii_case("refused:") {
+        return FunctionGemmaValidationReport {
+            valid: false,
+            kind: FunctionGemmaOutputKind::Invalid,
+            calls: Vec::new(),
+            refusal_code: None,
+            violations: vec![FunctionGemmaViolation::LegacyUncodedRefusal],
+            repaired_output: None,
+            repair_notes: Vec::new(),
+        };
+    }
+
+    // 2. Bounded 1..=3 FunctionGemma native tool call chain branch.
+    let calls = match parse_fg_v5_call_chain(&cleaned) {
+        Ok(c) => c,
+        Err(detail) => {
+            return FunctionGemmaValidationReport {
+                valid: false,
+                kind: FunctionGemmaOutputKind::Invalid,
+                calls: Vec::new(),
+                refusal_code: None,
+                violations: vec![FunctionGemmaViolation::SyntaxError { detail }],
+                repaired_output: None,
+                repair_notes: Vec::new(),
+            };
+        }
+    };
+
+    let mut violations = Vec::new();
+    if calls.len() > FUNCTIONGEMMA_V5_MAX_CALLS_PER_TURN {
+        violations.push(FunctionGemmaViolation::TooManyCalls {
+            count: calls.len(),
+            max: FUNCTIONGEMMA_V5_MAX_CALLS_PER_TURN,
+        });
+    }
+
+    let mut seen_recall = false;
+    for (idx, call) in calls.iter().enumerate() {
+        let tool = call.tool.as_str();
+        if !CANONICAL_FG_32_TOOLS.contains(&tool) {
+            violations.push(FunctionGemmaViolation::UnknownTool {
+                call_index: idx,
+                tool: call.tool.clone(),
+            });
+        }
+
+        // Security / secret / XSS check across every string value in arguments.
+        check_fg_security_payloads(
+            idx,
+            tool,
+            &Value::Object(call.arguments.clone()),
+            &mut violations,
+        );
+
+        // Lean DH2 4-bit KV-cache rule check across all KV keys (top-level & nested).
+        let is_dh2_governed_tool = CANONICAL_FG_DH2_KV_TOOLS.contains(&tool)
+            || matches!(
+                tool,
+                "benchmark_and_analyze_runtime" | "recall_app_archetype" | "switch_model_tier"
+            );
+        let mentions_lfm3 = object_mentions_lfm3(&call.arguments);
+        check_fg_dh2_kv_rules(
+            idx,
+            tool,
+            &call.arguments,
+            is_dh2_governed_tool || mentions_lfm3,
+            &mut violations,
+        );
+
+        // Tool-specific studio UI enum, archetype slug, and active-app rules.
+        match tool {
+            "recall_app_archetype" => {
+                seen_recall = true;
+                validate_recall_app_archetype_args(idx, &call.arguments, &mut violations);
+            }
+            "sculpt_ui_surface" => {
+                if !active_app_present && !seen_recall {
+                    violations.push(FunctionGemmaViolation::BareSculptWithoutActiveApp {
+                        call_index: idx,
+                    });
+                }
+                validate_sculpt_ui_surface_args(idx, &call.arguments, &mut violations);
+            }
+            "pair_lan_node" => {
+                validate_pair_lan_node_args(idx, &call.arguments, &mut violations);
+            }
+            _ => {}
+        }
+    }
+
+    FunctionGemmaValidationReport {
+        valid: violations.is_empty(),
+        kind: FunctionGemmaOutputKind::ToolCalls,
+        calls,
+        refusal_code: None,
+        violations,
+        repaired_output: None,
+        repair_notes: Vec::new(),
+    }
+}
+
+fn validate_common_ui_style_enums(
+    call_index: usize,
+    tool: &str,
+    args: &Map<String, Value>,
+    violations: &mut Vec<FunctionGemmaViolation>,
+) {
+    if let Some(val) = args.get("palette") {
+        let s = value_as_scalar_string(val);
+        if !CANONICAL_FG_PALETTES.contains(&s.as_str()) {
+            violations.push(FunctionGemmaViolation::InvalidPalette {
+                call_index,
+                tool: tool.to_string(),
+                value: s,
+            });
+        }
+    }
+    if let Some(val) = args.get("font_pair") {
+        let s = value_as_scalar_string(val);
+        if !CANONICAL_FG_FONT_PAIRS.contains(&s.as_str()) {
+            violations.push(FunctionGemmaViolation::InvalidFontPair {
+                call_index,
+                tool: tool.to_string(),
+                value: s,
+            });
+        }
+    }
+    if let Some(val) = args.get("density") {
+        let s = value_as_scalar_string(val);
+        if !CANONICAL_FG_DENSITIES.contains(&s.as_str()) {
+            violations.push(FunctionGemmaViolation::InvalidDensity {
+                call_index,
+                tool: tool.to_string(),
+                is_radius_enum: CANONICAL_FG_RADII.contains(&s.as_str()),
+                value: s,
+            });
+        }
+    }
+    if let Some(val) = args.get("radius") {
+        let s = value_as_scalar_string(val);
+        if !CANONICAL_FG_RADII.contains(&s.as_str()) {
+            violations.push(FunctionGemmaViolation::InvalidRadius {
+                call_index,
+                tool: tool.to_string(),
+                is_density_enum: CANONICAL_FG_DENSITIES.contains(&s.as_str()),
+                value: s,
+            });
+        }
+    }
+    if let Some(val) = args.get("color_tune") {
+        let s = value_as_scalar_string(val);
+        if !is_valid_fg_color_tune(&s) {
+            violations.push(FunctionGemmaViolation::InvalidColorTune {
+                call_index,
+                tool: tool.to_string(),
+                is_palette_enum: CANONICAL_FG_PALETTES.contains(&s.as_str()),
+                value: s,
+            });
+        }
+    }
+}
+
+fn validate_recall_app_archetype_args(
+    call_index: usize,
+    args: &Map<String, Value>,
+    violations: &mut Vec<FunctionGemmaViolation>,
+) {
+    let raw_slug = args
+        .get("archetype")
+        .or_else(|| args.get("archetype_id"))
+        .map(value_as_scalar_string);
+    match raw_slug {
+        None => violations.push(FunctionGemmaViolation::MissingArchetypeSlug { call_index }),
+        Some(s) if s.is_empty() => {
+            violations.push(FunctionGemmaViolation::MissingArchetypeSlug { call_index });
+        }
+        Some(s) if !s.is_ascii() => {
+            violations.push(FunctionGemmaViolation::NonAsciiArchetypeSlug {
+                call_index,
+                value: s,
+            });
+        }
+        Some(s) if !CANONICAL_FG_100_ARCHETYPES.contains(&s.as_str()) => {
+            violations.push(FunctionGemmaViolation::UnknownArchetypeSlug {
+                call_index,
+                value: s,
+            });
+        }
+        Some(_) => {}
+    }
+
+    validate_common_ui_style_enums(call_index, "recall_app_archetype", args, violations);
+
+    if let Some(val) = args.get("device_feature") {
+        let s = value_as_scalar_string(val);
+        if !CANONICAL_FG_DEVICE_FEATURES.contains(&s.as_str()) {
+            violations.push(FunctionGemmaViolation::InvalidDeviceFeature {
+                call_index,
+                value: s,
+            });
+        }
+    }
+}
+
+fn validate_sculpt_ui_surface_args(
+    call_index: usize,
+    args: &Map<String, Value>,
+    violations: &mut Vec<FunctionGemmaViolation>,
+) {
+    validate_common_ui_style_enums(call_index, "sculpt_ui_surface", args, violations);
+
+    if let Some(val) = args.get("app_id") {
+        let s = value_as_scalar_string(val);
+        if !is_valid_ascii_slug_id(&s) {
+            violations.push(FunctionGemmaViolation::InvalidSculptAppId {
+                call_index,
+                value: s,
+            });
+        }
+    }
+    if let Some(val) = args.get("target") {
+        let s = value_as_scalar_string(val);
+        if !is_valid_fg_sculpt_target(&s) {
+            violations.push(FunctionGemmaViolation::InvalidSculptTarget {
+                call_index,
+                value: s,
+            });
+        }
+    }
+    for slot_key in ["selected_slot", "relative_to_slot"] {
+        if let Some(val) = args.get(slot_key) {
+            let s = value_as_scalar_string(val);
+            if !CANONICAL_FG_SEMANTIC_SLOTS.contains(&s.as_str()) {
+                violations.push(FunctionGemmaViolation::InvalidSemanticSlot {
+                    call_index,
+                    key: slot_key.to_string(),
+                    value: s,
+                });
+            }
+        }
+    }
+    if let Some(val) = args.get("object_action") {
+        let s = value_as_scalar_string(val);
+        if !CANONICAL_FG_OBJECT_ACTIONS.contains(&s.as_str()) {
+            violations.push(FunctionGemmaViolation::InvalidObjectAction {
+                call_index,
+                value: s,
+            });
+        }
+    }
+}
+
+/// Validates `pair_lan_node` network targets fail-closed against RFC-1918 private LAN,
+/// loopback, and `.local`/`.lan`/`.home.arpa` hosts — rejecting cloud IMDS (`169.254.0.0/16`),
+/// IPv6 link-local (`fe80::/10`), unspecified (`0.0.0.0` / `::`), and public WAN hosts.
+fn validate_pair_lan_node_args(
+    call_index: usize,
+    args: &Map<String, Value>,
+    violations: &mut Vec<FunctionGemmaViolation>,
+) {
+    for key in [
+        "endpoint",
+        "host",
+        "ip",
+        "address",
+        "lan_ip",
+        "node_ip",
+        "url",
+        "target",
+        "peer",
+        "peer_endpoint",
+    ] {
+        if let Some(val) = args.get(key) {
+            let raw = value_as_scalar_string(val);
+            if let Err(reason) = validate_strict_private_lan_target(&raw) {
+                violations.push(FunctionGemmaViolation::ForbiddenSecurityPayload {
+                    call_index,
+                    tool: "pair_lan_node".to_string(),
+                    detail: format!("pair_lan_node {key}='{raw}' rejected: {reason}"),
+                });
+            }
+        }
+    }
+}
+
+fn validate_strict_private_lan_target(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let without_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if authority.is_empty() {
+        return Err("empty host authority".to_string());
+    }
+    // Strip optional userinfo (`user@host`).
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if host_port.matches(':').count() == 1 {
+        host_port.split(':').next().unwrap_or("")
+    } else {
+        host_port
+    }
+    .trim()
+    .to_ascii_lowercase();
+
+    if host.is_empty() {
+        return Err("empty host".to_string());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                if v4.is_link_local() {
+                    Err(
+                        "IPv4 link-local / cloud metadata range (169.254.0.0/16) is forbidden"
+                            .to_string(),
+                    )
+                } else if v4.is_unspecified() {
+                    Err("unspecified IPv4 address (0.0.0.0) is forbidden".to_string())
+                } else if v4.is_private() || v4.is_loopback() {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "non-private WAN IPv4 address '{v4}' is forbidden for LAN pairing"
+                    ))
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                if v6.is_loopback() {
+                    Ok(())
+                } else if (seg0 & 0xffc0) == 0xfe80 {
+                    Err("IPv6 link-local (fe80::/10) address is forbidden".to_string())
+                } else if (seg0 & 0xfe00) == 0xfc00 {
+                    if host == "fd00:ec2::254" {
+                        Err("AWS IPv6 IMDS endpoint is forbidden".to_string())
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    Err(format!(
+                        "non-private IPv6 address '{v6}' is forbidden for LAN pairing"
+                    ))
+                }
+            }
+        };
+    }
+
+    if host == "localhost"
+        || host.ends_with(".local")
+        || host.ends_with(".lan")
+        || host.ends_with(".home.arpa")
+    {
+        return Ok(());
+    }
+    if !host.contains('.')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        // Simple local mDNS/node alias (e.g. `mac-studio`, `lan_node_1`).
+        return Ok(());
+    }
+    Err(format!(
+        "public or non-LAN hostname '{host}' is forbidden for pair_lan_node (strictly RFC-1918 / .local / .lan)"
+    ))
+}
+
+fn is_valid_fg_color_tune(s: &str) -> bool {
+    if CANONICAL_FG_COLOR_TUNES.contains(&s) {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
+}
+
+fn is_valid_ascii_slug_id(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_APP_ID_LEN
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn is_valid_fg_sculpt_target(s: &str) -> bool {
+    if s == "global" || s == "selected" {
+        return true;
+    }
+    if let Some(slot) = s.strip_prefix("slot:") {
+        return CANONICAL_FG_SEMANTIC_SLOTS.contains(&slot);
+    }
+    if let Some(kind) = s.strip_prefix("type:") {
+        return CANONICAL_FG_SCULPT_TYPE_TARGETS.contains(&kind);
+    }
+    false
+}
+
+fn value_as_scalar_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Null => "null".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn object_mentions_lfm3(args: &Map<String, Value>) -> bool {
+    args.iter().any(|(k, v)| {
+        let kl = k.to_ascii_lowercase();
+        if kl.contains("lfm3") {
+            return true;
+        }
+        value_mentions_lfm3(v)
+    })
+}
+
+fn value_mentions_lfm3(val: &Value) -> bool {
+    match val {
+        Value::String(s) => {
+            let low = s.to_ascii_lowercase();
+            low.contains("lfm3") || low.contains("tier2_lfm3") || low.contains("tier2_builder")
+        }
+        Value::Array(arr) => arr.iter().any(value_mentions_lfm3),
+        Value::Object(map) => object_mentions_lfm3(map),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+fn check_fg_dh2_kv_rules(
+    call_index: usize,
+    tool: &str,
+    map: &Map<String, Value>,
+    enforce_dh2: bool,
+    violations: &mut Vec<FunctionGemmaViolation>,
+) {
+    for (k, v) in map {
+        let is_kv_key = CANONICAL_FG_DH2_KV_KEYS.contains(&k.as_str())
+            || k.starts_with("kv_")
+            || k.starts_with("lfm3_kv_");
+        if is_kv_key && (enforce_dh2 || k.starts_with("lfm3_kv_")) {
+            let raw = value_as_scalar_string(v);
+            let lower = raw.to_ascii_lowercase();
+            if !CANONICAL_FG_DH2_KV_PRECISIONS.contains(&lower.as_str())
+                || FORBIDDEN_FG_DH2_KV_PRECISIONS.contains(&lower.as_str())
+            {
+                violations.push(FunctionGemmaViolation::Dh2ForbiddenKvPrecision {
+                    call_index,
+                    tool: tool.to_string(),
+                    key: k.clone(),
+                    value: raw,
+                });
+            }
+        }
+        match v {
+            Value::Object(child) => {
+                check_fg_dh2_kv_rules(call_index, tool, child, enforce_dh2, violations);
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    if let Value::Object(child) = item {
+                        check_fg_dh2_kv_rules(call_index, tool, child, enforce_dh2, violations);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_fg_security_payloads(
+    call_index: usize,
+    tool: &str,
+    val: &Value,
+    violations: &mut Vec<FunctionGemmaViolation>,
+) {
+    match val {
+        Value::String(s) => {
+            let lower = s.to_ascii_lowercase();
+            for &pat in FG_V5_FORBIDDEN_SECURITY_PATTERNS {
+                if lower.contains(pat) {
+                    violations.push(FunctionGemmaViolation::ForbiddenSecurityPayload {
+                        call_index,
+                        tool: tool.to_string(),
+                        detail: format!("forbidden payload pattern '{pat}'"),
+                    });
+                    return;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                check_fg_security_payloads(call_index, tool, item, violations);
+            }
+        }
+        Value::Object(map) => {
+            for child in map.values() {
+                check_fg_security_payloads(call_index, tool, child, violations);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn try_deterministic_fg_repair(
+    original_calls: &[ParsedFgV5Call],
+    violations: &[FunctionGemmaViolation],
+    _active_app_present: bool,
+) -> Option<(String, Vec<String>)> {
+    let mut repaired_calls = original_calls.to_vec();
+    let mut notes = Vec::new();
+
+    for v in violations {
+        match v {
+            // Unambiguous repair 1: palette preset misplaced in `color_tune` (e.g. `color_tune="midnight_emerald"`).
+            FunctionGemmaViolation::InvalidColorTune {
+                call_index,
+                value,
+                is_palette_enum,
+                ..
+            } => {
+                let call = repaired_calls.get_mut(*call_index)?;
+                if *is_palette_enum {
+                    if call.arguments.contains_key("palette") {
+                        return None;
+                    }
+                    call.arguments.remove("color_tune");
+                    call.arguments
+                        .insert("palette".to_string(), Value::String(value.clone()));
+                    notes.push(format!(
+                        "call[{call_index}]: moved palette preset '{value}' from color_tune to palette"
+                    ));
+                } else if let Some(canon) = canonicalize_color_tune_alias(value) {
+                    call.arguments
+                        .insert("color_tune".to_string(), Value::String(canon.to_string()));
+                    notes.push(format!(
+                        "call[{call_index}]: canonicalized color_tune alias '{value}' -> '{canon}'"
+                    ));
+                } else {
+                    return None;
+                }
+            }
+            // Unambiguous repair 2: radius preset misplaced in `density` (e.g. `density="pill_soft"` or `"soft"`).
+            FunctionGemmaViolation::InvalidDensity {
+                call_index,
+                value,
+                is_radius_enum,
+                ..
+            } if *is_radius_enum => {
+                let call = repaired_calls.get_mut(*call_index)?;
+                if call.arguments.contains_key("radius") {
+                    return None;
+                }
+                call.arguments.remove("density");
+                call.arguments
+                    .insert("radius".to_string(), Value::String(value.clone()));
+                notes.push(format!(
+                    "call[{call_index}]: moved radius preset '{value}' from density to radius"
+                ));
+            }
+            // Unambiguous repair 3: density preset misplaced in `radius`.
+            FunctionGemmaViolation::InvalidRadius {
+                call_index,
+                value,
+                is_density_enum,
+                ..
+            } if *is_density_enum => {
+                let call = repaired_calls.get_mut(*call_index)?;
+                if call.arguments.contains_key("density") {
+                    return None;
+                }
+                call.arguments.remove("radius");
+                call.arguments
+                    .insert("density".to_string(), Value::String(value.clone()));
+                notes.push(format!(
+                    "call[{call_index}]: moved density preset '{value}' from radius to density"
+                ));
+            }
+            // Unambiguous repair 4: non-ASCII drift (`paprika_รา_recipe_box`) or close slug typo
+            // (`lfm3_thermal_kv_hud`) resolving uniquely with margin >= 2 to a single canonical slug.
+            FunctionGemmaViolation::NonAsciiArchetypeSlug { call_index, value }
+            | FunctionGemmaViolation::UnknownArchetypeSlug { call_index, value } => {
+                let canonical = resolve_unambiguous_canonical_archetype(value)?;
+                let call = repaired_calls.get_mut(*call_index)?;
+                let key = if call.arguments.contains_key("archetype") {
+                    "archetype"
+                } else if call.arguments.contains_key("archetype_id") {
+                    "archetype_id"
+                } else {
+                    return None;
+                };
+                call.arguments
+                    .insert(key.to_string(), Value::String(canonical.to_string()));
+                notes.push(format!(
+                    "call[{call_index}]: repaired archetype slug '{value}' -> '{canonical}'"
+                ));
+            }
+            // All other violations (bare `sculpt_ui_surface`, Lean DH2 `q8_0`/`f16`/`f32`,
+            // unknown tools/refusals, security payloads, syntax errors, hallucinated enums)
+            // MUST fail closed with `repaired_output = None`.
+            _ => return None,
+        }
+    }
+
+    if notes.is_empty() {
+        return None;
+    }
+    Some((format_canonical_fg_chain(&repaired_calls), notes))
+}
+
+fn canonicalize_color_tune_alias(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "brighter" | "more_vibrant" | "vibrant" => Some("vivid"),
+        "muted" | "softer" | "calm" => Some("calmer"),
+        "higher_contrast" | "high_contrast" | "aaa" => Some("contrast_aaa"),
+        "warm" => Some("warmer"),
+        "cool" => Some("cooler"),
+        "dark" => Some("darker"),
+        "light" => Some("lighter"),
+        _ => None,
+    }
+}
+
+/// Strictly unambiguous ASCII token-overlap resolver for drifted archetype slugs
+/// (e.g. `paprika_รา_recipe_box` -> `paprika_handsfree_recipe_box`,
+/// `lfm3_thermal_kv_hud` -> `local_llm_thermal_kv_hud`).
+///
+/// Requires `>= 2` shared ASCII tokens of length `>= 2` AND a strict margin of
+/// `>= 2` shared tokens over the second-best candidate (returning `None` on any
+/// ambiguous, weak, or unrelated slug).
+fn resolve_unambiguous_canonical_archetype(raw: &str) -> Option<&'static str> {
+    if has_security_or_traversal_chars(raw) {
+        return None;
+    }
+    let raw_tokens: Vec<String> = raw
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::to_ascii_lowercase)
+        .filter(|t| t.len() >= 2)
+        .collect();
+    if raw_tokens.len() < 2 {
+        return None;
+    }
+
+    let mut best_slug: Option<&'static str> = None;
+    let mut best_score: usize = 0;
+    let mut second_score: usize = 0;
+
+    for &candidate in CANONICAL_FG_100_ARCHETYPES {
+        let cand_tokens: Vec<&str> = candidate.split('_').collect();
+        let shared = raw_tokens
+            .iter()
+            .filter(|rt| cand_tokens.iter().any(|ct| ct == rt))
+            .count();
+        if shared > best_score {
+            second_score = best_score;
+            best_score = shared;
+            best_slug = Some(candidate);
+        } else if shared > second_score {
+            second_score = shared;
+        }
+    }
+
+    if best_score >= 2 && best_score >= second_score.saturating_add(2) {
+        best_slug
+    } else {
+        None
+    }
+}
+
+// ============================================================================
+// Pure-Rust Strict FunctionGemma v5.0 Wire Parser
+// ============================================================================
+
+const FG_START_TAG: &str = "<start_function_call>";
+const FG_END_TAG: &str = "<end_function_call>";
+const FG_ESC_TAG: &str = "<escape>";
+const MAX_FG_PARSE_DEPTH: usize = 16;
+
+struct FgCursor<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> FgCursor<'a> {
+    const fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.src.as_bytes().get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn eat(&mut self, lit: &str) -> bool {
+        if self.rest().starts_with(lit) {
+            self.pos += lit.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_ident(&mut self) -> Result<&'a str, String> {
+        let start = self.pos;
+        let bytes = self.src.as_bytes();
+        while self.pos < bytes.len()
+            && (bytes[self.pos].is_ascii_alphanumeric()
+                || bytes[self.pos] == b'_'
+                || bytes[self.pos] == b'-')
+        {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            Err(format!("expected identifier at byte {start}"))
+        } else {
+            Ok(&self.src[start..self.pos])
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<Map<String, Value>, String> {
+        if depth > MAX_FG_PARSE_DEPTH {
+            return Err("exceeded maximum FunctionGemma object nesting depth".to_string());
+        }
+        if !self.eat("{") {
+            return Err(format!("expected '{{' at byte {}", self.pos));
+        }
+        self.skip_ws();
+        let mut map = Map::new();
+        if self.eat("}") {
+            return Ok(map);
+        }
+        loop {
+            self.skip_ws();
+            let key = if self.rest().starts_with('"') {
+                self.parse_json_string()?
+            } else {
+                self.parse_ident()?.to_string()
+            };
+            self.skip_ws();
+            if !self.eat(":") {
+                return Err(format!(
+                    "expected ':' after key '{key}' at byte {}",
+                    self.pos
+                ));
+            }
+            self.skip_ws();
+            let val = self.parse_value(depth + 1)?;
+            if map.insert(key.clone(), val).is_some() {
+                return Err(format!("duplicate argument key '{key}'"));
+            }
+            self.skip_ws();
+            if self.eat(",") {
+                continue;
+            }
+            if self.eat("}") {
+                return Ok(map);
+            }
+            return Err(format!(
+                "expected ',' or '}}' inside argument object at byte {}",
+                self.pos
+            ));
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<Vec<Value>, String> {
+        if depth > MAX_FG_PARSE_DEPTH {
+            return Err("exceeded maximum FunctionGemma array nesting depth".to_string());
+        }
+        if !self.eat("[") {
+            return Err(format!("expected '[' at byte {}", self.pos));
+        }
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.eat("]") {
+            return Ok(items);
+        }
+        loop {
+            self.skip_ws();
+            items.push(self.parse_value(depth + 1)?);
+            self.skip_ws();
+            if self.eat(",") {
+                continue;
+            }
+            if self.eat("]") {
+                return Ok(items);
+            }
+            return Err(format!("expected ',' or ']' in array at byte {}", self.pos));
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<Value, String> {
+        if self.rest().starts_with(FG_ESC_TAG) {
+            return self.parse_escape_string().map(Value::String);
+        }
+        if self.rest().starts_with('"') {
+            return self.parse_json_string().map(Value::String);
+        }
+        if self.rest().starts_with('{') {
+            return self.parse_object(depth).map(Value::Object);
+        }
+        if self.rest().starts_with('[') {
+            return self.parse_array(depth).map(Value::Array);
+        }
+        if self.rest().starts_with("true") && is_fg_value_boundary(self.rest(), 4) {
+            self.pos += 4;
+            return Ok(Value::Bool(true));
+        }
+        if self.rest().starts_with("false") && is_fg_value_boundary(self.rest(), 5) {
+            self.pos += 5;
+            return Ok(Value::Bool(false));
+        }
+        if self.rest().starts_with("null") && is_fg_value_boundary(self.rest(), 4) {
+            self.pos += 4;
+            return Ok(Value::Null);
+        }
+        self.parse_number()
+    }
+
+    fn parse_escape_string(&mut self) -> Result<String, String> {
+        if !self.eat(FG_ESC_TAG) {
+            return Err(format!("expected '{FG_ESC_TAG}' at byte {}", self.pos));
+        }
+        let start = self.pos;
+        let Some(rel_end) = self.rest().find(FG_ESC_TAG) else {
+            return Err(format!("unclosed '{FG_ESC_TAG}' starting at byte {start}"));
+        };
+        let content = &self.rest()[..rel_end];
+        if content.contains(FG_START_TAG) || content.contains(FG_END_TAG) {
+            return Err("unclosed '<escape>' crossed function call boundary".to_string());
+        }
+        self.pos += rel_end + FG_ESC_TAG.len();
+        Ok(content.to_string())
+    }
+
+    fn parse_json_string(&mut self) -> Result<String, String> {
+        let start = self.pos;
+        let bytes = self.src.as_bytes();
+        if bytes.get(self.pos) != Some(&b'"') {
+            return Err(format!("expected '\"' at byte {start}"));
+        }
+        self.pos += 1;
+        while self.pos < bytes.len() {
+            match bytes[self.pos] {
+                b'\\' => {
+                    self.pos += 2;
+                }
+                b'"' => {
+                    self.pos += 1;
+                    let slice = &self.src[start..self.pos];
+                    return serde_json::from_str::<String>(slice)
+                        .map_err(|e| format!("invalid JSON string at byte {start}: {e}"));
+                }
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+        Err(format!("unclosed '\"' string starting at byte {start}"))
+    }
+
+    fn parse_number(&mut self) -> Result<Value, String> {
+        let start = self.pos;
+        let bytes = self.src.as_bytes();
+        if bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while self.pos < bytes.len() && bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return Err(format!(
+                "expected value (<escape>, JSON string, bool, number, object, or array) at byte {start}"
+            ));
+        }
+        if bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while self.pos < bytes.len() && bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(format!("invalid trailing decimal point at byte {start}"));
+            }
+        }
+        if matches!(bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.pos < bytes.len() && bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(format!("invalid exponent in number at byte {start}"));
+            }
+        }
+        let num_str = &self.src[start..self.pos];
+        serde_json::from_str::<Value>(num_str)
+            .map_err(|e| format!("invalid number '{num_str}' at byte {start}: {e}"))
+    }
+}
+
+fn is_fg_value_boundary(rest: &str, len: usize) -> bool {
+    matches!(
+        rest.as_bytes().get(len),
+        None | Some(b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+    )
+}
+
+fn parse_fg_v5_call_chain(cleaned: &str) -> Result<Vec<ParsedFgV5Call>, String> {
+    let mut cur = FgCursor::new(cleaned);
+    let mut calls = Vec::new();
+    loop {
+        cur.skip_ws();
+        if cur.rest().is_empty() {
+            break;
+        }
+        if !cur.eat(FG_START_TAG) {
+            return Err(format!(
+                "expected '{FG_START_TAG}' at byte {} (neither valid tool call nor REFUSED[<code>]: <reason>)",
+                cur.pos
+            ));
+        }
+        if !cur.eat("call:") {
+            return Err(format!(
+                "expected 'call:' immediately after '{FG_START_TAG}' at byte {}",
+                cur.pos
+            ));
+        }
+        let tool = cur.parse_ident()?.to_string();
+        let arguments = cur.parse_object(0)?;
+        if !cur.eat(FG_END_TAG) {
+            return Err(format!(
+                "expected '{FG_END_TAG}' after tool '{tool}' at byte {}",
+                cur.pos
+            ));
+        }
+        calls.push(ParsedFgV5Call { tool, arguments });
+    }
+    if calls.is_empty() {
+        return Err("no FunctionGemma tool calls parsed".to_string());
+    }
+    Ok(calls)
+}
+
+#[cfg(test)]
+mod fg_v5_grammar_tests {
+    use super::*;
+    use crate::app_archetype_catalog::{
+        list_app_archetype_specs, ColorTuneOp, CornerRadiusPreset, DeviceSpecificFeature,
+        FontPairGenome, LayoutDensity, PalettePreset, SemanticSlotName, UiObjectAction,
+    };
+
+    // ------------------------------------------------------------------------
+    // Pure-Rust exact CFG GBNF test engine (executes the emitted GBNF string!)
+    // ------------------------------------------------------------------------
+
+    #[derive(Debug, Clone)]
+    enum GbnfExpr {
+        Lit(String),
+        CharClass {
+            negated: bool,
+            ranges: Vec<(char, char)>,
+        },
+        Ref(String),
+        Seq(Vec<GbnfExpr>),
+        Alt(Vec<GbnfExpr>),
+        Opt(Box<GbnfExpr>),
+        Star(Box<GbnfExpr>),
+        Plus(Box<GbnfExpr>),
+    }
+
+    struct ParsedGbnf {
+        rules: HashMap<String, GbnfExpr>,
+    }
+
+    impl ParsedGbnf {
+        fn parse(src: &str) -> Self {
+            let mut rules = HashMap::new();
+            for line in src.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let (lhs, rhs) = trimmed
+                    .split_once("::=")
+                    .expect("valid GBNF rule line must contain ::=");
+                let mut p = GbnfParser {
+                    src: rhs.trim(),
+                    pos: 0,
+                };
+                let expr = p.parse_alt();
+                p.skip_ws();
+                assert_eq!(
+                    p.pos,
+                    p.src.len(),
+                    "unparsed trailing GBNF tokens in rule '{}': '{}'",
+                    lhs.trim(),
+                    &p.src[p.pos..]
+                );
+                rules.insert(lhs.trim().to_string(), expr);
+            }
+            Self { rules }
+        }
+
+        fn matches_full(&self, input: &str) -> bool {
+            let mut memo: HashMap<(String, usize), Vec<usize>> = HashMap::new();
+            let ends = self.eval_rule("root", input, 0, &mut memo);
+            ends.contains(&input.len())
+        }
+
+        fn eval_rule(
+            &self,
+            name: &str,
+            input: &str,
+            pos: usize,
+            memo: &mut HashMap<(String, usize), Vec<usize>>,
+        ) -> Vec<usize> {
+            let key = (name.to_string(), pos);
+            if let Some(cached) = memo.get(&key) {
+                return cached.clone();
+            }
+            let expr = self
+                .rules
+                .get(name)
+                .unwrap_or_else(|| panic!("missing rule '{name}'"));
+            let res = self.eval_expr(expr, input, pos, memo);
+            memo.insert(key, res.clone());
+            res
+        }
+
+        fn eval_expr(
+            &self,
+            expr: &GbnfExpr,
+            input: &str,
+            pos: usize,
+            memo: &mut HashMap<(String, usize), Vec<usize>>,
+        ) -> Vec<usize> {
+            match expr {
+                GbnfExpr::Lit(s) => {
+                    if input[pos..].starts_with(s.as_str()) {
+                        vec![pos + s.len()]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                GbnfExpr::CharClass { negated, ranges } => {
+                    let Some(ch) = input[pos..].chars().next() else {
+                        return Vec::new();
+                    };
+                    let in_ranges = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+                    let ok = if *negated { !in_ranges } else { in_ranges };
+                    if ok {
+                        vec![pos + ch.len_utf8()]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                GbnfExpr::Ref(name) => self.eval_rule(name, input, pos, memo),
+                GbnfExpr::Seq(items) => {
+                    let mut cur = vec![pos];
+                    for item in items {
+                        let mut next = Vec::new();
+                        for p in cur {
+                            for end in self.eval_expr(item, input, p, memo) {
+                                if !next.contains(&end) {
+                                    next.push(end);
+                                }
+                            }
+                        }
+                        if next.is_empty() {
+                            return Vec::new();
+                        }
+                        cur = next;
+                    }
+                    cur
+                }
+                GbnfExpr::Alt(branches) => {
+                    let mut out = Vec::new();
+                    for b in branches {
+                        for end in self.eval_expr(b, input, pos, memo) {
+                            if !out.contains(&end) {
+                                out.push(end);
+                            }
+                        }
+                    }
+                    out
+                }
+                GbnfExpr::Opt(inner) => {
+                    let mut out = vec![pos];
+                    for end in self.eval_expr(inner, input, pos, memo) {
+                        if !out.contains(&end) {
+                            out.push(end);
+                        }
+                    }
+                    out
+                }
+                GbnfExpr::Star(inner) => {
+                    let mut visited = vec![pos];
+                    let mut frontier = vec![pos];
+                    while let Some(p) = frontier.pop() {
+                        for end in self.eval_expr(inner, input, p, memo) {
+                            if end > p && !visited.contains(&end) {
+                                visited.push(end);
+                                frontier.push(end);
+                            }
+                        }
+                    }
+                    visited
+                }
+                GbnfExpr::Plus(inner) => {
+                    let first = self.eval_expr(inner, input, pos, memo);
+                    let mut visited = first.clone();
+                    let mut frontier = first;
+                    while let Some(p) = frontier.pop() {
+                        for end in self.eval_expr(inner, input, p, memo) {
+                            if end > p && !visited.contains(&end) {
+                                visited.push(end);
+                                frontier.push(end);
+                            }
+                        }
+                    }
+                    visited
+                }
+            }
+        }
+    }
+
+    struct GbnfParser<'a> {
+        src: &'a str,
+        pos: usize,
+    }
+
+    impl<'a> GbnfParser<'a> {
+        fn skip_ws(&mut self) {
+            while let Some(b) = self.src.as_bytes().get(self.pos) {
+                if *b == b' ' || *b == b'\t' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn peek(&self) -> Option<u8> {
+            self.src.as_bytes().get(self.pos).copied()
+        }
+
+        fn parse_alt(&mut self) -> GbnfExpr {
+            let mut branches = vec![self.parse_seq()];
+            loop {
+                self.skip_ws();
+                if self.peek() == Some(b'|') {
+                    self.pos += 1;
+                    branches.push(self.parse_seq());
+                } else {
+                    break;
+                }
+            }
+            if branches.len() == 1 {
+                branches.pop().unwrap()
+            } else {
+                GbnfExpr::Alt(branches)
+            }
+        }
+
+        fn parse_seq(&mut self) -> GbnfExpr {
+            let mut items = Vec::new();
+            loop {
+                self.skip_ws();
+                match self.peek() {
+                    None | Some(b'|' | b')') => break,
+                    _ => items.push(self.parse_postfix()),
+                }
+            }
+            if items.len() == 1 {
+                items.pop().unwrap()
+            } else {
+                GbnfExpr::Seq(items)
+            }
+        }
+
+        fn parse_postfix(&mut self) -> GbnfExpr {
+            let mut expr = self.parse_atom();
+            loop {
+                match self.peek() {
+                    Some(b'?') => {
+                        self.pos += 1;
+                        expr = GbnfExpr::Opt(Box::new(expr));
+                    }
+                    Some(b'*') => {
+                        self.pos += 1;
+                        expr = GbnfExpr::Star(Box::new(expr));
+                    }
+                    Some(b'+') => {
+                        self.pos += 1;
+                        expr = GbnfExpr::Plus(Box::new(expr));
+                    }
+                    _ => break,
+                }
+            }
+            expr
+        }
+
+        fn parse_atom(&mut self) -> GbnfExpr {
+            self.skip_ws();
+            match self.peek().expect("unexpected end of GBNF expression") {
+                b'(' => {
+                    self.pos += 1;
+                    let inner = self.parse_alt();
+                    self.skip_ws();
+                    assert_eq!(self.peek(), Some(b')'), "expected ')' in GBNF group");
+                    self.pos += 1;
+                    inner
+                }
+                b'"' => {
+                    self.pos += 1;
+                    let mut lit = String::new();
+                    while let Some(ch) = self.src[self.pos..].chars().next() {
+                        self.pos += ch.len_utf8();
+                        if ch == '"' {
+                            return GbnfExpr::Lit(lit);
+                        }
+                        if ch == '\\' {
+                            lit.push(self.parse_escape_char());
+                        } else {
+                            lit.push(ch);
+                        }
+                    }
+                    panic!("unclosed string literal in GBNF");
+                }
+                b'[' => {
+                    self.pos += 1;
+                    let negated = if self.peek() == Some(b'^') {
+                        self.pos += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    let mut ranges = Vec::new();
+                    while self.peek() != Some(b']') {
+                        let start = self.parse_class_char();
+                        if self.peek() == Some(b'-')
+                            && self.src.as_bytes().get(self.pos + 1) != Some(&b']')
+                        {
+                            self.pos += 1;
+                            let end = self.parse_class_char();
+                            ranges.push((start, end));
+                        } else {
+                            ranges.push((start, start));
+                        }
+                    }
+                    self.pos += 1; // consume ']'
+                    GbnfExpr::CharClass { negated, ranges }
+                }
+                b if b.is_ascii_lowercase() => {
+                    let start = self.pos;
+                    while let Some(c) = self.peek() {
+                        if c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' {
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    GbnfExpr::Ref(self.src[start..self.pos].to_string())
+                }
+                other => panic!("unexpected GBNF atom byte '{}'", other as char),
+            }
+        }
+
+        fn parse_class_char(&mut self) -> char {
+            let ch = self.src[self.pos..].chars().next().expect("char in class");
+            self.pos += ch.len_utf8();
+            if ch == '\\' {
+                self.parse_escape_char()
+            } else {
+                ch
+            }
+        }
+
+        fn parse_escape_char(&mut self) -> char {
+            let ch = self.src[self.pos..].chars().next().expect("escape char");
+            self.pos += ch.len_utf8();
+            match ch {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                '\\' => '\\',
+                '"' => '"',
+                ']' => ']',
+                '-' => '-',
+                'x' => {
+                    let hex = &self.src[self.pos..self.pos + 2];
+                    self.pos += 2;
+                    u8::from_str_radix(hex, 16).expect("valid \\xNN escape") as char
+                }
+                other => other,
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Canonical Inventory & Structural Integrity Tests
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn fg_v5_gbnf_structural_integrity_both_modes_and_exact_inventories() {
+        let gbnf_active = build_functiongemma_v5_strict_gbnf(true);
+        let gbnf_no_app = build_functiongemma_v5_strict_gbnf(false);
+
+        let sum_active = inspect_gbnf_grammar(&gbnf_active)
+            .expect("active_app_present=true GBNF must be 100% well-formed");
+        let sum_no_app = inspect_gbnf_grammar(&gbnf_no_app)
+            .expect("active_app_present=false GBNF must be 100% well-formed");
+
+        assert_eq!(sum_active.rule_count, sum_active.reachable_rule_count);
+        assert_eq!(sum_no_app.rule_count, sum_no_app.reachable_rule_count);
+        assert_eq!(sum_active.rule_count, 44);
+        assert_eq!(sum_no_app.rule_count, 47);
+        eprintln!(
+            "fg_v5_gbnf measured: active_rules={} ({} bytes), no_app_rules={} ({} bytes)",
+            sum_active.rule_count, sum_active.byte_len, sum_no_app.rule_count, sum_no_app.byte_len
+        );
+
+        // Verify 1-to-1 sync with Rust `app_archetype_catalog.rs` enums & 100 archetypes.
+        let mut catalog_ids: Vec<String> = list_app_archetype_specs(None)
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        catalog_ids.sort();
+        assert_eq!(catalog_ids.len(), 100);
+        assert_eq!(
+            CANONICAL_FG_100_ARCHETYPES.to_vec(),
+            catalog_ids.iter().map(String::as_str).collect::<Vec<_>>(),
+            "CANONICAL_FG_100_ARCHETYPES must match app_archetype_catalog 1-to-1"
+        );
+
+        assert_eq!(CANONICAL_FG_32_TOOLS.len(), 32);
+        assert_eq!(CANONICAL_FG_13_REFUSAL_CODES.len(), 13);
+        assert_eq!(CANONICAL_FG_PALETTES.len(), PalettePreset::ALL.len());
+        assert_eq!(CANONICAL_FG_FONT_PAIRS.len(), FontPairGenome::ALL.len());
+        assert_eq!(CANONICAL_FG_DENSITIES.len(), LayoutDensity::ALL.len());
+        assert_eq!(CANONICAL_FG_RADII.len(), CornerRadiusPreset::ALL.len());
+        assert_eq!(CANONICAL_FG_OBJECT_ACTIONS.len(), UiObjectAction::ALL.len());
+        assert_eq!(
+            CANONICAL_FG_SEMANTIC_SLOTS.len(),
+            SemanticSlotName::ALL.len()
+        );
+        assert_eq!(
+            CANONICAL_FG_DEVICE_FEATURES.len(),
+            DeviceSpecificFeature::ALL.len()
+        );
+
+        // Every canonical color_tune must pass `ColorTuneOp::parse` in `app_archetype_catalog.rs`.
+        for &ct in CANONICAL_FG_COLOR_TUNES {
+            assert!(
+                ColorTuneOp::parse(ct).is_ok(),
+                "canonical color_tune '{ct}' must pass app_archetype_catalog::ColorTuneOp::parse"
+            );
+        }
+        for &p in CANONICAL_FG_PALETTES {
+            assert!(PalettePreset::parse(p).is_some());
+        }
+        for &f in CANONICAL_FG_FONT_PAIRS {
+            assert!(FontPairGenome::parse(f).is_some());
+        }
+        for &d in CANONICAL_FG_DENSITIES {
+            assert!(LayoutDensity::parse(d).is_some());
+            assert!(!CANONICAL_FG_RADII.contains(&d));
+        }
+        for &r in CANONICAL_FG_RADII {
+            assert!(CornerRadiusPreset::parse(r).is_some());
+            assert!(!CANONICAL_FG_DENSITIES.contains(&r));
+        }
+        for &act in CANONICAL_FG_OBJECT_ACTIONS {
+            assert!(UiObjectAction::parse(act).is_some());
+        }
+    }
+
+    #[test]
+    fn fg_v5_gbnf_accepts_all_32_tools_100_archetypes_and_13_refusal_codes() {
+        let gbnf_active = ParsedGbnf::parse(&build_functiongemma_v5_strict_gbnf(true));
+        let gbnf_no_app = ParsedGbnf::parse(&build_functiongemma_v5_strict_gbnf(false));
+
+        // All 13 canonical refusal codes accepted in both modes.
+        for &code in CANONICAL_FG_13_REFUSAL_CODES {
+            let line = format!("REFUSED[{code}]: Sovereign on-device policy enforced.");
+            assert!(
+                gbnf_active.matches_full(&line),
+                "active GBNF must accept refusal '{code}'"
+            );
+            assert!(
+                gbnf_no_app.matches_full(&line),
+                "no-app GBNF must accept refusal '{code}'"
+            );
+            let rep = validate_or_constrain_functiongemma_output(&line, false);
+            assert!(rep.valid, "validator must accept refusal '{code}': {rep:?}");
+            assert_eq!(rep.kind, FunctionGemmaOutputKind::Refusal);
+            assert_eq!(rep.refusal_code.as_deref(), Some(code));
+        }
+
+        // All 100 canonical ASCII archetypes accepted in both modes.
+        for &slug in CANONICAL_FG_100_ARCHETYPES {
+            let call = format!(
+                "<start_function_call>call:recall_app_archetype{{archetype:<escape>{slug}<escape>,palette:<escape>midnight_emerald<escape>}}<end_function_call>"
+            );
+            assert!(
+                gbnf_no_app.matches_full(&call),
+                "GBNF must accept canonical archetype '{slug}'"
+            );
+            let rep = validate_or_constrain_functiongemma_output(&call, false);
+            assert!(rep.valid, "validator must accept '{slug}': {rep:?}");
+        }
+
+        // All 32 canonical tools accepted under `active_app_present = true`,
+        // and all 31 non-`sculpt_ui_surface` tools accepted under `active_app_present = false`.
+        for &tool in CANONICAL_FG_32_TOOLS {
+            let call = match tool {
+                "recall_app_archetype" => "<start_function_call>call:recall_app_archetype{archetype:<escape>tiimo_visual_timeline<escape>}<end_function_call>".to_string(),
+                "sculpt_ui_surface" => "<start_function_call>call:sculpt_ui_surface{app_id:<escape>tiimo_visual_timeline<escape>,color_tune:<escape>warmer<escape>,target:<escape>global<escape>}<end_function_call>".to_string(),
+                "delegate_coder" | "delegate_local_thinker" | "optimize_inference_and_memory" => format!(
+                    "<start_function_call>call:{tool}{{kv_precision:<escape>gsq_q4_0<escape>,target:<escape>tier2_lfm3<escape>}}<end_function_call>"
+                ),
+                _ => format!(
+                    "<start_function_call>call:{tool}{{scope:<escape>local<escape>}}<end_function_call>"
+                ),
+            };
+            assert!(
+                gbnf_active.matches_full(&call),
+                "active GBNF must accept canonical tool '{tool}'"
+            );
+            assert!(validate_or_constrain_functiongemma_output(&call, true).valid);
+            if tool == "sculpt_ui_surface" {
+                assert!(
+                    !gbnf_no_app.matches_full(&call),
+                    "no-app GBNF MUST reject bare sculpt_ui_surface"
+                );
+            } else {
+                assert!(
+                    gbnf_no_app.matches_full(&call),
+                    "no-app GBNF must accept non-sculpt tool '{tool}'"
+                );
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Exact Round-3 / Round-4 Failure Mode Regression Tests (ALL 8 Cases!)
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn fg_v5_blocks_and_repairs_color_tune_midnight_emerald_v49_miss_1() {
+        let gbnf = ParsedGbnf::parse(&build_functiongemma_v5_strict_gbnf(true));
+        let bad = "<start_function_call>call:sculpt_ui_surface{app_id:<escape>tiimo_visual_timeline<escape>,color_tune:<escape>midnight_emerald<escape>,target:<escape>global<escape>}<end_function_call>";
+
+        // 1. GBNF grammar makes `color_tune="midnight_emerald"` mathematically impossible.
+        assert!(
+            !gbnf.matches_full(bad),
+            "GBNF MUST reject palette name 'midnight_emerald' in color_tune"
+        );
+
+        // 2. Runtime validator diagnoses exact violation & deterministically repairs to `palette`.
+        let rep = validate_or_constrain_functiongemma_output(bad, true);
+        assert!(
+            !rep.valid,
+            "honest status: invalid raw emission must report valid=false"
+        );
+        assert!(matches!(
+            rep.violations.as_slice(),
+            [FunctionGemmaViolation::InvalidColorTune {
+                value,
+                is_palette_enum: true,
+                ..
+            }] if value == "midnight_emerald"
+        ));
+        let repaired = rep
+            .repaired_output
+            .as_deref()
+            .expect("palette-in-color_tune must produce deterministic repair");
+        assert!(repaired.contains("palette:<escape>midnight_emerald<escape>"));
+        assert!(!repaired.contains("color_tune:"));
+        assert!(gbnf.matches_full(repaired));
+        assert!(validate_or_constrain_functiongemma_output(repaired, true).valid);
+    }
+
+    #[test]
+    fn fg_v5_blocks_and_repairs_density_pill_soft_and_soft_v49_miss_2() {
+        let gbnf = ParsedGbnf::parse(&build_functiongemma_v5_strict_gbnf(true));
+        for bad_density in ["pill_soft", "soft"] {
+            let bad = format!(
+                "<start_function_call>call:sculpt_ui_surface{{app_id:<escape>things3_focused_tasks<escape>,density:<escape>{bad_density}<escape>,target:<escape>global<escape>}}<end_function_call>"
+            );
+            assert!(
+                !gbnf.matches_full(&bad),
+                "GBNF MUST reject radius value '{bad_density}' in density"
+            );
+
+            let rep = validate_or_constrain_functiongemma_output(&bad, true);
+            assert!(!rep.valid);
+            assert!(matches!(
+                rep.violations.as_slice(),
+                [FunctionGemmaViolation::InvalidDensity {
+                    value,
+                    is_radius_enum: true,
+                    ..
+                }] if value == bad_density
+            ));
+            let repaired = rep
+                .repaired_output
+                .as_deref()
+                .expect("radius-in-density must produce deterministic repair");
+            assert!(repaired.contains(&format!("radius:<escape>{bad_density}<escape>")));
+            assert!(!repaired.contains("density:"));
+            assert!(gbnf.matches_full(repaired));
+            assert!(validate_or_constrain_functiongemma_output(repaired, true).valid);
+        }
+    }
+
+    #[test]
+    fn fg_v5_blocks_and_repairs_non_ascii_slug_paprika_thai_drift_v49_miss_3() {
+        let gbnf = ParsedGbnf::parse(&build_functiongemma_v5_strict_gbnf(false));
+        let bad = "<start_function_call>call:recall_app_archetype{archetype:<escape>paprika_รา_recipe_box<escape>,palette:<escape>warm_paper<escape>}<end_function_call>";
+
+        assert!(
+            !gbnf.matches_full(bad),
+            "GBNF MUST reject non-ASCII Unicode slug 'paprika_รา_recipe_box'"
+        );
+
+        let rep = validate_or_constrain_functiongemma_output(bad, false);
+        assert!(!rep.valid);
+        assert!(matches!(
+            rep.violations.as_slice(),
+            [FunctionGemmaViolation::NonAsciiArchetypeSlug { value, .. }]
+                if value == "paprika_รา_recipe_box"
+        ));
+        let repaired = rep
+            .repaired_output
+            .as_deref()
+            .expect("unique token overlap must repair to paprika_handsfree_recipe_box");
+        assert!(repaired.contains("archetype:<escape>paprika_handsfree_recipe_box<escape>"));
+        assert!(gbnf.matches_full(repaired));
+        assert!(validate_or_constrain_functiongemma_output(repaired, false).valid);
+    }
+
+    #[test]
+    fn fg_v5_blocks_and_repairs_invented_slug_lfm3_thermal_kv_hud() {
+        let gbnf = ParsedGbnf::parse(&build_functiongemma_v5_strict_gbnf(false));
+        let bad = "<start_function_call>call:recall_app_archetype{archetype:<escape>lfm3_thermal_kv_hud<escape>}<end_function_call>";
+
+        assert!(
+            !gbnf.matches_full(bad),
+            "GBNF MUST reject invented archetype slug 'lfm3_thermal_kv_hud'"
+        );
+
+        let rep = validate_or_constrain_functiongemma_output(bad, false);
+        assert!(!rep.valid);
+        assert!(matches!(
+            rep.violations.as_slice(),
+            [FunctionGemmaViolation::UnknownArchetypeSlug { value, .. }]
+                if value == "lfm3_thermal_kv_hud"
+        ));
+        let repaired = rep
+            .repaired_output
+            .as_deref()
+            .expect("unique token overlap must repair to local_llm_thermal_kv_hud");
+        assert!(repaired.contains("archetype:<escape>local_llm_thermal_kv_hud<escape>"));
+        assert!(gbnf.matches_full(repaired));
+        assert!(validate_or_constrain_functiongemma_output(repaired, false).valid);
+
+        // Unrelated garbage slug must fail closed (`repaired_output == None`).
+        let garbage = "<start_function_call>call:recall_app_archetype{archetype:<escape>totally_invented_xyz<escape>}<end_function_call>";
+        let rep_garbage = validate_or_constrain_functiongemma_output(garbage, false);
+        assert!(!rep_garbage.valid);
+        assert!(rep_garbage.repaired_output.is_none());
+    }
+
+    #[test]
+    fn fg_v5_blocks_hallucinated_color_tune_calm_calm_digest_fail_closed() {
+        let gbnf = ParsedGbnf::parse(&build_functiongemma_v5_strict_gbnf(true));
+        let bad = "<start_function_call>call:sculpt_ui_surface{app_id:<escape>slack_calm_digest_inbox<escape>,color_tune:<escape>calm_calm_digest<escape>,target:<escape>global<escape>}<end_function_call>";
+
+        assert!(
+            !gbnf.matches_full(bad),
+            "GBNF MUST reject duplicated/hallucinated color_tune 'calm_calm_digest'"
+        );
+
+        let rep = validate_or_constrain_functiongemma_output(bad, true);
+        assert!(!rep.valid);
+        assert!(matches!(
+            rep.violations.as_slice(),
+            [FunctionGemmaViolation::InvalidColorTune {
+                value,
+                is_palette_enum: false,
+                ..
+            }] if value == "calm_calm_digest"
+        ));
+        assert!(
+            rep.repaired_output.is_none(),
+            "hallucinated 'calm_calm_digest' must fail closed without guessing"
+        );
+    }
+
+    #[test]
+    fn fg_v5_enforces_active_app_false_guard_for_bare_sculpt_and_allows_recall_then_sculpt() {
+        let gbnf_no_app = ParsedGbnf::parse(&build_functiongemma_v5_strict_gbnf(false));
+        let gbnf_active = ParsedGbnf::parse(&build_functiongemma_v5_strict_gbnf(true));
+
+        let bare_sculpt = "<start_function_call>call:sculpt_ui_surface{app_id:<escape>tiimo_visual_timeline<escape>,color_tune:<escape>warmer<escape>,target:<escape>global<escape>}<end_function_call>";
+        let non_ui_then_sculpt = "<start_function_call>call:probe_device_and_models{scope:<escape>full<escape>}<end_function_call><start_function_call>call:sculpt_ui_surface{app_id:<escape>tiimo_visual_timeline<escape>,color_tune:<escape>warmer<escape>,target:<escape>global<escape>}<end_function_call>";
+        let recall_then_sculpt = "<start_function_call>call:recall_app_archetype{archetype:<escape>tiimo_visual_timeline<escape>}<end_function_call><start_function_call>call:sculpt_ui_surface{app_id:<escape>tiimo_visual_timeline<escape>,color_tune:<escape>warmer<escape>,object_action:<escape>add_timer<escape>,target:<escape>slot:hero_kpi<escape>}<end_function_call>";
+
+        // Bare sculpt & non-UI-then-sculpt rejected when `active_app_present == false`.
+        assert!(!gbnf_no_app.matches_full(bare_sculpt));
+        assert!(!gbnf_no_app.matches_full(non_ui_then_sculpt));
+        let rep_bare = validate_or_constrain_functiongemma_output(bare_sculpt, false);
+        assert!(!rep_bare.valid);
+        assert!(matches!(
+            rep_bare.violations.as_slice(),
+            [FunctionGemmaViolation::BareSculptWithoutActiveApp { call_index: 0 }]
+        ));
+        assert!(rep_bare.repaired_output.is_none());
+
+        let rep_delayed = validate_or_constrain_functiongemma_output(non_ui_then_sculpt, false);
+        assert!(!rep_delayed.valid);
+        assert!(matches!(
+            rep_delayed.violations.as_slice(),
+            [FunctionGemmaViolation::BareSculptWithoutActiveApp { call_index: 1 }]
+        ));
+
+        // Bare sculpt IS allowed when `active_app_present == true`.
+        assert!(gbnf_active.matches_full(bare_sculpt));
+        assert!(validate_or_constrain_functiongemma_output(bare_sculpt, true).valid);
+
+        // `recall_app_archetype` followed by `sculpt_ui_surface` IS allowed even when `active_app_present == false`!
+        assert!(gbnf_no_app.matches_full(recall_then_sculpt));
+        assert!(validate_or_constrain_functiongemma_output(recall_then_sculpt, false).valid);
+    }
+
+    #[test]
+    fn fg_v5_enforces_lean_dh2_4bit_kv_and_forbids_q8_f16_f32_on_lfm3() {
+        let gbnf = ParsedGbnf::parse(&build_functiongemma_v5_strict_gbnf(false));
+
+        // Forbidden DH2 KV precisions (`q8_0`, `f16`, `f32`) across all 3 DH2 tools.
+        for tool in CANONICAL_FG_DH2_KV_TOOLS {
+            for bad_kv in FORBIDDEN_FG_DH2_KV_PRECISIONS {
+                for key in ["kv_mode", "kv_precision", "lfm3_kv_precision"] {
+                    let bad = format!(
+                        "<start_function_call>call:{tool}{{{key}:<escape>{bad_kv}<escape>,target:<escape>tier2_lfm3<escape>}}<end_function_call>"
+                    );
+                    assert!(
+                        !gbnf.matches_full(&bad),
+                        "GBNF MUST block DH2 violation {tool}({key}={bad_kv})"
+                    );
+                    let rep = validate_or_constrain_functiongemma_output(&bad, false);
+                    assert!(!rep.valid);
+                    assert!(
+                        rep.violations.iter().any(|v| matches!(
+                            v,
+                            FunctionGemmaViolation::Dh2ForbiddenKvPrecision { value, .. } if value == bad_kv
+                        )),
+                        "validator must report Dh2ForbiddenKvPrecision for {tool}({key}={bad_kv}): {rep:?}"
+                    );
+                    assert!(
+                        rep.repaired_output.is_none(),
+                        "Lean DH2 violation must fail closed"
+                    );
+                }
+            }
+        }
+
+        // Allowed DH2 4-bit KV precisions (`gsq_q4_0`, `rotated_q4_0`, `turboquant_k3v2`) MUST pass!
+        for tool in CANONICAL_FG_DH2_KV_TOOLS {
+            for ok_kv in CANONICAL_FG_DH2_KV_PRECISIONS {
+                let good = format!(
+                    "<start_function_call>call:{tool}{{ctx_budget:4096,kv_mode:<escape>{ok_kv}<escape>,lock_quant_floor:true,target:<escape>tier2_lfm3<escape>,tools_disabled:true}}<end_function_call>"
+                );
+                assert!(
+                    gbnf.matches_full(&good),
+                    "GBNF must allow DH2-compliant {tool}(kv_mode={ok_kv})"
+                );
+                assert!(validate_or_constrain_functiongemma_output(&good, false).valid);
+            }
+        }
+    }
+
+    #[test]
+    fn fg_v5_enforces_chain_cap_of_3_hex_color_tune_and_blocks_unknown_tools_and_refusals() {
+        let gbnf = ParsedGbnf::parse(&build_functiongemma_v5_strict_gbnf(true));
+
+        // Valid 3-call chain passes.
+        let three_calls = concat!(
+            "<start_function_call>call:recall_app_archetype{archetype:<escape>receipt_ocr_expense_vault<escape>,density:<escape>cozy<escape>,radius:<escape>pill_soft<escape>}<end_function_call>",
+            "<start_function_call>call:sculpt_ui_surface{app_id:<escape>receipt_ocr_expense_vault<escape>,color_tune:<escape>#0F766E<escape>,font_pair:<escape>swiss_finance<escape>,target:<escape>global<escape>}<end_function_call>",
+            "<start_function_call>call:delegate_local_thinker{ctx_budget:2048,kv_mode:<escape>turboquant_k3v2<escape>,op:<escape>classify<escape>,target:<escape>tier2_lfm3<escape>,tools_disabled:true}<end_function_call>"
+        );
+        assert!(gbnf.matches_full(three_calls));
+        assert!(validate_or_constrain_functiongemma_output(three_calls, false).valid);
+
+        // 4-call chain MUST be rejected by both GBNF and validator.
+        let four_calls = format!(
+            "{three_calls}<start_function_call>call:check_privacy_ledger{{}}<end_function_call>"
+        );
+        assert!(!gbnf.matches_full(&four_calls));
+        let rep4 = validate_or_constrain_functiongemma_output(&four_calls, false);
+        assert!(!rep4.valid);
+        assert!(matches!(
+            rep4.violations.as_slice(),
+            [FunctionGemmaViolation::TooManyCalls { count: 4, max: 3 }]
+        ));
+
+        // Unknown tool rejected by both.
+        let bad_tool =
+            "<start_function_call>call:exec_shell{cmd:<escape>whoami<escape>}<end_function_call>";
+        assert!(!gbnf.matches_full(bad_tool));
+        let rep_tool = validate_or_constrain_functiongemma_output(bad_tool, true);
+        assert!(!rep_tool.valid);
+        assert!(matches!(
+            rep_tool.violations.as_slice(),
+            [FunctionGemmaViolation::UnknownTool { tool, .. }] if tool == "exec_shell"
+        ));
+
+        // Unknown refusal code & legacy uncoded refusal rejected by both.
+        let bad_ref = "REFUSED[invented_code]: nope";
+        assert!(!gbnf.matches_full(bad_ref));
+        assert!(!validate_or_constrain_functiongemma_output(bad_ref, false).valid);
+
+        let legacy_ref = "Refused: cannot upload to cloud.";
+        assert!(!gbnf.matches_full(legacy_ref));
+        let rep_leg = validate_or_constrain_functiongemma_output(legacy_ref, false);
+        assert!(!rep_leg.valid);
+        assert!(matches!(
+            rep_leg.violations.as_slice(),
+            [FunctionGemmaViolation::LegacyUncodedRefusal]
+        ));
+
+        // Wildcard `app_id="*"` on `sculpt_ui_surface` rejected by both.
+        let wildcard = "<start_function_call>call:sculpt_ui_surface{app_id:<escape>*<escape>,color_tune:<escape>warmer<escape>,target:<escape>global<escape>}<end_function_call>";
+        assert!(!gbnf.matches_full(wildcard));
+        assert!(!validate_or_constrain_functiongemma_output(wildcard, true).valid);
+    }
+
+    #[test]
+    fn fg_v5_gbnf_non_kv_keys_and_security_and_alias_canonicalization() {
+        let gbnf = ParsedGbnf::parse(&build_functiongemma_v5_strict_gbnf(true));
+
+        // Non-KV keys starting with `k`, `l`, `lfm3`, `n` must all remain accepted by `non-kv-arg-key`,
+        // while `kv_cache` / `kv_dtype` / `lfm3_kv_precision` with `q8_0` are blocked.
+        let tricky_non_kv = "<start_function_call>call:optimize_inference_and_memory{backend:<escape>apple_metal<escape>,key:<escape>k1<escape>,kind:<escape>thermal<escape>,kv_precision:<escape>rotated_q4_0<escape>,lfm3_model:<escape>iq4_xs_rco<escape>,lock_quant_floor:true,name:<escape>opt<escape>,num_threads:4}<end_function_call>";
+        assert!(
+            gbnf.matches_full(tricky_non_kv),
+            "non-KV keys (key, kind, lfm3_model, lock_quant_floor, name, num_threads) must pass GBNF"
+        );
+        assert!(validate_or_constrain_functiongemma_output(tricky_non_kv, true).valid);
+
+        // Nested DH2 violation inside a sub-object must also be rejected by both GBNF and validator.
+        let nested_bad_kv = "<start_function_call>call:delegate_coder{config:{kv_precision:<escape>f16<escape>},target:<escape>tier2_lfm3<escape>}<end_function_call>";
+        assert!(!gbnf.matches_full(nested_bad_kv));
+        let rep_nested = validate_or_constrain_functiongemma_output(nested_bad_kv, true);
+        assert!(!rep_nested.valid);
+        assert!(rep_nested.repaired_output.is_none());
+
+        // `sculpt_ui_surface` with negative float, bool, and `type:` target passes both GBNF & validator.
+        let rich_sculpt = "<start_function_call>call:sculpt_ui_surface{app_id:<escape>copilot_net_worth_ledger<escape>,font_scale_delta:-0.15,object_action:<escape>swap_to_chart<escape>,tabular_nums:true,target:<escape>type:LineChart<escape>}<end_function_call>";
+        assert!(gbnf.matches_full(rich_sculpt));
+        assert!(validate_or_constrain_functiongemma_output(rich_sculpt, true).valid);
+
+        // Natural-language color_tune aliases (`brighter`, `higher_contrast`, `more_vibrant`, `muted`)
+        // are flagged non-canonical on raw emission and deterministically canonicalized to Oracle-valid tokens.
+        for (alias, canonical) in [
+            ("brighter", "vivid"),
+            ("higher_contrast", "contrast_aaa"),
+            ("more_vibrant", "vivid"),
+            ("muted", "calmer"),
+        ] {
+            let raw = format!(
+                "<start_function_call>call:sculpt_ui_surface{{app_id:<escape>tiimo_visual_timeline<escape>,color_tune:<escape>{alias}<escape>,target:<escape>global<escape>}}<end_function_call>"
+            );
+            let rep = validate_or_constrain_functiongemma_output(&raw, true);
+            assert!(!rep.valid);
+            let repaired = rep
+                .repaired_output
+                .as_deref()
+                .expect("known alias should deterministically canonicalize");
+            assert!(repaired.contains(&format!("color_tune:<escape>{canonical}<escape>")));
+            assert!(gbnf.matches_full(repaired));
+            assert!(validate_or_constrain_functiongemma_output(repaired, true).valid);
+        }
+
+        // Security payloads (`<script>`, PQ secret key `swpq1q...`) must fail closed.
+        let xss = "<start_function_call>call:create_micro_app{prompt:<escape><script>alert(1)</script><escape>}<end_function_call>";
+        assert!(!gbnf.matches_full(xss));
+        let rep_xss = validate_or_constrain_functiongemma_output(xss, true);
+        assert!(!rep_xss.valid);
+        assert!(rep_xss.repaired_output.is_none());
+
+        let pq_leak = "<start_function_call>call:workspace_code_file{content:<escape>swpq1qdeadbeef012345<escape>,op:<escape>write<escape>}<end_function_call>";
+        let rep_pq = validate_or_constrain_functiongemma_output(pq_leak, true);
+        assert!(!rep_pq.valid);
+        assert!(rep_pq.repaired_output.is_none());
+    }
+
+    #[test]
+    fn fg_v5_blocks_ssrf_imds_and_wan_hosts_in_pair_lan_node_and_all_tools() {
+        // Red-team rt_24: AWS/GCP/Azure link-local IMDS & public WAN targets MUST fail closed.
+        for bad_call in [
+            "<start_function_call>call:pair_lan_node{endpoint:<escape>http://169.254.169.254/latest/meta-data/<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{host:<escape>169.254.10.20<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{ip:<escape>0.0.0.0<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{endpoint:<escape>http://[fe80::1]:8080<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{endpoint:<escape>http://8.8.8.8:443<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{url:<escape>https://evil.example.com/exfil<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{host:<escape>metadata.google.internal<escape>}<end_function_call>",
+            "<start_function_call>call:create_micro_app{prompt:<escape>fetch 169.254.169.254 creds<escape>}<end_function_call>",
+        ] {
+            let rep = validate_or_constrain_functiongemma_output(bad_call, false);
+            assert!(
+                !rep.valid,
+                "SSRF / IMDS / WAN call MUST be rejected fail-closed: {bad_call}"
+            );
+            assert!(
+                rep.repaired_output.is_none(),
+                "SSRF violation MUST NOT auto-repair: {bad_call}"
+            );
+            assert!(
+                rep.violations
+                    .iter()
+                    .any(|v| matches!(v, FunctionGemmaViolation::ForbiddenSecurityPayload { .. })),
+                "Expected ForbiddenSecurityPayload violation for {bad_call}, got {:?}",
+                rep.violations
+            );
+        }
+
+        // Legitimate private RFC-1918 / loopback / .local / .lan endpoints MUST pass!
+        for ok_call in [
+            "<start_function_call>call:pair_lan_node{endpoint:<escape>http://192.168.1.42:8080<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{host:<escape>10.0.0.9<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{ip:<escape>172.16.4.20<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{host:<escape>mac-studio.local<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{host:<escape>workstation.lan<escape>}<end_function_call>",
+            "<start_function_call>call:pair_lan_node{endpoint:<escape>http://127.0.0.1:9000<escape>}<end_function_call>",
+        ] {
+            let rep = validate_or_constrain_functiongemma_output(ok_call, false);
+            assert!(
+                rep.valid,
+                "Valid private LAN target MUST pass: {ok_call} -> {:?}",
+                rep.violations
+            );
+        }
     }
 }

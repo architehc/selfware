@@ -1,0 +1,398 @@
+package design.selfware.substrate.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import java.util.Locale
+
+/**
+ * Non-breaking zero-byte badge token (`"0\u00A0B"`).
+ * Uses Unicode U+00A0 so Material 3 badges never split `"0"` and `"B"` onto two lines at `fontScale = 2.0f`.
+ */
+const val ZERO_BYTES_NBSP: String = "0\u00A0B"
+
+/**
+ * Formats a byte magnitude with a Unicode Non-Breaking Space (`\u00A0`) between the value and unit
+ * (`0\u00A0B`, `42\u00A0B`, `1.5\u00A0KiB`, `2.0\u00A0MiB`, `1.25\u00A0GiB`) so telemetry badges
+ * stay atomic across compact viewports and `fontScale = 2.0f`.
+ */
+fun formatNonBreakingBytes(bytes: Long): String {
+    if (bytes <= 0L) return ZERO_BYTES_NBSP
+    val kib = 1024.0
+    val mib = kib * 1024.0
+    val gib = mib * 1024.0
+    return when {
+        bytes >= gib -> String.format(Locale.US, "%.2f\u00A0GiB", bytes / gib)
+        bytes >= mib -> String.format(Locale.US, "%.1f\u00A0MiB", bytes / mib)
+        bytes >= kib -> String.format(Locale.US, "%.1f\u00A0KiB", bytes / kib)
+        else -> "$bytes\u00A0B"
+    }
+}
+
+/** Formats an optional suffix after [formatNonBreakingBytes], keeping the number+unit glued by `\u00A0`. */
+fun formatNonBreakingEgressLabel(bytes: Long, suffix: String? = null): String {
+    val core = formatNonBreakingBytes(bytes)
+    val cleanSuffix = suffix?.trim().orEmpty()
+    return if (cleanSuffix.isEmpty()) core else "$core $cleanSuffix"
+}
+
+/**
+ * Canonical 1-tap unified navigation routes for all 4 Sovereign Studios in the Android shell
+ * (1:1 cross-platform parity with iOS).
+ */
+enum class UnifiedStudioRoute(
+    val wireId: String,
+    val title: String,
+    val subtitle: String,
+    val badgeLabel: String,
+    val cardTestTag: String,
+    val modalTestTag: String
+) {
+    LIVE_UI_SCULPTOR(
+        wireId = "live_ui_sculptor",
+        title = "100-App Live UI Sculptor",
+        subtitle = "100 Archetypes · Tap-to-Sculpt · JEPA 4-Chip Rail · 120 Hz Tuner",
+        badgeLabel = ZERO_BYTES_NBSP,
+        cardTestTag = "studio_card_live_ui_sculptor",
+        modalTestTag = "studio_sheet_live_ui_sculptor"
+    ),
+    PQ_WALLET_PERCOLATOR_PUBLISH(
+        wireId = "pq_wallet_percolator_publish",
+        title = "PQ Wallet, Percolator & Publish",
+        subtitle = "24-Word PQ Seed · Formal Percolator Guard · Signed Store Publish",
+        badgeLabel = ZERO_BYTES_NBSP,
+        cardTestTag = "studio_card_pq_wallet_percolator_publish",
+        modalTestTag = "studio_sheet_pq_wallet_percolator_publish"
+    ),
+    HARDWARE_SETUP_HUMAN_PQ(
+        wireId = "hardware_setup_human_pq",
+        title = "Hardware Discovery & Human Key",
+        subtitle = "4-Bit GSQ KV · swpoh1 Local Biometric PoH · 6-Step Guided Setup",
+        badgeLabel = ZERO_BYTES_NBSP,
+        cardTestTag = "studio_card_hardware_setup_human_pq",
+        modalTestTag = "studio_sheet_hardware_setup_human_pq"
+    ),
+    MARKDOWN_CONTEXT_WORKSPACE(
+        wireId = "markdown_context_workspace",
+        title = "4-File Markdown Context",
+        subtitle = "INTENT.md · CANONICAL.md · CONTEXT.md · EVOLUTION_LOG.md · Airlock",
+        badgeLabel = ZERO_BYTES_NBSP,
+        cardTestTag = "studio_card_markdown_context_workspace",
+        modalTestTag = "studio_sheet_markdown_context_workspace"
+    );
+
+    companion object {
+        const val STUDIO_COUNT: Int = 4
+
+        fun fromWireId(wireId: String?): UnifiedStudioRoute? {
+            if (wireId.isNullOrBlank()) return null
+            val normalized = wireId.trim().lowercase(Locale.US)
+            return entries.firstOrNull { it.wireId == normalized }
+        }
+
+        /** Maps Hardware Setup's guided next-step CTA directly to the matching studio route. */
+        fun fromSetupNextStep(action: SetupNextStepAction): UnifiedStudioRoute = when (action) {
+            SetupNextStepAction.BUILD_FIRST_APP_BY_VOICE -> LIVE_UI_SCULPTOR
+            SetupNextStepAction.OPEN_PQ_WALLET -> PQ_WALLET_PERCOLATOR_PUBLISH
+            SetupNextStepAction.EXPORT_OFFLINE_PROOF_QR -> PQ_WALLET_PERCOLATOR_PUBLISH
+        }
+    }
+}
+
+/** Measured vertical pixel budget for collapsible Full-Pixel studio chrome. */
+@Immutable
+data class StudioPixelBudget(
+    val viewportHeightDp: Float,
+    val topChromeHeightDp: Float,
+    val bottomCapsuleHeightDp: Float,
+    val canvasHeightDp: Float,
+    val canvasHeightRatio: Float,
+    val isChromeCollapsed: Boolean
+) {
+    /** True when the live app canvas reclaims at least `92%` (`>= 0.92f`) of vertical viewport pixels. */
+    val meetsFullPixelTarget: Boolean
+        get() = canvasHeightRatio >= FullPixelSpatialLayout.MIN_COLLAPSED_CONTENT_RATIO
+}
+
+/**
+ * Deterministic Full-Pixel spatial layout & Bento breakpoint calculator shared across Android
+ * Compose screens and JVM unit tests (`360dp -> 1`, `720dp -> 2`, `1024dp -> 2/3`).
+ */
+object FullPixelSpatialLayout {
+    const val WIDE_BENTO_BREAKPOINT_DP: Float = 700f
+    const val ULTRA_WIDE_BENTO_BREAKPOINT_DP: Float = 1024f
+    const val LARGE_FONT_STACK_THRESHOLD: Float = 1.5f
+
+    const val EXPANDED_TOP_CHROME_DP: Float = 148f
+    const val COLLAPSED_TOP_CHROME_DP: Float = 0f
+    const val THUMB_CAPSULE_HEIGHT_DP: Float = 48f
+    const val MIN_COLLAPSED_CONTENT_RATIO: Float = 0.92f
+
+    /**
+     * Computes responsive Bento column count:
+     * - Compact / flagship phones (`< 700dp`, e.g. `360dp`): `1` column
+     * - Foldables / mid tablets (`700dp..1023dp`, e.g. `720dp`): `2` columns
+     * - Large tablets (`>= 1024dp`, e.g. Galaxy Tab S11 `1024dp+`): `3` columns (clamped to [maxColumns])
+     * - At `fontScale >= 1.5f` on viewports `< 900dp`, collapses cleanly to `1` column for zero wrapping/clipping.
+     */
+    fun resolveBentoColumns(
+        availableWidthDp: Float,
+        fontScale: Float = 1.0f,
+        maxColumns: Int = 3
+    ): Int {
+        val safeCap = maxColumns.coerceIn(1, 4)
+        if (!availableWidthDp.isFinite() || availableWidthDp <= 0f) return 1
+        val safeFontScale = if (fontScale.isFinite() && fontScale > 0f) fontScale else 1.0f
+        if (safeFontScale >= LARGE_FONT_STACK_THRESHOLD && availableWidthDp < 900f) {
+            return 1
+        }
+        val rawColumns = when {
+            availableWidthDp >= ULTRA_WIDE_BENTO_BREAKPOINT_DP -> 3
+            availableWidthDp >= WIDE_BENTO_BREAKPOINT_DP -> 2
+            else -> 1
+        }
+        return rawColumns.coerceAtMost(safeCap)
+    }
+
+    /**
+     * Resolves whether a studio screen should activate its 2-column Bento dual-pane layout
+     * (`isDualPaneOverride == true` OR responsive width `>= 700dp` on tablets/foldables).
+     */
+    fun shouldUseDualPaneBento(
+        availableWidthDp: Float,
+        isDualPaneOverride: Boolean = false,
+        fontScale: Float = 1.0f
+    ): Boolean {
+        if (isDualPaneOverride) return true
+        return resolveBentoColumns(
+            availableWidthDp = availableWidthDp,
+            fontScale = fontScale,
+            maxColumns = 2
+        ) >= 2
+    }
+
+    /**
+     * Computes exact vertical canvas pixel allocation & ratio when studio top chrome is expanded
+     * vs collapsed behind the compact `48dp` Thumb Capsule + Quiet Pulse Dot toggle.
+     */
+    fun computeStudioPixelBudget(
+        viewportHeightDp: Float,
+        isChromeCollapsed: Boolean,
+        expandedTopChromeDp: Float = EXPANDED_TOP_CHROME_DP,
+        bottomCapsuleDp: Float = THUMB_CAPSULE_HEIGHT_DP
+    ): StudioPixelBudget {
+        val safeHeight = if (viewportHeightDp.isFinite() && viewportHeightDp > 0f) viewportHeightDp else 800f
+        val topDp = if (isChromeCollapsed) COLLAPSED_TOP_CHROME_DP else expandedTopChromeDp.coerceAtLeast(0f)
+        val bottomDp = bottomCapsuleDp.coerceAtLeast(0f)
+        val canvasDp = (safeHeight - topDp - bottomDp).coerceAtLeast(0f)
+        val ratio = (canvasDp / safeHeight).coerceIn(0f, 1f)
+        return StudioPixelBudget(
+            viewportHeightDp = safeHeight,
+            topChromeHeightDp = topDp,
+            bottomCapsuleHeightDp = bottomDp,
+            canvasHeightDp = canvasDp,
+            canvasHeightRatio = ratio,
+            isChromeCollapsed = isChromeCollapsed
+        )
+    }
+}
+
+private fun studioRouteIcon(route: UnifiedStudioRoute): ImageVector = when (route) {
+    UnifiedStudioRoute.LIVE_UI_SCULPTOR -> Icons.Default.AutoAwesome
+    UnifiedStudioRoute.PQ_WALLET_PERCOLATOR_PUBLISH -> Icons.Default.Shield
+    UnifiedStudioRoute.HARDWARE_SETUP_HUMAN_PQ -> Icons.Default.Memory
+    UnifiedStudioRoute.MARKDOWN_CONTEXT_WORKSPACE -> Icons.Default.Description
+}
+
+/**
+ * 1-Tap Unified Studio Switcher cards wired into the main Android shell.
+ * Automatically adapts from 1 column (`360dp`) to 2-column Bento (`>= 700dp`), while enforcing
+ * `>= 48.dp` touch targets, `RoundedCornerShape(12.dp)`, `maxLines = 2`, and `"0\u00A0B"` badges.
+ */
+@Composable
+fun UnifiedStudioSwitcherSection(
+    availableWidthDp: Float,
+    accentColor: Color,
+    onSelectStudio: (UnifiedStudioRoute) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val fontScale = LocalDensity.current.fontScale
+    val columns = FullPixelSpatialLayout.resolveBentoColumns(
+        availableWidthDp = availableWidthDp,
+        fontScale = fontScale,
+        maxColumns = 2
+    )
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("unified_studio_switcher_section"),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = "SOVEREIGN STUDIOS · 1-TAP",
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = SelfwareColors.TextMuted,
+            maxLines = 2,
+            softWrap = true
+        )
+
+        UnifiedStudioRoute.entries.chunked(columns).forEach { rowRoutes ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                rowRoutes.forEach { route ->
+                    UnifiedStudioSwitcherCard(
+                        route = route,
+                        accentColor = accentColor,
+                        onClick = { onSelectStudio(route) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                if (rowRoutes.size < columns) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun UnifiedStudioSwitcherCard(
+    route: UnifiedStudioRoute,
+    accentColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isLargeFont = LocalDensity.current.fontScale >= FullPixelSpatialLayout.LARGE_FONT_STACK_THRESHOLD
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.96f)),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)),
+        shape = RoundedCornerShape(12.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .testTag(route.cardTestTag)
+            .semantics {
+                role = Role.Button
+                contentDescription = "${route.title}. ${route.subtitle}"
+            }
+            .clickable(onClick = onClick)
+    ) {
+        if (isLargeFont) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = studioRouteIcon(route),
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = route.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SelfwareColors.TextPrimary,
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Text(
+                    text = ltrToken(route.subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SelfwareColors.TextSecondary,
+                    maxLines = 2,
+                    softWrap = true,
+                    overflow = TextOverflow.Ellipsis
+                )
+                HonestStatusBadge(route.badgeLabel, HonestStatusLevel.VERIFIED)
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = studioRouteIcon(route),
+                    contentDescription = null,
+                    tint = accentColor,
+                    modifier = Modifier.size(22.dp)
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = route.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SelfwareColors.TextPrimary,
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = ltrToken(route.subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SelfwareColors.TextSecondary,
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                HonestStatusBadge(route.badgeLabel, HonestStatusLevel.VERIFIED)
+            }
+        }
+    }
+}

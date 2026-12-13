@@ -10,18 +10,12 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -67,6 +61,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import design.selfware.substrate.bridge.BiometricApprovalProofModel
@@ -127,8 +122,7 @@ fun ClarificationSheet(
             accentColor = accentColor,
             modifier = Modifier
                 .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.navigationBars.exclude(WindowInsets.ime))
-                .imePadding()
+                .safeDrawingPadding()
         )
     }
 }
@@ -171,9 +165,7 @@ fun ClarificationSheetContent(
 
     Column(
         modifier = modifier
-            .statusBarsPadding()
-            .windowInsetsPadding(WindowInsets.navigationBars.exclude(WindowInsets.ime))
-            .imePadding()
+            .safeDrawingPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 18.dp, vertical = 14.dp)
             .testTag(if (isCritical) "v44_biometric_clarification_sheet" else "v44_clarification_sheet"),
@@ -290,7 +282,13 @@ fun ClarificationSheetContent(
                         .heightIn(min = 48.dp)
                         .testTag("v44_clarify_pill_0")
                 ) {
-                    Text("Continue", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = "Continue",
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             } else {
                 FlowRow(
@@ -313,14 +311,14 @@ fun ClarificationSheetContent(
                         }
                         Surface(
                             color = chipBg,
-                            shape = RoundedCornerShape(999.dp),
+                            shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(
                                 width = if (isPrimary) 1.5.dp else 1.dp,
                                 color = if (isPrimary) accentColor.copy(alpha = 0.75f) else palette.hairline
                             ),
                             modifier = Modifier
                                 .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                .clip(RoundedCornerShape(999.dp))
+                                .clip(RoundedCornerShape(12.dp))
                                 .clickable { onSelectOption(option, null) }
                                 .testTag("v44_clarify_pill_$idx")
                                 .semantics(mergeDescendants = true) {
@@ -329,7 +327,7 @@ fun ClarificationSheetContent(
                                 }
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
@@ -337,7 +335,10 @@ fun ClarificationSheetContent(
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 13.sp,
                                     fontWeight = if (isPrimary) FontWeight.Bold else FontWeight.SemiBold,
-                                    color = inkColor
+                                    color = inkColor,
+                                    maxLines = 2,
+                                    softWrap = true,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -387,14 +388,14 @@ fun ClarificationSheetContent(
                         }
                         Surface(
                             color = bg,
-                            shape = RoundedCornerShape(999.dp),
+                            shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(
                                 width = if (isSelected) 1.5.dp else 1.dp,
                                 color = if (isSelected) palette.statusBlocked else palette.hairline
                             ),
                             modifier = Modifier
                                 .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                .clip(RoundedCornerShape(999.dp))
+                                .clip(RoundedCornerShape(12.dp))
                                 .clickable {
                                     selectedCriticalOption = option
                                     biometricError = null
@@ -428,7 +429,10 @@ fun ClarificationSheetContent(
                                         HonestStatusLevel.BLOCKED.textColor()
                                     } else {
                                         palette.textPrimary
-                                    }
+                                    },
+                                    maxLines = 2,
+                                    softWrap = true,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -541,7 +545,10 @@ fun ClarificationSheetContent(
                             Spacer(modifier = Modifier.size(6.dp))
                             Text(
                                 text = "Confirm with Biometrics",
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -557,7 +564,10 @@ fun ClarificationSheetContent(
                         Text(
                             text = "Cancel",
                             color = SelfwareColors.TextPrimary,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            softWrap = true,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -578,7 +588,10 @@ fun ClarificationSheetContent(
                         Text(
                             text = "Cancel",
                             color = SelfwareColors.TextPrimary,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            softWrap = true,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
 
@@ -610,7 +623,10 @@ fun ClarificationSheetContent(
                             Spacer(modifier = Modifier.size(6.dp))
                             Text(
                                 text = "Confirm with Biometrics",
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }

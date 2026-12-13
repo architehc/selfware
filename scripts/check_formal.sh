@@ -20,6 +20,10 @@
 #        DeviceCapabilityHonestyBounds.lean -> device_capability_honesty_table.json
 #        BuilderSelfEvolutionBounds.lean    -> builder_self_evolution_table.json
 #        MarkdownCanonicalContextBounds.lean -> markdown_canonical_context_table.json
+#        PqWalletAndPercolatorSafetyBounds.lean -> pq_wallet_percolator_safety_table.json
+#        HardwareSetupAndHumanPqAttestationBounds.lean -> hardware_setup_human_pq_table.json
+#        HeartbeatAndPipelineSoundnessBounds.lean -> heartbeat_pipeline_soundness_table.json
+#        ComponentCompositionLatticeBounds.lean -> component_composition_lattice_table.json
 #
 # Usage: scripts/check_formal.sh [--write]
 #   --write   regenerate the committed tables instead of comparing.
@@ -209,6 +213,10 @@ check_mobile_formal_model UiLayoutAndContrastBounds.lean "${FORMAL}/ui_layout_co
 check_mobile_formal_model DeviceCapabilityHonestyBounds.lean "${FORMAL}/device_capability_honesty_table.json" 5
 check_mobile_formal_model BuilderSelfEvolutionBounds.lean "${FORMAL}/builder_self_evolution_table.json" 4
 check_mobile_formal_model MarkdownCanonicalContextBounds.lean "${FORMAL}/markdown_canonical_context_table.json" 4
+check_mobile_formal_model PqWalletAndPercolatorSafetyBounds.lean "${FORMAL}/pq_wallet_percolator_safety_table.json" 4
+check_mobile_formal_model HardwareSetupAndHumanPqAttestationBounds.lean "${FORMAL}/hardware_setup_human_pq_table.json" 4
+check_mobile_formal_model HeartbeatAndPipelineSoundnessBounds.lean "${FORMAL}/heartbeat_pipeline_soundness_table.json" 4
+check_mobile_formal_model ComponentCompositionLatticeBounds.lean "${FORMAL}/component_composition_lattice_table.json" 4
 
 if [ "${WRITE}" -eq 0 ]; then
     echo "check_formal: OK — all models check and every exported table matches."

@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -29,8 +31,11 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -1086,7 +1091,8 @@ fun FloatingPhiOrbOverlay(
     privacySheetContent: @Composable () -> Unit,
     modelsSheetContent: @Composable () -> Unit,
     modifier: Modifier = Modifier,
-    workspaceSheetContent: @Composable () -> Unit = {}
+    workspaceSheetContent: @Composable () -> Unit = {},
+    onOpenStudioRoute: ((UnifiedStudioRoute) -> Unit)? = null
 ) {
     val density = LocalDensity.current
     val calmMode = reduceMotion || thermalThrottled
@@ -1299,7 +1305,11 @@ fun FloatingPhiOrbOverlay(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .windowInsetsPadding(WindowInsets.navigationBars.exclude(WindowInsets.ime))
+                        .windowInsetsPadding(
+                            WindowInsets.navigationBars
+                                .union(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                                .exclude(WindowInsets.ime)
+                        )
                         .imePadding()
                         .testTag(currentSheet.testTag)
                 ) {
@@ -1319,9 +1329,11 @@ fun FloatingPhiOrbOverlay(
                         )
                         IconButton(
                             onClick = { controller.dismissSheet() },
-                            modifier = Modifier.semantics {
-                                contentDescription = "Close ${currentSheet.title}"
-                            }
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .semantics {
+                                    contentDescription = "Close ${currentSheet.title}"
+                                }
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Close,
@@ -1338,6 +1350,7 @@ fun FloatingPhiOrbOverlay(
                             apps = apps,
                             activeApp = activeApp,
                             accentColor = accentColor,
+                            availableWidthDp = controller.effectiveViewport.safeContentWidthDp(),
                             onNewMorph = {
                                 onNewMorph()
                                 controller.dismissSheet()
@@ -1348,6 +1361,12 @@ fun FloatingPhiOrbOverlay(
                             },
                             onOpenWorkspaceScm = {
                                 controller.openSheet(OrbSheet.WORKSPACE_SCM)
+                            },
+                            onOpenStudioRoute = onOpenStudioRoute?.let { openStudio ->
+                                { route ->
+                                    controller.dismissSheet()
+                                    openStudio(route)
+                                }
                             }
                         )
                         OrbSheet.PRIVACY_PERIPHERALS -> Box(
@@ -1478,9 +1497,11 @@ private fun SwitchAppSheetContent(
     apps: List<MicroAppBundle>,
     activeApp: MicroAppBundle?,
     accentColor: Color,
+    availableWidthDp: Float = 360f,
     onNewMorph: () -> Unit,
     onSelectApp: (MicroAppBundle) -> Unit,
-    onOpenWorkspaceScm: (() -> Unit)? = null
+    onOpenWorkspaceScm: (() -> Unit)? = null,
+    onOpenStudioRoute: ((UnifiedStudioRoute) -> Unit)? = null
 ) {
     Column(
         modifier = Modifier
@@ -1489,6 +1510,13 @@ private fun SwitchAppSheetContent(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        if (onOpenStudioRoute != null) {
+            UnifiedStudioSwitcherSection(
+                availableWidthDp = availableWidthDp,
+                accentColor = accentColor,
+                onSelectStudio = onOpenStudioRoute
+            )
+        }
         if (onOpenWorkspaceScm != null) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
@@ -1496,6 +1524,7 @@ private fun SwitchAppSheetContent(
                 border = BorderStroke(1.dp, SelfwareColors.Accent.copy(alpha = 0.45f)),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .testTag("switch_app_open_workspace_scm")
                     .clickable(onClick = onOpenWorkspaceScm)
             ) {
@@ -1515,15 +1544,21 @@ private fun SwitchAppSheetContent(
                             text = "Encrypted Workspaces & SCM",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = SelfwareColors.TextPrimary
+                            color = SelfwareColors.TextPrimary,
+                            maxLines = 2,
+                            softWrap = true,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = "Manage isolated AES-256-GCM workspaces, files, branches, commits & rollback",
                             style = MaterialTheme.typography.bodySmall,
-                            color = SelfwareColors.TextSecondary
+                            color = SelfwareColors.TextSecondary,
+                            maxLines = 2,
+                            softWrap = true,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                    HonestStatusBadge("0 B", HonestStatusLevel.VERIFIED)
+                    HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
                 }
             }
         }

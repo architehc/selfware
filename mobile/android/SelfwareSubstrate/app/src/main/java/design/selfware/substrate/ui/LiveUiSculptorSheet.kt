@@ -2,6 +2,10 @@ package design.selfware.substrate.ui
 
 import android.os.Build
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -9,6 +13,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -35,7 +40,10 @@ import androidx.compose.material.icons.filled.AddBox
 import androidx.compose.material.icons.filled.AddCircle
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Contrast
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Sensors
@@ -43,6 +51,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -57,6 +66,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
@@ -69,6 +79,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -1346,7 +1357,8 @@ fun LiveUiSculptorSheet(
     onDismiss: () -> Unit,
     onWireContextChanged: (SelectedObjectWireContext) -> Unit = {},
     onJepaChipTriggered: (JepaNextStepChip) -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    initialChromeCollapsed: Boolean = false
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -1359,15 +1371,19 @@ fun LiveUiSculptorSheet(
             initialState = initialState,
             isDualPane = isDualPane,
             onWireContextChanged = onWireContextChanged,
-            onJepaChipTriggered = onJepaChipTriggered
+            onJepaChipTriggered = onJepaChipTriggered,
+            initialChromeCollapsed = initialChromeCollapsed,
+            onClose = onDismiss
         )
     }
 }
 
 /**
  * Native Material 3 100-App Voice Studio UI:
- * - Supports responsive **Foldable Dual-Pane Posture** (`isDualPane = true` splits live semantic
- *   canvas and side tuner/inspector cleanly with zero overlap).
+ * - Supports responsive **BoxWithConstraints >= 700dp 2-Column Bento / Foldable Dual-Pane Posture**
+ *   (tablets & foldables split live semantic canvas and side tuner/inspector with zero overlap).
+ * - Full-Pixel collapsible studio chrome via floating bottom **Thumb Capsule + Quiet Pulse Dot**
+ *   (`isChromeCollapsed`) freeing `> 92%` of vertical pixels on compact `360dp` phones.
  * - Tappable semantic object cards with high-contrast animated focus ring emitting `sel=<slot>`.
  * - Honest Android device capability strip (Material You, Foldable Dual-Pane, ML Kit OCR, BLE GATT,
  *   NFC NDEF, StrongBox HSM, API 31+ On-Device STT vs API 29-30 local PCM, Budget 4 GB tier).
@@ -1381,10 +1397,15 @@ fun LiveUiSculptorStudioScreen(
     isDualPane: Boolean = false,
     onWireContextChanged: (SelectedObjectWireContext) -> Unit = {},
     onJepaChipTriggered: (JepaNextStepChip) -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    initialChromeCollapsed: Boolean = false,
+    onClose: (() -> Unit)? = null
 ) {
     var studioState by remember(initialState.current.archetypeId, initialState.hardwareProfile) {
         mutableStateOf(initialState)
+    }
+    var isChromeCollapsed by remember(initialChromeCollapsed) {
+        mutableStateOf(initialChromeCollapsed)
     }
 
     LaunchedEffect(studioState.wireContext) {
@@ -1393,125 +1414,295 @@ fun LiveUiSculptorStudioScreen(
 
     val tokens = studioState.resolvedTokens
     val badgePalette = if (tokens.isDark) SelfwarePalette.Dark else SelfwarePalette.Light
+    val fontScale = LocalDensity.current.fontScale
+
+    SyncSystemBarAppearance(isDarkSurface = tokens.isDark)
 
     CompositionLocalProvider(LocalSelfwarePalette provides badgePalette) {
-        Box(
+        BoxWithConstraints(
             modifier = modifier
                 .fillMaxSize()
                 .background(tokens.canvas)
                 .safeDrawingPadding()
                 .testTag("live_ui_sculptor_studio")
         ) {
-            if (isDualPane) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag("sculptor_dual_pane_root")
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .weight(1.12f)
-                            .fillMaxHeight()
-                            .verticalScroll(rememberScrollState())
-                            .padding(16.dp)
-                            .testTag("sculptor_dual_pane_canvas"),
-                        verticalArrangement = Arrangement.spacedBy(studioState.current.density.sectionSpacingDp + 4.dp)
-                    ) {
-                        StudioHeaderSection(studioState = studioState, tokens = tokens)
-                        ArchetypeSwitcherSection(
-                            studioState = studioState,
-                            tokens = tokens,
-                            onSelectArchetype = { studioState = studioState.selectArchetype(it) }
-                        )
-                        SemanticCanvasSection(
-                            studioState = studioState,
-                            tokens = tokens,
-                            onSelectSlot = { studioState = studioState.selectSlot(it) }
-                        )
-                    }
+            val effectiveDualPane = FullPixelSpatialLayout.shouldUseDualPaneBento(
+                availableWidthDp = maxWidth.value,
+                isDualPaneOverride = isDualPane,
+                fontScale = fontScale
+            )
+            val collapsedCanvasBentoCols = FullPixelSpatialLayout.resolveBentoColumns(
+                availableWidthDp = maxWidth.value,
+                fontScale = fontScale,
+                maxColumns = 2
+            )
+            val pixelBudget = FullPixelSpatialLayout.computeStudioPixelBudget(
+                viewportHeightDp = maxHeight.value,
+                isChromeCollapsed = isChromeCollapsed
+            )
 
-                    Box(
-                        modifier = Modifier
-                            .width(4.dp)
-                            .fillMaxHeight()
-                            .background(tokens.hairline)
-                            .testTag("sculptor_dual_pane_hinge_divider")
-                    )
-
-                    Column(
-                        modifier = Modifier
-                            .weight(0.88f)
-                            .fillMaxHeight()
-                            .verticalScroll(rememberScrollState())
-                            .padding(16.dp)
-                            .testTag("sculptor_dual_pane_inspector"),
-                        verticalArrangement = Arrangement.spacedBy(studioState.current.density.sectionSpacingDp + 4.dp)
-                    ) {
-                        JepaNextStepRailSection(
-                            studioState = studioState,
-                            tokens = tokens,
-                            onTriggerChip = { num ->
-                                val (nextState, chip) = studioState.applyJepaChip(num)
-                                studioState = nextState
-                                if (chip != null) onJepaChipTriggered(chip)
-                            }
-                        )
-                        AndroidCapabilityStripSection(studioState = studioState, tokens = tokens)
-                        LiveTunerStripSection(
-                            studioState = studioState,
-                            tokens = tokens,
-                            onWarmer = { studioState = studioState.applyWarmer() },
-                            onCooler = { studioState = studioState.applyCooler() },
-                            onToggleAaa = { studioState = studioState.toggleHighContrastAaa() },
-                            onSelectPalette = { studioState = studioState.setPalette(it) },
-                            onSelectFont = { studioState = studioState.setFontPair(it) },
-                            onSelectDensity = { studioState = studioState.setDensity(it) },
-                            onUndo = { studioState = studioState.undo() }
-                        )
-                    }
-                }
-            } else {
-                Column(
+            Column(modifier = Modifier.fillMaxSize()) {
+                Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp, vertical = 14.dp)
-                        .testTag("sculptor_single_pane_column"),
-                    verticalArrangement = Arrangement.spacedBy(studioState.current.density.sectionSpacingDp + 4.dp)
+                        .weight(1f)
+                        .fillMaxWidth()
                 ) {
-                    StudioHeaderSection(studioState = studioState, tokens = tokens)
-                    JepaNextStepRailSection(
-                        studioState = studioState,
-                        tokens = tokens,
-                        onTriggerChip = { num ->
-                            val (nextState, chip) = studioState.applyJepaChip(num)
-                            studioState = nextState
-                            if (chip != null) onJepaChipTriggered(chip)
+                    if (isChromeCollapsed) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                                .testTag("sculptor_full_pixel_canvas"),
+                            verticalArrangement = Arrangement.spacedBy(studioState.current.density.sectionSpacingDp)
+                        ) {
+                            SemanticCanvasSection(
+                                studioState = studioState,
+                                tokens = tokens,
+                                bentoColumns = collapsedCanvasBentoCols,
+                                onSelectSlot = { studioState = studioState.selectSlot(it) }
+                            )
                         }
-                    )
-                    ArchetypeSwitcherSection(
-                        studioState = studioState,
-                        tokens = tokens,
-                        onSelectArchetype = { studioState = studioState.selectArchetype(it) }
-                    )
-                    SemanticCanvasSection(
-                        studioState = studioState,
-                        tokens = tokens,
-                        onSelectSlot = { studioState = studioState.selectSlot(it) }
-                    )
-                    AndroidCapabilityStripSection(studioState = studioState, tokens = tokens)
-                    LiveTunerStripSection(
-                        studioState = studioState,
-                        tokens = tokens,
-                        onWarmer = { studioState = studioState.applyWarmer() },
-                        onCooler = { studioState = studioState.applyCooler() },
-                        onToggleAaa = { studioState = studioState.toggleHighContrastAaa() },
-                        onSelectPalette = { studioState = studioState.setPalette(it) },
-                        onSelectFont = { studioState = studioState.setFontPair(it) },
-                        onSelectDensity = { studioState = studioState.setDensity(it) },
-                        onUndo = { studioState = studioState.undo() }
-                    )
+                    } else if (effectiveDualPane) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("sculptor_dual_pane_root")
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1.12f)
+                                    .fillMaxHeight()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(16.dp)
+                                    .testTag("sculptor_dual_pane_canvas"),
+                                verticalArrangement = Arrangement.spacedBy(studioState.current.density.sectionSpacingDp + 4.dp)
+                            ) {
+                                StudioHeaderSection(
+                                    studioState = studioState,
+                                    tokens = tokens,
+                                    onClose = onClose
+                                )
+                                ArchetypeSwitcherSection(
+                                    studioState = studioState,
+                                    tokens = tokens,
+                                    onSelectArchetype = { studioState = studioState.selectArchetype(it) }
+                                )
+                                SemanticCanvasSection(
+                                    studioState = studioState,
+                                    tokens = tokens,
+                                    bentoColumns = 1,
+                                    onSelectSlot = { studioState = studioState.selectSlot(it) }
+                                )
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .width(4.dp)
+                                    .fillMaxHeight()
+                                    .background(tokens.hairline)
+                                    .testTag("sculptor_dual_pane_hinge_divider")
+                            )
+
+                            Column(
+                                modifier = Modifier
+                                    .weight(0.88f)
+                                    .fillMaxHeight()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(16.dp)
+                                    .testTag("sculptor_dual_pane_inspector"),
+                                verticalArrangement = Arrangement.spacedBy(studioState.current.density.sectionSpacingDp + 4.dp)
+                            ) {
+                                JepaNextStepRailSection(
+                                    studioState = studioState,
+                                    tokens = tokens,
+                                    onTriggerChip = { num ->
+                                        val (nextState, chip) = studioState.applyJepaChip(num)
+                                        studioState = nextState
+                                        if (chip != null) onJepaChipTriggered(chip)
+                                    }
+                                )
+                                AndroidCapabilityStripSection(studioState = studioState, tokens = tokens)
+                                LiveTunerStripSection(
+                                    studioState = studioState,
+                                    tokens = tokens,
+                                    onWarmer = { studioState = studioState.applyWarmer() },
+                                    onCooler = { studioState = studioState.applyCooler() },
+                                    onToggleAaa = { studioState = studioState.toggleHighContrastAaa() },
+                                    onSelectPalette = { studioState = studioState.setPalette(it) },
+                                    onSelectFont = { studioState = studioState.setFontPair(it) },
+                                    onSelectDensity = { studioState = studioState.setDensity(it) },
+                                    onUndo = { studioState = studioState.undo() }
+                                )
+                            }
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp, vertical = 14.dp)
+                                .testTag("sculptor_single_pane_column"),
+                            verticalArrangement = Arrangement.spacedBy(studioState.current.density.sectionSpacingDp + 4.dp)
+                        ) {
+                            StudioHeaderSection(
+                                studioState = studioState,
+                                tokens = tokens,
+                                onClose = onClose
+                            )
+                            JepaNextStepRailSection(
+                                studioState = studioState,
+                                tokens = tokens,
+                                onTriggerChip = { num ->
+                                    val (nextState, chip) = studioState.applyJepaChip(num)
+                                    studioState = nextState
+                                    if (chip != null) onJepaChipTriggered(chip)
+                                }
+                            )
+                            ArchetypeSwitcherSection(
+                                studioState = studioState,
+                                tokens = tokens,
+                                onSelectArchetype = { studioState = studioState.selectArchetype(it) }
+                            )
+                            SemanticCanvasSection(
+                                studioState = studioState,
+                                tokens = tokens,
+                                bentoColumns = 1,
+                                onSelectSlot = { studioState = studioState.selectSlot(it) }
+                            )
+                            AndroidCapabilityStripSection(studioState = studioState, tokens = tokens)
+                            LiveTunerStripSection(
+                                studioState = studioState,
+                                tokens = tokens,
+                                onWarmer = { studioState = studioState.applyWarmer() },
+                                onCooler = { studioState = studioState.applyCooler() },
+                                onToggleAaa = { studioState = studioState.toggleHighContrastAaa() },
+                                onSelectPalette = { studioState = studioState.setPalette(it) },
+                                onSelectFont = { studioState = studioState.setFontPair(it) },
+                                onSelectDensity = { studioState = studioState.setDensity(it) },
+                                onUndo = { studioState = studioState.undo() }
+                            )
+                        }
+                    }
                 }
+
+                StudioThumbCapsuleBar(
+                    studioState = studioState,
+                    tokens = tokens,
+                    badgePalette = badgePalette,
+                    isChromeCollapsed = isChromeCollapsed,
+                    pixelBudget = pixelBudget,
+                    onToggleChrome = { isChromeCollapsed = !isChromeCollapsed },
+                    onClose = onClose
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StudioThumbCapsuleBar(
+    studioState: LiveUiSculptorState,
+    tokens: PaletteGenomeTokens,
+    badgePalette: SelfwarePalette,
+    isChromeCollapsed: Boolean,
+    pixelBudget: StudioPixelBudget,
+    onToggleChrome: () -> Unit,
+    onClose: (() -> Unit)?
+) {
+    val isLargeFont = LocalDensity.current.fontScale >= FullPixelSpatialLayout.LARGE_FONT_STACK_THRESHOLD
+    val pulseTransition = rememberInfiniteTransition(label = "quiet_pulse_dot")
+    val pulseAlpha by pulseTransition.animateFloat(
+        initialValue = 0.52f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1800),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "quiet_pulse_alpha"
+    )
+    val canvasPct = (pixelBudget.canvasHeightRatio * 100f).toInt().coerceIn(0, 100)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(tokens.canvas)
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .testTag("sculptor_thumb_capsule_bar"),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Surface(
+            color = tokens.panel,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.2.dp, if (isChromeCollapsed) tokens.accent else tokens.hairline),
+            shadowElevation = 4.dp,
+            modifier = Modifier
+                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(onClick = onToggleChrome)
+                .testTag("sculptor_thumb_capsule_toggle")
+                .semantics {
+                    role = Role.Button
+                    selected = isChromeCollapsed
+                    contentDescription = if (isChromeCollapsed) {
+                        "Expand studio controls. Canvas currently using $canvasPct percent of height."
+                    } else {
+                        "Collapse top studio chrome for full-pixel canvas."
+                    }
+                }
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .alpha(pulseAlpha)
+                        .clip(CircleShape)
+                        .background(badgePalette.statusVerified)
+                        .testTag("sculptor_quiet_pulse_dot")
+                )
+                Text(
+                    text = if (isChromeCollapsed) {
+                        ltrToken("Studio Controls · $canvasPct%")
+                    } else if (isLargeFont) {
+                        "Full Canvas"
+                    } else {
+                        ltrToken("Full Canvas · v${studioState.current.version} · $ZERO_BYTES_NBSP")
+                    },
+                    color = tokens.textPrimary,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp,
+                    maxLines = 2,
+                    softWrap = true,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Icon(
+                    imageVector = if (isChromeCollapsed) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = null,
+                    tint = tokens.accentInk,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+        if (isChromeCollapsed && onClose != null) {
+            Spacer(modifier = Modifier.width(8.dp))
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .testTag("sculptor_capsule_close_button")
+                    .semantics { contentDescription = "Close Live UI Sculptor Studio" }
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = null,
+                    tint = tokens.textSecondary
+                )
             }
         }
     }
@@ -1521,7 +1712,8 @@ fun LiveUiSculptorStudioScreen(
 @Composable
 private fun StudioHeaderSection(
     studioState: LiveUiSculptorState,
-    tokens: PaletteGenomeTokens
+    tokens: PaletteGenomeTokens,
+    onClose: (() -> Unit)? = null
 ) {
     val arch = studioState.activeArchetype
     val fontFamily = studioState.current.fontPair.composeFontFamily
@@ -1536,16 +1728,38 @@ private fun StudioHeaderSection(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = arch.displayName,
-                    color = tokens.textPrimary,
-                    fontFamily = fontFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 18.sp,
-                    modifier = Modifier
-                        .testTag("sculptor_archetype_title")
-                        .semantics { heading() }
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = arch.displayName,
+                        color = tokens.textPrimary,
+                        fontFamily = fontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("sculptor_archetype_title")
+                            .semantics { heading() }
+                    )
+                    if (onClose != null) {
+                        IconButton(
+                            onClick = onClose,
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("sculptor_close_button")
+                                .semantics { contentDescription = "Close Live UI Sculptor Studio" }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = null,
+                                tint = tokens.textSecondary
+                            )
+                        }
+                    }
+                }
                 WireSelectionPill(
                     wireTag = studioState.wireContext.compactSelectionTag,
                     tokens = tokens
@@ -1572,6 +1786,21 @@ private fun StudioHeaderSection(
                     wireTag = studioState.wireContext.compactSelectionTag,
                     tokens = tokens
                 )
+                if (onClose != null) {
+                    IconButton(
+                        onClick = onClose,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("sculptor_close_button")
+                            .semantics { contentDescription = "Close Live UI Sculptor Studio" }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = null,
+                            tint = tokens.textSecondary
+                        )
+                    }
+                }
             }
         }
 
@@ -1642,10 +1871,11 @@ private fun WireSelectionPill(
         fontFamily = FontFamily.Monospace,
         fontWeight = FontWeight.Bold,
         fontSize = 12.sp,
-        maxLines = 1,
-        softWrap = false,
+        maxLines = 2,
+        softWrap = true,
+        overflow = TextOverflow.Ellipsis,
         modifier = Modifier
-            .clip(RoundedCornerShape(50))
+            .clip(RoundedCornerShape(12.dp))
             .background(tokens.accent)
             .padding(horizontal = 10.dp, vertical = 6.dp)
             .testTag("sculptor_wire_sel_tag")
@@ -1696,14 +1926,232 @@ private fun ArchetypeSwitcherSection(
 private fun SemanticCanvasSection(
     studioState: LiveUiSculptorState,
     tokens: PaletteGenomeTokens,
+    bentoColumns: Int = 1,
     onSelectSlot: (SemanticObjectSlot) -> Unit
 ) {
     val arch = studioState.activeArchetype
     val fontFamily = studioState.current.fontPair.composeFontFamily
+    val spacing = studioState.current.density.sectionSpacingDp
+
+    val cards: List<@Composable () -> Unit> = listOf(
+        {
+            SemanticObjectCard(
+                slot = SemanticObjectSlot.HERO_KPI,
+                selectedSlot = studioState.current.selectedSlot,
+                tokens = tokens,
+                cardPadding = studioState.current.density.cardPaddingDp,
+                onClick = { onSelectSlot(SemanticObjectSlot.HERO_KPI) }
+            ) {
+                Text(
+                    text = ltrToken(arch.heroMetricLabel),
+                    color = tokens.textSecondary,
+                    fontFamily = fontFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 12.sp
+                )
+                Text(
+                    text = ltrToken(arch.heroMetricValue),
+                    color = tokens.textPrimary,
+                    fontFamily = fontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 22.sp
+                )
+            }
+        },
+        {
+            SemanticObjectCard(
+                slot = SemanticObjectSlot.PRIMARY_CHART,
+                selectedSlot = studioState.current.selectedSlot,
+                tokens = tokens,
+                cardPadding = studioState.current.density.cardPaddingDp,
+                onClick = { onSelectSlot(SemanticObjectSlot.PRIMARY_CHART) }
+            ) {
+                Text(
+                    text = ltrToken(arch.chartSummary),
+                    color = tokens.textSecondary,
+                    fontFamily = fontFamily,
+                    fontSize = 12.sp
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(34.dp),
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(0.42f, 0.65f, 0.54f, 0.82f, 0.71f, 0.94f, 0.87f).forEach { ratio ->
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height((ratio * 32f).dp.coerceAtLeast(10.dp))
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(tokens.accent)
+                        )
+                    }
+                }
+            }
+        },
+        {
+            SemanticObjectCard(
+                slot = SemanticObjectSlot.FILTER_BAR,
+                selectedSlot = studioState.current.selectedSlot,
+                tokens = tokens,
+                cardPadding = studioState.current.density.cardPaddingDp,
+                onClick = { onSelectSlot(SemanticObjectSlot.FILTER_BAR) }
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("Today", "7D", "Offline", arch.family.displayName).forEach { label ->
+                        Text(
+                            text = label,
+                            color = tokens.accentInk,
+                            fontFamily = fontFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 11.sp,
+                            maxLines = 2,
+                            softWrap = true,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(tokens.panelAlt)
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+        },
+        {
+            SemanticObjectCard(
+                slot = SemanticObjectSlot.QUICK_ADD,
+                selectedSlot = studioState.current.selectedSlot,
+                tokens = tokens,
+                cardPadding = studioState.current.density.cardPaddingDp,
+                onClick = { onSelectSlot(SemanticObjectSlot.QUICK_ADD) }
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AddCircle,
+                        contentDescription = null,
+                        tint = tokens.accentInk,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = arch.quickAddLabel,
+                        color = tokens.textPrimary,
+                        fontFamily = fontFamily,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        },
+        {
+            SemanticObjectCard(
+                slot = SemanticObjectSlot.MAIN_LIST,
+                selectedSlot = studioState.current.selectedSlot,
+                tokens = tokens,
+                cardPadding = studioState.current.density.cardPaddingDp,
+                onClick = { onSelectSlot(SemanticObjectSlot.MAIN_LIST) }
+            ) {
+                arch.sampleItems.forEachIndexed { idx, row ->
+                    Text(
+                        text = ltrToken("${idx + 1}. $row"),
+                        color = tokens.textPrimary,
+                        fontFamily = fontFamily,
+                        fontSize = 13.sp
+                    )
+                }
+                if (studioState.current.addedObjects.isNotEmpty()) {
+                    studioState.current.addedObjects.forEachIndexed { idx, added ->
+                        Text(
+                            text = ltrToken("+ [${idx + 1}] $added · Added locally"),
+                            color = tokens.accentInk,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
+                            modifier = Modifier.testTag("sculptor_added_object_$idx")
+                        )
+                    }
+                }
+            }
+        },
+        {
+            SemanticObjectCard(
+                slot = SemanticObjectSlot.DEVICE_HUD,
+                selectedSlot = studioState.current.selectedSlot,
+                tokens = tokens,
+                cardPadding = studioState.current.density.cardPaddingDp,
+                onClick = { onSelectSlot(SemanticObjectSlot.DEVICE_HUD) }
+            ) {
+                val eval = AndroidDeviceCapabilityGate.evaluate(
+                    arch.highlightedCapability,
+                    studioState.hardwareProfile
+                )
+                Text(
+                    text = ltrToken("${eval.capability.title} · ${studioState.hardwareProfile.label}"),
+                    color = tokens.textPrimary,
+                    fontFamily = fontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                )
+                Text(
+                    text = ltrToken("${eval.statusLabel} — ${eval.detail}"),
+                    color = tokens.textSecondary,
+                    fontFamily = fontFamily,
+                    fontSize = 12.sp
+                )
+            }
+        },
+        {
+            SemanticObjectCard(
+                slot = SemanticObjectSlot.BOTTOM_CTA,
+                selectedSlot = studioState.current.selectedSlot,
+                tokens = tokens,
+                cardPadding = studioState.current.density.cardPaddingDp,
+                onClick = { onSelectSlot(SemanticObjectSlot.BOTTOM_CTA) }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .sizeIn(minHeight = 48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(tokens.accent)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Bolt,
+                        contentDescription = null,
+                        tint = tokens.onAccent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = arch.bottomCtaLabel,
+                        color = tokens.onAccent,
+                        fontFamily = fontFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    )
 
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(studioState.current.density.sectionSpacingDp)
+        verticalArrangement = Arrangement.spacedBy(spacing)
     ) {
         Text(
             text = ltrToken("TAP ANY OBJECT TO SCULPT (${studioState.wireContext.compactSelectionTag})"),
@@ -1713,199 +2161,25 @@ private fun SemanticCanvasSection(
             fontSize = 11.sp
         )
 
-        SemanticObjectCard(
-            slot = SemanticObjectSlot.HERO_KPI,
-            selectedSlot = studioState.current.selectedSlot,
-            tokens = tokens,
-            cardPadding = studioState.current.density.cardPaddingDp,
-            onClick = { onSelectSlot(SemanticObjectSlot.HERO_KPI) }
-        ) {
-            Text(
-                text = ltrToken(arch.heroMetricLabel),
-                color = tokens.textSecondary,
-                fontFamily = fontFamily,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 12.sp
-            )
-            Text(
-                text = ltrToken(arch.heroMetricValue),
-                color = tokens.textPrimary,
-                fontFamily = fontFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = 22.sp
-            )
-        }
-
-        SemanticObjectCard(
-            slot = SemanticObjectSlot.PRIMARY_CHART,
-            selectedSlot = studioState.current.selectedSlot,
-            tokens = tokens,
-            cardPadding = studioState.current.density.cardPaddingDp,
-            onClick = { onSelectSlot(SemanticObjectSlot.PRIMARY_CHART) }
-        ) {
-            Text(
-                text = ltrToken(arch.chartSummary),
-                color = tokens.textSecondary,
-                fontFamily = fontFamily,
-                fontSize = 12.sp
-            )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(34.dp),
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf(0.42f, 0.65f, 0.54f, 0.82f, 0.71f, 0.94f, 0.87f).forEach { ratio ->
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height((ratio * 32f).dp.coerceAtLeast(10.dp))
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(tokens.accent)
-                    )
+        if (bentoColumns >= 2) {
+            cards.chunked(2).forEach { rowCards ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(spacing)
+                ) {
+                    rowCards.forEach { cardContent ->
+                        Box(modifier = Modifier.weight(1f)) {
+                            cardContent()
+                        }
+                    }
+                    if (rowCards.size < 2) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
                 }
             }
-        }
-
-        SemanticObjectCard(
-            slot = SemanticObjectSlot.FILTER_BAR,
-            selectedSlot = studioState.current.selectedSlot,
-            tokens = tokens,
-            cardPadding = studioState.current.density.cardPaddingDp,
-            onClick = { onSelectSlot(SemanticObjectSlot.FILTER_BAR) }
-        ) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf("Today", "7D", "Offline", arch.family.displayName).forEach { label ->
-                    Text(
-                        text = label,
-                        color = tokens.accentInk,
-                        fontFamily = fontFamily,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 11.sp,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(tokens.panelAlt)
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                }
-            }
-        }
-
-        SemanticObjectCard(
-            slot = SemanticObjectSlot.QUICK_ADD,
-            selectedSlot = studioState.current.selectedSlot,
-            tokens = tokens,
-            cardPadding = studioState.current.density.cardPaddingDp,
-            onClick = { onSelectSlot(SemanticObjectSlot.QUICK_ADD) }
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.AddCircle,
-                    contentDescription = null,
-                    tint = tokens.accentInk,
-                    modifier = Modifier.size(20.dp)
-                )
-                Text(
-                    text = arch.quickAddLabel,
-                    color = tokens.textPrimary,
-                    fontFamily = fontFamily,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp
-                )
-            }
-        }
-
-        SemanticObjectCard(
-            slot = SemanticObjectSlot.MAIN_LIST,
-            selectedSlot = studioState.current.selectedSlot,
-            tokens = tokens,
-            cardPadding = studioState.current.density.cardPaddingDp,
-            onClick = { onSelectSlot(SemanticObjectSlot.MAIN_LIST) }
-        ) {
-            arch.sampleItems.forEachIndexed { idx, row ->
-                Text(
-                    text = ltrToken("${idx + 1}. $row"),
-                    color = tokens.textPrimary,
-                    fontFamily = fontFamily,
-                    fontSize = 13.sp
-                )
-            }
-            if (studioState.current.addedObjects.isNotEmpty()) {
-                studioState.current.addedObjects.forEachIndexed { idx, added ->
-                    Text(
-                        text = ltrToken("+ [${idx + 1}] $added · Added locally"),
-                        color = tokens.accentInk,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 12.sp,
-                        modifier = Modifier.testTag("sculptor_added_object_$idx")
-                    )
-                }
-            }
-        }
-
-        SemanticObjectCard(
-            slot = SemanticObjectSlot.DEVICE_HUD,
-            selectedSlot = studioState.current.selectedSlot,
-            tokens = tokens,
-            cardPadding = studioState.current.density.cardPaddingDp,
-            onClick = { onSelectSlot(SemanticObjectSlot.DEVICE_HUD) }
-        ) {
-            val eval = AndroidDeviceCapabilityGate.evaluate(
-                arch.highlightedCapability,
-                studioState.hardwareProfile
-            )
-            Text(
-                text = ltrToken("${eval.capability.title} · ${studioState.hardwareProfile.label}"),
-                color = tokens.textPrimary,
-                fontFamily = fontFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = 13.sp
-            )
-            Text(
-                text = ltrToken("${eval.statusLabel} — ${eval.detail}"),
-                color = tokens.textSecondary,
-                fontFamily = fontFamily,
-                fontSize = 12.sp
-            )
-        }
-
-        SemanticObjectCard(
-            slot = SemanticObjectSlot.BOTTOM_CTA,
-            selectedSlot = studioState.current.selectedSlot,
-            tokens = tokens,
-            cardPadding = studioState.current.density.cardPaddingDp,
-            onClick = { onSelectSlot(SemanticObjectSlot.BOTTOM_CTA) }
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(tokens.accent)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Bolt,
-                    contentDescription = null,
-                    tint = tokens.onAccent,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = arch.bottomCtaLabel,
-                    color = tokens.onAccent,
-                    fontFamily = fontFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp
-                )
+        } else {
+            cards.forEach { cardContent ->
+                cardContent()
             }
         }
     }
@@ -1995,10 +2269,11 @@ private fun SlotFocusBadge(slot: SemanticObjectSlot, tokens: PaletteGenomeTokens
         fontFamily = FontFamily.Monospace,
         fontWeight = FontWeight.Bold,
         fontSize = 11.sp,
-        maxLines = 1,
-        softWrap = false,
+        maxLines = 2,
+        softWrap = true,
+        overflow = TextOverflow.Ellipsis,
         modifier = Modifier
-            .clip(RoundedCornerShape(50))
+            .clip(RoundedCornerShape(12.dp))
             .background(tokens.accent)
             .padding(horizontal = 8.dp, vertical = 3.dp)
             .testTag("sculptor_focus_badge_${slot.wireId}")
@@ -2303,14 +2578,14 @@ private fun LiveTunerStripSection(
                 val isSelected = studioState.effectivePalette == option
                 Surface(
                     color = if (isSelected) tokens.accent else tokens.panel,
-                    shape = RoundedCornerShape(50),
+                    shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(
                         width = if (isSelected) 2.dp else 1.dp,
                         color = if (isSelected) tokens.focusRing else tokens.hairline
                     ),
                     modifier = Modifier
                         .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                        .clip(RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(12.dp))
                         .clickable { onSelectPalette(option) }
                         .testTag("sculptor_palette_${option.wireId}")
                         .semantics {
@@ -2336,7 +2611,10 @@ private fun LiveTunerStripSection(
                             color = if (isSelected) tokens.onAccent else tokens.textPrimary,
                             fontFamily = fontFamily,
                             fontWeight = FontWeight.SemiBold,
-                            fontSize = 12.sp
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            softWrap = true,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -2429,16 +2707,17 @@ private fun UndoVersionChip(
     modifier: Modifier = Modifier
 ) {
     val enabled = studioState.canUndo
+    val isLargeFont = LocalDensity.current.fontScale >= FullPixelSpatialLayout.LARGE_FONT_STACK_THRESHOLD
     val compactDisplayLabel = studioState.undoStack.lastOrNull()?.let { prev ->
         "Undo v${prev.version}"
     } ?: "v${studioState.current.version} · Base"
     Surface(
         color = if (enabled) tokens.accent else tokens.panel,
-        shape = RoundedCornerShape(50),
+        shape = RoundedCornerShape(12.dp),
         border = BorderStroke(1.dp, tokens.hairline),
         modifier = modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .clip(RoundedCornerShape(50))
+            .clip(RoundedCornerShape(12.dp))
             .clickable(enabled = enabled, onClick = onUndo)
             .testTag("sculptor_undo_btn")
             .semantics {
@@ -2463,8 +2742,9 @@ private fun UndoVersionChip(
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 fontSize = 12.sp,
-                maxLines = 1,
-                softWrap = false
+                maxLines = if (isLargeFont) 2 else 1,
+                softWrap = isLargeFont,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -2481,11 +2761,11 @@ private fun TunerQuickActionChip(
 ) {
     Surface(
         color = if (isActive) tokens.accent else tokens.panel,
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(12.dp),
         border = BorderStroke(if (isActive) 2.dp else 1.dp, if (isActive) tokens.focusRing else tokens.hairline),
         modifier = Modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
             .testTag(tag)
             .semantics {
@@ -2509,7 +2789,10 @@ private fun TunerQuickActionChip(
                 text = label,
                 color = if (isActive) tokens.onAccent else tokens.textPrimary,
                 fontWeight = FontWeight.Bold,
-                fontSize = 12.sp
+                fontSize = 12.sp,
+                maxLines = 2,
+                softWrap = true,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -2526,14 +2809,14 @@ private fun StudioSelectablePill(
 ) {
     Surface(
         color = if (isSelected) tokens.accent else tokens.panel,
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(12.dp),
         border = BorderStroke(
             width = if (isSelected) 2.dp else 1.dp,
             color = if (isSelected) tokens.focusRing else tokens.hairline
         ),
         modifier = Modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
             .testTag(tag)
             .semantics {
@@ -2551,7 +2834,10 @@ private fun StudioSelectablePill(
                 color = if (isSelected) tokens.onAccent else tokens.textPrimary,
                 fontFamily = fontFamily,
                 fontWeight = FontWeight.SemiBold,
-                fontSize = 12.sp
+                fontSize = 12.sp,
+                maxLines = 2,
+                softWrap = true,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

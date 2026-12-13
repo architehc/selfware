@@ -1379,6 +1379,18 @@ pub fn validate_micro_app_bundle(
         }
     }
 
+    if !bundle
+        .swl_workflow
+        .guardrails
+        .iter()
+        .any(|rule| matches!(rule.check, GuardrailCheck::ForbidNetworkEgress))
+    {
+        return Err(MicroAppError::SecurityViolation {
+            field: "swl_workflow.guardrails".to_string(),
+            reason: "workflow must include mandatory ForbidNetworkEgress guardrail".to_string(),
+        });
+    }
+
     Ok(())
 }
 

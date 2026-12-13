@@ -1797,17 +1797,234 @@ private struct MiniSpectrumBarStrip: View {
     }
 }
 
-/// Transient modal sheets triggered from the Floating Phi Orb's 6-action Radial Command Ring
-/// or direct canvas cards.
-public enum SubstrateModalSheet: String, Identifiable, Equatable, Sendable {
+/// Transient modal sheets triggered from the Floating Phi Orb's 6-action Radial Command Ring,
+/// the collapsible bottom Thumb Capsule, or 1-tap studio cards inside `appSwitcherSheet`.
+public enum SubstrateModalSheet: String, CaseIterable, Identifiable, Equatable, Sendable {
     case morphType = "morph_type"
     case switchApp = "switch_app"
     case privacyPeripherals = "privacy_peripherals"
     case models = "models"
     case workspaceScm = "workspace_scm"
     case pqWallet = "pq_wallet"
+    case liveSculptor = "live_sculptor"
+    case pqPercolatorPublish = "pq_percolator_publish"
+    case hardwareSetupPoh = "hardware_setup_poh"
+    case markdownContext = "markdown_context"
 
     public var id: String { rawValue }
+
+    /// The 4 canonical sovereign flagship studios reachable in 1 tap from the Thumb Capsule and App Switcher.
+    public static let flagshipStudios: [SubstrateModalSheet] = [
+        .liveSculptor,
+        .pqPercolatorPublish,
+        .hardwareSetupPoh,
+        .markdownContext,
+    ]
+
+    public var studioTitle: String {
+        switch self {
+        case .liveSculptor: return "100-App Live UI Sculptor"
+        case .pqPercolatorPublish: return "PQ Wallet · Percolator · Publish"
+        case .hardwareSetupPoh: return "Hardware + swpoh1 Setup"
+        case .markdownContext: return "4-File Markdown Context"
+        case .morphType: return "Morph / Type"
+        case .switchApp: return "Switch App"
+        case .privacyPeripherals: return "Privacy & Peripherals"
+        case .models: return "On-Device Models"
+        case .workspaceScm: return "Encrypted Workspace SCM"
+        case .pqWallet: return "PQ Sovereign Wallet"
+        }
+    }
+
+    public var studioShortLabel: String {
+        switch self {
+        case .liveSculptor: return "Sculptor"
+        case .pqPercolatorPublish: return "PQ"
+        case .hardwareSetupPoh: return "Setup"
+        case .markdownContext: return "Docs"
+        case .morphType: return "Morph"
+        case .switchApp: return "Apps"
+        case .privacyPeripherals: return "Privacy"
+        case .models: return "Models"
+        case .workspaceScm: return "Vault"
+        case .pqWallet: return "Wallet"
+        }
+    }
+
+    public var studioSubtitle: String {
+        switch self {
+        case .liveSculptor: return "100 archetypes · Tap-to-Sculpt · 120 Hz live tuner"
+        case .pqPercolatorPublish: return "24-word FIPS 203/204 · 7 invariants · 6-gate store"
+        case .hardwareSetupPoh: return "\(DeviceHardwareIdentity.current.marketingName) · Human Key · 6-step setup"
+        case .markdownContext: return "INTENT · CANONICAL · CONTEXT · EVOLUTION_LOG"
+        default: return studioTitle
+        }
+    }
+
+    public var studioSfSymbol: String {
+        switch self {
+        case .liveSculptor: return "wand.and.stars"
+        case .pqPercolatorPublish: return "lock.shield.fill"
+        case .hardwareSetupPoh: return "cpu"
+        case .markdownContext: return "doc.text"
+        case .morphType: return "keyboard"
+        case .switchApp: return "square.grid.2x2"
+        case .privacyPeripherals: return "hand.raised.fill"
+        case .models: return "square.stack.3d.up"
+        case .workspaceScm: return "externaldrive.badge.checkmark"
+        case .pqWallet: return "key.fill"
+        }
+    }
+
+    public var studioBadgeLabel: String {
+        switch self {
+        case .liveSculptor: return "100 APPS"
+        case .pqPercolatorPublish: return "ML-DSA-65"
+        case .hardwareSetupPoh: return "SWPOH1"
+        case .markdownContext: return "0\u{00A0}B CLOUD"
+        default: return "LOCAL"
+        }
+    }
+}
+
+/// Sleek collapsible bottom Thumb Capsule + Quiet Pulse Dot surfacing 1-tap access to all 4 sovereign studios
+/// while remaining clear of the trailing Floating Phi Orb and honoring Apple HIG (`>= 44pt`, AX4, RTL).
+public struct SubstrateThumbStudioCapsule: View {
+    @Binding public var isExpanded: Bool
+    public let airGapLocked: Bool
+    public let calmMode: Bool
+    public let onOpenStudio: (SubstrateModalSheet) -> Void
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var pulseExpanded: Bool = false
+
+    public init(
+        isExpanded: Binding<Bool>,
+        airGapLocked: Bool = true,
+        calmMode: Bool = false,
+        onOpenStudio: @escaping (SubstrateModalSheet) -> Void
+    ) {
+        self._isExpanded = isExpanded
+        self.airGapLocked = airGapLocked
+        self.calmMode = calmMode
+        self.onOpenStudio = onOpenStudio
+    }
+
+    private var pulseColor: Color {
+        airGapLocked ? SelfwarePalette.statusVerified : SelfwarePalette.statusPartial
+    }
+
+    public var body: some View {
+        let radius: CGFloat = dynamicTypeSize.isAccessibilitySize ? 18 : 24
+        return Group {
+            if isExpanded {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 4) {
+                        quietPulseToggleButton(showCollapsedLabel: false)
+                        ForEach(SubstrateModalSheet.flagshipStudios) { studio in
+                            compactStudioButton(studio)
+                        }
+                    }
+                    V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                        quietPulseToggleButton(showCollapsedLabel: false)
+                        ForEach(SubstrateModalSheet.flagshipStudios) { studio in
+                            compactStudioButton(studio)
+                        }
+                    }
+                }
+            } else {
+                quietPulseToggleButton(showCollapsedLabel: true)
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(SelfwarePalette.panel.opacity(0.96))
+        .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1.2)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .shadow(color: Color.black.opacity(0.14), radius: 8, y: 2)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("substrate_thumb_studio_capsule")
+        .onAppear {
+            guard !calmMode else { return }
+            withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) {
+                pulseExpanded = true
+            }
+        }
+    }
+
+    private func quietPulseToggleButton(showCollapsedLabel: Bool) -> some View {
+        Button {
+            withAnimation(calmMode ? nil : .spring(response: 0.24, dampingFraction: 0.84)) {
+                isExpanded.toggle()
+            }
+        } label: {
+            HStack(spacing: 6) {
+                ZStack {
+                    Circle()
+                        .fill(pulseColor.opacity((pulseExpanded && !calmMode) ? 0.30 : 0.14))
+                        .frame(width: 16, height: 16)
+                    Circle()
+                        .fill(pulseColor)
+                        .frame(width: 8, height: 8)
+                }
+                .accessibilityHidden(true)
+
+                if showCollapsedLabel {
+                    Text("Studios")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                        .accessibilityHidden(true)
+                } else {
+                    Image(systemName: "chevron.left")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, showCollapsedLabel ? 10 : 8)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(SelfwarePalette.panelAlt)
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .reportHigTouchTarget(id: "substrate_thumb_capsule_toggle")
+        .accessibilityIdentifier("substrate_thumb_capsule_toggle")
+        .accessibilityLabel(isExpanded ? "Collapse sovereign studios thumb capsule" : "Expand 4 sovereign studios")
+    }
+
+    private func compactStudioButton(_ studio: SubstrateModalSheet) -> some View {
+        Button {
+            onOpenStudio(studio)
+        } label: {
+            VStack(spacing: 2) {
+                Image(systemName: studio.studioSfSymbol)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                    .accessibilityHidden(true)
+                Text(studio.studioShortLabel)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .frame(minWidth: 48, minHeight: 44)
+            .background(SelfwarePalette.panelAlt.opacity(0.72))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .reportHigTouchTarget(id: "thumb_studio_\(studio.rawValue)")
+        .accessibilityIdentifier("thumb_studio_\(studio.rawValue)")
+        .accessibilityLabel("Open \(studio.studioTitle)")
+    }
 }
 
 /// Resolved full-screen placement for `PhiCompactOrbHintPill` inside safe bounds and clear of the Radial Command Ring.
@@ -1959,6 +2176,7 @@ public struct SubstrateRootView: View {
     @Environment(\.self) private var environment
     @FocusState private var isCommandFieldFocused: Bool
     @State private var activeSheet: SubstrateModalSheet?
+    @State private var isThumbCapsuleExpanded: Bool = true
     @State private var heroHasInteracted: Bool = false
     @State private var heroIdleSeconds: Double = 0.0
 
@@ -2074,7 +2292,7 @@ public struct SubstrateRootView: View {
                             .font(.callout.weight(.bold))
                             .foregroundStyle(SelfwarePalette.statusBlockedInk)
                         VStack(alignment: .leading, spacing: 4) {
-                            HonestStatusBadge("SAFETY ABSTAINED · 0 B CLOUD", level: .blocked)
+                            HonestStatusBadge("SAFETY ABSTAINED · 0\u{00A0}B CLOUD", level: .blocked)
                             Text(abstention)
                                 .font(.caption.monospaced())
                                 .foregroundStyle(SelfwarePalette.statusBlockedInk)
@@ -2182,6 +2400,20 @@ public struct SubstrateRootView: View {
                     .padding(.leading, 14)
                     .padding(.trailing, 78)
                     .padding(.bottom, 16)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                } else if orbController.activityState != .ringOpen {
+                    SubstrateThumbStudioCapsule(
+                        isExpanded: $isThumbCapsuleExpanded,
+                        airGapLocked: coordinator.airGapHardLock,
+                        calmMode: calmMode,
+                        onOpenStudio: { studio in
+                            markHeroInteracted()
+                            activeSheet = studio
+                        }
+                    )
+                    .padding(.leading, 14)
+                    .padding(.trailing, 82)
+                    .padding(.bottom, 14)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
@@ -2457,6 +2689,38 @@ public struct SubstrateRootView: View {
                     activeSheet = nil
                 }
             )
+        case .liveSculptor:
+            LiveUiSculptorCanvasView(
+                initialState: LiveUiSculptorState(hardwareIdentity: DeviceHardwareIdentity.current),
+                scrollable: true,
+                onClose: { activeSheet = nil }
+            )
+        case .pqPercolatorPublish:
+            PqWalletPercolatorAndPublishView(
+                scrollable: true,
+                onClose: { activeSheet = nil }
+            )
+        case .hardwareSetupPoh:
+            HardwareSetupAndHumanPqView(
+                scrollable: true,
+                onClose: { activeSheet = nil },
+                onNextStepAction: { action in
+                    switch action {
+                    case .buildFirstAppByVoice:
+                        activeSheet = .liveSculptor
+                    case .openPqWallet:
+                        activeSheet = .pqPercolatorPublish
+                    case .exportOfflineProofQr:
+                        break
+                    }
+                }
+            )
+        case .markdownContext:
+            MarkdownContextWorkspaceView(
+                scrollable: true,
+                hardwareIdentity: DeviceHardwareIdentity.current,
+                onClose: { activeSheet = nil }
+            )
         }
     }
 
@@ -2639,6 +2903,71 @@ public struct SubstrateRootView: View {
 
     private var appSwitcherListContent: some View {
         VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("SOVEREIGN STUDIOS (1-TAP)")
+                    .font(.caption2.monospaced().weight(.bold))
+                    .foregroundStyle(SelfwarePalette.textMuted)
+
+                ForEach(SubstrateModalSheet.flagshipStudios) { studio in
+                    Button {
+                        activeSheet = studio
+                    } label: {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 10) {
+                                Image(systemName: studio.studioSfSymbol)
+                                    .font(.callout.weight(.semibold))
+                                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                    .frame(width: 24)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(studio.studioTitle)
+                                        .font(.callout.weight(.semibold))
+                                        .foregroundStyle(SelfwarePalette.textPrimary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Text(studio.studioSubtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(SelfwarePalette.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 4)
+                                HonestStatusBadge(studio.studioBadgeLabel, level: .info)
+                            }
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: studio.studioSfSymbol)
+                                        .font(.callout.weight(.semibold))
+                                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                        .accessibilityHidden(true)
+                                    Text(studio.studioTitle)
+                                        .font(.callout.weight(.semibold))
+                                        .foregroundStyle(SelfwarePalette.textPrimary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Text(studio.studioSubtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(SelfwarePalette.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                HonestStatusBadge(studio.studioBadgeLabel, level: .info)
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .background(SelfwarePalette.panel)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .reportHigTouchTarget(id: "switcher_studio_\(studio.rawValue)")
+                    .accessibilityIdentifier("switcher_studio_\(studio.rawValue)")
+                    .accessibilityLabel("Launch \(studio.studioTitle)")
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("app_switcher_flagship_studios")
+
             let isCanvasSelected = coordinator.activeAppId == nil
             let canvasFill = isCanvasSelected ? SelfwarePalette.chromeAccentInk : SelfwarePalette.panelAlt
             let canvasFg = isCanvasSelected
@@ -2965,7 +3294,7 @@ public struct SubstrateRootView: View {
                     // Single calm top privacy indicator (engine/model details live in Model Manager)
                     HStack {
                         HonestStatusBadge(
-                            coordinator.airGapHardLock ? "AIR-GAP · 0 B CLOUD" : "LOCAL LAN ENABLED",
+                            coordinator.airGapHardLock ? "AIR-GAP · 0\u{00A0}B CLOUD" : "LOCAL LAN ENABLED",
                             level: coordinator.airGapHardLock ? .verified : .info
                         )
                         Spacer(minLength: 0)
@@ -3066,12 +3395,12 @@ public struct SubstrateRootView: View {
                                 Text("Private Health & Self-Diagnostics")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(SelfwarePalette.textPrimary)
-                                Text("0 B CLOUD · Ephemeral Burn or Encrypted Timeline")
+                                Text("0\u{00A0}B CLOUD · Ephemeral Burn or Encrypted Timeline")
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(SelfwarePalette.textSecondary)
                             }
                             Spacer(minLength: 0)
-                            HonestStatusBadge("0 B", level: .verified)
+                            HonestStatusBadge("0\u{00A0}B", level: .verified)
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -3097,7 +3426,7 @@ public struct SubstrateRootView: View {
                                 Text("Encrypted Workspace & Vault SCM")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(SelfwarePalette.textPrimary)
-                                Text("0 B CLOUD · Branches, Commits & Atomic Rollback")
+                                Text("0\u{00A0}B CLOUD · Branches, Commits & Atomic Rollback")
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(SelfwarePalette.textSecondary)
                             }
@@ -3138,9 +3467,12 @@ public struct SubstrateRootView: View {
                 if readableMaxWidth != nil { Spacer(minLength: 0) }
             }
             .padding(.horizontal, 20)
-            .padding(.top, 12)
+            .padding(.top, 18)
             .padding(.bottom, 96)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .overlay(alignment: .top) {
+            TopStatusBarScrollScrim(backgroundColor: SelfwarePalette.canvas)
         }
     }
 

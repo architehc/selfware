@@ -55,6 +55,7 @@
 #![deny(missing_docs)]
 
 pub mod app_archetype_catalog;
+pub mod assistant;
 pub mod clarification;
 pub mod default_app_scaffolds;
 pub mod delegate_coder;
@@ -72,6 +73,7 @@ pub mod markdown_context;
 pub mod masked_diffusion;
 pub mod medical_templates;
 pub mod micro_app;
+pub mod migrations;
 pub mod model_compatibility;
 pub mod neural;
 pub mod peripherals;
@@ -103,6 +105,14 @@ pub use app_archetype_catalog::{
     SemanticSlotName, SemanticSlotsSpec, StyleGenome, ThemeValidationResult, UiObjectAction,
     UiSculptReceipt, UiSculptRequest, UiSculptTarget, ViewportValidationResult,
     CANONICAL_ARCHETYPE_COUNT, CANONICAL_FAMILY_COUNT, CANONICAL_ORACLE_VIEWPORT_COUNT,
+};
+pub use assistant::{
+    burn_assistant_thread, execute_assistant_turn, is_ephemeral_thread_id, manage_assistant_thread,
+    AssistantBurnReceipt, AssistantError, AssistantResponseEnvelope, AssistantSessionManager,
+    AssistantThreadMode, AssistantThreadOp, AssistantThreadOpRequest, AssistantThreadOpResponse,
+    AssistantThreadState, AssistantThreadSummary, AssistantTurnContext, AssistantTurnRecord,
+    AssistantTurnRequest, AssistantTurnRole, BestIntentionsAssessment, BestIntentionsCategory,
+    MeasuredContextSummary, ASSISTANT_THREAD_SCHEMA_VERSION, DEFAULT_BURNABLE_THREAD_TTL_SECS,
 };
 pub use clarification::{
     apply_clarification_choice, detect_ambiguity, normalize_locale_currency, AmbiguityDomain,

@@ -54,6 +54,14 @@ struct SelfwareSubstrateIOSAppEntry: App {
             sheet = .workspaceScm
         } else if env["SELFWARE_SIM_SHEET"] == "pq_wallet" {
             sheet = .pqWallet
+        } else if env["SELFWARE_SIM_SHEET"] == "live_sculptor" {
+            sheet = .liveSculptor
+        } else if env["SELFWARE_SIM_SHEET"] == "pq_percolator_publish" {
+            sheet = .pqPercolatorPublish
+        } else if env["SELFWARE_SIM_SHEET"] == "hardware_setup_poh" {
+            sheet = .hardwareSetupPoh
+        } else if env["SELFWARE_SIM_SHEET"] == "markdown_context" {
+            sheet = .markdownContext
         } else if env["SELFWARE_SIM_SHEET"] == "switch" {
             coord.refreshMedicalTemplates()
             sheet = .switchApp
@@ -80,18 +88,26 @@ struct SelfwareSubstrateIOSAppEntry: App {
                 DefaultAppScaffoldsShowcaseView()
             } else if ProcessInfo.processInfo.arguments.contains("--selfware-live-sculptor") {
                 NavigationStack {
-                    LiveUiSculptorCanvasView()
+                    LiveUiSculptorCanvasView(
+                        initialState: LiveUiSculptorState(hardwareIdentity: DeviceHardwareIdentity.current)
+                    )
                         .navigationTitle("Live UI Sculptor")
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar(.hidden, for: .navigationBar)
                 }
             } else if ProcessInfo.processInfo.arguments.contains("--selfware-markdown-context") {
                 NavigationStack {
-                    MarkdownContextWorkspaceView()
+                    MarkdownContextWorkspaceView(
+                        hardwareIdentity: DeviceHardwareIdentity.current
+                    )
                         .navigationTitle("Markdown Context")
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar(.hidden, for: .navigationBar)
                 }
+            } else if ProcessInfo.processInfo.arguments.contains("--selfware-pq-percolator-publish") {
+                PqWalletPercolatorAndPublishView()
+            } else if ProcessInfo.processInfo.arguments.contains("--selfware-setup-poh-pq") {
+                HardwareSetupAndHumanPqView()
             } else {
                 SelfwareSubstrateRootView(
                     coordinator: coordinator,

@@ -4084,12 +4084,8 @@ pub fn execute_confidant_burn(
             let kv_count = store.kv.len();
             scratch_records_wiped = record_count.saturating_add(kv_count);
             if scratch_records_wiped > 0 {
-                let empty_store = MicroAppDataStore {
-                    app_id: store.app_id.clone(),
-                    revision: store.revision.saturating_add(1),
-                    kv: BTreeMap::new(),
-                    records: BTreeMap::new(),
-                };
+                let mut empty_store = MicroAppDataStore::new(store.app_id.clone());
+                empty_store.revision = store.revision.saturating_add(1);
                 store.kv.clear();
                 store.records.clear();
                 v.save_data(MedicalTemplateId::BurnableConfidant.as_str(), &empty_store)

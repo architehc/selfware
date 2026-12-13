@@ -26,6 +26,7 @@ import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.ExpandLess
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -65,6 +67,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.nio.charset.StandardCharsets
@@ -1510,7 +1513,8 @@ fun MarkdownContextWorkspaceScreen(
     modifier: Modifier = Modifier,
     initialState: MarkdownContextWorkspaceState = remember { MarkdownContextWorkspaceState.sampleSovereignWorkspace() },
     onBlueprintExported: (SanitizedBlueprintPreview) -> Unit = {},
-    onCanonicalReverted: (EvolutionLogEntry) -> Unit = {}
+    onCanonicalReverted: (EvolutionLogEntry) -> Unit = {},
+    onClose: (() -> Unit)? = null
 ) {
     var workspaceState by remember { mutableStateOf(initialState) }
     var selectedRecordUlid by remember { mutableStateOf<String?>(null) }
@@ -1535,7 +1539,8 @@ fun MarkdownContextWorkspaceScreen(
                 state = workspaceState,
                 tokens = tokens,
                 fontFamily = fontFamily,
-                isLargeFont = isLargeFont
+                isLargeFont = isLargeFont,
+                onClose = onClose
             )
 
             WorkspaceFileTabBar(
@@ -1602,7 +1607,8 @@ private fun WorkspaceHeaderSection(
     state: MarkdownContextWorkspaceState,
     tokens: PaletteGenomeTokens,
     fontFamily: FontFamily,
-    isLargeFont: Boolean
+    isLargeFont: Boolean,
+    onClose: (() -> Unit)? = null
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1610,7 +1616,30 @@ private fun WorkspaceHeaderSection(
     ) {
         if (isLargeFont) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                WorkspaceHeaderTitleBlock(state = state, tokens = tokens, fontFamily = fontFamily)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        WorkspaceHeaderTitleBlock(state = state, tokens = tokens, fontFamily = fontFamily)
+                    }
+                    if (onClose != null) {
+                        IconButton(
+                            onClick = onClose,
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .testTag("workspace_close_button")
+                                .semantics { contentDescription = "Close Sovereign Bubble Workspace" }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = null,
+                                tint = tokens.textSecondary
+                            )
+                        }
+                    }
+                }
                 WorkspaceVersionPill(state = state, tokens = tokens)
             }
         } else {
@@ -1623,6 +1652,21 @@ private fun WorkspaceHeaderSection(
                     WorkspaceHeaderTitleBlock(state = state, tokens = tokens, fontFamily = fontFamily)
                 }
                 WorkspaceVersionPill(state = state, tokens = tokens)
+                if (onClose != null) {
+                    IconButton(
+                        onClick = onClose,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("workspace_close_button")
+                            .semantics { contentDescription = "Close Sovereign Bubble Workspace" }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = null,
+                            tint = tokens.textSecondary
+                        )
+                    }
+                }
             }
         }
 
@@ -1696,10 +1740,11 @@ private fun WorkspaceVersionPill(
         fontFamily = FontFamily.Monospace,
         fontWeight = FontWeight.Bold,
         fontSize = 12.sp,
-        maxLines = 1,
-        softWrap = false,
+        maxLines = 2,
+        softWrap = true,
+        overflow = TextOverflow.Ellipsis,
         modifier = Modifier
-            .clip(RoundedCornerShape(50))
+            .clip(RoundedCornerShape(12.dp))
             .background(tokens.accent)
             .padding(horizontal = 10.dp, vertical = 6.dp)
             .testTag("workspace_version_pill")
@@ -1942,9 +1987,9 @@ private fun FrontmatterPill(
 ) {
     Row(
         modifier = Modifier
-            .clip(RoundedCornerShape(50))
+            .clip(RoundedCornerShape(12.dp))
             .background(tokens.panelAlt)
-            .border(1.dp, tokens.hairline, RoundedCornerShape(50))
+            .border(1.dp, tokens.hairline, RoundedCornerShape(12.dp))
             .padding(horizontal = 10.dp, vertical = 6.dp)
             .testTag("intent_fm_$key"),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1955,14 +2000,20 @@ private fun FrontmatterPill(
             color = tokens.textSecondary,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold,
-            fontSize = 11.sp
+            fontSize = 11.sp,
+            maxLines = 2,
+            softWrap = true,
+            overflow = TextOverflow.Ellipsis
         )
         Text(
             text = ltrToken(value),
             color = tokens.accentInk,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold,
-            fontSize = 11.sp
+            fontSize = 11.sp,
+            maxLines = 2,
+            softWrap = true,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -2043,8 +2094,11 @@ private fun CanonicalTabContent(
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 11.sp,
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(50))
+                            .clip(RoundedCornerShape(12.dp))
                             .background(tokens.panelAlt)
                             .padding(horizontal = 8.dp, vertical = 5.dp)
                     )
@@ -2531,10 +2585,10 @@ private fun RevertActionChip(
 ) {
     Surface(
         color = tokens.accent,
-        shape = RoundedCornerShape(50),
+        shape = RoundedCornerShape(12.dp),
         modifier = modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .clip(RoundedCornerShape(50))
+            .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onRevert)
             .testTag("evolution_revert_v$version")
             .semantics {
@@ -2558,8 +2612,9 @@ private fun RevertActionChip(
                 color = tokens.onAccent,
                 fontWeight = FontWeight.Bold,
                 fontSize = 12.sp,
-                maxLines = 1,
-                softWrap = false
+                maxLines = 2,
+                softWrap = true,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -2696,7 +2751,10 @@ private fun BlueprintAirlockSection(
                             text = ltrToken("Seal & Sign ${preview.bundleFileName} (ML-DSA-65)"),
                             color = tokens.onAccent,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp
+                            fontSize = 13.sp,
+                            maxLines = 2,
+                            softWrap = true,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -2735,10 +2793,10 @@ private fun BlueprintToggleButton(
 ) {
     Surface(
         color = tokens.accent,
-        shape = RoundedCornerShape(50),
+        shape = RoundedCornerShape(12.dp),
         modifier = modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .clip(RoundedCornerShape(50))
+            .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
             .testTag("blueprint_export_swzip_btn")
             .semantics {
@@ -2761,7 +2819,10 @@ private fun BlueprintToggleButton(
                 text = ltrToken(if (expanded) "Hide Preview" else "Export Sanitized .swzip"),
                 color = tokens.onAccent,
                 fontWeight = FontWeight.Bold,
-                fontSize = 12.sp
+                fontSize = 12.sp,
+                maxLines = 2,
+                softWrap = true,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

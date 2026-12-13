@@ -38,6 +38,13 @@ pub const USER_PREFS_AAD: &str = "selfware-mobile:v1:user-prefs";
 /// Encrypted preference filename persisted under `<vault_root>/prefs/`.
 pub const USER_PREFS_FILENAME: &str = "user_prefs_v1.enc";
 
+/// Schema version of [`UserPreferences`] persisted inside `user_prefs_v1.enc`.
+pub const USER_PREFS_SCHEMA_VERSION: u32 = 1;
+
+const fn default_schema_v1() -> u32 {
+    USER_PREFS_SCHEMA_VERSION
+}
+
 /// Closed set of the 8 supported canonical preference keys.
 pub const USER_PREFS_ALLOWED_KEYS: &[&str; 8] = &[
     "units",
@@ -127,6 +134,9 @@ fn default_coder_target() -> String {
 /// Persisted deterministic personal preference state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserPreferences {
+    /// Preference store schema version (`1`).
+    #[serde(default = "default_schema_v1")]
+    pub schema_version: u32,
     /// Measurement system (`"metric"` or `"imperial"`).
     #[serde(default = "default_units")]
     pub units: String,
@@ -161,6 +171,7 @@ pub struct UserPreferences {
 impl Default for UserPreferences {
     fn default() -> Self {
         Self {
+            schema_version: USER_PREFS_SCHEMA_VERSION,
             units: default_units(),
             currency: default_currency(),
             locale: default_locale(),
@@ -221,6 +232,21 @@ impl UserPreferences {
 
     /// Validate all fields on a deserialized [`UserPreferences`] snapshot.
     pub fn validate_all(&self) -> Result<(), UserPrefsError> {
+        if self.schema_version == 0 {
+            return Err(VaultError::TamperDetected {
+                artifact: USER_PREFS_FILENAME.to_string(),
+                reason: "user preferences schema_version must be >= 1".to_string(),
+            }
+            .into());
+        }
+        if self.schema_version > USER_PREFS_SCHEMA_VERSION {
+            return Err(VaultError::DowngradeUnsupported {
+                artifact: USER_PREFS_FILENAME.to_string(),
+                found_version: self.schema_version,
+                max_supported: USER_PREFS_SCHEMA_VERSION,
+            }
+            .into());
+        }
         validate_pref_key_value("units", &self.units)?;
         validate_pref_key_value("currency", &self.currency)?;
         validate_pref_key_value("locale", &self.locale)?;
@@ -299,6 +325,11 @@ impl UserPreferencesStore {
             &raw,
             USER_PREFS_FILENAME,
         )?);
+        crate::vault::check_json_schema_version(
+            &plaintext,
+            USER_PREFS_FILENAME,
+            USER_PREFS_SCHEMA_VERSION,
+        )?;
         let prefs: UserPreferences = serde_json::from_slice(&plaintext)?;
         prefs.validate_all()?;
         Ok(Self { prefs })
@@ -966,5 +997,71 @@ mod tests {
                 .effective_coder_target(PrivacyMode::AllowPrivateLanPairing),
             "paired_lan"
         );
+    }
+
+    #[test]
+    fn prefs_legacy_unversioned_read_versioned_write_and_downgrade_rejection() {
+        let dir = PrefsTempDir::new("schema_version");
+        let vault = open_test_vault(&dir);
+
+        // Legacy JSON without schema_version deserializes as schema_version = 1.
+        let legacy_json = serde_json::json!({
+            "units": "imperial",
+            "currency": "GBP",
+            "locale": "en",
+            "theme": "hc",
+            "quiet_hours": "off",
+            "thermal_policy": "balanced",
+            "default_coder_target": "tier2_lfm3",
+            "revision": 4
+        });
+        vault
+            .write_scoped_encrypted_bytes(
+                &std::path::Path::new("prefs").join(USER_PREFS_FILENAME),
+                USER_PREFS_AAD,
+                &serde_json::to_vec(&legacy_json).unwrap(),
+            )
+            .unwrap();
+
+        let mut loaded = UserPreferencesStore::load_or_default(&vault).expect("load legacy prefs");
+        assert_eq!(
+            loaded.preferences().schema_version,
+            USER_PREFS_SCHEMA_VERSION
+        );
+        assert_eq!(loaded.preferences().currency, "GBP");
+
+        // Writing stamps schema_version = 1 on disk.
+        loaded.set(&vault, "locale", "fr").unwrap();
+        let plain = vault
+            .read_scoped_encrypted_bytes(
+                &std::path::Path::new("prefs").join(USER_PREFS_FILENAME),
+                USER_PREFS_AAD,
+            )
+            .unwrap()
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(val["schema_version"], USER_PREFS_SCHEMA_VERSION);
+
+        // Future schema_version -> DowngradeUnsupported (not TamperDetected).
+        let future_json = serde_json::json!({
+            "schema_version": 99,
+            "units": "metric",
+            "future_flag": true
+        });
+        vault
+            .write_scoped_encrypted_bytes(
+                &std::path::Path::new("prefs").join(USER_PREFS_FILENAME),
+                USER_PREFS_AAD,
+                &serde_json::to_vec(&future_json).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            UserPreferencesStore::load_or_default(&vault),
+            Err(UserPrefsError::Vault(VaultError::DowngradeUnsupported {
+                found_version: 99,
+                max_supported: USER_PREFS_SCHEMA_VERSION,
+                ..
+            }))
+        ));
     }
 }

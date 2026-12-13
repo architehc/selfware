@@ -73,6 +73,8 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -414,66 +416,127 @@ fun PqSovereignWalletScreen(
                 intent.recipient?.let { WalletKeyValueRow("Recipient", it) }
                 WalletKeyValueRow("Signing Mode", intent.signingMode)
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            activeWalletIntent = null
-                            statusText = "Rejected prepared intent '${intent.op}' — zero keys signed."
-                        },
-                        enabled = !isBusy,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("pq_wallet_reject_intent_button")
-                    ) {
-                        Text("Reject", color = SelfwareColors.TextPrimary)
-                    }
-                    Button(
-                        onClick = {
-                            val nonce = intent.confirmationNonce
-                                ?: "swconf_wallet_${UUID.randomUUID().toString().replace("-", "").take(16)}"
-                            isBusy = true
-                            errorText = null
-                            scope.launch {
-                                val auth = biometricGate.authenticate(
-                                    nonce = nonce,
-                                    intentSummary = "pq_wallet|${intent.op}|${intent.amount.orEmpty()}|${intent.recipient.orEmpty()}",
-                                    title = "Approve Wallet Operation",
-                                    subtitle = "Sign prepared PQ intent '${intent.op}'"
-                                )
-                                when (auth) {
-                                    is BiometricGateResult.Approved -> {
-                                        runCatching {
-                                            withContext(Dispatchers.IO) {
-                                                callbacks.onApprovePreparedIntent(intent, auth.proof)
-                                            }
-                                        }.onSuccess { receipt ->
-                                            activeWalletIntent = null
-                                            statusText = receipt
-                                        }.onFailure { errorText = it.message }
+                val onRejectIntent: () -> Unit = {
+                    activeWalletIntent = null
+                    statusText = "Rejected prepared intent '${intent.op}' — zero keys signed."
+                }
+                val onApproveIntent: () -> Unit = {
+                    val nonce = intent.confirmationNonce
+                        ?: "swconf_wallet_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+                    isBusy = true
+                    errorText = null
+                    scope.launch {
+                        val auth = biometricGate.authenticate(
+                            nonce = nonce,
+                            intentSummary = "pq_wallet|${intent.op}|${intent.amount.orEmpty()}|${intent.recipient.orEmpty()}",
+                            title = "Approve Wallet Operation",
+                            subtitle = "Sign prepared PQ intent '${intent.op}'"
+                        )
+                        when (auth) {
+                            is BiometricGateResult.Approved -> {
+                                runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        callbacks.onApprovePreparedIntent(intent, auth.proof)
                                     }
-                                    is BiometricGateResult.Cancelled -> errorText = auth.reason
-                                    is BiometricGateResult.Failed -> errorText = auth.message
-                                }
-                                isBusy = false
+                                }.onSuccess { receipt ->
+                                    activeWalletIntent = null
+                                    statusText = receipt
+                                }.onFailure { errorText = it.message }
                             }
-                        },
-                        enabled = !isBusy,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = WalletCobaltFill,
-                            contentColor = Color.White
-                        ),
-                        modifier = Modifier
-                            .weight(1.3f)
-                            .heightIn(min = 48.dp)
-                            .testTag("pq_wallet_approve_intent_button")
+                            is BiometricGateResult.Cancelled -> errorText = auth.reason
+                            is BiometricGateResult.Failed -> errorText = auth.message
+                        }
+                        isBusy = false
+                    }
+                }
+
+                if (isLargeFont) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Default.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.size(6.dp))
-                        Text("Approve", fontWeight = FontWeight.Bold)
+                        Button(
+                            onClick = onApproveIntent,
+                            enabled = !isBusy,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = WalletCobaltFill,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("pq_wallet_approve_intent_button")
+                        ) {
+                            Icon(Icons.Default.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text(
+                                text = "Approve",
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onRejectIntent,
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("pq_wallet_reject_intent_button")
+                        ) {
+                            Text(
+                                text = "Reject",
+                                color = SelfwareColors.TextPrimary,
+                                maxLines = 2,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onRejectIntent,
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("pq_wallet_reject_intent_button")
+                        ) {
+                            Text(
+                                text = "Reject",
+                                color = SelfwareColors.TextPrimary,
+                                maxLines = 2,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Button(
+                            onClick = onApproveIntent,
+                            enabled = !isBusy,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = WalletCobaltFill,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier
+                                .weight(1.3f)
+                                .heightIn(min = 48.dp)
+                                .testTag("pq_wallet_approve_intent_button")
+                        ) {
+                            Icon(Icons.Default.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text(
+                                text = "Approve",
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
@@ -560,7 +623,12 @@ fun PqSovereignWalletScreen(
                 ) {
                     Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.size(6.dp))
-                    Text("Copy Public DID")
+                    Text(
+                        text = "Copy Public DID",
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             } else {
                 Text(
@@ -589,7 +657,13 @@ fun PqSovereignWalletScreen(
                         .heightIn(min = 48.dp)
                         .testTag("pq_wallet_load_identity_button")
                 ) {
-                    Text("Provision / Load PQ Identity", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = "Provision / Load PQ Identity",
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
@@ -654,46 +728,106 @@ fun PqSovereignWalletScreen(
                     level = HonestStatusLevel.VERIFIED
                 )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = {
-                            SensitiveClipboardHelper.copySecretWithAutoClear(
-                                context = context,
-                                label = "Selfware swpq1 recovery key",
-                                secret = secretSwpq1
+                val onCopySwpq1: () -> Unit = {
+                    SensitiveClipboardHelper.copySecretWithAutoClear(
+                        context = context,
+                        label = "Selfware swpq1 recovery key",
+                        secret = secretSwpq1
+                    )
+                    statusText = "Copied swpq1 recovery key (sensitive, auto-clears in 60s)."
+                }
+                val onHideSwpq1: () -> Unit = {
+                    revealedSwpq1Key = null
+                    recoverySecondsLeft = 0
+                    statusText = "Recovery key masked."
+                }
+                if (isLargeFont) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onCopySwpq1,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = WalletCobaltFill,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("pq_wallet_copy_swpq1_button")
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text(
+                                text = ltrToken("Copy (60s)"),
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
                             )
-                            statusText = "Copied swpq1 recovery key (sensitive, auto-clears in 60s)."
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = WalletCobaltFill,
-                            contentColor = Color.White
-                        ),
-                        modifier = Modifier
-                            .weight(1.3f)
-                            .heightIn(min = 48.dp)
-                            .testTag("pq_wallet_copy_swpq1_button")
-                    ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.size(6.dp))
-                        Text(ltrToken("Copy (60s)"), fontWeight = FontWeight.SemiBold)
+                        }
+                        OutlinedButton(
+                            onClick = onHideSwpq1,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("pq_wallet_hide_swpq1_button")
+                        ) {
+                            Icon(Icons.Default.VisibilityOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.size(4.dp))
+                            Text(
+                                text = "Hide",
+                                color = SelfwareColors.TextPrimary,
+                                maxLines = 2,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
-                    OutlinedButton(
-                        onClick = {
-                            revealedSwpq1Key = null
-                            recoverySecondsLeft = 0
-                            statusText = "Recovery key masked."
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("pq_wallet_hide_swpq1_button")
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Default.VisibilityOff, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.size(4.dp))
-                        Text("Hide", color = SelfwareColors.TextPrimary)
+                        Button(
+                            onClick = onCopySwpq1,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = WalletCobaltFill,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier
+                                .weight(1.3f)
+                                .heightIn(min = 48.dp)
+                                .testTag("pq_wallet_copy_swpq1_button")
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text(
+                                text = ltrToken("Copy (60s)"),
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onHideSwpq1,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("pq_wallet_hide_swpq1_button")
+                        ) {
+                            Icon(Icons.Default.VisibilityOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.size(4.dp))
+                            Text(
+                                text = "Hide",
+                                color = SelfwareColors.TextPrimary,
+                                maxLines = 2,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             } else {
@@ -752,7 +886,13 @@ fun PqSovereignWalletScreen(
                 ) {
                     Icon(Icons.Default.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.size(6.dp))
-                    Text(ltrToken("Reveal swpq1 with Biometrics"), fontWeight = FontWeight.Bold)
+                    Text(
+                        text = ltrToken("Reveal swpq1 with Biometrics"),
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
@@ -777,30 +917,58 @@ fun PqSovereignWalletScreen(
                 HonestStatusBadge("SWPQS1", HonestStatusLevel.INFO)
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                ShamirModeTabButton(
-                    title = "Split into Shares",
-                    isSelected = shamirTab == ShamirCeremonyTab.SPLIT,
-                    tag = "pq_shamir_tab_split",
-                    onClick = {
-                        shamirTab = ShamirCeremonyTab.SPLIT
-                        shamirError = null
-                    },
-                    modifier = Modifier.weight(1f)
-                )
-                ShamirModeTabButton(
-                    title = "Reconstruct Identity",
-                    isSelected = shamirTab == ShamirCeremonyTab.RECONSTRUCT,
-                    tag = "pq_shamir_tab_reconstruct",
-                    onClick = {
-                        shamirTab = ShamirCeremonyTab.RECONSTRUCT
-                        shamirError = null
-                    },
-                    modifier = Modifier.weight(1f)
-                )
+            if (isLargeFont) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ShamirModeTabButton(
+                        title = "Split into Shares",
+                        isSelected = shamirTab == ShamirCeremonyTab.SPLIT,
+                        tag = "pq_shamir_tab_split",
+                        onClick = {
+                            shamirTab = ShamirCeremonyTab.SPLIT
+                            shamirError = null
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    ShamirModeTabButton(
+                        title = "Reconstruct Identity",
+                        isSelected = shamirTab == ShamirCeremonyTab.RECONSTRUCT,
+                        tag = "pq_shamir_tab_reconstruct",
+                        onClick = {
+                            shamirTab = ShamirCeremonyTab.RECONSTRUCT
+                            shamirError = null
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ShamirModeTabButton(
+                        title = "Split into Shares",
+                        isSelected = shamirTab == ShamirCeremonyTab.SPLIT,
+                        tag = "pq_shamir_tab_split",
+                        onClick = {
+                            shamirTab = ShamirCeremonyTab.SPLIT
+                            shamirError = null
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    ShamirModeTabButton(
+                        title = "Reconstruct Identity",
+                        isSelected = shamirTab == ShamirCeremonyTab.RECONSTRUCT,
+                        tag = "pq_shamir_tab_reconstruct",
+                        onClick = {
+                            shamirTab = ShamirCeremonyTab.RECONSTRUCT
+                            shamirError = null
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
 
             if (shamirTab == ShamirCeremonyTab.SPLIT) {
@@ -899,7 +1067,13 @@ fun PqSovereignWalletScreen(
                 ) {
                     Icon(Icons.Default.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.size(6.dp))
-                    Text(ltrToken("Split into $thresholdM-of-$totalN Shares"), fontWeight = FontWeight.Bold)
+                    Text(
+                        text = ltrToken("Split into $thresholdM-of-$totalN Shares"),
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
                 activeShamirKit?.takeIf { it.sharesBech32m.isNotEmpty() }?.let { kit ->
@@ -1030,7 +1204,13 @@ fun PqSovereignWalletScreen(
                                 .heightIn(min = 48.dp)
                                 .testTag("pq_shamir_wipe_screen_button")
                         ) {
-                            Text("Done · Clear Shares from Screen", color = SelfwareColors.TextPrimary)
+                            Text(
+                                text = "Done · Clear Shares from Screen",
+                                color = SelfwareColors.TextPrimary,
+                                maxLines = 2,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }
@@ -1084,7 +1264,12 @@ fun PqSovereignWalletScreen(
                     ) {
                         Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.size(6.dp))
-                        Text(ltrToken("Scan Offline QR (Camera · 0 B Cloud)"))
+                        Text(
+                            text = ltrToken("Scan Offline QR (Camera · 0 B Cloud)"),
+                            maxLines = 2,
+                            softWrap = true,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
 
@@ -1194,7 +1379,13 @@ fun PqSovereignWalletScreen(
                 ) {
                     Icon(Icons.Default.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.size(6.dp))
-                    Text("Reconstruct & Seal Identity", fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "Reconstruct & Seal Identity",
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
@@ -1314,7 +1505,10 @@ fun PqSovereignWalletScreen(
                     Text(
                         text = "Burn Ephemeral Session Now",
                         color = HonestStatusLevel.BLOCKED.textColor(),
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -1386,7 +1580,13 @@ fun PqSovereignWalletScreen(
             ) {
                 Icon(Icons.Default.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.size(6.dp))
-                Text("1-Tap Cryptographic Shred", fontWeight = FontWeight.Bold)
+                Text(
+                    text = "1-Tap Cryptographic Shred",
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    softWrap = true,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }
@@ -1491,11 +1691,11 @@ private fun ShamirModeTabButton(
     }
     Surface(
         color = bg,
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(12.dp),
         border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, if (isSelected) palette.accent else palette.hairline),
         modifier = modifier
-            .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
             .testTag(tag)
             .semantics(mergeDescendants = true) {
@@ -1503,12 +1703,16 @@ private fun ShamirModeTabButton(
                 selected = isSelected
             }
     ) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
             Text(
                 text = title,
                 fontSize = 12.sp,
                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                color = ink
+                color = ink,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                softWrap = true,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -1530,11 +1734,11 @@ private fun ShamirPresetChip(
     }
     Surface(
         color = bg,
-        shape = RoundedCornerShape(999.dp),
+        shape = RoundedCornerShape(12.dp),
         border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, if (isSelected) palette.accent else palette.hairline),
         modifier = Modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .clip(RoundedCornerShape(999.dp))
+            .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
             .testTag(tag)
             .semantics(mergeDescendants = true) {
@@ -1548,7 +1752,10 @@ private fun ShamirPresetChip(
                 fontFamily = FontFamily.Monospace,
                 fontSize = 12.sp,
                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                color = ink
+                color = ink,
+                maxLines = 2,
+                softWrap = true,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

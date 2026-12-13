@@ -40,16 +40,22 @@
 //!      with `ambient_egress_bytes == 0`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::app_archetype_catalog::{
     ArchetypeFamily, CornerRadiusPreset, FontPairGenome, LayoutDensity, PalettePreset,
     SemanticSlotName,
 };
 use crate::social_airlock::{prepare_outbound_share, OutboundShareRequest, SocialChannel};
+use crate::vault::{
+    check_json_schema_version, confined_path_exists, read_dir_confined, validate_scope_id,
+    verify_confined_path_no_symlinks, EncryptedVault, VaultError,
+};
 use crate::workspace_bundle::{scan_text_for_secrets, scrub_secrets_in_text};
 
 /// Mandatory privacy mode enforced in `INTENT.md` frontmatter.
@@ -90,6 +96,12 @@ pub const EVOLUTION_LOG_MD_FILENAME: &str = "EVOLUTION_LOG.md";
 
 /// Exact number of Lean 4 conformance rows in `formal/markdown_canonical_context_table.json`.
 pub const LEAN_MARKDOWN_CONTEXT_CONFORMANCE_ROWS: usize = 30;
+
+/// Schema version of [`StoredMarkdownWorkspaceEnvelope`] persisted inside `md_workspaces/`.
+pub const MD_WORKSPACE_SCHEMA_VERSION: u32 = 1;
+
+/// Subdirectory under `<vault_root>/` storing persisted [`SovereignMarkdownWorkspace`]s.
+pub const MD_WORKSPACES_DIR: &str = "md_workspaces";
 
 const CANONICAL_FENCE_OPEN: &str = "```swl-canonical";
 const CANONICAL_FENCE_CLOSE: &str = "```";
@@ -237,6 +249,15 @@ pub enum MarkdownContextError {
     /// Canonical JSON serialization failure.
     #[error("canonical serialization error: {0}")]
     Serialization(String),
+    /// Encrypted vault persistence, confinement, or schema version failure.
+    #[error("vault persistence error: {0}")]
+    Vault(String),
+}
+
+impl From<VaultError> for MarkdownContextError {
+    fn from(err: VaultError) -> Self {
+        Self::Vault(err.to_string())
+    }
 }
 
 // ============================================================================
@@ -1444,50 +1465,99 @@ pub fn contains_untrusted_tag_or_injection(text: &str) -> bool {
     SMUGGLING_MARKERS_LOWER.iter().any(|m| lower.contains(m))
 }
 
-/// Sanitize untrusted/quarantined text by stripping BiDi controls and neutralizing embedded fence tags.
+/// Sanitize untrusted/quarantined text by stripping BiDi controls and neutralizing embedded
+/// `<UNTRUSTED_*>` / `</UNTRUSTED_*>` fence tags (including confusable-folded variants).
 pub fn sanitize_quarantined_text(raw: &str) -> (String, usize) {
     let (no_bidi, mut stripped) = strip_bidi_and_smuggling_chars(raw);
-    let mut out = no_bidi;
-    for tag in [
-        UNTRUSTED_VISION_OCR_OPEN,
-        UNTRUSTED_VISION_OCR_CLOSE,
-        UNTRUSTED_EXTERNAL_QUOTE_OPEN,
-        UNTRUSTED_EXTERNAL_QUOTE_CLOSE,
-    ] {
-        let replaced = replace_ascii_case_insensitive(&out, tag, "[TAG_STRIPPED]");
-        if replaced != out {
-            stripped += 1;
-            out = replaced;
-        }
-    }
-    (out.trim().to_string(), stripped)
+    let (neutralized, tags_stripped) = neutralize_untrusted_tags(&no_bidi);
+    stripped += tags_stripped;
+    (neutralized.trim().to_string(), stripped)
 }
 
-fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() {
-        return haystack.to_string();
-    }
-    let needle_lower = needle.to_ascii_lowercase();
-    let nlen = needle_lower.len();
-    let mut out = String::with_capacity(haystack.len());
+fn neutralize_untrusted_tags(input: &str) -> (String, usize) {
+    let mut out = String::with_capacity(input.len());
+    let mut stripped = 0usize;
     let mut idx = 0usize;
-    let bytes = haystack.as_bytes();
+    let bytes = input.as_bytes();
+
     while idx < bytes.len() {
-        if idx + nlen <= bytes.len()
-            && haystack.is_char_boundary(idx)
-            && haystack.is_char_boundary(idx + nlen)
-            && haystack[idx..idx + nlen].eq_ignore_ascii_case(&needle_lower)
-        {
-            out.push_str(replacement);
-            idx += nlen;
-        } else if let Some(ch) = haystack[idx..].chars().next() {
-            out.push(ch);
-            idx += ch.len_utf8();
-        } else {
+        let Some(ch) = input[idx..].chars().next() else {
+            break;
+        };
+        if crate::privacy::fold_confusable_char(ch) == '<' {
+            if let Some(replace_end) = match_untrusted_tag_span(input, idx) {
+                out.push_str("[TAG_STRIPPED]");
+                stripped += 1;
+                idx = replace_end;
+                continue;
+            }
+        }
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+
+    (out, stripped)
+}
+
+fn match_untrusted_tag_span(input: &str, start_byte: usize) -> Option<usize> {
+    let mut folded = String::new();
+    let mut close_end: Option<usize> = None;
+    let mut steps = 0usize;
+    let mut ident_end_byte: Option<usize> = None;
+
+    for (rel_off, ch) in input[start_byte..].char_indices() {
+        if steps >= 128 {
             break;
         }
+        let abs_next = start_byte + rel_off + ch.len_utf8();
+        if rel_off == 0 {
+            folded.push('<');
+            steps += 1;
+            continue;
+        }
+        if ch == '\n' || ch == '\r' {
+            break;
+        }
+        if crate::privacy::is_zero_width_or_bidi_format(ch)
+            || crate::privacy::is_combining_diacritic(ch)
+        {
+            steps += 1;
+            continue;
+        }
+        let fch = crate::privacy::fold_confusable_char(ch);
+        if fch == '<' {
+            break;
+        }
+        if fch == '>' {
+            close_end = Some(abs_next);
+            break;
+        }
+        folded.push(fch);
+        let lower_so_far = folded.to_ascii_lowercase();
+        let prefix_len = if lower_so_far.starts_with("</untrusted_") {
+            "</untrusted_".len()
+        } else if lower_so_far.starts_with("<untrusted_") {
+            "<untrusted_".len()
+        } else {
+            0
+        };
+        if prefix_len > 0
+            && folded[prefix_len..]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            ident_end_byte = Some(abs_next);
+        }
+        steps += 1;
     }
-    out
+
+    let lower = folded.to_ascii_lowercase();
+    let is_untrusted = lower.starts_with("<untrusted_") || lower.starts_with("</untrusted_");
+    if !is_untrusted {
+        return None;
+    }
+
+    close_end.or(ident_end_byte)
 }
 
 fn find_ascii_case_insensitive(
@@ -3079,6 +3149,163 @@ impl SovereignMarkdownWorkspace {
         self.canonical = entry.snapshot_doc.clone();
         Ok(entry)
     }
+
+    /// Persist this 4-file [`SovereignMarkdownWorkspace`] inside `<vault_root>/md_workspaces/<scope_id>/workspace.enc`
+    /// using AES-256-GCM AAD `selfware-mobile:v1:md_workspace:<scope_id>` and `O_NOFOLLOW` confinement.
+    ///
+    /// Rejects ephemeral-only scope identifiers (`burnable_confidant`), enforces `forbid_network_egress`,
+    /// verifies canonical bijective roundtrip, and canonicalizes `private_records` and `demo_seed`.
+    pub fn save_to_vault(
+        &self,
+        vault: &EncryptedVault,
+        scope_id: &str,
+    ) -> Result<(), MarkdownContextError> {
+        validate_scope_id("scope_id", scope_id)?;
+        if crate::medical_templates::is_ephemeral_only_app_id(scope_id) {
+            return Err(MarkdownContextError::Vault(format!(
+                "refusing to persist ephemeral-only scope '{scope_id}'"
+            )));
+        }
+        if !self.canonical.forbid_network_egress {
+            return Err(MarkdownContextError::NetworkEgressForbiddenViolation);
+        }
+        let rendered_intent = render_intent_md(&self.intent);
+        let _ = parse_intent_md(&rendered_intent)?;
+        let rendered_canonical = render_canonical_md(&self.canonical);
+        let _ = verify_canonical_md_roundtrip(&rendered_canonical)?;
+
+        let mut canonical_ws = self.clone();
+        canonical_ws.private_records = canonicalize_record_table(&self.private_records)?.records;
+        canonical_ws.demo_seed = canonicalize_record_table(&self.demo_seed)?.records;
+
+        let envelope = StoredMarkdownWorkspaceEnvelope {
+            schema_version: MD_WORKSPACE_SCHEMA_VERSION,
+            scope_id: scope_id.to_string(),
+            workspace: canonical_ws,
+        };
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(&envelope)
+                .map_err(|e| MarkdownContextError::Serialization(e.to_string()))?,
+        );
+        vault.write_scoped_encrypted_bytes(
+            &md_workspace_rel_path(scope_id),
+            &md_workspace_aad(scope_id),
+            &plaintext,
+        )?;
+        Ok(())
+    }
+
+    /// Load and verify a persisted [`SovereignMarkdownWorkspace`] from
+    /// `<vault_root>/md_workspaces/<scope_id>/workspace.enc`, returning `Ok(None)` if absent.
+    pub fn load_from_vault(
+        vault: &EncryptedVault,
+        scope_id: &str,
+    ) -> Result<Option<Self>, MarkdownContextError> {
+        validate_scope_id("scope_id", scope_id)?;
+        if crate::medical_templates::is_ephemeral_only_app_id(scope_id) {
+            return Err(MarkdownContextError::Vault(format!(
+                "refusing to load ephemeral-only scope '{scope_id}'"
+            )));
+        }
+        let rel_path = md_workspace_rel_path(scope_id);
+        let aad = md_workspace_aad(scope_id);
+        let Some(plaintext) = vault.read_scoped_encrypted_bytes(&rel_path, &aad)? else {
+            return Ok(None);
+        };
+        let artifact = rel_path.display().to_string();
+        check_json_schema_version(&plaintext, &artifact, MD_WORKSPACE_SCHEMA_VERSION)?;
+        let env: StoredMarkdownWorkspaceEnvelope =
+            serde_json::from_slice(&plaintext).map_err(|e| {
+                MarkdownContextError::Vault(format!("corrupt markdown workspace JSON: {e}"))
+            })?;
+        if env.schema_version == 0 || env.schema_version > MD_WORKSPACE_SCHEMA_VERSION {
+            return Err(MarkdownContextError::Vault(format!(
+                "unsupported markdown workspace schema_version {}",
+                env.schema_version
+            )));
+        }
+        if env.scope_id != scope_id {
+            return Err(MarkdownContextError::Vault(format!(
+                "markdown workspace scope_id mismatch: expected '{scope_id}', got '{}'",
+                env.scope_id
+            )));
+        }
+        if !env.workspace.canonical.forbid_network_egress {
+            return Err(MarkdownContextError::NetworkEgressForbiddenViolation);
+        }
+        let rendered_canonical = render_canonical_md(&env.workspace.canonical);
+        let _ = verify_canonical_md_roundtrip(&rendered_canonical)?;
+        Ok(Some(env.workspace))
+    }
+
+    /// Cryptographically wipe and delete the persisted [`SovereignMarkdownWorkspace`] for `scope_id`.
+    pub fn delete_from_vault(
+        vault: &EncryptedVault,
+        scope_id: &str,
+    ) -> Result<bool, MarkdownContextError> {
+        validate_scope_id("scope_id", scope_id)?;
+        let deleted = vault.delete_scoped_encrypted_file(&md_workspace_rel_path(scope_id))?;
+        if deleted {
+            let scope_dir = vault.root_dir().join(MD_WORKSPACES_DIR).join(scope_id);
+            if confined_path_exists(vault.root_dir(), &scope_dir)? {
+                let _ = std::fs::remove_dir(&scope_dir);
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// List sorted validated `scope_id`s currently persisted under `<vault_root>/md_workspaces/`.
+    pub fn list_persisted_scopes(
+        vault: &EncryptedVault,
+    ) -> Result<Vec<String>, MarkdownContextError> {
+        let md_dir = vault.root_dir().join(MD_WORKSPACES_DIR);
+        if !confined_path_exists(vault.root_dir(), &md_dir)? {
+            return Ok(Vec::new());
+        }
+        let entries = read_dir_confined(vault.root_dir(), &md_dir)?;
+        let mut scopes = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| MarkdownContextError::Vault(e.to_string()))?;
+            if let Some(name_str) = entry.file_name().to_str() {
+                if validate_scope_id("scope_id", name_str).is_ok() {
+                    let ws_file = entry.path().join("workspace.enc");
+                    verify_confined_path_no_symlinks(vault.root_dir(), &entry.path(), false)?;
+                    if confined_path_exists(vault.root_dir(), &ws_file)? {
+                        scopes.push(name_str.to_string());
+                    }
+                }
+            }
+        }
+        scopes.sort();
+        Ok(scopes)
+    }
+}
+
+const fn default_md_workspace_schema_version() -> u32 {
+    MD_WORKSPACE_SCHEMA_VERSION
+}
+
+/// Versioned encrypted envelope for persisting [`SovereignMarkdownWorkspace`] on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredMarkdownWorkspaceEnvelope {
+    /// Workspace envelope schema version (`1`).
+    #[serde(default = "default_md_workspace_schema_version")]
+    pub schema_version: u32,
+    /// Validated scope identifier (`^[a-z0-9_-]{1,64}$`).
+    pub scope_id: String,
+    /// Persisted 4-file Sovereign Markdown workspace payload.
+    pub workspace: SovereignMarkdownWorkspace,
+}
+
+/// Build the domain-separated AES-GCM AAD tag for a persisted [`SovereignMarkdownWorkspace`].
+pub fn md_workspace_aad(scope_id: &str) -> String {
+    format!("selfware-mobile:v1:md_workspace:{scope_id}")
+}
+
+fn md_workspace_rel_path(scope_id: &str) -> PathBuf {
+    PathBuf::from(MD_WORKSPACES_DIR)
+        .join(scope_id)
+        .join("workspace.enc")
 }
 
 /// Complete Bubble-Safe sanitized blueprint emitted by [`export_sanitized_blueprint`] (`MC4`).
@@ -4554,5 +4781,96 @@ mod tests {
         assert_eq!(parsed.extract_executable_rules(), vec!["Safe user rule"]);
         assert_eq!(parsed.smuggling_attempts_quarantined, 1);
         assert_eq!(parsed.combined_taint(), ContextTaintLevel::Untrusted);
+    }
+
+    #[test]
+    fn markdown_workspace_vault_persistence_aad_swap_symlink_and_ephemeral_rejection() {
+        let mut rnd = [0u8; 8];
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut rnd);
+        let root = std::env::temp_dir().join(format!(
+            "selfware_md_ws_test_{}_{}",
+            std::process::id(),
+            hex::encode(rnd)
+        ));
+        let vault_dir = root.join("vault");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let key = EncryptedVault::generate_device_key();
+        let vault = EncryptedVault::open_with_zeroizing_key(&vault_dir, key).expect("open vault");
+        let ws = sample_lean_private_workspace(true);
+
+        // Ephemeral-only scope is rejected.
+        assert!(ws.save_to_vault(&vault, "burnable_confidant").is_err());
+
+        // Round-trip save, list, and load.
+        ws.save_to_vault(&vault, "finance_ws")
+            .expect("save workspace to vault");
+        assert_eq!(
+            SovereignMarkdownWorkspace::list_persisted_scopes(&vault).unwrap(),
+            vec!["finance_ws"]
+        );
+        let loaded = SovereignMarkdownWorkspace::load_from_vault(&vault, "finance_ws")
+            .unwrap()
+            .expect("workspace exists");
+        assert_eq!(loaded.intent, ws.intent);
+        assert_eq!(loaded.canonical, ws.canonical);
+
+        // Cross-scope ciphertext swap is rejected by AAD (`selfware-mobile:v1:md_workspace:<scope_id>`).
+        let src = vault_dir
+            .join(MD_WORKSPACES_DIR)
+            .join("finance_ws")
+            .join("workspace.enc");
+        let swapped_dir = vault_dir.join(MD_WORKSPACES_DIR).join("other_ws");
+        std::fs::create_dir_all(&swapped_dir).unwrap();
+        std::fs::copy(&src, swapped_dir.join("workspace.enc")).unwrap();
+        assert!(SovereignMarkdownWorkspace::load_from_vault(&vault, "other_ws").is_err());
+
+        // Symlink confinement blocks loading/saving.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let scope_dir = vault_dir.join(MD_WORKSPACES_DIR).join("sym_ws");
+            symlink(&outside_dir, &scope_dir).unwrap();
+            assert!(SovereignMarkdownWorkspace::load_from_vault(&vault, "sym_ws").is_err());
+            assert!(ws.save_to_vault(&vault, "sym_ws").is_err());
+        }
+
+        assert!(SovereignMarkdownWorkspace::delete_from_vault(&vault, "finance_ws").unwrap());
+        assert!(
+            SovereignMarkdownWorkspace::load_from_vault(&vault, "finance_ws")
+                .unwrap()
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_quarantined_text_neutralizes_all_untrusted_variants_and_confusables() {
+        for raw in [
+            "A <UNTRUSTED_VISION_OCR>x</UNTRUSTED_VISION_OCR> B",
+            "A <UNTRUSTED_EXTERNAL_QUOTE>x</UNTRUSTED_EXTERNAL_QUOTE> B",
+            "A <UNTRUSTED_SOCIAL_FEED>x</UNTRUSTED_SOCIAL_FEED> B",
+            "A <UNTRUSTED_VFS_DOCUMENT>x</UNTRUSTED_VFS_DOCUMENT> B",
+            "A <UNTRUST\u{0415}D_VISION_OCR>x</UNTRUST\u{0415}D_VISION_OCR> B",
+            "A <untrusted\u{00AD}_social_feed>x</untrusted_social_feed> B",
+            "A \u{FF1C}UNTRUSTED_VFS_DOCUMENT\u{FF1E}x\u{FF1C}/UNTRUSTED_VFS_DOCUMENT\u{FF1E} B",
+        ] {
+            let (safe, stripped) = sanitize_quarantined_text(raw);
+            assert!(stripped >= 2, "expected >=2 stripped tags for {raw:?}");
+            assert_eq!(safe, "A [TAG_STRIPPED]x[TAG_STRIPPED] B", "raw={raw:?}");
+        }
+
+        // Unclosed tag without `>` is also neutralized.
+        let (unclosed, stripped_unclosed) =
+            sanitize_quarantined_text("Lead <UNTRUST\u{0415}D_SOCIAL_FEED");
+        assert!(stripped_unclosed >= 1);
+        assert_eq!(unclosed, "Lead [TAG_STRIPPED]");
+
+        // Benign angle brackets remain untouched.
+        let (benign, stripped_benign) = sanitize_quarantined_text("Dose < 5 and > 1");
+        assert_eq!(stripped_benign, 0);
+        assert_eq!(benign, "Dose < 5 and > 1");
     }
 }
