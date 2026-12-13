@@ -253,7 +253,7 @@ public struct CustomizeAppSheet: View {
                         .foregroundStyle(SelfwarePalette.textPrimary)
                     HonestStatusBadge("v\(bundle.version)", level: .info)
                 }
-                Text("INSTANT DIRECT PATCH · <2ms · 0 B CLOUD EGRESS")
+                Text(SelfwareBiDi.isolateTechnicalTokens(in: "INSTANT DIRECT PATCH · <2ms · 0 B CLOUD EGRESS"))
                     .font(.caption2.monospaced().weight(.semibold))
                     .foregroundStyle(SelfwarePalette.statusVerified)
                 Text("Preserves 100% of encrypted records & saves atomic rollback snapshot.")

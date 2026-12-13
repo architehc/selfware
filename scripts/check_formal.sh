@@ -15,6 +15,11 @@
 #                                     (src/agent/loop_control.rs)
 #        VerificationGateBounds.lean -> verification_gate_table.json
 #                                     (Agent::check_completion_gate)
+#        SemanticCompressionBounds.lean     -> semantic_compression_table.json
+#        UiLayoutAndContrastBounds.lean     -> ui_layout_contrast_table.json
+#        DeviceCapabilityHonestyBounds.lean -> device_capability_honesty_table.json
+#        BuilderSelfEvolutionBounds.lean    -> builder_self_evolution_table.json
+#        MarkdownCanonicalContextBounds.lean -> markdown_canonical_context_table.json
 #
 # Usage: scripts/check_formal.sh [--write]
 #   --write   regenerate the committed tables instead of comparing.
@@ -165,6 +170,46 @@ for name, width in widths.items():
     rm -rf "${out}"
 }
 check_review_model
+
+# Mobile semantic compression, fixed-point UI layout/contrast, device capability
+# honesty + Private Singularity Bubble, and 4-Gear builder self-evolution models.
+check_mobile_formal_model() {
+    local model="$1" table="$2" width="$3"
+    echo "check_formal: lean formal/${model}"
+    local raw generated
+    raw="$(lean "${FORMAL}/${model}")"
+    generated="$(mktemp)"
+    printf '%s\n' "${raw}" | tail -n 1 | python3 -c '
+import json, sys
+width = int(sys.argv[1])
+rows = json.loads(json.loads(sys.stdin.read()))
+assert rows and all(len(r) == width for r in rows), f"every row must have width {width}"
+print("[\n" + ",\n".join("  " + json.dumps(r) for r in rows) + "\n]")
+' "${width}" > "${generated}"
+
+    if [ "${WRITE}" -eq 1 ]; then
+        cp "${generated}" "${table}"
+        chmod 644 "${table}"
+        rm -f "${generated}"
+        echo "check_formal: wrote ${table} ($(grep -c '^  \[' "${table}") rows)"
+        return 0
+    fi
+    if ! diff -u "${table}" "${generated}"; then
+        rm -f "${generated}"
+        echo "check_formal: FAILED — ${table#"${REPO_ROOT}/"} differs from ${model}'s export." >&2
+        echo "check_formal: if the model changed on purpose, rerun with --write and update crates/selfware-mobile to match." >&2
+        exit 1
+    fi
+    rm -f "${generated}"
+    echo "check_formal: ${table#"${REPO_ROOT}/"} matches ($(grep -c '^  \[' "${table}") rows)."
+}
+
+check_mobile_formal_model SemanticCompressionBounds.lean "${FORMAL}/semantic_compression_table.json" 4
+check_mobile_formal_model UiLayoutAndContrastBounds.lean "${FORMAL}/ui_layout_contrast_table.json" 6
+check_mobile_formal_model DeviceCapabilityHonestyBounds.lean "${FORMAL}/device_capability_honesty_table.json" 5
+check_mobile_formal_model BuilderSelfEvolutionBounds.lean "${FORMAL}/builder_self_evolution_table.json" 4
+check_mobile_formal_model MarkdownCanonicalContextBounds.lean "${FORMAL}/markdown_canonical_context_table.json" 4
+
 if [ "${WRITE}" -eq 0 ]; then
     echo "check_formal: OK — all models check and every exported table matches."
 fi

@@ -15,8 +15,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.rememberScrollState
@@ -303,7 +303,7 @@ fun PqSovereignWalletScreen(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .imePadding()
+            .safeDrawingPadding()
             .verticalScroll(rememberScrollState())
             .padding(16.dp)
             .testTag("pq_sovereign_wallet_screen"),
@@ -329,7 +329,7 @@ fun PqSovereignWalletScreen(
                         modifier = Modifier.semantics { heading() }
                     )
                     Text(
-                        text = "ML-DSA-65 · ML-KEM-768 · Offline Sovereign",
+                        text = ltrToken("ML-DSA-65 · ML-KEM-768 · Offline Sovereign"),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
                         color = SelfwareColors.TextMuted
@@ -529,7 +529,7 @@ fun PqSovereignWalletScreen(
                         color = SelfwareColors.TextMuted
                     )
                     Text(
-                        text = activeId.resolvedDid,
+                        text = ltrToken(activeId.resolvedDid),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -602,7 +602,7 @@ fun PqSovereignWalletScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
-                    text = "OFFLINE SWPQ1 RECOVERY KEY",
+                    text = ltrToken("OFFLINE SWPQ1 RECOVERY KEY"),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -637,7 +637,7 @@ fun PqSovereignWalletScreen(
                 }
 
                 Text(
-                    text = secretSwpq1,
+                    text = ltrToken(secretSwpq1),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -678,7 +678,7 @@ fun PqSovereignWalletScreen(
                     ) {
                         Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.size(6.dp))
-                        Text("Copy (60s)", fontWeight = FontWeight.SemiBold)
+                        Text(ltrToken("Copy (60s)"), fontWeight = FontWeight.SemiBold)
                     }
                     OutlinedButton(
                         onClick = {
@@ -698,7 +698,7 @@ fun PqSovereignWalletScreen(
                 }
             } else {
                 Text(
-                    text = "swpq1 •••• •••• •••• •••• •••• ••••",
+                    text = ltrToken("swpq1 •••• •••• •••• •••• •••• ••••"),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
                     color = SelfwareColors.TextMuted,
@@ -708,7 +708,7 @@ fun PqSovereignWalletScreen(
                         .padding(10.dp)
                 )
                 Text(
-                    text = "Biometric verification is required before revealing your offline swpq1 recovery key. Protected by Android FLAG_SECURE.",
+                    text = "Biometric verification is required before revealing your offline ${ltrToken("swpq1")} recovery key. Protected by Android ${ltrToken("FLAG_SECURE")}.",
                     style = MaterialTheme.typography.bodySmall,
                     color = SelfwareColors.TextSecondary
                 )
@@ -752,7 +752,7 @@ fun PqSovereignWalletScreen(
                 ) {
                     Icon(Icons.Default.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.size(6.dp))
-                    Text("Reveal swpq1 with Biometrics", fontWeight = FontWeight.Bold)
+                    Text(ltrToken("Reveal swpq1 with Biometrics"), fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -765,7 +765,7 @@ fun PqSovereignWalletScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
-                    text = "SHAMIR GF(256) M-OF-N CEREMONY",
+                    text = ltrToken("SHAMIR GF(256) M-OF-N CEREMONY"),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -899,7 +899,7 @@ fun PqSovereignWalletScreen(
                 ) {
                     Icon(Icons.Default.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.size(6.dp))
-                    Text("Split into $thresholdM-of-$totalN Shares", fontWeight = FontWeight.Bold)
+                    Text(ltrToken("Split into $thresholdM-of-$totalN Shares"), fontWeight = FontWeight.Bold)
                 }
 
                 activeShamirKit?.takeIf { it.sharesBech32m.isNotEmpty() }?.let { kit ->
@@ -919,7 +919,7 @@ fun PqSovereignWalletScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "SHARE ${safeIdx + 1} OF ${kit.totalN} · NEED ${kit.thresholdM}",
+                                text = ltrToken("SHARE ${safeIdx + 1} OF ${kit.totalN} · NEED ${kit.thresholdM}"),
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
@@ -945,7 +945,7 @@ fun PqSovereignWalletScreen(
                         }
 
                         Text(
-                            text = currentShare,
+                            text = ltrToken(currentShare),
                             fontFamily = FontFamily.Monospace,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -986,7 +986,7 @@ fun PqSovereignWalletScreen(
                                     .heightIn(min = 48.dp)
                                     .testTag("pq_shamir_copy_share_${safeIdx + 1}")
                             ) {
-                                Text("Copy 60s", fontSize = 11.sp)
+                                Text(ltrToken("Copy 60s"), fontSize = 11.sp)
                             }
                             Button(
                                 onClick = {
@@ -1084,7 +1084,7 @@ fun PqSovereignWalletScreen(
                     ) {
                         Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.size(6.dp))
-                        Text("Scan Offline QR (Camera · 0 B Cloud)")
+                        Text(ltrToken("Scan Offline QR (Camera · 0 B Cloud)"))
                     }
                 }
 
@@ -1102,7 +1102,7 @@ fun PqSovereignWalletScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "VALIDATED SHARES (${collectedShares.size} / $requiredM)",
+                            text = ltrToken("VALIDATED SHARES (${collectedShares.size} / $requiredM)"),
                             fontFamily = FontFamily.Monospace,
                             fontSize = 10.sp,
                             color = SelfwareColors.TextMuted,
@@ -1123,7 +1123,7 @@ fun PqSovereignWalletScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Share #${item.metadata.shareIndex} of ${item.metadata.totalN} (need ${item.metadata.thresholdM}) · fp:${item.metadata.rootFpPrefixHex}",
+                                text = ltrToken("Share #${item.metadata.shareIndex} of ${item.metadata.totalN} (need ${item.metadata.thresholdM}) · fp:${item.metadata.rootFpPrefixHex}"),
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.sp,
                                 color = SelfwareColors.TextPrimary,
@@ -1232,7 +1232,7 @@ fun PqSovereignWalletScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Auto-Burn Confidant Session (15m TTL)",
+                        text = ltrToken("Auto-Burn Confidant Session (15m TTL)"),
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
                         color = SelfwareColors.TextPrimary
@@ -1341,7 +1341,7 @@ fun PqSovereignWalletScreen(
             }
 
             Text(
-                text = "Zeroizes local ML-KEM-768 / ML-DSA-65 identity files, RAM material, and AndroidKeyStore hardware aliases. Verify your offline swpq1 or swpqs1 backup first.",
+                text = "Zeroizes local ${ltrToken("ML-KEM-768")} / ${ltrToken("ML-DSA-65")} identity files, RAM material, and AndroidKeyStore hardware aliases. Verify your offline ${ltrToken("swpq1")} or ${ltrToken("swpqs1")} backup first.",
                 style = MaterialTheme.typography.bodySmall,
                 color = SelfwareColors.TextSecondary
             )
@@ -1422,12 +1422,12 @@ private fun WalletKeyValueRow(label: String, value: String) {
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
-                text = label,
+                text = ltrToken(label),
                 style = MaterialTheme.typography.bodySmall,
                 color = SelfwareColors.TextSecondary
             )
             Text(
-                text = value,
+                text = ltrToken(value),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -1441,13 +1441,13 @@ private fun WalletKeyValueRow(label: String, value: String) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = label,
+                text = ltrToken(label),
                 style = MaterialTheme.typography.bodySmall,
                 color = SelfwareColors.TextSecondary,
                 modifier = Modifier.weight(1f)
             )
             Text(
-                text = value,
+                text = ltrToken(value),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -1462,7 +1462,7 @@ private fun WalletBanner(text: String, isError: Boolean, modifier: Modifier = Mo
     val tint = if (isError) SelfwareColors.StatusBlocked else SelfwareColors.StatusVerified
     val textColor = if (isError) HonestStatusLevel.BLOCKED.textColor() else HonestStatusLevel.VERIFIED.textColor()
     Text(
-        text = text,
+        text = ltrToken(text),
         fontFamily = FontFamily.Monospace,
         fontSize = 11.sp,
         color = textColor,
@@ -1503,7 +1503,7 @@ private fun ShamirModeTabButton(
                 selected = isSelected
             }
     ) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
             Text(
                 text = title,
                 fontSize = 12.sp,
@@ -1544,7 +1544,7 @@ private fun ShamirPresetChip(
     ) {
         Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
             Text(
-                text = label,
+                text = ltrToken(label),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 12.sp,
                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
@@ -1568,7 +1568,7 @@ private fun ShamirStepper(
 ) {
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(
-            text = title,
+            text = ltrToken(title),
             fontFamily = FontFamily.Monospace,
             fontSize = 10.sp,
             color = SelfwareColors.TextMuted
@@ -1589,7 +1589,7 @@ private fun ShamirStepper(
                 Icon(Icons.Default.Remove, contentDescription = null, modifier = Modifier.size(16.dp))
             }
             Text(
-                text = value.toString(),
+                text = ltrToken(value.toString()),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Bold,

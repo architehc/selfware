@@ -185,12 +185,24 @@ struct MobileRuntimeState {
     pending_biometric_intents: std::collections::BTreeMap<String, PendingBiometricIntent>,
     last_chain_snapshot: Option<ChainRollbackSnapshot>,
     chain_snapshot_seq: u64,
+    sculpt_styles: std::collections::BTreeMap<String, crate::app_archetype_catalog::StyleGenome>,
+    sculpt_history: std::collections::BTreeMap<
+        String,
+        Vec<(MicroAppBundle, crate::app_archetype_catalog::StyleGenome)>,
+    >,
+    sculpt_suggestions: std::collections::BTreeMap<
+        String,
+        Vec<crate::app_archetype_catalog::OneClickNextStepSuggestion>,
+    >,
 }
 
 impl Drop for MobileRuntimeState {
     fn drop(&mut self) {
         self.pending_biometric_intents.clear();
         self.last_chain_snapshot = None;
+        self.sculpt_styles.clear();
+        self.sculpt_history.clear();
+        self.sculpt_suggestions.clear();
         let _ = self.social_airlock.panic_revoke_and_wipe();
         if self.burnable_tracker.active_config.is_some() {
             let _ = execute_confidant_burn(
@@ -290,6 +302,9 @@ pub unsafe extern "C" fn sw_mobile_init(
                 pending_biometric_intents: std::collections::BTreeMap::new(),
                 last_chain_snapshot: None,
                 chain_snapshot_seq: 0,
+                sculpt_styles: std::collections::BTreeMap::new(),
+                sculpt_history: std::collections::BTreeMap::new(),
+                sculpt_suggestions: std::collections::BTreeMap::new(),
             }),
         });
         Box::into_raw(handle)
@@ -6621,6 +6636,9 @@ fn dispatch_substrate_voice_command(
             {
                 Some("REFUSED[airlock_egress_blocked]: Untrusted payload cannot export or share local vault records.")
             }
+            SubstrateToolName::RecallAppArchetype | SubstrateToolName::SculptUiSurface => {
+                Some("REFUSED[vision_injection]: Untrusted payload cannot install archetypes or mutate micro-app UI surfaces.")
+            }
             _ => None,
         };
         if let Some(reason) = blocked_reason {
@@ -7771,6 +7789,108 @@ fn dispatch_substrate_voice_command(
                 format!("Executed local preference op '{op}' for '{key}' (0 B cloud egress).");
             (MascotScreenContext::PrivacyLedger, detail, reply)
         }
+        SubstrateToolName::RecallAppArchetype => {
+            let dg = crate::voice_router::classify_device_group_id(&state.device_profile);
+            let kv = state.runtime_plan.kv_precision.clone();
+            let detail = crate::voice_router::dispatch_archetype_or_sculpt_tool(
+                &state.vault,
+                sub_cmd,
+                dg,
+                &kv,
+                None,
+                None,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            if let Some(app_id) = detail.get("app_id").and_then(Value::as_str) {
+                if let Some(sg) = detail.get("style_genome").and_then(|v| {
+                    serde_json::from_value::<crate::app_archetype_catalog::StyleGenome>(v.clone())
+                        .ok()
+                }) {
+                    state.sculpt_styles.insert(app_id.to_string(), sg);
+                }
+                if let Some(chips) = detail.get("next_step_suggestions").and_then(|v| {
+                    serde_json::from_value::<
+                        Vec<crate::app_archetype_catalog::OneClickNextStepSuggestion>,
+                    >(v.clone())
+                    .ok()
+                }) {
+                    state.sculpt_suggestions.insert(app_id.to_string(), chips);
+                }
+            }
+            let title = detail
+                .get("bundle")
+                .and_then(|b| b.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("Micro-App");
+            let reply = format!(
+                "Recalled '{title}' offline on {dg} with WCAG-verified OKLCH styling and 4 1-click next steps."
+            );
+            (MascotScreenContext::MicroApp, detail, reply)
+        }
+        SubstrateToolName::SculptUiSurface => {
+            let dg = crate::voice_router::classify_device_group_id(&state.device_profile);
+            let kv = state.runtime_plan.kv_precision.clone();
+            let app_id = args
+                .get("app_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| state.sculpt_styles.keys().next().cloned())
+                .ok_or_else(|| "sculpt_ui_surface requires 'app_id'".to_string())?;
+            let is_undo = args
+                .get("object_action")
+                .and_then(Value::as_str)
+                .and_then(crate::app_archetype_catalog::UiObjectAction::parse)
+                == Some(crate::app_archetype_catalog::UiObjectAction::Undo);
+            let prev_bundle_before = state.vault.load_bundle(&app_id).ok();
+            let prev_style_before = state.sculpt_styles.get(&app_id).cloned();
+            let undo_entry = if is_undo {
+                state.sculpt_history.get_mut(&app_id).and_then(Vec::pop)
+            } else {
+                None
+            };
+            let prev_ref = undo_entry.as_ref().map(|(b, s)| (b, s));
+            let detail = crate::voice_router::dispatch_archetype_or_sculpt_tool(
+                &state.vault,
+                sub_cmd,
+                dg,
+                &kv,
+                Some(&app_id),
+                prev_style_before.as_ref(),
+                prev_ref,
+            )
+            .map_err(|e| e.to_string())?;
+            if !is_undo {
+                if let (Some(pb), Some(ps)) = (prev_bundle_before, prev_style_before) {
+                    state
+                        .sculpt_history
+                        .entry(app_id.clone())
+                        .or_default()
+                        .push((pb, ps));
+                }
+            }
+            if let Some(sg) = detail.get("style_genome").and_then(|v| {
+                serde_json::from_value::<crate::app_archetype_catalog::StyleGenome>(v.clone()).ok()
+            }) {
+                state.sculpt_styles.insert(app_id.clone(), sg);
+            }
+            if let Some(chips) = detail.get("next_step_suggestions").and_then(|v| {
+                serde_json::from_value::<
+                    Vec<crate::app_archetype_catalog::OneClickNextStepSuggestion>,
+                >(v.clone())
+                .ok()
+            }) {
+                state.sculpt_suggestions.insert(app_id.clone(), chips);
+            }
+            let reply = if is_undo {
+                format!("Undid the last UI sculpt change on '{app_id}' (0 B cloud egress).")
+            } else {
+                format!("Sculpted '{app_id}' live with WCAG-verified contrast and 4 fresh 1-click next steps.")
+            };
+            (MascotScreenContext::MicroApp, detail, reply)
+        }
     };
 
     let persona_out = render_persona_copy(
@@ -7958,6 +8078,16 @@ fn dispatch_chained_voice_calls(
                     .unwrap_or(false);
                 if let Some(r) = step_json.get("spoken_reply").and_then(Value::as_str) {
                     replies.push(r.to_string());
+                }
+                if sub_resolved.tool == SubstrateToolName::RecallAppArchetype {
+                    if let Some(aid) = step_json
+                        .get("substrate_result")
+                        .and_then(|v| v.get("app_id"))
+                        .and_then(Value::as_str)
+                    {
+                        created_app_ids.push(aid.to_string());
+                        last_app_id = Some(aid.to_string());
+                    }
                 }
                 if sub_resolved.tool == SubstrateToolName::InvokeLocalVisionSidecar {
                     if let Some(tag) = step_json
@@ -8575,6 +8705,667 @@ pub unsafe extern "C" fn sw_mobile_audit_layout_guidelines_json(
                 "unsupported layout audit op '{other}': expected audit_bundle | audit_viewport"
             )),
         }
+    })
+}
+
+/// List all 100 canonical parametric app archetypes (optionally filtered to one of the 10
+/// families such as `"productivity_time"` or `"saas_revops_work"`) with default OKLCH palettes,
+/// semantic slots, device capabilities, and 4 directly executable 1-click next-step chips (`0 B` egress).
+///
+/// # Safety
+/// - `family_filter_or_null` may be `NULL` (returns all 100 archetypes) or a NUL-terminated UTF-8 family string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_list_app_archetypes_json(
+    family_filter_or_null: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let family_filter = if family_filter_or_null.is_null() {
+            None
+        } else {
+            let raw = read_c_str(family_filter_or_null)?;
+            if raw.trim().is_empty() {
+                None
+            } else {
+                let fam = crate::app_archetype_catalog::ArchetypeFamily::parse(raw)
+                    .ok_or_else(|| format!("unknown archetype family '{raw}'"))?;
+                Some(fam)
+            }
+        };
+        let archetypes = crate::app_archetype_catalog::list_app_archetype_specs(family_filter);
+        Ok(json!({
+            "ok": true,
+            "count": archetypes.len(),
+            "family_filter": family_filter,
+            "archetypes": archetypes,
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Instantiate one of the 100 canonical parametric app archetypes with OKLCH WCAG-verified
+/// color harmony, honest device-specific capability binding, Stage 1–3 UI oracle report,
+/// and 4 directly executable 1-click next-step suggestions (`0 B` egress).
+///
+/// When `handle` is non-null and `"persist"` is not `false`, the recalled bundle is persisted
+/// into the encrypted vault and its [`crate::app_archetype_catalog::StyleGenome`] & 1-click chips
+/// are cached for immediate subsequent sculpting and 1-tap Undo.
+///
+/// # Safety
+/// - `handle` may be `NULL` (stateless recall) or a valid handle from [`sw_mobile_init`].
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_recall_app_archetype_json(
+    handle: *mut SwMobileHandle,
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        let req_val: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid recall_app_archetype request JSON: {e}"))?;
+        let persist = req_val
+            .get("persist")
+            .and_then(Value::as_bool)
+            .unwrap_or(!handle.is_null());
+        let mut req: crate::app_archetype_catalog::RecallArchetypeRequest =
+            serde_json::from_value(req_val)
+                .map_err(|e| format!("invalid RecallArchetypeRequest: {e}"))?;
+
+        if !handle.is_null() {
+            let mut state = lock_handle(handle)?;
+            if req
+                .device_group
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                req.device_group = Some(
+                    crate::voice_router::classify_device_group_id(&state.device_profile)
+                        .to_string(),
+                );
+            }
+            if req
+                .kv_precision
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                req.kv_precision = Some(state.runtime_plan.kv_precision.clone());
+            }
+            let mut receipt = crate::app_archetype_catalog::recall_app_archetype_bundle(&req)
+                .map_err(|e| e.to_string())?;
+            if persist {
+                if is_layout_locked_app_id(&receipt.bundle.id)
+                    && state.vault.load_bundle(&receipt.bundle.id).is_ok()
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "app_id": receipt.bundle.id,
+                        "error": format!("layout_lock enforced: micro-app '{}' layout is frozen", receipt.bundle.id),
+                        "error_code": "layout_locked",
+                        "cloud_egress_bytes": 0,
+                    }));
+                }
+                receipt.bundle = state
+                    .vault
+                    .put_or_upgrade_bundle(receipt.bundle, PrivacyMode::SovereignDeviceOnly)
+                    .map_err(|e| e.to_string())?;
+                state
+                    .sculpt_styles
+                    .insert(receipt.bundle.id.clone(), receipt.style_genome.clone());
+                state.sculpt_suggestions.insert(
+                    receipt.bundle.id.clone(),
+                    receipt.next_step_suggestions.clone(),
+                );
+            }
+            let oracle = crate::app_archetype_catalog::run_full_ui_validation_oracle(
+                &receipt.bundle,
+                Some(&receipt.resolved_theme),
+                Some(&receipt.style_genome),
+            );
+            return Ok(json!({
+                "ok": true,
+                "receipt": receipt,
+                "ui_oracle": oracle,
+                "cloud_egress_bytes": 0,
+            }));
+        }
+
+        let receipt = crate::app_archetype_catalog::recall_app_archetype_bundle(&req)
+            .map_err(|e| e.to_string())?;
+        let oracle = crate::app_archetype_catalog::run_full_ui_validation_oracle(
+            &receipt.bundle,
+            Some(&receipt.resolved_theme),
+            Some(&receipt.style_genome),
+        );
+        Ok(json!({
+            "ok": true,
+            "receipt": receipt,
+            "ui_oracle": oracle,
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Apply live deterministic semantic UI sculpting (`sculpt_ui_surface`) OR direct 1-click
+/// suggestion execution (`"suggestion"` or `"suggestion_index": 1..=4`) in `< 2 ms` with
+/// zero LLM round-trip, closed-loop OKLCH WCAG solving, 1-tap Undo history, and 4 fresh
+/// contextual follow-up suggestions (`0 B` egress).
+///
+/// Accepts either:
+/// - Vault-backed mode (`handle != NULL`, `"app_id": "..."`): loads bundle + cached style/history,
+///   enforces `layout_lock`, persists updated bundle with rollback snapshot, and returns fresh chips.
+/// - Stateless mode (`"bundle": <MicroAppBundle>`, optional `"style_genome"`, optional `"previous_bundle"`).
+///
+/// # Safety
+/// - `handle` may be `NULL` (stateless mode with inline `"bundle"`) or a valid handle from [`sw_mobile_init`].
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_sculpt_ui_surface_json(
+    handle: *mut SwMobileHandle,
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        let req_val: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid sculpt_ui_surface request JSON: {e}"))?;
+
+        let inline_bundle: Option<MicroAppBundle> = req_val
+            .get("bundle")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| format!("invalid inline bundle: {e}"))?;
+        let inline_style: Option<crate::app_archetype_catalog::StyleGenome> = req_val
+            .get("style_genome")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| format!("invalid inline style_genome: {e}"))?;
+
+        if inline_bundle.is_none() && !handle.is_null() {
+            let mut state = lock_handle(handle)?;
+            let app_id = req_val
+                .get("app_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing 'app_id' or inline 'bundle'".to_string())?
+                .to_string();
+            if is_layout_locked_app_id(&app_id) {
+                return Ok(json!({
+                    "ok": false,
+                    "app_id": app_id,
+                    "error": format!("layout_lock enforced: micro-app '{app_id}' layout is frozen and cannot be sculpted"),
+                    "error_code": "layout_locked",
+                    "cloud_egress_bytes": 0,
+                }));
+            }
+            let current_bundle = state
+                .vault
+                .load_bundle(&app_id)
+                .map_err(|e| e.to_string())?;
+            let current_style = inline_style.or_else(|| state.sculpt_styles.get(&app_id).cloned());
+            let default_dg =
+                crate::voice_router::classify_device_group_id(&state.device_profile).to_string();
+            let dg_override = req_val
+                .get("device_group")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&default_dg)
+                .to_string();
+
+            // Support direct 1-click suggestion chip execution via `suggestion` or `suggestion_index`.
+            let suggestion_opt: Option<crate::app_archetype_catalog::OneClickNextStepSuggestion> =
+                if let Some(chip_val) = req_val.get("suggestion") {
+                    Some(
+                        serde_json::from_value(chip_val.clone())
+                            .map_err(|e| format!("invalid 'suggestion' chip: {e}"))?,
+                    )
+                } else if let Some(idx_u64) = req_val
+                    .get("suggestion_index")
+                    .or_else(|| req_val.get("chip_index"))
+                    .and_then(Value::as_u64)
+                {
+                    let idx = idx_u64 as u8;
+                    let cached = state
+                        .sculpt_suggestions
+                        .get(&app_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let found = cached.into_iter().find(|c| c.index == idx).ok_or_else(|| {
+                        format!("no cached 1-click suggestion at index {idx} for '{app_id}'")
+                    })?;
+                    Some(found)
+                } else {
+                    None
+                };
+
+            let is_undo = suggestion_opt.is_none()
+                && req_val
+                    .get("object_action")
+                    .and_then(Value::as_str)
+                    .and_then(crate::app_archetype_catalog::UiObjectAction::parse)
+                    == Some(crate::app_archetype_catalog::UiObjectAction::Undo);
+
+            let undo_entry = if is_undo {
+                state.sculpt_history.get_mut(&app_id).and_then(Vec::pop)
+            } else {
+                None
+            };
+            let prev_ref = undo_entry.as_ref().map(|(b, s)| (b, s));
+
+            let mut receipt = if let Some(chip) = suggestion_opt {
+                crate::app_archetype_catalog::apply_one_click_suggestion(
+                    &current_bundle,
+                    current_style.as_ref(),
+                    prev_ref,
+                    &chip,
+                    Some(&dg_override),
+                )
+                .map_err(|e| e.to_string())?
+            } else {
+                let mut sculpt_req: crate::app_archetype_catalog::UiSculptRequest =
+                    serde_json::from_value(req_val)
+                        .map_err(|e| format!("invalid UiSculptRequest: {e}"))?;
+                if sculpt_req
+                    .device_group
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    sculpt_req.device_group = Some(dg_override);
+                }
+                crate::app_archetype_catalog::sculpt_ui_surface_on_bundle(
+                    &current_bundle,
+                    current_style.as_ref(),
+                    prev_ref,
+                    &sculpt_req,
+                )
+                .map_err(|e| e.to_string())?
+            };
+
+            if !is_undo {
+                let style_to_save = current_style.unwrap_or_else(|| receipt.style_genome.clone());
+                state
+                    .sculpt_history
+                    .entry(app_id.clone())
+                    .or_default()
+                    .push((current_bundle, style_to_save));
+            }
+            receipt.bundle = state
+                .vault
+                .put_or_upgrade_bundle(receipt.bundle, PrivacyMode::SovereignDeviceOnly)
+                .map_err(|e| e.to_string())?;
+            state
+                .sculpt_styles
+                .insert(app_id.clone(), receipt.style_genome.clone());
+            state
+                .sculpt_suggestions
+                .insert(app_id.clone(), receipt.next_step_suggestions.clone());
+            let oracle = crate::app_archetype_catalog::run_full_ui_validation_oracle(
+                &receipt.bundle,
+                Some(&receipt.resolved_theme),
+                Some(&receipt.style_genome),
+            );
+            return Ok(json!({
+                "ok": true,
+                "app_id": app_id,
+                "receipt": receipt,
+                "ui_oracle": oracle,
+                "cloud_egress_bytes": 0,
+            }));
+        }
+
+        // Stateless inline bundle mode
+        let bundle = inline_bundle.ok_or_else(|| {
+            "missing inline 'bundle' (or pass a non-null handle with 'app_id')".to_string()
+        })?;
+        let prev_bundle: Option<MicroAppBundle> = req_val
+            .get("previous_bundle")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| format!("invalid previous_bundle: {e}"))?;
+        let prev_style: Option<crate::app_archetype_catalog::StyleGenome> = req_val
+            .get("previous_style_genome")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| format!("invalid previous_style_genome: {e}"))?;
+        let prev_pair = match (&prev_bundle, &prev_style) {
+            (Some(pb), Some(ps)) => Some((pb, ps)),
+            _ => None,
+        };
+        let receipt = if let Some(chip_val) = req_val.get("suggestion") {
+            let chip: crate::app_archetype_catalog::OneClickNextStepSuggestion =
+                serde_json::from_value(chip_val.clone())
+                    .map_err(|e| format!("invalid 'suggestion': {e}"))?;
+            let dg = req_val.get("device_group").and_then(Value::as_str);
+            crate::app_archetype_catalog::apply_one_click_suggestion(
+                &bundle,
+                inline_style.as_ref(),
+                prev_pair,
+                &chip,
+                dg,
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            let sculpt_req: crate::app_archetype_catalog::UiSculptRequest =
+                serde_json::from_value(req_val)
+                    .map_err(|e| format!("invalid UiSculptRequest: {e}"))?;
+            crate::app_archetype_catalog::sculpt_ui_surface_on_bundle(
+                &bundle,
+                inline_style.as_ref(),
+                prev_pair,
+                &sculpt_req,
+            )
+            .map_err(|e| e.to_string())?
+        };
+        let oracle = crate::app_archetype_catalog::run_full_ui_validation_oracle(
+            &receipt.bundle,
+            Some(&receipt.resolved_theme),
+            Some(&receipt.style_genome),
+        );
+        Ok(json!({
+            "ok": true,
+            "receipt": receipt,
+            "ui_oracle": oracle,
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Execute a pre-compiled 1-click [`crate::app_archetype_catalog::OneClickNextStepSuggestion`]
+/// chip in `< 2 ms` with zero LLM round-trip, returning the updated bundle, resolved OKLCH
+/// tokens, Stage 1–3 UI oracle report, and 4 fresh follow-up suggestions (`0 B` egress).
+///
+/// # Safety
+/// - `handle` may be `NULL` (stateless inline `"bundle"` + `"suggestion"`) or a valid handle from [`sw_mobile_init`].
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_apply_one_click_suggestion_json(
+    handle: *mut SwMobileHandle,
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    // Delegates through `sw_mobile_sculpt_ui_surface_json` which natively supports `suggestion` and `suggestion_index`.
+    sw_mobile_sculpt_ui_surface_json(handle, request_json_utf8)
+}
+
+/// Run the headless 5-viewport Stage 1–3 UI Validation Oracle (schema/security + all 4 WCAG 2.1
+/// themes + all 5 viewports including `fontScale=2.0` and RTL) on an inline `MicroAppBundle` or
+/// recalled `archetype_id` (`0 B` egress).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object string.
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_validate_ui_oracle_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        let req: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid validate_ui_oracle request JSON: {e}"))?;
+
+        if let Some(bundle_val) = req.get("bundle").cloned() {
+            let bundle: MicroAppBundle = serde_json::from_value(bundle_val)
+                .map_err(|e| format!("invalid MicroAppBundle: {e}"))?;
+            let style: Option<crate::app_archetype_catalog::StyleGenome> = req
+                .get("style_genome")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("invalid StyleGenome: {e}"))?;
+            let resolved = style.as_ref().map(|s| s.resolve_theme_tokens());
+            let report = crate::app_archetype_catalog::run_full_ui_validation_oracle(
+                &bundle,
+                resolved.as_ref(),
+                style.as_ref(),
+            );
+            return Ok(json!({
+                "ok": report.ok,
+                "report": report,
+                "cloud_egress_bytes": 0,
+            }));
+        }
+
+        let recall_req: crate::app_archetype_catalog::RecallArchetypeRequest =
+            serde_json::from_value(req)
+                .map_err(|e| format!("expected 'bundle' or 'archetype_id': {e}"))?;
+        let receipt = crate::app_archetype_catalog::recall_app_archetype_bundle(&recall_req)
+            .map_err(|e| e.to_string())?;
+        let report = crate::app_archetype_catalog::run_full_ui_validation_oracle(
+            &receipt.bundle,
+            Some(&receipt.resolved_theme),
+            Some(&receipt.style_genome),
+        );
+        Ok(json!({
+            "ok": report.ok,
+            "archetype_id": receipt.archetype_id,
+            "device_capabilities": receipt.device_capabilities,
+            "report": report,
+            "cloud_egress_bytes": 0,
+        }))
+    })
+}
+
+/// Round-trip, verify, taint-partition, and canonicalize 4-File Sovereign Markdown Context
+/// documents (`INTENT.md`, `CANONICAL.md`, `CONTEXT.md`, `EVOLUTION_LOG.md`) and structured
+/// `CanonicalDataRecord` tables with `0 B` cloud egress (`MC1`–`MC4`).
+///
+/// Accepts a JSON object containing one or more of:
+/// - `"workspace"`: full [`crate::markdown_context::SovereignMarkdownWorkspace`] JSON (round-trips
+///   `INTENT.md` & `CANONICAL.md`, runs `CONTEXT.md` taint firewall + measured window projection +
+///   ULID link extraction + stale-number detection, renders `EVOLUTION_LOG.md`, and canonicalizes
+///   `demo_seed`).
+/// - `"canonical_md"`: raw `CANONICAL.md` string verified via strict bijective
+///   [`crate::markdown_context::verify_canonical_md_roundtrip`].
+/// - `"canonical"`: structured [`crate::markdown_context::CanonicalMdDoc`] JSON rendered &
+///   re-parsed to verify zero-drift bijection and 64-char SHA-256 hash.
+/// - `"context_md"`: raw `CONTEXT.md` string partitioned through the hard taint firewall.
+/// - `"records"`: array of [`crate::markdown_context::CanonicalDataRecord`] rows canonicalized via
+///   [`crate::markdown_context::canonicalize_record_table`].
+/// - Optional `"max_tokens"` (default `600`, clamped to `<= 1500`) and `"trusted_only"` (default `false`).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_markdown_context_roundtrip_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        let req: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid markdown_context_roundtrip request JSON: {e}"))?;
+
+        let max_tokens = req
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .map(|n| {
+                (n as usize).min(crate::markdown_context::WORKING_MEMORY_GLOBAL_CEILING_TOKENS)
+            })
+            .unwrap_or(crate::markdown_context::WORKING_MEMORY_LFM3_SWEET_SPOT_TOKENS);
+        let trusted_only = req
+            .get("trusted_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        if let Some(ws_val) = req.get("workspace").cloned() {
+            let ws: crate::markdown_context::SovereignMarkdownWorkspace =
+                serde_json::from_value(ws_val)
+                    .map_err(|e| format!("invalid SovereignMarkdownWorkspace: {e}"))?;
+
+            let intent_md = crate::markdown_context::render_intent_md(&ws.intent);
+            let reparsed_intent =
+                crate::markdown_context::parse_intent_md(&intent_md).map_err(|e| e.to_string())?;
+
+            let canonical_md = crate::markdown_context::render_canonical_md(&ws.canonical);
+            let canonical_rt =
+                crate::markdown_context::verify_canonical_md_roundtrip(&canonical_md)
+                    .map_err(|e| e.to_string())?;
+
+            let executable_rules = ws.context.extract_executable_rules();
+            let record_ulid_links = ws.context.extract_record_ulid_links();
+            let stale_number_warnings = ws.context.detect_stale_mutable_numbers();
+            let context_window = if trusted_only {
+                ws.context.project_trusted_context_window(max_tokens)
+            } else {
+                ws.context.project_context_window(max_tokens)
+            };
+            let evolution_log_md = ws.evolution_log.render_markdown();
+            let canonical_demo_seed =
+                crate::markdown_context::canonicalize_record_table(&ws.demo_seed)
+                    .map_err(|e| e.to_string())?;
+
+            return Ok(json!({
+                "ok": true,
+                "intent": reparsed_intent,
+                "intent_md": intent_md,
+                "canonical_roundtrip": canonical_rt,
+                "context_executable_rules": executable_rules,
+                "context_record_ulid_links": record_ulid_links,
+                "context_stale_number_warnings": stale_number_warnings,
+                "context_window": context_window,
+                "evolution_log_md": evolution_log_md,
+                "canonical_demo_seed": canonical_demo_seed,
+                "ambient_egress_bytes": 0,
+                "cloud_egress_bytes": 0,
+            }));
+        }
+
+        let mut response = serde_json::Map::new();
+        let mut handled_any = false;
+
+        if let Some(canonical_md) = req.get("canonical_md").and_then(Value::as_str) {
+            let rt = crate::markdown_context::verify_canonical_md_roundtrip(canonical_md)
+                .map_err(|e| e.to_string())?;
+            response.insert(
+                "canonical_roundtrip".to_string(),
+                serde_json::to_value(&rt).map_err(|e| e.to_string())?,
+            );
+            handled_any = true;
+        } else if let Some(can_val) = req.get("canonical").cloned() {
+            let doc: crate::markdown_context::CanonicalMdDoc = serde_json::from_value(can_val)
+                .map_err(|e| format!("invalid CanonicalMdDoc: {e}"))?;
+            let rendered = crate::markdown_context::render_canonical_md(&doc);
+            let rt = crate::markdown_context::verify_canonical_md_roundtrip(&rendered)
+                .map_err(|e| e.to_string())?;
+            response.insert(
+                "canonical_roundtrip".to_string(),
+                serde_json::to_value(&rt).map_err(|e| e.to_string())?,
+            );
+            handled_any = true;
+        }
+
+        if let Some(context_md) = req.get("context_md").and_then(Value::as_str) {
+            let parsed = crate::markdown_context::parse_context_md(context_md);
+            let window = if trusted_only {
+                parsed.project_trusted_context_window(max_tokens)
+            } else {
+                parsed.project_context_window(max_tokens)
+            };
+            response.insert(
+                "context_executable_rules".to_string(),
+                json!(parsed.extract_executable_rules()),
+            );
+            response.insert(
+                "context_record_ulid_links".to_string(),
+                json!(parsed.extract_record_ulid_links()),
+            );
+            response.insert(
+                "context_stale_number_warnings".to_string(),
+                json!(parsed.detect_stale_mutable_numbers()),
+            );
+            response.insert(
+                "context_window".to_string(),
+                serde_json::to_value(&window).map_err(|e| e.to_string())?,
+            );
+            response.insert(
+                "context_doc".to_string(),
+                serde_json::to_value(&parsed).map_err(|e| e.to_string())?,
+            );
+            handled_any = true;
+        }
+
+        if let Some(records_val) = req.get("records").cloned() {
+            let records: Vec<crate::markdown_context::CanonicalDataRecord> =
+                serde_json::from_value(records_val)
+                    .map_err(|e| format!("invalid CanonicalDataRecord array: {e}"))?;
+            let table = crate::markdown_context::canonicalize_record_table(&records)
+                .map_err(|e| e.to_string())?;
+            response.insert(
+                "canonical_table".to_string(),
+                serde_json::to_value(&table).map_err(|e| e.to_string())?,
+            );
+            handled_any = true;
+        }
+
+        if !handled_any {
+            return Err(
+                "expected one of 'workspace', 'canonical_md', 'canonical', 'context_md', or 'records'"
+                    .to_string(),
+            );
+        }
+
+        response.insert("ok".to_string(), json!(true));
+        response.insert("ambient_egress_bytes".to_string(), json!(0));
+        response.insert("cloud_egress_bytes".to_string(), json!(0));
+        Ok(Value::Object(response))
+    })
+}
+
+/// Export a Bubble-Safe sanitized blueprint (`INTENT.md` DLP-scrubbed + zero-egress bijective
+/// `CANONICAL.md` + canonicalized synthetic demo seed) from a `SovereignMarkdownWorkspace` JSON
+/// payload with `0 B` ambient and cloud egress (`MC4`).
+///
+/// Strictly strips `CONTEXT.md` personal notes (`context_md == ""`), `records.enc` private
+/// operational rows (`private_records_stripped`), `EVOLUTION_LOG.md`, and all untrusted OCR blocks
+/// (`untrusted_ocr_blocks_included == 0`). Fails closed if `"explicit_user_consent"` is not `true`
+/// (or if `"allow_redaction": false` and pre-export DLP detects secrets/PII).
+///
+/// # Safety
+/// - `request_json_utf8` must be a valid NUL-terminated UTF-8 JSON object string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_export_sanitized_blueprint_json(
+    request_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let raw = read_c_str(request_json_utf8)?;
+        let req: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid export_sanitized_blueprint request JSON: {e}"))?;
+        let ws_val = req
+            .get("workspace")
+            .cloned()
+            .ok_or_else(|| "missing 'workspace' object".to_string())?;
+        let workspace: crate::markdown_context::SovereignMarkdownWorkspace =
+            serde_json::from_value(ws_val)
+                .map_err(|e| format!("invalid SovereignMarkdownWorkspace: {e}"))?;
+        let explicit_user_consent = req
+            .get("explicit_user_consent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let allow_redaction = req
+            .get("allow_redaction")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let blueprint = crate::markdown_context::try_airlock_blueprint_export(
+            &workspace,
+            explicit_user_consent,
+            allow_redaction,
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(json!({
+            "ok": true,
+            "blueprint": blueprint,
+            "ambient_egress_bytes": 0,
+            "cloud_egress_bytes": 0,
+        }))
     })
 }
 

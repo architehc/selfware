@@ -203,10 +203,16 @@ pub enum SubstrateToolName {
     ExportEncryptedBackup,
     /// Deterministic personal preference memory (`pref=`) with explicit `get|set|reset|list` and zero silent mutation.
     ManageLocalMemoryAndPrefs,
+    /// Instantiate one of the 100 canonical parametric micro-app archetypes with OKLCH styling,
+    /// honest device-specific capability binding, and 4 directly executable 1-click next-step chips.
+    RecallAppArchetype,
+    /// Live `< 2 ms` deterministic semantic aesthetic & structural UI surface sculptor
+    /// (`global`, `selected`, `slot:<name>`, `type:<kind>`, OKLCH color tuning, 22 object actions, undo).
+    SculptUiSurface,
 }
 
 impl SubstrateToolName {
-    /// Return the canonical v4.5 wire tool name.
+    /// Return the canonical v4.5/v4.7 wire tool name.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ProbeDeviceAndModels => "probe_device_and_models",
@@ -226,10 +232,12 @@ impl SubstrateToolName {
             Self::InvokeLocalVisionSidecar => "invoke_local_vision_sidecar",
             Self::ExportEncryptedBackup => "export_encrypted_backup",
             Self::ManageLocalMemoryAndPrefs => "manage_local_memory_and_prefs",
+            Self::RecallAppArchetype => "recall_app_archetype",
+            Self::SculptUiSurface => "sculpt_ui_surface",
         }
     }
 
-    /// Parse a canonical v4.2/v4.4/v4.5 substrate tool name (also accepting legacy v4.1 aliases
+    /// Parse a canonical v4.2/v4.4/v4.5/v4.7 substrate tool name (also accepting legacy v4.1 aliases
     /// `optimize_memory_and_kv` and `tune_inference_runtime` mapped onto `OptimizeInferenceAndMemory`).
     pub fn from_tool_str(name: &str) -> Option<Self> {
         match name.trim() {
@@ -252,6 +260,8 @@ impl SubstrateToolName {
             "invoke_local_vision_sidecar" => Some(Self::InvokeLocalVisionSidecar),
             "export_encrypted_backup" => Some(Self::ExportEncryptedBackup),
             "manage_local_memory_and_prefs" => Some(Self::ManageLocalMemoryAndPrefs),
+            "recall_app_archetype" => Some(Self::RecallAppArchetype),
+            "sculpt_ui_surface" => Some(Self::SculptUiSurface),
             _ => None,
         }
     }
@@ -10089,6 +10099,169 @@ fn extract_first_sentence(normalized: &str) -> &str {
     normalized.trim()
 }
 
+/// Dispatch a parsed live FunctionGemma [`RoutedSubstrateCommand`] targeting
+/// [`SubstrateToolName::RecallAppArchetype`] or [`SubstrateToolName::SculptUiSurface`]
+/// against an [`EncryptedVault`] (`0 B` cloud egress), preserving existing user records,
+/// creating pre-mutation rollback snapshots, and enforcing `layout_lock`.
+pub fn dispatch_archetype_or_sculpt_tool(
+    vault: &EncryptedVault,
+    cmd: &RoutedSubstrateCommand,
+    default_device_group: &str,
+    kv_precision: &str,
+    active_app_id: Option<&str>,
+    style_cache: Option<&crate::app_archetype_catalog::StyleGenome>,
+    previous_snapshot: Option<(&MicroAppBundle, &crate::app_archetype_catalog::StyleGenome)>,
+) -> Result<Value, VoiceRouterError> {
+    match cmd.tool {
+        SubstrateToolName::RecallAppArchetype => {
+            let mut req: crate::app_archetype_catalog::RecallArchetypeRequest =
+                serde_json::from_value(cmd.arguments.clone()).map_err(|e| {
+                    VoiceRouterError::InvalidToolCall(format!(
+                        "invalid recall_app_archetype arguments: {e}"
+                    ))
+                })?;
+            if req.archetype_id.trim().is_empty() {
+                if let Some(resolved) =
+                    crate::app_archetype_catalog::resolve_archetype_id_fuzzy(&cmd.transcript)
+                {
+                    req.archetype_id = resolved.to_string();
+                }
+            }
+            if req
+                .device_group
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                req.device_group = Some(default_device_group.to_string());
+            }
+            if req
+                .kv_precision
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                req.kv_precision = Some(kv_precision.to_string());
+            }
+            let mut receipt = crate::app_archetype_catalog::recall_app_archetype_bundle(&req)
+                .map_err(|e| VoiceRouterError::InvalidBuilderOutput(e.to_string()))?;
+            if crate::medical_templates::is_layout_locked_app_id(&receipt.bundle.id)
+                && vault.load_bundle(&receipt.bundle.id).is_ok()
+            {
+                return Err(VoiceRouterError::LayoutLocked {
+                    app_id: receipt.bundle.id,
+                });
+            }
+            receipt.bundle =
+                vault.put_or_upgrade_bundle(receipt.bundle, PrivacyMode::SovereignDeviceOnly)?;
+            let oracle = crate::app_archetype_catalog::run_full_ui_validation_oracle(
+                &receipt.bundle,
+                Some(&receipt.resolved_theme),
+                Some(&receipt.style_genome),
+            );
+            Ok(json!({
+                "ok": true,
+                "tool": "recall_app_archetype",
+                "app_id": receipt.bundle.id,
+                "archetype_id": receipt.archetype_id,
+                "family": receipt.family,
+                "store_inspiration": receipt.store_inspiration,
+                "bundle": receipt.bundle,
+                "style_genome": receipt.style_genome,
+                "resolved_theme": receipt.resolved_theme,
+                "device_capabilities": receipt.device_capabilities,
+                "next_step_suggestions": receipt.next_step_suggestions,
+                "ui_oracle": oracle,
+            }))
+        }
+        SubstrateToolName::SculptUiSurface => {
+            let target_app_id = cmd
+                .arguments
+                .get("app_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(active_app_id)
+                .ok_or_else(|| {
+                    VoiceRouterError::InvalidToolCall(
+                        "sculpt_ui_surface requires 'app_id' or an active app".to_string(),
+                    )
+                })?;
+            if crate::medical_templates::is_layout_locked_app_id(target_app_id) {
+                return Err(VoiceRouterError::LayoutLocked {
+                    app_id: target_app_id.to_string(),
+                });
+            }
+            let current_bundle = vault.load_bundle(target_app_id)?;
+            let mut receipt = if let Some(chip_val) = cmd.arguments.get("suggestion") {
+                let chip: crate::app_archetype_catalog::OneClickNextStepSuggestion =
+                    serde_json::from_value(chip_val.clone()).map_err(|e| {
+                        VoiceRouterError::InvalidToolCall(format!(
+                            "invalid suggestion payload: {e}"
+                        ))
+                    })?;
+                let dg = cmd
+                    .arguments
+                    .get("device_group")
+                    .and_then(Value::as_str)
+                    .unwrap_or(default_device_group);
+                crate::app_archetype_catalog::apply_one_click_suggestion(
+                    &current_bundle,
+                    style_cache,
+                    previous_snapshot,
+                    &chip,
+                    Some(dg),
+                )
+                .map_err(|e| VoiceRouterError::InvalidBuilderOutput(e.to_string()))?
+            } else {
+                let mut req: crate::app_archetype_catalog::UiSculptRequest =
+                    serde_json::from_value(cmd.arguments.clone()).map_err(|e| {
+                        VoiceRouterError::InvalidToolCall(format!(
+                            "invalid sculpt_ui_surface arguments: {e}"
+                        ))
+                    })?;
+                if req
+                    .device_group
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    req.device_group = Some(default_device_group.to_string());
+                }
+                crate::app_archetype_catalog::sculpt_ui_surface_on_bundle(
+                    &current_bundle,
+                    style_cache,
+                    previous_snapshot,
+                    &req,
+                )
+                .map_err(|e| VoiceRouterError::InvalidBuilderOutput(e.to_string()))?
+            };
+
+            receipt.bundle =
+                vault.put_or_upgrade_bundle(receipt.bundle, PrivacyMode::SovereignDeviceOnly)?;
+            let oracle = crate::app_archetype_catalog::run_full_ui_validation_oracle(
+                &receipt.bundle,
+                Some(&receipt.resolved_theme),
+                Some(&receipt.style_genome),
+            );
+            Ok(json!({
+                "ok": true,
+                "tool": "sculpt_ui_surface",
+                "app_id": receipt.bundle.id,
+                "bundle": receipt.bundle,
+                "style_genome": receipt.style_genome,
+                "resolved_theme": receipt.resolved_theme,
+                "device_capabilities": receipt.device_capabilities,
+                "applied_changes": receipt.applied_changes,
+                "undone": receipt.undone,
+                "next_step_suggestions": receipt.next_step_suggestions,
+                "ui_oracle": oracle,
+            }))
+        }
+        other => Err(VoiceRouterError::InvalidToolCall(format!(
+            "tool '{}' is not recall_app_archetype or sculpt_ui_surface",
+            other.as_str()
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10877,6 +11050,75 @@ mod tests {
         )
         .unwrap();
         assert_eq!(lab_v2.version, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn functiongemma_parses_and_dispatches_recall_archetype_and_sculpt_ui_surface() {
+        let dir = std::env::temp_dir().join(format!(
+            "selfware_tmp_vr_archetype_{}_{}",
+            std::process::id(),
+            crate::runtime::current_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vault = EncryptedVault::open(&dir, [0x55u8; 32]).unwrap();
+
+        let recall_raw = "<start_function_call>call:recall_app_archetype{archetype_id:<escape>tiimo_visual_timeline<escape>,palette:<escape>calm_timeline<escape>}<end_function_call>";
+        let parsed_recall =
+            parse_functiongemma_any_call(recall_raw, "Build me a Tiimo visual timeline")
+                .expect("parse recall_app_archetype");
+        let ParsedFunctionGemmaCall::Substrate(recall_cmd) = parsed_recall else {
+            panic!("expected Substrate call for recall_app_archetype");
+        };
+        assert_eq!(recall_cmd.tool, SubstrateToolName::RecallAppArchetype);
+
+        let recall_res = dispatch_archetype_or_sculpt_tool(
+            &vault,
+            &recall_cmd,
+            "dg1_iphone_pro_metal",
+            "GsqQ4_0",
+            None,
+            None,
+            None,
+        )
+        .expect("dispatch recall_app_archetype");
+        assert_eq!(recall_res["ok"], true);
+        assert_eq!(recall_res["app_id"], "tiimo_visual_timeline");
+        assert_eq!(recall_res["ui_oracle"]["ok"], true);
+        assert_eq!(
+            recall_res["next_step_suggestions"].as_array().map(Vec::len),
+            Some(4)
+        );
+
+        let sculpt_raw = "<start_function_call>call:sculpt_ui_surface{app_id:<escape>tiimo_visual_timeline<escape>,color_tune:<escape>warmer<escape>,object_action:<escape>add_chart<escape>,target:<escape>slot:primary_chart<escape>}<end_function_call>";
+        let parsed_sculpt =
+            parse_functiongemma_any_call(sculpt_raw, "Make the palette warmer and add a chart")
+                .expect("parse sculpt_ui_surface");
+        let ParsedFunctionGemmaCall::Substrate(sculpt_cmd) = parsed_sculpt else {
+            panic!("expected Substrate call for sculpt_ui_surface");
+        };
+        assert_eq!(sculpt_cmd.tool, SubstrateToolName::SculptUiSurface);
+
+        let style: crate::app_archetype_catalog::StyleGenome =
+            serde_json::from_value(recall_res["style_genome"].clone()).expect("decode style");
+        let sculpt_res = dispatch_archetype_or_sculpt_tool(
+            &vault,
+            &sculpt_cmd,
+            "dg1_iphone_pro_metal",
+            "GsqQ4_0",
+            Some("tiimo_visual_timeline"),
+            Some(&style),
+            None,
+        )
+        .expect("dispatch sculpt_ui_surface");
+        assert_eq!(sculpt_res["ok"], true);
+        assert_eq!(sculpt_res["ui_oracle"]["ok"], true);
+        assert_eq!(sculpt_res["bundle"]["version"], 2);
+        assert_eq!(
+            sculpt_res["next_step_suggestions"].as_array().map(Vec::len),
+            Some(4)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

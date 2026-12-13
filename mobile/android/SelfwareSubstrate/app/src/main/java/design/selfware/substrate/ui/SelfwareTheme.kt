@@ -19,8 +19,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import design.selfware.substrate.bridge.HexColor
@@ -270,6 +274,39 @@ enum class HonestStatusLevel {
     fun textColor(): Color = resolveTextColor(LocalSelfwarePalette.current)
 }
 
+/**
+ * Wraps a technical LTR token (byte/ms counters, `$LAST_APP_ID`, `HEAD~1`, `vN -> vN-1`,
+ * `sel=...`, SHA-256 hashes, `[[record:ULID]]`, `ML-DSA-65`, `ML-KEM-768`, `swpq1`) in
+ * Unicode Left-to-Right Isolate controls (`U+2066` LRI ... `U+2069` PDI) so UAX #9 BiDi
+ * reordering never scrambles numerals, arrows, or punctuation inside RTL paragraphs.
+ */
+fun ltrIsolate(text: String): String {
+    if (text.isEmpty()) return text
+    if (text.startsWith("\u2066") && text.endsWith("\u2069")) return text
+    return "\u2066$text\u2069"
+}
+
+/**
+ * Applies [ltrIsolate] whenever the active Compose [LocalLayoutDirection] is [LayoutDirection.Rtl],
+ * preserving exact raw strings in [LayoutDirection.Ltr] while preventing UAX #9 token scrambling
+ * under RTL layouts (Arabic, Hebrew, Persian, Urdu, Force-RTL).
+ */
+@Composable
+@ReadOnlyComposable
+fun ltrToken(text: String): String =
+    if (LocalLayoutDirection.current == LayoutDirection.Rtl) ltrIsolate(text) else text
+
+/**
+ * Dynamically scales a circular badge diameter with [LocalDensity.fontScale] (`>= 1.0f`) so
+ * `sp`-sized numerals inside circular step badges never clip at `fontScale = 2.0f`.
+ */
+@Composable
+@ReadOnlyComposable
+fun scaledCircularBadgeSize(baseDiameter: Dp = 24.dp): Dp {
+    val scale = maxOf(1f, LocalDensity.current.fontScale)
+    return (baseDiameter.value * scale).dp
+}
+
 @Composable
 fun HonestStatusBadge(
     label: String,
@@ -280,7 +317,7 @@ fun HonestStatusBadge(
     val labelColor = level.textColor()
     val bgAlpha = if (SelfwareColors.IsDark) 0.14f else 0.06f
     Text(
-        text = label,
+        text = ltrToken(label),
         color = labelColor,
         fontFamily = FontFamily.Monospace,
         fontWeight = FontWeight.SemiBold,

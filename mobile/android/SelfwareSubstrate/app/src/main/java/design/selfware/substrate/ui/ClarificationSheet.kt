@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -170,6 +171,9 @@ fun ClarificationSheetContent(
 
     Column(
         modifier = modifier
+            .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.navigationBars.exclude(WindowInsets.ime))
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 18.dp, vertical = 14.dp)
             .testTag(if (isCritical) "v44_biometric_clarification_sheet" else "v44_clarification_sheet"),
@@ -329,7 +333,7 @@ fun ClarificationSheetContent(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = option,
+                                    text = ltrToken(option),
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 13.sp,
                                     fontWeight = if (isPrimary) FontWeight.Bold else FontWeight.SemiBold,
@@ -352,7 +356,7 @@ fun ClarificationSheetContent(
                     modifier = Modifier.size(14.dp)
                 )
                 Text(
-                    text = "Strictly on-device · 0 B cloud egress",
+                    text = ltrToken("Strictly on-device · 0 B cloud egress"),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     color = SelfwareColors.TextMuted
@@ -416,7 +420,7 @@ fun ClarificationSheetContent(
                                     )
                                 }
                                 Text(
-                                    text = option,
+                                    text = ltrToken(option),
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 13.sp,
                                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
@@ -629,7 +633,7 @@ private fun ClarificationMetaRow(label: String, value: String) {
                 color = SelfwareColors.TextSecondary
             )
             Text(
-                text = value,
+                text = ltrToken(value),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -649,7 +653,7 @@ private fun ClarificationMetaRow(label: String, value: String) {
                 modifier = Modifier.weight(1f)
             )
             Text(
-                text = value,
+                text = ltrToken(value),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,

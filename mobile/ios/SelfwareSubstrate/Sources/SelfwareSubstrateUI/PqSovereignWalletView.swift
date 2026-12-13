@@ -180,6 +180,7 @@ public struct PqSovereignWalletView: View {
                 }
             )
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("pq_sovereign_wallet_view")
     }
 
@@ -217,7 +218,7 @@ public struct PqSovereignWalletView: View {
                         .font(.headline.weight(.semibold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("ML-DSA-65 · ML-KEM-768 · Offline Sovereign")
+                    Text("\(SelfwareBiDi.isolateLtr("ML-DSA-65")) · \(SelfwareBiDi.isolateLtr("ML-KEM-768")) · Offline Sovereign")
                         .font(.caption.monospaced())
                         .foregroundStyle(SelfwarePalette.textMuted)
                         .fixedSize(horizontal: false, vertical: true)
@@ -346,12 +347,13 @@ public struct PqSovereignWalletView: View {
                     Text("PUBLIC SOVEREIGN DID")
                         .font(.caption2.monospaced().weight(.semibold))
                         .foregroundStyle(SelfwarePalette.textMuted)
-                    Text(id.resolvedDid)
+                    Text(SelfwareBiDi.isolateLtr(id.resolvedDid))
                         .font(.caption.monospaced().weight(.semibold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("pq_wallet_did_text")
+                        .accessibilityLabel(id.resolvedDid)
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -426,7 +428,7 @@ public struct PqSovereignWalletView: View {
     private var recoveryKeyCard: some View {
         cardContainer {
             HStack(spacing: 8) {
-                Text("OFFLINE SWPQ1 RECOVERY KEY")
+                Text("OFFLINE \(SelfwareBiDi.isolateLtr("SWPQ1")) RECOVERY KEY")
                     .font(.caption.monospaced().weight(.semibold))
                     .foregroundStyle(SelfwarePalette.textMuted)
                     .accessibilityAddTraits(.isHeader)
@@ -449,7 +451,7 @@ public struct PqSovereignWalletView: View {
                         )
                         .accessibilityIdentifier("pq_wallet_swpq1_qr")
 
-                        Text(secretKey)
+                        Text(SelfwareBiDi.isolateLtr(secretKey))
                             .font(.caption.monospaced().weight(.semibold))
                             .foregroundStyle(SelfwarePalette.textPrimary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -458,6 +460,7 @@ public struct PqSovereignWalletView: View {
                             .background(SelfwarePalette.panelAlt)
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .accessibilityIdentifier("pq_wallet_swpq1_secret")
+                            .accessibilityLabel(secretKey)
                     }
                     .screenCaptureShield(isProtected: true) {
                         maskRecoveryKey(reason: "Screen capture or backgrounding detected — swpq1 masked.")
@@ -503,7 +506,7 @@ public struct PqSovereignWalletView: View {
                     }
                 }
             } else {
-                Text("swpq1 •••• •••• •••• •••• •••• ••••")
+                Text("\(SelfwareBiDi.isolateLtr("swpq1")) •••• •••• •••• •••• •••• ••••")
                     .font(.caption.monospaced())
                     .foregroundStyle(SelfwarePalette.textMuted)
                     .padding(10)
@@ -521,7 +524,7 @@ public struct PqSovereignWalletView: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: biometricService.availableModality.systemImageName)
-                        Text("Reveal swpq1 with \(biometricService.availableModality.displayName)")
+                        Text("Reveal \(SelfwareBiDi.isolateLtr("swpq1")) with \(biometricService.availableModality.displayName)")
                     }
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(Color.white)
@@ -627,7 +630,7 @@ public struct PqSovereignWalletView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: biometricService.availableModality.systemImageName)
-                    Text("Split into \(thresholdM)-of-\(totalN) swpqs1 Shares")
+                    Text("Split into \(SelfwareBiDi.isolateLtr("\(thresholdM)-of-\(totalN) swpqs1")) Shares")
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .font(.subheadline.weight(.bold))
@@ -668,7 +671,7 @@ public struct PqSovereignWalletView: View {
                         )
                         .accessibilityIdentifier("pq_shamir_share_qr_\(safeIdx + 1)")
 
-                        Text(currentShare)
+                        Text(SelfwareBiDi.isolateLtr(currentShare))
                             .font(.caption2.monospaced().weight(.semibold))
                             .foregroundStyle(SelfwarePalette.textPrimary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -677,6 +680,7 @@ public struct PqSovereignWalletView: View {
                             .background(SelfwarePalette.panel)
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .accessibilityIdentifier("pq_shamir_share_text_\(safeIdx + 1)")
+                            .accessibilityLabel(currentShare)
                     }
                     .screenCaptureShield(isProtected: true) {
                         activeShamirKit = nil
@@ -844,7 +848,7 @@ public struct PqSovereignWalletView: View {
         let readyToReconstruct = !collectedShares.isEmpty && collectedShares.count >= requiredM
 
         return VStack(alignment: .leading, spacing: 10) {
-            Text("Collect M valid swpqs1 shares offline to deterministically reconstruct and seal your FIPS 203/204 identity.")
+            Text("Collect M valid \(SelfwareBiDi.isolateLtr("swpqs1")) shares offline to deterministically reconstruct and seal your \(SelfwareBiDi.isolateLtr("FIPS 203/204")) identity.")
                 .font(.caption)
                 .foregroundStyle(SelfwarePalette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -881,7 +885,7 @@ public struct PqSovereignWalletView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "qrcode.viewfinder")
-                        Text("Scan Offline QR (Camera · 0 B Cloud)")
+                        Text("Scan Offline QR (Camera · \(SelfwareBiDi.isolateLtr("0 B Cloud")))")
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(SelfwarePalette.chromeAccentInk)
@@ -1038,7 +1042,7 @@ public struct PqSovereignWalletView: View {
                 HonestStatusBadge("IRREVERSIBLE", level: .blocked)
             }
 
-            Text("Zeroizes local ML-KEM-768 / ML-DSA-65 identity files, RAM material, and platform Keychain slots. Ensure your offline swpq1 or swpqs1 shares are backed up first.")
+            Text("Zeroizes local \(SelfwareBiDi.isolateLtr("ML-KEM-768")) / \(SelfwareBiDi.isolateLtr("ML-DSA-65")) identity files, RAM material, and platform Keychain slots. Ensure your offline \(SelfwareBiDi.isolateLtr("swpq1")) or \(SelfwareBiDi.isolateLtr("swpqs1")) shares are backed up first.")
                 .font(.caption)
                 .foregroundStyle(SelfwarePalette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1349,34 +1353,40 @@ public struct PqSovereignWalletView: View {
     }
 
     private func telemetryLine(_ label: String, value: String) -> some View {
-        Group {
+        let isolatedLabel = SelfwareBiDi.isolateTechnicalTokens(in: label)
+        let isolatedValue = SelfwareBiDi.isolateLtr(value)
+        return Group {
             if dynamicTypeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(label)
+                    Text(isolatedLabel)
                         .font(.caption)
                         .foregroundStyle(SelfwarePalette.textSecondary)
-                    Text(value)
+                        .accessibilityLabel(label)
+                    Text(isolatedValue)
                         .font(.caption.monospaced().weight(.semibold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel(value)
                 }
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(label)
+                    Text(isolatedLabel)
                         .font(.caption)
                         .foregroundStyle(SelfwarePalette.textSecondary)
+                        .accessibilityLabel(label)
                     Spacer(minLength: 4)
-                    Text(value)
+                    Text(isolatedValue)
                         .font(.caption.monospaced().weight(.semibold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .lineLimit(1)
+                        .accessibilityLabel(value)
                 }
             }
         }
     }
 
     private func bannerView(_ text: String, isError: Bool) -> some View {
-        Text(text)
+        Text(SelfwareBiDi.isolateTechnicalTokens(in: text))
             .font(.caption.monospaced())
             .foregroundStyle(isError ? SelfwarePalette.statusBlockedInk : SelfwarePalette.statusVerifiedInk)
             .fixedSize(horizontal: false, vertical: true)
@@ -1391,6 +1401,7 @@ public struct PqSovereignWalletView: View {
                     )
             )
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .accessibilityLabel(text)
     }
 }
 

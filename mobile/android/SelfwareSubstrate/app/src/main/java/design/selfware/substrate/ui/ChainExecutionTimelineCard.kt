@@ -11,12 +11,15 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -110,6 +113,8 @@ fun ChainExecutionTimelineCard(
         border = BorderStroke(1.2.dp, accentColor.copy(alpha = 0.45f)),
         shadowElevation = 6.dp,
         modifier = modifier
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .fillMaxWidth()
             .widthIn(max = 720.dp)
             .testTag("chain_execution_timeline_card")
@@ -257,20 +262,26 @@ private fun ChainStepRow(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.Top
     ) {
-        // Step index badge + vertical connector
+        // Step index badge + vertical connector (scales dynamically with fontScale to prevent clipping at 2.0x)
+        val stepBadgeSize = scaledCircularBadgeSize(24.dp)
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Box(
                 modifier = Modifier
-                    .size(24.dp)
+                    .testTag("chain_step_badge_${step.stepIndex}")
+                    .defaultMinSize(minWidth = stepBadgeSize, minHeight = stepBadgeSize)
                     .clip(CircleShape)
-                    .background(statusTint.copy(alpha = 0.16f)),
+                    .background(statusTint.copy(alpha = 0.16f))
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = displayNumber.toString(),
+                    text = ltrToken(displayNumber.toString()),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
+                    lineHeight = 15.sp,
                     fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
                     color = statusTint
                 )
             }
@@ -295,7 +306,7 @@ private fun ChainStepRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
-                    text = step.tool,
+                    text = ltrToken(step.tool),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
@@ -307,7 +318,7 @@ private fun ChainStepRow(
 
                 if (step.fastPath) {
                     Text(
-                        text = "FAST",
+                        text = ltrToken("FAST"),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -323,10 +334,12 @@ private fun ChainStepRow(
 
                 step.elapsedMs?.let { ms ->
                     Text(
-                        text = if (ms < 1.0) "<1 ms" else "${ms.roundToInt()} ms",
+                        text = ltrToken(if (ms < 1.0) "<1 ms" else "${ms.roundToInt()} ms"),
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp,
                         color = palette.textMuted,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.testTag("chain_step_latency_${step.stepIndex}")
                     )
                 }
@@ -352,7 +365,7 @@ private fun ChainStepRow(
                 ) {
                     placeholderBadges.forEachIndexed { badgeIdx, label ->
                         Text(
-                            text = label,
+                            text = ltrToken(label),
                             fontFamily = FontFamily.Monospace,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -373,14 +386,14 @@ private fun ChainStepRow(
             if (step.newVersion != null) {
                 val suffix = if (step.appliedChanges.isEmpty()) "" else " · ${step.appliedChanges.joinToString(", ")}"
                 Text(
-                    text = "Updated to v${step.newVersion}$suffix",
+                    text = ltrToken("Updated to v${step.newVersion}$suffix"),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 10.sp,
                     color = palette.textSecondary
                 )
             } else if (!step.errorCode.isNullOrBlank()) {
                 Text(
-                    text = "Error: ${step.errorCode}",
+                    text = ltrToken("Error: ${step.errorCode}"),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 10.sp,
                     color = HonestStatusLevel.BLOCKED.textColor()
@@ -431,7 +444,7 @@ private fun ChainRollbackFooter(
                                 modifier = Modifier.size(18.dp)
                             )
                             Text(
-                                text = rollbackButtonLabel,
+                                text = ltrToken(rollbackButtonLabel),
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -450,7 +463,7 @@ private fun ChainRollbackFooter(
                     )
                     Spacer(modifier = Modifier.size(8.dp))
                     Text(
-                        text = rollbackButtonLabel,
+                        text = ltrToken(rollbackButtonLabel),
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.weight(1f)
                     )
@@ -507,7 +520,7 @@ private fun ChainRollbackFooter(
                     modifier = Modifier.size(18.dp)
                 )
                 Text(
-                    text = state.summary,
+                    text = ltrToken(state.summary),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -519,7 +532,7 @@ private fun ChainRollbackFooter(
         is ChainRollbackState.Failed -> {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = state.message,
+                    text = ltrToken(state.message),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     color = HonestStatusLevel.BLOCKED.textColor(),
@@ -534,7 +547,7 @@ private fun ChainRollbackFooter(
                         .testTag("chain_atomic_rollback_button")
                 ) {
                     Text(
-                        text = "Retry $rollbackButtonLabel",
+                        text = ltrToken("Retry $rollbackButtonLabel"),
                         color = HonestStatusLevel.BLOCKED.textColor(),
                         fontWeight = FontWeight.Bold
                     )

@@ -20,6 +20,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.test.DeviceConfigurationOverride
 import androidx.compose.ui.test.ForcedSize
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -472,6 +473,14 @@ class VisualGuidelineAuditComposeTest {
                 listOf("egress_badge" to egressBadgeRect, "close" to closeRect),
                 "PqSovereignWallet header [${profile.name}]"
             )
+            if (profile.layoutDirection == LayoutDirection.Rtl) {
+                composeRule.onNodeWithTag("pq_wallet_egress_badge")
+                    .assertTextEquals("\u20660 B CLOUD\u2069")
+                composeRule.onNodeWithTag("pq_wallet_alg_badge")
+                    .assertTextEquals("\u2066ML-DSA-65 + ML-KEM-768\u2069")
+                composeRule.onNodeWithTag("pq_wallet_did_text")
+                    .assertTextEquals("\u2066${identity.resolvedDid}\u2069")
+            }
 
             // Identity + Recovery controls
             assertMaterial3InteractiveTarget("pq_wallet_copy_did_button", profile, "PqSovereignWallet", checkVerticalSafeArea = false, scrollFirst = true)
@@ -639,6 +648,27 @@ class VisualGuidelineAuditComposeTest {
                 "ChainTimelineCard steps [${profile.name}]"
             )
             assertElementContainedWithoutHorizontalClipping("chain_step_placeholder_1_0", profile, "ChainTimelineCard")
+
+            if (profile.fontScale >= 2.0f) {
+                for (stepIdx in 0..1) {
+                    val badgeBounds = composeRule.onNodeWithTag("chain_step_badge_$stepIdx")
+                        .getUnclippedBoundsInRoot()
+                    assertTrue(
+                        "ChainTimelineCard [${profile.name}]: step badge #$stepIdx must scale >= 46.dp at 2.0x (got ${badgeBounds.width}x${badgeBounds.height})",
+                        badgeBounds.width >= 46.dp && badgeBounds.height >= 46.dp
+                    )
+                }
+            }
+            if (profile.layoutDirection == LayoutDirection.Rtl) {
+                composeRule.onNodeWithTag("chain_egress_badge")
+                    .assertTextEquals("\u20660 B CLOUD\u2069")
+                composeRule.onNodeWithTag("chain_step_latency_0")
+                    .assertTextEquals("\u20661 ms\u2069")
+                composeRule.onNodeWithTag("chain_step_latency_1")
+                    .assertTextEquals("\u2066<1 ms\u2069")
+                composeRule.onNodeWithTag("chain_step_placeholder_1_0")
+                    .assertTextEquals("\u2066\$LAST_APP_ID → travel_offline_kit\u2069")
+            }
 
             val rollbackBtn = assertMaterial3InteractiveTarget(
                 "chain_atomic_rollback_button",

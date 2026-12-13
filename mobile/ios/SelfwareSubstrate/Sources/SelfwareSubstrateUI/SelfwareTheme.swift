@@ -232,6 +232,83 @@ public extension Color {
     }
 }
 
+/// Unicode Left-to-Right Isolate (`U+2066` ... `U+2069`) presentation helper for technical LTR
+/// tokens so RTL layouts never mirror or reorder cryptographic identifiers, egress counters,
+/// latencies, git refs, wire tags, or shell placeholders.
+public enum SelfwareBiDi {
+    public static let lri = "\u{2066}"
+    public static let pdi = "\u{2069}"
+
+    private static let technicalTokenRegex: NSRegularExpression? = {
+        let pattern = [
+            #"\[\[record:[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}\]\]"#,
+            #"<UNTRUSTED_[A-Z_]+>"#,
+            #"did:swpq1:[A-Za-z0-9:.…]+"#,
+            #"\$LAST_(?:APP|WS)_ID(?:\s*→\s*[A-Za-z0-9_\-.]+)?"#,
+            #"\bHEAD~\d+\b"#,
+            #"\b(?:ML-DSA-65|ML-KEM-768|SHA-256|FIPS\s+203/204|AES-256-GCM|ChaCha20-Poly1305)\b"#,
+            #"\b(?i:swpqs?1)[A-Za-z0-9]*\b"#,
+            #"\bsel=[a-z0-9_]+\b"#,
+            #"\b\d+\s*B(?:\s+(?i:CLOUD|EGRESS|ESCROW|net|exported))?\b"#,
+            #"(?:<=|>=|<|>)?\d+(?:\.\d+)?\s*ms\b"#,
+            #"\bv\d+\s*->\s*v\d+\b"#,
+            #"(?:[A-Za-z0-9_\-]+)?\.swzip\b"#,
+            #"\brecord:[0-9A-Za-z…]+"#,
+        ].joined(separator: "|")
+        return try? NSRegularExpression(pattern: pattern, options: [])
+    }()
+
+    /// Wraps an entire technical LTR token in Unicode LRI (`\u{2066}`) + PDI (`\u{2069}`).
+    /// Idempotent: already-isolated strings are returned unchanged.
+    public static func isolateLtr(_ token: String) -> String {
+        guard !token.isEmpty else { return token }
+        if token.hasPrefix(lri) && token.hasSuffix(pdi) {
+            return token
+        }
+        return "\(lri)\(token)\(pdi)"
+    }
+
+    /// Wraps embedded technical LTR tokens (`0 B CLOUD`, `ms`, `$LAST_APP_ID`, `HEAD~1`,
+    /// `ML-DSA-65`, `swpq1`, `sel=...`, `[[record:ULID]]`, etc.) in Unicode LRI/PDI isolates
+    /// for safe RTL rendering. Strictly idempotent and leaves non-technical prose untouched.
+    public static func isolateTechnicalTokens(in text: String) -> String {
+        guard !text.isEmpty, let regex = technicalTokenRegex else { return text }
+        let nsText = text as NSString
+        let fullRange = NSRange(location: 0, length: nsText.length)
+        let matches = regex.matches(in: text, options: [], range: fullRange)
+        guard !matches.isEmpty else { return text }
+
+        // Compute existing isolate nesting depth per UTF-16 code unit so we never double-wrap.
+        var isInsideIsolate = [Bool](repeating: false, count: nsText.length)
+        var depth = 0
+        for idx in 0..<nsText.length {
+            let unit = nsText.character(at: idx)
+            if unit == 0x2066 || unit == 0x2067 || unit == 0x2068 {
+                depth += 1
+                isInsideIsolate[idx] = true
+            } else if unit == 0x2069 {
+                isInsideIsolate[idx] = true
+                depth = max(0, depth - 1)
+            } else {
+                isInsideIsolate[idx] = depth > 0
+            }
+        }
+
+        let result = NSMutableString(string: text)
+        for match in matches.reversed() {
+            let loc = match.range.location
+            let len = match.range.length
+            guard loc >= 0, len > 0, loc + len <= nsText.length else { continue }
+            if isInsideIsolate[loc] {
+                continue
+            }
+            result.insert(pdi, at: loc + len)
+            result.insert(lri, at: loc)
+        }
+        return result as String
+    }
+}
+
 /// Honest verification badge following Selfware's zero-optimistic-green policy.
 public struct HonestStatusBadge: View {
     public enum Level {
@@ -268,7 +345,7 @@ public struct HonestStatusBadge: View {
     }
 
     public var body: some View {
-        Text(label)
+        Text(SelfwareBiDi.isolateTechnicalTokens(in: label))
             .font(.caption.monospaced().weight(.semibold))
             .foregroundStyle(level.textForeground)
             .padding(.horizontal, 8)

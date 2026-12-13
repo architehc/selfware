@@ -256,20 +256,23 @@ public struct ClarificationSheetView: View {
                 )
         )
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("v44_clarify_context_card")
     }
 
     private func metadataLine(label: String, value: String) -> some View {
-        Group {
+        let isolatedValue = SelfwareBiDi.isolateLtr(value)
+        return Group {
             if dynamicTypeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(label)
                         .font(.caption)
                         .foregroundStyle(SelfwarePalette.textSecondary)
-                    Text(value)
+                    Text(isolatedValue)
                         .font(.caption.monospaced().weight(.semibold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel(value)
                 }
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -277,11 +280,12 @@ public struct ClarificationSheetView: View {
                         .font(.caption)
                         .foregroundStyle(SelfwarePalette.textSecondary)
                     Spacer(minLength: 4)
-                    Text(value)
+                    Text(isolatedValue)
                         .font(.caption.monospaced().weight(.semibold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .lineLimit(2)
                         .multilineTextAlignment(.trailing)
+                        .accessibilityLabel(value)
                 }
             }
         }
@@ -311,7 +315,7 @@ public struct ClarificationSheetView: View {
                         Button {
                             onSelectOption(option, nil)
                         } label: {
-                            Text(option)
+                            Text(SelfwareBiDi.isolateTechnicalTokens(in: option))
                                 .font(.subheadline.monospaced().weight(idx == 0 ? .bold : .semibold))
                                 .foregroundStyle(
                                     idx == 0
@@ -352,7 +356,7 @@ public struct ClarificationSheetView: View {
                     .font(.caption2)
                     .foregroundStyle(SelfwarePalette.statusVerifiedInk)
                     .accessibilityHidden(true)
-                Text("Strictly on-device · 0 B cloud egress")
+                Text("Strictly on-device · \(SelfwareBiDi.isolateLtr("0 B cloud")) egress")
                     .font(.caption2.monospaced())
                     .foregroundStyle(SelfwarePalette.textMuted)
             }
@@ -379,7 +383,7 @@ public struct ClarificationSheetView: View {
                             HStack(spacing: 6) {
                                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                                     .font(.caption.weight(.bold))
-                                Text(option)
+                                Text(SelfwareBiDi.isolateTechnicalTokens(in: option))
                                     .font(.subheadline.monospaced().weight(isSelected ? .bold : .medium))
                             }
                             .foregroundStyle(

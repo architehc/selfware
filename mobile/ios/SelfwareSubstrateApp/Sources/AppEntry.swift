@@ -78,6 +78,20 @@ struct SelfwareSubstrateIOSAppEntry: App {
                 DeviceLibraryAndEndpointProbeView()
             } else if ProcessInfo.processInfo.arguments.contains("--selfware-default-apps-showcase") {
                 DefaultAppScaffoldsShowcaseView()
+            } else if ProcessInfo.processInfo.arguments.contains("--selfware-live-sculptor") {
+                NavigationStack {
+                    LiveUiSculptorCanvasView()
+                        .navigationTitle("Live UI Sculptor")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar(.hidden, for: .navigationBar)
+                }
+            } else if ProcessInfo.processInfo.arguments.contains("--selfware-markdown-context") {
+                NavigationStack {
+                    MarkdownContextWorkspaceView()
+                        .navigationTitle("Markdown Context")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar(.hidden, for: .navigationBar)
+                }
             } else {
                 SelfwareSubstrateRootView(
                     coordinator: coordinator,

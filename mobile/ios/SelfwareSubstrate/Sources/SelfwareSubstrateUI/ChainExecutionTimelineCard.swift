@@ -15,6 +15,8 @@ public struct ChainExecutionTimelineCard: View {
     public let onDismiss: () -> Void
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .caption2) private var stepBadgeDiameter: CGFloat = 24
+    @ScaledMetric(relativeTo: .caption2) private var stepConnectorHeight: CGFloat = 18
     @State private var isExpanded: Bool = true
 
     public init(
@@ -54,9 +56,9 @@ public struct ChainExecutionTimelineCard: View {
     private var rollbackButtonLabel: String {
         if let wsTarget = chain.rollbackTargets.first(where: { $0.workspaceId != nil }) {
             let ref = wsTarget.targetRef ?? "HEAD~1"
-            return "Rollback (\(ref))"
+            return "Rollback (\(SelfwareBiDi.isolateLtr(ref)))"
         }
-        return "Rollback (HEAD~1)"
+        return "Rollback (\(SelfwareBiDi.isolateLtr("HEAD~1")))"
     }
 
     public var body: some View {
@@ -73,6 +75,7 @@ public struct ChainExecutionTimelineCard: View {
                         )
                     }
                 }
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("chain_steps_list")
 
                 if chain.canRollback {
@@ -89,6 +92,7 @@ public struct ChainExecutionTimelineCard: View {
         )
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .shadow(color: Color.black.opacity(0.10), radius: 8, y: 3)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chain_execution_timeline_card")
     }
 
@@ -159,21 +163,23 @@ public struct ChainExecutionTimelineCard: View {
                 ZStack {
                     Circle()
                         .fill(iconColor.opacity(0.16))
-                        .frame(width: 24, height: 24)
-                    Text("\(displayNumber)")
+                    Text(SelfwareBiDi.isolateLtr("\(displayNumber)"))
                         .font(.caption2.monospaced().weight(.bold))
                         .foregroundStyle(iconColor)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                 }
+                .frame(width: max(24, stepBadgeDiameter), height: max(24, stepBadgeDiameter))
                 if !isLast {
                     Rectangle()
                         .fill(SelfwarePalette.hairline)
-                        .frame(width: 2, height: 18)
+                        .frame(width: 2, height: max(18, stepConnectorHeight))
                 }
             }
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text(step.tool)
+                    Text(SelfwareBiDi.isolateLtr(step.tool))
                         .font(.caption.monospaced().weight(.bold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .lineLimit(1)
@@ -191,10 +197,12 @@ public struct ChainExecutionTimelineCard: View {
                     Spacer(minLength: 4)
 
                     if let ms = step.elapsedMs {
-                        Text(ms < 1.0 ? "<1 ms" : "\(Int(ms.rounded())) ms")
+                        let rawLatency = ms < 1.0 ? "<1 ms" : "\(Int(ms.rounded())) ms"
+                        Text(SelfwareBiDi.isolateLtr(rawLatency))
                             .font(.caption2.monospaced())
                             .foregroundStyle(SelfwarePalette.textMuted)
                             .accessibilityIdentifier("chain_step_latency_\(step.stepIndex)")
+                            .accessibilityLabel(rawLatency)
                     }
 
                     Image(systemName: iconName)
@@ -206,12 +214,12 @@ public struct ChainExecutionTimelineCard: View {
                 placeholderAndTargetPills(for: step)
 
                 if let newVersion = step.newVersion {
-                    Text("Updated to v\(newVersion)\(step.appliedChanges.isEmpty ? "" : " · \(step.appliedChanges.joined(separator: ", "))")")
+                    Text("Updated to \(SelfwareBiDi.isolateLtr("v\(newVersion)"))\(step.appliedChanges.isEmpty ? "" : " · \(SelfwareBiDi.isolateTechnicalTokens(in: step.appliedChanges.joined(separator: ", ")))")")
                         .font(.caption2.monospaced())
                         .foregroundStyle(SelfwarePalette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else if let errCode = step.errorCode, !errCode.isEmpty {
-                    Text("Error: \(errCode)")
+                    Text("Error: \(SelfwareBiDi.isolateLtr(errCode))")
                         .font(.caption2.monospaced())
                         .foregroundStyle(SelfwarePalette.statusBlockedInk)
                 }
@@ -231,7 +239,7 @@ public struct ChainExecutionTimelineCard: View {
         if !pills.isEmpty {
             V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 4) {
                 ForEach(Array(pills.enumerated()), id: \.offset) { idx, pill in
-                    Text(pill)
+                    Text(SelfwareBiDi.isolateLtr(pill))
                         .font(.caption2.monospaced().weight(.semibold))
                         .foregroundStyle(SelfwarePalette.chromeAccentInk)
                         .padding(.horizontal, 7)
@@ -243,6 +251,7 @@ public struct ChainExecutionTimelineCard: View {
                         )
                         .clipShape(Capsule())
                         .accessibilityIdentifier("chain_step_placeholder_\(step.stepIndex)_\(idx)")
+                        .accessibilityLabel(pill)
                 }
             }
         }
@@ -302,10 +311,14 @@ public struct ChainExecutionTimelineCard: View {
                                 .font(.callout.weight(.semibold))
                             Text(rollbackButtonLabel)
                                 .font(.subheadline.weight(.bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                             Spacer(minLength: 4)
                             Text("Pre-chain snapshot")
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(SelfwarePalette.statusPartialInk.opacity(0.9))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                         }
                     }
                 }

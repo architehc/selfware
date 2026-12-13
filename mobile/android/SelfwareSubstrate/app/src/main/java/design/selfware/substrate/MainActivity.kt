@@ -875,15 +875,11 @@ class MainActivity : ComponentActivity(), ComponentCallbacks2 {
                     // 2. Transient Prefill/Decode Telemetry Ribbon + v4.4 Chain Execution Timeline Card
                     val currentChain = activeChainExecution
                     if (isMorphing || currentChain != null) {
-                        val sa = viewportMetrics.safeArea.sanitized()
                         Column(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
-                                .padding(
-                                    top = (sa.top + 8f).dp,
-                                    start = (sa.leading + 12f).dp,
-                                    end = (sa.trailing + 12f).dp
-                                )
+                                .windowInsetsPadding(WindowInsets.displayCutout.union(WindowInsets.systemBars))
+                                .padding(top = 8.dp, start = 12.dp, end = 12.dp)
                                 .widthIn(max = 720.dp)
                                 .fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
