@@ -656,7 +656,7 @@ def _extract_user_prompt(row: Dict[str, Any]) -> str:
     for m in msgs:
         if isinstance(m, dict) and m.get("role") == "user":
             return str(m.get("content", ""))
-    return str(row.get("prompt", ""))
+    return str(row.get("prompt") or row.get("user_text") or "")
 
 
 def extract_scenario_eval_prompts(scenarios_script: Optional[Path]) -> List[str]:

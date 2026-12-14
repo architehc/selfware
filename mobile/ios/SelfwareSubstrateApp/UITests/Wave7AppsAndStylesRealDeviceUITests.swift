@@ -175,17 +175,38 @@ final class Wave7AppsAndStylesRealDeviceUITests: XCTestCase {
         }
     }
 
-    private func gentleScrollDown(in app: XCUIApplication) {
-        let container = app.scrollViews.firstMatch.exists ? app.scrollViews.firstMatch : app
-        let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
-        let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
+    private func bestScrollContainer(in app: XCUIApplication, preferredId: String? = nil) -> XCUIElement {
+        if let id = preferredId {
+            let tagged = app.scrollViews[id]
+            if tagged.exists && tagged.frame.height > 120 {
+                return tagged
+            }
+        }
+        let all = app.scrollViews.allElementsBoundByIndex
+        var tallest: XCUIElement? = nil
+        var bestHeight: CGFloat = 0
+        for sv in all where sv.exists {
+            let h = sv.frame.height
+            if h > bestHeight && h > 120 {
+                bestHeight = h
+                tallest = sv
+            }
+        }
+        return tallest ?? (app.scrollViews.firstMatch.exists ? app.scrollViews.firstMatch : app)
+    }
+
+    private func gentleScrollDown(in app: XCUIApplication, scrollContainerId: String? = nil) {
+        let container = bestScrollContainer(in: app, preferredId: scrollContainerId)
+        let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.70))
+        let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.34))
         start.press(forDuration: 0.04, thenDragTo: end)
     }
 
-    private func gentleScrollUp(in app: XCUIApplication) {
-        let container = app.scrollViews.firstMatch.exists ? app.scrollViews.firstMatch : app
-        let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
-        let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.78))
+    private func gentleScrollUp(in app: XCUIApplication, scrollContainerId: String? = nil) {
+        let container = bestScrollContainer(in: app, preferredId: scrollContainerId)
+        // Stay clear of top sheet grabber so iOS 18 presentationDetents sheets never swipe-to-dismiss.
+        let start = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.42))
+        let end = container.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.70))
         start.press(forDuration: 0.04, thenDragTo: end)
     }
 
@@ -209,7 +230,8 @@ final class Wave7AppsAndStylesRealDeviceUITests: XCTestCase {
         _ element: XCUIElement,
         in app: XCUIApplication,
         requireHittable: Bool = true,
-        maxSwipes: Int = 12
+        maxSwipes: Int = 12,
+        scrollContainerId: String? = nil
     ) -> Bool {
         let ready: () -> Bool = {
             if requireHittable {
@@ -220,11 +242,11 @@ final class Wave7AppsAndStylesRealDeviceUITests: XCTestCase {
         if ready() { return true }
 
         for _ in 0..<maxSwipes {
-            gentleScrollDown(in: app)
+            gentleScrollDown(in: app, scrollContainerId: scrollContainerId)
             if ready() { return true }
         }
         for _ in 0..<(maxSwipes + 2) {
-            gentleScrollUp(in: app)
+            gentleScrollUp(in: app, scrollContainerId: scrollContainerId)
             if ready() { return true }
         }
         return ready()
@@ -285,7 +307,15 @@ final class Wave7AppsAndStylesRealDeviceUITests: XCTestCase {
             switcherContainer.waitForExistence(timeout: 20),
             "Expected app_switcher_flagship_studios unified studio rail to open"
         )
-        Thread.sleep(forTimeInterval: 0.6)
+        Thread.sleep(forTimeInterval: 0.8)
+        let sheetScroll = app.scrollViews["app_switcher_scroll_view"]
+        if sheetScroll.exists && sheetScroll.frame.height < app.frame.height * 0.65 {
+            // Expand .medium presentation detent to .large on compact iOS 18 sheets (e.g. iPhone 16e).
+            let start = sheetScroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.16))
+            start.press(forDuration: 0.05, thenDragTo: end)
+            Thread.sleep(forTimeInterval: 0.5)
+        }
         return app
     }
 
@@ -329,7 +359,13 @@ final class Wave7AppsAndStylesRealDeviceUITests: XCTestCase {
 
         let automationBtn = switcherApp.buttons["switcher_studio_automation_dataflow"]
         XCTAssertTrue(
-            scrollToElement(automationBtn, in: switcherApp, requireHittable: true, maxSwipes: 16),
+            scrollToElement(
+                automationBtn,
+                in: switcherApp,
+                requireHittable: true,
+                maxSwipes: 16,
+                scrollContainerId: "app_switcher_scroll_view"
+            ),
             "Expected switcher_studio_automation_dataflow in Unified Studio Rail"
         )
         checkMinTouchTarget(automationBtn, name: "switcher_studio_automation_dataflow", violations: &touchViolations)
@@ -366,7 +402,13 @@ final class Wave7AppsAndStylesRealDeviceUITests: XCTestCase {
         let visionApp = launchUnifiedSwitcherSheet()
         let visionBtn = visionApp.buttons["switcher_studio_vision_self_maintenance"]
         XCTAssertTrue(
-            scrollToElement(visionBtn, in: visionApp, requireHittable: true, maxSwipes: 10),
+            scrollToElement(
+                visionBtn,
+                in: visionApp,
+                requireHittable: true,
+                maxSwipes: 12,
+                scrollContainerId: "app_switcher_scroll_view"
+            ),
             "Expected switcher_studio_vision_self_maintenance in Unified Studio Rail"
         )
         checkMinTouchTarget(visionBtn, name: "switcher_studio_vision_self_maintenance", violations: &touchViolations)

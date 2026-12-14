@@ -1,0 +1,858 @@
+import Foundation
+import SelfwareCoreBridge
+import SwiftUI
+
+// MARK: - 1. Cross-Platform Artistic Waiting Canvas Contracts
+
+/// Six distinct, flowy generative waiting artworks mapped to every Selfware local waiting state.
+public enum SovereignLoadingCanvasStyle: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case auroraSilkRibbon = "model_cold_load_hawq"
+    case inkSumiBloom = "voice_thinking_morph"
+    case moltenWaxPour = "pq_signing_attestation"
+    case celestialOrrery = "lean4_formal_verification"
+    case prismCausticWave = "vision_ocr_sensor_dsp"
+    case kineticPaperFold = "app_builder_migration"
+
+    public var id: String { rawValue }
+    public var wireId: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auroraSilkRibbon: return "Aurora Silk Ribbon"
+        case .inkSumiBloom: return "Sumi-e Ink Bloom"
+        case .moltenWaxPour: return "Molten Wax Pour"
+        case .celestialOrrery: return "Celestial Orrery"
+        case .prismCausticWave: return "Prism Caustic Wave"
+        case .kineticPaperFold: return "Kinetic Paper Fold"
+        }
+    }
+
+    public var defaultPhaseTitle: String {
+        switch self {
+        case .auroraSilkRibbon: return "Hydrating QAT-HAWQ Tensors"
+        case .inkSumiBloom: return "Sculpting Micro-App from Voice"
+        case .moltenWaxPour: return "Sealing ML-DSA-65 Enclave"
+        case .celestialOrrery: return "Verifying Lean 4 UI Oracle"
+        case .prismCausticWave: return "Running Local Vision & DSP"
+        case .kineticPaperFold: return "Unfolding Sovereign Workspace"
+        }
+    }
+
+    public var defaultSubtitle: String {
+        switch self {
+        case .auroraSilkRibbon: return "Streaming quantized weights into active RAM (<= 800 MiB budget)."
+        case .inkSumiBloom: return "FunctionGemma composing calm local UI nodes from speech."
+        case .moltenWaxPour: return "Swirling molten wax into the brass ring before stamping the Fox seal."
+        case .celestialOrrery: return "Aligning golden-ratio harmonic proofs across Rust and Lean 4."
+        case .prismCausticWave: return "Sweeping refractive light caustics across OCR, audio, and RTL-SDR buffers."
+        case .kineticPaperFold: return "Unfolding translucent vellum planes into balanced Bento cards."
+        }
+    }
+
+    public var telemetryTag: String {
+        switch self {
+        case .auroraSilkRibbon: return "RAM <= 800 MiB · QAT-HAWQ"
+        case .inkSumiBloom: return "FunctionGemma · Local Voice"
+        case .moltenWaxPour: return "ML-DSA-65 · Local Enclave"
+        case .celestialOrrery: return "Lean 4 + Rust Oracle"
+        case .prismCausticWave: return "Vision OCR / Sensor DSP"
+        case .kineticPaperFold: return "Vault Migration · Local FS"
+        }
+    }
+
+    public var cycleDurationSeconds: Double {
+        switch self {
+        case .auroraSilkRibbon: return 6.4
+        case .inkSumiBloom: return 5.8
+        case .moltenWaxPour: return 4.8
+        case .celestialOrrery: return 7.2
+        case .prismCausticWave: return 5.2
+        case .kineticPaperFold: return 4.6
+        }
+    }
+
+    public var surfaceHex: String {
+        switch self {
+        case .auroraSilkRibbon: return "#071318"
+        case .inkSumiBloom: return "#0D0E16"
+        case .moltenWaxPour: return "#16090F"
+        case .celestialOrrery: return "#0A0F1C"
+        case .prismCausticWave: return "#07111B"
+        case .kineticPaperFold: return "#111214"
+        }
+    }
+
+    public var inkHex: String {
+        switch self {
+        case .auroraSilkRibbon: return "#F0FDFA"
+        case .inkSumiBloom: return "#F8FAFC"
+        case .moltenWaxPour: return "#FFF1F2"
+        case .celestialOrrery: return "#FEFCE8"
+        case .prismCausticWave: return "#F0F9FF"
+        case .kineticPaperFold: return "#FAFAF9"
+        }
+    }
+
+    public var mutedHex: String {
+        switch self {
+        case .auroraSilkRibbon: return "#99D5CE"
+        case .inkSumiBloom: return "#B8C1D9"
+        case .moltenWaxPour: return "#E4B2BE"
+        case .celestialOrrery: return "#C7C9D9"
+        case .prismCausticWave: return "#A8CBE0"
+        case .kineticPaperFold: return "#C2C4C8"
+        }
+    }
+
+    public var primaryAccentHex: String {
+        switch self {
+        case .auroraSilkRibbon: return "#2DD4BF"
+        case .inkSumiBloom: return "#A78BFA"
+        case .moltenWaxPour: return "#FB7185"
+        case .celestialOrrery: return "#FBBF24"
+        case .prismCausticWave: return "#38BDF8"
+        case .kineticPaperFold: return "#F59E0B"
+        }
+    }
+
+    public var secondaryAccentHex: String {
+        switch self {
+        case .auroraSilkRibbon: return "#818CF8"
+        case .inkSumiBloom: return "#E2E8F0"
+        case .moltenWaxPour: return "#34D399"
+        case .celestialOrrery: return "#60A5FA"
+        case .prismCausticWave: return "#C084FC"
+        case .kineticPaperFold: return "#94A3B8"
+        }
+    }
+
+    public var tertiaryAccentHex: String {
+        switch self {
+        case .auroraSilkRibbon: return "#F472B6"
+        case .inkSumiBloom: return "#38BDF8"
+        case .moltenWaxPour: return "#FCD34D"
+        case .celestialOrrery: return "#FEF3C7"
+        case .prismCausticWave: return "#6EE7B7"
+        case .kineticPaperFold: return "#34D399"
+        }
+    }
+}
+
+/// Honest waiting state contract: renders real measured byte progress OR explicit indeterminate status (never fake 0->99% timers).
+public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
+    public let style: SovereignLoadingCanvasStyle
+    public let phaseTitle: String
+    public let subtitle: String
+    public let loadedMiB: Double?
+    public let totalMiB: Double?
+    public let elapsedSeconds: Double?
+    public let zeroEgressVerified: Bool
+    public let isCancellable: Bool
+
+    public init(
+        style: SovereignLoadingCanvasStyle,
+        phaseTitle: String? = nil,
+        subtitle: String? = nil,
+        loadedMiB: Double? = nil,
+        totalMiB: Double? = nil,
+        elapsedSeconds: Double? = nil,
+        zeroEgressVerified: Bool = true,
+        isCancellable: Bool = false
+    ) {
+        self.style = style
+        self.phaseTitle = phaseTitle ?? style.defaultPhaseTitle
+        self.subtitle = subtitle ?? style.defaultSubtitle
+        self.loadedMiB = loadedMiB
+        self.totalMiB = totalMiB
+        self.elapsedSeconds = elapsedSeconds
+        self.zeroEgressVerified = zeroEgressVerified
+        self.isCancellable = isCancellable
+    }
+
+    public static func preset(
+        for style: SovereignLoadingCanvasStyle,
+        loadedMiB: Double? = nil,
+        totalMiB: Double? = nil,
+        elapsedSeconds: Double? = nil,
+        isCancellable: Bool = false
+    ) -> SovereignWaitingContext {
+        SovereignWaitingContext(
+            style: style,
+            loadedMiB: loadedMiB,
+            totalMiB: totalMiB,
+            elapsedSeconds: elapsedSeconds,
+            zeroEgressVerified: true,
+            isCancellable: isCancellable
+        )
+    }
+
+    /// True strictly when real non-negative `loadedMiB` and positive `totalMiB` have been measured.
+    public var hasMeasuredByteProgress: Bool {
+        guard let loaded = loadedMiB, let total = totalMiB else { return false }
+        return loaded.isFinite && total.isFinite && loaded >= 0.0 && total > 0.0
+    }
+
+    /// Clamped `[0, 1]` ratio strictly from measured bytes, or `nil` when indeterminate.
+    public var clampedProgressFraction: Double? {
+        guard hasMeasuredByteProgress, let loaded = loadedMiB, let total = totalMiB else { return nil }
+        return min(1.0, max(0.0, loaded / total))
+    }
+
+    /// Honest human-readable progress string without fabricated percentages.
+    public var honestProgressSummary: String {
+        if let fraction = clampedProgressFraction, let loaded = loadedMiB, let total = totalMiB {
+            let pct = Int((fraction * 100.0).rounded())
+            return String(format: "%.0f / %.0f MiB (%d%%)", min(loaded, total), total, pct)
+        }
+        if let elapsed = elapsedSeconds, elapsed.isFinite, elapsed >= 0.0 {
+            return String(format: "In progress · %.1fs elapsed (indeterminate)", elapsed)
+        }
+        return "In progress · indeterminate"
+    }
+
+    /// Honest egress badge text (never claims green/0 B when `zeroEgressVerified == false`).
+    public var egressBadgeText: String {
+        zeroEgressVerified ? "0 B Cloud Egress · Local" : "Egress Status Unverified"
+    }
+}
+
+// MARK: - 2. Deterministic Cross-Platform Mathematical Evaluators
+
+/// Pure-value normalized 2D point bounded inside `[0.0, 1.0]`.
+public struct SovereignFlowyPoint: Equatable, Hashable, Sendable {
+    public let x: Double
+    public let y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = x
+        self.y = y
+    }
+}
+
+/// Pure-value 4-vertex origami vellum quad bounded inside `[0.0, 1.0]`.
+public struct SovereignFlowyQuad: Equatable, Hashable, Sendable {
+    public let p0: SovereignFlowyPoint
+    public let p1: SovereignFlowyPoint
+    public let p2: SovereignFlowyPoint
+    public let p3: SovereignFlowyPoint
+
+    public init(p0: SovereignFlowyPoint, p1: SovereignFlowyPoint, p2: SovereignFlowyPoint, p3: SovereignFlowyPoint) {
+        self.p0 = p0
+        self.p1 = p1
+        self.p2 = p2
+        self.p3 = p3
+    }
+
+    public var vertices: [SovereignFlowyPoint] { [p0, p1, p2, p3] }
+}
+
+/// Deterministic generative geometry evaluators shared bit-for-bit across iOS, Android, and Sovereign Web.
+public enum SovereignFlowyMath {
+    /// Serene static sculptural phase rendered whenever `reduceMotion` is enabled.
+    public static let reducedMotionFrozenPhase: Double = 0.25
+    public static let goldenRatio: Double = 1.6180339887498949
+
+    private static func clampUnit(_ value: Double, minVal: Double = 0.04, maxVal: Double = 0.96) -> Double {
+        min(maxVal, max(minVal, value))
+    }
+
+    /// Returns frozen `0.25` when `reduceMotion` is active, else normalized phase in `[0.0, 1.0)`.
+    public static func effectivePhase(_ rawPhase: Double, reduceMotion: Bool) -> Double {
+        if reduceMotion || !rawPhase.isFinite {
+            return reducedMotionFrozenPhase
+        }
+        let wrapped = rawPhase - floor(rawPhase)
+        return wrapped >= 1.0 ? 0.0 : max(0.0, wrapped)
+    }
+
+    /// 1. Flowing multi-layered OKLCH silk ribbons (`layerIndex` 0..2).
+    public static func auroraSilkRibbonPoints(
+        layerIndex: Int,
+        phase: Double,
+        reduceMotion: Bool = false,
+        sampleCount: Int = 48
+    ) -> [SovereignFlowyPoint] {
+        let p = effectivePhase(phase, reduceMotion: reduceMotion)
+        let count = max(8, sampleCount)
+        let layer = Double(max(0, layerIndex))
+        let tau = 2.0 * Double.pi * p
+        let baseY = 0.32 + layer * 0.17
+        return (0..<count).map { idx in
+            let t = Double(idx) / Double(count - 1)
+            let x = 0.04 + 0.92 * t
+            let wave1 = 0.13 * sin(t * 2.0 * Double.pi * (1.15 + 0.15 * layer) + tau + layer * 1.1)
+            let wave2 = 0.055 * cos(t * 3.0 * Double.pi - tau + layer * 2.0)
+            return SovereignFlowyPoint(x: x, y: clampUnit(baseY + wave1 + wave2, minVal: 0.06, maxVal: 0.94))
+        }
+    }
+
+    /// 2. Translucent organic sumi-e ink petals blooming calmly around `(0.5, 0.5)`.
+    public static func sumiInkPetalContour(
+        petalIndex: Int,
+        petalCount: Int = 6,
+        phase: Double,
+        reduceMotion: Bool = false,
+        sampleCount: Int = 40
+    ) -> [SovereignFlowyPoint] {
+        let p = effectivePhase(phase, reduceMotion: reduceMotion)
+        let total = max(3, petalCount)
+        let count = max(12, sampleCount)
+        let idxD = Double(petalIndex)
+        let tau = 2.0 * Double.pi * p
+        let baseAngle = (idxD / Double(total)) * 2.0 * Double.pi + 0.35 * sin(tau)
+        let bloom = 0.80 + 0.14 * sin(tau + idxD * (Double.pi / 3.0))
+        let offsetDist = 0.165 * bloom
+        let cx = 0.5 + offsetDist * cos(baseAngle)
+        let cy = 0.5 + offsetDist * sin(baseAngle)
+        let cosA = cos(baseAngle)
+        let sinA = sin(baseAngle)
+        return (0..<count).map { i in
+            let theta = (Double(i) / Double(count)) * 2.0 * Double.pi
+            let rLocal = (0.145 * bloom) * (1.0 + 0.42 * cos(theta) + 0.12 * sin(2.0 * theta + idxD))
+            let lx = rLocal * cos(theta) * 1.18
+            let ly = rLocal * sin(theta) * 0.72
+            let rx = cx + lx * cosA - ly * sinA
+            let ry = cy + lx * sinA + ly * cosA
+            return SovereignFlowyPoint(x: clampUnit(rx), y: clampUnit(ry))
+        }
+    }
+
+    /// 3. Swirling molten sealing-wax spirals converging into the concentric brass ring (`strandIndex` 0..2).
+    public static func moltenWaxSpiralPoints(
+        strandIndex: Int,
+        phase: Double,
+        reduceMotion: Bool = false,
+        sampleCount: Int = 64
+    ) -> [SovereignFlowyPoint] {
+        let p = effectivePhase(phase, reduceMotion: reduceMotion)
+        let count = max(16, sampleCount)
+        let strand = Double(max(0, strandIndex))
+        let tau = 2.0 * Double.pi * p
+        let turns = 2.1
+        return (0..<count).map { i in
+            let t = Double(i) / Double(count - 1)
+            let theta = strand * (2.0 * Double.pi / 3.0) + t * turns * 2.0 * Double.pi - tau
+            let radius = 0.42 * (1.0 - 0.74 * t) + 0.018 * sin(6.0 * t * Double.pi + tau + strand)
+            let x = clampUnit(0.5 + radius * cos(theta))
+            let y = clampUnit(0.5 + radius * sin(theta))
+            return SovereignFlowyPoint(x: x, y: y)
+        }
+    }
+
+    /// 4. Golden-ratio Fibonacci Lissajous orbital filaments (`orbitIndex` 0..2).
+    public static func celestialOrreryLissajousPoints(
+        orbitIndex: Int,
+        phase: Double,
+        reduceMotion: Bool = false,
+        sampleCount: Int = 72
+    ) -> [SovereignFlowyPoint] {
+        let p = effectivePhase(phase, reduceMotion: reduceMotion)
+        let count = max(24, sampleCount)
+        let ratios: [(Double, Double)] = [(2.0, 3.0), (3.0, 5.0), (5.0, 8.0)]
+        let idx = abs(orbitIndex) % ratios.count
+        let (freqA, freqB) = ratios[idx]
+        let amp = 0.38 - Double(idx) * 0.065
+        let dir = (idx % 2 == 0) ? 1.0 : -1.0
+        let delta = (Double.pi / 4.0) + Double.pi * p * dir
+        return (0..<count).map { i in
+            let u = (Double(i) / Double(count)) * 2.0 * Double.pi
+            let x = clampUnit(0.5 + amp * sin(freqA * u + delta))
+            let y = clampUnit(0.5 + amp * sin(freqB * u))
+            return SovereignFlowyPoint(x: x, y: y)
+        }
+    }
+
+    /// Orbital node bead gliding along a celestial Lissajous filament.
+    public static func celestialOrreryNode(
+        orbitIndex: Int,
+        phase: Double,
+        reduceMotion: Bool = false
+    ) -> SovereignFlowyPoint {
+        let p = effectivePhase(phase, reduceMotion: reduceMotion)
+        let ratios: [(Double, Double)] = [(2.0, 3.0), (3.0, 5.0), (5.0, 8.0)]
+        let idx = abs(orbitIndex) % ratios.count
+        let (freqA, freqB) = ratios[idx]
+        let amp = 0.38 - Double(idx) * 0.065
+        let dir = (idx % 2 == 0) ? 1.0 : -1.0
+        let delta = (Double.pi / 4.0) + Double.pi * p * dir
+        let u = 2.0 * Double.pi * p + Double(idx) * (2.0 * Double.pi / 3.0)
+        return SovereignFlowyPoint(
+            x: clampUnit(0.5 + amp * sin(freqA * u + delta)),
+            y: clampUnit(0.5 + amp * sin(freqB * u))
+        )
+    }
+
+    /// 5. Shimmering refractive liquid-glass light caustics (`bandIndex` 0..3).
+    public static func prismCausticWavePoints(
+        bandIndex: Int,
+        phase: Double,
+        reduceMotion: Bool = false,
+        sampleCount: Int = 56
+    ) -> [SovereignFlowyPoint] {
+        let p = effectivePhase(phase, reduceMotion: reduceMotion)
+        let count = max(12, sampleCount)
+        let band = Double(max(0, bandIndex))
+        let tau = 2.0 * Double.pi * p
+        let centerY = 0.24 + band * 0.17
+        return (0..<count).map { i in
+            let t = Double(i) / Double(count - 1)
+            let x = 0.06 + 0.88 * t
+            let caustic = 0.095 * sin(t * 3.0 * Double.pi + tau + band * 0.85) * cos(t * 1.5 * Double.pi - tau)
+            let shimmer = 0.045 * sin(t * 5.0 * Double.pi - tau + band * 1.4)
+            return SovereignFlowyPoint(x: x, y: clampUnit(centerY + caustic + shimmer, minVal: 0.06, maxVal: 0.94))
+        }
+    }
+
+    /// 6. Four tactile origami / Dieter Rams translucent vellum planes unfolding into balanced Bento cards.
+    public static func kineticPaperFoldQuads(
+        phase: Double,
+        reduceMotion: Bool = false
+    ) -> [SovereignFlowyQuad] {
+        let p = effectivePhase(phase, reduceMotion: reduceMotion)
+        let unfold = 0.5 - 0.5 * cos(2.0 * Double.pi * p)
+        let shear = (1.0 - unfold) * 0.055
+        let targets: [(Double, Double, Double, Double, Double)] = [
+            (0.13, 0.15, 0.47, 0.46, -1.0), // Top-left Bento card
+            (0.53, 0.15, 0.87, 0.46, 1.0),  // Top-right Bento card
+            (0.13, 0.54, 0.47, 0.85, -1.0), // Bottom-left Bento card
+            (0.53, 0.54, 0.87, 0.85, 1.0),  // Bottom-right Bento card
+        ]
+        return targets.enumerated().map { idx, rect in
+            let (tx0, ty0, tx1, ty1, side) = rect
+            let foldBiasX = (idx % 2 == 0) ? -0.11 : 0.11
+            let foldBiasY = (idx < 2) ? -0.10 : 0.10
+            let fx0 = 0.5 + foldBiasX - 0.12
+            let fx1 = 0.5 + foldBiasX + 0.12
+            let fy0 = 0.5 + foldBiasY - 0.11
+            let fy1 = 0.5 + foldBiasY + 0.11
+
+            let x0 = fx0 + (tx0 - fx0) * unfold
+            let x1 = fx1 + (tx1 - fx1) * unfold
+            let y0 = fy0 + (ty0 - fy0) * unfold
+            let y1 = fy1 + (ty1 - fy1) * unfold
+            let s = shear * side
+            return SovereignFlowyQuad(
+                p0: SovereignFlowyPoint(x: clampUnit(x0 + s, minVal: 0.06, maxVal: 0.94), y: clampUnit(y0 - abs(s) * 0.6, minVal: 0.06, maxVal: 0.94)),
+                p1: SovereignFlowyPoint(x: clampUnit(x1 + s * 0.4, minVal: 0.06, maxVal: 0.94), y: clampUnit(y0 + abs(s) * 0.4, minVal: 0.06, maxVal: 0.94)),
+                p2: SovereignFlowyPoint(x: clampUnit(x1 - s, minVal: 0.06, maxVal: 0.94), y: clampUnit(y1 + abs(s) * 0.6, minVal: 0.06, maxVal: 0.94)),
+                p3: SovereignFlowyPoint(x: clampUnit(x0 - s * 0.4, minVal: 0.06, maxVal: 0.94), y: clampUnit(y1 - abs(s) * 0.4, minVal: 0.06, maxVal: 0.94))
+            )
+        }
+    }
+
+    /// Unified primary-path facade across all 6 waiting canvas styles for deterministic unit verification.
+    public static func samplePrimaryPath(
+        for style: SovereignLoadingCanvasStyle,
+        phase: Double,
+        reduceMotion: Bool = false
+    ) -> [SovereignFlowyPoint] {
+        switch style {
+        case .auroraSilkRibbon:
+            return auroraSilkRibbonPoints(layerIndex: 0, phase: phase, reduceMotion: reduceMotion)
+        case .inkSumiBloom:
+            return sumiInkPetalContour(petalIndex: 0, phase: phase, reduceMotion: reduceMotion)
+        case .moltenWaxPour:
+            return moltenWaxSpiralPoints(strandIndex: 0, phase: phase, reduceMotion: reduceMotion)
+        case .celestialOrrery:
+            return celestialOrreryLissajousPoints(orbitIndex: 0, phase: phase, reduceMotion: reduceMotion)
+        case .prismCausticWave:
+            return prismCausticWavePoints(bandIndex: 0, phase: phase, reduceMotion: reduceMotion)
+        case .kineticPaperFold:
+            return kineticPaperFoldQuads(phase: phase, reduceMotion: reduceMotion).flatMap { $0.vertices }
+        }
+    }
+}
+
+// MARK: - 3. SwiftUI 120 Hz Artistic Flowy Waiting View (`SovereignFlowyLoadingView`)
+
+/// Accessible, zero-egress artistic waiting screen rendering 6 distinct generative artworks.
+public struct SovereignFlowyLoadingView: View {
+    public let context: SovereignWaitingContext
+    public let compact: Bool
+    public let onCancel: (() -> Void)?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    public init(
+        context: SovereignWaitingContext,
+        compact: Bool = false,
+        onCancel: (() -> Void)? = nil
+    ) {
+        self.context = context
+        self.compact = compact
+        self.onCancel = onCancel
+    }
+
+    private var surfaceColor: Color {
+        HexColor.parse(context.style.surfaceHex, fallback: .steelCobaltFallback).swiftUIColor
+    }
+
+    private var inkColor: Color {
+        HexColor.parse(context.style.inkHex, fallback: .steelCobaltFallback).swiftUIColor
+    }
+
+    private var mutedColor: Color {
+        HexColor.parse(context.style.mutedHex, fallback: .steelCobaltFallback).swiftUIColor
+    }
+
+    private var primaryAccent: Color {
+        HexColor.parse(context.style.primaryAccentHex, fallback: .steelCobaltFallback).swiftUIColor
+    }
+
+    private var secondaryAccent: Color {
+        HexColor.parse(context.style.secondaryAccentHex, fallback: .steelCobaltFallback).swiftUIColor
+    }
+
+    private var tertiaryAccent: Color {
+        HexColor.parse(context.style.tertiaryAccentHex, fallback: .steelCobaltFallback).swiftUIColor
+    }
+
+    public var body: some View {
+        let isAccessibilityText = dynamicTypeSize.isAccessibilitySize
+        let canvasHeight: CGFloat = compact ? 156 : (isAccessibilityText ? 184 : 232)
+
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: compact ? 12 : 18) {
+                generativeCanvasCard(height: canvasHeight)
+
+                VStack(spacing: 8) {
+                    Text(context.phaseTitle)
+                        .font(compact ? .headline.weight(.semibold) : .title3.weight(.semibold))
+                        .foregroundStyle(inkColor)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+
+                    Text(context.subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(mutedColor)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 8)
+
+                honestProgressBlock
+
+                telemetryBadgesRow(isAccessibilityText: isAccessibilityText)
+
+                if context.isCancellable || onCancel != nil {
+                    Button(role: .cancel) {
+                        onCancel?()
+                    } label: {
+                        Text("Cancel")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(inkColor)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .background(inkColor.opacity(0.12))
+                            .overlay(
+                                Capsule().stroke(inkColor.opacity(0.32), lineWidth: 1.2)
+                            )
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("sovereign_flowy_loading_cancel_\(context.style.wireId)")
+                }
+            }
+            .padding(compact ? 14 : 22)
+            .frame(maxWidth: 560)
+            .frame(maxWidth: .infinity)
+        }
+        .background(surfaceColor)
+        .clipShape(RoundedRectangle(cornerRadius: compact ? 18 : 24, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: compact ? 18 : 24, style: .continuous)
+                .stroke(primaryAccent.opacity(0.28), lineWidth: 1.2)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sovereign_flowy_loading_\(context.style.wireId)")
+    }
+
+    @ViewBuilder
+    private func generativeCanvasCard(height: CGFloat) -> some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 120.0, paused: reduceMotion)) { timeline in
+            let rawPhase = timeline.date.timeIntervalSinceReferenceDate / context.style.cycleDurationSeconds
+            let phase = SovereignFlowyMath.effectivePhase(rawPhase, reduceMotion: reduceMotion)
+            Canvas { ctx, size in
+                drawArtwork(ctx: &ctx, size: size, phase: phase)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+        }
+        .background(surfaceColor.opacity(0.95))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(inkColor.opacity(0.12), lineWidth: 1.0)
+        )
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(context.style.displayName) waiting artwork")
+        .accessibilityValue(reduceMotion ? "Static calm artwork (Reduce Motion enabled)" : "Animated generative artwork")
+    }
+
+    @ViewBuilder
+    private var honestProgressBlock: some View {
+        VStack(spacing: 6) {
+            if let fraction = context.clampedProgressFraction {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(inkColor.opacity(0.14))
+                        Capsule()
+                            .fill(primaryAccent)
+                            .frame(width: max(8, geo.size.width * CGFloat(fraction)))
+                    }
+                }
+                .frame(height: 8)
+                .accessibilityLabel("Measured byte progress")
+                .accessibilityValue(context.honestProgressSummary)
+            }
+            Text(context.honestProgressSummary)
+                .font(.caption.monospaced())
+                .foregroundStyle(mutedColor)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 8)
+    }
+
+    @ViewBuilder
+    private func telemetryBadgesRow(isAccessibilityText: Bool) -> some View {
+        let pills = Group {
+            telemetryPill(text: context.style.telemetryTag, accent: primaryAccent)
+            telemetryPill(
+                text: context.egressBadgeText,
+                accent: context.zeroEgressVerified ? secondaryAccent : tertiaryAccent
+            )
+            if reduceMotion {
+                telemetryPill(text: "Reduce Motion · Static Calm", accent: tertiaryAccent)
+            }
+        }
+        if isAccessibilityText || compact {
+            VStack(spacing: 6) { pills }
+        } else {
+            HStack(spacing: 8) { pills }
+        }
+    }
+
+    private func telemetryPill(text: String, accent: Color) -> some View {
+        Text(text)
+            .font(.caption2.monospaced().weight(.semibold))
+            .foregroundStyle(inkColor)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(accent.opacity(0.18))
+            .overlay(Capsule().stroke(accent.opacity(0.45), lineWidth: 1.0))
+            .clipShape(Capsule())
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func cgPoint(_ pt: SovereignFlowyPoint, in size: CGSize) -> CGPoint {
+        CGPoint(x: pt.x * size.width, y: pt.y * size.height)
+    }
+
+    private func radialPoint(_ pt: SovereignFlowyPoint, in size: CGSize) -> CGPoint {
+        let side = min(size.width, size.height)
+        let ox = (size.width - side) * 0.5
+        let oy = (size.height - side) * 0.5
+        return CGPoint(x: ox + pt.x * side, y: oy + pt.y * side)
+    }
+
+    private func drawArtwork(ctx: inout GraphicsContext, size: CGSize, phase: Double) {
+        switch context.style {
+        case .auroraSilkRibbon:
+            drawAuroraSilkRibbon(ctx: &ctx, size: size, phase: phase)
+        case .inkSumiBloom:
+            drawInkSumiBloom(ctx: &ctx, size: size, phase: phase)
+        case .moltenWaxPour:
+            drawMoltenWaxPour(ctx: &ctx, size: size, phase: phase)
+        case .celestialOrrery:
+            drawCelestialOrrery(ctx: &ctx, size: size, phase: phase)
+        case .prismCausticWave:
+            drawPrismCausticWave(ctx: &ctx, size: size, phase: phase)
+        case .kineticPaperFold:
+            drawKineticPaperFold(ctx: &ctx, size: size, phase: phase)
+        }
+    }
+
+    private func drawAuroraSilkRibbon(ctx: inout GraphicsContext, size: CGSize, phase: Double) {
+        let colors = [primaryAccent, secondaryAccent, tertiaryAccent]
+        for layer in 0..<3 {
+            let pts = SovereignFlowyMath.auroraSilkRibbonPoints(layerIndex: layer, phase: phase, reduceMotion: reduceMotion)
+            guard let first = pts.first else { continue }
+            let ribbonHalfH = size.height * (0.075 - CGFloat(layer) * 0.012)
+            var band = Path()
+            band.move(to: CGPoint(x: first.x * size.width, y: first.y * size.height - ribbonHalfH))
+            for p in pts.dropFirst() {
+                band.addLine(to: CGPoint(x: p.x * size.width, y: p.y * size.height - ribbonHalfH))
+            }
+            for p in pts.reversed() {
+                band.addLine(to: CGPoint(x: p.x * size.width, y: p.y * size.height + ribbonHalfH))
+            }
+            band.closeSubpath()
+            ctx.fill(
+                band,
+                with: .linearGradient(
+                    Gradient(colors: [colors[layer].opacity(0.08), colors[layer].opacity(0.42), colors[(layer + 1) % 3].opacity(0.14)]),
+                    startPoint: CGPoint(x: 0, y: size.height * 0.2),
+                    endPoint: CGPoint(x: size.width, y: size.height * 0.8)
+                )
+            )
+            var spine = Path()
+            spine.move(to: cgPoint(first, in: size))
+            for p in pts.dropFirst() { spine.addLine(to: cgPoint(p, in: size)) }
+            ctx.stroke(
+                spine,
+                with: .color(colors[layer].opacity(0.88)),
+                style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round)
+            )
+        }
+    }
+
+    private func drawInkSumiBloom(ctx: inout GraphicsContext, size: CGSize, phase: Double) {
+        let colors = [primaryAccent, secondaryAccent, tertiaryAccent]
+        for petalIdx in 0..<6 {
+            let contour = SovereignFlowyMath.sumiInkPetalContour(petalIndex: petalIdx, phase: phase, reduceMotion: reduceMotion)
+            guard let first = contour.first else { continue }
+            var path = Path()
+            path.move(to: radialPoint(first, in: size))
+            for p in contour.dropFirst() { path.addLine(to: radialPoint(p, in: size)) }
+            path.closeSubpath()
+            let c = colors[petalIdx % colors.count]
+            ctx.fill(path, with: .color(c.opacity(petalIdx % 2 == 0 ? 0.24 : 0.16)))
+            ctx.stroke(path, with: .color(c.opacity(0.76)), lineWidth: 1.4)
+        }
+        let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+        let coreR = min(size.width, size.height) * 0.09
+        ctx.fill(
+            Path(ellipseIn: CGRect(x: center.x - coreR, y: center.y - coreR, width: coreR * 2, height: coreR * 2)),
+            with: .radialGradient(
+                Gradient(colors: [secondaryAccent.opacity(0.85), primaryAccent.opacity(0.18)]),
+                center: center,
+                startRadius: 1,
+                endRadius: coreR
+            )
+        )
+    }
+
+    private func drawMoltenWaxPour(ctx: inout GraphicsContext, size: CGSize, phase: Double) {
+        let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+        let ringR = min(size.width, size.height) * 0.36
+        let colors = [primaryAccent, secondaryAccent, tertiaryAccent]
+        for strand in 0..<3 {
+            let pts = SovereignFlowyMath.moltenWaxSpiralPoints(strandIndex: strand, phase: phase, reduceMotion: reduceMotion)
+            guard let first = pts.first else { continue }
+            var spiral = Path()
+            spiral.move(to: radialPoint(first, in: size))
+            for p in pts.dropFirst() { spiral.addLine(to: radialPoint(p, in: size)) }
+            ctx.stroke(
+                spiral,
+                with: .color(colors[strand].opacity(strand == 0 ? 0.90 : 0.72)),
+                style: StrokeStyle(lineWidth: strand == 0 ? 5.5 : 3.5, lineCap: .round, lineJoin: .round)
+            )
+        }
+        let brassRect = CGRect(x: center.x - ringR, y: center.y - ringR, width: ringR * 2, height: ringR * 2)
+        ctx.stroke(Path(ellipseIn: brassRect), with: .color(tertiaryAccent.opacity(0.75)), lineWidth: 2.2)
+
+        // Subtle Fox Wax Seal silhouette preview inside the concentric brass ring
+        let foxBox = min(size.width, size.height) * 0.44
+        let fx0 = center.x - foxBox * 0.5
+        let fy0 = center.y - foxBox * 0.5
+        var foxPath = Path()
+        if let f0 = FoxWaxSealGeometry.foxHeadOutline.first {
+            foxPath.move(to: CGPoint(x: fx0 + f0.x * foxBox, y: fy0 + f0.y * foxBox))
+            for p in FoxWaxSealGeometry.foxHeadOutline.dropFirst() {
+                foxPath.addLine(to: CGPoint(x: fx0 + p.x * foxBox, y: fy0 + p.y * foxBox))
+            }
+            foxPath.closeSubpath()
+        }
+        ctx.fill(foxPath, with: .color(inkColor.opacity(0.22)))
+        ctx.stroke(foxPath, with: .color(tertiaryAccent.opacity(0.85)), lineWidth: 1.4)
+    }
+
+    private func drawCelestialOrrery(ctx: inout GraphicsContext, size: CGSize, phase: Double) {
+        let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+        let outerR = min(size.width, size.height) * 0.44
+        ctx.stroke(
+            Path(ellipseIn: CGRect(x: center.x - outerR, y: center.y - outerR, width: outerR * 2, height: outerR * 2)),
+            with: .color(primaryAccent.opacity(0.32)),
+            style: StrokeStyle(lineWidth: 1.2, dash: [4, 4])
+        )
+        let innerR = outerR / CGFloat(SovereignFlowyMath.goldenRatio)
+        ctx.stroke(
+            Path(ellipseIn: CGRect(x: center.x - innerR, y: center.y - innerR, width: innerR * 2, height: innerR * 2)),
+            with: .color(tertiaryAccent.opacity(0.35)),
+            lineWidth: 1.0
+        )
+
+        let colors = [primaryAccent, secondaryAccent, tertiaryAccent]
+        for orbit in 0..<3 {
+            let pts = SovereignFlowyMath.celestialOrreryLissajousPoints(orbitIndex: orbit, phase: phase, reduceMotion: reduceMotion)
+            guard let first = pts.first else { continue }
+            var loop = Path()
+            loop.move(to: radialPoint(first, in: size))
+            for p in pts.dropFirst() { loop.addLine(to: radialPoint(p, in: size)) }
+            loop.closeSubpath()
+            ctx.stroke(loop, with: .color(colors[orbit].opacity(0.74)), lineWidth: orbit == 0 ? 1.8 : 1.25)
+
+            let node = radialPoint(SovereignFlowyMath.celestialOrreryNode(orbitIndex: orbit, phase: phase, reduceMotion: reduceMotion), in: size)
+            let nr: CGFloat = orbit == 0 ? 4.8 : 3.6
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: node.x - nr, y: node.y - nr, width: nr * 2, height: nr * 2)),
+                with: .color(colors[orbit])
+            )
+        }
+        ctx.fill(
+            Path(ellipseIn: CGRect(x: center.x - 4, y: center.y - 4, width: 8, height: 8)),
+            with: .color(primaryAccent)
+        )
+    }
+
+    private func drawPrismCausticWave(ctx: inout GraphicsContext, size: CGSize, phase: Double) {
+        let colors = [primaryAccent, secondaryAccent, tertiaryAccent, inkColor]
+        let frostedRect = CGRect(x: size.width * 0.08, y: size.height * 0.14, width: size.width * 0.84, height: size.height * 0.72)
+        ctx.fill(
+            Path(roundedRect: frostedRect, cornerRadius: 14),
+            with: .linearGradient(
+                Gradient(colors: [primaryAccent.opacity(0.10), secondaryAccent.opacity(0.08), tertiaryAccent.opacity(0.10)]),
+                startPoint: CGPoint(x: frostedRect.minX, y: frostedRect.minY),
+                endPoint: CGPoint(x: frostedRect.maxX, y: frostedRect.maxY)
+            )
+        )
+        ctx.stroke(Path(roundedRect: frostedRect, cornerRadius: 14), with: .color(inkColor.opacity(0.18)), lineWidth: 1.0)
+
+        for band in 0..<4 {
+            let pts = SovereignFlowyMath.prismCausticWavePoints(bandIndex: band, phase: phase, reduceMotion: reduceMotion)
+            guard let first = pts.first else { continue }
+            var wave = Path()
+            wave.move(to: cgPoint(first, in: size))
+            for p in pts.dropFirst() { wave.addLine(to: cgPoint(p, in: size)) }
+            let c = colors[band % colors.count]
+            ctx.stroke(wave, with: .color(c.opacity(0.24)), style: StrokeStyle(lineWidth: 9.0, lineCap: .round))
+            ctx.stroke(wave, with: .color(c.opacity(0.90)), style: StrokeStyle(lineWidth: 2.0, lineCap: .round))
+        }
+    }
+
+    private func drawKineticPaperFold(ctx: inout GraphicsContext, size: CGSize, phase: Double) {
+        let quads = SovereignFlowyMath.kineticPaperFoldQuads(phase: phase, reduceMotion: reduceMotion)
+        let tints = [primaryAccent, secondaryAccent, tertiaryAccent, primaryAccent]
+        for (idx, q) in quads.enumerated() {
+            var poly = Path()
+            poly.move(to: cgPoint(q.p0, in: size))
+            poly.addLine(to: cgPoint(q.p1, in: size))
+            poly.addLine(to: cgPoint(q.p2, in: size))
+            poly.addLine(to: cgPoint(q.p3, in: size))
+            poly.closeSubpath()
+            let tint = tints[idx % tints.count]
+            ctx.fill(poly, with: .color(tint.opacity(idx == 0 ? 0.28 : 0.19)))
+            ctx.stroke(poly, with: .color(inkColor.opacity(0.62)), lineWidth: 1.4)
+
+            // Crisp Dieter Rams origami fold crease across diagonal
+            var crease = Path()
+            crease.move(to: cgPoint(q.p0, in: size))
+            crease.addLine(to: cgPoint(q.p2, in: size))
+            ctx.stroke(crease, with: .color(tint.opacity(0.55)), style: StrokeStyle(lineWidth: 1.0, dash: [3, 3]))
+        }
+    }
+}

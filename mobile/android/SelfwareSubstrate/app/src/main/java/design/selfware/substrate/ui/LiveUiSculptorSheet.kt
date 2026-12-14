@@ -382,6 +382,7 @@ data class SelectedObjectWireContext(
     val archetypeId: String,
     val selectedSlot: SemanticObjectSlot,
     val palette: PaletteGenomeOption,
+    val surfaceMaterial: SurfaceMaterial = palette.recommendedMaterial,
     val fontPair: FontPairGenomeOption,
     val density: DensityOption,
     val highContrastAaa: Boolean = false,
@@ -536,26 +537,57 @@ enum class PaletteGenomeOption(
             isDark = false
         ),
         isMaterialYouDynamicSeed = true
-    );
+    ),
+    NORDIC_FROST("nordic_frost", "Nordic Frost", paletteTokensFromFreshPreset(PalettePreset.NORDIC_FROST)),
+    MATCHA_STUDIO("matcha_studio", "Matcha Studio", paletteTokensFromFreshPreset(PalettePreset.MATCHA_STUDIO)),
+    TERRACOTTA_CLAY("terracotta_clay", "Terracotta", paletteTokensFromFreshPreset(PalettePreset.TERRACOTTA_CLAY)),
+    DIETER_INDUSTRIAL("dieter_industrial", "Dieter Indus.", paletteTokensFromFreshPreset(PalettePreset.DIETER_INDUSTRIAL)),
+    CYBER_ACID("cyber_acid", "Cyber Acid", paletteTokensFromFreshPreset(PalettePreset.CYBER_ACID)),
+    EINK_MONOCHROME("eink_monochrome", "E-Ink Mono", paletteTokensFromFreshPreset(PalettePreset.EINK_MONOCHROME));
+
+    val freshPreset: PalettePreset
+        get() = PalettePreset.parse(wireId) ?: PalettePreset.MIDNIGHT_EMERALD
+
+    val recommendedMaterial: SurfaceMaterial
+        get() = freshPreset.recommendedMaterial
 
     fun warmerNeighbor(): PaletteGenomeOption = when (this) {
-        OLED_FOCUS, MIDNIGHT_EMERALD -> SOLAR_AMBER
-        WARM_PAPER -> SOLAR_AMBER
+        OLED_FOCUS, MIDNIGHT_EMERALD, CYBER_ACID -> SOLAR_AMBER
+        WARM_PAPER -> TERRACOTTA_CLAY
+        TERRACOTTA_CLAY -> SOLAR_AMBER
         SOLAR_AMBER -> WARM_PAPER
         else -> WARM_PAPER
     }
 
     fun coolerNeighbor(): PaletteGenomeOption = when (this) {
-        SOLAR_AMBER -> OLED_FOCUS
-        WARM_PAPER -> SWISS_FINANCE
-        BRUTALIST_INK, HIGH_LEGIBILITY -> TACTILE_PLAY
+        SOLAR_AMBER, TERRACOTTA_CLAY -> OLED_FOCUS
+        WARM_PAPER, MATCHA_STUDIO -> SWISS_FINANCE
+        BRUTALIST_INK, HIGH_LEGIBILITY, DIETER_INDUSTRIAL, EINK_MONOCHROME -> TACTILE_PLAY
         TACTILE_PLAY -> MATERIAL_YOU_SEED
-        MATERIAL_YOU_SEED -> SWISS_FINANCE
+        MATERIAL_YOU_SEED -> NORDIC_FROST
+        NORDIC_FROST -> SWISS_FINANCE
         SWISS_FINANCE -> CALM_TIMELINE
         CALM_TIMELINE -> MIDNIGHT_EMERALD
-        MIDNIGHT_EMERALD -> OLED_FOCUS
+        MIDNIGHT_EMERALD, CYBER_ACID -> OLED_FOCUS
         OLED_FOCUS -> MIDNIGHT_EMERALD
     }
+}
+
+private fun paletteTokensFromFreshPreset(preset: PalettePreset): PaletteGenomeTokens {
+    val ft = preset.defaultTokens
+    return PaletteGenomeTokens(
+        canvas = ft.canvasColor,
+        panel = ft.panelColor,
+        panelAlt = ft.panelAltColor,
+        hairline = ft.hairlineColor,
+        textPrimary = ft.textPrimaryColor,
+        textSecondary = ft.textSecondaryColor,
+        accent = ft.accentColor,
+        accentInk = ft.accentInkColor,
+        onAccent = ft.onAccentColor,
+        focusRing = ft.focusRingColor,
+        isDark = ft.isDarkSurface
+    )
 }
 
 enum class FontPairGenomeOption(
@@ -1101,6 +1133,7 @@ data class StudioSculptSnapshot(
     val archetypeId: String,
     val selectedSlot: SemanticObjectSlot,
     val palette: PaletteGenomeOption,
+    val surfaceMaterial: SurfaceMaterial = palette.recommendedMaterial,
     val fontPair: FontPairGenomeOption,
     val density: DensityOption,
     val highContrastAaa: Boolean,
@@ -1229,8 +1262,20 @@ data class LiveUiSculptorState(
             current.copy(
                 version = current.version + 1,
                 palette = palette,
+                surfaceMaterial = palette.recommendedMaterial,
                 highContrastAaa = palette == PaletteGenomeOption.HIGH_LEGIBILITY,
                 lastActionSummary = "Palette -> ${palette.displayName}"
+            )
+        )
+    }
+
+    fun setSurfaceMaterial(material: SurfaceMaterial): LiveUiSculptorState {
+        if (material == current.surfaceMaterial) return this
+        return commit(
+            current.copy(
+                version = current.version + 1,
+                surfaceMaterial = material,
+                lastActionSummary = "Surface -> ${material.displayName}"
             )
         )
     }
@@ -1530,6 +1575,7 @@ fun LiveUiSculptorStudioScreen(
                                     onCooler = { studioState = studioState.applyCooler() },
                                     onToggleAaa = { studioState = studioState.toggleHighContrastAaa() },
                                     onSelectPalette = { studioState = studioState.setPalette(it) },
+                                    onSelectSurfaceMaterial = { studioState = studioState.setSurfaceMaterial(it) },
                                     onSelectFont = { studioState = studioState.setFontPair(it) },
                                     onSelectDensity = { studioState = studioState.setDensity(it) },
                                     onUndo = { studioState = studioState.undo() }
@@ -1578,6 +1624,7 @@ fun LiveUiSculptorStudioScreen(
                                 onCooler = { studioState = studioState.applyCooler() },
                                 onToggleAaa = { studioState = studioState.toggleHighContrastAaa() },
                                 onSelectPalette = { studioState = studioState.setPalette(it) },
+                                onSelectSurfaceMaterial = { studioState = studioState.setSurfaceMaterial(it) },
                                 onSelectFont = { studioState = studioState.setFontPair(it) },
                                 onSelectDensity = { studioState = studioState.setDensity(it) },
                                 onUndo = { studioState = studioState.undo() }
@@ -1826,6 +1873,25 @@ private fun StudioHeaderSection(
                 label = "0 B CLOUD",
                 level = HonestStatusLevel.VERIFIED,
                 modifier = Modifier.testTag("sculptor_egress_badge")
+            )
+            FoxWaxSealStamp(
+                state = if (studioState.current.exportReceiptLabel != null) {
+                    FoxWaxSealState.SEALED_VERIFIED
+                } else {
+                    FoxWaxSealState.IDLE_BREATHING
+                },
+                palette = if (studioState.current.highContrastAaa) {
+                    FoxWaxSealPalette.OBSIDIAN_AAA
+                } else {
+                    FoxWaxSealPalette.CRIMSON_CLASSIC
+                },
+                size = 48.dp
+            )
+            DeviceSiliconMotionBadge(
+                hardwareProfile = studioState.hardwareProfile,
+                accentColor = tokens.accentInk,
+                panelColor = tokens.panel,
+                textColor = tokens.textPrimary
             )
             if (studioState.effectivePalette.isMaterialYouDynamicSeed) {
                 HonestStatusBadge(
@@ -2494,6 +2560,7 @@ private fun LiveTunerStripSection(
     onCooler: () -> Unit,
     onToggleAaa: () -> Unit,
     onSelectPalette: (PaletteGenomeOption) -> Unit,
+    onSelectSurfaceMaterial: (SurfaceMaterial) -> Unit,
     onSelectFont: (FontPairGenomeOption) -> Unit,
     onSelectDensity: (DensityOption) -> Unit,
     onUndo: () -> Unit
@@ -2561,9 +2628,9 @@ private fun LiveTunerStripSection(
             )
         }
 
-        // 10 Palettes
+        // 16 Palettes (10 core + 6 fresh v0.9.17)
         Text(
-            text = "PALETTE GENOME",
+            text = "PALETTE GENOME (16)",
             color = tokens.textSecondary,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold,
@@ -2618,6 +2685,31 @@ private fun LiveTunerStripSection(
                         )
                     }
                 }
+            }
+        }
+
+        // 6 Surface Materials (Fresh Styles parity)
+        Text(
+            text = "SURFACE MATERIAL (6)",
+            color = tokens.textSecondary,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            fontSize = 11.sp
+        )
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            SurfaceMaterial.entries.forEach { material ->
+                StudioSelectablePill(
+                    tag = "sculptor_material_${material.wireId}",
+                    label = material.displayName,
+                    isSelected = studioState.current.surfaceMaterial == material,
+                    tokens = tokens,
+                    fontFamily = fontFamily,
+                    onClick = { onSelectSurfaceMaterial(material) }
+                )
             }
         }
 

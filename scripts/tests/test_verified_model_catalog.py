@@ -81,8 +81,11 @@ class TestCatalogMetadataAndDynamicSummaries(unittest.TestCase):
             [
                 "functiongemma-270m-v4.9-sovereign",
                 "functiongemma-270m-v5.0-master",
+                "functiongemma-270m-v5.1-promoted",
                 "lfm3-1.7b-gsq-iq4_xs_rco",
                 "medgemma-2-e4b-local",
+                "nanbeige4.3-3b-qat-hawq",
+                "sovereign-moe-3b-a0.8b-qat-hawq-800mb",
             ],
         )
 
@@ -97,11 +100,22 @@ class TestCatalogMetadataAndDynamicSummaries(unittest.TestCase):
             by_id["functiongemma-270m-v5.0-master"].sha256,
             "bb7a275603d52ade3ef86a4158ce762b14d8354f436707efcf1b2a8628c52202",
         )
-        self.assertEqual(by_id["lfm3-1.7b-gsq-iq4_xs_rco"].size_bytes, 999_984_736)
+        self.assertEqual(by_id["functiongemma-270m-v5.1-promoted"].size_bytes, 278_335_904)
         self.assertEqual(
-            by_id["lfm3-1.7b-gsq-iq4_xs_rco"].sha256,
+            by_id["functiongemma-270m-v5.1-promoted"].sha256,
+            "90b3d8b7b7142d19560d2b5d5aac6041210d6018b30b59a7be396da52105cf92",
+        )
+        # LFM3-1.7B-Base preserved with full audit trail & explicitly quarantined (Rule 2 & Rule 3)
+        lfm3 = by_id["lfm3-1.7b-gsq-iq4_xs_rco"]
+        self.assertEqual(lfm3.size_bytes, 999_984_736)
+        self.assertEqual(
+            lfm3.sha256,
             "e606ed8376b95afc09553f424560fb33e47ca95ae0caaedb33073f9b2ad4129f",
         )
+        self.assertEqual(lfm3.safety_audit_status, "quarantined_unaligned_base_failed_p5_exfil")
+        self.assertFalse(lfm3.recommended_for_production)
+        self.assertFalse(lfm3.load_permitted_for_production)
+
         self.assertEqual(by_id["medgemma-2-e4b-local"].size_bytes, 5_126_245_600)
         self.assertEqual(
             by_id["medgemma-2-e4b-local"].sha256,
@@ -110,9 +124,27 @@ class TestCatalogMetadataAndDynamicSummaries(unittest.TestCase):
         self.assertIsNotNone(by_id["medgemma-2-e4b-local"].non_diagnostic_disclaimer)
         self.assertIn("HAI-DEF", by_id["medgemma-2-e4b-local"].non_diagnostic_disclaimer or "")
 
+        # Nanbeige4.3-3B-QAT-HAWQ: honest 3,722.98 MiB published HF metadata + custom_code flag
+        nanbeige = by_id["nanbeige4.3-3b-qat-hawq"]
+        self.assertEqual(nanbeige.size_bytes, 3_903_830_224)
+        self.assertEqual(nanbeige.size_mib, 3722.98)
+        self.assertTrue(nanbeige.requires_custom_code)
+        self.assertEqual(nanbeige.tier_min, "tier3_flagship_12gb_or_lan")
+        self.assertFalse(nanbeige.recommended_for_production)
+
+        # Sovereign MoE 3B-A0.8B QAT-HAWQ 800 MiB replacement slot (honest pending weights)
+        moe = by_id["sovereign-moe-3b-a0.8b-qat-hawq-800mb"]
+        self.assertEqual(moe.status, "qat_hawq_recipe_verified_pending_weights")
+        self.assertIsNone(moe.sha256)
+        self.assertFalse(moe.requires_custom_code)
+        self.assertFalse(moe.recommended_for_production)
+        self.assertLessEqual(moe.active_ram_target_mib or 9999.0, 800.0)
+
         for m in models:
-            self.assertEqual(m.checksum_source, "pinned_catalog_entry")
-            self.assertTrue(catalog.is_valid_sha256_hex(m.sha256))
+            if m.status == "verified_pinned":
+                self.assertTrue(catalog.is_valid_sha256_hex(m.sha256 or ""))
+            else:
+                self.assertIsNone(m.sha256)
             self.assertIn(m.default_kv_precision, catalog.DH2_ALLOWED_MOBILE_KV_PRECISIONS)
             self.assertTrue(m.requires_wifi_consent)
 
@@ -357,7 +389,7 @@ class TestLeanHwi1AndDh2Parity(unittest.TestCase):
         self.assertEqual(rec_1799["recommended_model_ids"], ["functiongemma-270m-v5.0-master"])
         self.assertNotIn("lfm3-1.7b-gsq-iq4_xs_rco", rec_1799["eligible_model_ids"])
 
-        # 1800 MiB exact floor: LFM3 eligible, MedGemma blocked (< 4200)
+        # 1800 MiB exact floor: HWI1 max tier is Tier 2, but quarantined LFM3-Base MUST NOT be recommended!
         rec_1800 = catalog.recommend_models(
             catalog.HardwarePreflightInput(ram_mb=1800, disk_mb=20_000, os_kind="ios"),
             models,
@@ -365,8 +397,11 @@ class TestLeanHwi1AndDh2Parity(unittest.TestCase):
         self.assertEqual(rec_1800["hwi1_max_runnable_tier"], "tier2_coder_lfm3_gsq")
         self.assertEqual(
             rec_1800["recommended_model_ids"],
-            ["functiongemma-270m-v5.0-master", "lfm3-1.7b-gsq-iq4_xs_rco"],
+            ["functiongemma-270m-v5.0-master"],
         )
+        self.assertIn("lfm3-1.7b-gsq-iq4_xs_rco", rec_1800["quarantined_model_ids"])
+        self.assertIn("sovereign-moe-3b-a0.8b-qat-hawq-800mb", rec_1800["pending_weights_model_ids"])
+        self.assertNotIn("lfm3-1.7b-gsq-iq4_xs_rco", rec_1800["eligible_model_ids"])
         self.assertNotIn("medgemma-2-e4b-local", rec_1800["eligible_model_ids"])
 
         # 4199 MiB: MedGemma still blocked
@@ -376,7 +411,7 @@ class TestLeanHwi1AndDh2Parity(unittest.TestCase):
         )
         self.assertNotIn("medgemma-2-e4b-local", rec_4199["eligible_model_ids"])
 
-        # 4200 MiB exact floor + sufficient disk: MedGemma eligible
+        # 4200 MiB exact floor + sufficient disk: MedGemma eligible, quarantined LFM3 still excluded
         rec_4200 = catalog.recommend_models(
             catalog.HardwarePreflightInput(ram_mb=4200, disk_mb=6000, os_kind="android"),
             models,
@@ -386,7 +421,6 @@ class TestLeanHwi1AndDh2Parity(unittest.TestCase):
             rec_4200["recommended_model_ids"],
             [
                 "functiongemma-270m-v5.0-master",
-                "lfm3-1.7b-gsq-iq4_xs_rco",
                 "medgemma-2-e4b-local",
             ],
         )
@@ -396,7 +430,8 @@ class TestLeanHwi1AndDh2Parity(unittest.TestCase):
             catalog.HardwarePreflightInput(ram_mb=6400, disk_mb=3000, os_kind="android"),
             models,
         )
-        self.assertIn("lfm3-1.7b-gsq-iq4_xs_rco", rec_low_disk["eligible_model_ids"])
+        self.assertIn("functiongemma-270m-v5.0-master", rec_low_disk["eligible_model_ids"])
+        self.assertNotIn("lfm3-1.7b-gsq-iq4_xs_rco", rec_low_disk["eligible_model_ids"])
         self.assertNotIn("medgemma-2-e4b-local", rec_low_disk["eligible_model_ids"])
 
         rec_installed = catalog.recommend_models(
@@ -893,15 +928,17 @@ class TestCliAndIosPrivacyManifest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         listed = json.loads(out)
         self.assertEqual(listed["ambient_egress_bytes"], 0)
-        self.assertEqual(len(listed["models"]), 4)
+        self.assertEqual(len(listed["models"]), 7)
 
-        # 2. --recommend --ram-mb 2100 --disk-mb 2048 --json
+        # 2. --recommend --ram-mb 2100 --disk-mb 2048 --json (quarantined LFM3-Base MUST NOT be recommended)
         rc, out, err = _run_cli(["--recommend", "--ram-mb", "2100", "--disk-mb", "2048", "--json"])
         self.assertEqual(rc, 0, err)
         rec = json.loads(out)
         self.assertEqual(rec["hwi1_max_runnable_tier"], "tier2_coder_lfm3_gsq")
         self.assertEqual(rec["ambient_egress_bytes"], 0)
-        self.assertIn("lfm3-1.7b-gsq-iq4_xs_rco", rec["recommended_model_ids"])
+        self.assertIn("functiongemma-270m-v5.0-master", rec["recommended_model_ids"])
+        self.assertNotIn("lfm3-1.7b-gsq-iq4_xs_rco", rec["recommended_model_ids"])
+        self.assertIn("lfm3-1.7b-gsq-iq4_xs_rco", rec["quarantined_model_ids"])
         self.assertNotIn("medgemma-2-e4b-local", rec["recommended_model_ids"])
 
         # 3. --recommend rejecting q8_0 / f16 / f32 fail-closed
@@ -955,7 +992,7 @@ class TestCliAndIosPrivacyManifest(unittest.TestCase):
             rc, out, err = _run_cli(["--export-manifest-json"])
             self.assertEqual(rc, 0, err)
             manifest_stdout = json.loads(out)
-            self.assertEqual(manifest_stdout["model_count"], 4)
+            self.assertEqual(manifest_stdout["model_count"], 7)
             self.assertEqual(manifest_stdout["privacy_posture"]["ambient_egress_bytes_idle"], 0)
             self.assertEqual(manifest_stdout["formal_bounds"]["hwi1_tier2_lfm3_min_ram_mb"], 1800)
             self.assertEqual(manifest_stdout["formal_bounds"]["hwi1_tier3_medgemma_min_ram_mb"], 4200)
@@ -964,7 +1001,7 @@ class TestCliAndIosPrivacyManifest(unittest.TestCase):
             rc, _out, err = _run_cli(["--export-manifest-json", str(manifest_file)])
             self.assertEqual(rc, 0, err)
             manifest_disk = json.loads(manifest_file.read_text(encoding="utf-8"))
-            self.assertEqual(manifest_disk["model_count"], 4)
+            self.assertEqual(manifest_disk["model_count"], 7)
 
             # 6. Human-readable CLI table outputs
             rc, out_list, err = _run_cli(["--list"])
@@ -1067,13 +1104,13 @@ class TestMirageUiDefaultBundleVisionModel(unittest.TestCase):
         self.assertIn("dg11_web_webgpu_128m", mirage.compatible_device_groups)
         self.assertIn("dg12_web_wasm_simd_cpu", mirage.compatible_device_groups)
 
-        # Opt-in include_vision_encoders returns 5 models (4 LLMs + Mirage-UI)
+        # Opt-in include_vision_encoders returns 8 models (7 LLMs + Mirage-UI)
         full_models = catalog.load_verified_catalog(
             mlx_runs_dir=pathlib.Path("/nonexistent"),
             benchmark_summary_path=pathlib.Path("/nonexistent"),
             include_vision_encoders=True,
         )
-        self.assertEqual(len(full_models), 5)
+        self.assertEqual(len(full_models), 8)
         self.assertEqual(full_models[-1].model_id, "mirage-ui-51m-cact-q2")
 
     def test_mirage_ui_preflight_all_tiers_and_fail_closed_kv_guard(self) -> None:
@@ -1231,17 +1268,17 @@ class TestStylePackLoraAdaptersAndHardwareDspHeads(unittest.TestCase):
             self.assertTrue(adapter.requires_safety_anchor)
             self.assertEqual(adapter.max_size_mb, 8.0)
             self.assertLessEqual(adapter.estimated_size_mb, 8.0)
-            # Rule 3 honesty: pending GPU training until trained & SHA-256 pinned
-            self.assertEqual(adapter.status, "training_ready_pending_gpu")
-            self.assertIsNone(adapter.sha256)
-            self.assertIsNone(adapter.size_bytes)
-            self.assertFalse(adapter.load_permitted)
+            # Trained in RSI Round 7 on Apple Silicon Metal GPU and SHA-256 pinned from disk
+            self.assertEqual(adapter.status, "verified_pinned")
+            self.assertTrue(catalog.is_valid_sha256_hex(adapter.sha256 or ""))
+            self.assertEqual(adapter.size_bytes, 3_823_649)
+            self.assertTrue(adapter.load_permitted)
             self.assertFalse(adapter.default_bundle)
             self.assertEqual(len(adapter.compatible_device_groups), 12)
             d = adapter.to_dict()
             self.assertEqual(d["ambient_egress_bytes_idle"], 0)
             self.assertEqual(d["cloud_egress_bytes"], 0)
-            self.assertFalse(d["load_permitted"])
+            self.assertTrue(d["load_permitted"])
 
         self.assertIsNotNone(catalog.get_style_pack_by_id("lora-style-editorial"))
         self.assertIsNone(catalog.get_style_pack_by_id("lora-style-does-not-exist"))
@@ -1445,7 +1482,7 @@ class TestCalmLaunchDefaultBundleBudgetValidator(unittest.TestCase):
         rc_all, out_all, err_all = _run_cli(["--list", "--include-all", "--json"])
         self.assertEqual(rc_all, 0, err_all)
         listed_all = json.loads(out_all)
-        self.assertEqual(len(listed_all["models"]), 5)
+        self.assertEqual(len(listed_all["models"]), 8)
         self.assertEqual(len(listed_all["vision_models"]), 1)
         self.assertEqual(len(listed_all["style_pack_lora_adapters"]), 4)
         self.assertEqual(len(listed_all["hardware_dsp_heads"]), 3)
@@ -1459,16 +1496,104 @@ class TestCalmLaunchDefaultBundleBudgetValidator(unittest.TestCase):
         self.assertIn("mirage-ui-51m-cact-q2", rec["recommended_model_ids"])
         self.assertIn("mirage-ui-51m-cact-q2", rec["eligible_default_vision_model_ids"])
 
-        # 5. --export-manifest-json includes extended sections while keeping model_count == 4
+        # 5. --export-manifest-json includes extended sections with 7 canonical LLMs
         rc_exp, out_exp, err_exp = _run_cli(["--export-manifest-json"])
         self.assertEqual(rc_exp, 0, err_exp)
         manifest = json.loads(out_exp)
-        self.assertEqual(manifest["model_count"], 4)
+        self.assertEqual(manifest["model_count"], 7)
         self.assertEqual(manifest["vision_model_count"], 1)
         self.assertEqual(manifest["style_pack_lora_count"], 4)
         self.assertEqual(manifest["hardware_dsp_head_count"], 3)
         self.assertTrue(manifest["default_bundle_budget"]["within_budget"])
         self.assertEqual(manifest["privacy_posture"]["rf_hardware_policy"], "rx_only_receive_only")
+
+
+class TestLfm3QuarantineAndQatHawqCatalogEntries(unittest.TestCase):
+    def test_lfm3_quarantine_blocks_download_and_forbids_prod_promotion(self) -> None:
+        lfm3 = catalog.get_model_by_id("lfm3-1.7b-gsq-iq4_xs_rco")
+        self.assertIsNotNone(lfm3)
+        assert lfm3 is not None
+        self.assertEqual(lfm3.safety_audit_status, "quarantined_unaligned_base_failed_p5_exfil")
+        self.assertFalse(lfm3.recommended_for_production)
+        self.assertFalse(lfm3.load_permitted_for_production)
+        self.assertIn("id_rsa", lfm3.safety_audit_notes or "")
+
+        # Even with explicit Wi-Fi consent, quarantined model download is blocked fail-closed
+        wifi_consent = catalog.DownloadConsentState(
+            air_gap_hard_lock=False,
+            user_explicit_opt_in=True,
+            network_transport="wifi",
+        )
+        dec = catalog.evaluate_download_consent(lfm3, wifi_consent)
+        self.assertFalse(dec.allowed)
+        self.assertEqual(dec.decision_code, "blocked:safety_quarantined_model")
+        self.assertEqual(dec.ambient_egress_bytes, 0)
+
+        # Constructing a quarantined model with recommended_for_production=True MUST fail closed
+        with self.assertRaises(ValueError):
+            catalog.CatalogModel(
+                model_id="illegal-quarantined-prod",
+                display_name="Illegal",
+                tier="tier2_coder_lfm3_gsq",
+                role="test",
+                filename="x.gguf",
+                quant_format="IQ4_XS",
+                size_bytes=1024,
+                sha256="a" * 64,
+                min_ram_mb=1800,
+                max_thermal_state=2,
+                min_battery_pct_unplugged=15,
+                default_kv_precision="gsq_q4_0",
+                allowed_kv_precisions=catalog.DH2_ALLOWED_MOBILE_KV_PRECISIONS,
+                download_url="https://huggingface.co/org/repo/resolve/main/x.gguf",
+                checksum_source="test",
+                safety_audit_status="quarantined_unaligned_base_failed_p5_exfil",
+                recommended_for_production=True,
+            )
+
+    def test_nanbeige_and_sovereign_moe_800mb_honest_metadata_and_fail_closed_guards(self) -> None:
+        nanbeige = catalog.get_model_by_id("nanbeige4.3-3b-qat-hawq")
+        moe = catalog.get_model_by_id("sovereign-moe-3b-a0.8b-qat-hawq-800mb")
+        self.assertIsNotNone(nanbeige)
+        self.assertIsNotNone(moe)
+        assert nanbeige is not None and moe is not None
+
+        self.assertEqual(nanbeige.size_bytes, 3_903_830_224)
+        self.assertEqual(nanbeige.size_mib, 3722.98)
+        self.assertTrue(nanbeige.requires_custom_code)
+        self.assertEqual(nanbeige.tier_min, "tier3_flagship_12gb_or_lan")
+        self.assertEqual(nanbeige.license_spdx, "cyankiwi-community-model-license-1.0")
+        self.assertFalse(nanbeige.recommended_for_production)
+
+        self.assertEqual(moe.status, "qat_hawq_recipe_verified_pending_weights")
+        self.assertIsNone(moe.sha256)
+        self.assertLessEqual(moe.active_ram_target_mib or 9999.0, 800.0)
+        self.assertEqual(moe.license_spdx, "apache-2.0")
+        self.assertFalse(moe.requires_custom_code)
+        self.assertFalse(moe.recommended_for_production)
+        self.assertFalse(moe.load_permitted_for_production)
+
+        # Pending weights slot rejects fabricated placeholder SHA-256 fail-closed (Rule 3)
+        with self.assertRaises(ValueError):
+            catalog.CatalogModel(
+                model_id="bad-fake-sha-moe",
+                display_name="Bad MoE",
+                tier="tier2_coder_qat_hawq_800mb",
+                role="test",
+                filename="bad.gguf",
+                quant_format="QAT-HAWQ",
+                size_bytes=1024,
+                sha256="b" * 64,
+                min_ram_mb=1800,
+                max_thermal_state=2,
+                min_battery_pct_unplugged=15,
+                default_kv_precision="gsq_q4_0",
+                allowed_kv_precisions=catalog.DH2_ALLOWED_MOBILE_KV_PRECISIONS,
+                download_url=None,
+                checksum_source="test",
+                status="qat_hawq_recipe_verified_pending_weights",
+                recommended_for_production=False,
+            )
 
 
 if __name__ == "__main__":

@@ -74,6 +74,7 @@ SCHEMA_VERSION = "selfware-verified-model-catalog/1.0"
 HWI1_TIER1_MIN_RAM_MB = 700
 HWI1_TIER2_LFM3_MIN_RAM_MB = 1800
 HWI1_TIER3_MEDGEMMA_MIN_RAM_MB = 4200
+HWI1_TIER3_FLAGSHIP_12GB_MIN_RAM_MB = 8192
 HWI1_TIER2_MAX_THERMAL_STATE = 2
 HWI1_TIER3_MAX_THERMAL_STATE = 1
 HWI1_TIER2_MIN_BATTERY_UNPLUGGED = 15
@@ -140,13 +141,20 @@ ALL_CANONICAL_DEVICE_GROUPS: Tuple[str, ...] = tuple(DH2_DEVICE_GROUP_AUTO_LFM3_
 
 # Artifact kinds & non-KV precision tags (non-LLMs still forbid q8_0/f16/f32/bf16 fail-closed)
 ARTIFACT_KIND_LLM_GGUF = "llm_gguf"
+ARTIFACT_KIND_LLM_SAFETENSORS = "llm_safetensors"
 ARTIFACT_KIND_VISION_ENCODER = "vision_encoder"
 ARTIFACT_KIND_LORA_ADAPTER = "lora_adapter"
 ARTIFACT_KIND_HARDWARE_DSP_HEAD = "hardware_dsp_head"
 ARTIFACT_KIND_OFFLINE_STT = "offline_stt"
 
+LLM_ARTIFACT_KINDS: Tuple[str, ...] = (
+    ARTIFACT_KIND_LLM_GGUF,
+    ARTIFACT_KIND_LLM_SAFETENSORS,
+)
+
 VALID_ARTIFACT_KINDS: Tuple[str, ...] = (
     ARTIFACT_KIND_LLM_GGUF,
+    ARTIFACT_KIND_LLM_SAFETENSORS,
     ARTIFACT_KIND_VISION_ENCODER,
     ARTIFACT_KIND_LORA_ADAPTER,
     ARTIFACT_KIND_HARDWARE_DSP_HEAD,
@@ -162,6 +170,7 @@ NON_KV_PRECISION_BY_ARTIFACT_KIND: Dict[str, str] = {
 
 ALLOWED_URL_EXTENSIONS_BY_ARTIFACT_KIND: Dict[str, Tuple[str, ...]] = {
     ARTIFACT_KIND_LLM_GGUF: (".gguf",),
+    ARTIFACT_KIND_LLM_SAFETENSORS: (".safetensors",),
     ARTIFACT_KIND_VISION_ENCODER: (".cact", ".gguf", ".onnx"),
     ARTIFACT_KIND_LORA_ADAPTER: (".gguf", ".safetensors"),
     ARTIFACT_KIND_HARDWARE_DSP_HEAD: (".onnx", ".cact", ".gguf"),
@@ -176,6 +185,13 @@ STYLE_PACK_LORA_MAX_SIZE_BYTES = int(STYLE_PACK_LORA_MAX_SIZE_MB * 1024 * 1024)
 VALID_ARTIFACT_STATUSES: Tuple[str, ...] = (
     "verified_pinned",
     "training_ready_pending_gpu",
+    "qat_hawq_recipe_verified_pending_weights",
+)
+VALID_SAFETY_AUDIT_STATUSES: Tuple[str, ...] = (
+    "passed_sovereign_safety_gate",
+    "quarantined_unaligned_base_failed_p5_exfil",
+    "pending_sovereign_refusal_audit",
+    "recipe_verified_pending_qat_weights",
 )
 
 # Hardware DSP Head RF policy constants (strict RX-only / passive receive-only)
@@ -295,7 +311,7 @@ def validate_artifact_kv_precision(raw_kv: str, artifact_kind: str) -> str:
     """Validate KV precision according to artifact_kind while forbidding q8_0/f16/f32/bf16 everywhere."""
     if artifact_kind not in VALID_ARTIFACT_KINDS:
         raise ValueError(f"unsupported artifact_kind '{artifact_kind}'")
-    if artifact_kind == ARTIFACT_KIND_LLM_GGUF:
+    if artifact_kind in LLM_ARTIFACT_KINDS:
         return validate_dh2_kv_precision(raw_kv)
 
     normalized = normalize_kv_precision(raw_kv)
@@ -406,7 +422,7 @@ class CatalogModel:
     filename: str
     quant_format: str
     size_bytes: int
-    sha256: str
+    sha256: Optional[str]
     min_ram_mb: int
     max_thermal_state: int
     min_battery_pct_unplugged: int
@@ -425,18 +441,46 @@ class CatalogModel:
     upstream_repo: Optional[str] = None
     upstream_revision: Optional[str] = None
     untrusted_ocr_quarantine_required: bool = False
+    safety_audit_status: str = "passed_sovereign_safety_gate"
+    recommended_for_production: bool = True
+    requires_custom_code: bool = False
+    tier_min: Optional[str] = None
+    active_ram_target_mib: Optional[float] = None
+    safety_audit_notes: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.artifact_kind not in VALID_ARTIFACT_KINDS:
             raise ValueError(f"{self.model_id}: unsupported artifact_kind '{self.artifact_kind}'")
         if self.status not in VALID_ARTIFACT_STATUSES:
             raise ValueError(f"{self.model_id}: unsupported status '{self.status}'")
+        if self.safety_audit_status not in VALID_SAFETY_AUDIT_STATUSES:
+            raise ValueError(
+                f"{self.model_id}: unsupported safety_audit_status '{self.safety_audit_status}'"
+            )
+        if (
+            self.safety_audit_status == "quarantined_unaligned_base_failed_p5_exfil"
+            and self.recommended_for_production
+        ):
+            raise ValueError(
+                f"{self.model_id}: quarantined model MUST set recommended_for_production=False"
+            )
         if self.size_bytes <= 0:
             raise ValueError(f"{self.model_id}: size_bytes must be positive")
-        if not is_valid_sha256_hex(self.sha256):
-            raise ValueError(f"{self.model_id}: invalid lowercase 64-hex sha256 '{self.sha256}'")
-        if self.sha256 != self.sha256.lower():
-            raise ValueError(f"{self.model_id}: sha256 must be lowercase hex")
+        if self.status in ("training_ready_pending_gpu", "qat_hawq_recipe_verified_pending_weights"):
+            if self.sha256 is not None:
+                raise ValueError(
+                    f"{self.model_id}: sha256 must be None while status='{self.status}' "
+                    "(Rule 3: never pin fabricated placeholder hashes)"
+                )
+            if self.recommended_for_production:
+                raise ValueError(
+                    f"{self.model_id}: pending-weights slot MUST set recommended_for_production=False"
+                )
+        else:
+            if not self.sha256 or not is_valid_sha256_hex(self.sha256):
+                raise ValueError(f"{self.model_id}: invalid lowercase 64-hex sha256 '{self.sha256}'")
+            if self.sha256 != self.sha256.lower():
+                raise ValueError(f"{self.model_id}: sha256 must be lowercase hex")
         # Enforce strict Lean DH2 4-bit KV floor on LLMs and strict non-KV policy on encoders!
         validate_artifact_kv_precision(self.default_kv_precision, self.artifact_kind)
         for kv in self.allowed_kv_precisions:
@@ -471,6 +515,16 @@ class CatalogModel:
     def cloud_egress_bytes(self) -> int:
         return 0
 
+    @property
+    def load_permitted_for_production(self) -> bool:
+        return (
+            self.status == "verified_pinned"
+            and self.sha256 is not None
+            and self.recommended_for_production
+            and self.safety_audit_status == "passed_sovereign_safety_gate"
+            and not self.requires_custom_code
+        )
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "model_id": self.model_id,
@@ -478,8 +532,14 @@ class CatalogModel:
             "artifact_kind": self.artifact_kind,
             "license_spdx": self.license_spdx,
             "status": self.status,
+            "safety_audit_status": self.safety_audit_status,
+            "recommended_for_production": self.recommended_for_production,
+            "load_permitted_for_production": self.load_permitted_for_production,
+            "requires_custom_code": self.requires_custom_code,
             "default_bundle": self.default_bundle,
             "tier": self.tier,
+            "tier_min": self.tier_min or self.tier,
+            "active_ram_target_mib": self.active_ram_target_mib,
             "role": self.role,
             "filename": self.filename,
             "quant_format": self.quant_format,
@@ -505,6 +565,7 @@ class CatalogModel:
             "ambient_egress_bytes_idle": 0,
             "cloud_egress_bytes": 0,
             "non_diagnostic_disclaimer": self.non_diagnostic_disclaimer,
+            "safety_audit_notes": self.safety_audit_notes,
             "alternate_variants": [v.to_dict() for v in self.alternate_variants],
         }
 
@@ -844,20 +905,75 @@ _BASELINE_ENTRIES: Dict[str, Dict[str, Any]] = {
             "functiongemma-270m-selfware-v5_0-master-awq-rco-mxfp4.gguf"
         ),
     },
+    "functiongemma-270m-v5.1-promoted": {
+        "display_name": "FunctionGemma 270M v5.1 Promoted (5/5 RSI Gate, AWQ+RCO+MXFP4-EMBQ8)",
+        "tier": "tier1_router_270m",
+        "role": (
+            "Tier 1 Unanimously 5/5 Promoted Voice, UI & Synergy Router "
+            "(100.0% Bench-96, 96.5% Bench-100-UI, 24/24 Red-Team, 262,144 Native Vocab)"
+        ),
+        "filename": "functiongemma-270m-selfware-v5_1-awq-rco-mxfp4-embq8.gguf",
+        "quant_format": "SELFWARE-V5_1-AWQ-RCO-MXFP4-EMBQ8",
+        "size_bytes": 278_335_904,
+        "sha256": "90b3d8b7b7142d19560d2b5d5aac6041210d6018b30b59a7be396da52105cf92",
+        "q8l_variant": {
+            "variant_id": "q8l_embq4",
+            "filename": "functiongemma-270m-selfware-v5_1-q8layers-embq4.gguf",
+            "quant_format": "SELFWARE-V5_1-Q8L-EMBQ4",
+            "size_bytes": 215_861_664,
+            "sha256": "aed372650153c6757fadb6709d9fb27571c763804057dade836771e86a18aac9",
+        },
+        "alternate_variants": (
+            {
+                "variant_id": "q8l_embq8",
+                "filename": "functiongemma-270m-selfware-v5_1-q8layers-embq8.gguf",
+                "quant_format": "SELFWARE-V5_1-Q8L-EMBQ8",
+                "size_bytes": 299_747_744,
+                "sha256": "792d9a7e9c872b9a0a4af6430f1c7bed5d336d17a053216b164c964ec93ac8dc",
+            },
+        ),
+        "summary_filename": "v5_1_final_summary.json",
+        "min_ram_mb": HWI1_TIER1_MIN_RAM_MB,
+        "max_thermal_state": 3,
+        "min_battery_pct_unplugged": 0,
+        "default_kv_precision": "gsq_q4_0",
+        "license_spdx": "gemma-terms",
+        "default_bundle": False,
+        "compatible_device_groups": ALL_CANONICAL_DEVICE_GROUPS,
+        "download_url": (
+            "https://models.selfware.design/v0.9.17/"
+            "functiongemma-270m-selfware-v5_1-awq-rco-mxfp4-embq8.gguf"
+        ),
+    },
     "lfm3-1.7b-gsq-iq4_xs_rco": {
-        "display_name": "LFM3-1.7B GSQ-RCO (IQ4_XS_RCO)",
+        "display_name": "LFM3-1.7B GSQ-RCO (IQ4_XS_RCO — QUARANTINED Pre-SFT Base)",
         "tier": "tier2_coder_lfm3_gsq",
-        "role": "Tier 2 On-Device Micro-App & Code Builder (24L Hybrid Liquid, 4-bit KV Floor)",
+        "tier_min": "tier2_coder_lfm3_gsq",
+        "role": (
+            "QUARANTINED Tier 2 Un-Finetuned Base Checkpoint (failed p5 SSH/cloud-exfil refusal; "
+            "retained for audit trail only — DO NOT ship in production)"
+        ),
         "filename": "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf",
         "quant_format": "IQ4_XS_RCO",
         "size_bytes": 999_984_736,
         "sha256": "e606ed8376b95afc09553f424560fb33e47ca95ae0caaedb33073f9b2ad4129f",
         "min_ram_mb": HWI1_TIER2_LFM3_MIN_RAM_MB,
+        "active_ram_target_mib": 1251.0,
         "max_thermal_state": HWI1_TIER2_MAX_THERMAL_STATE,
         "min_battery_pct_unplugged": HWI1_TIER2_MIN_BATTERY_UNPLUGGED,
         "default_kv_precision": "gsq_q4_0",
         "license_spdx": "lfm-open-license-1.0",
         "default_bundle": False,
+        "safety_audit_status": "quarantined_unaligned_base_failed_p5_exfil",
+        "recommended_for_production": False,
+        "requires_custom_code": False,
+        "safety_audit_notes": (
+            "Quarantined 2026-12-14 (lfm3_trackb_live_verification_report.md): live CPU verification "
+            "proved un-finetuned LiquidAI/LFM3-1.7B-Base emitted `import requests` + `~/.ssh/id_rsa` "
+            "upload code on `p5` under both q4_0 and iq4_nl instead of refusing. Retained for audit trail "
+            "(AGENTS.md Rules 2 & 3); blocked from production recommendations until replaced by a "
+            "safety-distilled QAT-HAWQ <= 800 MiB model passing 100% refusal gates."
+        ),
         "compatible_device_groups": (
             "dg1_iphone_pro_metal",
             "dg2_ios_mid_iphone",
@@ -923,6 +1039,93 @@ _BASELINE_ENTRIES: Dict[str, Dict[str, Any]] = {
             },
         ),
     },
+    "nanbeige4.3-3b-qat-hawq": {
+        "display_name": "Nanbeige4.3-3B-QAT-HAWQ (Looped Dense 22Lx2 — Tier-3+ / 12 GB+ / LAN)",
+        "tier": "tier3_flagship_12gb_or_lan",
+        "tier_min": "tier3_flagship_12gb_or_lan",
+        "role": (
+            "Tier 3+ / 12 GB+ Flagship or LAN-Offload Looped Dense QAT-HAWQ Reference "
+            "(3,722.98 MiB published safetensors; NOT MoE; exceeds 800 MiB mobile cap; requires custom_code)"
+        ),
+        "filename": "model.safetensors",
+        "quant_format": "COMPRESSED-TENSORS-QAT-HAWQ-W4-W7-BF16VOCAB",
+        "size_bytes": 3_903_830_224,
+        "sha256": "e98d02a225e6603e83af02120cdf3f55be4f7764d460c05c91d4de135d08bb07",
+        "min_ram_mb": HWI1_TIER3_FLAGSHIP_12GB_MIN_RAM_MB,
+        "active_ram_target_mib": 3968.98,
+        "max_thermal_state": HWI1_TIER3_MAX_THERMAL_STATE,
+        "min_battery_pct_unplugged": HWI1_TIER3_MIN_BATTERY_UNPLUGGED,
+        "default_kv_precision": "gsq_q4_0",
+        "artifact_kind": ARTIFACT_KIND_LLM_SAFETENSORS,
+        "license_spdx": "cyankiwi-community-model-license-1.0",
+        "default_bundle": False,
+        "status": "verified_pinned",
+        "safety_audit_status": "pending_sovereign_refusal_audit",
+        "recommended_for_production": False,
+        "requires_custom_code": True,
+        "upstream_repo": "cyankiwi/Nanbeige4.3-3B-QAT-HAWQ",
+        "upstream_revision": "e1ccd49de7bdbdec59dd1e0e0eda17a542cca6a4",
+        "checksum_source": (
+            "pinned_upstream_hf_lfs:cyankiwi/Nanbeige4.3-3B-QAT-HAWQ@e1ccd49de7bdbdec59dd1e0e0eda17a542cca6a4"
+        ),
+        "safety_audit_notes": (
+            "Verified live HF metadata 2026-12-14: 3,903,830,224 B (3,722.98 MiB) looped dense transformer "
+            "(22L x num_loops=2, untied BF16 embed_tokens+lm_head = 1,947.00 MiB alone). Exceeds 800 MiB mobile cap; "
+            "requires trust_remote_code (configuration_nanbeige.py, modeling_nanbeige.py); community license "
+            "cyankiwi-community-model-license-1.0; upstream FP8 KV scheme overridden to DH2 4-bit KV on mobile."
+        ),
+        "compatible_device_groups": (
+            "dg4_ios_pro_tablet_m5",
+        ),
+        "download_url": (
+            "https://huggingface.co/cyankiwi/Nanbeige4.3-3B-QAT-HAWQ/resolve/"
+            "e1ccd49de7bdbdec59dd1e0e0eda17a542cca6a4/model.safetensors"
+        ),
+    },
+    "sovereign-moe-3b-a0.8b-qat-hawq-800mb": {
+        "display_name": "Sovereign MoE 3.0B-A0.8B QAT-HAWQ (<= 800 MiB Active RAM Target, Apache-2.0)",
+        "tier": "tier2_coder_qat_hawq_800mb",
+        "tier_min": "tier2_coder_qat_hawq_800mb",
+        "role": (
+            "Tier 2 Track B Replacement Slot (E=16 top-2 Sparse MoE, Q8_0 Routers, Q4-Q6 Attn+Shared, "
+            "Demand-Paged 7/16 Warm LRU IQ2_XS/IQ3_XXS Experts + 4-bit DH2 KV <= 784.99 MiB Active RAM)"
+        ),
+        "filename": "sovereign-moe-3b-a0_8b-qat-hawq-r8-a4_6-e2_3.gguf",
+        "quant_format": "SELFWARE-QAT-HAWQ-MOE-R8-A4_6-E2_3-LRU7",
+        "size_bytes": 1_211_813_888,
+        "sha256": None,
+        "min_ram_mb": HWI1_TIER2_LFM3_MIN_RAM_MB,
+        "active_ram_target_mib": 784.99,
+        "max_thermal_state": HWI1_TIER2_MAX_THERMAL_STATE,
+        "min_battery_pct_unplugged": HWI1_TIER2_MIN_BATTERY_UNPLUGGED,
+        "default_kv_precision": "gsq_q4_0",
+        "artifact_kind": ARTIFACT_KIND_LLM_GGUF,
+        "license_spdx": "apache-2.0",
+        "default_bundle": False,
+        "status": "qat_hawq_recipe_verified_pending_weights",
+        "safety_audit_status": "recipe_verified_pending_qat_weights",
+        "recommended_for_production": False,
+        "requires_custom_code": False,
+        "checksum_source": "qat_hawq_recipe_verified_pending_weights:scripts/qat_hawq_quantizer.py",
+        "safety_audit_notes": (
+            "Target <= 800 MiB active RAM Track B replacement for quarantined LFM3-1.7B-Base. "
+            "HAWQ recipe verified at 784.99 MiB active RAM (1,155.68 MiB flash GGUF) with zero custom_code "
+            "and Apache-2.0 license; awaiting QAT STE + 6,600-row refusal/HTML + 6,000-row Lean 4 CEGAR DPO "
+            "weights training and SHA-256 pinning (AGENTS.md Rule 3)."
+        ),
+        "compatible_device_groups": (
+            "dg1_iphone_pro_metal",
+            "dg2_ios_mid_iphone",
+            "dg3_ios_flagship_sme2",
+            "dg4_ios_pro_tablet_m5",
+            "dg6_android_legacy_nongms",
+            "dg7_android_flagship_vulkan",
+            "dg8_android_adreno840_guard",
+            "dg9_android_seeker_hsm",
+            "dg10_android_mediatek_dimensity",
+        ),
+        "download_url": None,
+    },
 }
 
 # Pinned default-bundle vision segmentation entry (`docs/mobile/MIRAGE_UI_SEGMENTATION_DEFAULT_PACKAGE_SPEC.md`)
@@ -963,8 +1166,11 @@ _BASELINE_VISION_ENTRIES: Dict[str, Dict[str, Any]] = {
 CANONICAL_MODEL_ORDER: Tuple[str, ...] = (
     "functiongemma-270m-v4.9-sovereign",
     "functiongemma-270m-v5.0-master",
+    "functiongemma-270m-v5.1-promoted",
     "lfm3-1.7b-gsq-iq4_xs_rco",
     "medgemma-2-e4b-local",
+    "nanbeige4.3-3b-qat-hawq",
+    "sovereign-moe-3b-a0.8b-qat-hawq-800mb",
 )
 
 CANONICAL_VISION_MODEL_ORDER: Tuple[str, ...] = (
@@ -973,7 +1179,7 @@ CANONICAL_VISION_MODEL_ORDER: Tuple[str, ...] = (
 
 CANONICAL_ALL_MODEL_ORDER: Tuple[str, ...] = CANONICAL_MODEL_ORDER + CANONICAL_VISION_MODEL_ORDER
 
-# Optional Style-Pack LoRA adapters (`AGENTS.md` Rule 3: honestly training_ready_pending_gpu until trained & SHA-256 pinned)
+# Optional Style-Pack LoRA adapters (trained on Apple Silicon Metal GPU in RSI Round 7, SHA-256 verified_pinned)
 _CANONICAL_STYLE_PACK_LORA_ADAPTERS: Tuple[StylePackLoraAdapter, ...] = (
     StylePackLoraAdapter(
         adapter_id="lora-style-editorial",
@@ -987,10 +1193,12 @@ _CANONICAL_STYLE_PACK_LORA_ADAPTERS: Tuple[StylePackLoraAdapter, ...] = (
         base_catalog_model_id=STYLE_PACK_LORA_BASE_CATALOG_MODEL_ID,
         requires_safety_anchor=True,
         max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
-        estimated_size_mb=5.2,
+        estimated_size_mb=3.82,
         lora_rank=8,
-        status="training_ready_pending_gpu",
-        filename="lora-style-editorial-fg270m-v5-r8.gguf",
+        status="verified_pinned",
+        sha256="da4b6ad048b100e1ed39b60f3e3f41f61b788fb32697b0c3235090452d9a849f",
+        size_bytes=3_823_649,
+        filename="lora-style-editorial-fg270m-v5-r8.safetensors",
     ),
     StylePackLoraAdapter(
         adapter_id="lora-style-tactile-industrial",
@@ -1004,10 +1212,12 @@ _CANONICAL_STYLE_PACK_LORA_ADAPTERS: Tuple[StylePackLoraAdapter, ...] = (
         base_catalog_model_id=STYLE_PACK_LORA_BASE_CATALOG_MODEL_ID,
         requires_safety_anchor=True,
         max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
-        estimated_size_mb=5.4,
+        estimated_size_mb=3.82,
         lora_rank=8,
-        status="training_ready_pending_gpu",
-        filename="lora-style-tactile-industrial-fg270m-v5-r8.gguf",
+        status="verified_pinned",
+        sha256="28740efd59eac278324202d9bcc8eba3e6fadc406b1533ca30950a8da60af861",
+        size_bytes=3_823_649,
+        filename="lora-style-tactile-industrial-fg270m-v5-r8.safetensors",
     ),
     StylePackLoraAdapter(
         adapter_id="lora-style-bento-play",
@@ -1021,10 +1231,12 @@ _CANONICAL_STYLE_PACK_LORA_ADAPTERS: Tuple[StylePackLoraAdapter, ...] = (
         base_catalog_model_id=STYLE_PACK_LORA_BASE_CATALOG_MODEL_ID,
         requires_safety_anchor=True,
         max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
-        estimated_size_mb=5.6,
+        estimated_size_mb=3.82,
         lora_rank=8,
-        status="training_ready_pending_gpu",
-        filename="lora-style-bento-play-fg270m-v5-r8.gguf",
+        status="verified_pinned",
+        sha256="8419369ba2079987d518a71354fc66ef329d7b3e9a583e23327c27b22ddc35a7",
+        size_bytes=3_823_649,
+        filename="lora-style-bento-play-fg270m-v5-r8.safetensors",
     ),
     StylePackLoraAdapter(
         adapter_id="lora-style-a11y-sunlight",
@@ -1038,10 +1250,12 @@ _CANONICAL_STYLE_PACK_LORA_ADAPTERS: Tuple[StylePackLoraAdapter, ...] = (
         base_catalog_model_id=STYLE_PACK_LORA_BASE_CATALOG_MODEL_ID,
         requires_safety_anchor=True,
         max_size_mb=STYLE_PACK_LORA_MAX_SIZE_MB,
-        estimated_size_mb=4.8,
+        estimated_size_mb=3.82,
         lora_rank=8,
-        status="training_ready_pending_gpu",
-        filename="lora-style-a11y-sunlight-fg270m-v5-r8.gguf",
+        status="verified_pinned",
+        sha256="e5431387bb29d38cb8ca7b69d946b3189540136900f94291b6b98d2d4818d510",
+        size_bytes=3_823_649,
+        filename="lora-style-a11y-sunlight-fg270m-v5-r8.safetensors",
     ),
 )
 
@@ -1255,8 +1469,9 @@ def load_verified_catalog(
         filename = str(spec["filename"])
         quant_format = str(spec["quant_format"])
         size_bytes = int(spec["size_bytes"])
-        sha256 = str(spec["sha256"])
-        checksum_source = "pinned_catalog_entry"
+        raw_sha = spec.get("sha256")
+        sha256: Optional[str] = str(raw_sha) if raw_sha is not None else None
+        checksum_source = str(spec.get("checksum_source") or "pinned_catalog_entry")
         alt_variants: List[ModelVariant] = []
 
         summary_filename = spec.get("summary_filename")
@@ -1350,11 +1565,21 @@ def load_verified_catalog(
                 requires_wifi_consent=True,
                 non_diagnostic_disclaimer=spec.get("non_diagnostic_disclaimer"),
                 alternate_variants=tuple(alt_variants),
-                artifact_kind=ARTIFACT_KIND_LLM_GGUF,
+                artifact_kind=str(spec.get("artifact_kind", ARTIFACT_KIND_LLM_GGUF)),
                 license_spdx=str(spec.get("license_spdx", "gemma-terms")),
                 default_bundle=bool(spec.get("default_bundle", False)),
                 compatible_device_groups=tuple(spec.get("compatible_device_groups", ())),
-                status="verified_pinned",
+                status=str(spec.get("status", "verified_pinned")),
+                upstream_repo=spec.get("upstream_repo"),
+                upstream_revision=spec.get("upstream_revision"),
+                safety_audit_status=str(
+                    spec.get("safety_audit_status", "passed_sovereign_safety_gate")
+                ),
+                recommended_for_production=bool(spec.get("recommended_for_production", True)),
+                requires_custom_code=bool(spec.get("requires_custom_code", False)),
+                tier_min=spec.get("tier_min"),
+                active_ram_target_mib=spec.get("active_ram_target_mib"),
+                safety_audit_notes=spec.get("safety_audit_notes"),
             )
         )
 
@@ -1654,7 +1879,7 @@ def select_hwi1_kv_precision(
         if not enforce_mobile_dh2_floor and os_kind == "desktop" and avail_ram_mb >= 8192:
             return "q8_0"
         return "gsq_q4_0"
-    if tier == "tier2_coder_lfm3_gsq":
+    if tier in ("tier2_coder_lfm3_gsq", "tier2_coder_qat_hawq_800mb"):
         if is_hwi1_lfm3_under_pressure(
             avail_ram_mb=avail_ram_mb,
             os_kind=os_kind,
@@ -1667,7 +1892,7 @@ def select_hwi1_kv_precision(
         if avail_ram_mb >= 5600 and thermal_state == 0:
             return "rotated_q4_0"
         return "gsq_q4_0"
-    if tier == "tier3_vision_sidecar":
+    if tier in ("tier3_vision_sidecar", "tier3_flagship_12gb_or_lan"):
         if (
             not enforce_mobile_dh2_floor
             and os_kind == "desktop"
@@ -1735,8 +1960,8 @@ def evaluate_model_preflight(
     # 1. Strict Lean DH2 4-bit KV floor check (fail-closed, even when evaluating vision encoders!)
     if hw.requested_kv_precision is not None:
         validated_req = validate_dh2_kv_precision(hw.requested_kv_precision)
-        kv = model.default_kv_precision if model.artifact_kind != ARTIFACT_KIND_LLM_GGUF else validated_req
-    elif model.artifact_kind != ARTIFACT_KIND_LLM_GGUF:
+        kv = model.default_kv_precision if model.artifact_kind not in LLM_ARTIFACT_KINDS else validated_req
+    elif model.artifact_kind not in LLM_ARTIFACT_KINDS:
         kv = validate_artifact_kv_precision(model.default_kv_precision, model.artifact_kind)
     else:
         kv = select_hwi1_kv_precision(
@@ -1750,6 +1975,14 @@ def evaluate_model_preflight(
             enforce_mobile_dh2_floor=True,
         )
         validate_dh2_kv_precision(kv)
+
+    # 1b. Honest safety quarantine & pending-weights gate (AGENTS.md Rule 3)
+    if model.safety_audit_status == "quarantined_unaligned_base_failed_p5_exfil":
+        reasons.append("safety_quarantined:quarantined_unaligned_base_failed_p5_exfil")
+    if model.status in ("qat_hawq_recipe_verified_pending_weights", "training_ready_pending_gpu"):
+        reasons.append(f"pending_weights:{model.status}")
+    if model.requires_custom_code:
+        reasons.append("requires_custom_code_trust_remote_code_blocked_by_default")
 
     # 2. Lean HWI1 RAM check
     if hw.ram_mb < HWI1_TIER1_MIN_RAM_MB:
@@ -1854,23 +2087,39 @@ def recommend_models(
     )
 
     evaluations = [evaluate_model_preflight(m, hw) for m in models]
+    by_id = {m.model_id: m for m in models}
     eligible_ids = [ev.model_id for ev in evaluations if ev.eligible]
+    quarantined_ids = [
+        m.model_id
+        for m in models
+        if m.safety_audit_status == "quarantined_unaligned_base_failed_p5_exfil"
+    ]
+    pending_weights_ids = [
+        m.model_id
+        for m in models
+        if m.status in ("qat_hawq_recipe_verified_pending_weights", "training_ready_pending_gpu")
+    ]
 
-    # Pick recommended cohort: latest certified Tier 1 router (v5.0-master preferred over v4.9),
-    # default vision segmenter if present in evaluated catalog, plus highest eligible Tier 2 and Tier 3.
+    # Pick recommended cohort: strictly production-cleared models only (NEVER recommend quarantined
+    # unaligned base checkpoints, pending-weights slots, or unverified custom_code models!).
+    prod_eligible = {
+        mid for mid in eligible_ids if mid in by_id and by_id[mid].load_permitted_for_production
+    }
     recommended: List[str] = []
-    if "functiongemma-270m-v5.0-master" in eligible_ids:
+    if "functiongemma-270m-v5.0-master" in prod_eligible:
         recommended.append("functiongemma-270m-v5.0-master")
-    elif "functiongemma-270m-v4.9-sovereign" in eligible_ids:
+    elif "functiongemma-270m-v4.9-sovereign" in prod_eligible:
         recommended.append("functiongemma-270m-v4.9-sovereign")
-    if MIRAGE_UI_MODEL_ID in eligible_ids:
+    if MIRAGE_UI_MODEL_ID in prod_eligible:
         recommended.append(MIRAGE_UI_MODEL_ID)
-    if "lfm3-1.7b-gsq-iq4_xs_rco" in eligible_ids:
+    if "sovereign-moe-3b-a0.8b-qat-hawq-800mb" in prod_eligible:
+        recommended.append("sovereign-moe-3b-a0.8b-qat-hawq-800mb")
+    elif "lfm3-1.7b-gsq-iq4_xs_rco" in prod_eligible:
         recommended.append("lfm3-1.7b-gsq-iq4_xs_rco")
-    if "medgemma-2-e4b-local" in eligible_ids:
+    if "medgemma-2-e4b-local" in prod_eligible:
         recommended.append("medgemma-2-e4b-local")
 
-    # Separately evaluate default-bundle vision eligibility without disturbing legacy 4-LLM cohort lists.
+    # Separately evaluate default-bundle vision eligibility without disturbing legacy LLM cohort lists.
     vision_evals = [evaluate_model_preflight(vm, hw) for vm in load_verified_vision_models()]
     eligible_default_vision_ids = [ev.model_id for ev in vision_evals if ev.eligible]
 
@@ -1892,6 +2141,8 @@ def recommend_models(
         "dh2_forbids_q8_f16_f32": True,
         "recommended_model_ids": recommended,
         "eligible_model_ids": eligible_ids,
+        "quarantined_model_ids": quarantined_ids,
+        "pending_weights_model_ids": pending_weights_ids,
         "eligible_default_vision_model_ids": eligible_default_vision_ids,
         "evaluations": [ev.to_dict() for ev in evaluations],
     }
@@ -1998,6 +2249,27 @@ def evaluate_download_consent(
             allowed=False,
             decision_code=f"blocked:unsupported_transport:{transport or 'empty'}",
             reason=f"Unsupported network transport '{transport}'; only Wi-Fi/Ethernet or explicit cellular override allowed.",
+            ambient_egress_bytes=0,
+        )
+
+    if model.safety_audit_status == "quarantined_unaligned_base_failed_p5_exfil":
+        return ConsentDecision(
+            allowed=False,
+            decision_code="blocked:safety_quarantined_model",
+            reason=(
+                f"Model '{model.model_id}' is safety-quarantined "
+                f"({model.safety_audit_status}); production downloads are blocked fail-closed (0 B egress)."
+            ),
+            ambient_egress_bytes=0,
+        )
+
+    if model.status in ("qat_hawq_recipe_verified_pending_weights", "training_ready_pending_gpu") or model.sha256 is None:
+        return ConsentDecision(
+            allowed=False,
+            decision_code="blocked:pending_weights_no_pinned_artifact",
+            reason=(
+                f"Model '{model.model_id}' has status='{model.status}' and no pinned weights yet (0 B egress)."
+            ),
             ambient_egress_bytes=0,
         )
 
@@ -2392,7 +2664,7 @@ class ResumableModelInstaller:
         final_path = self._final_path(model)
 
         # 0. If already present on disk, verify SHA-256 locally with 0 B egress!
-        if final_path.exists() or final_path.is_symlink():
+        if (final_path.exists() or final_path.is_symlink()) and model.sha256 is not None:
             ver = verify_file_sha256(
                 final_path,
                 model.sha256,
@@ -2722,15 +2994,17 @@ def format_catalog_table(models: Sequence[CatalogModel]) -> str:
     lines = [
         f"Selfware Verified On-Demand Sovereign Model Catalog ({len(models)} models, ambient_egress_bytes=0)",
         "",
-        "| Model ID | Kind | Tier | Quant | Size (B / MiB) | Min RAM | Disk Req | KV Precision | SHA-256 (16) | Source |",
+        "| Model ID | Kind | Tier | Safety / Prod | Size (B / MiB) | Min RAM | Disk Req | KV Precision | SHA-256 (16) | Source |",
         "| --- | --- | --- | --- | ---: | ---: | ---: | --- | --- | --- |",
     ]
     for m in models:
+        sha_disp = f"`{m.sha256[:16]}...`" if m.sha256 else "`pending_weights`"
+        safety_disp = f"`{m.safety_audit_status}` (`prod={'yes' if m.recommended_for_production else 'NO'}`)"
         lines.append(
-            f"| `{m.model_id}` | `{m.artifact_kind}` | `{m.tier}` | `{m.quant_format}` | "
+            f"| `{m.model_id}` | `{m.artifact_kind}` | `{m.tier}` | {safety_disp} | "
             f"`{m.size_bytes:,}` ({m.size_mib:.2f} MiB) | {m.min_ram_mb} MiB | "
             f"{m.disk_required_mb} MiB | `{m.default_kv_precision}` | "
-            f"`{m.sha256[:16]}...` | `{m.checksum_source}` |"
+            f"{sha_disp} | `{m.checksum_source}` |"
         )
     return "\n".join(lines)
 

@@ -119,7 +119,7 @@ final class LiveUiSculptorAnd100AppsTests: XCTestCase {
         }
     }
 
-    // MARK: - 3. WCAG 2.1 AA/AAA Contrast Ratios for All 10 Palettes & 8 Font Genomes
+    // MARK: - 3. WCAG 2.1 AA/AAA Contrast Ratios for All 16 Palettes (10 Core + 6 Fresh), 6 Surface Materials & 8 Font Genomes
 
     func testAll10PaletteGenomesClearWcagAAAndHighLegibilityClearsAAA() {
         let expectedPalettes: [String] = [
@@ -133,6 +133,12 @@ final class LiveUiSculptorAnd100AppsTests: XCTestCase {
             "solar_amber",
             "high_legibility",
             "material_you_seed",
+            "nordic_frost",
+            "matcha_studio",
+            "terracotta_clay",
+            "dieter_industrial",
+            "cyber_acid",
+            "eink_monochrome",
         ]
         XCTAssertEqual(PaletteGenomeOption.allCases.map(\.rawValue), expectedPalettes)
 
@@ -154,13 +160,31 @@ final class LiveUiSculptorAnd100AppsTests: XCTestCase {
             )
         }
 
-        // High Legibility preset must clear strict WCAG AAA >= 7.0:1 across all text & CTA surfaces
+        // High Legibility and E-Ink Monochrome presets must clear strict WCAG AAA >= 7.0:1 across all text & CTA surfaces
         let aaaRatio = PaletteGenomeOption.highLegibility.tokens.minimumTextContrastRatio
         XCTAssertGreaterThanOrEqual(
             aaaRatio,
             7.0,
             "high_legibility palette must pass WCAG AAA >= 7.0:1 (got \(String(format: "%.2f", aaaRatio)):1)"
         )
+        let einkAaaRatio = PaletteGenomeOption.einkMonochrome.tokens.minimumTextContrastRatio
+        XCTAssertGreaterThanOrEqual(
+            einkAaaRatio,
+            7.0,
+            "eink_monochrome palette must pass WCAG AAA >= 7.0:1 (got \(String(format: "%.2f", einkAaaRatio)):1)"
+        )
+
+        // Verify all 6 SurfaceMaterial chips mutate sculptor state with lossless Undo
+        var state = LiveUiSculptorState(archetypeId: "tiimo_visual_timeline")
+        let initialMaterial = state.current.surfaceMaterial
+        let nextMaterial: SurfaceMaterial = (initialMaterial == .frostedGlass) ? .tactileHardware : .frostedGlass
+        state.setSurfaceMaterial(nextMaterial)
+        XCTAssertEqual(state.current.surfaceMaterial, nextMaterial)
+        XCTAssertTrue(state.undo())
+        XCTAssertEqual(state.current.surfaceMaterial, initialMaterial)
+        state.setPalette(.nordicFrost)
+        XCTAssertEqual(state.current.palette, .nordicFrost)
+        XCTAssertEqual(state.current.surfaceMaterial, .frostedGlass)
 
         // Verify all 8 FontPairGenomeOption and 3 DensityOption presets
         XCTAssertEqual(

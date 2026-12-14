@@ -2972,9 +2972,11 @@ public struct SubstrateRootView: View {
             ScrollView {
                 appSwitcherListContent
             }
+            .accessibilityIdentifier("app_switcher_scroll_view")
         }
         .background(SelfwarePalette.canvas.ignoresSafeArea())
         .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 
     /// Public non-scrolled App Switcher row list enabling direct `ImageRenderer` pixel contrast tests across platforms.

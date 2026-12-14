@@ -480,7 +480,7 @@ public struct PaletteGenomeTokens: Equatable, Hashable, Sendable {
     }
 }
 
-/// Canonical v4.7 10 palette genome presets.
+/// Canonical 16 palette genome presets (10 core v4.7 studio palettes + 6 fresh v0.9.17 styles).
 public enum PaletteGenomeOption: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case midnightEmerald = "midnight_emerald"
     case warmPaper = "warm_paper"
@@ -492,8 +492,22 @@ public enum PaletteGenomeOption: String, CaseIterable, Codable, Identifiable, Ha
     case solarAmber = "solar_amber"
     case highLegibility = "high_legibility"
     case materialYouSeed = "material_you_seed"
+    case nordicFrost = "nordic_frost"
+    case matchaStudio = "matcha_studio"
+    case terracottaClay = "terracotta_clay"
+    case dieterIndustrial = "dieter_industrial"
+    case cyberAcid = "cyber_acid"
+    case einkMonochrome = "eink_monochrome"
 
     public var id: String { rawValue }
+
+    public var freshPreset: PalettePreset {
+        PalettePreset(rawValue: rawValue) ?? .midnightEmerald
+    }
+
+    public var recommendedMaterial: SurfaceMaterial {
+        freshPreset.recommendedMaterial
+    }
 
     public var displayName: String {
         switch self {
@@ -507,6 +521,12 @@ public enum PaletteGenomeOption: String, CaseIterable, Codable, Identifiable, Ha
         case .solarAmber: return "Solar Amber"
         case .highLegibility: return "AAA Crisp"
         case .materialYouSeed: return "Tonal Seed"
+        case .nordicFrost: return "Nordic Frost"
+        case .matchaStudio: return "Matcha Studio"
+        case .terracottaClay: return "Terracotta"
+        case .dieterIndustrial: return "Dieter Indus."
+        case .cyberAcid: return "Cyber Acid"
+        case .einkMonochrome: return "E-Ink Mono"
         }
     }
 
@@ -582,16 +602,26 @@ public enum PaletteGenomeOption: String, CaseIterable, Codable, Identifiable, Ha
                 accent: "#0E7490", accentInk: "#155E75", onAccent: "#FFFFFF", focusRing: "#0E7490",
                 isDark: false
             )
+        case .nordicFrost, .matchaStudio, .terracottaClay, .dieterIndustrial, .cyberAcid, .einkMonochrome:
+            let ft = freshPreset.defaultTokens
+            return PaletteGenomeTokens(
+                canvas: ft.canvasHex, panel: ft.panelHex, panelAlt: ft.panelAltHex, hairline: ft.hairlineHex,
+                textPrimary: ft.textPrimaryHex, textSecondary: ft.textSecondaryHex,
+                accent: ft.accentHex, accentInk: ft.accentInkHex, onAccent: ft.onAccentHex, focusRing: ft.focusRingHex,
+                isDark: ft.isDarkSurface
+            )
         }
     }
 
     /// Deterministic warmer palette step for the 1-tap "Warmer" tuner button.
     public var warmerNeighbor: PaletteGenomeOption {
         switch self {
-        case .oledFocus, .midnightEmerald: return .solarAmber
-        case .tactilePlay, .calmTimeline, .swissFinance, .materialYouSeed, .brutalistInk, .highLegibility:
+        case .oledFocus, .midnightEmerald, .cyberAcid: return .solarAmber
+        case .nordicFrost, .matchaStudio, .dieterIndustrial, .einkMonochrome,
+             .tactilePlay, .calmTimeline, .swissFinance, .materialYouSeed, .brutalistInk, .highLegibility:
             return .warmPaper
-        case .warmPaper: return .solarAmber
+        case .warmPaper: return .terracottaClay
+        case .terracottaClay: return .solarAmber
         case .solarAmber: return .warmPaper
         }
     }
@@ -599,14 +629,15 @@ public enum PaletteGenomeOption: String, CaseIterable, Codable, Identifiable, Ha
     /// Deterministic cooler palette step for the 1-tap "Cooler" tuner button.
     public var coolerNeighbor: PaletteGenomeOption {
         switch self {
-        case .solarAmber: return .oledFocus
-        case .warmPaper: return .swissFinance
-        case .brutalistInk, .highLegibility: return .tactilePlay
+        case .solarAmber, .terracottaClay: return .oledFocus
+        case .warmPaper, .matchaStudio: return .swissFinance
+        case .brutalistInk, .highLegibility, .dieterIndustrial, .einkMonochrome: return .tactilePlay
         case .tactilePlay: return .materialYouSeed
-        case .materialYouSeed: return .swissFinance
+        case .materialYouSeed: return .nordicFrost
+        case .nordicFrost: return .swissFinance
         case .swissFinance: return .calmTimeline
         case .calmTimeline: return .midnightEmerald
-        case .midnightEmerald: return .oledFocus
+        case .midnightEmerald, .cyberAcid: return .oledFocus
         case .oledFocus: return .midnightEmerald
         }
     }
@@ -1215,6 +1246,7 @@ public struct StudioSculptSnapshot: Equatable, Hashable, Sendable {
     public let archetypeId: String
     public let selectedSlot: SemanticObjectSlot
     public let palette: PaletteGenomeOption
+    public let surfaceMaterial: SurfaceMaterial
     public let fontPair: FontPairGenomeOption
     public let density: DensityOption
     public let highContrastAaa: Bool
@@ -1231,6 +1263,7 @@ public struct StudioSculptSnapshot: Equatable, Hashable, Sendable {
         archetypeId: String,
         selectedSlot: SemanticObjectSlot,
         palette: PaletteGenomeOption,
+        surfaceMaterial: SurfaceMaterial? = nil,
         fontPair: FontPairGenomeOption,
         density: DensityOption,
         highContrastAaa: Bool,
@@ -1244,6 +1277,7 @@ public struct StudioSculptSnapshot: Equatable, Hashable, Sendable {
         self.archetypeId = archetypeId
         self.selectedSlot = selectedSlot
         self.palette = palette
+        self.surfaceMaterial = surfaceMaterial ?? palette.recommendedMaterial
         self.fontPair = fontPair
         self.density = density
         self.highContrastAaa = highContrastAaa
@@ -1365,6 +1399,7 @@ public struct LiveUiSculptorState: Equatable, Sendable {
             archetypeId: current.archetypeId,
             selectedSlot: slot,
             palette: current.palette,
+            surfaceMaterial: current.surfaceMaterial,
             fontPair: current.fontPair,
             density: current.density,
             highContrastAaa: current.highContrastAaa,
@@ -1455,6 +1490,7 @@ public struct LiveUiSculptorState: Equatable, Sendable {
             archetypeId: current.archetypeId,
             selectedSlot: current.selectedSlot,
             palette: current.palette,
+            surfaceMaterial: current.surfaceMaterial,
             fontPair: nextAaa ? .highLegibility : current.fontPair,
             density: nextAaa ? .relaxedA11y : current.density,
             highContrastAaa: nextAaa,
@@ -1473,6 +1509,7 @@ public struct LiveUiSculptorState: Equatable, Sendable {
             archetypeId: current.archetypeId,
             selectedSlot: current.selectedSlot,
             palette: current.palette,
+            surfaceMaterial: current.surfaceMaterial,
             fontPair: fontPair,
             density: current.density,
             highContrastAaa: current.highContrastAaa,
@@ -1484,6 +1521,25 @@ public struct LiveUiSculptorState: Equatable, Sendable {
         ))
     }
 
+    public mutating func setSurfaceMaterial(_ material: SurfaceMaterial) {
+        guard material != current.surfaceMaterial else { return }
+        commit(StudioSculptSnapshot(
+            version: current.version + 1,
+            archetypeId: current.archetypeId,
+            selectedSlot: current.selectedSlot,
+            palette: current.palette,
+            surfaceMaterial: material,
+            fontPair: current.fontPair,
+            density: current.density,
+            highContrastAaa: current.highContrastAaa,
+            addedObjects: current.addedObjects,
+            boundFeatures: current.boundFeatures,
+            exportReceiptLabel: current.exportReceiptLabel,
+            appliedSuggestionKeys: current.appliedSuggestionKeys,
+            lastActionSummary: "Surface -> \(material.displayName)"
+        ))
+    }
+
     public mutating func setDensity(_ density: DensityOption) {
         guard density != current.density else { return }
         commit(StudioSculptSnapshot(
@@ -1491,6 +1547,7 @@ public struct LiveUiSculptorState: Equatable, Sendable {
             archetypeId: current.archetypeId,
             selectedSlot: current.selectedSlot,
             palette: current.palette,
+            surfaceMaterial: current.surfaceMaterial,
             fontPair: current.fontPair,
             density: density,
             highContrastAaa: current.highContrastAaa,
@@ -1971,6 +2028,13 @@ public struct LiveUiSculptorCanvasView: View {
                     .accessibilityIdentifier("sculptor_egress_badge")
                 HonestStatusBadge(state.deviceDisplayName.uppercased(), level: .info)
                     .accessibilityIdentifier("sculptor_device_identity_badge")
+                DeviceSiliconMotionBadgeView(
+                    hardwareTier: state.deviceTier,
+                    deviceLabel: state.deviceDisplayName,
+                    accentColor: tokens.accentInkHex.swiftUIColor,
+                    panelColor: tokens.panelHex.swiftUIColor,
+                    textColor: tokens.textPrimaryHex.swiftUIColor
+                )
                 if state.current.highContrastAaa {
                     HonestStatusBadge("WCAG AAA >= 7:1", level: .verified)
                         .accessibilityIdentifier("sculptor_aaa_badge")
@@ -1988,9 +2052,15 @@ public struct LiveUiSculptorCanvasView: View {
     }
 
     private var headerTitleGroup: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(activeArchetype.displayName)
-                .font(state.current.fontPair.headingFont())
+        HStack(alignment: .center, spacing: 10) {
+            FoxWaxSealStampView(
+                state: state.current.exportReceiptLabel != nil ? .sealedVerified : .idleBreathing,
+                palette: state.current.highContrastAaa ? .obsidianAaa : .crimsonClassic,
+                size: 46
+            )
+            VStack(alignment: .leading, spacing: 2) {
+                Text(activeArchetype.displayName)
+                    .font(state.current.fontPair.headingFont())
                 .foregroundStyle(tokens.textPrimaryHex.swiftUIColor)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("sculptor_archetype_title")
@@ -2000,6 +2070,7 @@ public struct LiveUiSculptorCanvasView: View {
                 .foregroundStyle(tokens.textSecondaryHex.swiftUIColor)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("sculptor_archetype_subtitle")
+            }
         }
     }
 
@@ -2475,8 +2546,8 @@ public struct LiveUiSculptorCanvasView: View {
                 }
             }
 
-            // Palette Genome Pills (all 10 presets)
-            Text("PALETTE GENOME")
+            // Palette Genome Pills (all 16 presets: 10 core + 6 fresh v0.9.17)
+            Text("PALETTE GENOME (16)")
                 .font(.caption2.monospaced().weight(.bold))
                 .foregroundStyle(tokens.textSecondaryHex.swiftUIColor)
 
@@ -2525,6 +2596,53 @@ public struct LiveUiSculptorCanvasView: View {
                     .buttonStyle(.plain)
                     .reportHigTouchTarget(id: "sculptor_palette_\(option.rawValue)")
                     .accessibilityIdentifier("sculptor_palette_\(option.rawValue)")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+
+            // Surface Material Chips (all 6 canonical Fresh Styles materials)
+            Text("SURFACE MATERIAL (6)")
+                .font(.caption2.monospaced().weight(.bold))
+                .foregroundStyle(tokens.textSecondaryHex.swiftUIColor)
+
+            V44PillFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                ForEach(SurfaceMaterial.allCases) { materialOption in
+                    let isSelected = state.current.surfaceMaterial == materialOption
+                    Button {
+                        performTapHaptic()
+                        withStudioAnimation {
+                            state.setSurfaceMaterial(materialOption)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: materialOption.sfSymbol)
+                                .font(.caption2.weight(.semibold))
+                                .accessibilityHidden(true)
+                            Text(materialOption.displayName)
+                                .font(.caption.weight(.semibold))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .foregroundStyle(
+                            isSelected ? tokens.onAccentHex.swiftUIColor : tokens.textPrimaryHex.swiftUIColor
+                        )
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(
+                            isSelected ? tokens.accentHex.swiftUIColor : tokens.panelHex.swiftUIColor
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(
+                                    isSelected ? tokens.focusRingHex.swiftUIColor : tokens.hairlineHex.swiftUIColor,
+                                    lineWidth: isSelected ? 2 : 1
+                                )
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .reportHigTouchTarget(id: "sculptor_material_\(materialOption.rawValue)")
+                    .accessibilityIdentifier("sculptor_material_\(materialOption.rawValue)")
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }

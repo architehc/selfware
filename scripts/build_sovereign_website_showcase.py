@@ -30,6 +30,12 @@ import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+_SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import build_fox_wax_seal_animations_showcase as fox_seal_mod  # noqa: E402
+
 SCHEMA_VERSION = "selfware-sovereign-website-showcase/2.0"
 
 DEFAULT_BRAIN_DIR = pathlib.Path(
@@ -1269,7 +1275,7 @@ def _render_synergies_html(synergies: Sequence[Dict[str, Any]]) -> str:
             f'<article class="synergy-card" data-tags="{_esc(" ".join(tags))}">'
             f'<div class="syn-head">'
             f'<span class="syn-num">#{_esc(syn.get("number"))}</span>'
-            f'<h4>{_esc(syn.get("title"))}</h4>'
+            f'<h3>{_esc(syn.get("title"))}</h3>'
             f"</div>"
             f'<div class="chip-row">{comp_chips}</div>'
             f'<p class="syn-magic">{_esc(syn.get("magic"))}</p>'
@@ -1313,7 +1319,7 @@ def _render_lean_models_html(catalog: Dict[str, Any]) -> str:
             f'{esc_pill}</div>'
             f'<span class="mono bold">{th} theorems</span>'
             f"</div>"
-            f'<h4>{_esc(num_prefix + str(m.get("display_name") or ""))}</h4>'
+            f'<h3>{_esc(num_prefix + str(m.get("display_name") or ""))}</h3>'
             f'<div class="mono small muted">{_esc(m.get("lean_file"))}</div>'
             f'<div class="micro-bar lean-bar"><span style="width:{bar_pct:.1f}%"></span></div>'
             f'<div class="lean-meta small">'
@@ -1533,7 +1539,7 @@ def build_showcase_html(
     # Composition laws HTML
     laws_html = "".join(
         f'<div class="law-card">'
-        f'<h4>{_esc(law["title"])}</h4>'
+        f'<h3>{_esc(law["title"])}</h3>'
         f'<p class="small muted">{_esc(law["description"])}</p>'
         f"</div>"
         for law in syn_arch.get("composition_laws") or []
@@ -2028,6 +2034,31 @@ tbody tr:hover {{ background: rgba(56, 189, 248, 0.05); }}
   border-radius: 9px;
   padding: 10px 12px;
 }}
+.hero-brand-row {{
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}}
+.hero-fox-seal {{
+  background: transparent;
+  border: 0;
+  padding: 2px;
+  border-radius: 999px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 180ms cubic-bezier(.22,1.4,.36,1);
+}}
+.hero-fox-seal:active {{ transform: scale(0.90); }}
+.hero-fox-seal .wax-gleam-orbit {{ transform-origin: 50% 50%; animation: swSealSpin 3.6s linear infinite; }}
+.hero-fox-seal .wax-halo {{ transform-origin: 50% 50%; animation: swSealPulse 2.8s ease-in-out infinite; }}
+.hero-fox-seal .fox-head-group {{ transform-origin: 50% 50%; animation: swSealBreath 3.6s ease-in-out infinite; }}
+@keyframes swSealSpin {{ from {{ transform: rotate(0deg); }} to {{ transform: rotate(360deg); }} }}
+@keyframes swSealPulse {{ 0%, 100% {{ transform: scale(0.94); opacity: 0.60; }} 50% {{ transform: scale(1.03); opacity: 0.92; }} }}
+@keyframes swSealBreath {{ 0%, 100% {{ transform: translateY(0); }} 50% {{ transform: translateY(-1.4px); }} }}
+@media (prefers-reduced-motion: reduce) {{
+  .hero-fox-seal .wax-gleam-orbit, .hero-fox-seal .wax-halo, .hero-fox-seal .fox-head-group {{ animation: none !important; }}
+}}
 
 /* HWI1 Device Calculator */
 .calc-grid {{
@@ -2279,7 +2310,10 @@ footer {{
       <span class="pill pill-info">{_esc(lean["repo_wide_lean_files_count"])} Core Lean 4 Models · {_esc(lean["repo_wide_proof_escape_hatches"])} Escape Hatches</span>
       <span class="pill pill-muted">Receipt Timestamp: {_esc(payload["matrix_generated_at_utc"] or "local")}</span>
     </div>
-    <h1>Measured, Mathematically Verified Sovereign Mobile AI</h1>
+    <div class="hero-brand-row">
+      <button type="button" class="hero-fox-seal" aria-label="Selfware animated Fox Wax Seal — 0 B cloud egress verified">{fox_seal_mod.build_animated_fox_svg(fox_seal_mod.WAX_PALETTES[0], size_px=74, svg_id="hero-fox-seal")}</button>
+      <h1>Measured, Mathematically Verified Sovereign Mobile AI</h1>
+    </div>
     <p class="hero-sub">
       Every figure on this single-file, zero-tracker page is compiled directly from real physical device E2E receipts,
       sealed holdout benchmarks, 9-gate dataset audits, live Rust UI oracle stress sweeps, and Core Lean 4 formal proofs.

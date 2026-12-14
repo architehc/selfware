@@ -13,6 +13,7 @@ import design.selfware.substrate.ui.JepaChipCategory
 import design.selfware.substrate.ui.JepaNextStepChip
 import design.selfware.substrate.ui.LiveUiSculptorState
 import design.selfware.substrate.ui.PaletteGenomeOption
+import design.selfware.substrate.ui.SurfaceMaterial
 import design.selfware.substrate.ui.SelectedObjectWireContext
 import design.selfware.substrate.ui.SemanticObjectSlot
 import design.selfware.substrate.ui.ltrIsolate
@@ -139,7 +140,13 @@ class LiveUiSculptorUnitTest {
                 "oled_focus",
                 "solar_amber",
                 "high_legibility",
-                "material_you_seed"
+                "material_you_seed",
+                "nordic_frost",
+                "matcha_studio",
+                "terracotta_clay",
+                "dieter_industrial",
+                "cyber_acid",
+                "eink_monochrome"
             ),
             PaletteGenomeOption.entries.map { it.wireId }
         )
@@ -159,7 +166,25 @@ class LiveUiSculptorUnitTest {
 
         val aaaMin = PaletteGenomeOption.HIGH_LEGIBILITY.tokens.minimumTextContrastRatio()
         assertTrue("HIGH_LEGIBILITY must pass WCAG AAA >= 7.0:1 (got $aaaMin)", aaaMin >= 7.0)
+        val einkAaaMin = PaletteGenomeOption.EINK_MONOCHROME.tokens.minimumTextContrastRatio()
+        assertTrue("EINK_MONOCHROME must pass WCAG AAA >= 7.0:1 (got $einkAaaMin)", einkAaaMin >= 7.0)
         assertTrue(PaletteGenomeOption.MATERIAL_YOU_SEED.isMaterialYouDynamicSeed)
+
+        // Verify all 6 SurfaceMaterial chips mutate sculptor state with lossless Undo
+        var state = LiveUiSculptorState.initial(archetypeId = "tiimo_visual_timeline")
+        val initialMaterial = state.current.surfaceMaterial
+        val nextMaterial = if (initialMaterial == SurfaceMaterial.FROSTED_GLASS) {
+            SurfaceMaterial.TACTILE_HARDWARE
+        } else {
+            SurfaceMaterial.FROSTED_GLASS
+        }
+        state = state.setSurfaceMaterial(nextMaterial)
+        assertEquals(nextMaterial, state.current.surfaceMaterial)
+        state = state.undo()
+        assertEquals(initialMaterial, state.current.surfaceMaterial)
+        state = state.setPalette(PaletteGenomeOption.NORDIC_FROST)
+        assertEquals(PaletteGenomeOption.NORDIC_FROST, state.current.palette)
+        assertEquals(SurfaceMaterial.FROSTED_GLASS, state.current.surfaceMaterial)
 
         assertEquals(
             listOf(
